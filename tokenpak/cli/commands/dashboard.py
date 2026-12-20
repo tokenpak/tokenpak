@@ -387,7 +387,8 @@ def _compression_percent(data: Dict[str, Any] | None) -> Dict[str, Any]:
         for keys in (_TOKENS_IN, _TOKENS_SAVED)
     )
     if not ratio and total and saved is not None:
-        ratio = saved / total
+        # The whole prompts are counted after compression, the other names before it.
+        ratio = saved / (total + saved if "prompt_tokens" in data else total)
         if ratio == 0:
             return _measure(0.0, state="measured", source="proxy_stats", unit="percent")
     if not ratio:

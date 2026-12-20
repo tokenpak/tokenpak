@@ -125,6 +125,7 @@ from tokenpak.telemetry.monitoring.request_logger import log_request
 from tokenpak.telemetry.monitoring.request_logger import new_request_id as _new_request_id
 
 from . import _compliance_route
+from ._cache_attribution import cache_markers, cache_origin, price_request, whole_prompt
 from .capsule_integration import RequestHook
 from .circuit_breaker import (
     get_circuit_breaker_registry,
@@ -333,6 +334,7 @@ class _ProviderUsageObservation(TypedDict):
 class _SessionState(TypedDict):
     requests: int
     refused_requests: int
+    prompt_tokens: int
     input_tokens: int
     sent_input_tokens: int
     saved_tokens: int
@@ -340,12 +342,14 @@ class _SessionState(TypedDict):
     output_tokens: int
     cost: float
     cost_saved: float
+    proxy_cache_saved: float
     errors: int
     start_time: float
     cache_read_tokens: int
     cache_creation_tokens: int
     cache_read_client: int
     cache_read_proxy: int
+    cache_read_provider_auto: int
     cache_read_unknown: int
     ingest_entries: int
     injected_tokens: int
@@ -1081,6 +1085,9 @@ def _new_session() -> _SessionState:
         "requests": 0,
         # Part of ``requests``. The token and cost counters leave them out.
         "refused_requests": 0,
+        # The whole prompts by the count of the provider, with their cached parts.
+        "prompt_tokens": 0,
+        # Our estimate from the text of the messages, before and after compression.
         "input_tokens": 0,
         "sent_input_tokens": 0,
         "saved_tokens": 0,
@@ -1088,17 +1095,16 @@ def _new_session() -> _SessionState:
         "output_tokens": 0,
         "cost": 0.0,
         "cost_saved": 0.0,
+        "proxy_cache_saved": 0.0,
         "errors": 0,
         "start_time": time.time(),
         # Anthropic prompt caching stats
         "cache_read_tokens": 0,
         "cache_creation_tokens": 0,
-        # Per-origin cache attribution — who placed the cache_control markers.
-        #   client  = byte-preserved passthrough; upstream client (CC/Codex/etc.) owns them
-        #   proxy   = proxy modified the body; tokenpak owns them
-        #   unknown = attribution signal unavailable; treated as client for display
+        # Per-origin cache attribution: see ORIGINS in tokenpak.core._usage_facts.
         "cache_read_client": 0,
         "cache_read_proxy": 0,
+        "cache_read_provider_auto": 0,
         "cache_read_unknown": 0,
         "ingest_entries": 0,
         "injected_tokens": 0,
@@ -2805,6 +2811,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sg_admission_ticket = None  # rolling-cap in-flight spend ticket
         _sg_anchor_body = body
         _sg_client_body = body
+        _client_markers = cache_markers(body)
+        _markers_changed = False
+        # Input tokens that compression really removed from the body.
+        _removed_tokens = 0
         _reroute_pre_sg_body = body
         _reroute_response_headers: dict[str, str] = {}
         if should_log and is_model_request and body:
@@ -2857,6 +2867,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     if _sg_outcome.body is not None:
                         body = _sg_outcome.body
                     _sg_anchor_body = body
+                    _client_markers = cache_markers(body)
                     if _sg_outcome.headers:
                         # Re-apply only the held request's NON-credential
                         # headers (content-type, api-version, etc.). Credential
@@ -3323,11 +3334,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if ps.request_hook and not _is_byte_preserved:
                 try:
                     _hooked = ps.request_hook(body, model, trace)
+                    _compressed = _hooked[0] != body
                     if is_anthropic_messages_url(target_url):
                         # Other providers have no ``cache_control`` field, and
                         # Google refuses a request with an unknown field.
-                        _hooked = (apply_stable_cache_control(_hooked[0]), *_hooked[1:])
+                        _marked_body = apply_stable_cache_control(_hooked[0])
+                        _markers_changed = _marked_body != _hooked[0]
+                        _hooked = (_marked_body, *_hooked[1:])
                     body, sent_input_tokens, input_tokens, protected_tokens = _hooked
+                    if _compressed and sent_input_tokens:
+                        _removed_tokens = max(0, input_tokens - sent_input_tokens)
                 except Exception as hook_err:
                     # Graceful degradation: compression failed — forward original request unchanged.
                     # The user still gets a response; we log and track the event.
@@ -3346,6 +3362,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     )
                     get_degradation_tracker().record_compression_failure(hook_err)
                     sent_input_tokens = input_tokens
+                    _markers_changed = False
                     # body is unchanged (assignment failed, original value retained)
 
         if sent_input_tokens == 0:
@@ -3670,7 +3687,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self._write_accounting_block(_admission_block)
                 return
 
-        ps.local_work.stop(self)
+        _own_seconds = ps.local_work.stop(self)  # The wait for a free slot is not our work.
         _upstream_sem = _get_upstream_semaphore(_sem_provider, _session_key)
         _sem_acquired = False
         if _upstream_sem.acquire(timeout=_UPSTREAM_ACQUIRE_TIMEOUT):
@@ -3701,6 +3718,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.wfile.write(err_body)
             return
 
+        _slot_at = time.perf_counter()
         _last_upstream_attempt = 0
         try:
             pool = self._ps._connection_pool
@@ -3741,6 +3759,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     stream_started=False,
                 )
 
+            _sent_markers = _client_markers if body == _sg_client_body else cache_markers(body)
+
             # The answer can take minutes, and the parsed body is larger than the body.
             _rr_payload = _rr_pre_json = None
             shared_json.forget()
@@ -3767,6 +3787,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             body=body, url=target_url, headers=fwd_headers
                         )
                         _stream_request_started = True
+                        if _last_upstream_attempt == 0:
+                            _own_seconds += time.perf_counter() - _slot_at
                         _last_upstream_attempt = _ustream_attempt + 1
                         with pool.stream(
                             method,
@@ -3981,6 +4003,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         self._guard_accounting.before_send(
                             body=body, url=target_url, headers=fwd_headers
                         )
+                        if _last_upstream_attempt == 0:
+                            _own_seconds += time.perf_counter() - _slot_at
                         _last_upstream_attempt = _ustream_attempt + 1
                         resp = pool.request(
                             method,
@@ -4263,11 +4287,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     fallback_cache_read_tokens=cache_read_tokens + _cached_before,
                     fallback_cache_creation_tokens=cache_creation_tokens,
                 )
+                _prompt_tokens = whole_prompt(
+                    _cost_observed["input_tokens"],
+                    _cost_observed["cache_read_tokens"] + _cost_observed["cache_creation_tokens"],
+                    by_provider=_provider_usage["provider_input_tokens"] is not None,
+                )
                 if _resp_status != 200:
                     # Non-200 responses generate no tokens; log cost=0 to avoid
                     # phantom cost entries.  Fix per telemetry-gap-2026-03-07.md lines 77-78.
                     cost = 0.0
-                    cost_saved = 0.0
+                    cost_saved = _cache_saved = 0.0
                     # NOTE: 429s are recorded in the rate-limit circuit breaker
                     # earlier now — immediately once the final upstream status
                     # is known, before any response bytes reach the client (see
@@ -4276,24 +4305,20 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     # client's next request against this call.
                 else:
                     _guard_price = self._guard_accounting.price_usage(_cost_observed, model=model)
-                    cost = estimate_cost(
+                    _price = price_request(
                         model,
-                        _cost_observed["input_tokens"],
-                        _cost_observed["output_tokens"],
-                        _cost_observed["cache_read_tokens"],
-                        _cost_observed["cache_creation_tokens"],
+                        prompt_tokens=_prompt_tokens,
+                        output_tokens=_cost_observed["output_tokens"],
+                        read=_cost_observed["cache_read_tokens"],
+                        written=_cost_observed["cache_creation_tokens"],
+                        written_5m=cache_creation_5m_tokens,
+                        written_1h=cache_creation_1h_tokens,
+                        removed=_removed_tokens,
                     )
-                    if _guard_price is not None:
-                        cost = _guard_price.cost_usd
-                    cost_saved = _local_rate_estimated_cost_saved(
-                        model=model,
-                        input_tokens=input_tokens,
-                        sent_input_tokens=sent_input_tokens,
-                        output_tokens=output_tokens,
-                        cache_read_tokens=cache_read_tokens,
-                        cache_creation_tokens=cache_creation_tokens,
-                    )
-                saved = max(0, input_tokens - sent_input_tokens)
+                    cost = _price.cost if _guard_price is None else _guard_price.cost_usd
+                    cost_saved = _price.removed
+                    _cache_saved = _price.cache_reads
+                saved = _removed_tokens
                 # The provider processed and charged nothing for a refused request.
                 _answered = 200 <= _resp_status <= 299
 
@@ -4316,16 +4341,21 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # safety net below, which records it as failed.
                 _tip_plan_completed = _execution_ledger_complete_plan(_tip_plan_id) is not False
 
-                # Cache attribution: who placed the cache_control markers that
-                # produced these cache_read_tokens. Byte-preserved → client did;
-                # otherwise the proxy touched the body and owns the markers.
-                _cache_origin = "client" if _is_byte_preserved else "proxy"
+                _cache_origin = cache_origin(
+                    from_client=_client_markers,
+                    sent=_sent_markers,
+                    changed=_markers_changed,
+                    # Anthropic caches nothing without a marker.
+                    automatic=not is_anthropic_messages_url(target_url),
+                    estimated=bool(_cached_before),
+                )
 
                 with ps._session_lock:
                     ps.session["requests"] += 1
                     if not _answered:
                         ps.session["refused_requests"] += 1
                     else:
+                        ps.session["prompt_tokens"] += _prompt_tokens
                         ps.session["input_tokens"] += input_tokens
                         ps.session["sent_input_tokens"] += sent_input_tokens
                         ps.session["saved_tokens"] += saved
@@ -4333,12 +4363,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         ps.session["output_tokens"] += output_tokens
                         ps.session["cost"] += cost
                         ps.session["cost_saved"] += cost_saved
-                        ps.session["cache_read_tokens"] += cache_read_tokens
+                        _cache_read = cache_read_tokens + _cached_before
+                        ps.session["cache_read_tokens"] += _cache_read
                         ps.session["cache_creation_tokens"] += cache_creation_tokens
                         if _cache_origin == "client":
-                            ps.session["cache_read_client"] += cache_read_tokens
+                            ps.session["cache_read_client"] += _cache_read
+                        elif _cache_origin == "proxy":
+                            ps.session["cache_read_proxy"] += _cache_read
+                            ps.session["proxy_cache_saved"] += _cache_saved
+                        elif _cache_origin == "provider_auto":
+                            ps.session["cache_read_provider_auto"] += _cache_read
                         else:
-                            ps.session["cache_read_proxy"] += cache_read_tokens
+                            ps.session["cache_read_unknown"] += _cache_read
                     # Vault-injection receipt onto the *real* session `tokenpak
                     # status` reads (via GET /stats), not the compatibility
                     # global — see _record_injection_in_session.
@@ -4411,7 +4447,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             endpoint=target_url,
                             compilation_mode=ps.compilation_mode,
                             protected_tokens=protected_tokens,
-                            compressed_tokens=max(0, input_tokens - sent_input_tokens),
+                            compressed_tokens=saved,
                             injected_tokens=_injected_tokens,
                             injected_sources=_injected_sources,
                             cache_read_tokens=(
@@ -4437,8 +4473,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 if cache_creation_tokens > 0
                                 else "none"
                             ),
-                            would_have_saved=int(saved),
-                            cache_origin="unknown" if _cached_before else _cache_origin,
+                            would_have_saved=saved,
+                            cache_origin=_cache_origin,
+                            proxy_overhead_ms=round(_own_seconds * 1000),
+                            proxy_compressed_tokens=saved,
                             user_id=getattr(self, "_tokenpak_user_id", "") or "",
                             session_id=_mon_session_id,
                             agent_id=_mon_agent_id,
@@ -5947,33 +5985,6 @@ def _cost_observation(
     }
 
 
-def _local_rate_estimated_cost_saved(
-    *,
-    model: str,
-    input_tokens: int,
-    sent_input_tokens: int,
-    output_tokens: int,
-    cache_read_tokens: int,
-    cache_creation_tokens: int,
-) -> float:
-    """Return like-for-like local-estimator savings without mixing tokenizers."""
-    cost_without = estimate_cost(
-        model,
-        input_tokens,
-        output_tokens,
-        cache_read_tokens,
-        cache_creation_tokens,
-    )
-    cost_with = estimate_cost(
-        model,
-        sent_input_tokens,
-        output_tokens,
-        cache_read_tokens,
-        cache_creation_tokens,
-    )
-    return max(0.0, cost_without - cost_with)
-
-
 def _extract_response_stop_reason(body: bytes) -> str:
     """Read ``stop_reason`` from a non-streaming response JSON copy.
 
@@ -6982,10 +6993,17 @@ class ProxyServer:
             "session": s,
             "compilation_mode": self.compilation_mode,
             "memory_guard": self._memory_guard_snapshot(),
+            # The three older names. Their ``unknown`` has the automatic caching too.
             "cache_read_by_origin": {
-                "client": s.get("cache_read_client", 0),
-                "proxy": s.get("cache_read_proxy", 0),
-                "unknown": s.get("cache_read_unknown", 0),
+                "client": s["cache_read_client"],
+                "proxy": s["cache_read_proxy"],
+                "unknown": s["cache_read_unknown"] + s["cache_read_provider_auto"],
+            },
+            "cache_read_by_origin_detail": {
+                "proxy": s["cache_read_proxy"],
+                "client": s["cache_read_client"],
+                "provider_auto": s["cache_read_provider_auto"],
+                "unknown": s["cache_read_unknown"],
             },
         }
 
@@ -6996,6 +7014,7 @@ class ProxyServer:
         return {
             "session_requests": s["requests"],
             "refused_requests": s["refused_requests"],
+            "prompt_tokens": s["prompt_tokens"],
             "session_total_saved": round(s["cost_saved"], 4),
             "tokens_saved": s["saved_tokens"],
             "tokens_sent": s["sent_input_tokens"],

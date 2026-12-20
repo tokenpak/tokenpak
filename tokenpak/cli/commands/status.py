@@ -521,6 +521,11 @@ def _calculate_fleet_savings(
                 "cache_read_tokens": row.reads,
                 "proxy_managed_cache_read": row.own_reads,
                 "client_managed_cache_read": row.reads - row.own_reads,
+                # Two parts of the count above.
+                "provider_auto_cache_read": row.provider_reads,
+                "unknown_cache_read": (
+                    row.reads - row.own_reads - row.client_reads - row.provider_reads
+                ),
                 "compressed_tokens": row.removed_tokens,
             }
         )
@@ -908,15 +913,18 @@ def _query_tip_cache_attribution(
         return sum(getattr(model, name) for model in costs.values())
 
     companion_line = _companion_line(days=days, hours=hours)
+    platform_reads = total("client_reads") + total("provider_reads")
 
     return {
         "available": True,
         "source": "monitor_db+companion_journal",
         "window": _tip_window_label(days, hours),
         "requests": total("requests"),
-        "unknown_cache_tokens": total("reads") - total("own_reads") - total("client_reads"),
+        "unknown_cache_tokens": total("reads") - total("own_reads") - platform_reads,
         "lines": {
-            "platform_cache": _line(total("client_reads"), total("client_saved")),
+            "platform_cache": _line(
+                platform_reads, total("client_saved") + total("provider_saved")
+            ),
             "tokenpak_compression": _line(total("removed_tokens"), total("removed_cost")),
             "tokenpak_managed_cache": _line(total("own_reads"), total("own_saved")),
             "companion_enrichment": companion_line,
@@ -1176,7 +1184,11 @@ def run(
         injected_sources = session.get("injected_source_names", []) or []
         start_time = session.get("start_time", time.time())
         uptime_s = time.time() - start_time
-        handled_tok = sent_tok + cache_read_tok
+        if session.get("prompt_tokens"):
+            # With the cached part, and by the count of the provider if it sent one.
+            sent_tok = handled_tok = session["prompt_tokens"]
+        else:
+            handled_tok = sent_tok + cache_read_tok
         source_label = "this session"
     else:
         # Fall back to DB
@@ -1234,18 +1246,22 @@ def run(
         else:
             source_label = "all time"
 
-    # --- Split cache reads by origin (proxy-owned vs client-owned) ---
-    # Prefer the live stats breakdown when the proxy is up; fall back to
-    # conservative "unknown → client" so we never over-claim.
-    if stats and isinstance(stats.get("cache_read_by_origin"), dict):
-        origin = stats["cache_read_by_origin"]
-        cache_proxy_tok = int(origin.get("proxy", 0) or 0)
-        cache_client_tok = int(origin.get("client", 0) or 0)
-        cache_unknown_tok = int(origin.get("unknown", 0) or 0)
-    else:
-        cache_proxy_tok = sum(m["proxy_managed_cache_read"] for m in savings_all.get("models", []))
-        cache_client_tok = max(0, cache_read_tok - cache_proxy_tok)
-        cache_unknown_tok = 0
+    # --- Split cache reads by origin ---
+    # Prefer the live counters when the proxy is up. An older proxy has three origins.
+    origin = None
+    if stats:
+        origin = stats.get("cache_read_by_origin_detail") or stats.get("cache_read_by_origin")
+    if not isinstance(origin, dict):
+        rows = savings_all.get("models", [])
+        origin = {
+            "proxy": sum(m["proxy_managed_cache_read"] for m in rows),
+            "provider_auto": sum(m.get("provider_auto_cache_read", 0) for m in rows),
+            "unknown": sum(m.get("unknown_cache_read", 0) for m in rows),
+        }
+        origin["client"] = max(0, cache_read_tok - sum(origin.values()))
+    cache_proxy_tok, cache_client_tok, cache_provider_tok, cache_unknown_tok = (
+        int(origin.get(name, 0) or 0) for name in ("proxy", "client", "provider_auto", "unknown")
+    )
 
     # --- Compute wire-side (proxy) attribution ---
     # Tokenpak only claims credit for:
@@ -1257,7 +1273,10 @@ def run(
         # The ledger has a price for each request.
         tp_compression_usd = savings_all["totals"]["compression_savings"]
         proxy_cache_usd = savings_all["totals"]["cache_savings"]
-    elif total_reqs > 0:
+    elif "proxy_cache_saved" in session:
+        tp_compression_usd = session["cost_saved"]
+        proxy_cache_usd = session["proxy_cache_saved"]
+    elif total_reqs > 0:  # An older proxy.
         avg_input_rate = (cost / (handled_tok / 1_000_000)) if handled_tok > 0 else 3.0
         avg_input_rate = min(avg_input_rate, 20.0)
         tp_compression_usd = (saved_tok / 1_000_000) * avg_input_rate
@@ -1406,11 +1425,12 @@ def run(
             f"     Request hit rate     {tp_cache_hit_rate:>9.0f}%   "
             f"{tp_cache_hits:,} of {tp_cache_hits + tp_cache_misses:,} requests"
         )
-    if cache_read_tok > 0 or cache_proxy_tok or cache_client_tok or cache_unknown_tok:
+    if cache_read_tok > 0 or any(origin.values()):
         print(
             f"     Origin               "
             f"  client: {_fmt_num(cache_client_tok)}"
             f"  proxy: {_fmt_num(cache_proxy_tok)}"
+            f"  provider: {_fmt_num(cache_provider_tok)}"
             f"  unknown: {_fmt_num(cache_unknown_tok)}"
         )
     if cache:
@@ -1617,7 +1637,7 @@ def _run_minimal(
         refused = session.get("refused_requests", 0)
         reqs = session.get("requests", 0) - refused
         saved_tok = session.get("saved_tokens", 0)
-        sent = session.get("sent_input_tokens", 0)
+        sent = session.get("prompt_tokens") or session.get("sent_input_tokens", 0)
         raw = sent + saved_tok
         pct = (saved_tok / raw * 100) if raw > 0 else 0.0
         # Pull tokenpak cache hit rate from /cache-stats
