@@ -86,13 +86,13 @@ def rollup_expected(start):
 def no_proxy(*args, **kwargs):
     raise OSError("no proxy in this test")
 
-def overhead():
+def request_time():
     # The report takes the latency from the ledger when the proxy does not run.
     urllib.request.urlopen = no_proxy
     out = io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
         status.run(db_path=db)
-    return next(x for x in out.getvalue().splitlines() if "Proxy overhead" in x).split()[2:]
+    return next(x for x in out.getvalue().splitlines() if "Request time" in x).split()[2:]
 
 def calendar():
     # Pairs of reported and expected counts, all for one local day.
@@ -139,6 +139,9 @@ def redundancy():
         if datetime.now().date() == now.date():
             return found
 
+# Without the table of days, which has its own numbers.
+status_window = {h: status._query_tip_cache_attribution(db, hours=h)["requests"] for h in (1, 24)}
+
 with closing(sqlite3.connect(db)) as conn:
     conn.execute(
         "CREATE TABLE rollup_daily (date TEXT, agent_id TEXT, host TEXT, model TEXT,"
@@ -162,7 +165,7 @@ print(json.dumps({
     "offset": datetime.now().astimezone().utcoffset().total_seconds(),
     "writer_stamp": stamp,
     "status": {period: requests(period) for period in ("1h", "24h", "3h_custom")},
-    "status_window": {h: count(*status._db_period_filter(hours=h)) for h in (1, 24)},
+    "status_window": status_window,
     "pricing": {period: pricing[period]["total_requests"] for period in pricing},
     "saved": [pricing["1h"]["velocity"][key] for key in ("last_hour_saved", "last_24h_saved")],
     "forecast": {h: forecast_rows(h) for h in (1, 24)},
@@ -170,7 +173,7 @@ print(json.dumps({
     "reroute_age": reroute._read_session_cache_context(db, "writer")[:2],
     "rolling": rolling_caps.compute_rolling_usage("", 3600, monitor_db_path=db)["fleet_cost_usd"],
     "session_cost": session_state.session_cumulative_cost("writer", window_seconds=3600, monitor_db_path=db),
-    "overhead": overhead(),
+    "request_time": request_time(),
     "calendar": calendar(),
     "redundancy": redundancy(),
 }))
@@ -245,7 +248,7 @@ def test_calendar_days_are_local(report):
 
 
 def test_the_status_report_measures_the_last_hour_only(report):
-    assert report["overhead"] == ["100ms", "(db)"]
+    assert report["request_time"] == ["100ms", "(last", "hour)"]
 
 
 def test_redundancy_is_counted_per_local_day(report):

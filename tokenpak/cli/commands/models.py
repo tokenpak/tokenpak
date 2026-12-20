@@ -16,15 +16,16 @@ from typing import Any
 from tokenpak.cli._ui import console_text, fmt_usd, render_table
 from tokenpak.core._ledger_rows import is_answered
 from tokenpak.proxy._monitor_usage import (
+    REMOVED_COLUMNS,
     USAGE_COLUMNS,
     InputMix,
     Usage,
-    count,
     estimated_cost,
     history_db,
     measurement,
     metadata_rows,
     recorded_usage,
+    removed_tokens,
 )
 from tokenpak.telemetry._sqlite_uri import readonly_uri
 from tokenpak.telemetry.query_dsl import _date_window
@@ -34,10 +35,10 @@ __all__ = ["run_models"]
 _COLUMNS = (
     "model",
     "status_code",
-    "compressed_tokens",
     "estimated_cost",
     "cost_basis",
     "latency_ms",
+    *REMOVED_COLUMNS,
     *USAGE_COLUMNS,
 )
 
@@ -63,7 +64,7 @@ class _Totals:
         self.requests += 1
         self.input_tokens = _add(self.input_tokens, usage.input_tokens)
         self.output_tokens = _add(self.output_tokens, usage.output_tokens)
-        self.compressed = _add(self.compressed, count(row.get("compressed_tokens")))
+        self.compressed = _add(self.compressed, removed_tokens(row))
         self.cache_read = _add(self.cache_read, usage.cache_read_tokens)
         # An unknown cost on any one request makes the total unknown.
         amount = estimated_cost(row)
