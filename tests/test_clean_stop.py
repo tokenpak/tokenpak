@@ -214,7 +214,7 @@ def test_uninstall_deletes_nothing_that_a_running_proxy_uses(tmp_path, monkeypat
     monkeypatch.setattr(lifecycle, "stop_proxy", lambda *_: "still_running")
     for step in ("_teardown_codex", "_unroute_settings"):
         monkeypatch.setattr(uninstall, step, lambda: (uninstall._OUTCOME_NOOP, ""))
-    monkeypatch.setattr(uninstall, "_run_pip_uninstall", lambda _: pytest.fail("pip"))
+    monkeypatch.setattr(uninstall, "_remove_package", lambda *_: pytest.fail("pip"))
     assert _tokenpak("uninstall", "--hard", "--yes") == 1
     assert (home / "monitor.db").read_text() == "rows"
     said = capsys.readouterr().out

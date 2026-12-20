@@ -12,7 +12,8 @@ reversible-by-default command.
   --hard  soft + purge the resolved TokenPak home (EXCEPT user data: the
           session journal and the budget history with all files of their
           databases, journal lines that still wait, and the capsules) +
-          offer ``pip uninstall tokenpak`` as the final step. Links and
+          offer to remove the package as the final step, with the program
+          that installed it (pip, pipx or uv). Links and
           databases that TokenPak did not make stay too, with the reason.
 
 Design contract (so dry-run output exactly mirrors the real run): every
@@ -29,6 +30,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from collections.abc import Container
@@ -37,7 +39,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional, Sequence
 
-from tokenpak._python_spawn import python_module_command
+from tokenpak.core.runtime import _installation
 from tokenpak.core.runtime import _storage_safety as _storage
 
 from ._loopback_url import matches_any, same_endpoint
@@ -778,8 +780,10 @@ def _keep(reason: str) -> "tuple[str, str]":
 # ---------------------------------------------------------------------------
 
 
-def _confirm_hard(ops: list[Op], retained: list[Path], run_pip: bool) -> bool:
-    """Show every path that will be deleted + the pip step, require explicit y."""
+def _confirm_hard(
+    ops: list[Op], retained: list[Path], package: _installation.PackageCommand
+) -> bool:
+    """Show every path that will be deleted + the package step, require explicit y."""
     print(_c("⚠️  HARD uninstall — this will permanently delete:", _YELLOW))
     deletes = [op.describe for op in ops if op.phase == "hard"]
     if deletes:
@@ -796,8 +800,10 @@ def _confirm_hard(ops: list[Op], retained: list[Path], run_pip: bool) -> bool:
         print(_c("  Not deleted:", _DIM))
         for op in kept:
             print(f"    {op.describe.removeprefix('Keep ')}: {op.plan_detail}")
-    if run_pip:
-        print(_c("  Then: pip uninstall tokenpak", _YELLOW))
+    if package.problem:
+        print(_c(f"  {_STAYS}: {_run_it_yourself(package)}", _YELLOW))
+    else:
+        print(_c(f"  Then: {package.text}", _YELLOW))
     try:
         answer = input("Proceed? Type 'y' to confirm: ").strip().lower()
     except (EOFError, KeyboardInterrupt):
@@ -810,47 +816,50 @@ def _confirm_hard(ops: list[Op], retained: list[Path], run_pip: bool) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _pip_uninstall_cmd() -> list[str]:
-    return [*python_module_command("pip"), "uninstall", "-y", "tokenpak"]
-
-
-def _run_pip_uninstall(receipt: Receipt) -> None:
-    """Run pip uninstall as the final action. We do NOT import tokenpak modules
-    afterward (the package is being removed out from under us)."""
-    cmd = _pip_uninstall_cmd()
+def _confirm_package(package: _installation.PackageCommand) -> bool:
+    """Ask once more, only for the removal of the package."""
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-    except Exception as exc:
-        receipt.lines.append(
-            {
-                "phase": "package",
-                "op": "pip uninstall tokenpak",
-                "outcome": _OUTCOME_FAIL,
-                "detail": f"could not invoke pip: {exc}",
-            }
-        )
+        answer = input(f"Remove the tokenpak package now ({package.text})? [y/N] ")
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() == "y"
+
+
+#: The package step of the receipt, when only the user can do it.
+_STAYS = "Leave the package installed"
+
+
+def _run_it_yourself(package: _installation.PackageCommand) -> str:
+    return f"{package.problem} {package.advice}".rstrip()
+
+
+def _record_package(receipt: Receipt, op: str, outcome: str, detail: str) -> None:
+    receipt.lines.append({"phase": "package", "op": op, "outcome": outcome, "detail": detail})
+    if outcome == _OUTCOME_FAIL:
         receipt.errors += 1
+
+
+def _remove_package(receipt: Receipt, package: _installation.PackageCommand) -> None:
+    """Remove the package as the final action. We do NOT import tokenpak modules
+    afterward (the package is being removed out from under us)."""
+    program, *arguments = package.command
+    try:
+        proc = subprocess.run(
+            [shutil.which(program) or program, *arguments],
+            capture_output=True,
+            text=True,
+            env={**os.environ, **package.variables},
+        )
+    except Exception as exc:
+        detail = f"could not start {program}: {exc}"
+        _record_package(receipt, package.text, _OUTCOME_FAIL, detail)
         return
     if proc.returncode == 0:
-        receipt.lines.append(
-            {
-                "phase": "package",
-                "op": "pip uninstall tokenpak",
-                "outcome": _OUTCOME_DONE,
-                "detail": "package removed",
-            }
-        )
+        _record_package(receipt, package.text, _OUTCOME_DONE, "package removed")
     else:
         tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [""]
-        receipt.lines.append(
-            {
-                "phase": "package",
-                "op": "pip uninstall tokenpak",
-                "outcome": _OUTCOME_FAIL,
-                "detail": f"pip exited {proc.returncode}: {tail[0]}",
-            }
-        )
-        receipt.errors += 1
+        detail = f"exit code {proc.returncode}: {tail[0]}"
+        _record_package(receipt, package.text, _OUTCOME_FAIL, detail)
 
 
 # ---------------------------------------------------------------------------
@@ -989,7 +998,8 @@ def run_uninstall(
             soft = True
 
     # ── HARD safety gate (AC-S1) ────────────────────────────────────────────
-    run_pip = hard  # offer/run package removal only under --hard
+    # Offer package removal only under --hard.
+    package = _installation.removal_command() if hard else None
     if hard and not dry_run and not yes:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             _emit_error(
@@ -1020,24 +1030,17 @@ def run_uninstall(
             # the line already carries the full description, so we avoid
             # printing it twice in the receipt.
             receipt.record(op, _OUTCOME_SKIP, op.plan_detail)
-        if run_pip:
-            receipt.lines.append(
-                {
-                    "phase": "package",
-                    "op": "pip uninstall tokenpak",
-                    "outcome": _OUTCOME_SKIP,
-                    "detail": (
-                        "would run LAST; self-uninstall — no tokenpak imports "
-                        "afterward (detached shell on Windows)"
-                    ),
-                }
-            )
+        if package:
+            if package.problem:
+                _record_package(receipt, _STAYS, _OUTCOME_SKIP, _run_it_yourself(package))
+            else:
+                _record_package(receipt, package.text, _OUTCOME_SKIP, "would run last")
         return _finish(receipt, output_json, dry=True)
 
     # ── Confirmation for destructive --hard ─────────────────────────────────
     if hard and not yes:
         # Interactive (already verified TTY above).
-        if not _confirm_hard(ops, retained_paths, run_pip):
+        if package and not _confirm_hard(ops, retained_paths, package):
             _emit_error("aborted — nothing was changed", output_json)
             return 2
 
@@ -1059,37 +1062,17 @@ def run_uninstall(
         receipt.record(op, outcome, detail)
 
     # ── Package removal LAST (after all home purging) ───────────────────────
-    if run_pip:
+    if package:
         if proxy_runs:
-            receipt.lines.append(
-                {
-                    "phase": "package",
-                    "op": "pip uninstall tokenpak",
-                    "outcome": _OUTCOME_SKIP,
-                    "detail": "the proxy still runs; stop it, then run uninstall again",
-                }
-            )
-        elif yes:
-            _run_pip_uninstall(receipt)
+            detail = "the proxy still runs; stop it, then run uninstall again"
+            _record_package(receipt, package.text or _STAYS, _OUTCOME_SKIP, detail)
+        elif package.problem:
+            _record_package(receipt, _STAYS, _OUTCOME_FAIL, _run_it_yourself(package))
+        elif yes or _confirm_package(package):
+            _remove_package(receipt, package)
         else:
-            # Interactive secondary confirm specifically for package removal.
-            try:
-                ans = (
-                    input("Remove the tokenpak package now (pip uninstall)? [y/N] ").strip().lower()
-                )
-            except (EOFError, KeyboardInterrupt):
-                ans = "n"
-            if ans == "y":
-                _run_pip_uninstall(receipt)
-            else:
-                receipt.lines.append(
-                    {
-                        "phase": "package",
-                        "op": "pip uninstall tokenpak",
-                        "outcome": _OUTCOME_SKIP,
-                        "detail": "skipped (run `pip uninstall tokenpak` to finish)",
-                    }
-                )
+            detail = f"skipped. {package.first}Run `{package.text}` to finish."
+            _record_package(receipt, package.text, _OUTCOME_SKIP, detail)
 
     return _finish(receipt, output_json, dry=False)
 
