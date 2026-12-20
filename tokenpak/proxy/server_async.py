@@ -130,6 +130,7 @@ from starlette.types import ASGIApp
 
 from tokenpak.core.runtime._proxy_port import selected_port
 
+from . import _compliance_route
 from .circuit_breaker import provider_from_url
 from .prompt_builder import apply_stable_cache_control, is_anthropic_messages_url
 from .router import GOOGLE_PATHS
@@ -452,6 +453,10 @@ async def _forward_request(request: Request, target_url: str) -> Response:
     Forward an HTTP request to target_url via httpx.AsyncClient.
     Applies compression pipeline, records telemetry, returns Response.
     """
+    refused = _compliance_route.refusal(request.headers)
+    if refused is not None:
+        error = {"type": _compliance_route.ERROR_TYPE, "message": refused}
+        return JSONResponse({"error": error}, status_code=400)
     ps = _ps()
     t0 = time.monotonic()
     target_url, google_key = take_google_key(target_url)
@@ -1212,6 +1217,11 @@ async def _handle_connect_tunnel(
     Handle an HTTP CONNECT tunnel request by bridging client ↔ remote TCP.
     Called from the custom TCP server when CONNECT is detected.
     """
+    if _should_intercept(f"https://{host}") and _compliance_route.refusal(None) is not None:
+        client_writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+        await client_writer.drain()
+        client_writer.close()
+        return
     try:
         remote_reader, remote_writer = await asyncio.wait_for(
             asyncio.open_connection(host, port), timeout=30

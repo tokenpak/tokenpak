@@ -929,6 +929,128 @@ def test_claude_code_backend_header_spellings_are_all_gone(
     assert backend_calls == []
 
 
+@pytest.mark.parametrize(
+    ("variable", "header", "sent"),
+    [
+        ("bedrock", None, False),
+        ("azure-us-east", None, False),
+        (None, "bedrock", False),
+        (None, " Bedrock ", False),
+        ("direct", "bedrock", False),
+        ("bedrock", "direct", True),
+        ("", None, True),
+        (" off ", None, True),
+        (None, "", True),
+    ],
+)
+def test_a_request_for_a_compliance_route_is_not_sent(
+    tmp_path, monkeypatch, sink, variable, header, sent
+):
+    headers = {"Content-Type": "application/json"}
+    if header is not None:
+        headers["x-tokenpak-compliance"] = header
+    if variable is None:
+        monkeypatch.delenv("TOKENPAK_COMPLIANCE_PROVIDER", raising=False)
+    else:
+        monkeypatch.setenv("TOKENPAK_COMPLIANCE_PROVIDER", variable)
+    with _running_proxy(tmp_path, monkeypatch, sink) as (port, _):
+        status, _, raw = _request(
+            port, "POST", "/v1/messages", body=_messages_body(), headers=headers
+        )
+        assert _request(port, "GET", "/health")[0] == 200
+    if sent:
+        assert status != 400 and len(sink.requests) == 1
+    else:
+        assert (status, _error_type(raw)) == (400, "compliance_route_unavailable")
+        assert sink.requests == []
+
+
+def test_no_way_through_the_proxy_ignores_a_compliance_provider(tmp_path, monkeypatch, sink):
+    from tokenpak.proxy import server as server_module
+
+    bedrock = "bedrock-runtime.us-east-1.amazonaws.com"
+    tunnels: list[tuple[str, int]] = []
+
+    def tunnel(self, host, port):
+        tunnels.append((host, port))
+        self.send_response(200, "Connection Established")
+        self.end_headers()
+
+    monkeypatch.setattr(server_module._ProxyHandler, "_tunnel", tunnel)
+    monkeypatch.setenv("TOKENPAK_COMPLIANCE_PROVIDER", "bedrock")
+    with _running_proxy(tmp_path, monkeypatch, sink) as (port, _):
+        monkeypatch.setenv("TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS", bedrock)
+        for method, path in (
+            ("GET", "/v1/models"),
+            ("DELETE", "/v1beta/files/a"),
+            ("POST", "/v1/responses"),
+            ("POST", "/codex/responses"),
+            ("POST", "/v1beta/models/gemini-3-pro:generateContent"),
+            ("POST", "https://api.anthropic.com/v1/messages"),
+        ):
+            body = None if method == "GET" else _messages_body()
+            status, _, raw = _request(port, method, path, body=body, headers={})
+            assert (status, _error_type(raw)) == (400, "compliance_route_unavailable"), path
+        answers = [
+            _status(_raw(port, f"CONNECT {host}:443 HTTP/1.1\r\nHost: x\r\n\r\n".encode()))
+            for host in ("api.anthropic.com", "API.OpenAI.com.", "eu.chatgpt.com", bedrock)
+        ]
+    assert answers == [400, 400, 400, 200]
+    assert tunnels == [(bedrock, 443)]
+    assert sink.requests == []
+
+
+def test_the_asgi_server_refuses_a_compliance_route_too(monkeypatch):
+    import asyncio
+
+    import httpx
+
+    from tokenpak.proxy import server_async
+
+    sent: list[object] = []
+
+    def provider(request):
+        sent.append(request)
+        return httpx.Response(200, json={})
+
+    async def open_connection(*target):
+        sent.append(target)
+        raise OSError("no network in tests")
+
+    class Writer:
+        data = b""
+
+        def write(self, data):
+            self.data += data
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+    monkeypatch.setattr(server_async, "_async_client", client)
+    monkeypatch.setattr(server_async.asyncio, "open_connection", open_connection)
+    app = httpx.ASGITransport(app=server_async.create_async_app(object()))
+    header = {"X-TokenPak-Compliance": "bedrock"}
+
+    async def run():
+        async with httpx.AsyncClient(transport=app, base_url="http://proxy.test") as user:
+            answer = await user.post("/v1/messages", json={}, headers=header)
+            assert answer.status_code == 400
+            assert answer.json()["error"]["type"] == "compliance_route_unavailable"
+            monkeypatch.setenv("TOKENPAK_COMPLIANCE_PROVIDER", "bedrock")
+            assert (await user.post("/v1/messages", json={})).status_code == 400
+        writer = Writer()
+        await server_async._handle_connect_tunnel("api.anthropic.com", 443, None, writer)
+        assert writer.data.startswith(b"HTTP/1.1 400 ") and sent == []
+        await server_async._handle_connect_tunnel("example.test", 443, None, writer)
+        assert sent == [("example.test", 443)]
+
+    asyncio.run(run())
+
+
 def test_other_backend_values_and_bytes_are_routed_normally(
     tmp_path, monkeypatch, sink, backend_calls
 ):
