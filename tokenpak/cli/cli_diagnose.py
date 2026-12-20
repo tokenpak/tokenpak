@@ -12,8 +12,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, cast
+from urllib.parse import urlsplit
 
 from tokenpak import _paths
+from tokenpak._proxy_url import proxy_base_url
 
 # ---------------------------------------------------------------------------
 # Severity levels
@@ -248,12 +250,12 @@ def _check_vault_index(verbose: bool) -> DiagResult:
         )
 
 
-def _check_cache(verbose: bool, port: int) -> DiagResult:
+def _check_cache(verbose: bool, base: str) -> DiagResult:
     """Report cache size, item count, and hit/miss stats from live proxy."""
     import urllib.request as _urlreq
 
     try:
-        resp = _urlreq.urlopen(f"http://127.0.0.1:{port}/cache-stats", timeout=2)
+        resp = _urlreq.urlopen(f"{base}/cache-stats", timeout=2)
         cache = json.loads(resp.read())
         hits = int(cache.get("cache_hits", 0))
         misses = int(cache.get("cache_misses", 0))
@@ -285,12 +287,19 @@ def _check_cache(verbose: bool, port: int) -> DiagResult:
         )
 
 
-def _check_proxy(verbose: bool, port: int) -> DiagResult:
+def _check_proxy(verbose: bool, base: str) -> DiagResult:
     """Check if proxy is running and listening."""
+    address = urlsplit(base)
+    try:
+        port = address.port or (443 if address.scheme == "https" else 80)
+    except ValueError:
+        return DiagResult(
+            "proxy", ERROR, f"Proxy: {base} is not a valid address", data={"running": False}
+        )
     import urllib.request as _urlreq
 
     try:
-        resp = _urlreq.urlopen(f"http://127.0.0.1:{port}/health", timeout=2)
+        resp = _urlreq.urlopen(f"{base}/health", timeout=2)
         health = json.loads(resp.read())
         status = health.get("status", "unknown")
         requests_total = health.get("requests_total")
@@ -307,7 +316,7 @@ def _check_proxy(verbose: bool, port: int) -> DiagResult:
         return DiagResult(
             "proxy",
             OK,
-            f"Proxy: Listening on 0.0.0.0:{port} (status={status}{requests_str}{uptime_str})",
+            f"Proxy: Listening on {address.hostname}:{port} (status={status}{requests_str}{uptime_str})",
             data={
                 "port": port,
                 "running": True,
@@ -321,7 +330,7 @@ def _check_proxy(verbose: bool, port: int) -> DiagResult:
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(1)
-            rc = sock.connect_ex(("127.0.0.1", port))
+            rc = sock.connect_ex((address.hostname or "127.0.0.1", port))
             sock.close()
             if rc == 0:
                 return DiagResult(
@@ -430,7 +439,7 @@ def _check_disk_space(verbose: bool) -> List[DiagResult]:
 
 def cmd_diagnose(args: Any) -> None:
     """Run tokenpak diagnose."""
-    port = int(os.environ.get("TOKENPAK_PORT", "8766"))
+    base = proxy_base_url()
     as_json = getattr(args, "json_output", False)
     verbose = getattr(args, "verbose", False)
 
@@ -439,8 +448,8 @@ def cmd_diagnose(args: Any) -> None:
 
     all_results.append(_check_config(verbose))
     all_results.append(_check_vault_index(verbose))
-    all_results.append(_check_cache(verbose, port))
-    all_results.append(_check_proxy(verbose, port))
+    all_results.append(_check_cache(verbose, base))
+    all_results.append(_check_proxy(verbose, base))
     all_results.append(_check_permissions(verbose))
     all_results.extend(_check_disk_space(verbose))
 

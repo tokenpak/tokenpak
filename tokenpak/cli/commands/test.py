@@ -75,7 +75,12 @@ def _detect_proxy() -> tuple[bool, list[str]]:
     if _proxy_detection_cache is not None:
         return _proxy_detection_cache
 
-    proxy_url = os.environ.get("TOKENPAK_PROXY_URL", "http://localhost:8766")
+    proxy_url = os.environ.get("TOKENPAK_PROXY_URL")
+    if proxy_url is None:
+        from tokenpak.core.runtime._proxy_port import selected_port
+
+        # The port that `tokenpak start` selects, saved port included.
+        proxy_url = f"http://localhost:{selected_port(strict=False)}"
     try:
         resp = httpx.get(f"{proxy_url}/health", timeout=2.0)
         if resp.status_code != 200:

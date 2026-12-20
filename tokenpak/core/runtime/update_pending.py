@@ -138,14 +138,28 @@ def _disk_version() -> Optional[str]:
         return None
 
 
+def _proxy_ports() -> list[int]:
+    """Where the local proxy may listen, in the order to ask.
+
+    First the port that ``tokenpak start`` selects, then 8766, where a service
+    unit with ``serve --port 8766`` listens whatever port is saved.
+    """
+    from tokenpak.core.runtime._proxy_port import DEFAULT_PORT, selected_port
+
+    port = selected_port(strict=False)
+    return [port] if port == DEFAULT_PORT else [port, DEFAULT_PORT]
+
+
 def _health_version(timeout: float) -> Optional[str]:
     try:
         from tokenpak.core.runtime import lifecycle
 
-        port = int(os.environ.get("TOKENPAK_PORT", "8766"))
-        ok, payload = lifecycle.probe_health(port, timeout=timeout)
-        value = payload.get("version") if ok else None
-        return value if _parse(value) is not None else None
+        for port in _proxy_ports():
+            ok, payload = lifecycle.probe_health(port, timeout=timeout)
+            if ok:
+                value = payload.get("version")
+                return value if _parse(value) is not None else None
+        return None
     except Exception:
         return None
 

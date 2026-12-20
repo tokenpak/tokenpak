@@ -7,7 +7,8 @@ routes all of them:
 
 1. ``TOKENPAK_PROXY_URL``: the full base URL, used as given;
 2. ``TOKENPAK_PORT``: a port on the loopback address;
-3. otherwise the default port on the loopback address.
+3. the port that ``tokenpak setup`` saved;
+4. otherwise the default port on the loopback address.
 
 Nothing is cached. Each call reads the environment it is given (by default
 the process environment), so a value the caller or a local profile sets just
@@ -60,8 +61,13 @@ def proxy_base_url(environ: Mapping[str, str] | None = None) -> str:
     explicit = (env.get(PROXY_URL_ENV) or "").strip()
     if explicit:
         return explicit.rstrip("/")
-    port = (env.get(PROXY_PORT_ENV) or "").strip() or str(DEFAULT_PROXY_PORT)
-    return f"http://{DEFAULT_PROXY_HOST}:{port}"
+    return f"http://{DEFAULT_PROXY_HOST}:{_port(env)}"
+
+
+def _port(env: Mapping[str, str]) -> str:
+    from tokenpak.core.runtime._proxy_port import saved_port
+
+    return (env.get(PROXY_PORT_ENV) or "").strip() or str(saved_port() or DEFAULT_PROXY_PORT)
 
 
 def proxy_port(environ: Mapping[str, str] | None = None) -> int:
@@ -74,7 +80,7 @@ def proxy_port(environ: Mapping[str, str] | None = None) -> int:
     port = urlsplit(proxy_base_url(env)).port
     if port is not None:
         return port
-    return int((env.get(PROXY_PORT_ENV) or "").strip() or DEFAULT_PROXY_PORT)
+    return int(_port(env))
 
 
 def seconds_setting(

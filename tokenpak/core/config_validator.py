@@ -2,10 +2,9 @@
 Config validator for TokenPak proxy startup.
 
 Validates proxy config on boot:
-- JSON schema (types, required fields)
+- Types of the known fields
 - Port range (1024-65535)
 - Provider URLs (valid format)
-- API key presence per provider
 - Cache TTL (positive integer)
 - Rate limit values (positive integers)
 - File paths exist (log dir, cache dir)
@@ -66,8 +65,11 @@ class ConfigValidationError:
 class ConfigValidator:
     """Validates TokenPak proxy configuration."""
 
-    REQUIRED_FIELDS = ["api_keys"]
+    # No provider key: the proxy passes on the one of the client, which can
+    # also be a sign-in of Claude Code, Codex or Gemini CLI.
+    REQUIRED_FIELDS: List[str] = []
     OPTIONAL_FIELDS = [
+        "api_keys",
         "port",
         "log_dir",
         "cache_dir",
@@ -86,9 +88,6 @@ class ConfigValidator:
         """
         self.errors = []
 
-        # Check required fields
-        self._validate_required_fields(config)
-
         # Check field types and values
         self._validate_types(config)
         self._validate_values(config)
@@ -96,68 +95,10 @@ class ConfigValidator:
 
         return self.errors
 
-    def _validate_required_fields(self, config: Dict[str, Any]) -> None:
-        """Check that all required fields are present or set via environment variables.
-
-        ``api_keys`` is satisfied by ANY of:
-          - present in the config dict
-          - one of the canonical env vars set
-            (``ANTHROPIC_API_KEY``, ``OPENAI_API_KEY``, ``GOOGLE_API_KEY``,
-            ``GEMINI_API_KEY``)
-          - byte-passthrough mode is in use (the proxy never injects its own
-            keys — caller-supplied auth is forwarded verbatim, so the field
-            is not actually required for runtime operation).
-
-        The previous implementation defined ``_has_env_api_key`` but never
-        called it, leaving the env-var bypass advertised in the suggestion
-        message dead code. Fixed 2026-05-07.
-        """
-        for field in self.REQUIRED_FIELDS:
-            if field not in config:
-                if field == "api_keys":
-                    # Honor the documented env-var bypass.
-                    if self._has_env_api_key():
-                        continue
-                    self.errors.append(
-                        ConfigValidationError(
-                            field=field,
-                            expected="present in config or env var set",
-                            actual="missing (and no env var set)",
-                            message="Required field 'api_keys' is missing",
-                            suggestion=(
-                                'Add api_keys to config (e.g., {"anthropic": "sk-..."}), '
-                                "set ANTHROPIC_API_KEY / OPENAI_API_KEY / GOOGLE_API_KEY "
-                                "env var, or — if using byte-passthrough — use a placeholder "
-                                "value (the proxy forwards caller-supplied auth verbatim)."
-                            ),
-                        )
-                    )
-                else:
-                    self.errors.append(
-                        ConfigValidationError(
-                            field=field,
-                            expected="present",
-                            actual="missing",
-                            message="Required field missing",
-                            suggestion=f'Add "{field}" to config (required for proxy operation)',
-                        )
-                    )
-
-    @staticmethod
-    def _has_env_api_key() -> bool:
-        """Check if any API key is set in environment variables."""
-        env_vars = [
-            "ANTHROPIC_API_KEY",
-            "OPENAI_API_KEY",
-            "GOOGLE_API_KEY",
-            "GEMINI_API_KEY",
-        ]
-        return any(os.environ.get(var) for var in env_vars)
-
     def _validate_types(self, config: Dict[str, Any]) -> None:
         """Validate field types."""
         # api_keys should be dict
-        if "api_keys" in config:
+        if config.get("api_keys") is not None:
             if not isinstance(config["api_keys"], dict):
                 self.errors.append(
                     ConfigValidationError(
@@ -285,9 +226,9 @@ class ConfigValidator:
     def _validate_paths(self, config: Dict[str, Any]) -> None:
         """Validate that file paths exist."""
         for field in ["log_dir", "cache_dir"]:
-            if field in config:
-                path = config[field]
-                if not os.path.exists(path):
+            path = config.get(field)
+            if path not in (None, ""):
+                if not isinstance(path, str) or not os.path.exists(path):
                     self.errors.append(
                         ConfigValidationError(
                             field=field,

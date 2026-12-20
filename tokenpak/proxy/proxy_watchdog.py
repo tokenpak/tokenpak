@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import subprocess
 import sys
 import time
@@ -21,9 +20,10 @@ from pathlib import Path
 from typing import TypeAlias
 
 from tokenpak import _paths  # scoped-home path resolver (honors TOKENPAK_HOME)
+from tokenpak.core.runtime._proxy_port import selected_port
 
 # Configuration
-PROXY_PORT = int(os.environ.get("TOKENPAK_PORT", "8766"))
+PROXY_PORT = selected_port(strict=False)
 HEALTH_CHECK_INTERVAL = 30  # seconds
 STATS_INTERVAL = 3600  # 1 hour
 MAX_RESTART_ATTEMPTS = 5

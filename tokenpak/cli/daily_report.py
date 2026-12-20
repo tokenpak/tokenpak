@@ -16,10 +16,11 @@ __all__ = (
 
 import json
 import math
-import os
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Literal, TypedDict, cast
+
+from tokenpak._proxy_url import proxy_base_url
 
 
 @dataclass
@@ -66,9 +67,9 @@ def _proxy_get(path: str, port: int | None = None) -> dict[str, object] | None:
     """Fetch JSON from running proxy. Returns None if unreachable."""
     import urllib.request as _urlreq
 
-    port = port or int(os.environ.get("TOKENPAK_PORT", "8766"))
+    base = f"http://127.0.0.1:{port}" if port else proxy_base_url()
     try:
-        resp = _urlreq.urlopen(f"http://127.0.0.1:{port}{path}", timeout=2)
+        resp = _urlreq.urlopen(f"{base}{path}", timeout=2)
         payload = json.loads(resp.read())
         return cast(dict[str, object], payload) if isinstance(payload, dict) else None
     except Exception:
