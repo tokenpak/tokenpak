@@ -19,7 +19,7 @@ Maps production features to compliance requirements across SOC 2, GDPR, and CCPA
 | CC7.1 | Vulnerability Management | `tokenpak doctor`, CI security scans |
 | CC7.2 | Monitoring | Telemetry pipeline, anomaly detection |
 | CC8.1 | Change Management | Git-based config, config_change audit event |
-| CC9.1 | Vendor Management | Multi-provider failover, OSS codebase |
+| CC9.1 | Vendor Management | Clients can select the provider for each request, OSS codebase |
 
 **Generate SOC 2 report:** `tokenpak compliance report --standard soc2`
 

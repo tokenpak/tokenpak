@@ -198,7 +198,7 @@ curl -s -o /dev/null -w "%{http_code}" https://api.anthropic.com/v1/messages
 **Fix:**
 1. Check the provider status page (links above)
 2. Wait for the outage to resolve
-3. If you have multiple providers configured, TokenPak will failover automatically
+3. Or select a model of another provider in your client. TokenPak does not change the provider
 
 ### Cause B: Your API key is invalid for the requested model
 
@@ -259,10 +259,6 @@ Getting `429 Too Many Requests` from the provider through TokenPak.
 ```bash
 # Check the Retry-After header in the error response
 curl -v http://127.0.0.1:8766/v1/messages ... 2>&1 | grep -i "retry-after"
-
-# Check TokenPak's configured rate limit
-echo "Local rate limit: $TOKENPAK_RATE_LIMIT_RPM requests per minute"
-# Default: 60 RPM
 ```
 
 ### Cause A: Exceeding provider rate limits
@@ -272,23 +268,11 @@ echo "Local rate limit: $TOKENPAK_RATE_LIMIT_RPM requests per minute"
 2. Reduce request frequency
 3. Upgrade your provider plan for higher limits
 
-### Cause B: TokenPak's own rate limiter is too strict
-
-The default is 60 requests per minute. If you need more:
-
-**Fix:**
-```bash
-# Increase the local rate limit
-export TOKENPAK_RATE_LIMIT_RPM=120
-tokenpak serve
-```
-
-### Cause C: Multiple clients sharing the same API key
+### Cause B: Multiple clients sharing the same API key
 
 **Fix:**
 - Use separate API keys per client/agent if possible
 - If sharing a key, coordinate rate limits across clients
-- Configure TokenPak's rate limiter to stay under the shared quota
 
 See also: [TP-E301: Rate Limit Exceeded](errors.md#tp-e301-rate-limit-exceeded)
 
@@ -576,9 +560,11 @@ profile that integration and disable or retune the call there.
 # Check disk performance
 dd if=/dev/zero of=/tmp/testfile bs=1M count=100 oflag=direct 2>&1 | tail -1
 
-# If slow, move the database to faster storage
-export TOKENPAK_DB=/fast-ssd/.tokenpak/telemetry.db
-tokenpak serve
+# If slow, stop the proxy and move the folder of TokenPak to faster storage
+tokenpak stop
+mv ~/.tpk /fast-ssd/tokenpak
+export TOKENPAK_HOME=/fast-ssd/tokenpak  # also in your shell profile
+tokenpak start
 ```
 
 ---
@@ -689,9 +675,6 @@ journalctl --user -u tokenpak -n 20 --no-pager
 ```bash
 # Enable debug logging
 export TOKENPAK_LOG_LEVEL=debug
-
-# Enable compression debug output
-export TOKENPAK_DEBUG_COMPRESSION=1
 
 # Restart the proxy
 tokenpak serve

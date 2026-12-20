@@ -28,6 +28,7 @@ import pytest
 from tokenpak.cli.commands import home_migrate
 from tokenpak.cli.commands.home_cmd import cmd_home_migrate
 from tokenpak.cli.exit_codes import EXIT_BUSY, EXIT_FAILURE
+from tokenpak.core.config_loader import generate_default_yaml
 
 JOURNAL = """
 CREATE TABLE sessions (session_id TEXT PRIMARY KEY, started_at REAL NOT NULL);
@@ -3746,10 +3747,10 @@ def test_doctor_writes_every_line_on_a_strict_utf8_stream(tmp_path, byte_names):
     config = canonical / "config.yaml"
     config.write_text("a: [\n")
     output = _strict_doctor(home, tmp_path, "--fix")
-    assert f"Backed up invalid config → {shown}/config.yaml.backup" in output
+    assert f"Backed up invalid config → {shown}/config.yaml.bak" in output
     assert f"Created {shown}/config.yaml" in output
-    assert (canonical / "config.yaml.backup").read_text() == "a: [\n"
-    assert json.loads(config.read_text())["port"] == 8766
+    assert (canonical / "config.yaml.bak").read_text() == "a: [\n"
+    assert config.read_text(encoding="utf-8") == generate_default_yaml()
 
     output = _strict_doctor(home, tmp_path, "--verbose", TOKENPAK_PORT="1\udcff")
     assert "→ TOKENPAK_PORT=1\\xff (non-default; expected 8766)" in output

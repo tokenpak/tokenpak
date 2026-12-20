@@ -741,6 +741,34 @@ def _migration_receipt_date(receipt: dict[str, Any]) -> str:
     return date
 
 
+def _default_file_after(damaged: Path) -> tuple[str, list[str]]:
+    """The default file with the port and the profile of a damaged one, where they can be read."""
+    from tokenpak.config.check import check_settings
+    from tokenpak.core.config_loader import generate_default_yaml
+
+    default = text = generate_default_yaml()
+    try:
+        old = damaged.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return default, []
+    kept = []
+    for name, value, line in (
+        ("port", r"[0-9]{1,5}", r"port: 8766"),
+        ("profile", r"[a-z]+", r"# profile: balanced"),
+    ):
+        # Also `"port": 9000` of a JSON file, and the port that setup saves below `proxy`.
+        found = re.search(
+            rf"""(?m)^[ \t{{]*["']?{name}["']?[ \t]*:[ \t]*["']?({value})["']?[ \t]*(?:[,}}#].*)?\r?$""",
+            old,
+        )
+        if found:
+            kept.append(f"{name} {found[1]}")
+            text = re.sub(rf"(?m)^{line}\b", f"{name}: {found[1]}", text, count=1)
+    if any(problem.error for problem in check_settings(yaml.safe_load(text))):
+        return default, []
+    return text, kept
+
+
 def run_doctor(
     fix: bool = False,
     output_json: bool = False,
@@ -1687,6 +1715,25 @@ def run_doctor(
             "Both TOKENPAK_BASE_URL and ANTHROPIC_BASE_URL set — potential routing conflict"
         )
 
+    from tokenpak.config.check import check_variables
+
+    without_effect = check_variables(os.environ)
+    if any(problem.error for problem in without_effect):
+        _record(
+            "env_wrong_value",
+            "fail",
+            "Variables           " + " ".join(map(str, without_effect)),
+            detail="Correct or remove the variable. With a wrong value the proxy does not "
+            "start, or it uses its usual value.",
+        )
+    elif without_effect:
+        _record(
+            "env_without_effect",
+            "warn",
+            "Variables           " + " ".join(map(str, without_effect)),
+            detail="Nothing uses these variables. Remove them, or correct the name.",
+        )
+
     if env_issues:
         issues_str = "; ".join(env_issues)
         _record(
@@ -2255,17 +2302,32 @@ def run_doctor(
     # === Auto-fix ===============================================================
     if fix and fixes:
         _print("\nAuto-fix requested. Fixing issues...")
-        for fix_type, fix_path in fixes:
-            if fix_type in ("create config", "reset config"):
-                if fix_type == "reset config" and fix_path.exists():
-                    backup = Path(str(fix_path) + ".backup")
-                    fix_path.rename(backup)
-                    _print(f"  ✓ Backed up invalid config → {_shown(backup)}")
-                tokenpak_dir.mkdir(parents=True, exist_ok=True)
-                default_cfg = {"version": "1.0", "port": 8766, "compress": True}
-                with open(fix_path, "w") as default_config_handle:
-                    json.dump(default_cfg, default_config_handle, indent=2)
-                _print(f"  ✓ Created {_shown(fix_path)}")
+        from tokenpak.core.config_loader import (
+            config_read_path,
+            replace_file,
+            write_default_config,
+        )
+
+        for fix_type, _ in fixes:
+            try:
+                if fix_type == "reset config":
+                    damaged = config_read_path()
+                    text, kept = _default_file_after(damaged)
+                    created, copy = replace_file(text)
+                    if copy is None and damaged != created and damaged.exists():
+                        _print(f"  ✓ Left the invalid config as it is: {_shown(damaged)}")
+                        _print("    Your settings and limits in it are not in effect now.")
+                    if copy is not None:
+                        _print(f"  ✓ Backed up invalid config → {_shown(copy)}")
+                        _print("    Your settings and limits are only in that copy now.")
+                    if kept:
+                        _print(f"    Kept from it: {', '.join(kept)}.")
+                else:
+                    created, _new = write_default_config()
+            except (OSError, ValueError) as exc:
+                _print(f"  ✗ Not repaired: {_shown(str(exc))}")
+            else:
+                _print(f"  ✓ Created {_shown(created)}")
 
     # Exit code: 2=errors, 1=warnings, 0=all pass
     if counts["fail"] > 0:

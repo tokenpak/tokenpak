@@ -55,7 +55,7 @@ tokenpak status
 
 ### What you get
 
-- **Vault injection** — relevant notes, project docs, and code snippets from your vault are automatically prepended to each request's system prompt (top 5 results, ≤4 000 tokens)
+- **Vault injection** — relevant notes, project docs, and code snippets from your vault can be added to each request's system prompt (top 5 results, ≤4 000 tokens)
 - **Token caching** — repeated substrings (file headers, boilerplate) are deduplicated across calls
 - **Cost tracking** — every CLI invocation is logged with model, tokens, and USD cost
 - **Request telemetry** — session-level aggregates visible at `http://localhost:8766/dashboard`
@@ -77,7 +77,7 @@ The inline savings line appears in stderr and is captured in the proxy log. It d
 |---------|-----|
 | `ANTHROPIC_BASE_URL` not picked up by new shells | Add export to `~/.bashrc` (not just `.bash_profile`) and `source` it |
 | `Connection refused :8766` | Run `tokenpak serve --port 8766` or install as a service: `tokenpak install --service` |
-| Vault blocks not appearing | Check `TOKENPAK_VAULT_INJECT` is not set to `0`; run `tokenpak status --vault` |
+| Vault blocks not appearing | The proxy adds vault content only with `TOKENPAK_VAULT_INJECTION=1`; see [Vault Injection](#vault-injection) |
 | Wrong profile detected | Override: `TOKENPAK_PROFILE=claude-code-cli claude "..."` |
 | Slow first request | First vault query builds the index; subsequent calls are fast |
 
@@ -129,7 +129,6 @@ TokenPak detects interactive mode via the `X-Claude-Code-Interactive: 1` header 
 | Problem | Fix |
 |---------|-----|
 | TUI renders garbled output | Ensure your terminal supports ANSI escape codes; try `TERM=xterm-256color` |
-| Session cost not displayed at exit | Check that `TOKENPAK_TRACE=true` (default on `claude-code-tui` profile) |
 | Interactive session not auto-detected | Confirm `claude` version ≥ 2.0; earlier versions don't send `X-Claude-Code-Interactive` |
 | Vault injection cluttering system prompt | Reduce top-k: `TOKENPAK_INJECT_TOP_K=2` |
 
@@ -185,7 +184,6 @@ Sessions active: 3
 | tmux profile not auto-detected | Needs ≥2 active sessions; single-session falls back to `claude-code-tui` |
 | Sessions not appearing as separate in dashboard | Each `tmux new-session` must be a fresh shell; re-used shell inherits the same session-id |
 | High memory use under many parallel sessions | Reduce concurrent sessions or inspect cache/session memory; `TOKENPAK_COMPACT_THRESHOLD_TOKENS` does not change Claude Code bodies |
-| Cache shared unintentionally | Expected behavior; set `TOKENPAK_CACHE_SCOPE=session` to isolate |
 
 ---
 
@@ -238,8 +236,6 @@ tokenpak serve --port 8766 &
 ### What you get
 
 - **Cost tracking per SDK call** — model, tokens, USD logged to the dashboard
-- **Provider failover** — if Anthropic's API is unavailable, routes to a fallback provider transparently
-- **Rate limit smoothing** — request queue absorbs burst traffic to avoid 429s
 - **Telemetry** — per-call latency, token counts, and cache hit rates visible at `/dashboard`
 
 !!! note "Vault injection is off for SDK mode"
@@ -394,7 +390,6 @@ $ ANTHROPIC_BASE_URL=http://localhost:8766 claude --print "daily standup summary
 | Profile shows as `claude-code-cli` in cron | Ensure `ANTHROPIC_CUSTOM_HEADERS='{"X-Claude-Code-NonInteractive": "1"}'` is set in the cron environment |
 | Budget limit hit mid-run | Increase `TOKENPAK_BUDGET_DAILY_LIMIT_USD` or check for runaway loops |
 | CI proxy not reachable | Add `sleep 1` after starting proxy; CI runners start services asynchronously |
-| Vault injection in CI injects wrong context | Set `TOKENPAK_VAULT_INJECT=0` to disable vault in CI; re-enable for specific jobs |
 | `tokenpak install --service` not available | The installer is not yet released; use `tokenpak serve &` with a process manager instead |
 
 ---
@@ -405,16 +400,13 @@ These features apply across all six modes.
 
 ### Vault Injection
 
-**Status: shipped**
+**Status: off by default**
 
-TokenPak automatically enriches requests with relevant content from your vault (markdown notes, project docs, code snippets). Defaults: top 5 results, max 4 000 tokens, min relevance score 2.0.
+The proxy can add content from your vault (markdown notes, project docs, code snippets) to requests. This is off by default. The check for secrets and the Spend Guard read a request before this step, so they do not see the added content. Defaults: top 5 results, max 4 000 tokens, min relevance score 2.0.
 
 ```bash
-# Disable for a single call
-TOKENPAK_VAULT_INJECT=0 claude "..."
-
-# Tune depth
-TOKENPAK_INJECT_TOP_K=3 TOKENPAK_INJECT_BUDGET=2000 claude "..."
+# Set these for the proxy, not for the client
+TOKENPAK_VAULT_INJECTION=1 TOKENPAK_INJECT_TOP_K=3 TOKENPAK_INJECT_BUDGET=2000 tokenpak serve
 ```
 
 Vault injection is disabled for the `claude-code-sdk` profile.
@@ -470,7 +462,7 @@ Yes: `TOKENPAK_PROFILE=claude-code-tui claude "..."`. The env var override takes
 Yes. Run `tokenpak serve` as a sidecar and set `ANTHROPIC_BASE_URL=http://tokenpak:8766` in your app container. On the TokenPak container, set `TOKENPAK_BIND_ADDRESS=0.0.0.0`, `TOKENPAK_ALLOWED_HOSTS=tokenpak` and `TOKENPAK_PROXY_AUTH_TOKEN`, and send that token from the app container (see [Proxy authentication](configuration/proxy-auth.md)). Without the name in `TOKENPAK_ALLOWED_HOSTS`, the proxy answers HTTP 403. See [Docker deployment](DOCKER.md) for compose examples.
 
 **Q: Does vault injection affect my privacy?**
-Vault content is injected client-side (in the proxy, before the request leaves your machine) and sent to Anthropic as part of the normal request payload. No vault content is stored by Anthropic beyond the normal request logging policies.
+It is off by default. With `TOKENPAK_VAULT_INJECTION=1`, vault content is injected client-side (in the proxy, before the request leaves your machine) and sent to Anthropic as part of the normal request payload. No vault content is stored by Anthropic beyond the normal request logging policies.
 
 **Q: How do I update TokenPak?**
 `pip install --upgrade tokenpak`. Profile definitions are bundled with the package; restart the proxy after upgrading.
