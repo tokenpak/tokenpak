@@ -124,6 +124,7 @@ from tokenpak.telemetry.footer import render_footer_oneline
 from tokenpak.telemetry.monitoring.request_logger import log_request
 from tokenpak.telemetry.monitoring.request_logger import new_request_id as _new_request_id
 
+from . import _compliance_route
 from .capsule_integration import RequestHook
 from .circuit_breaker import (
     get_circuit_breaker_registry,
@@ -1715,6 +1716,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 f"{_FORWARD_ALLOW_ENV} to allow it.",
             )
             return
+        known_provider = _host_in_domains(_normalize_policy_host(host), _FORWARD_PROVIDER_DOMAINS)
+        if known_provider and self._refuse_compliance_route():
+            return
         self._run_accounted_forward(lambda: self._tunnel(host, port))
 
     def _tunnel(self, host: str, port: int) -> None:
@@ -2462,7 +2466,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _proxy_to(self, target_url: str, method: str) -> None:
-        if self._refuse_disabled_backend():
+        if self._refuse_disabled_backend() or self._refuse_compliance_route():
             return
         ps = self._ps
         with ps.shutdown.track_request(), shared_json.shared():
@@ -2531,6 +2535,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if isinstance(name, str) and name.lower() == "x-tokenpak-backend":
                 return value.strip().lower() if isinstance(value, str) else ""
         return ""
+
+    def _refuse_compliance_route(self) -> bool:
+        """Answer 400 when the request must go through a compliance provider."""
+        message = _compliance_route.refusal(self.headers)
+        if message is None:
+            return False
+        self._send_policy_refusal(400, _compliance_route.ERROR_TYPE, message)
+        return True
 
     def _has_proxy_auth_token(self) -> bool:
         """Return True when this request carries the configured proxy token.
