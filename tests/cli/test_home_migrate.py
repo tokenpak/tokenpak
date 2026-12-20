@@ -25,6 +25,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tokenpak import _paths
 from tokenpak.cli.commands import home_migrate
 from tokenpak.cli.commands.home_cmd import cmd_home_migrate
 from tokenpak.cli.exit_codes import EXIT_BUSY, EXIT_FAILURE
@@ -161,6 +162,19 @@ def test_copy_into_empty_canonical_private_dirs(homes):
     assert (canonical / "config.yaml").read_text() == "a: 1\n"
     assert count(canonical / "companion" / "journal.db", "entries") == 1
     _assert_private_mode(canonical / "companion", 0o700)
+
+
+def test_the_footer_settings_move_but_do_not_make_a_home(homes):
+    """The file alone must not hide a home that still has its data in the old place."""
+    legacy, canonical = homes
+    canonical.mkdir()
+    (canonical / "footer.json").write_text('{"preset": "minimal"}')
+    (legacy / "config.yaml").write_text("mode: hybrid\n")
+    assert _paths.home() == legacy
+    (canonical / "footer.json").unlink()
+    (legacy / "footer.json").write_text('{"preset": "all"}')
+    assert run(apply=True) == 0
+    assert (canonical / "footer.json").read_text() == '{"preset": "all"}'
 
 
 def test_journal_merge_dedupes_by_content_hash_not_id(homes):

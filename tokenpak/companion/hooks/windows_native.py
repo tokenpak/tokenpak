@@ -37,13 +37,14 @@ def handle(payload: dict, action: str) -> int:
     elif action == "status":
         # Shared footer engine: host metrics + local cache clock + optional
         # hook budget snapshot. Zero network, database scan, or jq on redraw.
-        print(
-            _footer.format_footer(
-                payload,
-                client="claude",
-                session_dir=Path(directory) if directory else None,
-            )
+        footer = _footer.format_footer(
+            payload,
+            client="claude",
+            session_dir=Path(directory) if directory else None,
         )
+        # An empty line would still take a row of the terminal.
+        if footer:
+            print(footer)
     else:
         raise ValueError("unknown native hook action")
     return 0
