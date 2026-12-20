@@ -88,7 +88,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -115,6 +115,7 @@ from tokenpak.dashboard.session_filter import (
     FilterParams,
     SessionFilter,
 )
+from tokenpak.platform.process import on_stop_request, read_pid_file
 from tokenpak.proxy.cache_stats import _get_cache_stats_by_window
 from tokenpak.proxy.monitor import Monitor as _DbMonitor
 from tokenpak.sdk.registry import detect_platform
@@ -1065,7 +1066,8 @@ class GracefulShutdown:
 
         Returns True if drained cleanly, False if timed out.
         """
-        return self._all_done.wait(timeout=timeout)
+        # A longer time, such as infinity, gives an OverflowError.
+        return self._all_done.wait(timeout=min(max(0.0, timeout), threading.TIMEOUT_MAX))
 
 
 # ---------------------------------------------------------------------------
@@ -1143,10 +1145,20 @@ class _ThreadedHTTPServer(HTTPServer):
 
     proxy_server: "ProxyServer"  # injected after construction
 
+    # On Windows, the default option lets a second proxy take the same port, and
+    # each request then reaches one of the two. It is needed only on POSIX, for a
+    # quick restart. ``server_bind`` also refuses 127.0.0.1 next to 0.0.0.0.
+    allow_reuse_address = os.name != "nt"
+
     # Connections that wait to be accepted. The default of 5 is full when one
     # session starts several agents at once; the operating system then retries
     # each further connection after 0.5 to 1 second.
     request_queue_size = 128
+
+    def server_bind(self) -> None:
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def _peek_request_head(self, request: socket.socket) -> bytes:
         """Peek the request head without consuming bytes, under explicit bounds.
@@ -6292,6 +6304,10 @@ class ProxyServer:
 
     def start(self, blocking: bool = True) -> None:
         """Start the proxy server."""
+        self._start(blocking)
+
+    def _start(self, blocking: bool, on_listening: Callable[[], None] | None = None) -> None:
+        """Start, and call *on_listening* when the port is ours, before the first request."""
         previous_signal_handlers: dict[int, Any] = {}
 
         def _restore_start_signals() -> None:
@@ -6316,6 +6332,7 @@ class ProxyServer:
                     for signum in (signal.SIGTERM, signal.SIGINT):
                         previous_signal_handlers[signum] = signal.getsignal(signum)
                         signal.signal(signum, self._handle_signal)
+                    on_stop_request(lambda: self._stop_in_background("stop request"))
                 _all_ok, _warnings = run_startup_checks(self.port)
                 if _warnings:
                     report = format_startup_report(_warnings, _all_ok)
@@ -6357,6 +6374,8 @@ class ProxyServer:
             try:
                 if self._memory_guard is not None:
                     self._memory_guard.start()
+                if on_listening is not None:
+                    on_listening()
             except Exception:
                 # An explicitly enabled guard is enforcement, not telemetry.
                 # Roll back even a partially-started custom implementation and
@@ -6462,12 +6481,18 @@ class ProxyServer:
 
     def _handle_signal(self, signum: int, frame: FrameType | None) -> None:
         """Signal handler for SIGTERM/SIGINT — triggers graceful shutdown."""
-        sig_name = "SIGTERM" if signum == signal.SIGTERM else "SIGINT"
-        print(
-            f"\nTokenPak: {sig_name} received — starting graceful shutdown "
-            f"(drain timeout: {self.shutdown_timeout:.0f}s)...",
-            flush=True,
-        )
+        self._stop_in_background("SIGTERM" if signum == signal.SIGTERM else "SIGINT")
+
+    def _stop_in_background(self, reason: str) -> None:
+        try:
+            print(
+                f"\nTokenPak: {reason} received — starting graceful shutdown "
+                f"(drain timeout: {self.shutdown_timeout:.0f}s)...",
+                flush=True,
+            )
+        except (OSError, ValueError):
+            # The program that read our output has ended. The stop goes on.
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")
         # Run stop() in a background thread so the signal handler returns quickly
         if self._signal_stop_thread is not None and self._signal_stop_thread.is_alive():
             return
@@ -7141,10 +7166,10 @@ def main() -> None:
         "aggressive": "everything except protected gets compressed",
     }
 
-    # Write PID file on startup; remove on clean shutdown. Path resolves under
-    # TOKENPAK_HOME (falls back to ~/.tokenpak when unset), so a scoped-home
-    # proxy writes its own pid instead of clobbering the default home.
-    _pid_path = _write_proxy_pid_file()
+    # Path resolves under TOKENPAK_HOME (falls back to ~/.tokenpak when unset),
+    # so a scoped-home proxy writes its own pid instead of clobbering the
+    # default home.
+    _pid_path = _paths.write_under("proxy.pid")
 
     from tokenpak.proxy.config import (
         CUSTOM_PROVIDER_CONFIGURED_COUNT as _custom_configured,
@@ -7198,10 +7223,13 @@ def main() -> None:
         pass
 
     try:
-        ps.start(blocking=True)
+        # The file names the proxy that has the port. A second proxy, which does
+        # not get it, must leave the file of the first one alone.
+        ps._start(blocking=True, on_listening=_write_proxy_pid_file)
     finally:
-        _pid_path.unlink(missing_ok=True)
-        print("[tokenpak] PID file removed — clean exit.", flush=True)
+        if read_pid_file(_pid_path) == os.getpid():
+            _pid_path.unlink(missing_ok=True)
+            print("[tokenpak] PID file removed — clean exit.", flush=True)
 
 
 if __name__ == "__main__":

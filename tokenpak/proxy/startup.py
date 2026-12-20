@@ -59,7 +59,7 @@ def run_startup_checks(port: int) -> Tuple[bool, List[str]]:
         msg = (
             f"Port {port} is already in use ({exc}). "
             f"Another proxy may be running. "
-            f"Kill it with: pkill -f 'tokenpak serve' "
+            f"Stop it with: tokenpak stop, "
             f"or set TOKENPAK_PORT to a different port."
         )
         logger.error("startup: %s", msg)

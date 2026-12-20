@@ -27,7 +27,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -370,8 +369,11 @@ def _proxy_pid_paths() -> list[Path]:
 
 
 def _stop_proxy() -> "tuple[str, str]":
-    """Stop a running proxy via its pid file. Idempotent: no pid / dead pid is
-    a clean no-op, mirroring cmd_stop's termination logic."""
+    """Stop a running proxy via its pid file, and wait until it has ended: its
+    databases can be removed next. Idempotent: no pid / dead pid is a clean
+    no-op, mirroring cmd_stop's termination logic."""
+    from tokenpak.core.runtime import lifecycle
+
     for pid_path in _proxy_pid_paths():
         if not pid_path.exists():
             continue
@@ -382,14 +384,15 @@ def _stop_proxy() -> "tuple[str, str]":
             pid_path.unlink(missing_ok=True)
             return _OUTCOME_DONE, f"removed unreadable pid file ({pid_path})"
         try:
-            os.kill(pid, signal.SIGTERM)
-            pid_path.unlink(missing_ok=True)
-            return _OUTCOME_DONE, f"stopped proxy PID {pid} ({pid_path})"
-        except ProcessLookupError:
-            pid_path.unlink(missing_ok=True)
-            return _OUTCOME_DONE, f"removed stale pid file, proxy not running ({pid_path})"
+            outcome = lifecycle.stop_proxy(pid, pid_path)
         except Exception as exc:
             return _OUTCOME_FAIL, f"could not stop proxy PID {pid}: {exc}"
+        if outcome == "still_running":
+            return _OUTCOME_FAIL, f"proxy PID {pid} has not ended; try `tokenpak stop --force`"
+        pid_path.unlink(missing_ok=True)
+        if outcome == "stopped":
+            return _OUTCOME_DONE, f"stopped proxy PID {pid} ({pid_path})"
+        return _OUTCOME_DONE, f"removed stale pid file, proxy not running ({pid_path})"
     return _OUTCOME_NOOP, "no running proxy"
 
 
@@ -795,16 +798,29 @@ def run_uninstall(
     # ── Execute the plan in order ───────────────────────────────────────────
     # Codex prints its own report; suppress noise under --json so output stays
     # parseable.
+    proxy_runs = False
     for op in ops:
-        if output_json and op.run is _teardown_codex:
+        if proxy_runs and op.phase == "hard":
+            outcome, detail = _OUTCOME_SKIP, "not deleted: the proxy still runs"
+        elif output_json and op.run is _teardown_codex:
             outcome, detail = _silenced(op.run)
         else:
             outcome, detail = op.run()
+        proxy_runs = proxy_runs or (op.run is _stop_proxy and outcome == _OUTCOME_FAIL)
         receipt.record(op, outcome, detail)
 
     # ── Package removal LAST (after all home purging) ───────────────────────
     if run_pip:
-        if yes:
+        if proxy_runs:
+            receipt.lines.append(
+                {
+                    "phase": "package",
+                    "op": "pip uninstall tokenpak",
+                    "outcome": _OUTCOME_SKIP,
+                    "detail": "the proxy still runs; stop it, then run uninstall again",
+                }
+            )
+        elif yes:
             _run_pip_uninstall(receipt)
         else:
             # Interactive secondary confirm specifically for package removal.
