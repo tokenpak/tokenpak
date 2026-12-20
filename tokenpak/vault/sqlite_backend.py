@@ -312,8 +312,8 @@ class SQLiteRetrievalBackend:
     def _rebuild_incremental(self, index_path: Path, mtime: float) -> None:
         """Load index.json, diff against DB, upsert changed blocks, prune deleted."""
         try:
-            data = json.loads(index_path.read_text())
-        except (json.JSONDecodeError, OSError) as e:
+            data = json.loads(index_path.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as e:
             print(f"  ⚠️ SQLite backend: index read error: {e}")
             return
 
@@ -379,13 +379,14 @@ class SQLiteRetrievalBackend:
                         continue
                     try:
                         content = (
-                            content_file.read_text(errors="replace")
+                            content_file.read_text(encoding="utf-8", errors="replace")
                             if content_file.exists()
                             else ""
                         )
                     except OSError:
                         content = ""
 
+                    source = bdata.get("source_path")
                     terms = _bm25_tokenize(content)
                     tf: Dict[str, int] = {}
                     for t in terms:
@@ -397,7 +398,7 @@ class SQLiteRetrievalBackend:
                            VALUES (?, ?, ?, ?, ?, ?, ?)""",
                         (
                             bid,
-                            bdata.get("source_path", bid),
+                            source if isinstance(source, str) else bid,
                             bdata.get("risk_class", "narrative"),
                             int(bool(bdata.get("must_keep", False))),
                             bdata.get("raw_tokens", 0),
@@ -525,7 +526,7 @@ class SQLiteRetrievalBackend:
             ((bid, score) for bid, score in block_scores.items() if score >= min_score),
             key=lambda x: (
                 -x[1],
-                block_source.get(x[0], ""),
+                str(block_source.get(x[0], "")),
                 x[0],
             ),
         )[:top_k]
@@ -558,6 +559,18 @@ class SQLiteRetrievalBackend:
     # ------------------------------------------------------------------
     # Compatibility — blocks dict (used by debug endpoints / metrics)
     # ------------------------------------------------------------------
+
+    def _entries(self) -> Dict[str, Dict[str, object]]:
+        """All blocks without their text, which can be much larger than the rest."""
+        keys = ("block_id", "source_path", "risk_class", "must_keep", "raw_tokens")
+        if not self.db_path.exists():
+            return {}
+        try:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(f"SELECT {', '.join(keys)} FROM blocks").fetchall()
+        except sqlite3.Error:
+            return {}
+        return {str(row[0]): {**dict(zip(keys, row)), "must_keep": bool(row[3])} for row in rows}
 
     @property
     def blocks(self) -> Dict[str, VaultBlock]:
