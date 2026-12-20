@@ -28,6 +28,13 @@ def _ask(proxy):
     )
 
 
+def _assert_the_limit_refuses(proxy):
+    answer = _ask(proxy)
+    # Not only 402: an error of the guard itself has this status too.
+    assert (answer.status, b"per_fleet_tokens_total" in answer.body) == (402, True), answer.body
+    assert proxy.received == []
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     for name in ("HOME", "USERPROFILE"):
@@ -72,13 +79,17 @@ def test_the_limit_stays(recording_proxy, home, monkeypatch, named, store, later
     switch = f"reservations_enabled: {store}, " if store in ("true", "false") else ""
     path.write_text(f"spend_guard: {{{switch}{LIMIT}, audit_db_path: {audit}}}\n")
     config_loader.load_config()  # The proxy reads the file at its start.
-    assert _ask(recording_proxy).status == 402
+    _assert_the_limit_refuses(recording_proxy)
     if later is None:
         path.unlink()
     else:
         path.write_text(later)
-    assert _ask(recording_proxy).status == 402
-    assert recording_proxy.received == []
+    if later is None and named:
+        # The guard can also refuse because the named file is missing.
+        assert _ask(recording_proxy).status == 402
+        assert recording_proxy.received == []
+    else:
+        _assert_the_limit_refuses(recording_proxy)
 
 
 def test_a_file_that_is_right_again_works(recording_proxy, home):
@@ -102,8 +113,7 @@ def test_the_limit_stays_when_another_file_takes_over(recording_proxy, home, whe
     other.parent.mkdir(exist_ok=True)
     other.write_text('{"spend_guard": {"warn_tokens": 5}, "port": 1}')
     path.write_text("")
-    assert _ask(recording_proxy).status == 402
-    assert recording_proxy.received == []
+    _assert_the_limit_refuses(recording_proxy)
 
 
 @pytest.mark.parametrize("nested", [True, False])
@@ -131,5 +141,4 @@ def test_the_limit_of_an_older_file_stays(recording_proxy, home, monkeypatch, te
     else:
         monkeypatch.setenv("TOKENPAK_CONFIG", str(home / "missing.yaml"))
     config_loader.load_config()
-    assert _ask(recording_proxy).status == 402
-    assert recording_proxy.received == []
+    _assert_the_limit_refuses(recording_proxy)

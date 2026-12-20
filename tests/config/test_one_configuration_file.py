@@ -197,6 +197,55 @@ def test_a_reader_of_the_file_does_not_stop_a_write(home):
     assert path.read_text() == "a: 2\n"
 
 
+@pytest.mark.parametrize(
+    "command",
+    [("debug", "on"), ("config", "init", "--force"), ("setup", "--profile", "minimal", "--yes")],
+)
+def test_a_file_that_cannot_be_replaced_gives_a_message(home, monkeypatch, capsys, command):
+    path = _put(home / "config.yaml", "a: &x {b: 1}  # mine\nc: *x\n")
+
+    def refuse(*_):
+        raise PermissionError("another program uses it")
+
+    monkeypatch.setattr(loader.os, "replace", refuse)
+    monkeypatch.setattr(loader.time, "sleep", lambda _: None)
+    assert _run(monkeypatch, *command) == 1
+    assert f"{path.name} cannot be replaced" in capsys.readouterr().err
+    assert _names(home) == ["config.yaml"] and "# mine" in path.read_text()
+
+
+def test_migrate_is_complete_when_the_older_file_cannot_move(home, monkeypatch, capsys):
+    _put(home / "config.json", '{"mode": "safe"}')
+    path = _put(home / "config.yaml", "port: 1\n")
+    replace = os.replace
+
+    def only_yaml(old, new):
+        if "json" in str(old):
+            raise PermissionError("another program uses it")
+        replace(old, new)
+
+    monkeypatch.setattr(os, "replace", only_yaml)
+    assert _run(monkeypatch, "config", "migrate") == 0
+    assert "config.json stays" in capsys.readouterr().out
+    assert yaml.safe_load(path.read_text()) == {"port": 1, "mode": "safe"}
+
+
+@pytest.mark.parametrize(
+    ("variable", "key", "value"),
+    [
+        ("TOKENPAK_PORT", "port", "19311"),
+        ("TOKENPAK_SPEND_GUARD_BLOCK_COST_USD", "tip_spend_guard.block_cost_usd", "4"),
+    ],
+)
+def test_set_tells_when_a_variable_wins(home, monkeypatch, capsys, variable, key, value):
+    monkeypatch.delenv(variable, raising=False)
+    assert _run(monkeypatch, "config", "set", key, value) == 0
+    assert "wins" not in capsys.readouterr().err
+    monkeypatch.setenv(variable, "19312")
+    assert _run(monkeypatch, "config", "set", key, value) == 0
+    assert f"{key} = 19312" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("command", [("debug", "on"), ("config", "init", "--force")])
 def test_a_command_is_complete_when_the_older_file_cannot_move(home, monkeypatch, command):
     _put(home / "config.json", '{"port": 19310}')
@@ -558,6 +607,8 @@ def test_config_set(home, monkeypatch, capsys, key, raw, value):
         ("spend_guard.block_cost_usd", "$10", 1, "a number"),
         ("spend_guard.block_cost_usd", "1,000", 1, "a number"),
         ("spend_guard.block_cost_usd", "-1", 1, "0 or more"),
+        pytest.param("spend_guard.block_cost_usd", "9" * 400, 1, "a number", id="long number"),
+        pytest.param("port", "9" * 5000, 1, "a whole number", id="longer number"),
         ("spend_guard.default_dollar_cap", "inf", 1, "a number"),
         ("spend_guard.reservations_enabled", "treu", 1, "true or false"),
         ("spend_guard.rolling_caps_per_fleet_max_tokens_total", "1e6", 1, "a whole number"),
@@ -712,6 +763,15 @@ def test_the_limits_of_an_older_file_stay(home, monkeypatch, alias):
         guard_config()
 
 
+def test_comments_in_a_list_that_changes_stay_in_a_copy(home, capsys):
+    text = "# top\nplugins:\n  enabled:\n    - a.B  # why\n    - c.D\n"
+    path = _put(home / "config.yaml", text)
+    loader.save_setting("plugins.enabled", ["c.D"])
+    assert path.read_text() == "# top\nplugins:\n  enabled:\n    [c.D]\n"
+    assert (home / "config.yaml.bak").read_text() == text
+    assert "config.yaml.bak" in capsys.readouterr().err
+
+
 NAME = "per_fleet_max_tokens_total"
 FLAT, NESTED = f"rolling_caps_{NAME}", "rolling_caps.per_fleet.max_tokens_total"
 
@@ -739,6 +799,45 @@ def test_a_limit_that_set_writes_is_in_effect(home, monkeypatch, older, newer, k
         monkeypatch.setattr(loader, "_config", None)
         assert getattr(guard_config(), FLAT) == value
         assert getattr(_effective_config(), FLAT) == value
+
+
+def test_set_refuses_a_limit_that_does_not_fit_to_the_older_file(home, monkeypatch, capsys):
+    """Both files are in effect, and the guard refuses all requests for a wrong pair."""
+    _put(home / "config.json", '{"spend_guard": {"default_context_window_percent": 95}}')
+    path = _put(home / "config.yaml", "port: 1\n")
+    key = "spend_guard.hard_stop_context_window_percent"
+    assert _run(monkeypatch, "config", "set", key, "90") == 1
+    assert "Not changed" in capsys.readouterr().err
+    assert path.read_text() == "port: 1\n"
+    assert _run(monkeypatch, "config", "set", key, "96") == 0
+
+
+@pytest.mark.parametrize(
+    "newer", [f"spend_guard: {{{FLAT}: 5}}", f"tip_spend_guard: {{{FLAT}: 5}}"]
+)
+def test_migrate_does_not_change_a_limit_in_effect(home, monkeypatch, newer):
+    older = {"rolling_caps": {"per_fleet": {"max_tokens_total": 900000}}, "warn_tokens": 7}
+    _put(home / "config.json", json.dumps({"tip_spend_guard": older}))
+    path = _put(home / "config.yaml", f"{newer}\n")
+    before = asdict(guard_config())
+    assert before[FLAT] == 5 and before["warn_tokens"] == 7
+    assert _run(monkeypatch, "config", "migrate") == 0
+    monkeypatch.setattr(loader, "_config", None)
+    assert asdict(guard_config()) == before
+    assert _names(home) == ["config.json.migrated", "config.yaml"]
+    assert yaml.safe_load(path.read_text())["spend_guard"]["warn_tokens"] == 7
+
+
+def test_migrate_keeps_all_settings_of_names_with_dots(home, monkeypatch):
+    old = {"a": {"b": {"c": 1}}, "a.b.d": 2, "x": 1, "x.y": 3}
+    _put(home / "config.json", json.dumps(old))
+    path = _put(home / "config.yaml", "port: 1\n")
+    assert _run(monkeypatch, "config", "migrate") == 0
+    assert yaml.safe_load(path.read_text()) == {
+        "port": 1,
+        "a": {"b": {"c": 1, "d": 2}},
+        "x": {"y": 3},
+    }
 
 
 def test_migrate_adds_only_what_is_missing(home, monkeypatch, capsys):

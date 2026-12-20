@@ -459,7 +459,7 @@ def _write(path: Path, text: str, unchanged: Callable[[], bool] = lambda: True) 
             except PermissionError:
                 # On Windows, while another program reads the file.
                 if os.name != "nt" or not attempt:
-                    raise
+                    raise ConfigFileError(f"{target} cannot be replaced.") from None
                 time.sleep(0.02)
     finally:
         Path(name).unlink(missing_ok=True)
@@ -486,6 +486,17 @@ def _put_away(move: Callable[[], object]) -> bool:
     return True
 
 
+@contextmanager
+def _removed_on_error(copies: Sequence[Path]) -> Iterator[None]:
+    """A write that fails leaves no copy: the file itself is still there."""
+    try:
+        yield
+    except BaseException:
+        for copy in copies:
+            copy.unlink(missing_ok=True)
+        raise
+
+
 def _keep(path: Path) -> Path:
     """Copy the file to a new name beside it."""
     from tokenpak import _paths
@@ -508,10 +519,13 @@ def replace_file(text: str) -> tuple[Path, Path | None]:
 def _replace_file(text: str) -> tuple[Path, Path | None]:
     old, path = config_read_path(), edit_path()
     copy: Path | None = None
+    copies: list[Path] = []
     for file in dict.fromkeys((path, old)):
         if file.exists() and may_write(file):
             copy = _keep(file)
-    _write(path, text)
+            copies.append(copy)
+    with _removed_on_error(copies):
+        _write(path, text)
     if old != path and old.exists() and may_write(old):
         _put_away(old.unlink)
     return path, copy
@@ -653,22 +667,25 @@ def _save_settings(
             kept = _yaml.safe_load(new) == data
         except _yaml.YAMLError:
             kept = False
-        lost = lost or not kept
+        lost = lost or not kept or new.count("#") < text.count("#")
         text = new if kept else _dump(data)
     if check is not None:
         check(data)
     copy = None
     if path.exists() and may_write(path) and (path != old or (lost and comments)):
         copy = _keep(path)
-    if not _write(path, text, lambda: content() == raw):
-        if copy is not None:
+    copies = [copy] if copy is not None else []
+    with _removed_on_error(copies):
+        written = _write(path, text, lambda: content() == raw)
+    if not written:
+        for copy in copies:
             copy.unlink()
         return None
     if old != path and old.exists() and may_write(old):
         moved = kept_name(old, "migrated")
         copy = moved if _put_away(lambda: os.replace(old, moved)) else old
     if lost and comments:
-        print(f"tokenpak: the comments of {old} are only in {copy} now", file=sys.stderr)
+        print(f"tokenpak: comments of {old} are only in {copy or old} now", file=sys.stderr)
     return path
 
 

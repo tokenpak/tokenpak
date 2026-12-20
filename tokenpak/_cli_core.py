@@ -7202,8 +7202,11 @@ def cmd_config_migrate(args: CommandArgs) -> int:
     """
     from tokenpak.cli.exit_codes import EXIT_CORRUPT_STATE, EXIT_OK
     from tokenpak.core.config_loader import (
+        GUARD_SECTIONS,
+        ConfigDict,
         config_read_path,
         edit_path,
+        guard_settings,
         kept_name,
         may_write,
         read_file,
@@ -7236,17 +7239,20 @@ def cmd_config_migrate(args: CommandArgs) -> int:
     # Two settings had another place in config.json.
     if isinstance(old.get("plugins"), list):
         old = {**old, "plugins": {"enabled": old["plugins"]}}
+
+    def joined(new: object, known: object) -> object:
+        if not isinstance(new, dict) or not isinstance(known, dict):
+            return new
+        return {**known, **{name: joined(new[name], known.get(name)) for name in new}}
+
     old = dict(old)
     for name in [name for name in old if "." in name]:
         # One name, `a.b`, in config.json. The later value wins there.
         value: object = old.pop(name)
-        for part in reversed(name.split(".")[1:]):
+        head, *inner_names = name.split(".")
+        for part in reversed(inner_names):
             value = {part: value}
-        head = name.split(".")[0]
-        section = old.get(head)
-        old[head] = (
-            {**section, **value} if isinstance(section, dict) and isinstance(value, dict) else value
-        )
+        old[head] = joined(value, old.get(head))
     if "request_validation" in old:
         mode = old.pop("request_validation")
         section = old.get("validation", {})
@@ -7263,7 +7269,16 @@ def cmd_config_migrate(args: CommandArgs) -> int:
             elif isinstance(inner, dict) and isinstance(value, dict):
                 yield from missing(value, inner, (*at, key))
 
-    changes = list(missing(old, present))
+    limits: ConfigDict = {}
+    if present:
+        # One limit has more than one spelling: what config.yaml has must win.
+        limits, known_limits = guard_settings(old), guard_settings(present)
+        limits = {k: v for k, v in limits.items() if known_limits.get(k) is None is not v}
+        old = {name: old[name] for name in old if name not in GUARD_SECTIONS}
+    changes = [
+        *missing(old, present),
+        *missing({GUARD_SECTIONS[0]: limits}, {GUARD_SECTIONS[0]: {}}),
+    ]
     if changes:
         print("Settings to add to config.yaml:")
         # Names only: a value can be a secret.
@@ -7281,12 +7296,19 @@ def cmd_config_migrate(args: CommandArgs) -> int:
         if changes or active == json_path:
             save_settings(changes)
             print(_display_text(f"✓ {target.name} updated"))
-        if json_path.exists() and may_write(json_path):
-            os.replace(json_path, backup)
     except (OSError, ValueError) as exc:
         print(_display_text(f"✗ Could not write the configuration: {exc}"))
         return EXIT_CORRUPT_STATE
-    if not json_path.exists():
+    if json_path.exists() and may_write(json_path):
+        try:
+            os.replace(json_path, backup)
+        except OSError:
+            pass  # The message below tells it.
+    if json_path.exists():
+        print(
+            _display_text(f"⚠ {json_path} stays. Another program uses it, or you cannot move it.")
+        )
+    else:
         print(_display_text(f"✓ {json_path.name} → {backup.name} (backup kept)"))
     print()
     print("✓ Migration complete. Run 'tokenpak config show' to verify.")
@@ -7614,7 +7636,15 @@ def main() -> None:
 
     # Also for the menu, the help texts and the errors before a command runs.
     with console_output(machine=False):
-        _main()
+        try:
+            _main()
+        except ValueError as exc:
+            from tokenpak.core.config_loader import ConfigFileError
+
+            if not isinstance(exc, ConfigFileError):
+                raise
+            print(_display_text(f"✖ {exc}"), file=sys.stderr)
+            sys.exit(1)
 
 
 def _main() -> None:
