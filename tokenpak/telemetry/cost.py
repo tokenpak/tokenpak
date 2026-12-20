@@ -37,9 +37,9 @@ from math import isfinite, isnan
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, cast
 
-from tokenpak.models import PricingContext, RateBand
+from tokenpak.models import PricingContext, RateBand, _cache_pricing
 from tokenpak.models._pricing import _long_prompt_band, select_rate_band
-from tokenpak.models._registry import _catalog_aliases
+from tokenpak.models._registry import _catalog_aliases, _catalog_bands
 
 logger = logging.getLogger(__name__)
 
@@ -355,6 +355,19 @@ class Pricing:
             self.input_rate if self.cache_write_rate is None else self.cache_write_rate
         ) / 1_000.0
 
+    def _one_hour_write_per_token(self, context: PricingContext) -> float:
+        rates = _cache_pricing.request_rates(
+            self.rate_bands,
+            context,
+            provider=self.provider,
+            input_rate=self.input_rate,
+            output_rate=self.output_rate,
+            read_rate=self.cache_read_rate,
+            write_rate=self.cache_write_rate,
+            unit=1_000.0,
+        )
+        return rates.write_1h / 1_000.0
+
 
 # ---------------------------------------------------------------------------
 # Cost Engine
@@ -618,7 +631,7 @@ class CostEngine:
         catalog_model = _BUNDLED_MODELS.get(str(seed["model"]), {})
         read = catalog_model.get("cache_read")
         write = catalog_model.get("cache_write")
-        bands = catalog_model.get("pricing_bands", [])
+        bands = _catalog_bands(str(seed["model"]), catalog_model.get("pricing_bands", []))
         return {
             "version": version,
             "effective_date": effective_date,
@@ -641,7 +654,7 @@ class CostEngine:
             if write is None
             else cls._normalize_rate_to_per_1k(float(write), SEED_PRICING_UNIT_BASIS),
             "rate_bands_json": json.dumps(
-                [RateBand.from_mapping(raw).to_mapping() for raw in bands],
+                [band.to_mapping() for band in bands],
                 sort_keys=True,
                 separators=(",", ":"),
                 allow_nan=False,
@@ -1183,6 +1196,7 @@ class CostEngine:
         cache_read_tokens: int = 0,
         *,
         cache_write_tokens: int = 0,
+        cache_write_1h_tokens: int = 0,
         context: PricingContext | None = None,
     ) -> CostResult:
         """
@@ -1196,6 +1210,8 @@ class CostEngine:
             event_ts: Event ISO timestamp for pricing version resolution.
             cache_read_tokens: Cache-read subset of final_input_tokens.
             cache_write_tokens: Cache-write subset of final_input_tokens.
+            cache_write_1h_tokens: Subset of cache_write_tokens that the provider
+                keeps for one hour. It costs more.
             context: Workload modalities and tier; input_tokens, if given, must
                 equal final_input_tokens. Baseline pricing uses raw_input_tokens.
 
@@ -1211,6 +1227,7 @@ class CostEngine:
             pricing,
             cache_read_tokens=cache_read_tokens,
             cache_write_tokens=cache_write_tokens,
+            cache_write_1h_tokens=cache_write_1h_tokens,
             context=context,
         )
 
@@ -1224,6 +1241,7 @@ class CostEngine:
         *,
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
+        cache_write_1h_tokens: int = 0,
         context: PricingContext | None = None,
     ) -> CostResult:
         # Preserve historical negative-token clamping. Both prices come from
@@ -1238,7 +1256,13 @@ class CostEngine:
         actual_pricing = pricing.for_context(replace(context, input_tokens=final))
         baseline_cost = calculate_baseline(raw, out, baseline_pricing)
         actual_cost = calculate_actual(
-            final, out, actual_pricing, cache_read_tokens, cache_write_tokens=cache_write_tokens
+            final,
+            out,
+            actual_pricing,
+            cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            cache_write_1h_tokens=cache_write_1h_tokens,
+            context=context,
         )
 
         # Savings (never negative — rounding artifacts clamped)
@@ -1508,16 +1532,25 @@ def calculate_actual(
     cache_read_tokens: int = 0,
     *,
     cache_write_tokens: int = 0,
+    cache_write_1h_tokens: int = 0,
+    context: PricingContext | None = None,
 ) -> float:
-    """Price disjoint uncached, read and write subsets of total final input."""
+    """Price disjoint uncached, read and write subsets of total final input.
+
+    *cache_write_1h_tokens* is the part of the writes with a lifetime of one hour.
+    Their price is the one for *context*, if a rate band has one.
+    """
     final = max(0, final_input_tokens)
     read = min(final, max(0, cache_read_tokens))
     write = min(final - read, max(0, cache_write_tokens))
+    long_write = min(write, max(0, cache_write_1h_tokens))
+    context = replace(context or PricingContext(), input_tokens=final)
     return max(
         0.0,
         (final - read - write) * pricing.input_per_token
         + read * pricing.cache_read_per_token
-        + write * pricing.cache_write_per_token
+        + (write - long_write) * pricing.cache_write_per_token
+        + long_write * pricing._one_hour_write_per_token(context)
         + max(0, output_tokens) * pricing.output_per_token,
     )
 

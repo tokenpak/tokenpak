@@ -58,6 +58,21 @@ def _catalog_aliases(value: object) -> list[str] | None:
     return [alias for alias in value if type(alias) is str and alias]
 
 
+def _catalog_bands(model_id: str, value: object) -> tuple[RateBand, ...]:
+    """Return the price bands of a catalog row, or none of them when one is not valid.
+
+    A band that cannot be read can be the one that applies, so another band of the
+    row must not take its place in a quote. The scalar rates of the row stay.
+    """
+    try:
+        if not isinstance(value, list):
+            raise ValueError("pricing_bands is not a list")
+        return tuple(RateBand.from_mapping(band) for band in value)
+    except ValueError as exc:
+        log.warning("Model %s: invalid price band, so it has none: %s", model_id, exc)
+        return ()
+
+
 def _is_catalog_rate(value: object) -> bool:
     """Return whether *value* is a finite, non-negative USD-per-1M rate."""
     # Compare before any float conversion, so 10**400 and NaN are refused too.
@@ -268,9 +283,7 @@ class ModelRegistry:
                 aliases=aliases,
                 source="seed",
                 max_input_tokens=self._lookup_context_window(model_id.lower()),
-                rate_bands=tuple(
-                    RateBand.from_mapping(band) for band in data.get("pricing_bands", [])
-                ),
+                rate_bands=_catalog_bands(model_id, data.get("pricing_bands", [])),
                 retired_on=retired_on,
                 price_status="official" if raw_price_status is None else raw_price_status,
                 _has_explicit_rates="input" in data and "output" in data,
