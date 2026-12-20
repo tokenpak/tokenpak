@@ -8,7 +8,7 @@ violations immediately**; these known edges burn down over time.
 - **Source commit (edge inventory):** `26fa65007b47bcf77fd9bca342f4f3ab0922bd36`
   (github-staging/main at ruling time; applies to every row unless noted)
 - **Policy:** declared-debt ratchet; known edges are explicit, never silent.
-- **Baseline row count:** **83**. **Current row count:** **60**.
+- **Baseline row count:** **83**. **Current row count:** **59**.
   This ledger is **monotonically shrinking**:
   rows may only be removed (with the matching `.importlinter` entry, in the same
   PR that removes the physical import). Adding a row requires an explicit
@@ -78,7 +78,7 @@ helper(s) into a Level ≤3 module is a one-file fix. Closing tracker:
 |---|---|---|---|---|---|
 | IMP-012 | `tokenpak.orchestration.commands -> tokenpak._cli_core` | monolith-coupling | ⬜ pending | BURN-A4-G2 | 26fa650 |
 
-## Group 3 — proxy hosts entrypoint surfaces (19 edges)
+## Group 3 — proxy hosts entrypoint surfaces (18 edges)
 
 Rationale: `proxy/` imports `cli`/`sdk`/`companion`/`dashboard`/`alerts` to
 mount their routes and helpers. The intended dependency direction is the reverse —
@@ -89,7 +89,6 @@ the entrypoint-hosting debt group. Closing tracker: `BURN-A4-G3`.
 | ID | Edge | Class | Release waiver | Tracker | Src |
 |---|---|---|---|---|---|
 | IMP-013 | `tokenpak.proxy.server -> tokenpak.sdk.registry` | entrypoint-in-lower-tier | ⬜ pending | BURN-A4-G3 | 26fa650 |
-| IMP-014 | `tokenpak.proxy.server -> tokenpak.sdk.openclaw` | entrypoint-in-lower-tier | ⬜ pending | BURN-A4-G3 | 26fa650 |
 | IMP-015 | `tokenpak.proxy.server -> tokenpak.cli.goals` | entrypoint-in-lower-tier | ⬜ pending | BURN-A4-G3 | 26fa650 |
 | IMP-016 | `tokenpak.proxy.app_endpoints -> tokenpak.cli.commands.optimize_prompt` | entrypoint-in-lower-tier | ⬜ pending | BURN-A4-G3 | 26fa650 |
 | IMP-017 | `tokenpak.proxy.cache_invalidation_alerts -> tokenpak.alerts.channels` | entrypoint-in-lower-tier | ⬜ pending | BURN-A4-G3 | 26fa650 |

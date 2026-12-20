@@ -41,7 +41,6 @@ ignore_imports =
     tokenpak.orchestration.commands -> tokenpak._cli_core
     ; Group 3 — proxy hosts entrypoint surfaces (IMP-013..IMP-031)
     tokenpak.proxy.server -> tokenpak.sdk.registry
-    tokenpak.proxy.server -> tokenpak.sdk.openclaw
     tokenpak.proxy.server -> tokenpak.cli.goals
     tokenpak.proxy.app_endpoints -> tokenpak.cli.commands.optimize_prompt
     tokenpak.proxy.cache_invalidation_alerts -> tokenpak.alerts.channels
@@ -121,7 +120,6 @@ ignore_imports =
     tokenpak.proxy.server -> tokenpak.cli.goals
     tokenpak.proxy.app_endpoints -> tokenpak.cli.commands.optimize_prompt
     tokenpak.proxy.server -> tokenpak.sdk.registry
-    tokenpak.proxy.server -> tokenpak.sdk.openclaw
     tokenpak.proxy.server -> tokenpak.dashboard.export_api
     tokenpak.proxy.server -> tokenpak.dashboard.session_filter
     tokenpak.proxy.server -> tokenpak.dashboard

@@ -76,7 +76,6 @@ __all__ = (
 import asyncio
 import functools
 import gzip
-import hmac
 import io
 import json
 import logging
@@ -171,7 +170,7 @@ from .passthrough import (
 )
 from .prompt_builder import apply_stable_cache_control, is_anthropic_messages_url
 from .proxy_auth import (
-    PROXY_AUTH_ENV_VAR as _PROXY_AUTH_ENV_VAR,
+    _is_proxy_credential,
 )
 from .proxy_auth import (
     _is_proxy_credential,
@@ -598,8 +597,6 @@ _FORWARD_ALLOW_ENV = "TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS"
 # Comma- or space-separated extra names accepted in the Host header of a
 # request to a local endpoint, such as a DNS name that reaches this proxy.
 _HOST_ALLOW_ENV = "TOKENPAK_ALLOWED_HOSTS"
-# Opt-in flag for the deprecated ``X-TokenPak-Backend: claude-code`` route.
-_CLAUDE_CODE_BACKEND_ENV = "TOKENPAK_CLAUDE_CODE_BACKEND"
 # Codex OAuth credentials are only ever sent over HTTPS to these hosts and
 # their subdomains.
 _CODEX_CREDENTIAL_DOMAINS = ("chatgpt.com", "openai.com")
@@ -2443,7 +2440,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _proxy_to(self, target_url: str, method: str) -> None:
-        if self._refuse_disabled_backend() or self._refuse_compliance_route():
+        if self._refuse_removed_backend() or self._refuse_compliance_route():
             return
         ps = self._ps
         with ps.shutdown.track_request(), shared_json.shared():
@@ -2521,58 +2518,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self._send_policy_refusal(400, _compliance_route.ERROR_TYPE, message)
         return True
 
-    def _has_proxy_auth_token(self) -> bool:
-        """Return True when this request carries the configured proxy token.
+    def _refuse_removed_backend(self) -> bool:
+        """Answer 410 for ``X-TokenPak-Backend: claude-code``.
 
-        Compares ``Authorization: Bearer <token>`` with
-        ``TOKENPAK_PROXY_AUTH_TOKEN`` on every request, as
-        ``check_proxy_auth`` does for remote clients. Loopback clients skip
-        that check, and a keep-alive connection keeps the result of an
-        earlier request, so neither is trusted here. No configured token
-        means no request is authenticated.
-        """
-        expected = os.environ.get(_PROXY_AUTH_ENV_VAR, "").strip()
-        headers = self.headers
-        if not expected or headers is None:
-            return False
-        for name, value in headers.items():
-            if not (isinstance(name, str) and name.lower() == "authorization"):
-                continue
-            if not isinstance(value, str):
-                return False
-            parts = value.strip().split(None, 1)
-            if len(parts) != 2 or parts[0].lower() != "bearer":
-                return False
-            try:
-                supplied = parts[1].strip().encode("utf-8")
-                return hmac.compare_digest(supplied, expected.encode("utf-8"))
-            except UnicodeEncodeError:
-                return False
-        return False
-
-    def _refuse_disabled_backend(self) -> bool:
-        """Answer 410 for ``X-TokenPak-Backend: claude-code`` unless enabled.
-
-        The Claude Code CLI backend runs a local ``claude`` process for the
-        request. It is off by default and is removed in 1.37.0 (TPK-003). It
-        runs only when ``TOKENPAK_CLAUDE_CODE_BACKEND=1`` is set and the
-        request passed proxy auth with a token; otherwise the request gets
-        HTTP 410 and no process starts. Returns True when it refused.
+        Up to 1.36.1 this header could start a local ``claude`` program. The
+        answer says why a client that still sends it gets no model.
         """
         if self._requested_backend() != "claude-code":
-            return False
-        enabled = os.environ.get(_CLAUDE_CODE_BACKEND_ENV, "").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-            "on",
-        )
-        if enabled and self._has_proxy_auth_token():
             return False
         self._send_policy_refusal(
             410,
             "backend_gone",
-            "The claude-code backend is disabled and will be removed in 1.37.0. "
+            "TokenPak 1.37.0 removed the claude-code backend. "
             "Send the request without X-TokenPak-Backend.",
         )
         return True
@@ -2738,21 +2695,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 request_id=str(uuid.uuid4())[:8],
                 timestamp=datetime.now().strftime("%H:%M:%S"),
             )
-
-        # ── Claude Code backend delegation ─────────────────────────────
-        # X-TokenPak-Backend: claude-code → route through Claude Code CLI
-        # instead of forwarding to Anthropic API. This uses subscription
-        # billing (OAuth) instead of API keys.
-        # The route is off by default (TPK-003); ``_refuse_disabled_backend``
-        # has already answered 410 unless the operator opted in and the
-        # request carried valid proxy auth.
-        _backend_header = self._requested_backend()
-        if _backend_header == "claude-code" and body:
-            self._guard_accounting.before_send()
-            ps.local_work.stop(self)
-            shared_json.forget()  # The answer can take minutes.
-            self._handle_claude_code_backend(body)
-            return
 
         # Route classification and policy lookup
         _route = _classify_route(self.path, self.headers)
@@ -5261,197 +5203,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.send_header("X-TokenPak-Session-Selection", selection_note)
         self.end_headers()
         self.wfile.write(response_body)
-
-    def _handle_claude_code_backend(self, body: bytes) -> None:
-        """Route request through Claude Code CLI (subscription billing).
-
-        Triggered by X-TokenPak-Backend: claude-code header from OpenClaw.
-        Returns SSE-formatted response when request has stream:true (which
-        OpenClaw always sends), or plain JSON otherwise.
-        """
-        import logging as _logging
-
-        _log = _logging.getLogger(__name__)
-        try:
-            from tokenpak.sdk.openclaw import execute_via_claude_code
-
-            body_data = json.loads(body)
-            is_streaming = body_data.get("stream", False)
-
-            oc_session = ""
-            for _sk, _sv in self.headers.items():
-                if _sk.lower() == "x-openclaw-session":
-                    oc_session = _sv.strip()
-                    break
-            if not oc_session:
-                oc_session = f"oc_{hash(str(body_data.get('messages', [])[:1])) & 0xFFFFFFFF:08x}"
-
-            # Resolve agent workspace (OpenClaw default or header override)
-            oc_workspace = ""
-            for _wk, _wv in self.headers.items():
-                if _wk.lower() == "x-openclaw-workspace":
-                    oc_workspace = _wv.strip()
-                    break
-
-            _log.info(
-                "claude-code backend: session=%s model=%s stream=%s workspace=%s",
-                oc_session,
-                body_data.get("model", "?"),
-                is_streaming,
-                oc_workspace or "(default)",
-            )
-
-            result = execute_via_claude_code(
-                openclaw_session=oc_session,
-                messages=body_data.get("messages", []),
-                # Empty when the request carries no model: the CLI backend
-                # then runs with its own configured default, and the
-                # response/receipt reports the model as unknown rather
-                # than a fabricated id.
-                model=body_data.get("model") or "",
-                system=body_data.get("system", ""),
-                max_tokens=body_data.get("max_tokens", 4096),
-                workspace=oc_workspace,
-            )
-
-            if result.get("type") == "error":
-                err_body = json.dumps(result).encode()
-                self.send_response(500)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(err_body)))
-                self.end_headers()
-                self.wfile.write(err_body)
-            elif is_streaming:
-                # OpenClaw expects Anthropic SSE format
-                self._send_claude_code_sse(result)
-            else:
-                self._send_json(result)
-
-            _log.info("claude-code backend: done session=%s", oc_session)
-        except Exception as _cc_err:
-            _log.error("claude-code backend error: %s", _cc_err, exc_info=True)
-            err = json.dumps({"error": {"type": "backend_error", "message": str(_cc_err)}}).encode()
-            try:
-                self.send_response(500)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(err)))
-                self.end_headers()
-                self.wfile.write(err)
-            except Exception:
-                pass
-
-    def _send_claude_code_sse(self, result: Mapping[str, object]) -> None:
-        """Convert a complete Anthropic-format response dict to SSE stream.
-
-        Emits the three events OpenClaw expects:
-          1. message_start — contains the message shell + usage.input_tokens
-          2. content_block_delta — contains the assistant text
-          3. message_delta — contains stop_reason + usage.output_tokens
-        """
-        raw_msg_id = result.get("id", "msg_unknown")
-        msg_id = raw_msg_id if isinstance(raw_msg_id, str) else "msg_unknown"
-        # Never invent a model id — echo whatever the backend reported,
-        # empty if unknown, so downstream logging/cost attribution cannot
-        # key on a fabricated model name.
-        raw_model = result.get("model")
-        model = raw_model if isinstance(raw_model, str) else ""
-        raw_usage = result.get("usage", {})
-        usage = raw_usage if isinstance(raw_usage, dict) else {}
-        raw_content = result.get("content", [])
-        content = raw_content if isinstance(raw_content, list) else []
-        text = ""
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                raw_text = block.get("text", "")
-                text = raw_text if isinstance(raw_text, str) else ""
-                break
-
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.end_headers()
-
-        def _sse(event: str, data: Mapping[str, object]) -> None:
-            line = f"event: {event}\ndata: {_json_output.dumps(data)}\n\n"
-            self.wfile.write(line.encode())
-            self.wfile.flush()
-
-        # 1. message_start
-        _sse(
-            "message_start",
-            {
-                "type": "message_start",
-                "message": {
-                    "id": msg_id,
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [],
-                    "model": model,
-                    "stop_reason": None,
-                    "stop_sequence": None,
-                    "usage": {
-                        "input_tokens": usage.get("input_tokens", 0),
-                        "cache_creation_input_tokens": usage.get("cache_creation_input_tokens", 0),
-                        "cache_read_input_tokens": usage.get("cache_read_input_tokens", 0),
-                        "output_tokens": 0,
-                    },
-                },
-            },
-        )
-
-        # 2. content_block_start
-        _sse(
-            "content_block_start",
-            {
-                "type": "content_block_start",
-                "index": 0,
-                "content_block": {"type": "text", "text": ""},
-            },
-        )
-
-        # 3. content_block_delta — send text in one chunk
-        _sse(
-            "content_block_delta",
-            {
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": {"type": "text_delta", "text": text},
-            },
-        )
-
-        # 4. content_block_stop
-        _sse(
-            "content_block_stop",
-            {
-                "type": "content_block_stop",
-                "index": 0,
-            },
-        )
-
-        # 5. message_delta — stop reason + output tokens
-        _sse(
-            "message_delta",
-            {
-                "type": "message_delta",
-                "delta": {
-                    "stop_reason": result.get("stop_reason", "end_turn"),
-                    "stop_sequence": None,
-                },
-                "usage": {"output_tokens": usage.get("output_tokens", 0)},
-            },
-        )
-
-        # 6. message_stop
-        _sse("message_stop", {"type": "message_stop"})
-
-        # Signal end of stream and close connection
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
-        try:
-            self.wfile.close()
-        except Exception:
-            pass
 
     def _send_json(self, data: object, status: int = 200) -> None:
         body = _json_output.dumps(data, indent=2).encode()
