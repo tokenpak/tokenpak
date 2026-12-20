@@ -147,25 +147,41 @@ def test_single_bytes_do_not_hold_the_connection(proxy):
 # ── A request that only takes long ───────────────────────────────────────────
 
 
-def test_many_bytes_with_short_gaps_do_not_hold_the_connection(proxy):
+class Line:
+    """A connection with a clock of its own. One byte arrives every *gap* seconds."""
+
+    def __init__(self, gap: float) -> None:
+        self.now, self.gap, self.limit = 100.0, gap, None
+
+    def gettimeout(self):
+        return self.limit
+
+    def settimeout(self, seconds):
+        self.limit = seconds
+
+    def recv_into(self, buffer) -> int:
+        wait = min(self.gap, self.limit)
+        self.now += wait
+        if wait < self.gap:
+            raise TimeoutError
+        buffer[:1] = b" "
+        return 1
+
+
+@pytest.mark.parametrize(("gap", "ends"), [(0.004, True), (0.0011, True), (0.0009, False)])
+def test_many_bytes_with_short_gaps_do_not_hold_the_connection(monkeypatch, gap, ends):
     """250 bytes in a second are too few, however short the gaps are."""
-    client = connect(proxy, head(length=1_000_000))
-    start = now = time.perf_counter()
-    with closing(client):
-        client.setblocking(False)
-        while now - start < 10:
-            try:
-                client.send(b" ")
-                client.recv(1)
-                break
-            except BlockingIOError:
-                pass
-            except OSError:
-                break
-            following = now + 0.004
-            while now < following:  # A sleep can take 16 ms on Windows.
-                now = time.perf_counter()
-    assert now - start < 5 * LIMIT
+    line = Line(gap)
+    monkeypatch.setattr(request_body.time, "perf_counter", lambda: line.now)
+    reader = ClientReader(line, LIMIT)
+    try:
+        for _ in range(20_000):
+            reader.readinto(bytearray(10))
+    except ClientStalled:
+        pass
+    assert reader.stalled == ends and line.limit is None
+    if ends:  # Each second uses up what its bytes do not give back.
+        assert line.now - 100 == pytest.approx(LIMIT / (1 - 0.001 / gap), rel=0.05)
 
 
 def test_a_slow_body_gets_through(proxy):
