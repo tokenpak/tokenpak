@@ -135,15 +135,15 @@ telemetry_endpoint: "http://localhost:17888/v1/telemetry/ingest"</pre>
           <span>Web component</span>
           <button class="btn btn-secondary btn-sm" data-copy-target="embed-web">Copy</button>
         </div>
-        <pre class="code-block" id="embed-web"><script src="https://example.com/tokenpak-dashboard.js"></script>
-<tokenpak-dashboard data-source="https://example.com/dashboard"></tokenpak-dashboard></pre>
+        <pre class="code-block" id="embed-web">{% filter forceescape %}<script src="https://example.com/tokenpak-dashboard.js"></script>
+<tokenpak-dashboard data-source="https://example.com/dashboard"></tokenpak-dashboard>{% endfilter %}</pre>
       </div>
       <div class="embed-block">
         <div class="embed-header">
           <span>iframe</span>
           <button class="btn btn-secondary btn-sm" data-copy-target="embed-iframe">Copy</button>
         </div>
-        <pre class="code-block" id="embed-iframe"><iframe src="https://example.com/dashboard?embed=1" width="100%" height="720" frameborder="0"></iframe></pre>
+        <pre class="code-block" id="embed-iframe">{% filter forceescape %}<iframe src="https://example.com/dashboard?embed=1" width="100%" height="720" frameborder="0"></iframe>{% endfilter %}</pre>
       </div>
     </div>
   </div>

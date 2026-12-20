@@ -21,6 +21,7 @@
   // ─── Open / Close ──────────────────────────────────────────────────────────
 
   function openDrawer() {
+    drawer.inert = false;
     drawer.classList.add('open');
     overlay.classList.add('open');
     body.classList.add('drawer-open');
@@ -28,13 +29,15 @@
   }
 
   function closeDrawer() {
+    drawer.inert = true;
     drawer.classList.remove('open');
     overlay.classList.remove('open');
     body.classList.remove('drawer-open');
     // Clear content after transition
     setTimeout(() => {
+      if (drawer.classList.contains('open')) return; // Another trace was opened.
       const body = drawer.querySelector('.drawer-body');
-      if (body && !drawer.classList.contains('open')) {
+      if (body) {
         body.innerHTML = '<p class="drawer-placeholder">Select a trace to inspect</p>';
       }
       const title = drawer.querySelector('.drawer-title');
@@ -50,14 +53,34 @@
   });
 
   // Overlay / close buttons
-  overlay.addEventListener('click', e => { if (e.target === overlay) closeDrawer(); });
+  // The second click of a double click on a row comes to the overlay.
+  overlay.addEventListener('click', e => { if (e.target === overlay && e.detail < 2) closeDrawer(); });
   document.addEventListener('click', e => {
     if (e.target.closest('[data-drawer-close]')) closeDrawer();
+  });
+
+  // ─── Clicks inside the drawer ──────────────────────────────────────────────
+
+  // The trace ID and the other stored text stay in this variable. The browser
+  // would run them as a script in an `onclick` attribute, also when escaped.
+  let shown = null;
+
+  const ACTIONS = {
+    'copy-id':   el => copyText(shown.traceId, el),
+    'copy-json': el => copyText(JSON.stringify(shown.data, null, 2), el),
+    retry:       () => loadTrace(shown.traceId),
+    toggle:      el => toggleSection(el.closest('.collapsible-section')),
+  };
+
+  drawer.addEventListener('click', e => {
+    const el = e.target.closest('[data-drawer-action]');
+    if (el && shown) ACTIONS[el.dataset.drawerAction](el);
   });
 
   // ─── Load trace into drawer ────────────────────────────────────────────────
 
   async function loadTrace(traceId) {
+    const wanted = shown = { traceId, data: null };
     const drawerBody = drawer.querySelector('.drawer-body');
     const drawerTitle = drawer.querySelector('.drawer-title');
     const drawerFooter = drawer.querySelector('.drawer-footer');
@@ -71,8 +94,8 @@
     // Render footer immediately
     if (drawerFooter) {
       drawerFooter.innerHTML = `
-        <button class="btn btn-sm" id="drawer-copy-json" title="Copy full trace JSON">📋 Copy JSON</button>
-        <a class="btn btn-sm" id="drawer-export" href="/v1/exports/trace/${escHtml(traceId)}" download="${escHtml(traceId)}.json">⬇ Export</a>
+        <button class="btn btn-sm" data-drawer-action="copy-json" title="Copy full trace JSON">📋 Copy JSON</button>
+        <a class="btn btn-sm" id="drawer-export" href="/v1/exports/trace/${encodeURIComponent(traceId)}" download="${escHtml(traceId)}.json">⬇ Export</a>
         <button class="btn btn-secondary btn-sm" data-drawer-close>Close</button>
       `;
     }
@@ -84,14 +107,16 @@
       const res = await fetch(`/dashboard/audit/trace/${encodeURIComponent(traceId)}?format=json`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (shown !== wanted) return; // Another trace was opened in the meantime.
+      wanted.data = data;
       if (drawerBody) drawerBody.innerHTML = buildDrawerContent(data, traceId);
-      setupDrawerInteractivity(drawerBody, traceId, data);
     } catch (err) {
+      if (shown !== wanted) return;
       if (drawerBody) drawerBody.innerHTML = `
         <div class="drawer-error">
           <p>Failed to load trace details.</p>
           <p class="drawer-error-detail">${escHtml(String(err))}</p>
-          <button class="btn btn-sm" onclick="TokenPakDrawer.loadTrace('${escHtml(traceId)}')">Retry</button>
+          <button class="btn btn-sm" data-drawer-action="retry">Retry</button>
         </div>`;
     }
   }
@@ -124,7 +149,7 @@
       buildCostBreakdown(usage, cost),
       buildRetryTimeline(event),
       buildSegmentBreakdown(segments),
-      buildRawPayload(data, traceId),
+      buildRawPayload(data),
     ].join('');
   }
 
@@ -137,7 +162,7 @@
       <div class="drawer-section drawer-header-section">
         <div class="drawer-trace-id">
           <code class="trace-id-full" title="${escHtml(traceId)}">${escHtml(traceId.slice(0,32))}${traceId.length > 32 ? '…' : ''}</code>
-          <button class="icon-btn" title="Copy trace ID" onclick="copyText('${escHtml(traceId)}', this)">📋</button>
+          <button class="icon-btn" title="Copy trace ID" data-drawer-action="copy-id">📋</button>
         </div>
         <span class="status-badge" style="color:${statusColor};">${statusIcon} ${escHtml(status)}</span>
       </div>`;
@@ -225,7 +250,7 @@
 
     return `
       <div class="drawer-section collapsible-section" id="section-cost">
-        <div class="drawer-section-title collapsible-trigger" onclick="toggleSection('section-cost')">
+        <div class="drawer-section-title collapsible-trigger" data-drawer-action="toggle">
           Cost Breakdown <span class="collapse-icon">▾</span>
         </div>
         <div class="collapsible-body">
@@ -247,7 +272,7 @@
 
   // 5. Retry Timeline (conditional)
   function buildRetryTimeline(event) {
-    const retryCount = event.retry_count || 0;
+    const retryCount = Math.min(Number(event.retry_count) || 0, 50);
     if (retryCount === 0) return '';
 
     // Build placeholder attempts (real data would come from retry events)
@@ -262,7 +287,7 @@
 
     return `
       <div class="drawer-section collapsible-section" id="section-retry">
-        <div class="drawer-section-title collapsible-trigger" onclick="toggleSection('section-retry')">
+        <div class="drawer-section-title collapsible-trigger" data-drawer-action="toggle">
           Retry Timeline (${retryCount} retr${retryCount === 1 ? 'y' : 'ies'}) <span class="collapse-icon">▾</span>
         </div>
         <div class="collapsible-body">
@@ -304,7 +329,7 @@
 
     return `
       <div class="drawer-section collapsible-section" id="section-segments">
-        <div class="drawer-section-title collapsible-trigger" onclick="toggleSection('section-segments')">
+        <div class="drawer-section-title collapsible-trigger" data-drawer-action="toggle">
           Segment Breakdown (${segments.length}) <span class="collapse-icon">▾</span>
         </div>
         <div class="collapsible-body">
@@ -328,7 +353,7 @@
   };
 
   // 7. Raw Payload (collapsible, collapsed by default)
-  function buildRawPayload(data, traceId) {
+  function buildRawPayload(data) {
     const json = JSON.stringify(data, null, 2);
     const sizeKb = Math.round(json.length / 1024 * 10) / 10;
     const warning = sizeKb > 100
@@ -336,33 +361,22 @@
       : '';
     return `
       <div class="drawer-section collapsible-section collapsed" id="section-payload">
-        <div class="drawer-section-title collapsible-trigger" onclick="toggleSection('section-payload')">
+        <div class="drawer-section-title collapsible-trigger" data-drawer-action="toggle">
           Raw Payload <span class="payload-size">(${sizeKb} KB)</span> <span class="collapse-icon">▸</span>
         </div>
         <div class="collapsible-body" style="display:none;">
           ${warning}
           <div class="payload-toolbar">
-            <button class="btn btn-sm" onclick="copyText(document.getElementById('raw-json-${escHtml(traceId.slice(0,8))}').textContent, this)">📋 Copy</button>
+            <button class="btn btn-sm" data-drawer-action="copy-json">📋 Copy</button>
           </div>
-          <pre class="raw-payload" id="raw-json-${escHtml(traceId.slice(0,8))}">${escHtml(json)}</pre>
+          <pre class="raw-payload">${escHtml(json)}</pre>
         </div>
       </div>`;
   }
 
   // ─── Interactivity ─────────────────────────────────────────────────────────
 
-  function setupDrawerInteractivity(drawerBody, traceId, data) {
-    if (!drawerBody) return;
-    // Copy JSON button in footer
-    const copyBtn = document.getElementById('drawer-copy-json');
-    if (copyBtn) {
-      copyBtn.onclick = () => copyText(JSON.stringify(data, null, 2), copyBtn);
-    }
-  }
-
-  function toggleSection(id) {
-    const section = document.getElementById(id);
-    if (!section) return;
+  function toggleSection(section) {
     const body = section.querySelector('.collapsible-body');
     const icon = section.querySelector('.collapse-icon');
     const isCollapsed = section.classList.contains('collapsed');
@@ -376,7 +390,6 @@
       if (icon) icon.textContent = '▸';
     }
   }
-  window.toggleSection = toggleSection;
 
   async function copyText(text, btn) {
     try {

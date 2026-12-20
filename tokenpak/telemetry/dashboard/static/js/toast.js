@@ -39,9 +39,10 @@
     toast.innerHTML = `
       <span class="toast-icon">${icon}</span>
       <span class="toast-message">${escHtml(message)}</span>
-      <button class="toast-close" onclick="dismissToast('${id}')" aria-label="Dismiss notification">×</button>
+      <button class="toast-close" aria-label="Dismiss notification">×</button>
     `;
 
+    toast.querySelector('.toast-close').addEventListener('click', () => dismissToast(id));
     _toastContainer.appendChild(toast);
 
     // Entrance animation

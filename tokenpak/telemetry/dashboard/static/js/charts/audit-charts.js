@@ -139,14 +139,15 @@
           // Try HTMX drilldown into trace-detail-panel
           const detailPanel = document.getElementById('trace-detail-panel');
           if (detailPanel && typeof htmx !== 'undefined') {
-            htmx.ajax('GET', `/dashboard/audit/trace/${p.traceId}`, {
+            htmx.ajax('GET', `/dashboard/audit/trace/${encodeURIComponent(p.traceId)}`, {
               target: '#trace-detail-panel',
               swap: 'innerHTML',
             });
             detailPanel.scrollIntoView({ behavior: 'smooth' });
           } else {
             // Fall back: highlight trace row in table
-            const row = document.querySelector(`tr[data-trace-id="${p.traceId}"]`);
+            const row = [...document.querySelectorAll('tr[data-trace-id]')]
+              .find(tr => tr.dataset.traceId === p.traceId);
             if (row) {
               row.scrollIntoView({ behavior: 'smooth', block: 'center' });
               row.classList.add('trace-row-highlight');
@@ -154,7 +155,7 @@
               row.click();
             } else {
               // Last resort: navigate to trace detail page
-              window.location.href = `/dashboard/audit/trace/${p.traceId}`;
+              window.location.href = `/dashboard/audit/trace/${encodeURIComponent(p.traceId)}`;
             }
           }
         },

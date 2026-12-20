@@ -218,8 +218,9 @@
         <div class="tooltip-row"><span class="tooltip-label">Actual:</span><span class="tooltip-value">${C.formatCurrency(cost)}</span></div>
         <div class="tooltip-row positive"><span class="tooltip-label">Savings:</span><span class="tooltip-value">${C.formatCurrency(savings)} (${C.formatPercent(savingsPct)})</span></div>
         <div class="tooltip-row"><span class="tooltip-label">Avg/req:</span><span class="tooltip-value">${C.formatCurrency(avgCost)}</span></div>
-        <div class="tooltip-action" style="margin-top:8px;color:var(--color-primary);font-size:11px;cursor:pointer;" onclick="TokenPakFinOps.filterProvider('${C.escapeHtml(row.provider || '')}')">Filter to provider →</div>
+        <div class="tooltip-action" style="margin-top:8px;color:var(--color-primary);font-size:11px;cursor:pointer;">Filter to provider →</div>
       `;
+      el.querySelector('.tooltip-action').onclick = () => applyFilter('provider', row.provider || '');
       el.style.opacity = '1';
       el.style.pointerEvents = 'auto';
       el.style.left = (chart.canvas.offsetLeft + tooltip.caretX + 12) + 'px';
@@ -312,8 +313,9 @@
         <div class="tooltip-row"><span class="tooltip-label">Cost:</span><span class="tooltip-value">${C.formatCurrency(cost)}</span></div>
         <div class="tooltip-row"><span class="tooltip-label">Avg tokens/req:</span><span class="tooltip-value">${C.formatNumber(avgTokens)}</span></div>
         ${compression > 0 ? `<div class="tooltip-row positive"><span class="tooltip-label">Compression:</span><span class="tooltip-value">${C.formatPercent(compression * 100)}</span></div>` : ''}
-        <div class="tooltip-action" style="margin-top:8px;color:var(--color-primary);font-size:11px;cursor:pointer;" onclick="TokenPakFinOps.filterModel('${C.escapeHtml(row.model || '')}')">Filter to model →</div>
+        <div class="tooltip-action" style="margin-top:8px;color:var(--color-primary);font-size:11px;cursor:pointer;">Filter to model →</div>
       `;
+      el.querySelector('.tooltip-action').onclick = () => applyFilter('model', row.model || '');
       el.style.opacity = '1';
       el.style.pointerEvents = 'auto';
       el.style.left = (chart.canvas.offsetLeft + tooltip.caretX + 12) + 'px';

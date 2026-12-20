@@ -87,6 +87,33 @@ curl https://your-proxy-host:8766/v1/messages \
   have an empty ``user_id``.
 - **Timing-safe comparison** — ``hmac.compare_digest`` is used, not ``==``.
 
+## Other TokenPak servers
+
+The telemetry server (`tokenpak serve --telemetry`), the ingest service
+(`tokenpak serve --ingest`) and the monitor (`tokenpak monitor`) listen on this computer
+only, but a web page in your browser can send requests to them. So they use the same
+settings as the proxy:
+
+| Request | Answer |
+|---------|--------|
+| `Host` is an IP address, `localhost`, the name of this computer or a name in `TOKENPAK_ALLOWED_HOSTS` | Allowed. Another name: 403 `forbidden_host` |
+| `Origin` is the server itself or a value in `TOKENPAK_PROXY_CORS_ORIGINS`, or there is none | Allowed. Another origin: 403 `forbidden_origin` |
+| The client is on this computer | No token needed |
+| The client is on another computer | As in the table above: `TOKENPAK_PROXY_AUTH_TOKEN` as a Bearer token, or 401 / 403. `TOKENPAK_PROXY_AUTH_REQUIRE_LOCALHOST=1` refuses it also with the token |
+| The body is larger than 32 MiB | 413 `request_too_large` |
+
+The client is the address of the connection. A reverse proxy on this computer must send
+`X-Forwarded-For`, or each of its clients looks like a local one. Do not set
+`FORWARDED_ALLOW_IPS=*`: then each client can say that it is on this computer. The monitor
+does not read `X-Forwarded-For`, so do not put it behind a reverse proxy without a sign-in.
+
+The servers send no CORS headers. A page from an origin in `TOKENPAK_PROXY_CORS_ORIGINS`
+can send simple requests, but it cannot read the answers.
+
+A browser cannot send the token when you type an address. To see the dashboard of
+another computer, use an SSH tunnel (`ssh -L 8766:127.0.0.1:8766 host`), or a reverse
+proxy that adds the `Authorization` header.
+
 ## Out of scope (today)
 
 - Per-user / multi-tenant RBAC. This is a single shared secret. RBAC is a

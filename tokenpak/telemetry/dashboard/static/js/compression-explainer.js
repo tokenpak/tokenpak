@@ -82,7 +82,7 @@
           <div class="stage-label">${escHtml(cfg.label)}</div>
           <div class="stage-count">${(s.count || 0).toLocaleString()}</div>
           <div class="stage-pct">(${s.pct}%)</div>
-          <button class="stage-learn-more" onclick="CompressionExplainer.toggleStageDetail('${s.key}')"
+          <button class="stage-learn-more" data-stage-detail="${s.key}"
                   aria-label="Learn more about ${cfg.label}" aria-expanded="false">
             ℹ Learn More
           </button>
@@ -138,6 +138,9 @@
           No. TokenPak is designed for semantic preservation — the meaning is retained even as tokens are reduced.</p>
         </div>
       </div>`;
+    container.querySelectorAll('[data-stage-detail]').forEach(btn => {
+      btn.addEventListener('click', () => toggleStageDetail(btn.dataset.stageDetail));
+    });
   }
 
   // ─── Toggle stage detail ──────────────────────────────────────────────

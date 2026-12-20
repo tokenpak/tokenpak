@@ -24,6 +24,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, FiniteFloat
 from pydantic import model_validator as _model_validator
 
 from tokenpak import _json_output
+from tokenpak.core._local_http_guard import _file_name_part, _LocalHttpGuard
 
 
 def _require_utf8(value: str) -> str:
@@ -81,6 +82,7 @@ from .storage import TelemetryDB
 
 logger = logging.getLogger(__name__)
 _executor = ThreadPoolExecutor(max_workers=4)
+_MAX_REBUILD_DAYS = 3660  # Ten years. Each day is several queries.
 
 
 # ---------------------------------------------------------------------------
@@ -210,6 +212,7 @@ def create_app(
         rollups: Optional pre-constructed RollupEngine instance (for testing).
     """
     app = FastAPI(title="TokenPak Telemetry", version="1.1.0")
+    app.add_middleware(_LocalHttpGuard)
     if not db_path:
         from tokenpak.core.paths import get_db_path
 
@@ -639,7 +642,10 @@ def create_app(
             return Response(
                 content=_json_output.dumps(bundle, indent=2, default=str),
                 media_type="application/json",
-                headers={"Content-Disposition": f"attachment; filename=trace_{trace_id}.json"},
+                headers={
+                    "Content-Disposition": "attachment; "
+                    f'filename="trace_{_file_name_part(trace_id)}.json"'
+                },
             )
         except HTTPException:
             raise
@@ -1116,6 +1122,10 @@ def create_app(
             raise HTTPException(status_code=422, detail=f"Invalid date format: {e}")
         if fd > td:
             raise HTTPException(status_code=422, detail="from_date must be <= to_date")
+        if (td - fd).days >= _MAX_REBUILD_DAYS:
+            raise HTTPException(
+                status_code=422, detail=f"The range can have at most {_MAX_REBUILD_DAYS} days"
+            )
         try:
             _re = RollupEngine(_storage)
             _re.ensure_tables()

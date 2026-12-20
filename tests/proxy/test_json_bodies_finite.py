@@ -129,6 +129,8 @@ def test_monitor_response(nonfinite, monkeypatch, path):
     monkeypatch.setattr(server, "_fetch_stats", lambda: _payload(nonfinite))
     monkeypatch.setattr(server, "_fetch_errors", lambda **kwargs: [_payload(nonfinite)])
     handler = _handler(MonitorHandler)
+    handler.headers = {"Host": "127.0.0.1"}
+    handler.client_address = ("127.0.0.1", 1)
     handler.path = path
     handler.do_GET()
     result = loads_strict(handler.wfile.getvalue())

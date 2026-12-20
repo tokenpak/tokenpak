@@ -87,8 +87,7 @@
     // Highlight active preset
     const range = getParam('compare_range', 'previous');
     document.querySelectorAll('.preset-btn').forEach(btn => {
-      const val = btn.getAttribute('onclick')?.match(/'([^']+)'/)?.[1];
-      btn.classList.toggle('active', val === range);
+      btn.classList.toggle('active', btn.dataset.value === range);
     });
   }
 
