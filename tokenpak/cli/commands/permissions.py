@@ -1162,6 +1162,54 @@ def _interactive_confirmation_allowed() -> bool:
         return False
 
 
+#: What the tier ``auto`` means. The client works like this at each start, also without TokenPak.
+_AUTO_EFFECTS: dict[str, str] = {
+    "claude-code": (
+        "Claude Code runs each tool and command without a question. "
+        "Use this only in an isolated environment."
+    ),
+    "codex": "Codex runs each command without a question. Its sandbox still limits the commands.",
+}
+
+
+def _confirm_auto_tier(
+    clients: list[str], *, command: str, assume_yes: bool, interactive: bool
+) -> bool:
+    """Ask before a client loses its questions for good. The end of the input is no answer."""
+    selected = "both" if set(clients) == set(CLIENTS) else clients[0]
+    for client in clients:
+        settings = resolved_settings_line(client, "auto")
+        print(
+            f"tokenpak WARNING: [{client} / auto] From now on, also without TokenPak: "
+            f"{_AUTO_EFFECTS[client]} ({settings})",
+            file=sys.stderr,
+        )
+    print(
+        f"tokenpak WARNING: To be asked again: `tokenpak permissions set standard --client {selected}`.",
+        file=sys.stderr,
+    )
+    if assume_yes:
+        return True
+    if not interactive:
+        print(
+            f"{command}: the tier auto needs --yes here, because nobody can answer a question. "
+            "Nothing was changed.",
+            file=sys.stderr,
+        )
+        return False
+    target = "both clients" if len(clients) == 2 else clients[0]
+    sys.stdout.write(f"\n  Set the tier auto for {target}? [y/N]: ")
+    sys.stdout.flush()
+    try:
+        line = sys.stdin.readline().strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        line = ""
+    if line in ("y", "yes"):
+        return True
+    print("  Cancelled — nothing was changed.")
+    return False
+
+
 def _confirm_launcher_change(
     mode: str,
     clients: list[str],
@@ -1307,6 +1355,16 @@ def _cmd_set(args: argparse.Namespace) -> int:
         print("     Client config files were not modified.")
         print()
         return 0
+
+    if tier == "auto":
+        interactive = _interactive_confirmation_allowed()
+        if not _confirm_auto_tier(
+            clients,
+            command="permissions",
+            assume_yes=bool(getattr(args, "yes", False)),
+            interactive=interactive,
+        ):
+            return 0 if interactive else 1
 
     rc = 0
     print()
