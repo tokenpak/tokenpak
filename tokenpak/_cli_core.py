@@ -7271,9 +7271,9 @@ def cmd_config_migrate(args: CommandArgs) -> int:
 
     limits: ConfigDict = {}
     if present:
-        # One limit has more than one spelling: what config.yaml has must win.
-        limits, known_limits = guard_settings(old), guard_settings(present)
-        limits = {k: v for k, v in limits.items() if known_limits.get(k) is None is not v}
+        # One limit has more than one spelling: what is in effect now must stay.
+        limits, known_limits = guard_settings(old, present), guard_settings(present)
+        limits = {k: v for k, v in limits.items() if v is not None and known_limits.get(k) != v}
         old = {name: old[name] for name in old if name not in GUARD_SECTIONS}
     changes = [
         *missing(old, present),

@@ -174,7 +174,8 @@ def with_guard_settings(data: ConfigDict, *older: Mapping[str, object]) -> Confi
         for name in GUARD_SECTIONS:
             if not isinstance(source.get(name) or {}, dict):
                 return {**data, name: source[name]}  # The guard refuses this section.
-    if not guard_settings(*older):
+    # The guard itself would let the `rolling_caps` of one section replace the other's.
+    if not guard_settings(*older) and not all(data.get(name) for name in GUARD_SECTIONS):
         return data
     rest = {name: value for name, value in data.items() if name not in GUARD_SECTIONS}
     return {**rest, GUARD_SECTIONS[0]: guard_settings(*older, data)}

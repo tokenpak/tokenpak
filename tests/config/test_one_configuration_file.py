@@ -782,6 +782,49 @@ def test_comments_in_a_list_that_changes_stay_in_a_copy(home, capsys):
 
 NAME = "per_fleet_max_tokens_total"
 FLAT, NESTED = f"rolling_caps_{NAME}", "rolling_caps.per_fleet.max_tokens_total"
+AGENT = "rolling_caps.per_agent.max_cost_usd"
+
+
+@pytest.mark.parametrize("flat", [True, False])
+@pytest.mark.parametrize(
+    ("has", "new"), [("spend_guard", "tip_spend_guard"), ("tip_spend_guard", "spend_guard")]
+)
+def test_set_in_the_other_section_keeps_each_limit(home, monkeypatch, capsys, has, new, flat):
+    """The sections have two names, and each can have a block `rolling_caps`."""
+    fleet = f"{{{FLAT}: 5}}" if flat else "{rolling_caps: {per_fleet: {max_tokens_total: 5}}}"
+    _put(home / "config.yaml", f"{has}: {fleet}\n")
+    assert _run(monkeypatch, "config", "set", f"{new}.{AGENT}", "2") == 0
+    assert "In effect" not in capsys.readouterr().err
+    limits = guard_config()
+    assert (getattr(limits, FLAT), limits.rolling_caps_per_agent_max_cost_usd) == (5, 2)
+    assert _run(monkeypatch, "config", "set", f"{new}.{NESTED}", "6") == 0
+    assert "In effect" not in capsys.readouterr().err
+    assert getattr(guard_config(), FLAT) == 6
+
+
+@pytest.mark.parametrize(
+    ("yaml_text", "json_text"),
+    [
+        (
+            "spend_guard: {rolling_caps: {per_fleet: {max_tokens_total: 5}}}\n"
+            "tip_spend_guard: {rolling_caps: {per_agent: {max_cost_usd: 2}}}\n",
+            '{"spend_guard": {"warn_cost_usd": 3}}',
+        ),
+        (
+            f"spend_guard: {{{FLAT}: '1,000', rolling_caps_per_agent_max_cost_usd: 2}}\n",
+            f'{{"spend_guard": {{"{FLAT}": 5}}}}',
+        ),
+    ],
+    ids=["two sections", "wrong text"],
+)
+def test_migrate_keeps_the_limits_in_effect(home, monkeypatch, yaml_text, json_text):
+    _put(home / "config.yaml", yaml_text)
+    _put(home / "config.json", json_text)
+    for command in (("config", "show"), ("config", "migrate")):
+        assert _run(monkeypatch, *command) == 0
+        limits = guard_config()
+        assert (getattr(limits, FLAT), limits.rolling_caps_per_agent_max_cost_usd) == (5, 2)
+    assert not (home / "config.json").exists()
 
 
 @pytest.mark.parametrize("text", ["null", "5", "[1]", "{per_fleet: null}", "{per_fleet: 5}"])
