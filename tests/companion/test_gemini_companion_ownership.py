@@ -389,6 +389,64 @@ class TestGeminiHookOwnership:
         hooks.clean_gemini_hooks(target)
         assert _read_json(target) == {"theme": "dark"}
 
+    def test_install_collapses_double_entries(self, tmp_path):
+        target = tmp_path / "settings.json"
+        hooks.install_gemini_hooks(target)
+        once = _read_json(target)
+        twice = copy.deepcopy(once)
+        for event, _name, _ms in hooks.GEMINI_EVENTS:
+            group = twice["hooks"][event][0]
+            group["hooks"] = [*group["hooks"], USER_LOOKALIKE_HOOK, *group["hooks"]]
+            twice["hooks"][event] += copy.deepcopy(once["hooks"][event] * 2)
+            once["hooks"][event][0]["hooks"].append(USER_LOOKALIKE_HOOK)
+        _write_json(target, twice)
+
+        hooks.install_gemini_hooks(target)
+        assert _read_json(target) == once
+        written = target.read_bytes()
+        hooks.install_gemini_hooks(target)
+        assert target.read_bytes() == written
+
+    @pytest.mark.parametrize(
+        "before, after",
+        [
+            # One for everything replaces the others, wherever it stands.
+            ([("edit", 1), ("*", 1)], [("edit", 0), ("*", 1)]),
+            ([("", 1), ("edit", 1), ("*", 1)], [("", 1), ("edit", 0)]),
+            ([(None, 1), ("*", 2)], [(None, 1)]),
+            # The user put it only to some tools.
+            ([("edit", 2), ("read", 1), ("edit", 1)], [("edit", 1), ("read", 1), ("edit", 0)]),
+            ([(["edit"], 2), ({"a": 1}, 1)], [(["edit"], 1), ({"a": 1}, 1)]),
+        ],
+    )
+    def test_double_entries_in_groups_of_the_user(self, tmp_path, before, after):
+        target = tmp_path / "settings.json"
+        hooks.install_gemini_hooks(target)
+        data = _read_json(target)
+        own = data["hooks"]["BeforeAgent"][0]["hooks"][0]
+
+        def groups(shape):
+            return [
+                {**({} if matcher is None else {"matcher": matcher}), "hooks": [own] * count}
+                for matcher, count in shape
+            ]
+
+        data["hooks"]["BeforeAgent"] = groups(before)
+        _write_json(target, data)
+        hooks.install_gemini_hooks(target)
+        assert _read_json(target)["hooks"]["BeforeAgent"] == groups(after)
+
+    def test_odd_groups_stay_when_double_entries_go(self, tmp_path):
+        target = tmp_path / "settings.json"
+        hooks.install_gemini_hooks(target)
+        data = _read_json(target)
+        (group,) = data["hooks"]["BeforeAgent"]
+        odd = [7, None, {"hooks": "x"}, {"matcher": "*"}, {"matcher": "*", "hooks": []}]
+        data["hooks"]["BeforeAgent"] = [*odd, group, group]
+        _write_json(target, data)
+        hooks.install_gemini_hooks(target)
+        assert _read_json(target)["hooks"]["BeforeAgent"] == [*odd, group]
+
 
 class TestPeerHandlingUsesOwnership:
     def test_user_lookalike_peer_does_not_keep_gemini_md(self, tmp_path, monkeypatch):

@@ -13,13 +13,17 @@ from __future__ import annotations
 
 import io
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
 
+from tokenpak import _proxy_url
 from tokenpak.companion.config import CompanionConfig
+from tokenpak.companion.mcp import tools as mcp_tools
 from tokenpak.companion.mcp.tools import (
     TOOLS,
     CompanionState,
@@ -721,3 +725,122 @@ def test_load_pak_lists_and_resumes_saved_reroute_handoff_pak(tmp_path, monkeypa
 
     latest = _handle_load_capsule(state, {"session_id": "latest"})
     assert "Resumed TIP Handoff Pak" in latest
+
+
+# ---------------------------------------------------------------------------
+# Limits for the answers of the proxy
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def answering(monkeypatch):
+    """A real server that gives `answer.status` and `answer.body` to each request."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            server.paths.append(self.path)
+            self.send_response(server.status)
+            if server.length:
+                self.send_header("Content-Length", str(len(server.body)))
+            self.end_headers()
+            try:
+                self.wfile.write(server.body)
+            except OSError:  # The tool has read enough and is gone.
+                pass
+
+        do_POST = do_GET
+
+        def log_message(self, *_args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    server.status, server.body, server.length, server.paths = 200, b"{}", True, []
+    monkeypatch.setattr(mcp_tools, "_MAX_PROXY_ANSWER_BYTES", 1000)
+    monkeypatch.setenv("TOKENPAK_PROXY_URL", f"http://127.0.0.1:{server.server_port}")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    thread.join(timeout=10)
+    server.server_close()
+
+
+def _json_of(size: int, **fields: Any) -> bytes:
+    text = json.dumps({**fields, "fill": ""})
+    return text.replace('"fill": "', '"fill": "' + "x" * (size - len(text))).encode()
+
+
+@pytest.mark.parametrize("length", [True, False], ids=["with length", "until the end"])
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_an_answer_of_the_proxy_has_a_limit(answering, method, length):
+    answering.length = length
+    answering.body = _json_of(1000, ok=True)
+    assert mcp_tools._proxy_request(method, "/x")[0] == 200
+    for size in (1001, 3_000_000):
+        answering.body = _json_of(size)
+        status, body = mcp_tools._proxy_request(method, "/x")
+        assert (status, body["error"]) == (0, "answer_too_long")
+        assert len(json.dumps(body)) < 200
+
+
+def test_an_error_body_has_the_same_limit(answering):
+    answering.status = 404
+    answering.body = b'{"error": "capsule_not_found"}'
+    assert mcp_tools._proxy_request("GET", "/x") == (404, {"error": "capsule_not_found"})
+    answering.body = _json_of(3_000_000, error="capsule_not_found")
+    status, body = mcp_tools._proxy_request("GET", "/x")
+    assert (status, body["error"]) == (404, "http_404")
+    assert len(json.dumps(body)) < 200
+
+
+@pytest.mark.parametrize("body", [b"", b"no json", b"\xff", b"[" * 900])
+def test_an_answer_that_is_not_json(answering, body):
+    answering.body = body
+    status, given = mcp_tools._proxy_request("GET", "/x")
+    assert (status, given["error"]) == (200, "invalid_json")
+
+
+def test_a_tool_tells_that_the_answer_was_too_long(answering, monkeypatch, tmp_path):
+    monkeypatch.undo()
+    monkeypatch.setattr(mcp_tools, "_MAX_PROXY_ANSWER_BYTES", 1000)
+    monkeypatch.setenv("TOKENPAK_PROXY_URL", f"http://127.0.0.1:{answering.server_port}")
+    answering.body = _json_of(1001)
+    result = json.loads(_handle_journal_read(_make_state(tmp_path), {"session_id": "a"}))
+    assert result["error"] == "answer_too_long"
+
+
+def test_a_batch_of_paks_has_a_limit_for_all_parts(tmp_path, monkeypatch):
+    sizes = {"a": 700, "b": 700, "c": 200, "d": 5_000}
+
+    def fake_get(path, params=None):
+        target = path.rsplit("/", 1)[-1]
+        if "/journal/" in path:
+            return 200, {"entries": ["note"]}
+        return 200, {"content": "ü" * (sizes[target] // 2)}
+
+    monkeypatch.setattr(mcp_tools, "_proxy_get", fake_get)
+    monkeypatch.setattr(mcp_tools, "_MAX_BATCH_BYTES", 1_500)
+    result = _handle_load_capsule(
+        _make_state(tmp_path), {"session_ids": list(sizes), "include_journal": True}
+    )
+    parts = dict(part[1:].split("]\n", 1) for part in result.split("\n\n"))
+    assert list(parts) == [f"Journal: {name}" for name in sizes] + [
+        f"Pak: {name}" for name in sizes
+    ]
+    assert parts["Pak: a"] == "ü" * 350 and parts["Pak: c"] == "ü" * 100
+    for name in ("b", "d"):
+        told = json.loads(parts[f"Pak: {name}"])
+        assert told["error"] == "batch_too_long"
+        assert "load_pak with session_id" in told["detail"]
+    assert "Journal" in result and len(result.encode()) < 1_900
+
+    # One alone has only the limit of an answer.
+    alone = _handle_load_capsule(_make_state(tmp_path), {"session_id": "d"})
+    assert alone == "ü" * 2_500
+
+
+@pytest.mark.parametrize("given", ["", "  "])
+def test_an_empty_proxy_address_counts_as_none(monkeypatch, given):
+    monkeypatch.setenv("TOKENPAK_PROXY_URL", given)
+    monkeypatch.setenv("TOKENPAK_PORT", "28790")
+    assert mcp_tools._proxy_base_url() == _proxy_url.proxy_base_url() == "http://127.0.0.1:28790"
