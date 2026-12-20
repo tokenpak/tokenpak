@@ -2811,7 +2811,7 @@ def cmd_preview(args: CommandArgs) -> int | None:
         print(f"  Savings:        {saved:,} tokens ({ratio * 100:.1f}% reduction)")
         chars = sum(block.raw_chars for block in result.blocks)
         if chars - 4 * inp > max(100, chars // 20):  # Less comes from rounding.
-            print(f"  Not counted:    tool calls and results (~{chars - 4 * inp:,} characters)")
+            print(f"  Not counted:    other parts and rounding (~{chars - 4 * inp:,} characters)")
         if not result.applied:
             print(_display_text("  Applied:        no — the original is retained unchanged."))
             if prov and prov.input_kind == "single_turn":

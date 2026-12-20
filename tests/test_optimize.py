@@ -200,7 +200,7 @@ def test_a_ledger_without_any_count(capsys, ledger):
     )
     lines = review(capsys, verbose=True)
     assert "Average cost: not available (no counts)" in lines
-    assert "Average output: not available" in lines
+    assert "Average output: not available" in lines and "Cheaper model: not available" in lines
 
 
 def test_the_counts_of_the_provider_have_their_name(tmp_path, monkeypatch, capsys):
@@ -226,6 +226,14 @@ def test_the_counts_of_the_provider_have_their_name(tmp_path, monkeypatch, capsy
     assert model["count_sources"] == {"provider": 1, "estimate": 1, "unknown": 0}
     assert (model["avg_input_tokens"], model["avg_cache_read_tokens"]) == (520, 9_000)
     assert "Their token counts: 1 from the provider, 1 estimated" in review(capsys)
+    with closing(sqlite3.connect(path)) as conn, conn:  # One count of two is measured.
+        half = (40, 75, 500, None, 0, 0, "provider_usage_object", "anthropic")
+        conn.execute(
+            "INSERT INTO requests VALUES (?, 'claude-opus-4-6', 200, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (now, *half),
+        )
+    model = review(capsys, as_json=True)["model"]
+    assert model["count_sources"] == {"provider": 1, "estimate": 2, "unknown": 0}
 
 
 def test_equal_requests_and_old_ones_are_not_a_problem_to_repair(capsys, ledger):

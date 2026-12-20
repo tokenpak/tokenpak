@@ -556,7 +556,7 @@ def _read_stream(
             answer.ended = True
             return
         try:
-            event = json.loads(data)
+            event = json.loads(data.decode(errors="replace"))
         except ValueError:
             continue
         answer.error = _error_text(_part(event))
@@ -568,15 +568,15 @@ def _read_stream(
 
 def _lines(resp: httpx.Response) -> Iterator[bytes]:
     """The lines of a stream. ``iter_lines`` would also cut a JSON string at U+2028."""
-    rest = b""
+    rest: list[bytes] = []
     for data in resp.iter_bytes():
         first, *others = re.split(rb"[\r\n]", data)
-        rest += first
+        rest.append(first)
         if others:
-            yield rest
+            yield b"".join(rest)
             yield from others[:-1]
-            rest = others[-1]
-    yield rest
+            rest = [others[-1]]
+    yield b"".join(rest)
 
 
 def _v1_url(base_url: str, path: str) -> str:
@@ -822,7 +822,7 @@ def _execute_turn_cli(
     goes through stdin, because a command line has limits that a prompt does not have.
     The counts come from the JSON output of the program, never from the length of a text.
     """
-    words = cfg.cli_command.split()
+    words = _command_words(cfg.cli_command)
     if _program(words) == "claude":
         command, read_output = _claude_command(cfg, words, len(messages) > 1), _read_claude
     else:
@@ -848,6 +848,16 @@ def _execute_turn_cli(
     except Exception as exc:
         answer.error = str(exc) or type(exc).__name__
     return answer.turn(time.perf_counter() - t0)
+
+
+def _command_words(command: str) -> list[str]:
+    """The words of a command. The path of its program can have spaces."""
+    words = command.split()
+    for end in range(1, len(words) + 1):
+        program = " ".join(words[:end])
+        if shutil.which(program):
+            return [program, *words[end:]]
+    return words
 
 
 def _program(words: list[str]) -> str:
@@ -965,7 +975,7 @@ def arm_problem(cfg: ArmConfig) -> str:
     if cfg.platform not in _PLATFORM_DISPATCH:
         return f"Unknown platform: {cfg.platform}"
     if cfg.platform == "cli":
-        words = cfg.cli_command.split()
+        words = _command_words(cfg.cli_command)
         if not words:
             return f"No cli_command configured for provider {cfg.provider}"
         if not _program(words):
@@ -973,15 +983,11 @@ def arm_problem(cfg: ArmConfig) -> str:
         return "" if shutil.which(words[0]) else f"Command not found: {words[0]}"
     if cfg.format not in _FORMAT_DISPATCH:
         return f"Unknown format: {cfg.format}"
-    if (
-        cfg.platform == "proxy"
-        and cfg.provider not in _PROXY_PROVIDERS
-        and _place(cfg.base_url) == _place(proxy_base_url())
-    ):
+    if cfg.provider not in _PROXY_PROVIDERS and _place(cfg.base_url) == _place(proxy_base_url()):
         # The request, and its key, would go to the provider of the same format.
         return (
             f"The TokenPak proxy has no route for provider {cfg.provider}. "
-            "Use platform: api for this arm."
+            "Use platform: api without the proxy's base_url for this arm."
         )
     return ""
 
@@ -1000,7 +1006,7 @@ def _place(url: str) -> tuple[str, int | None]:
         host, port = (parts.hostname or "").rstrip("."), parts.port
     except ValueError:  # No address. The request will say so.
         return url, None
-    if host in ("localhost", "::1", "0.0.0.0", "::") or host.startswith("127."):
+    if host in ("::1", "0.0.0.0", "::") or host.startswith("127.") or host.endswith(".localhost"):
         host = "localhost"
     return host, port or {"http": 80, "https": 443}.get(parts.scheme)
 

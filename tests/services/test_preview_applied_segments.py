@@ -155,7 +155,7 @@ def test_the_totals_say_that_they_leave_out_tool_results(capsys, tmp_path):
         return [line.split() for line in capsys.readouterr().out.splitlines() if "counted" in line]
 
     ((*words, count, _characters),) = shown(user(SAME), {"role": "user", "content": [result]})
-    assert " ".join(words) == "Not counted: tool calls and results"
+    assert " ".join(words) == "Not counted: other parts and rounding"
     assert 6_000 < int(count.strip("(~").replace(",", "")) < 8_000
     parts = [{"type": "text", "text": text} for text in TASKS]
     assert shown(*map(user, TASKS), user(parts)) == shown(user("Go."), user("Yes")) == []
