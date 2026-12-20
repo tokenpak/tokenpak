@@ -143,6 +143,8 @@ class Monitor(_BaseMonitor):
         cycle_id: object = "",
         attribution_source: object = "",
         stop_reason: object = "",
+        proxy_overhead_ms: object | None = None,
+        proxy_compressed_tokens: object | None = None,
     ) -> None:
         """Log a request; extends parent with session_id and fingerprints."""
         from datetime import datetime
@@ -155,8 +157,8 @@ class Monitor(_BaseMonitor):
                 "estimated_cost, latency_ms, status_code, endpoint, compilation_mode, "
                 "protected_tokens, compressed_tokens, injected_tokens, injected_sources, "
                 "cache_read_tokens, cache_creation_tokens, would_have_saved, session_id, "
-                "stable_hash, volatile_hash) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "stable_hash, volatile_hash, proxy_overhead_ms, proxy_compressed_tokens) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     datetime.now().isoformat(),
                     model,
@@ -178,6 +180,8 @@ class Monitor(_BaseMonitor):
                     session_id,
                     stable_hash,
                     volatile_hash,
+                    proxy_overhead_ms,
+                    proxy_compressed_tokens,
                 ),
             )
             _conn.commit()

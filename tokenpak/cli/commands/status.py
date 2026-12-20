@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, cast
 from tokenpak import _paths
 from tokenpak.core._ledger_rows import answered_only
 from tokenpak.core._ledger_time import requests_since
+from tokenpak.core._usage_facts import origin_sql, removed_sql
 
 if TYPE_CHECKING:
     from tokenpak.core.contracts.session_economics import SessionEconomics
@@ -429,8 +430,8 @@ def _calculate_fleet_savings(
 
     # Cache attribution: prefer the new `cache_origin` column (platform-agnostic).
     # Legacy DBs without it get conservative treatment in the per-row math below.
-    col_names = {r[1] for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
-    has_origin = "cache_origin" in col_names
+    columns = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(requests)")}
+    has_origin = "cache_origin" in columns
 
     # Proxy-owned cache reads (tokenpak gets credit only for these)
     proxy_cr_expr = (
@@ -455,19 +456,10 @@ def _calculate_fleet_savings(
                 COALESCE(SUM(output_tokens), 0) AS output_tokens,
                 COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
                 COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-                -- Attribute compressed_tokens only to proxy-caused compression.
-                -- For byte-preserved passthrough traffic (cache_origin='client' or
-                -- NULL/unknown) the stored compressed_tokens is legacy accounting
-                -- that reflects input-minus-sent delta, not real savings — per the
-                -- project_tokenpak_status_attribution contract.
-                {
-                (
-                    "COALESCE(SUM(CASE WHEN cache_origin = 'proxy' "
-                    "THEN compressed_tokens ELSE 0 END), 0)"
-                    if has_origin
-                    else "0"
-                )
-            } AS compressed_tokens,
+                -- Only compression by TokenPak. In a row that it passed on unchanged,
+                -- compressed_tokens is a difference of two estimates and no saving.
+                COALESCE(SUM({removed_sql(columns) if has_origin else "0"}), 0)
+                    AS compressed_tokens,
                 COALESCE(SUM(protected_tokens), 0) AS protected_tokens,
                 COALESCE(SUM(estimated_cost), 0.0) AS estimated_cost,
                 {proxy_cr_expr}  AS proxy_managed_cache_read,
@@ -980,7 +972,7 @@ def _query_tip_cache_attribution(
             conn.close()
             return rollup
 
-        col_names = {r[1] for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
+        col_names = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(requests)")}
         if "requests" not in {
             r[0]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -988,11 +980,8 @@ def _query_tip_cache_attribution(
             conn.close()
             return _empty_tip_attribution("requests_table_missing", db_path)
 
-        has_origin = "cache_origin" in col_names
-        origin_expr = "COALESCE(cache_origin, 'unknown')" if has_origin else "'unknown'"
-        compressed_expr = (
-            "COALESCE(SUM(compressed_tokens), 0)" if "compressed_tokens" in col_names else "0"
-        )
+        origin_expr = origin_sql(col_names)
+        compressed_expr = f"COALESCE(SUM({removed_sql(col_names)}), 0)"
         cache_read_col = "cache_read_tokens" if "cache_read_tokens" in col_names else None
         model_expr = "COALESCE(model, 'unknown')" if "model" in col_names else "'unknown'"
         where, params = _db_period_filter(days, hours)
@@ -1000,7 +989,7 @@ def _query_tip_cache_attribution(
         if cache_read_col:
             client_expr = f"COALESCE(SUM(CASE WHEN {origin_expr} = 'client' THEN {cache_read_col} ELSE 0 END), 0)"
             proxy_expr = f"COALESCE(SUM(CASE WHEN {origin_expr} = 'proxy' THEN {cache_read_col} ELSE 0 END), 0)"
-            unknown_expr = f"COALESCE(SUM(CASE WHEN {origin_expr} = 'unknown' THEN {cache_read_col} ELSE 0 END), 0)"
+            unknown_expr = f"COALESCE(SUM(CASE WHEN {origin_expr} IN ('unknown', 'provider_auto') THEN {cache_read_col} ELSE 0 END), 0)"
         else:
             client_expr = proxy_expr = unknown_expr = "0"
 

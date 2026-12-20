@@ -16,12 +16,10 @@ Metrics exported:
     tokenpak_proxy_latency_ms      (histogram, labels: provider)
     tokenpak_up                    (gauge — 1=healthy, 0=down)
 
-Data sources (in priority order):
-    1. TelemetryDB   — per-provider/model breakdowns when DB is available
-    2. Proxy session — aggregate in-memory counters as fallback
+Data sources:
+    1. Request ledger (``monitor.db``) — requests, removed tokens and latency by model
+    2. Proxy session — the totals of this process, when the ledger cannot be read
     3. CacheRegistry — live cache stats
-    4. CircuitBreakerRegistry — provider health
-    5. CompressionStats — latency and hit-ratio data
 
 Usage::
 
@@ -35,18 +33,27 @@ Usage::
 from __future__ import annotations
 
 import logging
+import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from tokenpak.core._ledger_rows import ANSWERED as _ANSWERED
+from tokenpak.core._usage_facts import removed_sql as _removed_sql
+from tokenpak.core.paths import get_db_path as _get_db_path
+from tokenpak.models import detect_provider as _detect_provider
+from tokenpak.telemetry._sqlite_uri import readonly_uri as _readonly_uri
 
 logger = logging.getLogger(__name__)
 
 # Latency histogram bucket boundaries in milliseconds
 _LATENCY_BUCKETS_MS = [50, 100, 250, 500, 1000, 2500, 5000, 10000]
 
-# Default telemetry DB path — centralized resolution
-from tokenpak.core.paths import get_db_path as _get_db_path
-
-_DEFAULT_DB_PATH = _get_db_path("telemetry.db")
+# A client chooses the model name. So the first models of the ledger keep their name as
+# a label and all later ones share one: a label value must not come and go.
+_MAX_MODELS = 100
+_MAX_NAME = 128
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +80,13 @@ def _fmt(v: float) -> str:
     return f"{v:.6g}"
 
 
+def _add_latency(total: Dict[str, Any], part: Dict[str, Any]) -> None:
+    total["count"] += part["count"]
+    total["sum_ms"] += part["sum_ms"]
+    for le, count in part["buckets"].items():
+        total["buckets"][le] = total["buckets"].get(le, 0) + count
+
+
 # ---------------------------------------------------------------------------
 # ProxyMetricsCollector
 # ---------------------------------------------------------------------------
@@ -85,10 +99,10 @@ class ProxyMetricsCollector:
     Parameters
     ----------
     proxy_server : ProxyServer, optional
-        Live proxy server instance for session + circuit-breaker data.
+        Live proxy server instance. Its monitor names the request ledger.
     db_path : str or Path, optional
-        Path to the TelemetryDB for per-provider/model breakdowns.
-        Falls back to the default ``telemetry.db`` path if not set.
+        Path to the request ledger. Without it and without a proxy server,
+        the usual ``monitor.db`` of this home.
     """
 
     def __init__(
@@ -97,7 +111,7 @@ class ProxyMetricsCollector:
         db_path: Optional[Any] = None,
     ) -> None:
         self._ps = proxy_server
-        self._db_path = Path(db_path) if db_path else _DEFAULT_DB_PATH
+        self._db_path = Path(db_path) if db_path else None
 
     # ------------------------------------------------------------------
     # Public API
@@ -107,13 +121,12 @@ class ProxyMetricsCollector:
         """Collect all metrics and return Prometheus text format string."""
         lines: List[str] = []
         try:
-            # Rich per-provider data from TelemetryDB (best effort)
-            db_rows = self._query_telemetry_db()
+            db_rows = self._query_ledger()
 
             # Always-available live data
             session = self._get_session()
             cache = self._get_cache_metrics()
-            latency = self._get_latency_data()
+            latency = self._get_latency_data(db_rows)
             is_up = self._get_up_status()
 
             # Emit all metric families
@@ -136,39 +149,70 @@ class ProxyMetricsCollector:
     # Data collection helpers
     # ------------------------------------------------------------------
 
-    def _query_telemetry_db(self) -> List[Dict[str, Any]]:
-        """
-        Query per-(provider, model) stats from TelemetryDB.
+    def _ledger_path(self) -> Optional[Path]:
+        if self._db_path is not None:
+            return self._db_path
+        if self._ps is None:
+            return _get_db_path("monitor.db")
+        path = getattr(getattr(self._ps, "monitor", None), "db_path", None)
+        return Path(path) if isinstance(path, (str, os.PathLike)) else None
 
-        Returns empty list if DB is unavailable or has no data.
-        Each row has: provider, model, requests, tokens_saved, cost_total.
+    def _query_ledger(self) -> List[Dict[str, Any]]:
+        """Return the counts of each model, or an empty list without a ledger.
+
+        Keys: provider, model, requests, tokens_saved (what compression by
+        TokenPak removed; a cache read is none), and ``latency`` as
+        :meth:`_get_latency_data` returns it.
         """
+        path = self._ledger_path()
         try:
-            if not self._db_path.exists():
+            if path is None or not path.exists():
                 return []
-            import sqlite3
-
-            conn = sqlite3.connect(str(self._db_path), timeout=2.0)
-            conn.row_factory = sqlite3.Row
-            cur = conn.cursor()
-            cur.execute("""
-                SELECT
-                    COALESCE(e.provider, 'unknown') AS provider,
-                    COALESCE(e.model,    'unknown') AS model,
-                    COUNT(DISTINCT e.trace_id)       AS requests,
-                    COALESCE(SUM(u.cache_read), 0)   AS tokens_saved,
-                    COALESCE(SUM(c.cost_total), 0)   AS cost_total
-                FROM tp_events e
-                LEFT JOIN tp_usage u ON e.trace_id = u.trace_id
-                LEFT JOIN tp_costs c ON e.trace_id = c.trace_id
-                GROUP BY e.provider, e.model
-            """)
-            rows = [dict(r) for r in cur.fetchall()]
-            conn.close()
-            return rows
-        except Exception as exc:
-            logger.debug("TelemetryDB query skipped: %s", exc)
+            valid = "typeof(latency_ms) IN ('integer', 'real') AND latency_ms >= 0"
+            buckets = ", ".join(
+                f"COUNT(CASE WHEN {valid} AND latency_ms <= {le} THEN 1 END)"
+                for le in _LATENCY_BUCKETS_MS
+            )
+            with closing(sqlite3.connect(_readonly_uri(path), uri=True, timeout=2.0)) as conn:
+                columns = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(requests)")}
+                rows = conn.execute(f"""
+                    SELECT COALESCE(NULLIF(model, ''), 'unknown') AS name,
+                           COUNT(*),
+                           TOTAL(CASE WHEN {_ANSWERED} THEN {_removed_sql(columns)} END),
+                           TOTAL(CASE WHEN {valid} THEN latency_ms END),
+                           COUNT(CASE WHEN {valid} THEN 1 END),
+                           {buckets}
+                    FROM requests
+                    GROUP BY name
+                    ORDER BY MIN(rowid)
+                """).fetchall()
+        except (OSError, sqlite3.Error) as exc:
+            logger.debug("Request ledger skipped: %s", exc)
             return []
+
+        result: Dict[tuple[str, str], Dict[str, Any]] = {}
+        for index, (name, requests, saved, total_ms, timed, *counts) in enumerate(rows):
+            provider = _detect_provider(str(name))
+            model = str(name)[:_MAX_NAME] if index < _MAX_MODELS else "other"
+            latency = {
+                "count": timed,
+                "sum_ms": total_ms,
+                "buckets": dict(zip([*_LATENCY_BUCKETS_MS, float("inf")], [*counts, timed])),
+            }
+            row = result.get((provider, model))
+            if row is None:
+                result[provider, model] = {
+                    "provider": provider,
+                    "model": model,
+                    "requests": requests,
+                    "tokens_saved": int(saved),
+                    "latency": latency,
+                }
+            else:
+                row["requests"] += requests
+                row["tokens_saved"] += int(saved)
+                _add_latency(row["latency"], latency)
+        return list(result.values())
 
     def _get_session(self) -> Dict[str, Any]:
         """Return proxy session dict (or empty defaults)."""
@@ -216,45 +260,18 @@ class ProxyMetricsCollector:
             logger.debug("Cache metrics unavailable: %s", exc)
         return defaults
 
-    def _get_latency_data(self) -> Dict[str, Dict[str, Any]]:
+    def _get_latency_data(self, rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
         """
-        Return per-provider latency histogram data from recent compression events.
+        Return the latency histogram of each provider from the ledger rows.
 
-        Falls back to the proxy's rolling compression stats.
-        Returns dict: {provider: {count, sum_ms, buckets: {le_ms: cumulative_count}}}
+        Returns dict: {provider: {count, sum_ms, buckets: {le_ms: cumulative_count}}}.
+        Without a ledger there is none: the proxy keeps only its last latencies in
+        memory, and a histogram that forgets requests gives wrong rates.
         """
         result: Dict[str, Dict[str, Any]] = {}
-        try:
-            if self._ps is None:
-                return result
-            cs = getattr(self._ps, "compression_stats", None)
-            if cs is None:
-                return result
-            # CompressionStats stores recent events in _recent deque
-            recent = list(getattr(cs, "_recent", []))
-            for evt in recent:
-                provider = (
-                    str(evt.get("model", "unknown")).split("/")[0]
-                    if isinstance(evt, dict)
-                    else "unknown"
-                )
-                latency_ms = float(evt.get("latency_ms", 0)) if isinstance(evt, dict) else 0.0
-                if provider not in result:
-                    result[provider] = {"count": 0, "sum_ms": 0.0, "raw": []}
-                result[provider]["count"] += 1
-                result[provider]["sum_ms"] += latency_ms
-                result[provider]["raw"].append(latency_ms)
-
-            # Build cumulative histogram buckets
-            for provider, data in result.items():
-                raw = sorted(data.pop("raw"))
-                buckets: Dict[float, int] = {}
-                for le in _LATENCY_BUCKETS_MS:
-                    buckets[le] = sum(1 for d in raw if d <= le)
-                buckets[float("inf")] = data["count"]
-                data["buckets"] = buckets
-        except Exception as exc:
-            logger.debug("Latency metrics unavailable: %s", exc)
+        for row in rows:
+            total = result.setdefault(row["provider"], {"count": 0, "sum_ms": 0.0, "buckets": {}})
+            _add_latency(total, row["latency"])
         return result
 
     def _get_up_status(self) -> int:
@@ -345,7 +362,12 @@ class ProxyMetricsCollector:
         ]
         try:
             cache_read = int(session.get("cache_read_tokens", 0))
+            cached = cache_read + int(session.get("cache_creation_tokens", 0))
             total_input = int(session.get("input_tokens", 0))
+            # The input can be an estimate without the system prompt and the tools.
+            # One that is smaller than its cached part does not include this part.
+            if 0 < total_input < cached:
+                total_input += cached
             ratio = round(cache_read / total_input, 4) if total_input > 0 else 0.0
         except Exception:
             ratio = 0.0

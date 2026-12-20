@@ -165,6 +165,7 @@ def test_token_savings_leave_refused_requests_out(monitor_db, capsys):
     [
         ([(1000, 0, "proxy"), (500, 0, "client")], "0 saved (0.0%) — 2 reqs"),
         ([(1000, 250, "proxy")], "250 saved (25.0%) — 1 reqs"),
+        ([(1000, 250, "provider_auto")], "250 saved (25.0%) — 1 reqs"),
         ([(1000, -40, "proxy"), (1000, 100, "proxy")], "100 saved (5.0%) — 2 reqs"),
         # `status` credits only a change that the proxy made.
         ([(1000, 400, "client"), (1000, 400, "unknown"), (1000, 400, None)], "0 saved (0.0%)"),
