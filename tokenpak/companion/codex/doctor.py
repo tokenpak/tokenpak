@@ -189,7 +189,7 @@ def check_agents_md() -> "tuple[bool, str]":
     if not _agents_md._has_section(lines):
         problem = _agents_md._problem(path)
         return False, "TokenPak section missing from AGENTS.md" + (problem and f": {problem}")
-    note = "" if _agents_md._blocks(lines) else "; you changed its section, so it gets no updates"
+    note = "" if _agents_md._blocks(lines) else "; its section has changes, so it gets no updates"
     return True, f"{path} ({len(content)} bytes{note})"
 
 
