@@ -229,8 +229,9 @@ def test_surface_selection_keeps_native_arguments_and_explicit_off():
         "--",
         "--status-surface=off",
     ]
-    with pytest.raises(ValueError, match="no custom native"):
-        launch.options(["--status-surface=native"], "codex")
+    assert launch.options(["--status-surface=native"], "codex") == ([], "native")
+    with pytest.raises(ValueError, match="supports on, auto"):
+        launch.options(["--status-surface=other"], "codex")
 
 
 @pytest.mark.parametrize("client", ["claude", "codex"])

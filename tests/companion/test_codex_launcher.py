@@ -89,6 +89,8 @@ def _stub_setup(monkeypatch, tmp_path):
         lambda config_path, skills_root=None: [],
     )
     monkeypatch.setattr(launcher, "_launcher_mode_state", lambda: ("inherit", None))
+    # An older Codex. No test asks a real one.
+    monkeypatch.setattr(launcher._native_footer, "problem", lambda *a, **kw: "too old")
 
 
 @pytest.mark.parametrize("platform_id", ["linux", "darwin", "win32"])
@@ -115,7 +117,7 @@ def test_display_is_bound_cleaned_up_and_cannot_change_child_exit(
 
     _stub_setup(monkeypatch, tmp_path)
     monkeypatch.setenv("TMUX", "fixture")
-    monkeypatch.setattr(display, "interactive", lambda args: True)
+    monkeypatch.setattr(display, "interactive", lambda *args: True)
     calls = []
     writer = object()
 
@@ -156,7 +158,7 @@ def test_default_footer_opens_private_terminal_without_an_extra_flag(monkeypatch
     _stub_setup(monkeypatch, tmp_path)
     monkeypatch.delenv("TMUX", raising=False)
     monkeypatch.delenv("TOKENPAK_STATUS_SURFACE", raising=False)
-    monkeypatch.setattr(display, "interactive", lambda args: True)
+    monkeypatch.setattr(display, "interactive", lambda *args: True)
     monkeypatch.setattr(launcher.shutil, "which", lambda name: "/fixture/tmux")
     launched = []
     monkeypatch.setattr(
@@ -164,6 +166,123 @@ def test_default_footer_opens_private_terminal_without_an_extra_flag(monkeypatch
     )
     assert launcher.main(["--model", "chosen"]) == 7
     assert launched[0][0] == ["--model", "chosen"]
+
+
+PROVIDER = launcher._native_footer.options()[1]
+
+
+def _footer_launch(monkeypatch, args, *, tmux=False):
+    """Start with stand-ins. Returns what happened and the arguments of Codex."""
+    from tokenpak.companion.statusline import launch as display
+    from tokenpak.companion.statusline import terminal
+
+    events, command = [], []
+    monkeypatch.delenv("TOKENPAK_STATUS_SURFACE", raising=False)
+    monkeypatch.setenv("TMUX", "fixture") if tmux else monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.setattr(display, "interactive", lambda args, client: "exec" not in args)
+    monkeypatch.setattr(launcher.shutil, "which", lambda name: "/fixture/tmux")
+    monkeypatch.setattr(terminal, "launch", lambda *a, **kw: events.append("terminal") or 0)
+    monkeypatch.setattr(display, "start_writer", lambda env: events.append("writer") or "w")
+    monkeypatch.setattr(display, "stop_writer", lambda writer: events.append(f"stop {writer}"))
+    monkeypatch.setattr(display, "start_panel", lambda env: events.append("panel") or "%1")
+    monkeypatch.setattr(display, "stop_panel", lambda panel, env: None)
+
+    def child(argv, env, *, on_start=None):
+        command[:] = argv
+        assert (env.get("TOKENPAK_CODEX_STATUSLINE") == "1") is (PROVIDER in argv)
+        return 0, launcher.empty_usage()
+
+    monkeypatch.setattr(launcher, "_run_codex_process", child)
+    assert launcher.main(args) == 0
+    return events, command
+
+
+@pytest.mark.parametrize("tmux", [True, False])
+@pytest.mark.parametrize("surface", ["on", "auto", "native"])
+def test_codex_draws_the_footer_itself_if_it_can(monkeypatch, tmp_path, capsys, surface, tmux):
+    _stub_setup(monkeypatch, tmp_path)
+    asked = []
+
+    def problem(args, **options):
+        asked.append((args, options))
+        return ""
+
+    monkeypatch.setattr(launcher._native_footer, "problem", problem)
+    events, command = _footer_launch(
+        monkeypatch, [f"--status-surface={surface}", "--foo"], tmux=tmux
+    )
+    assert events == ["writer", "stop w"]  # No panel, and no terminal of its own.
+    assert "panel" not in capsys.readouterr().err
+    settings, rest = _mcp_settings(command)
+    assert settings["TOKENPAK_CODEX_STATUSLINE"] == "1"
+    assert rest == ["codex", "-c", "tui.terminal_title=[]", "-c", PROVIDER, "--foo"]
+    ((args, options),) = asked
+    assert args == ["--foo"] and options["asked"] is (surface == "native")
+    # A new home gets the settings of the user later, so these count.
+    assert (options["binary"], options["home"]) == ("codex", tmp_path / "user" / ".codex")
+
+
+@pytest.mark.parametrize(
+    "surface,tmux,expected",
+    [
+        ("on", False, ["terminal"]),
+        ("on", True, ["writer", "panel", "stop w"]),
+        ("auto", False, ["stop None"]),
+        ("auto", True, ["writer", "panel", "stop w"]),
+        ("native", False, ["stop None"]),
+        ("native", True, ["stop None"]),
+        ("tmux", False, ["terminal"]),
+        ("tmux", True, ["writer", "panel", "stop w"]),
+        ("off", False, ["stop None"]),
+        ("off", True, ["stop None"]),
+    ],
+)
+def test_an_older_codex_has_the_same_footer_as_before(
+    monkeypatch, tmp_path, capsys, surface, tmux, expected
+):
+    _stub_setup(monkeypatch, tmp_path)
+    events, command = _footer_launch(monkeypatch, [f"--status-surface={surface}"], tmux=tmux)
+    assert events == expected
+    assert PROVIDER not in command
+    assert ("no footer in Codex: too old" in capsys.readouterr().err) is (surface == "native")
+
+
+@pytest.mark.parametrize("surface", ["tmux", "off"])
+def test_the_choice_of_the_user_counts_before_the_version(monkeypatch, tmp_path, surface):
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        launcher._native_footer, "problem", lambda *a, **kw: pytest.fail("not needed")
+    )
+    events, command = _footer_launch(monkeypatch, [f"--status-surface={surface}"], tmux=True)
+    assert PROVIDER not in command and ("panel" in events) is (surface == "tmux")
+
+
+@pytest.mark.parametrize("why", ["exec", "disabled", "not registered"])
+def test_codex_draws_no_footer_without_a_screen_or_a_server(monkeypatch, tmp_path, why):
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(launcher._native_footer, "problem", lambda *a, **kw: "")
+    if why == "disabled":
+        launcher.CompanionConfig.from_env().enabled = False
+    if why == "not registered":
+        monkeypatch.setattr(mcp_config, "_register", lambda env_vars=None, codex_home=None: False)
+    events, command = _footer_launch(monkeypatch, ["exec"] if why == "exec" else [])
+    assert events == ["stop None"] and PROVIDER not in command
+
+
+def test_a_home_with_settings_is_the_one_to_ask(monkeypatch, tmp_path):
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "workspace")
+    home = sh.select_paths(workspace_dir=tmp_path).home
+    home.mkdir(parents=True)
+    (home / "config.toml").write_text('model = "x"\n')
+    asked = []
+    monkeypatch.setattr(
+        launcher._native_footer, "problem", lambda args, *, home, **kw: asked.append(home) or ""
+    )
+    assert launcher._codex_draws_footer([], "on") is True
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "wrong")
+    assert launcher._codex_draws_footer([], "on") is False
+    assert asked == [home]
 
 
 @pytest.mark.parametrize("mode", ["off", "auto", "disabled", "missing-tmux"])
@@ -176,7 +295,7 @@ def test_footer_opt_out_and_missing_dependency_keep_native_launch(
     _stub_setup(monkeypatch, tmp_path)
     monkeypatch.delenv("TMUX", raising=False)
     monkeypatch.delenv("TOKENPAK_STATUS_SURFACE", raising=False)
-    monkeypatch.setattr(display, "interactive", lambda args: True)
+    monkeypatch.setattr(display, "interactive", lambda *args: True)
     monkeypatch.setattr(launcher.shutil, "which", lambda name: None)
     monkeypatch.setattr(
         terminal, "launch", lambda *a, **kw: pytest.fail("unexpected terminal wrapper")

@@ -28,20 +28,37 @@ The footer refreshes every two seconds, including while idle, using Claude's
 
 ## Codex
 
-`tokenpak codex` opens a small forecast pane below Codex by default. Inside tmux
-it uses the current session; outside tmux it opens a private terminal session.
-The pane closes when that companion exits. No extra flag is needed:
+If your Codex can show status lines of MCP servers (tested with 0.179.0), `tokenpak
+codex` shows the TokenPak footer there. No extra flag is needed, and your Codex
+settings do not change:
 
 ```sh
 tokenpak codex
 ```
 
+A status line that you chose in Codex stays. To see the TokenPak footer for one launch:
+
+```sh
+tokenpak codex --status-surface=native
+```
+
+The [companion guide](https://github.com/tokenpak/tokenpak/blob/main/tokenpak/companion/GUIDE.md#the-footer-of-codex) names its
+fields and settings. On Linux and macOS, a background process keeps the figures of the
+session up to date. Windows has no such process yet, so the footer has the facts of Codex,
+the budget and the cache there, but no guard state and no forecast.
+
+### Older versions of Codex
+
+On Linux and macOS, `tokenpak codex` opens a small forecast pane below an older Codex.
+Inside tmux it uses the current session; outside tmux it opens a private terminal
+session. The pane closes when that companion exits. `--status-surface=tmux` selects the
+pane also for a newer Codex. There is no pane on Windows.
+
 The pane requires `tmux`. If it is missing, the default launch explains the
 dependency and continues without the footer. Explicit `--status-surface=tmux`
 requires it and reports an error when unavailable. A private tmux server uses its own configuration;
 existing servers, panes, and bindings are preserved. Detaching keeps the session
-running and prints the command to reattach. This is a terminal pane, not an
-extension of Codex's built-in `/statusline` fields.
+running and prints the command to reattach.
 
 The optional `auto` mode never starts a multiplexer. In an ordinary terminal it
 prints the panel option and leaves Codex's own interface in place. Noninteractive
@@ -58,7 +75,7 @@ tokenpak claude --status-surface=off
 ```
 
 `TOKENPAK_STATUS_SURFACE=off` disables both adapters. Supported surface values
-are `on` (default), `auto`, `native` (Claude), `tmux` (Codex), and `off`. An explicit
+are `on` (default), `auto`, `native`, `tmux` (Codex on Linux and macOS), and `off`. An explicit
 flag overrides the environment variable. Native arguments after
 `--` are forwarded without interpretation.
 

@@ -553,6 +553,7 @@ class TestCodexWindowTitle:
         binary.write_text("stub", encoding="utf-8")
         monkeypatch.setattr(codex_windows_launcher._paths, "home", lambda: state)
         monkeypatch.setenv("TOKENPAK_CODEX_BINARY", str(binary))
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
         monkeypatch.delenv("TOKENPAK_COMPANION_TITLE", raising=False)
 
         class _Health:
@@ -599,6 +600,7 @@ class TestCodexWindowTitle:
         binary.write_text("stub", encoding="utf-8")
         monkeypatch.setattr(codex_windows_launcher._paths, "home", lambda: state)
         monkeypatch.setenv("TOKENPAK_CODEX_BINARY", str(binary))
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
 
         class _Health:
             def __enter__(self):
