@@ -12,6 +12,16 @@ mechanism differs.
 
 from __future__ import annotations
 
+__all__ = (
+    "SERVER_NAME",
+    "TYPE_CHECKING",
+    "get_env_vars",
+    "is_registered",
+    "python_spawn_prefix",
+    "register",
+    "unregister",
+)
+
 import os
 import subprocess
 import sys

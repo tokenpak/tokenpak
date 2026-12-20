@@ -26,6 +26,8 @@ Rules:
 
 from __future__ import annotations
 
+__all__ = ("main",)
+
 import sys
 from pathlib import Path
 

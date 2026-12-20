@@ -28,7 +28,6 @@ __all__ = (
     "RiskEstimate",
     "block",
     "block_store_unavailable",
-    "block_subagent",
     "build_rolling_cap_block",
     "cancelled",
     "estimate_only",

@@ -9,6 +9,16 @@ is no ``config.yaml``. To read never changes a file. The first command that
 writes a setting moves the older file to ``config.yaml``.
 """
 
+__all__ = (
+    "config_load_error",
+    "config_read_path",
+    "config_write_path",
+    "generate_default_yaml",
+    "get",
+    "get_all",
+    "load_config",
+)
+
 import json as _json
 import locale
 import math

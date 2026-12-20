@@ -8,6 +8,8 @@ coverage; every response preserves that ineligibility explicitly.
 
 from __future__ import annotations
 
+__all__ = ("handle_post",)
+
 import hashlib
 import hmac
 import json

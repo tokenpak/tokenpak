@@ -9,6 +9,8 @@ never go there.
 
 from __future__ import annotations
 
+__all__: list[str] = []
+
 import re
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 

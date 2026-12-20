@@ -3,6 +3,14 @@
 
 from __future__ import annotations
 
+__all__ = (
+    "DiagResult",
+    "ERROR",
+    "OK",
+    "WARNING",
+    "cmd_diagnose",
+)
+
 import json
 import os
 import shutil

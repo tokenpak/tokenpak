@@ -7,6 +7,16 @@ source of conversation text; this writer never fabricates token or cost facts.
 
 from __future__ import annotations
 
+__all__ = (
+    "MAX_LINE_BYTES",
+    "MAX_TRANSCRIPT_BYTES",
+    "journal_write_dir",
+    "main",
+    "record",
+    "transcript_turns",
+    "valid_session",
+)
+
 import copy
 import json
 import os

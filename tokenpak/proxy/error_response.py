@@ -26,6 +26,14 @@ Provider-specific formats audited:
 
 from __future__ import annotations
 
+__all__ = (
+    "STATEFUL_API_UNSUPPORTED",
+    "STATEFUL_API_UNSUPPORTED_STATUS",
+    "STATEFUL_SURFACES_REGISTRY",
+    "build_stateful_api_unsupported_error",
+    "normalize_upstream_error",
+)
+
 import json
 from typing import Optional
 

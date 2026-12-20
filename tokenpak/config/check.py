@@ -10,6 +10,8 @@ effect: no part of TokenPak reads the name, or no part uses the value.
 
 from __future__ import annotations
 
+__all__: list[str] = []
+
 import difflib
 import importlib.util
 import math
