@@ -349,11 +349,13 @@ class WindowsPackagedLaunchers(unittest.TestCase):
         hooks = [h for entries in overlay["hooks"].values() for e in entries for h in e["hooks"]]
         self.assertTrue(any(h.get("args", [])[-1:] == ["bind"] for h in hooks))
         self.assertTrue(
-            any("tokenpak.companion.hooks.pre_send" in h.get("args", []) for h in hooks)
+            any("tokenpak.companion.hooks.pre_send" in " ".join(h.get("args", [])) for h in hooks)
         )
         for hook in hooks:
             self.assertEqual(Path(hook["command"]), Path(sys.executable))
-            self.assertEqual("-P" in hook["args"], sys.version_info >= (3, 11))
+            # Python 3.10 has no ``-P``: the code takes the current folder off the path itself.
+            safe = "-P" if sys.version_info >= (3, 11) else "import sys; sys.path.pop(0); "
+            self.assertTrue(any(arg.startswith(safe) for arg in hook["args"]), hook)
         mcp = json.loads(Path(args[args.index("--mcp-config") + 1]).read_text(encoding="utf-8"))
         self.assertEqual(mcp["mcpServers"]["tokenpak-companion"]["env"][SESSION_ENV], str(session))
         self.assertEqual(

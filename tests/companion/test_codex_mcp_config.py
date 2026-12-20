@@ -6,6 +6,7 @@ from __future__ import annotations
 import subprocess
 import sys
 
+from tokenpak._python_spawn import python_module_command
 from tokenpak.companion.codex import mcp_config
 
 
@@ -40,12 +41,12 @@ def test_register_spawn_uses_safe_path_mode_on_py311_plus(monkeypatch) -> None:
 
 
 def test_register_spawn_omits_safe_path_flag_on_py310(monkeypatch) -> None:
-    """-P does not exist on Python 3.10; the flag must be version-gated."""
+    """-P does not exist on Python 3.10; tests/test_start_outside_project.py runs the command."""
     monkeypatch.setattr(sys, "version_info", (3, 10, 13, "final", 0))
     cmd = _capture_register_cmd(monkeypatch)
     assert "-P" not in cmd
-    exe_idx = cmd.index(sys.executable)
-    assert cmd[exe_idx + 1 : exe_idx + 3] == ["-m", "tokenpak.companion.mcp.server"]
+    command = python_module_command("tokenpak.companion.mcp.server", version_info=(3, 10))
+    assert cmd[cmd.index("--") + 1 :] == command
 
 
 def test_register_env_vars_precede_separator(monkeypatch) -> None:

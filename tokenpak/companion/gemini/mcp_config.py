@@ -21,9 +21,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from tokenpak import _paths
+from tokenpak._python_spawn import python_module_command
 
 from .. import _proxy_endpoint as _endpoint
-from .._python_spawn import python_spawn_prefix
 from ._atomic_io import (
     OwnershipRecord,
     locked,
@@ -87,11 +87,8 @@ def build_mcp_env(
 
 def build_server_entry(env_vars: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Build the stdio MCP server config object for ``tokenpak-companion``."""
-    python_prefix = python_spawn_prefix()
-    entry: dict[str, Any] = {
-        "command": python_prefix[0],
-        "args": [*python_prefix[1:], "-m", MCP_MODULE],
-    }
+    executable, *start = python_module_command(MCP_MODULE)
+    entry: dict[str, Any] = {"command": executable, "args": start}
     if env_vars:
         entry["env"] = dict(env_vars)
     return entry
@@ -223,7 +220,7 @@ def mcp_registration_state(
         isinstance(command, str)
         and command.strip()
         and isinstance(args, list)
-        and MCP_MODULE in args
+        and any(MCP_MODULE in str(arg) for arg in args)
     ):
         return "invalid", f"{SERVER_NAME} in {target} does not start {MCP_MODULE}"
     return "owned", f"{SERVER_NAME} registered in {target}"

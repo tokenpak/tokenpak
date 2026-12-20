@@ -24,7 +24,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from .._python_spawn import python_spawn_prefix
+from tokenpak._python_spawn import python_module_command
+
 from ._atomic_io import (
     OwnershipRecord,
     locked,
@@ -74,8 +75,8 @@ GEMINI_EVENTS: tuple[tuple[str, str, int], ...] = (
 
 def _format_hook_command(client: str, event: str) -> str:
     """Build a shell-safe command invoking our native Python hook runner."""
-    executable, *flags = python_spawn_prefix()
-    argv = [executable, "-X", "utf8", *flags, "-m", HOOK_RUNNER_MODULE, client, event]
+    executable, *start = python_module_command(HOOK_RUNNER_MODULE)
+    argv = [executable, "-X", "utf8", *start, client, event]
     if os.name == "nt":
         return subprocess.list2cmdline(argv)
     return shlex.join(argv)

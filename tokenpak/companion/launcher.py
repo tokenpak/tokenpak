@@ -42,10 +42,12 @@ import unicodedata
 from pathlib import Path
 from typing import Any, TextIO
 
+from tokenpak._python_spawn import python_module_command
+from tokenpak._python_spawn import python_spawn_prefix as python_spawn_prefix  # a public name
+
 from .._formatting.colors import Color
 from . import _proxy_endpoint as _endpoint
 from . import _style, _titles
-from ._python_spawn import python_module_command, python_spawn_prefix
 from .config import CompanionConfig
 
 # ---------------------------------------------------------------------------
@@ -635,16 +637,13 @@ def _generated_dir(config: CompanionConfig, run_dir: Path | None) -> Path:
 
 def _write_mcp_config(config: CompanionConfig, *, run_dir: Path | None = None) -> str:
     """Write the MCP server configuration for one launch."""
-    python_prefix = python_spawn_prefix()
+    executable, *start = python_module_command("tokenpak.companion.mcp.server")
     mcp_data = {
         "mcpServers": {
             "tokenpak-companion": {
                 "type": "stdio",
-                "command": python_prefix[0],
-                # -P on Python 3.11+ keeps the launch directory off sys.path
-                # so a ``tokenpak`` dir/symlink in the cwd can't shadow the
-                # installed package. Python 3.10 does not recognize the flag.
-                "args": [*python_prefix[1:], "-m", "tokenpak.companion.mcp.server"],
+                "command": executable,
+                "args": start,
             }
         }
     }

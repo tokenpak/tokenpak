@@ -21,7 +21,8 @@ from types import SimpleNamespace
 import pytest
 
 import tokenpak
-from tokenpak.companion import _python_spawn, launcher, windows_claude
+from tokenpak import _python_spawn
+from tokenpak.companion import launcher, windows_claude
 from tokenpak.companion.codex import windows_launcher
 from tokenpak.companion.config import CompanionConfig
 from tokenpak.companion.hooks import windows_native
@@ -225,17 +226,34 @@ def test_windows_codex_missing_binary_is_an_observable_failure(profile, monkeypa
 
 @pytest.mark.parametrize("version,expect_p", [((3, 10), False), ((3, 12), True)])
 def test_native_commands_follow_interpreter_version(monkeypatch, version, expect_p):
-    prefix = _python_spawn.python_spawn_prefix(
-        executable="C:/Py thon/python.exe", version_info=version
-    )
-    monkeypatch.setattr(windows_claude, "python_spawn_prefix", lambda: list(prefix))
+    interpreter = SimpleNamespace(executable="C:/Py thon/python.exe", version_info=version)
+    monkeypatch.setattr(_python_spawn, "sys", interpreter)
     hook = windows_claude.native_hook("bind")
     assert hook["command"] == "C:/Py thon/python.exe"
     assert ("-P" in hook["args"]) is expect_p
-    assert hook["args"][-3:] == ["-m", "tokenpak.companion.hooks.windows_native", "bind"]
+    assert "tokenpak.companion.hooks.windows_native" in hook["args"][-2]
+    assert hook["args"][-1] == "bind"
     script = base64.b64decode(windows_claude.status_command().rsplit(" ", 1)[1]).decode("utf-16-le")
-    assert ("-P -m" in script) is expect_p
-    assert "tokenpak.companion.hooks.windows_native status" in script
+    assert ("'-P' '-m'" in script) is expect_p
+    assert "& 'C:/Py thon/python.exe' '-X' 'utf8' " in script
+
+
+@pytest.mark.parametrize("new", [(3, 10), (3, 12)])
+@pytest.mark.parametrize("old", [(3, 10), (3, 12)])
+def test_hooks_of_another_python_are_replaced(monkeypatch, old, new):
+    settings: dict = {}
+    for version in (old, new):
+        interpreter = SimpleNamespace(executable=sys.executable, version_info=version)
+        monkeypatch.setattr(_python_spawn, "sys", interpreter)
+        settings = _native_settings(settings)
+    expected = windows_claude.native_hook("prompt")
+    prompts = [hook for group in settings["hooks"]["UserPromptSubmit"] for hook in group["hooks"]]
+    assert prompts.count(expected) == 1
+    assert all(
+        hook["args"][2:-1] == windows_claude.native_hook("bind")["args"][2:-1]
+        for hook in prompts
+        if hook != expected
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -386,7 +404,8 @@ def test_generated_native_commands_execute(profile):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="NOT-TESTABLE off Windows: Git Bash statusLine")
-def test_status_command_survives_actual_git_bash(profile):
+def test_status_command_survives_actual_git_bash(profile, monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", str(Path(windows_claude.__file__).parents[2]))
     git_bash = Path("C:/Program Files/Git/bin/bash.exe")
     if not git_bash.is_file():
         pytest.skip("Git Bash not installed")

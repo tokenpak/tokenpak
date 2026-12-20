@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
+from tokenpak._python_spawn import python_module_command
 from tokenpak.companion.config import CompanionConfig
 from tokenpak.companion.gemini import (
     clients,
@@ -224,7 +225,8 @@ class TestMcpConfig:
         assert data["selectedAuthType"] == "gemini-api-key"
         assert "git" in data["mcpServers"]
         entry = data["mcpServers"][mcp_config.SERVER_NAME]
-        assert mcp_config.MCP_MODULE in entry["args"]
+        command = python_module_command(mcp_config.MCP_MODULE)
+        assert [entry["command"], *entry["args"]] == command
         assert entry["env"]["TOKENPAK_COMPANION_BUDGET"] == "7.5"
         assert entry["env"]["TOKENPAK_COMPANION_PROFILE"] == "lean"
         assert entry["env"]["TOKENPAK_PROXY_URL"] == "http://127.0.0.1:8766"

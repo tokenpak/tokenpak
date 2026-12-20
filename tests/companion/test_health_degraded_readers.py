@@ -9,6 +9,7 @@ from io import BytesIO
 
 import pytest
 
+from tokenpak._python_spawn import python_module_command
 from tokenpak.cli.commands.dashboard_tunnel import _health_response_ok, wait_for_dashboard_health
 from tokenpak.companion import _proxy_endpoint, launcher, windows_claude
 from tokenpak.companion.codex import windows_launcher
@@ -112,7 +113,12 @@ def test_windows_launcher_health(health_server, native_launcher, monkeypatch, tm
     if live:
         assert calls[0][0] == binary
     else:
-        assert calls[0][-5:] == ["-m", "tokenpak", "start", "--port", str(port)]
+        assert calls[0] == _start_command(port)
+
+
+def _start_command(port):
+    executable, *start = python_module_command("tokenpak")
+    return [executable, "-X", "utf8", *start, "start", "--port", str(port)]
 
 
 _BAD_VERSIONS = [
@@ -172,7 +178,7 @@ def native_session(request, monkeypatch, tmp_path):
         assert probes == [("http://127.0.0.1:18766/health", 3.0)] * len(bodies)
         assert len(calls) == int(live) + int(restarted)
         if restarted:
-            assert calls[0][-5:] == ["-m", "tokenpak", "start", "--port", "18766"]
+            assert calls[0] == _start_command(18766)
         if live:
             assert calls[-1][0] == binary
 

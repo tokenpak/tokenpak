@@ -35,6 +35,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from tokenpak._python_spawn import python_module_command
+
 from ._loopback_url import matches_any, same_endpoint
 from .install import _DEFAULT_CLAUDE_PROXY_URL
 
@@ -568,7 +570,7 @@ def _confirm_hard(ops: list[Op], retained: list[Path], run_pip: bool) -> bool:
 
 
 def _pip_uninstall_cmd() -> list[str]:
-    return [sys.executable, "-m", "pip", "uninstall", "-y", "tokenpak"]
+    return [*python_module_command("pip"), "uninstall", "-y", "tokenpak"]
 
 
 def _run_pip_uninstall(receipt: Receipt) -> None:
