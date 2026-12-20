@@ -22,7 +22,7 @@ A config field has an invalid value.
 - Invalid format (e.g., URL is malformed)
 
 **Fix:**
-1. Check the field mentioned in the error
+1. Check the field mentioned in the error. `tokenpak config validate` names all wrong values
 2. Verify the type and value match requirements
 3. Reload config and retry
 
@@ -47,7 +47,7 @@ Config file is not valid YAML or doesn't exist.
 
 **Fix:**
 1. Show the file in effect: `tokenpak config path`
-2. Check it: `tokenpak home validate`
+2. Check it: `tokenpak config validate`
 3. Fix syntax errors or update file path
 
 ---

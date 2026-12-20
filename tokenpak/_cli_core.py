@@ -1423,7 +1423,7 @@ def _start_proxy(args: CommandArgs, *, restart: bool) -> int:
                 print(f"  {_err}", file=_sys.stderr)
             print("\nFix config and retry:", file=_sys.stderr)
             print("  • Run 'tokenpak setup' to regenerate the local config", file=_sys.stderr)
-            print("  • Or use: tokenpak config-check <file>", file=_sys.stderr)
+            print("  • Or check it: tokenpak config validate", file=_sys.stderr)
             return EXIT_NOT_CONFIGURED
         # The proxy refuses every request if the guard cannot read its settings.
         # An unknown setting counts also when the guard is off.
@@ -1435,6 +1435,7 @@ def _start_proxy(args: CommandArgs, *, restart: bool) -> int:
                 _effective_config()
             except FileNotFoundError:
                 pass  # TOKENPAK_CONFIG names a file that does not exist.
+        _print_config_problems()
     except Exception as _e:
         print(f"Could not validate proxy configuration: {_e}", file=sys.stderr)
         return EXIT_NOT_CONFIGURED
@@ -2186,6 +2187,22 @@ def _resolve_serve_port(flag_port: int | None) -> int:
     from tokenpak.core.runtime._proxy_port import selected_port
 
     return selected_port(flag_port, strict=True)
+
+
+def _print_config_problems() -> None:
+    """Name each setting that the proxy will not use as it is in the file."""
+    from tokenpak.config.check import check_file
+    from tokenpak.core.config_loader import config_read_path
+
+    path = config_read_path()
+    try:
+        problems = check_file(path)
+    except Exception:  # The start itself names a file that it cannot use.
+        return
+    if problems:
+        print(_display_text(f"⚠ {path}:"), file=sys.stderr)
+    for problem in problems:
+        print(_display_text(f"  ⚠ {problem}"), file=sys.stderr)
 
 
 def cmd_serve(args: CommandArgs) -> int | None:
@@ -7059,92 +7076,24 @@ def cmd_config_sync(args: CommandArgs) -> None:
 
 
 def cmd_config_validate(args: CommandArgs) -> int | None:
-    """Validate config against schema.
+    """Check the configuration file in effect, or the one that --config names."""
+    from tokenpak.cli.commands.validate_config import report
+    from tokenpak.cli.exit_codes import EXIT_FAILURE
+    from tokenpak.core.config_loader import config_read_path
 
-    With --config FILE: validates a proxy config file (JSON/YAML) against JSON Schema.
-    Without --config: validates the TokenPak meta config (config.json).
-    """
-    from tokenpak.cli.exit_codes import (
-        EXIT_CORRUPT_STATE,
-        EXIT_FAILURE,
-        EXIT_NOT_CONFIGURED,
-        EXIT_OK,
-    )
-
-    # Route to JSON schema validator when --config is provided
     config_file = getattr(args, "config_file", None)
-    if config_file:
-        from tokenpak.cli.commands.validate_config import run as _schema_validate
+    result = report(Path(config_file).expanduser() if config_file else config_read_path())
+    if config_file or result:
+        return result
 
-        rc = _schema_validate(config_file)
-        if rc != 0:
-            sys.exit(rc)
-        return None
-
-    # --- TokenPak meta config validation (legacy) ---
+    # `config sync` keeps a hash and versions in the `meta` part of config.json.
     required_meta_fields = ["configVersion", "tokenpakVersion", "lastUpdated", "configHash"]
-
     try:
-        cfg = _json_object(json.loads(_TOKENPAK_CFG.read_text()))
-    except Exception as exc:
-        # A validator that cannot read its target has not validated anything.
-        # Returning 0 here reported success to `set -e` scripts and CI.
-        # The legacy meta config (config.json) is a different artifact from the
-        # config `setup` writes (config.yaml), and nothing creates it on a modern
-        # install. Telling the user to run `setup` was a loop: setup succeeds,
-        # this still fails, forever. A correctly-configured install with no
-        # legacy meta config has nothing to validate here and is not an error —
-        # returning non-zero for it broke `config validate && …` wrappers.
-        # A file that exists but will not parse is its own state, distinct from
-        # one that is absent — the repo carries EXIT_CORRUPT_STATE and a test
-        # named test_corrupt_config_is_not_missing_config for exactly this.
-        # `config_read_path()` tests existence only, and its candidate list
-        # includes config.json, so probing with it would hand back the very file
-        # that just failed to parse and report success on it.
-        if _TOKENPAK_CFG.exists():
-            print(
-                _display_text(
-                    f"✗ The TokenPak meta config at {_TOKENPAK_CFG} exists but could not be read."
-                )
-            )
-            print(_display_text(f"  {exc}"))
-            print("  This is a corrupt config, not a missing one — repair or remove the file.")
-            return EXIT_CORRUPT_STATE
-
-        _modern = None
-        try:
-            from tokenpak import _paths as _vp_paths
-
-            _modern = _vp_paths.config_read_path()
-        except Exception:
-            _modern = None
-        if _modern is not None and _modern != _TOKENPAK_CFG:
-            # config_read_path() is an EXISTENCE probe. Claiming "✓ configured
-            # at <file>" on the strength of it made `config validate` exit 0 on a
-            # config that `start` (8) and `status` both refuse to parse — a
-            # fail-open regression against merge-base, on the file every modern
-            # install has. Validate means read it.
-            try:
-                import yaml as _v_yaml
-
-                with open(_modern, encoding="utf-8") as _vf:
-                    _v_yaml.safe_load(_vf)
-            except FileNotFoundError:
-                pass  # vanished between probe and read; fall through to the
-                # not-configured path below rather than claim either way.
-            except Exception as _v_exc:
-                print(_display_text(f"✗ The config at {_modern} could not be parsed: {_v_exc}"))
-                print("  This is a corrupt config, not a missing one — repair or remove the file.")
-                return EXIT_CORRUPT_STATE
-            else:
-                print("✓ No legacy meta config to validate.")
-                print(_display_text(f"  This install is configured at {_modern}."))
-                print("  To validate a proxy config file: tokenpak config validate --config <file>")
-                return EXIT_OK
-        print(_display_text(f"✗ Could not read the TokenPak meta config at {_TOKENPAK_CFG}: {exc}"))
-        print("  This install has no configuration at all — run `tokenpak setup`.")
-        print("  To validate a proxy config file instead: --config <file>")
-        return EXIT_NOT_CONFIGURED
+        cfg = _json_object(json.loads(_TOKENPAK_CFG.read_text(encoding="utf-8-sig")))
+    except (OSError, ValueError):
+        return None
+    if "meta" not in cfg:
+        return None
 
     errors: list[str] = []
     warnings: list[str] = []
@@ -7435,12 +7384,14 @@ def _build_config_mgmt_parser(sub: Subparsers) -> None:
     p_pull.set_defaults(func=cmd_config_pull)
 
     # validate
-    p_val = csub.add_parser("validate", help="Validate config against schema")
+    p_val = csub.add_parser(
+        "validate", help="Check the configuration file: wrong values and unknown names"
+    )
     p_val.add_argument(
         "--config",
         dest="config_file",
         metavar="FILE",
-        help="Path to proxy config file (JSON/YAML) to validate against schema",
+        help="Check this file and not the one in effect (YAML or JSON)",
     )
     p_val.set_defaults(func=cmd_config_validate)
 
@@ -11138,8 +11089,8 @@ def _build_validate_parser(sub: Subparsers) -> argparse.ArgumentParser:
 
 def _build_config_check_parser(sub: Subparsers) -> argparse.ArgumentParser:
     """Register 'tokenpak config-check' command."""
-    p = sub.add_parser("config-check", help="Validate a proxy config file (JSON)")
-    p.add_argument("file", help="Path to config file (JSON)")
+    p = sub.add_parser("config-check", help="Check a configuration file")
+    p.add_argument("file", help="Path to the file (YAML or JSON)")
     p.set_defaults(func=cmd_config_check)
     return p
 
@@ -11148,9 +11099,9 @@ def _build_validate_config_parser(sub: Subparsers) -> argparse.ArgumentParser:
     """Register 'tokenpak validate-config' command."""
     p = sub.add_parser(
         "validate-config",
-        help="Validate TokenPak config file (YAML or JSON) with detailed checks",
+        help="Check a configuration file: wrong values and unknown names",
     )
-    p.add_argument("file", help="Path to config file (YAML or JSON)")
+    p.add_argument("file", help="Path to the file (YAML or JSON)")
     p.set_defaults(func=cmd_validate_config_cli)
     return p
 
@@ -11221,52 +11172,14 @@ def cmd_vault_health(args: CommandArgs) -> None:
 
 def cmd_validate_config_cli(args: CommandArgs) -> None:
     """CLI wrapper for tokenpak validate-config."""
-    from .cli.cli_validate_config import cmd_validate_config
+    from tokenpak.cli.commands.validate_config import report
 
-    exit_code = cmd_validate_config(args)
-    sys.exit(exit_code)
+    sys.exit(report(Path(args.file).expanduser()))
 
 
 def cmd_config_check(args: CommandArgs) -> None:
-    """Validate a proxy config file (JSON)."""
-    import json
-
-    from tokenpak.core.config_validator import ConfigValidator
-
-    config_path = Path(args.file).expanduser()
-
-    if not config_path.exists():
-        print(f"ERROR: Config file not found: {config_path}")
-        sys.exit(2)
-
-    # Load JSON
-    try:
-        with open(config_path, "r") as f:
-            config = json.load(f)
-    except json.JSONDecodeError as e:
-        print(f"ERROR: Invalid JSON in {config_path}: {e}")
-        sys.exit(2)
-
-    # Validate
-    validator_factory = cast(Callable[[], ConfigValidator], ConfigValidator)
-    validator = validator_factory()
-    errors = validator.validate(config)
-
-    if not errors:
-        print(f"✓ Config is valid: {config_path}")
-        sys.exit(0)
-
-    # Print errors
-    print(f"✗ Config validation failed ({len(errors)} error(s)):\n")
-    for error in errors:
-        print(f"  Field: {error.field}")
-        print(f"    Expected: {error.expected}")
-        print(f"    Actual: {error.actual}")
-        print(f"    Message: {error.message}")
-        print(f"    Fix: {error.suggestion}")
-        print()
-
-    sys.exit(1)
+    """The earlier name of ``validate-config``."""
+    cmd_validate_config_cli(args)
 
 
 def cmd_fleet(args: CommandArgs) -> None:

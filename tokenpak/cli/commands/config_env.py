@@ -228,19 +228,20 @@ def run_doctor(environ: Optional[Mapping[str, str]] = None) -> tuple[list[Check]
         checks.append(Check("D1", "home_resolution", "ok", f"home = {home} (rule: {rule})"))
 
     # D2 — config file presence + parse.
-    from tokenpak.core.config_loader import config_read_path, read_file
+    from tokenpak.config.check import check_file
+    from tokenpak.core.config_loader import config_read_path
 
     config_path = config_read_path()
     if config_path.is_file():
         try:
-            read_file(config_path)
-        except (OSError, ValueError):
+            problems = check_file(config_path)
+        except (OSError, ValueError) as exc:
             checks.append(
                 Check(
                     "D2",
                     "config_file",
                     "fail",
-                    f"{config_path.name} present but unparseable ({config_path})",
+                    f"{config_path.name} present but unparseable ({config_path}): {exc}",
                 )
             )
         else:
@@ -252,6 +253,9 @@ def run_doctor(environ: Optional[Mapping[str, str]] = None) -> tuple[list[Check]
                     f"{config_path.name} present + parses ({config_path})",
                 )
             )
+            for problem in problems:
+                status = "fail" if problem.error else "warn"
+                checks.append(Check("D2", "config_file", status, str(problem)))
     else:
         checks.append(
             Check("D2", "config_file", "info", "no config.yaml — built-in defaults in effect")

@@ -277,7 +277,7 @@ _INPUT_COMMANDS: dict[str, dict[str, str]] = {
     "validate": {"label": "File to validate:", "placeholder": "e.g. ./output.tokpak"},
     "config-check": {
         "label": "Config file to check:",
-        "placeholder": "e.g. ~/.tokenpak/config.yaml",
+        "placeholder": "e.g. ~/.tpk/config.yaml",
     },
 }
 
