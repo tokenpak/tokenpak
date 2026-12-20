@@ -5,6 +5,7 @@
     "activate",
     "cache-audit",
     "claude",
+    "cleanup",
     "codex",
     "compress",
     "config",

@@ -507,9 +507,11 @@ def get_savings_report(db_path: str | Path | None = None, days: int = 30) -> Sav
             )
         except sqlite3.OperationalError as exc:
             if any(
-                key in str(exc) for key in ("no such table", "no such column", "integer overflow")
+                key in str(exc)
+                for key in ("no such table", "no such column", "integer overflow", "locked")
             ):
-                # Legacy/unrecognised schema — do not crash, but do not claim
+                # Legacy/unrecognised schema, or another program works on the
+                # ledger — do not crash, but do not claim
                 # a measurement either: available=False marks these floats as
                 # meaningless so callers render "unavailable" instead of
                 # "$0.00 (0.0%)".

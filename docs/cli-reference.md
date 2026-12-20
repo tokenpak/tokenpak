@@ -328,6 +328,17 @@ Run diagnostics
 - `--conformance` — Run TIP self-conformance checks (alias for `tokenpak tip conformance`)
 - `--lifecycle` — Show only the compact lifecycle summary (installed/setup/routed/proxy/update)
 
+### `tokenpak cleanup`
+
+Shows what can go from the TokenPak home. Nothing changes without --apply. What a running program uses, or what TokenPak cannot check, stays.
+
+**Flags:**
+
+- `--apply` — Do it, after a question
+- `--yes` — Answer the question of --apply with yes
+- `--older-than` — Also delete requests from the ledger that are older, for example 90d, with the notes about them. What a budget or a spend limit still counts stays
+- `--json` — Emit a machine-readable receipt
+
 ### `tokenpak dashboard`
 
 Live dashboard

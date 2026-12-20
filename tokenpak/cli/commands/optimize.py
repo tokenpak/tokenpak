@@ -342,7 +342,7 @@ def _build_recommendations(
                     f"({redundancy['duplicate_memory_blocks']} duplicate memory block(s), "
                     f"{redundancy['expired_telemetry_caches']} expired telemetry cache(s))"
                 ),
-                "apply_cmd": "tokenpak maintenance prune",
+                "apply_cmd": "tokenpak prune",
             }
         )
         n += 1

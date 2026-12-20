@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -173,6 +174,28 @@ def _generate_summary(what_was_done: str, whats_next: str, relevant_files: List[
     return " | ".join(parts) if parts else "(no summary)"
 
 
+def _write(path: Path, handoff: Handoff) -> None:
+    """Replace the file in one step, so a full disk leaves the old text.
+
+    A link stays a link, and the file keeps the rights that it has.
+    """
+    from tokenpak.vault._atomic import _atomic_write
+
+    path = path.resolve()
+    mode = None
+    if os.name != "nt" and path.exists():
+        mode = stat.S_IMODE(path.stat().st_mode)
+    _atomic_write(path, json.dumps(handoff.to_dict(), indent=2), mode=mode)
+
+
+def _changed_at(path: Path) -> float:
+    """0 for a link without a target, or for a file that went in the meantime."""
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 class HandoffManager:
     """Manage context handoffs between agents."""
 
@@ -193,7 +216,7 @@ class HandoffManager:
         return self.handoff_dir / f"{handoff_id}.json"
 
     def _save(self, handoff: Handoff) -> None:
-        self._path_for(handoff.id).write_text(json.dumps(handoff.to_dict(), indent=2))
+        _write(self._path_for(handoff.id), handoff)
 
     def _load(self, handoff_id: str) -> Optional[Handoff]:
         p = self._path_for(handoff_id)
@@ -330,21 +353,27 @@ class HandoffManager:
         self._save(handoff)
         return handoff
 
-    def expire_stale(self) -> int:
-        """Expire all handoffs that have passed their TTL. Returns count expired."""
+    def expire_stale(self, failed: Optional[List[Path]] = None) -> int:
+        """Expire all handoffs that have passed their TTL. Returns count expired.
+
+        *failed* gets the files that could not be changed.
+        """
         expired = 0
         for p in self.handoff_dir.glob("*.json"):
             try:
                 h = Handoff.from_dict(json.loads(p.read_text()))
-                if (
-                    h.status not in (HandoffStatus.APPLIED, HandoffStatus.EXPIRED)
-                    and h.is_expired()
-                ):
-                    h.status = HandoffStatus.EXPIRED
-                    p.write_text(json.dumps(h.to_dict(), indent=2))
-                    expired += 1
+                ended = h.status in (HandoffStatus.APPLIED, HandoffStatus.EXPIRED)
+                if ended or not h.is_expired():
+                    continue
             except Exception:
-                pass
+                continue
+            h.status = HandoffStatus.EXPIRED
+            try:
+                _write(p, h)
+                expired += 1
+            except Exception:  # Also a wrong value in the file, such as a ``null`` list.
+                if failed is not None:
+                    failed.append(p)
         return expired
 
     def list_handoffs(
@@ -355,9 +384,7 @@ class HandoffManager:
     ) -> List[Handoff]:
         """List handoffs, optionally filtered by agent or status."""
         results = []
-        for p in sorted(
-            self.handoff_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True
-        ):
+        for p in sorted(self.handoff_dir.glob("*.json"), key=_changed_at, reverse=True):
             try:
                 h = Handoff.from_dict(json.loads(p.read_text()))
             except Exception:

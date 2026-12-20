@@ -216,6 +216,8 @@ from .url_credentials import (
 
 logger = logging.getLogger(__name__)
 
+_LEDGER_RETRY_S = 5
+
 if TYPE_CHECKING:
     from tokenpak.proxy.admission import AgentConcurrencyGate
     from tokenpak.proxy.custom_providers import CustomProvider
@@ -6288,12 +6290,16 @@ class ProxyServer:
         # SQLite request ledger — resolved via _paths.monitor_db(mode="write").
         # Powers `tokenpak status`, `savings`, dashboards. Async write queue keeps
         # per-request cost <0.1ms. Fail-open: any DB error never breaks the proxy.
-        try:
-            from tokenpak.proxy.config import MONITOR_DB
-
-            self.monitor: _DbMonitor | None = _DbMonitor(MONITOR_DB)
-        except Exception:
-            self.monitor = None
+        self.monitor: _DbMonitor | None = None
+        self._ledger_wait_ended = threading.Event()
+        problem = self._open_ledger()
+        if problem:
+            logger.warning(
+                "The request ledger cannot be opened (%s). TokenPak does not record "
+                "requests until this works. It tries again every %d seconds.",
+                problem,
+                _LEDGER_RETRY_S,
+            )
 
         # Native-OAuth token refresh + cooldown auto-clear. Mirrors the two
         # background tasks server_async.py's ASGI lifespan starts on its own
@@ -6441,6 +6447,12 @@ class ProxyServer:
             # so a failure here changes no live behavior — it only closes the
             # gap for when native OAuth login ships. Never let it block or
             # roll back an already-bound listener.
+            if self.monitor is None:
+                self._ledger_wait_ended.clear()
+                threading.Thread(
+                    target=self._wait_for_ledger, name="tokenpak-ledger-retry", daemon=True
+                ).start()
+
             try:
                 self._oauth_refresher_thread.start()
             except Exception as exc:
@@ -6568,6 +6580,7 @@ class ProxyServer:
         # It is idempotent (a no-op if never started) and touches none of the
         # request-path state the branches below reason about, so it is safe
         # to retire here regardless of which shutdown branch runs next.
+        self._ledger_wait_ended.set()
         try:
             self._oauth_refresher_thread.stop()
         except Exception as exc:
@@ -6721,6 +6734,26 @@ class ProxyServer:
             self._lifecycle_state = "stop_failed"
             raise guard_error
         self._lifecycle_state = "stopped"
+
+    def _open_ledger(self) -> str:
+        """Open the request ledger. Return the problem, or an empty text."""
+        try:
+            from tokenpak.proxy.config import MONITOR_DB
+
+            self.monitor = _DbMonitor(MONITOR_DB)
+        except Exception as exc:
+            return str(exc) or type(exc).__name__
+        return ""
+
+    def _wait_for_ledger(self) -> None:
+        """``tokenpak cleanup`` can hold the ledger for some time while it rewrites it."""
+        while not self._ledger_wait_ended.wait(_LEDGER_RETRY_S):
+            if not self._open_ledger():
+                if self._ledger_wait_ended.is_set():
+                    self.monitor = None  # The proxy has stopped in the meantime.
+                    return
+                logger.warning("The request ledger is open. TokenPak records requests again.")
+                return
 
     def _flush_telemetry(self) -> None:
         """

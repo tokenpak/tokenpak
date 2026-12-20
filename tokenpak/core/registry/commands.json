@@ -834,6 +834,19 @@
       "related": []
     },
     {
+      "command": "cleanup",
+      "tier": "oss",
+      "category": "Control",
+      "description": "Free disk space: old launch folders, expired handoffs, databases",
+      "aliases": [],
+      "usage": "/tokenpak cleanup [--json] [--apply] [--yes] [--older-than 90d]",
+      "detail": "Shows what can go from the TokenPak home. Nothing changes without --apply. What a running program uses, or what TokenPak cannot check, stays.",
+      "related": [
+        "doctor",
+        "uninstall"
+      ]
+    },
+    {
       "command": "cache-audit",
       "tier": "oss",
       "category": "Analytics",
