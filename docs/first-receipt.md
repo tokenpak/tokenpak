@@ -136,11 +136,13 @@ TokenPak could not read the selected database. Check each receipt's
 
 - This is a real request receipt proving local routing, upstream completion,
   ledger persistence, and truthful zero-savings attribution.
-- `tokenpak compress --file prompt.txt` reports before/after counts offline.
+- `tokenpak compress --file request.json` reports before/after counts offline.
+  Text that is not JSON stays as it is, unless you add `--lossy`.
   Use `tokenpak compress --file request.json --raw > compact.json` for just
   the UTF-8 result. Provider request objects retain fields, tool arguments
-  and string contents. A standalone array of plain role/content messages can
-  also have duplicate turns removed. Review the result before using it.
+  and string contents. With `--lossy`, a standalone array of plain role/content
+  messages keeps only the last one of exact copies. Review that result before
+  using it.
 - Companion `prune_context` and `POST /tpk/v1/compress` explicitly reduce
   caller-selected verbose text and report their measured token reduction. They
   are separate from provider-request savings receipts.

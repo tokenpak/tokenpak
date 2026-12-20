@@ -60,7 +60,12 @@ def test_raw_provider_request_roundtrip(tmp_path):
 def test_exact_messages_only():
     original = {"role": "user", "content": "Verify device connections. " * 20 + "enable"}
     near = dict(original, content=original["content"][:-6] + "disable")
-    report = compress(json.dumps([original, original, near]))
+    assert json.loads(compress(json.dumps([original, original, near])).compressed) == [
+        original,
+        original,
+        near,
+    ]
+    report = compress(json.dumps([original, original, near]), lossy=True)
     assert report.dedup_turns_removed == 1
     assert json.loads(report.compressed) == [original, near]
     for data in (
@@ -73,7 +78,7 @@ def test_exact_messages_only():
         [],
         {},
     ):
-        report = compress(json.dumps(data))
+        report = compress(json.dumps(data), lossy=True)
         assert json.loads(report.compressed) == data
         assert report.dedup_turns_removed == 0
 
@@ -84,7 +89,7 @@ def test_exact_messages_only():
         '{"x":1.000000000000000001}',
         '{"x":1,"x":2}',
         r'{"x":"\ud800"}',
-        r'[ {"role": "user", "content":"\ud800"}, {"role":"user","content":"?"} ]',
+        r'[{"role":"user","content":"\ud800"},{"role":"user","content":"?"}]',
         '{"x": NaN }',
         '{"x":1}\n{"x":2}',
         '{"x":',
@@ -93,7 +98,7 @@ def test_exact_messages_only():
     ],
 )
 def test_already_compact_and_ambiguous_json_is_preserved(raw):
-    assert compress(raw).compressed == raw
+    assert compress(raw).compressed == compress(raw, lossy=True).compressed == raw
 
 
 def test_long_strings_and_mixed_line_endings():

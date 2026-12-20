@@ -564,9 +564,11 @@ Start proxy server
 
 ### `tokenpak compress`
 
-Compress a piece of text, JSON, or code using TokenPak's compression.
+Make JSON smaller without loss. Text, code and all other content stay as they are.
 Shows estimated token savings. Use --raw to pipe just the UTF-8 result.
-JSON requests retain all fields. Simple message arrays can lose exact duplicates.
+--lossy shortens other content: it removes lines and says how many. Of exact copies
+in a plain array of messages, only the last one stays. Other JSON, and text that
+starts like JSON (with [ or {), never loses anything.
 
 The default HTTP proxy does not invoke this body-compaction path.
 Use this command explicitly to compress arbitrary content.
@@ -579,6 +581,8 @@ Example:
 
 - `--file`, `-f` — Input file path (reads from stdin if omitted)
 - `--verbose`, `-v` — Preview compressed content
+- `--lossy` — Shorten content that is not JSON. Lines get lost
+- `--target-tokens` — With --lossy: also cut the result at about N tokens
 - `--json` — Output as machine-readable JSON
 - `--raw` — Write only compressed UTF-8 content to stdout
 

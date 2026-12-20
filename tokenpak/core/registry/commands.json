@@ -757,10 +757,10 @@
       "command": "compress",
       "tier": "oss",
       "category": "Optimization",
-      "description": "Compress text/JSON/code content",
+      "description": "Make JSON smaller without loss, or shorten text with --lossy",
       "aliases": [],
-      "usage": "/tokenpak compress [--file PATH] [--json | --raw] [--verbose]",
-      "detail": "Compact text, JSON or code locally. Show estimated token counts, emit a JSON report, or pipe only the UTF-8 result with --raw.",
+      "usage": "/tokenpak compress [--file PATH] [--lossy [--target-tokens N]] [--json | --raw] [--verbose]",
+      "detail": "Make JSON smaller without loss. Other content stays as it is, unless --lossy shortens it. Show estimated token counts, emit a JSON report, or pipe only the UTF-8 result with --raw.",
       "related": ["preview"]
     },
     {
