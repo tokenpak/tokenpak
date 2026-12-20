@@ -81,10 +81,10 @@ def _first_day(older_than: Optional[str]) -> Optional[str]:
     found = re.fullmatch(r"([0-9]{1,6})d", older_than.strip())
     if not found or not int(found[1]):
         raise ValueError(f"--older-than needs a number of days such as 30d, not {older_than!r}")
+    from tokenpak.config.check import _profiles_and_policy
     from tokenpak.core import config_loader
-    from tokenpak.proxy.spend_guard import policy
 
-    limits = policy.load_config()
+    limits = _profiles_and_policy()[1].load_config()
     damaged = config_loader.config_load_error()  # Without a file, the defaults count.
     if damaged:
         raise ValueError(

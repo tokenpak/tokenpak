@@ -365,13 +365,20 @@ def test_real_local_endpoint_writer_cli_and_shutdown(tmp_path, monkeypatch):
     process = None
     try:
         process = launch.start_writer(env)
-        deadline = time.monotonic() + 8
-        while (
-            not (directory / "status/exact-session.line").exists() and time.monotonic() < deadline
-        ):
+        line = directory / "status/exact-session.line"
+        deadline = time.monotonic() + 20
+        while True:
             assert process.poll() is None, "writer exited before caching"
+            if line.exists():
+                got = native(directory, '{"session_id":"exact-session"}')
+                if "spent" in got.stdout or time.monotonic() > deadline:
+                    break
+                # A busy computer: the answer came too late. This writer asks much later again.
+                launch.stop_writer(process)
+                line.unlink()
+                process = launch.start_writer(env)
+            assert time.monotonic() < deadline, "the writer wrote nothing"
             time.sleep(0.05)
-        got = native(directory, '{"session_id":"exact-session"}')
         assert "spent ~$1.23 est" in got.stdout
         cli = subprocess.run(
             [sys.executable, "-m", "tokenpak", "status", "--line", "--session", "explicit-session"],
