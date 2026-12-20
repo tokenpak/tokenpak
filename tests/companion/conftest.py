@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from tokenpak import _paths
-from tokenpak.core.runtime import update_pending
 from tokenpak.status import _footer_config
 
 _LIVE_HOMES = [Path.home() / name for name in (_paths.CANONICAL_DIRNAME, _paths.LEGACY_DIRNAME)]
@@ -30,7 +29,8 @@ def _allow_direct_claude_start(monkeypatch: pytest.MonkeyPatch) -> None:
 def _no_live_footer_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Keep footers independent of the ``footer.json`` and the updates of the developer.
 
-    The variable is for footers in another process. Tests of the settings delete it.
+    The variables are for footers in another process. Tests of the settings delete the
+    one with the preset.
     """
     find = _footer_config.config_path
 
@@ -39,6 +39,6 @@ def _no_live_footer_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
         return None if found is None or found.parent in _LIVE_HOMES else found
 
     monkeypatch.setattr(_footer_config, "config_path", outside_live_homes)
-    monkeypatch.setattr(update_pending, "marker_path", lambda: tmp_path / "no-update.json")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.delenv(_footer_config.ITEMS_ENV, raising=False)
     monkeypatch.setenv(_footer_config.PRESET_ENV, _footer_config.DEFAULT_PRESET)

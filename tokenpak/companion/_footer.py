@@ -36,10 +36,11 @@ from typing import Any
 
 from tokenpak import _paths
 from tokenpak.status import _footer_engine, _footer_state
-from tokenpak.status._footer_config import resolve_layout
+from tokenpak.status._footer_config import DEFAULT_PRESET, PRESETS, resolve_layout
 from tokenpak.status._footer_engine import (
     DEFAULT_CACHE_TTL_SECONDS,
     FooterInput,
+    FooterLayout,
     LimitWindow,
     _amount,
     _finite_number,
@@ -154,11 +155,15 @@ def _cache_saved(payload: Mapping[str, Any], usage: Mapping[str, Any]) -> float 
 
 def _pending_update() -> str:
     """The version of a staged update. It asks no proxy."""
-    from tokenpak.core.runtime import update_pending
-
     try:
-        if not update_pending.marker_path().is_file():
-            return ""  # The comparison of versions is slow to load.
+        # Where `update_pending.marker_path` says. That module is slow to load, and each
+        # redraw is a new process.
+        base = os.environ.get("XDG_STATE_HOME", "").strip()
+        state = Path(base) if os.path.isabs(base) else Path.home() / ".local" / "state"
+        if not (state / "tokenpak" / "pending-release.json").is_file():
+            return ""
+        from tokenpak.core.runtime import update_pending
+
         found = update_pending.detect(probe=False)
     except (OSError, RuntimeError):  # RuntimeError: this user has no home folder.
         return ""
@@ -328,7 +333,7 @@ def format_footer(
         raw_columns = (env.get("COLUMNS") or "").strip()
         if raw_columns.isdecimal() and len(raw_columns) < 10:
             max_columns = _columns(int(raw_columns))
-        elif layout.source != "default" or layout.modes or len(layout.rows) != 1:
+        elif layout != FooterLayout((PRESETS[DEFAULT_PRESET],)):
             # Antigravity gives its width here. The footer of users who did not choose
             # one stays as it was.
             max_columns = _columns(payload.get("terminal_width"))
