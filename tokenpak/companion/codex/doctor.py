@@ -37,7 +37,6 @@ __all__ = (
 import contextvars
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -47,6 +46,8 @@ from typing import Callable
 from tokenpak._python_spawn import python_code_command, python_module_command
 
 from ..config import CompanionConfig
+from . import _files
+from . import hooks as _hooks
 from .mcp_config import SERVER_NAME
 from .rates_snapshot import count as rates_count
 from .rates_snapshot import default_snapshot_path
@@ -109,12 +110,13 @@ def _status_of(raw: "bool | str") -> str:
 
 
 def check_codex_binary() -> "tuple[bool, str]":
-    path = shutil.which("codex")
-    if not path:
-        return False, "codex not on PATH"
     try:
-        result = subprocess.run(["codex", "--version"], capture_output=True, text=True, timeout=5)
-    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        result = subprocess.run(
+            [_hooks._resolve_codex_cli(), "--version"], capture_output=True, text=True, timeout=5
+        )
+    except FileNotFoundError:
+        return False, "codex not on PATH"
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return False, f"codex --version failed: {exc}"
     return result.returncode == 0, result.stdout.strip() or result.stderr.strip()
 
@@ -122,13 +124,13 @@ def check_codex_binary() -> "tuple[bool, str]":
 def check_hooks_feature() -> "tuple[bool, str]":
     try:
         result = subprocess.run(
-            ["codex", "features", "list"],
+            [_hooks._resolve_codex_cli(), "features", "list"],
             capture_output=True,
             env=_codex_env(),
             text=True,
             timeout=10,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return False, f"codex features list failed: {exc}"
     for line in result.stdout.splitlines():
         # Format: "hooks     under development  true"
@@ -142,13 +144,13 @@ def check_hooks_feature() -> "tuple[bool, str]":
 def check_mcp_registered() -> "tuple[bool, str]":
     try:
         result = subprocess.run(
-            ["codex", "mcp", "get", SERVER_NAME],
+            [_hooks._resolve_codex_cli(), "mcp", "get", SERVER_NAME],
             capture_output=True,
             env=_codex_env(),
             text=True,
             timeout=10,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return False, f"codex mcp get failed: {exc}"
     if result.returncode != 0:
         return False, f"{SERVER_NAME} not registered"
@@ -159,39 +161,29 @@ def check_hooks_json() -> "tuple[bool, str]":
     path = _selected_codex_home() / "hooks.json"
     if not path.exists():
         return False, f"{path} missing"
+    repair = "run `tokenpak codex --install-only`"
     try:
-        data = json.loads(path.read_text())
-    except json.JSONDecodeError as exc:
-        return False, f"{path} invalid JSON: {exc}"
+        data = _hooks._load_document(path)
+    except (OSError, ValueError) as exc:
+        return False, f"Codex cannot read {path}: {exc} ({repair})"
 
-    hooks = data.get("hooks")
-    if not isinstance(hooks, dict):
-        return False, "top-level 'hooks' is not a dict (schema mismatch)"
-
-    missing = [e for e in ("UserPromptSubmit", "Stop") if e not in hooks]
+    commands = list(_hooks._own_commands(data))
+    events = list(_hooks.generate_hooks_json()["hooks"])
+    missing = [event for event in events if event not in {name for name, _ in commands}]
     if missing:
-        return False, f"events missing from hooks.json: {missing}"
-
-    for event in ("UserPromptSubmit", "Stop"):
-        groups = hooks.get(event, [])
-        found = any(
-            "tokenpak" in cmd.get("command", "")
-            for group in groups
-            if isinstance(group, dict)
-            for cmd in group.get("hooks", [])
-            if isinstance(cmd, dict)
-        )
-        if not found:
-            return False, f"no tokenpak hook registered for {event}"
-
-    return True, "UserPromptSubmit + Stop both wired"
+        return False, f"no tokenpak hook for {', '.join(missing)} ({repair})"
+    for event, command in commands:
+        fault = _hooks._hook_fault(command)
+        if fault:
+            return False, f"the {event} hook cannot start: {fault} ({repair})"
+    return True, f"{len(events)} hooks wired: {', '.join(events)}"
 
 
 def check_agents_md() -> "tuple[bool, str]":
     path = _selected_codex_home() / "AGENTS.md"
     if not path.exists():
         return False, f"{path} missing"
-    content = path.read_text()
+    content = _files.read_text(path)
     if "# TokenPak Companion" not in content:
         return False, "TokenPak section missing from AGENTS.md"
     return True, f"{path} ({len(content)} bytes)"
