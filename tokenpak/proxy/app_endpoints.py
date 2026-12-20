@@ -56,6 +56,7 @@ from tokenpak.companion.recall import (
     PakListFilters,
 )
 from tokenpak.core._ledger_time import requests_since
+from tokenpak.proxy.request_body import ClientStalled as _ClientStalled
 
 if TYPE_CHECKING:  # noqa: F401 — types only used in string-quoted hints
     from tokenpak.companion.recall import PakRow, RecallStore
@@ -466,6 +467,8 @@ def _read_json_body(handler: Any) -> Optional[dict[str, Any]]:
             return {}
         parsed = json.loads(raw.decode("utf-8"))
         return parsed if isinstance(parsed, dict) else None
+    except _ClientStalled:
+        raise
     except Exception:
         return None
 
