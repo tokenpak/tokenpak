@@ -320,19 +320,19 @@ for each request; it is not served from the legacy route-local cache.
 Loopback clients (`127.0.0.1`, `::1`, and IPv4-mapped loopback) are trusted and
 do not need a proxy-auth credential. Non-loopback access fails closed: set
 `TOKENPAK_PROXY_AUTH_TOKEN` in the proxy environment and send the same value as
-`Authorization: Bearer <token>`. This proxy-auth Bearer is timing-safely
-compared and removed before forwarding; it is distinct from any upstream
-provider credential.
+`Authorization: Bearer <token>` or `X-TokenPak-Auth: <token>`. This proxy-auth
+token is timing-safely compared and removed before forwarding; it is distinct
+from any upstream provider credential.
 
 If `TOKENPAK_PROXY_AUTH_TOKEN` is not configured, every non-loopback request is
 rejected with `403` even if it sends an `Authorization` header. When the setting
-is configured, a missing, malformed, or incorrect Bearer value is rejected with
+is configured, a missing, malformed, or incorrect token is rejected with
 `401`.
 
 **HTTP status codes:**
 - `200` — snapshot returned; inspect `status`, `is_degraded`, and
   `is_shutting_down`
-- `401` — non-loopback proxy authorization is configured, but the Bearer value
+- `401` — non-loopback proxy authorization is configured, but the token
   is missing, malformed, or incorrect
 - `403` — non-loopback access is attempted without
   `TOKENPAK_PROXY_AUTH_TOKEN` configured on the proxy

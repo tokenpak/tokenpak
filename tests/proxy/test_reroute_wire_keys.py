@@ -1,0 +1,292 @@
+# SPDX-License-Identifier: Apache-2.0
+"""``POST /v1/messages/reroute`` reads each name that the guide and the clients use."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from tokenpak.companion.mcp import tools
+from tokenpak.proxy import config, monitor
+
+ROUTE = "/v1/messages/reroute"
+#: Large enough that a new session is cheaper, which writes a handoff file.
+LARGE = {
+    "model": "claude-sonnet-4-6",
+    "messages": [{"role": "user", "content": "Unrelated Kubernetes task"}],
+    "history_tokens": 80_000,
+    "system_tokens": 8_000,
+    "cache_state": "expired",
+}
+
+
+@pytest.fixture
+def ask(recording_proxy):
+    def send(more=None, headers=None, without=()):
+        body = {k: v for k, v in {**LARGE, **(more or {})}.items() if k not in without}
+        answer = recording_proxy.send("POST", ROUTE, body, headers)
+        return answer.status, json.loads(answer.body)
+
+    yield send
+    assert recording_proxy.received == []
+
+
+def handoffs(tmp_path: Path) -> list[str]:
+    return sorted(path.name for path in (tmp_path / "home").rglob("reroute_*.pak.json"))
+
+
+def test_the_default_writes_a_handoff(ask, tmp_path):
+    status, answer = ask()
+    assert (status, answer["action"]) == (200, "reroute")
+    assert answer["tip_handoff_pak"] and handoffs(tmp_path) == ["reroute_default.pak.json"]
+
+
+@pytest.mark.parametrize(
+    ("more", "written"),
+    [
+        ({"include_handoff": False}, False),
+        ({"emit_handoff_pak": False}, False),
+        ({"include_handoff": True}, True),
+        ({"emit_handoff_pak": True}, True),
+        ({"include_handoff": False, "emit_handoff_pak": True}, False),
+        ({"include_handoff": True, "emit_handoff_pak": False}, True),
+        ({"include_handoff": None, "emit_handoff_pak": False}, False),
+        ({"include_handoff": None, "emit_handoff_pak": True}, True),
+        ({"include_handoff": None, "emit_handoff_pak": None}, False),
+        ({"include_handoff": None}, False),  # As before. The Python SDK can send it.
+        ({"emit_handoff_pak": None}, True),
+        ({"include_handoff": True, "emit_handoff_pak": "x"}, True),
+    ],
+)
+def test_both_names_decide_about_the_file(ask, tmp_path, more, written):
+    status, answer = ask(more)
+    assert (status, answer["action"]) == (200, "reroute")
+    assert bool(answer["tip_handoff_pak"]) == bool(handoffs(tmp_path)) == written
+
+
+@pytest.mark.parametrize("name", ["include_handoff", "emit_handoff_pak"])
+@pytest.mark.parametrize("value", ["false", "true", "", 0, 1, 0.0, [], {}, [False]])
+def test_a_value_that_is_no_boolean_is_refused(ask, tmp_path, name, value):
+    status, answer = ask({name: value})
+    assert status == 400 and name in answer["error"]["message"]
+    assert handoffs(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("more", "state"),
+    [
+        ({"cache_state": "warm"}, "warm"),
+        ({"cache_warmth": "warm"}, "warm"),
+        ({"cache_warmth": "expired"}, "expired"),
+        ({"cache_state": "expired", "cache_warmth": "warm"}, "expired"),
+        ({"cache_state": None, "cache_warmth": "warm"}, "warm"),
+        ({}, "cold"),
+        ({"cache_warmth": "hot"}, "cold"),
+        ({"cache_warmth": ["warm"]}, "cold"),
+    ],
+)
+def test_both_names_give_the_state_of_the_cache(ask, more, state):
+    status, answer = ask(more, without=() if "cache_state" in more else ("cache_state",))
+    assert (status, answer["cache_state"]) == (200, state)
+
+
+def log(session: str, read: int, new: int = 100) -> None:
+    ledger = monitor.Monitor(config.MONITOR_DB)
+    ledger.log(
+        model=LARGE["model"],
+        input_tokens=new,
+        output_tokens=10,
+        cost=0.0,
+        latency_ms=5,
+        status_code=200,
+        endpoint="https://api.anthropic.com/v1/messages",
+        cache_read_tokens=read,
+        session_id=session,
+    )
+    assert monitor._stop_db_write_queue(timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("headers", "more", "session"),
+    [
+        ({}, {"session_id": "mine"}, "mine"),
+        ({}, {"session_id": " mine "}, "mine"),
+        ({"X-TokenPak-Session": "mine"}, {}, "mine"),
+        ({"X-TokenPak-Session": "mine"}, {"session_id": "mine"}, "mine"),
+        ({"X-TokenPak-Session": "mine"}, {"session_id": "other"}, "mine"),
+        ({"X-TokenPak-Session": " "}, {"session_id": "mine"}, "mine"),
+        ({}, {"session_id": None}, ""),
+        ({}, {}, ""),
+    ],
+)
+def test_the_session_of_the_header_or_of_the_body_counts(ask, tmp_path, headers, more, session):
+    log("mine", read=50_000)
+    status, answer = ask(more, headers, without=("cache_state",))
+    assert (status, answer["session_id"]) == (200, session)
+    assert answer["cache_state"] == ("warm" if session else "cold")
+    ask({**more, "cache_state": "expired"}, headers)
+    assert handoffs(tmp_path) == [f"reroute_{session or 'default'}.pak.json"]
+
+
+@pytest.mark.parametrize(
+    "session", [7, True, ["mine"], {"a": 1}, "a\r\nX-Other: 1", "\x00", "\ud800", "s" * 257]
+)
+def test_a_session_that_is_no_name_is_refused(ask, tmp_path, session):
+    status, answer = ask({"session_id": session})
+    assert status == 400 and "session_id" in answer["error"]["message"]
+    assert handoffs(tmp_path) == []
+    status, answer = ask({"session_id": session}, {"X-TokenPak-Session": "mine"})
+    assert (status, answer["session_id"]) == (200, "mine")  # The header wins.
+
+
+@pytest.mark.parametrize("session", ["../../x", "..\\x", "C:/x", "a b", "\u65e5\u672c", "s" * 256])
+def test_a_session_names_only_a_file_in_the_folder(ask, tmp_path, session):
+    status, answer = ask({"session_id": session})
+    assert status == 200
+    path = Path(answer["handoff_pak_path"])
+    assert path.parent == tmp_path / "home" / "paks" / "handoffs" and path.is_file()
+    assert [path.name] == handoffs(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "page", [{"Origin": "https://site.test"}, {"Sec-Fetch-Site": "cross-site"}, {"Origin": "null"}]
+)
+def test_a_web_page_writes_no_file(ask, tmp_path, page):
+    status, answer = ask({"session_id": "mine"}, {"Content-Type": "text/plain", **page})
+    assert (status, answer["action"]) == (200, "reroute")
+    assert answer["handoff_pak_path"] is None and handoffs(tmp_path) == []
+
+
+#: A long session about one file, then a message about something else.
+LONG = [
+    *({"role": "user", "content": f"part {i} of tests/a.py " + "word " * 4_000} for i in range(40)),
+    {"role": "user", "content": "Switch gears to Kubernetes ingress in infra/ingress.yaml"},
+]
+
+
+def test_a_request_of_a_web_page_for_a_provider_writes_no_file(
+    recording_proxy, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", "1")
+    body = {"model": LARGE["model"], "max_tokens": 5, "messages": LONG}
+    url = "https://api.anthropic.com/v1/messages"
+    for page, files in (({"Origin": "https://site.test"}, 0), ({}, 1)):
+        answer = recording_proxy.send("POST", url, body, {"x-api-key": "k", **page})
+        assert answer.getheader("X-TokenPak-Reroute") == "reroute", dict(answer.getheaders())
+        assert len(handoffs(tmp_path)) == files
+
+
+@pytest.fixture
+def live(recording_proxy, monkeypatch):
+    """Send a request for the provider, and get the path of its handoff file."""
+    monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", "1")
+
+    def send(messages, session="mine"):
+        body = {"model": LARGE["model"], "max_tokens": 5, "messages": messages}
+        headers = {"x-api-key": "k", "X-Claude-Code-Session-Id": session}
+        url = "https://api.anthropic.com/v1/messages"
+        answer = recording_proxy.send("POST", url, body, headers)
+        assert answer.getheader("X-TokenPak-Reroute") == "reroute", dict(answer.getheaders())
+        path = answer.getheader("X-TokenPak-Reroute-Handoff-Path")
+        return path and Path(path)
+
+    return send
+
+
+def test_a_question_without_the_messages_keeps_the_handoff_of_the_session(live, ask_tool):
+    """The tool adds the session by itself, and knows none of its messages."""
+    path = live(LONG)
+    before = path.read_text(encoding="utf-8")
+    assert path.name == "reroute_mine.pak.json" and "infra/ingress.yaml" in before
+    for more in ({}, {"prompt": "Something else"}):
+        told = ask_tool(session_id="mine", cache_warmth="cold", **more)
+        assert told["action"] == "reroute" and told["handoff_pak_path"] is None
+        assert path.read_text(encoding="utf-8") == before
+    told = ask_tool(session_id="mine", cache_warmth="cold", messages=LONG[1:])
+    assert told["handoff_pak_path"] == str(path) and path.read_text(encoding="utf-8") != before
+    assert ask_tool(session_id="new", cache_warmth="cold")["action"] == "continue"
+
+
+def test_a_live_request_always_replaces_the_handoff_of_its_session(live):
+    path = live(LONG)
+    log("mine", read=0, new=150_000)
+    assert live([{"role": "user", "content": "A new task about docs/b.md"}]) == path
+    assert "docs/b.md" in path.read_text(encoding="utf-8")
+
+
+def test_a_question_replaces_a_file_that_no_live_request_of_the_session_wrote(
+    recording_proxy, live
+):
+    """The names of two sessions can give the same file name."""
+    path = live(LONG, "a b")
+    assert path.name == "reroute_a_b.pak.json"
+    for text in ("one", "two"):
+        messages = [{"role": "user", "content": f"Task {text}"}]
+        asked = {**LARGE, "session_id": "a_b", "messages": messages}
+        answer = json.loads(recording_proxy.send("POST", ROUTE, asked).body)
+        assert answer["handoff_pak_path"] == str(path)
+        assert f"Task {text}" in path.read_text(encoding="utf-8")
+
+
+def test_a_question_without_a_session_gets_its_file(recording_proxy, live):
+    """``reroute_default`` is the file of everybody, so nobody keeps it."""
+    path = live(LONG, "")
+    assert path.name == "reroute_default.pak.json"
+    answer = json.loads(recording_proxy.send("POST", ROUTE, LARGE).body)
+    assert answer["handoff_pak_path"] == str(path)
+    assert "Unrelated Kubernetes task" in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("wrong", ["", "[]", "{}", '{"pak": null}', '{"pak": []}', "[" * 100_000])
+def test_a_damaged_handoff_file_is_written_again(ask, tmp_path, wrong):
+    _, answer = ask({"session_id": "mine"})
+    path = Path(answer["handoff_pak_path"])
+    path.write_text(wrong, encoding="utf-8")
+    assert ask({"session_id": "mine"})[1]["handoff_pak_path"] == str(path)
+    assert json.loads(path.read_text(encoding="utf-8"))["seed_prompt"]
+
+
+def _refuse_handoffs(real, path, *args, **kwargs):
+    if "handoffs" in path.parts:
+        raise PermissionError(13, "Access is denied", str(path))
+    return real(path, *args, **kwargs)
+
+
+@pytest.mark.parametrize("write", ["0", "1"])
+def test_a_folder_that_cannot_be_read_does_not_stop_the_pause(recording_proxy, monkeypatch, write):
+    for name in ("stat", "exists", "open", "read_text", "write_text", "mkdir"):
+        real = getattr(Path, name)
+        monkeypatch.setattr(
+            Path, name, lambda self, *a, _real=real, **k: _refuse_handoffs(_real, self, *a, **k)
+        )
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", write)
+    log("mine", read=0, new=150_000)
+    body = {"model": LARGE["model"], "max_tokens": 5, "messages": LARGE["messages"]}
+    headers = {"x-api-key": "k", "X-Claude-Code-Session-Id": "mine"}
+    answer = recording_proxy.send("POST", "https://api.anthropic.com/v1/messages", body, headers)
+    assert answer.status == 402 and recording_proxy.received == []
+    answer = recording_proxy.send("POST", ROUTE, {**LARGE, "session_id": "mine"})
+    assert answer.status == 200 and json.loads(answer.body)["handoff_pak_path"] is None
+
+
+@pytest.fixture
+def ask_tool(recording_proxy, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_PROXY_URL", f"http://127.0.0.1:{recording_proxy.port}")
+    monkeypatch.setenv("TOKENPAK_PORT", str(recording_proxy.port))
+    return lambda **asked: json.loads(tools._handle_check_reroute(None, asked))
+
+
+@pytest.mark.parametrize("emit", [True, False])
+def test_the_mcp_tool_gets_what_it_asks_for(recording_proxy, tmp_path, monkeypatch, emit):
+    monkeypatch.setenv("TOKENPAK_PROXY_URL", f"http://127.0.0.1:{recording_proxy.port}")
+    monkeypatch.setenv("TOKENPAK_PORT", str(recording_proxy.port))
+    log("mine", read=50_000)
+    asked = {"session_id": "mine", "cache_warmth": "expired", "emit_handoff_pak": emit}
+    text = tools._handle_check_reroute(None, {**asked, "messages": LONG})
+    answer = json.loads(text)
+    assert (answer["session_id"], answer["cache_state"]) == ("mine", "expired"), text
+    assert answer["action"] == "reroute" and bool(answer["tip_handoff_pak"]) == emit
+    assert handoffs(tmp_path) == (["reroute_mine.pak.json"] if emit else [])

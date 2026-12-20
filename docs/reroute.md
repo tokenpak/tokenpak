@@ -108,15 +108,26 @@ curl -s http://127.0.0.1:8766/v1/messages/reroute \
   }'
 ```
 
+Optional fields:
+
+| Field | Value |
+|-------|-------|
+| `cache_state` (or `cache_warmth`) | `warm`, `expired` or `cold`. Without it, the ledger decides |
+| `include_handoff` (or `emit_handoff_pak`) | `true` (default) or `false`. With `false`, or `null` as `include_handoff`, the answer has no Handoff Pak and no file is written. Another value gives HTTP 400 |
+| `session_id` | The session that the ledger looks up: at most 256 printable characters, another value gives HTTP 400. A header that names a session, such as `X-TokenPak-Session`, wins |
+| `horizon_turns`, `drift`, `history_tokens`, `system_tokens` | Numbers that replace the ones TokenPak finds |
+
+If you send both names of a field, the first one counts. A request from a web page, or from a program with the `User-Agent` of a browser, gets an answer, but TokenPak writes no file for it. A question about a session that has only one message does not replace the Handoff Pak that a live request of this session wrote. A live request always replaces it.
+
 ### Response Headers (live proxy & endpoint)
 
 - `X-TokenPak-Reroute`: `continue` | `warn_reroute` | `reroute`
 - `X-TokenPak-Reroute-Mode`: `advise` | `enforce`
-- `X-TokenPak-Reroute-Cache`: `warm` | `expired` | `cold`
+- `X-TokenPak-Reroute-Cache-State`: `warm` | `expired` | `cold`
 - `X-TokenPak-Reroute-Drift`: `on_topic` | `partial_shift` | `topic_pivot`
 - `X-TokenPak-Reroute-Savings-USD`: projected net USD savings over the horizon
 - `X-TokenPak-Reroute-Break-Even-Turns`: first turn where cold-starting beats continuing
-- `X-TokenPak-Reroute-Handoff-Pak`: local path to the generated TIP Handoff Pak (when written)
+- `X-TokenPak-Reroute-Handoff-Path`: local path to the generated TIP Handoff Pak (when written)
 
 ### Inline Bypass in `enforce` Mode
 
