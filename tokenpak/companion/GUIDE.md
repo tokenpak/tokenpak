@@ -189,7 +189,7 @@ change the file.
 | `burn-rate` | cost or tokens per turn |
 | `runway` | turns until a limit stops the session |
 | `forecast` | the likely remaining cost or tokens |
-| `guard` | the state of Spend Guard (only as a warning) |
+| `guard` | the state of the guard (only as a warning) |
 | `daily-budget` | today's cost and the daily budget |
 | `advisory` | advice to start a new session (only as a warning) |
 | `rate-5h` | the 5-hour limit of the plan (only as a warning) |

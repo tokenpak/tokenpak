@@ -599,7 +599,7 @@ _WIDGETS = (
     FooterWidget("burn-rate", "cost or tokens per turn", 5, _burn_rate, can_alert=True),
     FooterWidget("runway", "turns until a limit stops the session", 4, _runway, can_alert=True),
     FooterWidget("forecast", "the likely remaining cost or tokens", 6, _forecast),
-    FooterWidget("guard", "the state of Spend Guard", 2, _guard, ALERT, can_alert=True),
+    FooterWidget("guard", "the state of the guard", 2, _guard, ALERT, can_alert=True),
     FooterWidget(
         "daily-budget", "today's cost and the daily budget", 4, _daily_budget, can_alert=True
     ),
