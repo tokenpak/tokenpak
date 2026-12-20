@@ -68,6 +68,31 @@ def test_cli_context_store_put_and_resolve(tmp_path: Path, capsys) -> None:
     assert res_args.func(res_args) == 0
 
 
+def test_cli_context_store_errors_are_one_line(tmp_path: Path, capsys) -> None:
+    good, damaged, missing = tmp_path / "a.db", tmp_path / "b.db", tmp_path / "none" / "c.db"
+    file, prompt = tmp_path / "file.txt", tmp_path / "prompt.json"
+    damaged.write_bytes(b"not a database" * 100)
+    file.write_bytes(b"body")
+    prompt.write_text(json.dumps({"chunks": [{"kind": "log", "text": "x"}]}), encoding="utf-8")
+    put = ["store", "put", "--file", str(file), "--writer", "w", "--recipient", "r"]
+    resolve = ["store", "resolve", "--sha256", "0" * 64, "--recipient", "r"]
+    hook = ["hook", "--recipient", "r", "--prompt-json", str(prompt)]
+    for words, code in (
+        ([*put, "--store", str(good), "--ttl", "0"], "invalid_ttl"),
+        ([*put, "--store", str(good), "--recipient", " "], "invalid_recipients"),
+        ([*put, "--store", str(damaged)], "store_unavailable"),
+        ([*resolve, "--store", str(damaged)], "store_unavailable"),
+        ([*resolve, "--store", str(missing)], "not_resolvable"),
+        ([*hook, "--store", str(damaged)], "store_unavailable"),
+        ([*hook, "--store", str(good), "--ttl", "nan"], "invalid_ttl"),
+    ):
+        args = build_parser().parse_args(["context", *words])
+        assert args.func(args) == 1
+        out, error = capsys.readouterr()
+        assert out == "" and json.loads(error)["error"] == code
+    assert not missing.parent.exists()  # A lookup creates nothing.
+
+
 def test_cli_context_eval_and_route_eval(tmp_path: Path, capsys) -> None:
     parser = build_parser()
     eval_file = tmp_path / "eval.json"
