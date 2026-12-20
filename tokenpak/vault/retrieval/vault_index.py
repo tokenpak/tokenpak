@@ -330,7 +330,9 @@ class VaultIndex:
         sqlite_blocks_root = _blocks_root(sqlite_blocks_dir)
         for block_id, content in rows:
             block_id = str(block_id)
-            if _secret_entry(block_id.split("#")[0], {}):  # Without the hash of the text.
+            # The ID can end with "#" and a hash. A name can have this character too.
+            parts = block_id.split("#")
+            if any(_secret_entry("#".join(parts[: n + 1]), {}) for n in range(len(parts))):
                 continue
             content = str(content) if content is not None else ""
             new_blocks[block_id] = {
