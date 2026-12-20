@@ -3,8 +3,13 @@
 
 from __future__ import annotations
 
+import json
+
+import pytest
+
 from tokenpak.cli.commands import dashboard
 from tokenpak.platform.capabilities import _detect_dashboard_capabilities
+from tokenpak.proxy import server
 
 
 def test_dashboard_json_contract_reports_unavailable_sources_as_unknown(
@@ -74,6 +79,87 @@ def test_dashboard_json_contract_preserves_measured_zero(monkeypatch, tmp_path) 
     assert payload["spend"]["saved_usd"]["state"] == "measured"
     assert payload["spend"]["saved_usd"]["value"] == 0.0
     assert payload["spend"]["compression_percent"]["value"] == 50.0
+
+
+def live(**counters):
+    """What a running proxy answers on ``/stats`` and on ``/stats/session``."""
+    proxy = server.ProxyServer(host="127.0.0.1", port=0)
+    proxy.session.update(counters)
+    return {"/stats": proxy.stats(), "/stats/session": proxy.session_stats()}
+
+
+@pytest.mark.parametrize("path", ["/stats", "/stats/session"])
+def test_the_counters_of_a_running_proxy(monkeypatch, tmp_path, capsys, path) -> None:
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    answer = live(
+        requests=90,
+        errors=10,
+        input_tokens=4_000,
+        sent_input_tokens=3_000,
+        saved_tokens=1_000,
+        output_tokens=70,
+        cost=1.25,
+        cost_saved=0.5,
+    )[path]
+    answers = {"/health": {"status": "ok"}, path: answer}
+    monkeypatch.setattr(dashboard, "_http_get", lambda path, *a, **k: answers.get(path))
+
+    payload = dashboard.collect_dashboard_snapshot()
+    values = {**payload["summary"], **payload["spend"]}
+    expected = {
+        "requests": 90,
+        "errors": 10,
+        "tokens_in": 4_000,
+        "tokens_out": 70,
+        "saved_tokens": 1_000,
+        "cost_usd": 1.25,
+        "saved_usd": 0.5,
+        "compression_percent": 25.0,
+    }
+    assert {name: values[name]["value"] for name in expected} == expected
+    assert {values[name]["state"] for name in expected} == {"measured"}
+    # A failed request is not in "requests", so 10 of 100 failed.
+    view = dashboard.collect_local_data()
+    assert view["error_rate_pct"] == 10.0
+    pytest.importorskip("rich")
+    dashboard._render_dashboard(view)
+    screen = capsys.readouterr().out
+    assert "Since the proxy started" in screen and "Last Hour" not in screen
+    assert "10 (10.0%)" in screen
+
+
+@pytest.mark.parametrize(
+    ("requests", "errors", "rate"), [(0, 0, 0.0), (0, 4, 100.0), (3, None, None), (3, "x", None)]
+)
+def test_the_error_rate_of_few_requests(monkeypatch, tmp_path, requests, errors, rate) -> None:
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    answers = {"/stats": live(requests=requests, errors=errors)["/stats"]}
+    monkeypatch.setattr(dashboard, "_http_get", lambda path, *a, **k: answers.get(path))
+    view = dashboard.collect_local_data()
+    assert view["error_rate_pct"] == rate
+    assert view["compression_mode"] == answers["/stats"]["compilation_mode"]
+    assert view["compression_pct"] == "not measured"
+
+
+@pytest.mark.parametrize("bad", ["many", True, -1, 10**400, float("nan"), float("inf"), [], {}])
+def test_damaged_counters_are_not_measured(monkeypatch, tmp_path, capsys, bad) -> None:
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    names = ("requests", "errors", "input_tokens", "saved_tokens", "cost", "cost_saved")
+    damaged = live()["/stats"]
+    damaged["session"] = {**damaged["session"], **dict.fromkeys(names, bad)}
+    # An older version had the same names one level higher.
+    for answer in (damaged, damaged["session"], {**damaged, "avg_compression_ratio": bad}):
+        answers = {"/health": {"status": "ok"}, "/stats": answer}
+        monkeypatch.setattr(dashboard, "_http_get", lambda path, *a, **k: answers.get(path))
+        payload = dashboard.collect_dashboard_snapshot()
+        measures = [payload["summary"][name] for name in ("requests", "errors", "tokens_in")]
+        measures += [payload["spend"][name] for name in ("cost_usd", "saved_usd", "saved_tokens")]
+        measures.append(payload["spend"]["compression_percent"])
+        assert [(m["value"], m["state"]) for m in measures] == [(None, "not_measured")] * 7
+        json.dumps(payload, allow_nan=False)
+        pytest.importorskip("rich")
+        dashboard._render_dashboard(dashboard.collect_local_data())
+        assert "Since the proxy started" in capsys.readouterr().out
 
 
 def test_dashboard_paths_follow_tokenpak_home(monkeypatch, tmp_path) -> None:

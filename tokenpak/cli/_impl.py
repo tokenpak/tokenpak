@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from tokenpak.core._ledger_rows import answered_only
+from tokenpak.core._usage_facts import removed_sql
 
 # ---------------------------------------------------------------------------
 # DB helpers
@@ -79,9 +80,11 @@ def _query_rollup(conn: sqlite3.Connection, since_days: int) -> List[Dict[str, A
 
 def _query_live_fallback(conn: sqlite3.Connection, since_days: int) -> List[Dict[str, Any]]:
     """Live aggregation from requests when rollup_daily is empty/missing."""
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
+    cols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(requests)")}
     agent_expr = "agent_id" if "agent_id" in cols else "COALESCE(attribution_source, 'unknown')"
     host_expr = "host" if "host" in cols else "'local'"
+    # In a request that TokenPak passed on unchanged, would_have_saved is no saving.
+    saved_expr = removed_sql(cols) if "compressed_tokens" in cols else "would_have_saved"
     try:
         rows = conn.execute(
             f"""
@@ -96,7 +99,7 @@ def _query_live_fallback(conn: sqlite3.Connection, since_days: int) -> List[Dict
                 COALESCE(SUM(cache_read_tokens),     0) AS cache_read_tokens,
                 COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
                 COALESCE(SUM(estimated_cost),      0.0) AS estimated_cost,
-                COALESCE(SUM(would_have_saved),      0) AS would_have_saved
+                COALESCE(SUM({saved_expr}),          0) AS would_have_saved
             FROM requests
             WHERE timestamp >= COALESCE(date('now', 'localtime', ?), '')
               AND {answered_only(conn)}

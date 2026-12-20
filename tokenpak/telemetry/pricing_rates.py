@@ -21,7 +21,7 @@ __all__ = (
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from tokenpak.core import _usage_facts
@@ -217,68 +217,98 @@ def get_price(model: str, direction: str = "input") -> float:
 
 @dataclass
 class _ModelCost:
-    """The cost of the answered requests of one model."""
+    """The cost of the answered requests of one model, or of another group."""
 
     requests: int = 0
     prompt_tokens: int = 0
+    output_tokens: int = 0
     reads: int = 0
     cost: float = 0.0
     saved: float = 0.0
+    # The part that TokenPak caused: reads of its own cache markers, and compression.
+    own_reads: int = 0
+    own_saved: float = 0.0
+    client_reads: int = 0
+    client_saved: float = 0.0
+    removed_tokens: int = 0
+    removed_cost: float = 0.0
+    models: set[str] = field(default_factory=set)
 
 
-def _model_costs(db_path: str, windows: Sequence[int | None]) -> list[dict[str, _ModelCost]]:
+def _ledger_costs(
+    conn: sqlite3.Connection, windows: Sequence[int | None], group: str = "model"
+) -> list[dict[str, _ModelCost]]:
     """The costs of each model in a ledger, for each number of hours in *windows*.
 
-    None means all requests. Each request gets its own price, because that depends on
+    *group* is SQL for another group than the model. None means all requests. Each request gets its own price, because that depends on
     the size of the prompt and on the lifetime of the cache. The counts of the provider
-    come first, as in `tokenpak cache-audit`. A ledger that cannot be read has no requests.
+    come first, as in `tokenpak cache-audit`.
     """
     table = _cache_pricing.RateTable()
     found: list[dict[str, _ModelCost]] = [{} for _ in windows]
     limits = [requests_since(hours * 3600) if hours else ("1", []) for hours in windows]
-    inside = ", ".join(f"({condition})" for condition, _params in limits)
+    conditions = [f"({condition})" for condition, _params in limits]
+    params = [value for _condition, values in limits for value in values]
+    have = {str(row[1]).lower() for row in conn.execute("PRAGMA table_info(requests)")}
+    names = (*_usage_facts.USAGE_COLUMNS, *_usage_facts.LIFETIME_COLUMNS)
+    counts = ", ".join(name if name in have else "NULL" for name in names)
+    rows = conn.execute(
+        f"""
+        SELECT {group}, model, {counts},
+               {_usage_facts.origin_sql(have)}, {_usage_facts.removed_sql(have)},
+               {", ".join(conditions)}
+        FROM requests
+        WHERE {answered_only(conn)} AND ({" OR ".join(conditions)})
+        """,
+        params * 2,
+    )
+    for label, model, *values in rows:
+        row = dict(zip(names, values))
+        origin, removed, *wanted = values[len(names) :]
+        usage = _usage_facts.recorded_usage(row)
+        read, written = usage.cache_read_tokens or 0, usage.cache_creation_tokens or 0
+        prompt = (usage.uncached_input or 0) + read + written
+        rates = table.rates(str(model or ""), prompt)
+        written_5m, written_1h = (
+            _usage_facts.count(row[name]) or 0 for name in _usage_facts.LIFETIME_COLUMNS
+        )
+        cost = rates.cost(
+            prompt - read - written,
+            read,
+            written,
+            usage.output_tokens or 0,
+            written_5m=written_5m,
+            written_1h=written_1h,
+        )
+        saved = read * (rates.input - rates.read) / 1_000_000
+        for models, counted in zip(found, wanted):
+            if counted:
+                total = models.setdefault(label, _ModelCost())
+                total.models.add(str(model or "unknown"))
+                total.requests += 1
+                total.prompt_tokens += prompt
+                total.output_tokens += usage.output_tokens or 0
+                total.reads += read
+                total.cost += cost / 1_000_000
+                total.saved += saved
+                if origin == "proxy":
+                    total.own_reads += read
+                    total.own_saved += saved
+                elif origin == "client":
+                    total.client_reads += read
+                    total.client_saved += saved
+                total.removed_tokens += removed
+                total.removed_cost += removed * rates.input / 1_000_000
+    return found
+
+
+def _model_costs(db_path: str, windows: Sequence[int | None]) -> list[dict[str, _ModelCost]]:
+    """:func:`_ledger_costs` of a file. One that cannot be read has no requests."""
     try:
         with closing(sqlite3.connect(db_path)) as conn:
-            have = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
-            names = (*_usage_facts.USAGE_COLUMNS, *_usage_facts.LIFETIME_COLUMNS)
-            counts = ", ".join(name if name in have else "NULL" for name in names)
-            rows = conn.execute(
-                f"""
-                SELECT model, {counts}, {inside}
-                FROM requests
-                WHERE {answered_only(conn)}
-                """,
-                [value for _condition, params in limits for value in params],
-            )
-            for model, *values in rows:
-                row = dict(zip(names, values))
-                usage = _usage_facts.recorded_usage(row)
-                read, written = usage.cache_read_tokens or 0, usage.cache_creation_tokens or 0
-                prompt = (usage.uncached_input or 0) + read + written
-                rates = table.rates(str(model or ""), prompt)
-                written_5m, written_1h = (
-                    _usage_facts.count(row[name]) or 0 for name in _usage_facts.LIFETIME_COLUMNS
-                )
-                cost = rates.cost(
-                    prompt - read - written,
-                    read,
-                    written,
-                    usage.output_tokens or 0,
-                    written_5m=written_5m,
-                    written_1h=written_1h,
-                )
-                wanted = values[len(names) :]
-                for models, counted in zip(found, wanted):
-                    if counted:
-                        total = models.setdefault(model, _ModelCost())
-                        total.requests += 1
-                        total.prompt_tokens += prompt
-                        total.reads += read
-                        total.cost += cost / 1_000_000
-                        total.saved += read * (rates.input - rates.read) / 1_000_000
+            return _ledger_costs(conn, windows)
     except (sqlite3.Error, TypeError, ValueError):
         return [{} for _ in windows]
-    return found
 
 
 def calculate_fleet_savings(db_path: str, period: Optional[str] = None) -> dict[str, object]:
