@@ -306,6 +306,7 @@ def test_a_request_that_was_deleted_before_leaves_no_token(tmp_path):
     path = tmp_path / "spend_guard.db"
     older_store(path, [OLD] * 3, size=6_000)
     with closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA secure_delete = OFF")  # Some builds of SQLite have it on.
         conn.execute("DELETE FROM pending_requests")
         conn.commit()
     assert stored(tmp_path, TOKEN)

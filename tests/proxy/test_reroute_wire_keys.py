@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import json
+from importlib import import_module
 from pathlib import Path
 
 import pytest
 
 from tokenpak.companion.mcp import tools
-from tokenpak.proxy import config, monitor
+from tokenpak.proxy import monitor
 
 ROUTE = "/v1/messages/reroute"
 #: Large enough that a new session is cheaper, which writes a handoff file.
@@ -93,7 +94,8 @@ def test_both_names_give_the_state_of_the_cache(ask, more, state):
 
 
 def log(session: str, read: int, new: int = 100) -> None:
-    ledger = monitor.Monitor(config.MONITOR_DB)
+    # Asked for here, because another test file loads this module a second time.
+    ledger = monitor.Monitor(import_module("tokenpak.proxy.config").MONITOR_DB)
     ledger.log(
         model=LARGE["model"],
         input_tokens=new,
