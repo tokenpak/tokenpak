@@ -43,16 +43,19 @@ class LocalWork:
 
     def start(self, request: object) -> None:
         with self._lock:
-            self._since[id(request)] = time.monotonic()
+            # Never goes back, as monotonic(), but that one has steps of 16 ms on Windows.
+            self._since[id(request)] = time.perf_counter()
 
-    def stop(self, request: object) -> None:
+    def stop(self, request: object) -> float:
+        """End the wait of *request*. Returns its seconds, or 0 if it has ended before."""
+        now = time.perf_counter()
         with self._lock:
-            self._since.pop(id(request), None)
+            return now - self._since.pop(id(request), now)
 
     def longest(self) -> float:
         """Seconds that the oldest of these requests has waited, or 0."""
         with self._lock:
-            return time.monotonic() - min(self._since.values()) if self._since else 0.0
+            return time.perf_counter() - min(self._since.values()) if self._since else 0.0
 
 
 def _open_files() -> float:

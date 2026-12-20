@@ -100,8 +100,9 @@ def test_every_report_says_the_same(ledger):
     (row,) = status._calculate_fleet_savings(str(ledger))["models"]
     assert row["compressed_tokens"] == REMOVED
 
-    # Automatic caching is no work of TokenPak and gets no name here yet.
-    assert attribution["unknown_cache_tokens"] == 500
+    # Caching by the client and automatic caching are no work of TokenPak.
+    assert attribution["lines"]["platform_cache"]["tokens"] == 300
+    assert attribution["unknown_cache_tokens"] == 400
 
 
 def test_the_origins_add_up(ledger):

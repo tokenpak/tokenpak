@@ -28,7 +28,6 @@ from tokenpak.proxy.server import (
     ProxyServer,
     _cost_observation,
     _extract_response_usage,
-    _local_rate_estimated_cost_saved,
     _provider_usage_observation,
     _safe_provider_usage_observation,
 )
@@ -779,23 +778,6 @@ def test_custom_provider_can_declare_catalog_cost_policy(monkeypatch):
     assert observed["output_tokens"] == 2
     assert observed["cost_basis"] == "provider_usage_rate_estimate"
     assert observed["pricing_source"] == "inferred"
-
-
-def test_cost_saved_uses_one_local_token_scale():
-    expected = estimate_cost("claude-sonnet-4-5", 100, 20, 10, 5) - estimate_cost(
-        "claude-sonnet-4-5", 70, 20, 10, 5
-    )
-
-    observed = _local_rate_estimated_cost_saved(
-        model="claude-sonnet-4-5",
-        input_tokens=100,
-        sent_input_tokens=70,
-        output_tokens=20,
-        cache_read_tokens=10,
-        cache_creation_tokens=5,
-    )
-
-    assert observed == pytest.approx(expected)
 
 
 def test_monitor_log_persists_provider_usage_and_provenance(tmp_path):
