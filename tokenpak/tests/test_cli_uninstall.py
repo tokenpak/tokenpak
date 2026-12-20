@@ -17,6 +17,7 @@ TOKENPAK_HOME (for the resolved home) so nothing touches the real user.
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -311,17 +312,13 @@ def test_failure_is_reported_not_swallowed(isolated_home, monkeypatch):
     """A delete that raises is reported as a failure and bumps the exit code."""
     _populate_tpk(isolated_home["tpk"])
 
-    real_rmtree = U.shutil.rmtree
-
     def boom(path, *a, **k):
         raise PermissionError(f"denied: {path}")
 
-    monkeypatch.setattr(U.shutil, "rmtree", boom)
+    monkeypatch.setattr(shutil, "rmtree", boom)
     rc = U.run_uninstall(hard=True, yes=True, output_json=True)
     # cache/ removal fails → errors recorded → non-zero exit.
     assert rc == 1
-    # (restore in case other tests share the module state)
-    monkeypatch.setattr(U.shutil, "rmtree", real_rmtree)
 
 
 def test_receipt_only_reports_real_ops(isolated_home, capsys):
