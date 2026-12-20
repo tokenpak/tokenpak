@@ -6,6 +6,15 @@ stay for callers outside of TokenPak; the schema does not know all settings.
 
 from __future__ import annotations
 
+__all__ = (
+    "HAS_JSONSCHEMA",
+    "HAS_YAML",
+    "format_error",
+    "load_schema",
+    "run",
+    "validate_file",
+)
+
 import json
 import sys
 from pathlib import Path

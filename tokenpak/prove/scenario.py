@@ -27,6 +27,13 @@ Scenarios are discovered from:
 
 from __future__ import annotations
 
+__all__ = (
+    "Scenario",
+    "Turn",
+    "list_scenarios",
+    "resolve_scenario",
+)
+
 import re
 from dataclasses import dataclass, field
 from pathlib import Path

@@ -25,6 +25,11 @@ continues with its existing logic unchanged.
 
 from __future__ import annotations
 
+__all__ = (
+    "enabled",
+    "maybe_inject",
+)
+
 import logging
 import os
 from typing import Callable, Mapping, Optional
