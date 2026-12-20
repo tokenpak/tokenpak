@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from tests.license_signing import sign, trust
 from tokenpak import licensing
 
 
@@ -57,14 +58,15 @@ def test_same_key_signed_install_not_stripped_by_stale_staging_or_daemon_writeba
     key = "SAME-KEY-0123456789ABC"
     staged = licensing.License(tier="free", key=key, status="pending_validation")
     licensing.save_license(staged)
+    trust(monkeypatch)
     signed = {
         "key": key,
         "key_id": key,
         "plan": "pro",
         "status": "active",
         "expires_at": "2999-01-01T00:00:00+00:00",
-        "signature": {"algorithm": "ed25519", "value": "x"},
     }
+    signed = sign(signed)
     lic_file.write_text(json.dumps(signed))  # verified same-key install lands first
     raw = lic_file.read_bytes()
     # stale staging write, and the delayed daemon-consult writeback (tier/status upgrade)
@@ -74,7 +76,7 @@ def test_same_key_signed_install_not_stripped_by_stale_staging_or_daemon_writeba
     with pytest.raises(licensing.LicenseInstalledError):
         licensing.save_license(staged)
     assert lic_file.read_bytes() == raw
-    assert json.loads(lic_file.read_text())["signature"]["value"] == "x"
+    assert json.loads(lic_file.read_text())["signature"] == signed["signature"]
     # same-key re-activation is an idempotent no-write result
     result = licensing.activate(key)
     assert result.ok and lic_file.read_bytes() == raw

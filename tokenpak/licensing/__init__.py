@@ -9,6 +9,8 @@ shaped so a Pro backend can plug in later without CLI changes.
 Design invariants:
     - Missing key / missing license.json → Free tier (never error on clean install)
     - Stored license.json with no "tier" field → Free tier
+    - A signed license counts only if its signature is right (``_signed_license``)
+    - Unsigned notes in the file (``local_state``) only take access away
     - is_feature_enabled(name) is the single choke point for Pro gating
       *within this repository*. A sibling table,
       ``tokenpak.agent.license.validator.TIER_FEATURES`` /
@@ -28,12 +30,15 @@ Design invariants:
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
+
+from tokenpak.licensing import _signed_license
 
 # ---------------------------------------------------------------------------
 # Tiers
@@ -54,17 +59,13 @@ TIER_PRO = "pro"
 # docstring for why both exist and which single name is confirmed to mean
 # the same thing on both sides today (`X1_ab_testing` / `ab_testing`).
 _GATES: dict[str, str] = {
-    # Compression (Pro)
-    "C3_code_compression": TIER_PRO,
-    "C5_log_compression": TIER_PRO,
-    "C6_json_yaml_compression": TIER_PRO,
+    # Compression. Code, logs, JSON and YAML are free.
     "C12_query_rewriting": TIER_PRO,
-    # Proxy (Pro)
+    # Proxy. Automatic failover is free.
     "R4_smart_routing": TIER_PRO,
     "R8_intent_policy_routing": TIER_PRO,
     "R13_oauth_auth_handling": TIER_PRO,
     "R14_capsule_integration": TIER_PRO,
-    "R15_failover_engine": TIER_PRO,
     "R7_connection_pooling": TIER_PRO,
     # Cost / telemetry
     "T3_budget_enforcement": TIER_PRO,
@@ -138,6 +139,15 @@ _TIER_ORDER = {
 _RETIRED_TIER_ENTITLEMENT = {
     "team": TIER_PRO,
     "enterprise": TIER_PRO,
+}
+
+
+#: The ``plan`` in a signed license comes before its ``tier``, as in TokenPak Pro.
+_PLAN_TIER = {
+    "free": TIER_FREE,
+    "pro": TIER_PRO,
+    "internal": TIER_PRO,
+    **_RETIRED_TIER_ENTITLEMENT,
 }
 
 
@@ -215,10 +225,15 @@ class License:
     expires_at: Optional[str] = None  # ISO date; None = no expiry
     seats: int = 1
     email: str = ""
-    status: str = "active"  # active | pending_validation | expired | revoked
+    #: active | pending_validation | unverified (the signature is not right), or the
+    #: reason why a license is not valid any more: expired, revoked, ...
+    status: str = "active"
     features_override: list[str] = field(default_factory=list)
     #: Days past ``expires_at`` the issuer allows, stamped into a signed license.
     grace_days: int = 0
+    #: "" for a license without a signature, "verified", or what is wrong with it.
+    #: A part of the installed file, so ``to_dict`` does not have it.
+    signature: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -237,17 +252,30 @@ class License:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "License":
+        tier = str(data.get("tier") or TIER_FREE).lower()
+        override = data.get("features_override")
         return cls(
-            tier=str(data.get("tier") or TIER_FREE).lower(),
+            tier=TIER_FREE if tier == "oss" else tier,
             key=str(data.get("key") or ""),
             activated_at=data.get("activated_at"),
             expires_at=data.get("expires_at"),
-            seats=int(data.get("seats") or 1),
+            seats=_seats(data.get("seats")),
             email=str(data.get("email") or ""),
             status=str(data.get("status") or "active").lower(),
-            features_override=list(data.get("features_override") or []),
+            features_override=(
+                [name for name in override if isinstance(name, str)]
+                if isinstance(override, list)
+                else []
+            ),
             grace_days=_grace_days(data.get("grace_days")),
         )
+
+
+def _seats(raw: Any) -> int:
+    try:
+        return int(raw or 1)
+    except (TypeError, ValueError, OverflowError):
+        return 1
 
 
 def _grace_days(raw: Any) -> int:
@@ -276,7 +304,7 @@ def _license_is_expired(lic: License, *, now: Optional[Any] = None) -> bool:
     already refused it.
     """
     raw = lic.expires_at
-    if not raw:
+    if raw is None or raw == "":
         return False
     import datetime
 
@@ -306,18 +334,39 @@ def _license_status(lic: License) -> str:
     return lic.status
 
 
+def _read_license_file() -> Optional[dict[str, Any]]:
+    """The installed license file, or None without one that can be read."""
+    try:
+        data = json.loads(_license_path().read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def load_license() -> License:
     """Read the stored license, or return Free defaults if absent/malformed."""
-    p = _license_path()
-    if not p.exists():
-        return License()
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return License()
-    if not isinstance(data, dict):
-        return License()
-    return License.from_dict(data)
+    data = _read_license_file()
+    return License() if data is None else _license_from_file(data)
+
+
+def _license_from_file(data: Mapping[str, Any]) -> License:
+    """What a license file gives its owner now.
+
+    A signed license counts only with a right signature. A license without one is what
+    ``activate`` wrote, after the Pro service has checked it or with the development shim.
+    """
+    lic = License.from_dict(dict(data))
+    signed = "signature" in data
+    if signed:
+        terms, lic.signature = _signed_license.check(data)
+        if terms is None:
+            return License(key=lic.key, status="unverified", signature=lic.signature)
+    if data.get("plan") is not None:
+        tier = _PLAN_TIER.get(str(data["plan"]).lower())
+        if tier is not None and (signed or tier == TIER_FREE):
+            lic.tier = tier
+    lic.status = _signed_license.withdrawn(data) or lic.status
+    return lic
 
 
 class LicenseInstalledError(Exception):
@@ -375,7 +424,7 @@ def _license_write_lock(p: Path):
     with open(p.with_name(p.name + ".lock"), "a") as fh:
         release = _lock_acquire(fh)
         try:
-            yield
+            yield p
         finally:
             release()
 
@@ -399,6 +448,13 @@ def save_license(lic: License) -> None:
     The temp file is secured *before* the rename, so there is no window in
     which the contents exist on disk readable by others.
     """
+    with _license_write_lock(_prepare_license_home()) as p:
+        if _holds_signed_paid_license_file():
+            raise LicenseInstalledError("license_already_installed")
+        _write_license_file(lic.to_dict(), p)
+
+
+def _prepare_license_home() -> Path:
     from tokenpak import _paths
 
     p = _license_write_path()
@@ -408,18 +464,14 @@ def save_license(lic: License) -> None:
         # Never let hardening prevent persistence; the file mode below is
         # applied regardless of whether the home could be re-secured.
         pass
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with _license_write_lock(p):
-        if _holds_signed_paid_license_file():
-            raise LicenseInstalledError("license_already_installed")
-        _write_license_file(lic, p)
+    return p
 
 
-def _write_license_file(lic: License, p: Path) -> None:
+def _write_license_file(data: Mapping[str, Any], p: Path) -> None:
     from tokenpak import _paths
 
     tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(lic.to_dict(), indent=2), encoding="utf-8")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
     try:
         _paths.secure_file(tmp)
     except Exception:
@@ -490,38 +542,132 @@ def _holds_current_paid_entitlement(lic: License) -> bool:
 def _holds_signed_paid_license_file() -> bool:
     """Whether the installed file is a signed paid license that is still current.
 
-    The Pro gate derives the tier from ``plan`` when present, but ``License``
-    reads only ``tier``, so a signed ``plan``-only license loads as Free here.
-    This reads the file itself, and only ever *withholds* an overwrite: it never
-    grants anything, and the signature is verified by the Pro daemon, not here.
+    This only ever *withholds* an overwrite and never grants anything. So it does not
+    check the signature: a newer TokenPak Pro may know a key that this version does not.
+    A note that the license server has withdrawn the license does not count either. The
+    server can take it back, and an unverified key is no reason to lose a signed license.
     """
-    try:
-        data = json.loads(_license_path().read_text(encoding="utf-8"))
-    except Exception:
+    data = _read_license_file()
+    if data is None or not isinstance(data.get("signature"), dict):
         return False
-    if not isinstance(data, dict) or not isinstance(data.get("signature"), dict):
-        return False
-    names = {str(data.get("tier") or "").lower(), str(data.get("plan") or "").lower()}
-    if not names & {TIER_PRO, "internal"}:
+    names = [str(data.get(name)).lower() for name in ("plan", "tier")]
+    if not any(_PLAN_TIER.get(name) == TIER_PRO for name in names):
         return False
     lic = License.from_dict(data)
     return lic.status == "active" and not _license_is_expired(lic)
 
 
 def _already_installed_result() -> ActivationResult:
+    status = _license_status(load_license())
     return ActivationResult(
         ok=False,
         summary=(
-            "A current Pro license is already installed, so this key was not stored. "
+            f"A Pro license (status: {status}) is installed, so this key was not stored. "
             "Storing it would replace the installed license before the new key is "
-            "verified. To replace the installed license, run: tokenpak deactivate"
+            "verified. To replace it, activate a signed license file, or remove it "
+            "first: tokenpak deactivate"
         ),
         error="license_already_installed",
     )
 
 
+#: More than any license. A larger file is something else.
+_LICENSE_FILE_LIMIT = 1_000_000
+
+_KEY_IS_NOT_ENOUGH = (
+    " A key alone does not unlock Pro. With a signed license file, run: tokenpak activate <file>"
+)
+
+
+def _names_a_file(key: str, path: str) -> bool:
+    """Whether the user wrote a usual file name or a path in a folder that exists."""
+    folder = os.path.dirname(path)
+    return (
+        key.lower().endswith((".json", ".txt", ".bak"))
+        or key.startswith(("./", "../", "~"))
+        or os.path.isdir(path)
+        or (bool(folder.strip("/\\")) and os.path.isdir(folder))
+    )
+
+
+def _not_active_result(status: str) -> ActivationResult:
+    return ActivationResult(
+        ok=False,
+        summary=f"This license is installed already, and it is {status}.",
+        error=f"license_{status}",
+    )
+
+
+def _activate_file(path: str) -> ActivationResult:
+    """Install a signed license file, only if it is right and valid now."""
+
+    def refuse(error: str, summary: str) -> ActivationResult:
+        return ActivationResult(ok=False, summary=summary, error=error)
+
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(_LICENSE_FILE_LIMIT + 1)
+    except OSError as exc:
+        return refuse("license_file_unreadable", f"Could not read the license file: {exc}")
+    if len(raw) > _LICENSE_FILE_LIMIT:
+        return refuse("license_file_too_large", "This file is too large for a TokenPak license.")
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict) or "signature" not in data:
+        return refuse("not_a_signed_license", "This file is not a signed TokenPak license.")
+    terms, reason = _signed_license.check(data)
+    if terms is None:
+        return refuse(
+            f"signature_{reason}",
+            "The signature of this license file is not right, so the license was not installed. "
+            "Use the file as you received it. A license that is newer than this version of "
+            "TokenPak can need an update first.",
+        )
+    lic = _license_from_file(data)
+    status = _license_status(lic)
+    if status != "active":
+        return refuse(f"license_{status}", f"This license is {status}, so it was not installed.")
+
+    try:
+        with _license_write_lock(_prepare_license_home()) as p:
+            installed = _read_license_file() or {}
+            if _signed_license.same(installed, terms):
+                # The notes about this license stay, also if its file was changed.
+                notes = _signed_license.notes(installed, terms)
+                lic = _license_from_file({**terms, _signed_license.LOCAL_STATE: notes})
+                status = _license_status(lic)
+                if status != "active":
+                    return _not_active_result(status)
+                if _signed_license.check(installed)[0] is not None:
+                    return ActivationResult(True, "This license is already active.", lic)
+                terms = {**terms, _signed_license.LOCAL_STATE: notes} if notes else terms
+            if _holds_signed_paid_license_file() and not _holds_current_paid_entitlement(lic):
+                return refuse(
+                    "license_already_installed",
+                    "A signed Pro license is installed, and this file is no Pro license. "
+                    "To replace it, run first: tokenpak deactivate",
+                )
+            _write_license_file(terms, p)
+    except OSError as exc:
+        return refuse(str(exc), "Could not write license file.")
+    until = f", valid until {lic.expires_at}" if lic.expires_at else ""
+    if _license_is_expired(replace(lic, grace_days=0)):
+        until = (
+            f". It ended on {lic.expires_at} and works for {lic.grace_days} more days after that"
+        )
+    summary = f"License installed: {public_edition(lic.tier)}{until}."
+    if lic.tier != TIER_FREE and importlib.util.find_spec("tokenpak_paid") is None:
+        summary += " The Pro commands also need the TokenPak Pro package, which is not installed."
+    return ActivationResult(True, summary, lic)
+
+
 def activate(key: str, *, email: str = "") -> ActivationResult:
-    """Store a license key for future validation.
+    """Install a signed license file, or store a license key for future validation.
+
+    *key* can be the path of a signed license file. This is the way to unlock Pro. The
+    rest of this text is about a key.
 
     No entitlement server exists yet, so we cannot know what tier a key
     buys. Tier defaults to Free; status is ``pending_validation`` until
@@ -561,6 +707,13 @@ def activate(key: str, *, email: str = "") -> ActivationResult:
             ok=False,
             summary="No license key provided.",
             error="empty_key",
+        )
+    path = os.path.expanduser(key)
+    if os.path.isfile(path):
+        return _activate_file(path)
+    if _names_a_file(key, path):
+        return ActivationResult(
+            ok=False, summary=f"There is no license file {key!r}.", error="no_license_file"
         )
     if len(key) < 16:
         return ActivationResult(
@@ -646,6 +799,9 @@ def activate(key: str, *, email: str = "") -> ActivationResult:
     installed = load_license()
     if _holds_current_paid_entitlement(installed) or _holds_signed_paid_license_file():
         if installed.key and installed.key == key:
+            status = _license_status(installed)
+            if status != "active":
+                return _not_active_result(status)
             return ActivationResult(
                 ok=True,
                 license=installed,
@@ -692,24 +848,23 @@ def activate(key: str, *, email: str = "") -> ActivationResult:
     elif daemon_state == "unverified":
         summary = (
             "License key stored. Pro daemon rejected verification "
-            f"({advisory}). Pro features remain locked."
+            f"({advisory}). Pro features remain locked.{_KEY_IS_NOT_ENOUGH}"
         )
     elif daemon_state == "placeholder":
         summary = (
             "License key stored. Pro daemon is shipping a placeholder "
             "license public key (production rotation pending). "
-            "Verification is advisory only — Pro features remain locked."
+            f"Verification is advisory only — Pro features remain locked.{_KEY_IS_NOT_ENOUGH}"
         )
     elif daemon_state == "unreachable":
         summary = (
             "License key stored. Pro daemon not running — Pro features "
-            "remain locked until the daemon is reachable and "
-            "verification succeeds."
+            f"remain locked.{_KEY_IS_NOT_ENOUGH}"
         )
     else:
         summary = (
-            "License key stored (pending validation — Pro tier not live "
-            "yet). Free-tier features remain active."
+            "License key stored (pending validation). Free-tier features "
+            f"remain active.{_KEY_IS_NOT_ENOUGH}"
         )
     return ActivationResult(ok=True, summary=summary, license=lic)
 
@@ -821,13 +976,12 @@ def is_feature_enabled(feature: str, *, lic: Optional[License] = None) -> bool:
     required = _GATES[feature]
     if lic is None:
         lic = load_license()
-    # Explicit per-license feature override takes precedence
+    if lic.status != "active" or _license_is_expired(lic):
+        # pending_validation / unverified / expired / revoked, or past its end date
+        return required == TIER_FREE
+    # A valid license can give single features.
     if feature in lic.features_override:
         return True
-    if lic.status != "active" or _license_is_expired(lic):
-        # pending_validation / expired / revoked, or past its end date → Free-only
-        # (an explicit features_override above still takes precedence)
-        return required == TIER_FREE
     return _TIER_ORDER.get(effective_tier(lic.tier), 0) >= _TIER_ORDER[required]
 
 
@@ -949,7 +1103,7 @@ def _default_blurbs() -> dict[str, str]:
             "Proxy, vault, compression, dashboard and savings tracking. Everything shipped today."
         ),
         TIER_PRO: (
-            "Adds advanced compression, smart routing, session "
+            "Adds smart routing, session "
             "telemetry, trace + replay, CSV/JSON export, budget "
             "enforcement, OAuth, real-time stats API, shared vault, "
             "handoff system, workflow budgets, A/B testing, shadow "
@@ -978,6 +1132,7 @@ def summary_for_cli(lic: Optional[License] = None) -> dict[str, Any]:
         "expires_at": lic.expires_at,
         "seats": lic.seats,
         "has_key": bool(lic.key),
+        "signature": lic.signature or None,
         "license_path": str(_license_path()),
         "gated_feature_count": len(_GATES),
         "enabled_gated_count": sum(1 for f in features.values() if f["enabled"]),
