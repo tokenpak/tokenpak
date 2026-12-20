@@ -7147,7 +7147,7 @@ def main() -> None:
     _log_level = (args.log_level or os.environ.get("TOKENPAK_LOG_LEVEL", "warning")).upper()
     logging.basicConfig(level=_log_level, format="%(levelname)s %(name)s: %(message)s")
 
-    host = os.environ.get("TOKENPAK_BIND_ADDRESS", "127.0.0.1")
+    host = os.environ.get("TOKENPAK_BIND_ADDRESS") or "127.0.0.1"  # "" would be all addresses.
     mode = _proxy_config.env_or_profile("TOKENPAK_MODE", "hybrid")
     profile = _proxy_config.ACTIVE_PROFILE
 

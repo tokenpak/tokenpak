@@ -43,7 +43,8 @@ pip install tokenpak
 # Other computers need the token for each request, also for the dashboard.
 # Without it the proxy refuses them (see configuration/proxy-auth.md).
 export TOKENPAK_PROXY_AUTH_TOKEN="$(openssl rand -hex 32)"
-TOKENPAK_BIND_ADDRESS=0.0.0.0 tokenpak serve --port 8766
+# (`tokenpak serve` uses the address only in versions after 1.36.1.)
+TOKENPAK_BIND_ADDRESS=0.0.0.0 python -m tokenpak.proxy.server
 ```
 
 ### Option 2: Docker
@@ -53,16 +54,20 @@ FROM python:3.11-slim
 RUN pip install tokenpak
 EXPOSE 8766
 ENV TOKENPAK_BIND_ADDRESS=0.0.0.0
-CMD ["tokenpak", "serve", "--port", "8766"]
+CMD ["python", "-m", "tokenpak.proxy.server"]
 ```
 
 ```bash
+docker build -t tokenpak:local .
 docker run -d \
   -p 8766:8766 \
   -v ~/.tpk:/root/.tpk \
   -e TOKENPAK_MODE=hybrid \
-  tokenpak/tokenpak:latest
+  -e TOKENPAK_PROXY_AUTH_TOKEN \
+  tokenpak:local
 ```
+
+There is no ready image of TokenPak in a public registry.
 
 ### Option 3: Kubernetes
 
@@ -83,12 +88,23 @@ spec:
     spec:
       containers:
         - name: tokenpak
-          image: tokenpak/tokenpak:latest
+          image: your-registry.example.com/tokenpak:local
           ports:
             - containerPort: 8766
           env:
             - name: TOKENPAK_MODE
               value: hybrid
+            - name: TOKENPAK_BIND_ADDRESS
+              value: 0.0.0.0
+            - name: TOKENPAK_PORT # else Kubernetes sets it to an address, for the Service below
+              value: "8766"
+            - name: TOKENPAK_ALLOWED_HOSTS
+              value: tokenpak # the name of the Service below
+            - name: TOKENPAK_PROXY_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef: # kubectl create secret generic tokenpak --from-literal=token=...
+                  name: tokenpak
+                  key: token
           volumeMounts:
             - name: config
               mountPath: /root/.tokenpak
@@ -236,6 +252,11 @@ server {
     ssl_certificate_key /etc/ssl/tokenpak.key;
 
     location / {
+        # TokenPak sees a request of an nginx on the same computer as a local one, and such a
+        # request needs no token. So nginx must check it. Each client sends this header.
+        if ($http_x_tokenpak_auth != "YOUR_TOKEN") { return 401; }
+        proxy_set_header X-TokenPak-Auth "";
+
         proxy_pass http://localhost:8766;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;

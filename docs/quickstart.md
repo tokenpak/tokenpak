@@ -76,8 +76,8 @@ boundary between the two.
 
 For trust review, start with
 [security architecture](./guides/enterprise/security-architecture.md) and
-[compliance mapping](./guides/enterprise/compliance-mapping.md). Those docs map
-deployment controls and report surfaces; they do not change the beta support
+[compliance](./guides/enterprise/compliance-mapping.md). Those docs name the
+controls and their limits; they do not change the beta support
 model or imply hosted processing by the OSS package.
 
 ---
