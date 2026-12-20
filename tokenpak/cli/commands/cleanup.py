@@ -1,0 +1,382 @@
+# SPDX-License-Identifier: Apache-2.0
+"""``tokenpak cleanup``: free disk space in the TokenPak home.
+
+Without ``--apply`` it only shows what it would do. The rules are in
+:mod:`tokenpak.core.runtime._cleanup_plan`. What it cannot check, it keeps.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import json
+import os
+import re
+import signal
+import sqlite3
+import sys
+import threading
+from collections import Counter
+from dataclasses import asdict
+from pathlib import Path
+from typing import Iterator, Optional
+
+from tokenpak import _paths
+from tokenpak.core.runtime import _cleanup_plan as _plan
+from tokenpak.core.runtime._cleanup_plan import BUSY, RECLAIMABLE, RETAINED, UNVERIFIABLE, Target
+from tokenpak.core.runtime._storage_safety import is_link
+
+__all__: list[str] = []
+
+_HANDOFFS = "handoffs"
+_TITLES = {
+    _plan.FOLDER: "Launch folders",
+    _HANDOFFS: "Handoffs",
+    _plan.ROWS: "Old requests",
+    _plan.DATABASE: "Databases",
+}
+
+
+def run_cleanup(*, apply: bool, yes: bool, older_than: Optional[str], output_json: bool) -> int:
+    """Show or do the cleanup. Return the exit code."""
+    try:
+        first_day = _first_day(older_than)
+    except (ValueError, OverflowError) as exc:
+        return _refuse(str(exc), output_json)
+    targets = _look(first_day)
+    ready = [target for target in targets if target.state == RECLAIMABLE]
+    stopped = False
+    if apply and ready:
+        if not yes:
+            from tokenpak._interactive import _interactive_menu_allowed
+
+            if output_json or not _interactive_menu_allowed():
+                return _refuse(
+                    "--apply needs --yes here, because nobody can answer a question. "
+                    "Nothing was changed.",
+                    output_json,
+                )
+            _show(targets, first_day, older_than)
+            if not _ask(ready, first_day):
+                print("  Cancelled. Nothing was changed.")
+                return 1
+        with _stop_between_steps() as stop:
+            _do(targets, first_day, stop)
+        stopped = stop.is_set()
+        if stopped:
+            print("\ncleanup: stopped. This is what is done:", file=sys.stderr)
+    if output_json:
+        print(json.dumps(_receipt(targets, apply, first_day), indent=2))
+    else:
+        _show(targets, first_day, older_than, applied=apply)
+    if stopped:
+        return 130
+    return int(any(target.outcome == _plan.FAILED for target in targets))
+
+
+def _first_day(older_than: Optional[str]) -> Optional[str]:
+    """The first day whose requests stay, for ``30d``. Raise ``ValueError`` for another text."""
+    if older_than is None:
+        return None
+    found = re.fullmatch(r"([0-9]{1,6})d", older_than.strip())
+    if not found or not int(found[1]):
+        raise ValueError(f"--older-than needs a number of days such as 30d, not {older_than!r}")
+    from tokenpak.core import config_loader
+    from tokenpak.proxy.spend_guard import policy
+
+    limits = policy.load_config()
+    damaged = config_loader.config_load_error()  # Without a file, the defaults count.
+    if damaged:
+        raise ValueError(
+            f"{damaged[0]}: {damaged[1]} A spend limit in it can count old requests, "
+            "so nothing was changed."
+        )
+    counted_s = max(limits.session_window_seconds, limits.rolling_caps_window_seconds)
+    return _plan.first_day_to_keep(int(found[1]), counted_s)
+
+
+# -- look --------------------------------------------------------------------
+
+
+def _look(first_day: Optional[str]) -> list[Target]:
+    folders = _plan.launch_folders()
+    proxy = _busy_proxy()
+    targets = folders + _look_at_handoffs()
+    ledger = _plan.ledger_file()
+    if ledger and first_day:
+        targets.append(_plan.look_at_old_rows(ledger, first_day, proxy))
+    for path in _plan.database_files():
+        targets.append(_plan.look_at_database(path, _busy(path, proxy, folders)))
+    return targets
+
+
+def _busy_proxy() -> Optional[str]:
+    """Why a proxy of this home can have the databases open. ``None``: no proxy runs."""
+    from tokenpak.cli.commands import uninstall
+    from tokenpak.platform import process
+
+    for pid_path in uninstall._proxy_pid_paths():
+        pid = process.read_pid_file(pid_path)
+        if pid is not None and process.pid_alive(pid):
+            return f"the proxy runs (PID {pid}); stop it first with `tokenpak stop`"
+    outcome, detail = uninstall._check_no_proxy()
+    return detail if outcome == uninstall._OUTCOME_FAIL else None
+
+
+def _busy(path: Path, proxy: Optional[str], folders: list[Target]) -> Optional[str]:
+    if path.name == _plan.JOURNAL and any(map(_plan.may_have_a_client, folders)):
+        return "a client can still run and write to it"
+    return proxy
+
+
+def _look_at_handoffs() -> list[Target]:
+    """Handoffs over their time. TokenPak marks them as expired, and deletes none."""
+    folder = _paths.write_home() / _HANDOFFS
+    if is_link(folder):
+        return [Target(_HANDOFFS, folder, UNVERIFIABLE, "is a link")]
+    if not folder.is_dir():
+        return []
+    from tokenpak.orchestration.handoff import HandoffManager, HandoffStatus
+
+    try:
+        handoffs = HandoffManager(folder).list_handoffs()
+    except OSError as exc:
+        return [Target(_HANDOFFS, folder, UNVERIFIABLE, f"is not readable ({exc})")]
+    count = 0
+    for handoff in handoffs:
+        try:
+            ended = handoff.status in (HandoffStatus.APPLIED, HandoffStatus.EXPIRED)
+            count += not ended and handoff.is_expired()
+        except TypeError:
+            continue  # Its time is no number. ``expire_stale`` leaves it too.
+    if not count:
+        return [Target(_HANDOFFS, folder, RETAINED, "none is over its time", count=0)]
+    return [Target(_HANDOFFS, folder, RECLAIMABLE, count=count)]
+
+
+# -- do ----------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _stop_between_steps() -> Iterator[threading.Event]:
+    """Note Ctrl-C and let the present step end, so that each result is right."""
+    stop = threading.Event()
+
+    def note(*_: object) -> None:
+        stop.set()
+        with contextlib.suppress(OSError):  # ``print`` is not safe in a signal handler.
+            os.write(2, b"\ncleanup: stopping after this step\n")
+
+    try:
+        before = signal.signal(signal.SIGINT, note)
+    except ValueError:  # This is not the main thread, so Ctrl-C goes somewhere else.
+        yield stop
+        return
+    try:
+        yield stop
+    finally:
+        signal.signal(signal.SIGINT, before or signal.default_int_handler)
+
+
+def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) -> None:
+    """Change each target that is still free, and note the result in it."""
+    programs = functools.lru_cache(maxsize=1)(_plan.running_programs)
+    databases: dict[Path, None] = {}
+    for target in targets:
+        if stop.is_set():
+            return
+        if target.state != RECLAIMABLE:
+            continue
+        if target.kind == _plan.FOLDER:
+            _plan.remove_folder(target, programs)
+        elif target.kind == _HANDOFFS:
+            from tokenpak.orchestration.handoff import HandoffManager
+
+            failed: list[Path] = []
+            target.count = HandoffManager(target.path).expire_stale(failed)
+            target.outcome = _plan.DONE
+            if failed:
+                target.outcome = _plan.FAILED
+                target.reason = f"{_count(len(failed), 'handoff')} could not be changed"
+        else:
+            databases[target.path] = None
+    if databases:
+        print(
+            "Working on the databases. Start TokenPak and its clients when this has ended.",
+            file=sys.stderr,
+        )
+    for path in databases:
+        group = {target.kind: target for target in targets if target.path == path}
+        # A proxy or a client can have started since the first look.
+        busy = _busy(path, _busy_proxy(), _plan.launch_folders(programs))
+        if stop.is_set():
+            return
+        _tidy(path, busy, group[_plan.DATABASE], group.get(_plan.ROWS), first_day, stop)
+
+
+def _tidy(
+    path: Path,
+    busy: Optional[str],
+    file: Target,
+    rows: Optional[Target],
+    first_day: Optional[str],
+    stop: threading.Event,
+) -> None:
+    if rows and rows.state != RECLAIMABLE:
+        rows = None
+    group = [target for target in (file, rows) if target]
+    try:
+        if busy:
+            raise _plan.InUse(busy)
+        deleted, freed, problem = _plan.tidy_database(
+            path, first_day if rows else None, stop.is_set
+        )
+    except _plan.InUse as exc:
+        for target in group:
+            target.state, target.outcome, target.reason = BUSY, _plan.SKIPPED, str(exc)
+        return
+    except _plan.Stopped:
+        for target in group:
+            target.outcome, target.reason = _plan.SKIPPED, "stopped"
+        return
+    except (OSError, sqlite3.Error) as exc:
+        for target in group:
+            target.outcome, target.reason = _plan.FAILED, str(exc)
+        return
+    if rows:
+        rows.count, rows.outcome = deleted, _plan.DONE
+    file.state, file.bytes = RECLAIMABLE, freed
+    file.outcome, file.reason = (_plan.FAILED if problem else _plan.DONE), problem
+
+
+def _ask(ready: list[Target], first_day: Optional[str]) -> bool:
+    """The end of the input is a no."""
+    steps = []
+    kinds = Counter(target.kind for target in ready)
+    if kinds[_plan.FOLDER]:
+        steps.append(f"delete {_count(kinds[_plan.FOLDER], 'launch folder')}")
+    for target in ready:
+        if target.kind == _HANDOFFS:
+            steps.append(f"mark {_count(target.count, 'handoff')} as expired")
+        elif target.kind == _plan.ROWS:
+            steps.append(
+                f"delete {_count(target.count, 'request')} from before {first_day}, "
+                "with the notes about them, for good"
+            )
+        elif target.kind == _plan.DATABASE:
+            steps.append(f"make {target.path.name} smaller")
+    question = ", ".join(steps)
+    sys.stdout.write(f"\n  {question[0].upper()}{question[1:]}? [y/N]: ")
+    sys.stdout.flush()
+    try:
+        return sys.stdin.readline().strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+def _refuse(message: str, output_json: bool) -> int:
+    text = json.dumps({"error": message}) if output_json else f"cleanup: {message}"
+    print(text, file=sys.stderr)
+    return 2
+
+
+# -- show --------------------------------------------------------------------
+
+
+def _receipt(targets: list[Target], applied: bool, first_day: Optional[str]) -> dict[str, object]:
+    return {
+        "applied": applied,
+        "requests_kept_from": first_day,
+        "reclaimable_bytes": sum(
+            target.bytes for target in targets if target.state == RECLAIMABLE and not applied
+        ),
+        "freed_bytes": sum(target.bytes for target in targets if target.outcome == _plan.DONE),
+        "targets": [{**asdict(target), "path": str(target.path)} for target in targets],
+    }
+
+
+def _show(
+    targets: list[Target],
+    first_day: Optional[str],
+    older_than: Optional[str],
+    *,
+    applied: bool = False,
+) -> None:
+    print("TokenPak cleanup" + ("" if applied else " (a look only, nothing changes)"))
+    for kind, title in _TITLES.items():
+        group = [target for target in targets if target.kind == kind]
+        if not group:
+            continue
+        if kind == _plan.FOLDER:
+            print(f"\n{title} in {group[0].path.parent}")
+            for line in _folder_lines(group):
+                print(f"  {line}")
+            continue
+        print(f"\n{title}")
+        for target in group:
+            print(f"  {_line(target, first_day)}")
+    if not targets:
+        print("\nNothing is here yet.")
+    if applied:
+        freed = sum(target.bytes for target in targets if target.outcome == _plan.DONE)
+        print(f"\nFreed: {_size(freed)}")
+        return
+    if any(target.state == RECLAIMABLE for target in targets):
+        print("\nTo do this: tokenpak cleanup --apply" + _older(older_than))
+    elif targets:
+        print("\nThere is nothing to do now.")
+
+
+def _folder_lines(group: list[Target]) -> list[str]:
+    """One line for all folders with the same result."""
+    counts: Counter[tuple[str, str, str]] = Counter()
+    sizes: Counter[tuple[str, str, str]] = Counter()
+    for target in group:
+        key = (target.outcome, target.state, target.reason)
+        counts[key] += 1
+        sizes[key] += target.bytes
+    lines = []
+    for key, count in counts.items():
+        outcome, state, reason = key
+        if outcome == _plan.DONE:
+            lines.append(f"{count:,} deleted, {_size(sizes[key])}")
+        elif outcome == _plan.FAILED:
+            lines.append(f"{count:,} not deleted: {reason}")
+        elif state == RECLAIMABLE:
+            lines.append(f"{count:,} can go, {_size(sizes[key])}")
+        else:
+            lines.append(f"{count:,} {'stays' if count == 1 else 'stay'}: {reason}")
+    return lines
+
+
+def _line(target: Target, first_day: Optional[str]) -> str:
+    if target.outcome == _plan.FAILED:
+        return f"{target.path.name}: failed: {target.reason}"
+    if target.reason:
+        more = f" (about {_size(target.bytes)} can be freed later)" if target.bytes else ""
+        return f"{target.path.name}: no change: {target.reason}{more}"
+    done = target.outcome == _plan.DONE
+    if target.kind == _HANDOFFS:
+        return f"{_count(target.count, 'handoff')} {'marked' if done else 'to mark'} as expired"
+    if target.kind == _plan.ROWS:
+        which = f"{_count(target.count, 'request')} from before {first_day}"
+        return f"{target.path.name}: {which} {'deleted' if done else 'can be deleted'}"
+    return f"{target.path.name}: " + (
+        f"{_size(target.bytes)} freed" if done else f"about {_size(target.bytes)} can be freed"
+    )
+
+
+def _older(older_than: Optional[str]) -> str:
+    return f" --older-than {older_than}" if older_than else ""
+
+
+def _count(number: int, word: str) -> str:
+    return f"{number:,} {word}" + ("" if number == 1 else "s")
+
+
+def _size(number: float) -> str:
+    for unit in ("bytes", "KB", "MB"):
+        if number < 1024:
+            return f"{number:,.0f} bytes" if unit == "bytes" else f"{number:,.1f} {unit}"
+        number /= 1024
+    return f"{number:,.1f} GB"

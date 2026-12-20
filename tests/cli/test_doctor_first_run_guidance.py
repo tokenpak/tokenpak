@@ -180,7 +180,7 @@ def test_doctor_reports_bounded_disk_usage_as_warning(monkeypatch, tmp_path):
     assert check["status"] == "warn"
     assert "bounded after 7 entries" in check["message"]
     assert "timeout 0.25s" in check["message"]
-    assert "tokenpak maintenance" in check["message"]
+    assert "tokenpak cleanup" in check["message"]
 
 
 def test_proxy_health_hint_names_a_real_command(monkeypatch, tmp_path):

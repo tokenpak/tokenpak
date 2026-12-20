@@ -209,22 +209,22 @@ Disable by setting `TOKENPAK_STATS_FOOTER=0` or removing it from config.
 
 ## Data Retention
 
-Telemetry accumulates indefinitely by default. Prune old records:
+The request ledger (`monitor.db` in the TokenPak home) keeps a row for each
+request. TokenPak deletes none by itself. `tokenpak cleanup` deletes the old ones:
 
 ```bash
-# Delete events older than 30 days
-tokenpak maintenance prune --days 30
-
-# Delete all telemetry (keeps config and vault index)
-tokenpak maintenance purge --telemetry
+tokenpak cleanup --older-than 90d            # show what can go, change nothing
+tokenpak stop                                # the proxy must not use the ledger
+tokenpak cleanup --older-than 90d --apply    # delete, after a question
 ```
 
-You can automate pruning with a cron job or systemd timer:
-
-```bash
-# crontab -e
-0 3 * * 0 tokenpak maintenance prune --days 90
-```
+Do not start TokenPak or one of its clients until the command has ended. Reports then
+no longer show the deleted days. The requests of this month always stay, because the
+monthly budget counts them, and so do the requests in the time window of your spend
+limits. If you still have an old home (`~/.tokenpak`), a later `tokenpak home migrate
+--apply` brings its requests back. Without `--older-than`, no request is
+deleted: `cleanup` then removes only old launch folders and free space in the
+databases, and marks old handoffs as expired.
 
 ---
 

@@ -34,8 +34,12 @@ def current_session() -> str:
 def create_launch_dir(parent: Path) -> Path:
     import tempfile  # Slow to load, and most hooks and displays do not need it.
 
+    from tokenpak.core.runtime import _launch_lease
+
     parent.mkdir(parents=True, exist_ok=True)
-    return Path(tempfile.mkdtemp(prefix="session-", dir=parent))
+    folder = Path(tempfile.mkdtemp(prefix="session-", dir=parent))
+    _launch_lease.hold(folder)
+    return folder
 
 
 def write_session(value: str) -> None:

@@ -158,4 +158,4 @@ Combined, these can reduce effective cost by 80%+ on workloads with large, repea
 | Token count | In-process LRU | Memory | Proxy restart |
 | Vault registry | `~/.tokenpak/registry.db` | SQLite | `rm ~/.tokenpak/registry.db` + reindex |
 | Calibration | `~/.tokenpak/calibration.json` | JSON | Delete file + recalibrate |
-| Telemetry | `~/.tokenpak/telemetry.db` | SQLite | `tokenpak maintenance prune` |
+| Request ledger | `~/.tpk/monitor.db` | SQLite | `tokenpak cleanup --older-than 90d --apply` |

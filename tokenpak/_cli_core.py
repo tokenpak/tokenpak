@@ -413,6 +413,7 @@ _COMMAND_GROUPS = {
         ("benchmark", "Run benchmarks"),
         ("calibrate", "Calibrate workers"),
         ("doctor", "Run diagnostics"),
+        ("cleanup", "Free disk space: old launch folders, databases (shows first)"),
         ("diagnose", "Full health check"),
         ("dashboard", "Live dashboard"),
         ("reroute", "Continue-vs-cold-start session rerouting & Handoff Paks"),
@@ -4842,6 +4843,7 @@ def build_parser() -> argparse.ArgumentParser:
     _build_version_parser(sub)
     _build_update_parser(sub)
     _build_uninstall_parser(sub)
+    _build_cleanup_parser(sub)
     _build_config_mgmt_parser(sub)
     _build_fleet_parser(sub)
     _build_compress_parser(sub)
@@ -5504,6 +5506,13 @@ def cmd_savings(args: CommandArgs) -> None:
             payload["verification"] = verification
         print(fmt.raw(payload))
         return
+
+    if not report.available and (ledger := _paths.monitor_db("read")):
+        print(
+            f"Cannot read the request ledger, or another program locks it: {ledger}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     # Check for empty database: no successful request, whatever the cost
     if not report.observations:
@@ -6982,6 +6991,18 @@ def cmd_uninstall(args: CommandArgs) -> int:
     )
 
 
+def cmd_cleanup(args: CommandArgs) -> int:
+    """Show what can go from the TokenPak home, or remove it (``--apply``)."""
+    from .cli.commands.cleanup import run_cleanup
+
+    return run_cleanup(
+        apply=getattr(args, "apply", False),
+        yes=getattr(args, "yes", False),
+        older_than=getattr(args, "older_than", None),
+        output_json=getattr(args, "json", False),
+    )
+
+
 def cmd_config_sync(args: CommandArgs) -> None:
     """Pull latest config from canonical source (git/vault)."""
     import subprocess as _sp
@@ -7336,6 +7357,30 @@ def _build_uninstall_parser(sub: Subparsers) -> None:
         help="Emit a machine-readable receipt",
     )
     p.set_defaults(func=cmd_uninstall)
+
+
+def _build_cleanup_parser(sub: Subparsers) -> None:
+    p = sub.add_parser(
+        "cleanup",
+        help="Free disk space: old launch folders, expired handoffs, databases",
+        description=(
+            "Shows what can go from the TokenPak home. Nothing changes without --apply. "
+            "What a running program uses, or what TokenPak cannot check, stays."
+        ),
+    )
+    p.add_argument("--apply", action="store_true", help="Do it, after a question")
+    p.add_argument("--yes", action="store_true", help="Answer the question of --apply with yes")
+    p.add_argument(
+        "--older-than",
+        dest="older_than",
+        metavar="DAYS",
+        help=(
+            "Also delete requests from the ledger that are older, for example 90d, with the "
+            "notes about them. What a budget or a spend limit still counts stays"
+        ),
+    )
+    p.add_argument("--json", action="store_true", help="Emit a machine-readable receipt")
+    p.set_defaults(func=cmd_cleanup)
 
 
 def _build_config_mgmt_parser(sub: Subparsers) -> None:
