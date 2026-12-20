@@ -18,7 +18,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from tokenpak.core._ledger_rows import is_answered
+from tokenpak.models._cache_pricing import RateTable, known_lifetimes
 from tokenpak.proxy._monitor_usage import (
+    LIFETIME_COLUMNS,
     USAGE_COLUMNS,
     InputMix,
     count,
@@ -39,25 +42,6 @@ def _quantile(sorted_vals: list[float], q: float) -> float:
     hi = min(lo + 1, len(sorted_vals) - 1)
     frac = pos - lo
     return float(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac)
-
-
-def _model_rates(model: str) -> tuple[float, float, float]:
-    """Return (input_per_mtok, cache_read_per_mtok, cache_write_per_mtok)."""
-    from tokenpak.models import get_pricing
-
-    pricing = get_pricing(model) if model else None
-    inp = float(pricing.input_per_mtok) if pricing is not None else 3.0
-    cr = (
-        float(pricing.cache_read_per_mtok)
-        if pricing is not None and pricing.cache_read_per_mtok is not None
-        else inp * 0.1
-    )
-    cw = (
-        float(pricing.cache_write_per_mtok)
-        if pricing is not None and pricing.cache_write_per_mtok is not None
-        else inp * 1.25
-    )
-    return inp, cr, cw
 
 
 def _ts_in_window(raw: Any, cutoff_local: datetime, cutoff_utc: datetime) -> bool:
@@ -87,6 +71,7 @@ _REQUEST_COLUMNS = (
     "ttfb_ms",
     "stream_duration_ms",
     *USAGE_COLUMNS,
+    *LIFETIME_COLUMNS,
 )
 _EVENT_COLUMNS = ("timestamp", "event_type", "estimated_lost_savings_usd")
 
@@ -176,13 +161,12 @@ def run_cache_audit(
         skipped = 0
         tot_saved = 0.0
         tot_write_overhead = 0.0
+        prices = RateTable()
 
         for record in raw_rows:
             row = dict(record)
-            if "status_code" in row:
-                sc = count(row["status_code"])
-                if sc is None or not (200 <= sc <= 299):
-                    continue
+            if not is_answered(row.get("status_code")):
+                continue
             if cutoff_local is not None and cutoff_utc is not None:
                 if not _ts_in_window(row["timestamp"], cutoff_local, cutoff_utc):
                     continue
@@ -205,6 +189,13 @@ def run_cache_audit(
                     "cache_hit_requests": 0,
                     "cache_read_tokens": 0,
                     "cache_creation_tokens": 0,
+                    "saved_usd": 0.0,
+                    "write_overhead_usd": 0.0,
+                    # Tokens written without a known lifetime, for 5 minutes, for 1 hour.
+                    "written": [0, 0, 0],
+                    # What it costs more than a read to write each prefix again, if all of it
+                    # had that lifetime: of requests without a cache read, and with one.
+                    "again_usd": ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
                     "mix": InputMix(),
                     "shares": [],
                     "ttfbs": [],
@@ -214,6 +205,20 @@ def run_cache_audit(
             bucket["requests"] += 1
             bucket["cache_read_tokens"] += cr_i
             bucket["cache_creation_tokens"] += cc_i
+            # Each request has its own prices: they depend on the size of the prompt
+            # and on how long the provider keeps the tokens that it wrote.
+            rates = prices.rates(m_name, (inp_i or 0) + cr_i + cc_i)
+            short, long = known_lifetimes(
+                cc_i, *(count(row.get(name)) or 0 for name in LIFETIME_COLUMNS)
+            )
+            write_usd = rates.write_cost(cc_i, short, long) / 1_000_000.0
+            bucket["saved_usd"] += cr_i * max(0.0, rates.input - rates.read) / 1_000_000.0
+            bucket["write_overhead_usd"] += max(0.0, write_usd - cc_i * rates.input / 1_000_000.0)
+            prefix = (cr_i or cc_i) / 1_000_000.0
+            for number, written in enumerate((cc_i - short - long, short, long)):
+                price = (rates.write, rates.write_5m, rates.write_1h)[number]
+                bucket["written"][number] += written
+                bucket["again_usd"][is_hit][number] += prefix * max(0.0, price - rates.read)
             bucket["mix"].add(usage)
             mix.add(usage)
             if is_hit:
@@ -235,11 +240,7 @@ def run_cache_audit(
 
         models_out: list[dict[str, Any]] = []
         for m_name, b in sorted(per_model.items(), key=lambda kv: -kv[1]["requests"]):
-            inp_rate, cr_rate, cw_rate = _model_rates(m_name)
-            saved_usd = (b["cache_read_tokens"] * max(0.0, inp_rate - cr_rate)) / 1_000_000.0
-            write_overhead_usd = (
-                b["cache_creation_tokens"] * max(0.0, cw_rate - inp_rate)
-            ) / 1_000_000.0
+            saved_usd, write_overhead_usd = b["saved_usd"], b["write_overhead_usd"]
             net_usd = saved_usd - write_overhead_usd
             tot_saved += saved_usd
             tot_write_overhead += write_overhead_usd
@@ -268,20 +269,16 @@ def run_cache_audit(
                 }
             )
 
-        # Estimate per-invalidation rewrite penalty from observed cached prefix
-        # when invalidation rows do not record an explicit USD loss figure.
-        avg_prefix_tokens = (
-            (tot_cr / max(1, tot_hits))
-            if tot_hits > 0
-            else (tot_cc / max(1, tot_reqs) if tot_reqs > 0 else 0.0)
-        )
-        dominant_model = models_out[0]["model"] if models_out else ""
-        _dom_inp, _dom_cr, _dom_cw = _model_rates(dominant_model)
-        est_per_bust_usd = (
-            avg_prefix_tokens * max(0.0, _dom_cw - _dom_cr) / 1_000_000.0
-            if avg_prefix_tokens > 0
-            else 0.0
-        )
+        # Estimate the loss of an invalidation that records none: the mean cost to write
+        # the prefix of a request again, at the prices of that request. The new tokens
+        # get the same mix of lifetimes as the tokens that the model wrote.
+        est_per_bust_usd = 0.0
+        for b in per_model.values():
+            written = sum(b["written"])
+            mixed = [part / written for part in b["written"]] if written else [1.0, 0.0, 0.0]
+            again_usd = b["again_usd"][tot_hits > 0]
+            est_per_bust_usd += sum(part * usd for part, usd in zip(mixed, again_usd))
+        est_per_bust_usd /= tot_hits or max(1, tot_reqs)
 
         # Invalidation root-cause forensics
         inv_counts: dict[str, dict[str, Any]] = {}

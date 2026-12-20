@@ -121,6 +121,8 @@ HTTP errors among the `status_samples` known statuses.
   by your client counts as a hit in `tokenpak cache-audit`. On monitors that
   record cache origin, `tokenpak savings` estimates reductions only for
   proxy-managed requests. Older databases use an average-rate estimate.
+- **Cache writes** for one hour cost more than those for five minutes. The audit
+  uses the price of each lifetime and each prompt size, if the monitor recorded them.
 - **Cost** is an estimate. Unknown amounts, including subscription charges
   without a recorded per-request price, appear as `n/a` in text and `null` in
   JSON.

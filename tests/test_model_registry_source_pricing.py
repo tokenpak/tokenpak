@@ -1,10 +1,12 @@
 """Source-price provenance for model savings suggestions."""
 
 import json
+from datetime import datetime, timezone
 
 import pytest
 
 from tokenpak.models import _registry, get_cheaper_alternative
+from tokenpak.models._quote import PricingQuoteUnavailable, quote_workload
 
 
 @pytest.mark.parametrize(
@@ -149,3 +151,62 @@ def test_exact_catalog_identity_precedes_snapshot_validation(source_registry, mo
 @pytest.mark.parametrize("snapshot", ["20240229", "2024-02-29"])
 def test_suggestion_snapshot_requires_model_separator(source_registry, snapshot):
     assert source_registry.get_cheaper_alternative(f"claude-source-1{snapshot}") is None
+
+
+def _without(band, part, name):
+    return {**band, part: {k: v for k, v in band[part].items() if k != name}}
+
+
+@pytest.mark.parametrize(
+    "break_bands",
+    [
+        lambda bands: [*bands, {}],
+        lambda bands: [*bands, None],
+        lambda bands: [bands[0], _without(bands[1], "provenance", "source_url")],
+        lambda bands: [bands[0], _without(bands[1], "rates", "input")],
+        lambda bands: [bands[0], {**bands[1], "surprise": 1}],
+        lambda bands: [bands[0], {**bands[1], "rates": {**bands[1]["rates"], "cache_write": -1}}],
+        lambda bands: [bands[0], {**bands[1], "rates": {**bands[1]["rates"], "input": 10**400}}],
+        lambda bands: [bands[0], {**bands[1], "selectors": {"cache_ttl_seconds": "3600"}}],
+        lambda bands: None,
+        lambda bands: "pricing",
+        lambda bands: {"300": bands[0]},
+        lambda bands: 5,
+    ],
+)
+def test_a_wrong_price_band_keeps_the_catalog_and_gives_no_quote(
+    tmp_path, monkeypatch, caplog, break_bands
+):
+    raw = json.loads(_registry._SEED_CATALOG_PATH.read_text(encoding="utf-8"))
+    wrong, right = "claude-opus-5-5", "claude-fable-5-2"
+    row = raw["models"][wrong]
+    row["pricing_bands"] = break_bands(row["pricing_bands"])
+    path = tmp_path / "catalog.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", path)
+    registry = _registry.ModelRegistry()
+
+    def quote(model):
+        band = registry.resolve(right).rate_bands[0]  # The same workload for both models.
+        return quote_workload(
+            provider="anthropic",
+            model=model,
+            input_tokens=1_000,
+            input_modality=band.input_modalities[0],
+            output_modality=band.output_modalities[0],
+            service_tier=band.service_tiers[0],
+            region=band.regions[0],
+            cache_ttl_seconds=300,
+            as_of=datetime(2026, 12, 31, tzinfo=timezone.utc),
+            max_age_seconds=10**9,
+            registry=registry,
+        )
+
+    assert quote(right).band.cache_write_per_mtok == 10
+    # The band for this workload is correct, but the row of the catalog is not.
+    with pytest.raises(PricingQuoteUnavailable, match="no price band"):
+        quote(wrong)
+    info = registry.resolve(wrong)
+    assert (info.rate_bands, info.input_per_mtok) == ((), row["input"])
+    assert wrong in caplog.text and right not in caplog.text
+    assert registry.resolve("gpt-6.3-astra").rate_bands

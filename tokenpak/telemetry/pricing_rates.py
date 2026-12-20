@@ -18,11 +18,16 @@ __all__ = (
     "get_rates",
 )
 
-from collections.abc import Mapping
+import sqlite3
+from collections.abc import Mapping, Sequence
+from contextlib import closing
+from dataclasses import dataclass
 from typing import Optional
 
+from tokenpak.core import _usage_facts
 from tokenpak.core._ledger_rows import answered_only
 from tokenpak.core._ledger_time import requests_since
+from tokenpak.models import _cache_pricing
 from tokenpak.models import get_rates as _registry_get_rates
 
 # Default rates (kept for backward compatibility — same as registry default)
@@ -154,18 +159,30 @@ def calculate_request_cost(
     cache_read_tokens: int = 0,
     cache_creation_tokens: int = 0,
     output_tokens: int = 0,
+    *,
+    cache_creation_5m_tokens: int = 0,
+    cache_creation_1h_tokens: int = 0,
 ) -> float:
-    """Calculate actual cost for a request routed through TokenPak."""
-    rates = get_rates(model)
-    input_rate = rates.get("input", 3.0)
-    output_rate = rates.get("output", 15.0)
-    cache_rate = rates.get("cached", input_rate * 0.1)
+    """Calculate actual cost for one request routed through TokenPak.
 
-    cost = (input_tokens / 1_000_000) * input_rate
-    cost += (cache_read_tokens / 1_000_000) * cache_rate
-    cost += (cache_creation_tokens / 1_000_000) * input_rate * 1.25
-    cost += (output_tokens / 1_000_000) * output_rate
-    return round(cost, 6)
+    ``input_tokens`` has no cached tokens. ``cache_creation_tokens`` has all tokens
+    written to the cache. The last two say for how many of them the lifetime is
+    known, because a write for one hour costs more. The others get the standard price.
+    """
+    prompt_tokens = input_tokens + cache_read_tokens + cache_creation_tokens
+    cost = (
+        _cache_pricing.RateTable()
+        .rates(model, prompt_tokens)
+        .cost(
+            input_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            output_tokens,
+            written_5m=cache_creation_5m_tokens,
+            written_1h=cache_creation_1h_tokens,
+        )
+    )
+    return round(cost / 1_000_000, 6)
 
 
 def calculate_request_cost_baseline(
@@ -198,6 +215,72 @@ def get_price(model: str, direction: str = "input") -> float:
     return rates.get("input", 3.0)
 
 
+@dataclass
+class _ModelCost:
+    """The cost of the answered requests of one model."""
+
+    requests: int = 0
+    prompt_tokens: int = 0
+    reads: int = 0
+    cost: float = 0.0
+    saved: float = 0.0
+
+
+def _model_costs(db_path: str, windows: Sequence[int | None]) -> list[dict[str, _ModelCost]]:
+    """The costs of each model in a ledger, for each number of hours in *windows*.
+
+    None means all requests. Each request gets its own price, because that depends on
+    the size of the prompt and on the lifetime of the cache. The counts of the provider
+    come first, as in `tokenpak cache-audit`. A ledger that cannot be read has no requests.
+    """
+    table = _cache_pricing.RateTable()
+    found: list[dict[str, _ModelCost]] = [{} for _ in windows]
+    limits = [requests_since(hours * 3600) if hours else ("1", []) for hours in windows]
+    inside = ", ".join(f"({condition})" for condition, _params in limits)
+    try:
+        with closing(sqlite3.connect(db_path)) as conn:
+            have = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
+            names = (*_usage_facts.USAGE_COLUMNS, *_usage_facts.LIFETIME_COLUMNS)
+            counts = ", ".join(name if name in have else "NULL" for name in names)
+            rows = conn.execute(
+                f"""
+                SELECT model, {counts}, {inside}
+                FROM requests
+                WHERE {answered_only(conn)}
+                """,
+                [value for _condition, params in limits for value in params],
+            )
+            for model, *values in rows:
+                row = dict(zip(names, values))
+                usage = _usage_facts.recorded_usage(row)
+                read, written = usage.cache_read_tokens or 0, usage.cache_creation_tokens or 0
+                prompt = (usage.uncached_input or 0) + read + written
+                rates = table.rates(str(model or ""), prompt)
+                written_5m, written_1h = (
+                    _usage_facts.count(row[name]) or 0 for name in _usage_facts.LIFETIME_COLUMNS
+                )
+                cost = rates.cost(
+                    prompt - read - written,
+                    read,
+                    written,
+                    usage.output_tokens or 0,
+                    written_5m=written_5m,
+                    written_1h=written_1h,
+                )
+                wanted = values[len(names) :]
+                for models, counted in zip(found, wanted):
+                    if counted:
+                        total = models.setdefault(model, _ModelCost())
+                        total.requests += 1
+                        total.prompt_tokens += prompt
+                        total.reads += read
+                        total.cost += cost / 1_000_000
+                        total.saved += read * (rates.input - rates.read) / 1_000_000
+    except (sqlite3.Error, TypeError, ValueError):
+        return [{} for _ in windows]
+    return found
+
+
 def calculate_fleet_savings(db_path: str, period: Optional[str] = None) -> dict[str, object]:
     """Calculate real dollar savings from the monitor DB using per-model rates.
 
@@ -209,83 +292,25 @@ def calculate_fleet_savings(db_path: str, period: Optional[str] = None) -> dict[
         Dict with total_requests, cost_without_tokenpak, cost_with_tokenpak,
         total_saved, reduction_percent, per_model list, and velocity sub-dict.
     """
-    import sqlite3
-
-    # Build period filter
     period_hours = {"1h": 1, "24h": 24, "7d": 7 * 24, "30d": 30 * 24}
-    where_clause = ""
-    where_params: list[str] = []
-    if period and period in period_hours:
-        condition, where_params = requests_since(period_hours[period] * 3600)
-        where_clause = f"WHERE {condition}"
-
-    try:
-        conn = sqlite3.connect(db_path)
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-
-        rows = cur.execute(
-            f"""
-            SELECT model,
-                   COUNT(*) AS requests,
-                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
-                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                   COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-                   COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-                   COALESCE(SUM(compressed_tokens), 0) AS compressed_tokens
-            FROM requests
-            {where_clause or "WHERE 1"} AND {answered_only(conn)}
-            GROUP BY model
-            ORDER BY requests DESC
-            """,
-            where_params,
-        ).fetchall()
-    except Exception:
-        rows = []
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
-
     per_model: list[dict[str, StatValue]] = []
     total_cost_without = 0.0
     total_cost_with = 0.0
     total_requests = 0
 
-    for row in rows:
-        rates = get_rates(row["model"])
-        inp = row["input_tokens"]
-        out = row["output_tokens"]
-        cache_r = row["cache_read_tokens"]
-        cache_c = row["cache_creation_tokens"]
-
-        # "Without" cost: all tokens (input + cache_read) at full input rate + output
-        cost_without = (
-            (inp + cache_r) / 1_000_000 * rates["input"]
-            + out / 1_000_000 * rates["output"]
-            + cache_c / 1_000_000 * rates["input"] * 1.25
-        )
-
-        # "With" cost: input at input rate + cache_read at cached rate + output + cache_creation
-        cost_with = (
-            inp / 1_000_000 * rates["input"]
-            + cache_r / 1_000_000 * rates["cached"]
-            + out / 1_000_000 * rates["output"]
-            + cache_c / 1_000_000 * rates["input"] * 1.25
-        )
-
-        saved = cost_without - cost_with
-        total_input_plus_cache = inp + cache_r
-        cache_hit_pct = (
-            cache_r / total_input_plus_cache * 100.0 if total_input_plus_cache > 0 else 0.0
-        )
+    selected, hour, day, everything = _model_costs(
+        db_path, (period_hours.get(period or ""), 1, 24, None)
+    )
+    for model, row in sorted(selected.items(), key=lambda item: -item[1].requests):
+        cost_with, saved = row.cost, row.saved
+        cost_without = cost_with + saved
+        cache_hit_pct = row.reads / row.prompt_tokens * 100.0 if row.prompt_tokens > 0 else 0.0
         reduction_pct = saved / cost_without * 100.0 if cost_without > 0 else 0.0
 
         per_model.append(
             {
-                "model": row["model"],
-                "requests": row["requests"],
+                "model": model,
+                "requests": row.requests,
                 "cost": round(cost_with, 4),
                 "cost_without": round(cost_without, 4),
                 "saved": round(saved, 4),
@@ -296,47 +321,19 @@ def calculate_fleet_savings(db_path: str, period: Optional[str] = None) -> dict[
 
         total_cost_without += cost_without
         total_cost_with += cost_with
-        total_requests += row["requests"]
+        total_requests += row.requests
 
     total_saved = total_cost_without - total_cost_with
     reduction_pct = total_saved / total_cost_without * 100.0 if total_cost_without > 0 else 0.0
 
-    # Velocity: compute last_hour, last_24h, all_time regardless of period filter
-    def _saved_for_window(hours: int | None) -> float:
-        window_clause, window_params = "", []
-        if hours is not None:
-            condition, window_params = requests_since(hours * 3600)
-            window_clause = f"WHERE {condition}"
-        try:
-            conn2 = sqlite3.connect(db_path)
-            conn2.row_factory = sqlite3.Row
-            wrows = conn2.execute(
-                f"""
-                SELECT model,
-                       COALESCE(SUM(input_tokens), 0) AS input_tokens,
-                       COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                       COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-                       COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens
-                FROM requests
-                {window_clause or "WHERE 1"} AND {answered_only(conn2)}
-                GROUP BY model
-                """,
-                window_params,
-            ).fetchall()
-            conn2.close()
-        except Exception:
-            return 0.0
-        total = 0.0
-        for r in wrows:
-            rt = get_rates(r["model"])
-            cw = (r["cache_read_tokens"] / 1_000_000) * (rt["input"] - rt["cached"])
-            total += cw
-        return round(total, 4)
-
-    velocity = {
-        "last_hour_saved": _saved_for_window(1),
-        "last_24h_saved": _saved_for_window(24),
-        "all_time_saved": _saved_for_window(None),
+    # Velocity: the last hour, the last 24 hours and all time, whatever the period is
+    velocity: dict[str, StatValue] = {
+        name: round(sum(row.saved for row in models.values()), 4)
+        for name, models in (
+            ("last_hour_saved", hour),
+            ("last_24h_saved", day),
+            ("all_time_saved", everything),
+        )
     }
 
     return {
