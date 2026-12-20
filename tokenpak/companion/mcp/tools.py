@@ -627,6 +627,8 @@ _CACHE_AUDIT_TIMEOUT_ENV = "TOKENPAK_CACHE_AUDIT_TIMEOUT_SECONDS"
 _MAX_PROXY_ANSWER_BYTES = 8 * 1024 * 1024
 # All parts of one `load_pak` answer together, about 64,000 tokens.
 _MAX_BATCH_BYTES = 256 * 1024
+#: One part of a shared object, as in ``ContextStore.resolve_range``.
+_MAX_CTX_PART_BYTES = 16 * 1024
 
 
 def _proxy_base_url() -> str:
@@ -894,9 +896,10 @@ def _handle_resolve_ctx(state: CompanionState, args: dict[str, Any]) -> str:
     and the recipient is the bound session. A call that passes ``store_path``
     or ``recipient`` is refused before any store is opened, and a call without
     a valid bound session fails closed.
-    """
-    import base64
 
+    With ``offset`` or ``length``, the answer is a part of the object, and
+    ``next_offset`` says where the next part starts.
+    """
     from tokenpak.status.binding import valid_session
 
     if "store_path" in args:
@@ -929,6 +932,16 @@ def _handle_resolve_ctx(state: CompanionState, args: dict[str, Any]) -> str:
         max_bytes = max(1, min(262_144, int(args.get("max_bytes", 16_384))))
     except (TypeError, ValueError, OverflowError):
         max_bytes = 16_384
+    # Some clients send null for an argument that is not given.
+    part = {key: args[key] for key in ("offset", "length") if args.get(key) is not None}
+    offset, length = part.get("offset", 0), part.get("length", _MAX_CTX_PART_BYTES)
+    if type(offset) is not int or not 0 <= offset < 2**63:
+        return json.dumps(
+            {"error": "invalid_range", "detail": "offset must be a whole number from 0"}
+        )
+    if type(length) is not int or not 1 <= length <= _MAX_CTX_PART_BYTES:
+        detail = f"length must be a whole number from 1 to {_MAX_CTX_PART_BYTES}"
+        return json.dumps({"error": "invalid_range", "detail": detail})
 
     store_arg = str(_os.environ.get("TOKENPAK_CTX_STORE") or "").strip()
     if store_arg:
@@ -937,6 +950,11 @@ def _handle_resolve_ctx(state: CompanionState, args: dict[str, Any]) -> str:
         from tokenpak import _paths
 
         db_path = _paths.under("ctx_store.db")
+        # An older version can have left the store in the other home. But if the operator
+        # chose a home, no other one is opened.
+        chosen = str(_os.environ.get(_paths.ENV_VAR) or "").strip()
+        if not chosen and not db_path.is_file():
+            db_path = _paths.resolve_existing("ctx_store.db") or db_path
 
     import sqlite3
 
@@ -945,34 +963,61 @@ def _handle_resolve_ctx(state: CompanionState, args: dict[str, Any]) -> str:
 
     # A lookup never creates a store: a missing store holds no artifacts, so
     # it gets the same uniform refusal as a digest the store does not hold.
-    if not db_path.is_file():
-        return json.dumps(
-            {"error": "not_resolvable", "detail": "artifact unavailable or unauthorized"}
-        )
     try:
+        if not db_path.is_file():
+            raise HandoffCodecError("not_resolvable", "artifact unavailable or unauthorized")
         store = ContextStore(db_path)
-        blob = store.resolve_chunk(digest, recipient=recipient, max_bytes=max_bytes)
+        if not part:
+            blob = store.resolve_chunk(digest, recipient=recipient, max_bytes=max_bytes)
+            return json.dumps(
+                {"sha256": digest, "bytes": len(blob), **_ctx_content(blob)}, indent=2
+            )
+        blob, total = store.resolve_range(
+            digest, recipient=recipient, offset=offset, length=min(length, max_bytes)
+        )
     except HandoffCodecError as exc:
         return json.dumps({"error": exc.code, "detail": str(exc)})
     except (OSError, sqlite3.Error) as exc:
         return json.dumps({"error": "store_unavailable", "detail": type(exc).__name__})
 
+    blob = _whole_characters(blob)
+    end = offset + len(blob)
+    return json.dumps(
+        {
+            "sha256": digest,
+            "offset": offset,
+            "bytes": len(blob),
+            "total_bytes": total,
+            "next_offset": end if end < total else None,
+            "eof": end >= total,
+            **_ctx_content(blob),
+        },
+        indent=2,
+    )
+
+
+def _ctx_content(blob: bytes) -> dict[str, str]:
+    """*blob* as text if it is UTF-8, else as base64. Both give the exact bytes back."""
+    import base64
+
     try:
-        text = blob.decode("utf-8")
-        return json.dumps(
-            {"sha256": digest, "bytes": len(blob), "encoding": "utf-8", "content": text},
-            indent=2,
-        )
+        return {"encoding": "utf-8", "content": blob.decode("utf-8")}
     except UnicodeDecodeError:
-        return json.dumps(
-            {
-                "sha256": digest,
-                "bytes": len(blob),
-                "encoding": "base64",
-                "content": base64.b64encode(blob).decode("ascii"),
-            },
-            indent=2,
-        )
+        return {"encoding": "base64", "content": base64.b64encode(blob).decode("ascii")}
+
+
+def _whole_characters(blob: bytes) -> bytes:
+    """*blob* without a character that its end cuts. The next part starts with this one.
+
+    Other bytes stay as they are, also a part that is shorter than its first character:
+    each part must have at least one byte.
+    """
+    try:
+        blob.decode("utf-8")
+    except UnicodeDecodeError as error:
+        if error.start and error.reason == "unexpected end of data":
+            return blob[: error.start]
+    return blob
 
 
 # ---------------------------------------------------------------------------
@@ -1256,7 +1301,9 @@ TOOLS: list[ToolDef] = [
         description=(
             "Tier-1 selective pull for a content-addressed ctx://<sha256> artifact from the "
             "operator-configured local TokenPak ContextStore with session ACL and SHA-256 "
-            "verification. Requires a bound session; the recipient is that session."
+            "verification. Requires a bound session; the recipient is that session. "
+            "Read an object above max_bytes in parts: give offset 0, then each next_offset "
+            "until eof."
         ),
         input_schema={
             "type": "object",
@@ -1269,6 +1316,17 @@ TOOLS: list[ToolDef] = [
                     "type": "integer",
                     "default": 16384,
                     "description": "Maximum byte ceiling for selective pull (default 16384)",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Read only a part, from this byte",
+                },
+                "length": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": _MAX_CTX_PART_BYTES,
+                    "description": "Bytes of the part (16384 if not given)",
                 },
             },
             "required": ["sha256"],
