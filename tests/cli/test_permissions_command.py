@@ -159,12 +159,53 @@ def test_set_tier_codex_mapping(tmp_home, tier, approval, sandbox):
 def test_set_via_cli_handler_both_clients(tmp_home):
     _write_claude_settings(tmp_home, SAMPLE_CLAUDE)
     _write_codex_config(tmp_home, SAMPLE_CODEX)
-    rc = perms.run_permissions(_ns(permissions_cmd="set", tier="auto", client="both"))
+    files = {path: path.read_bytes() for path in tmp_home.rglob("*") if path.is_file()}
+    assert perms.run_permissions(_ns(permissions_cmd="set", tier="auto", client="both")) == 1
+    assert {path: path.read_bytes() for path in tmp_home.rglob("*") if path.is_file()} == files
+    rc = perms.run_permissions(_ns(permissions_cmd="set", tier="auto", client="both", yes=True))
     assert rc == 0
     data = json.loads((tmp_home / ".claude" / "settings.json").read_text())
     assert data["permissions"]["defaultMode"] == "bypassPermissions"
     cfg = perms._read_codex_config()
     assert cfg["approval_policy"] == "never"
+
+
+def _auto(client="both", yes=False) -> int:
+    return perms.run_permissions(_ns(permissions_cmd="set", tier="auto", client=client, yes=yes))
+
+
+def test_the_warning_before_auto_names_the_settings(tmp_home, capsys):
+    assert _auto() == 1
+    err = capsys.readouterr().err
+    assert 'permissions.defaultMode = "bypassPermissions"' in err
+    assert 'approval_policy = "never", sandbox_mode = "workspace-write"' in err
+    assert "permissions: the tier auto needs --yes" in err and "Nothing was changed" in err
+    assert not list(tmp_home.iterdir())  # No folder of a client either.
+    assert _auto("codex", yes=True) == 0  # ``--yes`` does not hide the warning.
+    err = capsys.readouterr().err
+    assert "[codex / auto]" in err and "claude-code" not in err
+    assert "permissions set standard --client codex" in err
+    assert perms.read_claude_tier()[0] != "auto" and perms.read_codex_tier()[0] == "auto"
+
+
+@pytest.mark.parametrize(
+    ("answer", "tier"), [("y\n", "auto"), ("YES\n", "auto"), ("\n", None), ("", None), ("x", None)]
+)
+def test_auto_on_a_terminal_is_a_question(tmp_home, monkeypatch, capsys, answer, tier):
+    """Enter and the end of the input are no answer."""
+    monkeypatch.setattr(perms, "_interactive_confirmation_allowed", lambda: True)
+    monkeypatch.setattr(sys.stdin, "readline", lambda: answer)
+    assert _auto() == 0
+    assert perms.applied_tier("codex") == perms.applied_tier("claude-code") == tier
+    captured = capsys.readouterr()
+    assert "for both clients? [y/N]" in captured.out
+    assert ("nothing was changed" in captured.out) is (tier is None)
+
+
+def test_the_other_tiers_need_no_answer(tmp_home, capsys):
+    for tier in ("strict", "standard"):
+        assert perms.run_permissions(_ns(permissions_cmd="set", tier=tier, client="both")) == 0
+    assert capsys.readouterr().err == ""
 
 
 def test_set_single_client_leaves_other_alone(tmp_home):

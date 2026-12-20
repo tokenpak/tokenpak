@@ -337,7 +337,7 @@ Live dashboard
 - `--fleet` — Show fleet-wide summary (TUI)
 - `--json` — Export dashboard as JSON (non-interactive)
 - `--layout` — Select read-only cockpit layout for terminal or JSON output (default: home) — choices: `home`, `dispatch`, `spend`, `debug`, `fleet`
-- `--public` — Advanced: show public URL with token for non-tunneled access
+- `--public` — Advanced: show the URL for other computers, and the token
 - `--show-token` — Display current dashboard token
 - `--new-token` — Regenerate dashboard token
 
@@ -760,7 +760,7 @@ Examples:
 - `--apply` — Auto-write config files for the given client (headless / scripted path)
 - `--revert` — Restore the most recent backup for the given client (undoes --apply)
 - `--tier` — Permission tier to apply with --apply (claude-code / codex only; default: standard). 'fleet' is the legacy full-bypass alias for both TokenPak launchers and never persists into client config. — choices: `strict`, `standard`, `auto`, `fleet`
-- `--yes` — Confirm dangerous choices non-interactively (required for legacy --tier fleet)
+- `--yes` — Confirm `--tier auto`, or the legacy `--tier fleet`, without a question
 
 ### `tokenpak last`
 

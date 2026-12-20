@@ -2859,51 +2859,52 @@ def cmd_dashboard(args: CommandArgs) -> int | None:
     """Real-time TokenPak health dashboard or public web dashboard URL."""
     import webbrowser
 
-    from .telemetry.token_manager import load_or_create_token, regenerate_token
+    from .telemetry.token_manager import _token_file, load_or_create_token, regenerate_token
 
     if getattr(args, "dashboard_action", None) in {"connect", "disconnect"}:
         from .cli.commands.dashboard_tunnel import cmd_dashboard_tunnel
 
         return cmd_dashboard_tunnel(args)
 
-    # --show-token: display current token
-    if getattr(args, "show_token", False):
+    new = getattr(args, "new_token", False)
+    show, public = getattr(args, "show_token", False), getattr(args, "public", False)
+    if new or show or public:
         try:
-            token = load_or_create_token()
-        except Exception as e:
-            print(f"Error: {e}")
-            return None
-        print(f"Dashboard token: {token}")
-        print("File: ~/.tokenpak/dashboard_token")
-        return None
+            token = regenerate_token() if new else load_or_create_token()
+        except (OSError, ValueError) as e:
+            print(f"Error: {_token_file()}: {e}", file=sys.stderr)
+            return 1
 
     # --new-token: regenerate token
-    if getattr(args, "new_token", False):
-        token = regenerate_token()
+    if new:
         print(f"Token regenerated: {token}")
         print("Old token is now invalid.")
         return None
 
-    # --public: advanced public URL with token
-    if getattr(args, "public", False):
-        from tokenpak.core.config_loader import get as _cfg  # noqa: F401
+    # --show-token: display current token
+    if show:
+        print(f"Dashboard token: {token}")
+        print(f"File: {_token_file()}")
+        return None
 
-        port = int(_cfg("port", 8766, "TOKENPAK_PORT", int))
-        token = load_or_create_token()
-        hostname = socket.gethostname()
+    # --public: the address for other computers, and the token. The token is never a part
+    # of an address, because browsers and log files keep addresses.
+    if public:
+        from tokenpak.core.runtime._proxy_port import selected_port
+
+        port = selected_port(strict=False)
         try:
-            ip = socket.gethostbyname(hostname)
-        except Exception:
+            ip = socket.gethostbyname(socket.gethostname())
+        except OSError:
             ip = "localhost"
-        url = f"http://{ip}:{port}/dashboard?token={token}"
         print("\n✅ TokenPak Dashboard (Advanced Public Mode)")
         print("─────────────────────────────────")
-        print(f"URL:   {url}")
+        print(f"URL:   http://{ip}:{port}/dashboard")
         print(f"Token: {token}")
-        print("\n⚠️  Share this URL only with trusted users.")
+        print("\n⚠️  Give the token only to trusted users, and never as a part of an address.")
         print("Default remote access: tokenpak dashboard connect <host>")
         print("Regenerate token: tokenpak dashboard --new-token\n")
-        webbrowser.open(url)
+        webbrowser.open(f"http://127.0.0.1:{port}/dashboard")
         return None
 
     # Default: TUI dashboard
@@ -2916,58 +2917,6 @@ def cmd_dashboard(args: CommandArgs) -> int | None:
         layout=getattr(args, "layout", "home"),
     )
     return None
-
-
-def _cmd_dashboard_public(args: CommandArgs) -> None:
-    """Print publicly accessible dashboard URLs with accessibility checks."""
-    import webbrowser
-
-    from tokenpak.core.runtime._proxy_port import selected_port
-
-    from .proxy.network_utils import get_reachable_addresses, is_port_accessible
-
-    port = selected_port(strict=False)
-    new_token = getattr(args, "new_token", False)
-
-    # Load or create dashboard token
-    # Read an existing token wherever it lives; mint new ones canonically.
-    _pm = _paths_mod()
-    token_path = _pm.resolve_existing("dashboard_token") or (_pm.write_home() / "dashboard_token")
-    if new_token or not token_path.exists():
-        import secrets
-
-        token = secrets.token_urlsafe(24)
-        token_path.parent.mkdir(parents=True, exist_ok=True)
-        token_path.write_text(token)
-    else:
-        token = token_path.read_text().strip()
-
-    # Detect all reachable addresses
-    urls = get_reachable_addresses(port, detect_public=True)
-
-    print("\n✅ TokenPak Dashboard")
-    print(f"{'─' * 50}")
-
-    first_accessible = None
-    for url in urls:
-        host = url.replace("http://", "").split(":")[0]
-        accessible = is_port_accessible(host, port, timeout=2)
-        status = "✅" if accessible else "⚠️"
-        full_url = f"{url}?token={token}"
-        print(f"{status} {full_url}")
-        if accessible and first_accessible is None:
-            first_accessible = full_url
-
-    print("\n💡 Copy and share the link with trusted users.")
-    print(f"🔑 Token: {token}")
-    print("\nRegenerate token: tokenpak dashboard --public --new-token\n")
-
-    # Open the first accessible URL in browser
-    if first_accessible:
-        webbrowser.open(first_accessible)
-    elif urls:
-        # Fall back to localhost even if not yet running
-        webbrowser.open(f"{urls[0]}?token={token}")
 
 
 def cmd_doctor(args: CommandArgs) -> None:
@@ -4094,7 +4043,7 @@ def _build_stub_parsers(sub: Subparsers) -> None:
     p_integrate.add_argument(
         "--yes",
         action="store_true",
-        help="Confirm dangerous choices non-interactively (required for legacy --tier fleet)",
+        help="Confirm `--tier auto`, or the legacy `--tier fleet`, without a question",
     )
 
     def _integrate_dispatch(args: CommandArgs) -> object:
@@ -4128,7 +4077,7 @@ def _build_stub_parsers(sub: Subparsers) -> None:
             "modified by launcher defaults.\n\n"
             "Examples:\n"
             "  tokenpak permissions show                      # tiers + launcher defaults\n"
-            "  tokenpak permissions set auto                  # both clients\n"
+            "  tokenpak permissions set auto --yes            # both clients\n"
             "  tokenpak permissions set strict --client codex # one client\n"
             "  tokenpak permissions launcher approval-bypass --client codex\n"
             "  tokenpak permissions launcher sandbox-bypass --client codex\n"
@@ -4169,7 +4118,7 @@ def _build_stub_parsers(sub: Subparsers) -> None:
     pp_set.add_argument(
         "--yes",
         action="store_true",
-        help="Confirm the `permissions set fleet` full-bypass alias non-interactively",
+        help="Confirm `permissions set auto`, or the legacy alias `fleet`, without a question",
     )
     pp_reset = perm_sub.add_parser(
         "reset",
@@ -4731,7 +4680,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dashboard.add_argument(
         "--public",
         action="store_true",
-        help="Advanced: show public URL with token for non-tunneled access",
+        help="Advanced: show the URL for other computers, and the token",
     )
     p_dashboard.add_argument(
         "--show-token",

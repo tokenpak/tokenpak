@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for tokenpak/token_manager.py"""
 
+import os
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -28,9 +31,9 @@ def temp_token_dir():
 
 @pytest.fixture
 def mock_token_file(temp_token_dir):
-    """Mock TOKEN_FILE to point to a temporary location."""
+    """Mock the place of the file to point to a temporary location."""
     token_path = temp_token_dir / ".tokenpak" / "dashboard_token"
-    with patch("tokenpak.telemetry.token_manager.TOKEN_FILE", token_path):
+    with patch("tokenpak.telemetry.token_manager._token_file", lambda: token_path):
         yield token_path
 
 
@@ -301,3 +304,122 @@ def test_concurrent_token_access_simulation(mock_token_file):
         result = get_token()
         assert len(result) == 32
         assert result.isalnum()
+
+
+# ---------------------------------------------------------------------------
+# The place of the file, and more than one process
+# ---------------------------------------------------------------------------
+
+
+def test_the_home_counts_that_is_active_now(tmp_path, monkeypatch):
+    """Not the one at the import."""
+    tokens = []
+    for name in ("one", "two"):
+        monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / name))
+        tokens.append(load_or_create_token())
+        assert (tmp_path / name / "dashboard_token").read_text() == tokens[-1] == get_token()
+    assert tokens[0] != tokens[1]
+
+
+def test_many_at_once_get_the_same_token(mock_token_file):
+    start = threading.Barrier(12)
+
+    def load(_):
+        start.wait()
+        return load_or_create_token()
+
+    with ThreadPoolExecutor(12) as pool:
+        assert len(set(pool.map(load, range(12)))) == 1
+
+
+def test_readers_see_a_whole_token_while_new_ones_come(mock_token_file):
+    load_or_create_token()
+    stop, seen = threading.Event(), []
+
+    def read():
+        while not stop.is_set():
+            seen.append(load_or_create_token())
+
+    with ThreadPoolExecutor(2) as pool:
+        readers = [pool.submit(read) for _ in range(2)]
+        made = [regenerate_token() for _ in range(40)]
+        stop.set()
+        for reader in readers:
+            reader.result()
+    assert {len(token) for token in seen} == {32}
+    assert get_token() == made[-1]
+    assert [path.name for path in mock_token_file.parent.iterdir()] == ["dashboard_token"]
+
+
+@pytest.mark.parametrize("content", [b"", b" \r\n"])
+def test_an_empty_file_gets_a_token(mock_token_file, content):
+    """A process can end between making the file and writing it."""
+    mock_token_file.parent.mkdir(parents=True)
+    mock_token_file.write_bytes(content)
+    token = load_or_create_token()
+    assert len(token) == 32 and token == get_token()
+
+
+def test_a_failed_write_keeps_the_old_token(mock_token_file, monkeypatch):
+    token = load_or_create_token()
+
+    def refuse(*_args):
+        raise OSError("disk")
+
+    monkeypatch.setattr("tokenpak.telemetry.token_manager._publish", refuse)
+    with pytest.raises(OSError):
+        regenerate_token()
+    assert get_token() == token
+    assert [path.name for path in mock_token_file.parent.iterdir()] == ["dashboard_token"]
+
+
+def test_a_folder_without_permission_ends_at_once(mock_token_file, monkeypatch):
+    """On Windows, ``tempfile`` tries again for hours in such a folder."""
+    token, real, tries = load_or_create_token(), os.open, []
+
+    def refuse(path, flags, *rest, **more):
+        if flags & os.O_CREAT:
+            tries.append(path)
+            if len(tries) > 50:
+                pytest.exit("It does not end.", 1)
+            raise PermissionError(13, "Permission denied")
+        return real(path, flags, *rest, **more)
+
+    monkeypatch.setattr(os, "open", refuse)
+    with pytest.raises(PermissionError):
+        regenerate_token()
+    assert get_token() == token and len(tries) == 1
+
+
+def test_many_at_once_replace_an_empty_file(mock_token_file):
+    """The last token counts, so each of them must report that one."""
+    mock_token_file.parent.mkdir(parents=True)
+    mock_token_file.touch()
+    start = threading.Barrier(6)
+
+    def load(_):
+        start.wait()
+        return load_or_create_token()
+
+    with ThreadPoolExecutor(6) as pool:
+        assert set(pool.map(load, range(6))) == {get_token()}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no such modes")
+def test_the_file_is_private_from_the_start(mock_token_file, monkeypatch):
+    modes = []
+    real = os.open
+
+    def note(path, flags, mode=0o777, **more):
+        modes.append(mode)
+        return real(path, flags, mode, **more)
+
+    monkeypatch.setattr(os, "open", note)
+    old = os.umask(0)
+    try:
+        load_or_create_token()
+        regenerate_token()
+    finally:
+        os.umask(old)
+    assert modes == [0o600, 0o600]
+    assert mock_token_file.stat().st_mode & 0o777 == 0o600

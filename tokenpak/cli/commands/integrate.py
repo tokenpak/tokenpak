@@ -1259,12 +1259,13 @@ def _prompt_tier() -> Optional[str]:
     return None
 
 
-def _resolve_apply_tier(args: argparse.Namespace) -> Optional[str]:
+def _resolve_apply_tier(args: argparse.Namespace, client_key: str) -> Optional[str]:
     """Resolve the tier for an --apply run. Returns None when aborted.
 
     Flag wins; otherwise prompt on a TTY; otherwise silently default to
-    ``standard``. The legacy ``fleet`` alias always requires explicit
-    confirmation (TTY prompt or --yes) and prints a warning first.
+    ``standard``. The tier ``auto`` and the legacy ``fleet`` alias always
+    require explicit confirmation (TTY prompt or --yes) and print a warning
+    first.
     """
     tier = getattr(args, "tier", None)
     interactive = (
@@ -1303,6 +1304,16 @@ def _resolve_apply_tier(args: argparse.Namespace) -> Optional[str]:
             return None
         print("integrate: --tier fleet requires --yes in non-interactive mode (explicit opt-in).")
         return None
+    if tier == "auto":
+        from tokenpak.cli.commands.permissions import _confirm_auto_tier
+
+        if not _confirm_auto_tier(
+            [client_key],
+            command="integrate",
+            assume_yes=bool(getattr(args, "yes", False)),
+            interactive=interactive,
+        ):
+            return None
     return tier
 
 
@@ -1607,7 +1618,7 @@ def run_integrate(args: argparse.Namespace) -> int:
         tier_engaged = integration.key in _TIER_CLIENTS and hasattr(args, "tier")
         tier: Optional[str] = None
         if tier_engaged:
-            tier = _resolve_apply_tier(args)
+            tier = _resolve_apply_tier(args, integration.key)
             if tier is None:
                 return 1
 
