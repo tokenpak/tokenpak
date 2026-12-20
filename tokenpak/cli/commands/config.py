@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import math
 import os
 import sys
 from collections.abc import Iterator
@@ -30,16 +31,33 @@ _SWITCHES = (
     "stats_footer",
     "debug",
     "metrics.enabled",
-    "capsule_builder.enabled",
     "session_forecast_injection.enabled",
 )
+
+
+def _guard_settings() -> Iterator[tuple[str, object]]:
+    """Each setting of the Spend Guard, with its default value."""
+    from dataclasses import asdict
+
+    from tokenpak.proxy.spend_guard.policy import _KNOWN_SPEND_GUARD_KEYS, SpendGuardConfig
+
+    defaults = asdict(SpendGuardConfig())
+    defaults["default_dollar_cap"] = 0.0  # None: no limit.
+    for section in ("spend_guard", "tip_spend_guard"):
+        for name in _KNOWN_SPEND_GUARD_KEYS & defaults.keys():
+            yield f"{section}.{name}", defaults[name]
+            if name.startswith("rolling_caps_"):
+                inner = name.removeprefix("rolling_caps_")
+                for scope in ("per_agent_", "per_fleet_"):
+                    inner = inner.replace(scope, f"{scope[:-1]}.")
+                yield f"{section}.rolling_caps.{inner}", defaults[name]
 
 
 def known_settings() -> dict[str, object]:
     """Each setting that TokenPak reads, with its default value."""
     import yaml
 
-    from tokenpak.core.config_loader import generate_default_yaml, get_all
+    from tokenpak.core.config_loader import default_settings, generate_default_yaml
 
     def leaves(data: dict[str, Any], at: str = "") -> Iterator[tuple[str, object]]:
         for key, value in data.items():
@@ -49,9 +67,12 @@ def known_settings() -> dict[str, object]:
                 yield f"{at}{key}", value
 
     known: dict[str, object] = dict.fromkeys(_SWITCHES, False)
-    known.update(get_all())
+    known.update(default_settings())
     known.update(leaves(yaml.safe_load(generate_default_yaml())))
     known.update({"profile": "balanced", "reroute.mode": "advise", "reroute.enabled": True})
+    known["capsule_builder.enabled"] = False
+    known.update(_guard_settings())
+    del known["listen_address"]  # Only the variable TOKENPAK_BIND_ADDRESS.
     return known
 
 
@@ -67,15 +88,26 @@ def _value(key: str, raw: str, default: object) -> object:
         raise ValueError(f"{key} must be true or false.")
     if isinstance(default, str) or default is None:
         return raw
+    if isinstance(default, (int, float)):
+        # Not YAML: there 010 is 8, 1:30 is 90 and 1e6 is a text.
+        try:
+            return int(raw)
+        except ValueError:
+            pass
+        try:
+            number = float(raw)
+        except ValueError:
+            number = math.nan
+        if isinstance(default, float) and math.isfinite(number):
+            return number
+        kind = "a number" if isinstance(default, float) else "a whole number"
+        raise ValueError(f"{key} must be {kind}.")
     try:
         value: object = yaml.safe_load(raw)
     except yaml.YAMLError:
         value = None
-    if isinstance(default, float) and type(value) is int:
-        return value
-    if type(value) is not type(default):
-        kind = {int: "a whole number", float: "a number", list: "a list: [a, b]"}
-        raise ValueError(f"{key} must be {kind.get(type(default), type(default).__name__)}.")
+    if not isinstance(value, list):
+        raise ValueError(f"{key} must be a list: [a, b].")
     return value
 
 
@@ -105,28 +137,33 @@ def run(verbose: bool = False) -> None:
 def run_set(key: str, value: str) -> int:
     """Write one setting to the configuration file. Returns the exit code."""
     from tokenpak.cli.exit_codes import EXIT_FAILURE, EXIT_OK, EXIT_USAGE
-    from tokenpak.core.config_loader import save_setting
+    from tokenpak.core.config_loader import save_setting, without_file
     from tokenpak.core.runtime._proxy_port import checked_port
-    from tokenpak.proxy.config import _PROFILE_PRESETS
-    from tokenpak.proxy.spend_guard.policy import load_config as guard_config
 
-    known = known_settings()
-    guard = key.split(".")[0] in ("spend_guard", "tip_spend_guard")
-    if key not in known and not (guard and "." in key):
+    try:
+        with without_file():
+            from tokenpak.proxy.config import _PROFILE_PRESETS
+            from tokenpak.proxy.spend_guard.policy import load_config as guard_config
+
+            known = known_settings()
+    except ValueError as exc:  # A variable.
+        print(f"✖ Not changed. {exc}", file=sys.stderr)
+        return EXIT_FAILURE
+    if key == "listen_address":
+        print("✖ Set the variable TOKENPAK_BIND_ADDRESS for the address.", file=sys.stderr)
+        return EXIT_USAGE
+    if key not in known:
         close = difflib.get_close_matches(key, known, 3)
         hint = f" Similar: {', '.join(close)}." if close else ""
         print(f"✖ No setting has the name '{key}'.{hint}", file=sys.stderr)
         print("  All settings: tokenpak config show", file=sys.stderr)
         return EXIT_USAGE
     try:
-        if key not in known:
-            import yaml
-
-            parsed = yaml.safe_load(value)
-        else:
-            parsed = _value(key, value, known[key])
+        parsed = _value(key, value, known[key])
         if key == "port":
             checked_port(parsed, key)
+        if "spend_guard." in key and isinstance(parsed, (int, float)) and parsed < 0:
+            raise ValueError(f"{key} must be 0 or more.")
         if key == "profile" and parsed not in _PROFILE_PRESETS:
             raise ValueError(f"profile must be one of: {', '.join(_PROFILE_PRESETS)}.")
         # The guard refuses all requests when its settings are wrong.

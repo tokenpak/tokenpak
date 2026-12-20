@@ -6276,8 +6276,13 @@ def _maybe_write_env_stub(*, force: bool) -> None:
 
 def cmd_config(args: CommandArgs) -> None:
     """Config management: show, init, path."""
-    from tokenpak.cli.exit_codes import EXIT_NOT_CONFIGURED
-    from tokenpak.core.config_loader import config_read_path, get_all, write_default_config
+    from tokenpak.cli.exit_codes import EXIT_CORRUPT_STATE, EXIT_NOT_CONFIGURED
+    from tokenpak.core.config_loader import (
+        config_load_error,
+        config_read_path,
+        get_all,
+        write_default_config,
+    )
 
     subcmd = getattr(args, "config_cmd", "show")
     config_path = config_read_path()
@@ -6285,15 +6290,19 @@ def cmd_config(args: CommandArgs) -> None:
     if subcmd == "show":
         from dataclasses import asdict
 
-        from tokenpak.proxy.config import profile_settings
-        from tokenpak.proxy.spend_guard.policy import _KNOWN_SPEND_GUARD_KEYS
-        from tokenpak.proxy.spend_guard.policy import load_config as guard_config
-
         try:
+            from tokenpak.proxy.config import profile_settings
+            from tokenpak.proxy.spend_guard.policy import _KNOWN_SPEND_GUARD_KEYS
+            from tokenpak.proxy.spend_guard.policy import load_config as guard_config
+
             cfg = {**get_all(), **profile_settings()}
         except ValueError as exc:
             print(_display_text(f"✗ {exc}"), file=sys.stderr)
             raise SystemExit(EXIT_NOT_CONFIGURED) from None
+        damage = config_load_error()
+        if damage is not None:
+            print(_display_text(f"✗ {damage[0]} cannot be read: {damage[1]}"), file=sys.stderr)
+            raise SystemExit(EXIT_CORRUPT_STATE)
         try:
             guard = asdict(guard_config())
         except (TypeError, ValueError) as exc:
@@ -7227,8 +7236,18 @@ def cmd_config_migrate(args: CommandArgs) -> int:
     # Two settings had another place in config.json.
     if isinstance(old.get("plugins"), list):
         old = {**old, "plugins": {"enabled": old["plugins"]}}
+    old = dict(old)
+    for name in [name for name in old if "." in name]:
+        # One name, `a.b`, in config.json. The later value wins there.
+        value: object = old.pop(name)
+        for part in reversed(name.split(".")[1:]):
+            value = {part: value}
+        head = name.split(".")[0]
+        section = old.get(head)
+        old[head] = (
+            {**section, **value} if isinstance(section, dict) and isinstance(value, dict) else value
+        )
     if "request_validation" in old:
-        old = dict(old)
         mode = old.pop("request_validation")
         section = old.get("validation", {})
         if isinstance(section, dict):

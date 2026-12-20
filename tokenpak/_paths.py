@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import stat
 from decimal import Decimal, InvalidOperation
@@ -725,6 +726,13 @@ def config_write_path() -> Path:
 _SWITCHES = frozenset({"debug", "stats_footer", "metrics.enabled", "capsule_builder.enabled"})
 
 
+def _is_content(line: str) -> bool:
+    """Whether a line of a YAML file can hold settings."""
+    line = re.sub(r"(^|\s)#.*", "", line).strip()
+    line = "".join(line.removeprefix("---").split())
+    return line not in ("", "...", "{}", "~", "null", "Null", "NULL") and line[0] != "%"
+
+
 def _holds_configuration(path: Path) -> bool:
     """Whether the file can hide the configuration of a later home.
 
@@ -732,16 +740,25 @@ def _holds_configuration(path: Path) -> bool:
     one, and the user would silently run on defaults, without the limits in the
     real configuration on disk. The same holds for a ``config.json`` that is
     damaged, or that has only the switches of an older ``tokenpak debug on``.
+    A YAML file that cannot be read is not empty.
     """
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
         if path.suffix != ".json":
-            lines = (line.strip() for line in text.lstrip("\ufeff").splitlines())
-            return any(line and line[0] != "#" and line not in ("---", "{}") for line in lines)
+            return any(map(_is_content, text.splitlines()))
         data = json.loads(text)
-    except (OSError, ValueError, RecursionError):
+    except OSError:
+        return path.suffix != ".json"
+    except (ValueError, RecursionError):
         return False
-    return isinstance(data, dict) and not data.keys() <= _SWITCHES
+    if not isinstance(data, dict):
+        return False
+    names = {
+        name
+        for key, value in data.items()
+        for name in ([f"{key}.{inner}" for inner in value] if isinstance(value, dict) else [key])
+    }
+    return not names <= _SWITCHES
 
 
 def config_read_path() -> Optional[Path]:

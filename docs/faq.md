@@ -204,7 +204,7 @@ normalizer.
 
 ### The cost numbers look wrong
 
-Check which price TokenPak uses for the model:
+Check the estimated cost of each model:
 
 ```bash
 tokenpak models

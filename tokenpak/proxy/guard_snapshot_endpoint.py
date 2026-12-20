@@ -35,13 +35,24 @@ _ROLLING_FIELDS = (
 
 
 def _raw_config():
-    """Read the selected configuration without its cache."""
+    """Read the selected configuration without its cache.
+
+    When the file has no guard settings now, those from the start of the proxy
+    stay: an empty file, or a removed section, switches no limit off.
+    """
     from tokenpak.core import config_loader
 
-    path = config_loader.config_read_path()
-    if not path.exists() and not os.environ.get("TOKENPAK_CONFIG", "").strip():
-        return {}
-    return config_loader.read_file(path)
+    try:
+        raw = config_loader.read_current()
+    except FileNotFoundError:
+        if os.environ.get("TOKENPAK_CONFIG", "").strip():
+            raise
+        raw = {}
+    guard = ("spend_guard", "tip_spend_guard")
+    if not any(raw.get(name) for name in guard):
+        start = config_loader.load_config()
+        raw = {**raw, **{name: start[name] for name in guard if start.get(name)}}
+    return raw
 
 
 def _effective_config() -> SpendGuardConfig:

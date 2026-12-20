@@ -170,7 +170,7 @@ def cmd_home_init(args: Any) -> int:
     print(f"✅ Wrote starter config → {cfg_path}")
     print()
     print("Next steps:")
-    print("  • tokenpak home explain  — see every config key")
+    print("  • tokenpak home explain  — see the main settings")
     print("  • tokenpak doctor          — verify the install")
     return 0
 

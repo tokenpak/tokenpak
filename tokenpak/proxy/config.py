@@ -464,7 +464,7 @@ def setting_origin(env_var: str) -> str:
 
 # A wrong value gives the default here; the commands that start a proxy refuse it.
 PROXY_PORT = selected_port(strict=False)
-LISTEN_ADDRESS = _cfg("listen_address", "127.0.0.1", "TOKENPAK_BIND_ADDRESS", str)
+LISTEN_ADDRESS = os.environ.get("TOKENPAK_BIND_ADDRESS", "127.0.0.1")
 PROXY_AUTH_KEY = os.environ.get("TOKENPAK_PROXY_KEY", "")
 DASHBOARD_AUTH_ENABLED = _cfg("dashboard.require_token", False, "TOKENPAK_DASHBOARD_AUTH", bool)
 

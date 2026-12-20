@@ -12,11 +12,14 @@ writes a setting moves the older file to ``config.yaml``.
 import json as _json
 import locale
 import os
+import re
 import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
-from typing import TypeVar, cast, overload
+from typing import Any, TypeVar, cast, overload
 
 from tokenpak.core.validation_gate import _configured_validation_gate_cap
 
@@ -25,9 +28,8 @@ ValueCaster = Callable[..., object]
 _T = TypeVar("_T")
 
 
-def _read_text(path: str | Path) -> str:
+def _decoded(raw: bytes) -> str:
     """The text of a configuration file: UTF-8, or the older encoding of this computer."""
-    raw = Path(path).read_bytes()
     try:
         return raw.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -40,6 +42,18 @@ try:
     def _parse(text: str) -> object:
         try:
             return cast(object, _yaml.safe_load(text))
+        except _yaml.MarkedYAMLError as exc:
+            # Not str(exc): it shows a part of the file, which can be a key.
+            problem = re.sub(
+                r"'([^']*)'",
+                lambda quoted: (
+                    quoted[0] if len(quoted[1]) < 4 or quoted[1][0] == "<" else "(not shown)"
+                ),
+                exc.problem or "This is not YAML",
+            )
+            mark = exc.problem_mark or exc.context_mark
+            place = f" (line {mark.line + 1}, column {mark.column + 1})" if mark else ""
+            raise ConfigFileError(f"{problem}{place}") from None
         except _yaml.YAMLError as exc:
             raise ConfigFileError(str(exc)) from None
 
@@ -76,7 +90,29 @@ def read_file(path: Path) -> ConfigDict:
     Raises ``OSError`` for a file that cannot be opened and ``ConfigFileError``
     for a file that holds no settings. An empty file is no error.
     """
-    return _settings(path, _read_text(path))
+    return _settings(path, _decoded(path.read_bytes()))
+
+
+def read_current() -> ConfigDict:
+    """The settings in effect, read from the file now.
+
+    The limits of an older ``config.json`` stay in effect beside a
+    ``config.yaml`` that does not set them.
+    """
+    from tokenpak.core.config import _config_json_path, _read
+
+    data = read_file(config_read_path())
+    own = data.get("spend_guard") or {}
+    if not isinstance(own, dict):
+        return data  # The guard refuses this section.
+    older = _read(_config_json_path())
+    limits: ConfigDict = {}
+    for name in ("spend_guard", "tip_spend_guard"):
+        section = older.get(name)
+        if isinstance(section, dict):
+            limits.update(section)
+    limits.update(own)
+    return {**data, "spend_guard": limits} if limits else data
 
 
 def config_read_path() -> Path:
@@ -173,7 +209,7 @@ def load_config(path: str | None = None) -> ConfigDict:
     _load_error = None
     if config_path.exists():
         try:
-            _config = read_file(config_path)
+            _config = read_file(config_path) if path else read_current()
         except Exception as exc:
             _load_error = (config_path, str(exc))
             _config = {}
@@ -312,8 +348,11 @@ def edit_path() -> Path:
     return path
 
 
-def _write(path: Path, text: str) -> None:
-    """Replace the file in one step, so that no reader sees a part of it."""
+def _write(path: Path, text: str, unchanged: Callable[[], bool] = lambda: True) -> bool:
+    """Replace the file in one step, so that no reader sees a part of it.
+
+    Does nothing and returns false if *unchanged* is false just before that.
+    """
     global _config
     from tokenpak import _paths
 
@@ -328,11 +367,21 @@ def _write(path: Path, text: str) -> None:
         with os.fdopen(handle, "wb") as stream:
             stream.write(text.encode("utf-8"))
         _paths.secure_file(Path(name))
-        os.replace(name, target)
-    except BaseException:
+        if not unchanged():
+            return False
+        for attempt in range(50, -1, -1):
+            try:
+                os.replace(name, target)
+                break
+            except PermissionError:
+                # On Windows, while another program reads the file.
+                if os.name != "nt" or not attempt:
+                    raise
+                time.sleep(0.02)
+    finally:
         Path(name).unlink(missing_ok=True)
-        raise
     _config = None
+    return True
 
 
 def kept_name(path: Path, ending: str) -> Path:
@@ -345,30 +394,46 @@ def kept_name(path: Path, ending: str) -> Path:
     return name
 
 
+def _put_away(move: Callable[[], object]) -> bool:
+    """Try to move an older file. If it stays, the new file beside it still wins."""
+    try:
+        move()
+    except OSError:
+        return False
+    return True
+
+
+def _keep(path: Path) -> Path:
+    """Copy the file to a new name beside it."""
+    from tokenpak import _paths
+
+    copy = kept_name(path, "bak")
+    copy.write_bytes(path.read_bytes())
+    _paths.secure_file(copy)
+    return copy
+
+
 def replace_file(text: str) -> tuple[Path, Path | None]:
     """Write *text* as the whole configuration.
 
     Returns its path and the path of the copy of the file that was in effect.
     """
-    from tokenpak import _paths
-
     old, path = config_read_path(), edit_path()
     copy: Path | None = None
-    if old.exists() and may_write(old):
-        copy = kept_name(old, "bak")
-        copy.write_bytes(old.read_bytes())
-        _paths.secure_file(copy)
+    for file in dict.fromkeys((path, old)):
+        if file.exists() and may_write(file):
+            copy = _keep(file)
     _write(path, text)
-    if copy is not None and old != path:
-        old.unlink()
+    if old != path and old.exists() and may_write(old):
+        _put_away(old.unlink)
     return path, copy
 
 
 def write_default_config(*, force: bool = False) -> tuple[Path, bool]:
     """Write the documented default file. Return the file in effect and whether it is new."""
-    old = config_read_path()
-    if old.exists() and may_write(old) and not force:
-        return old, False
+    for old in (config_read_path(), edit_path()):
+        if old.exists() and may_write(old) and not force:
+            return old, False
     return replace_file(generate_default_yaml())[0], True
 
 
@@ -389,36 +454,59 @@ def _with_value(data: ConfigDict, parts: Sequence[str], value: object) -> Config
     return {**data, head: _with_value(cast(ConfigDict, inner), rest, value)}
 
 
+def _flow(value: object) -> str:
+    """*value* as one line of YAML."""
+    text = _yaml.safe_dump([value], allow_unicode=True, default_flow_style=True, width=float("inf"))
+    return cast(str, text).strip()[1:-1]
+
+
+def _end(text: str, node: Any) -> int:
+    """Where *node* ends in *text*, without the comments after a block."""
+    while isinstance(node, _yaml.CollectionNode) and not node.flow_style and node.value:
+        node = node.value[-1]
+        node = node[1] if isinstance(node, tuple) else node
+    start: int = node.start_mark.index
+    return start + len(text[start : node.end_mark.index].rstrip())
+
+
 def _text_with_value(text: str, parts: Sequence[str], value: object) -> str:
     """*text* with the value at *parts* replaced or added. All other bytes stay."""
     newline = "\r\n" if "\r\n" in text else "\n"
     node = _yaml.compose(text, Loader=_yaml.SafeLoader)
+    column = 0
     for depth, part in enumerate(parts):
         entries = node.value if isinstance(node, _yaml.MappingNode) else []
-        found = next((item for key, item in entries if key.value == part), None)
+        # The last one counts if a name is there two times.
+        found = next((item for item in reversed(entries) if item[0].value == part), None)
         if found is None:
             break
-        node = found
+        column = found[0].start_mark.column
+        node = found[1]
         if depth == len(parts) - 1:
-            flow = _yaml.safe_dump(
-                [value], allow_unicode=True, default_flow_style=True, width=float("inf")
-            )
-            gap = "" if text[: node.start_mark.index].endswith((" ", "\t")) else " "
-            new = gap + flow.strip()[1:-1]
-            return f"{text[: node.start_mark.index]}{new}{text[node.end_mark.index :]}"
+            before = text[: node.start_mark.index]
+            gap = "" if before.endswith((" ", "\t")) else " "
+            return before + gap + _flow(value) + text[_end(text, node) :]
 
     content: object = value
     for part in reversed(parts[depth:]):
         content = {part: content}
-    if depth and entries:
-        # Before the first entry of the block that exists, with the same indentation.
+    if not depth:
+        block = _dump(content).replace("\n", newline)
+        return text + ("" if not text or text.endswith("\n") else newline) + block
+    if entries:
+        # Before the first entry that exists.
         first = entries[0][0].start_mark
+        if node.flow_style:
+            return f"{text[: first.index]}{_flow(content)[1:-1]}, {text[first.index :]}"
         line = first.index - first.column
         indent = text[line : first.index]
         block = "".join(indent + row + newline for row in _dump(content).splitlines())
         return text[:line] + block + text[line:]
-    block = _dump(content).replace("\n", newline)
-    return text + ("" if not text or text.endswith("\n") else newline) + block
+    # Below a name without settings: `name:` or `name: {}`.
+    start, end = node.start_mark.index, _end(text, node)
+    line = len(text[:end]) + len(re.split(r"\r?\n", text[end:], maxsplit=1)[0])
+    block = "".join(newline + " " * (column + 2) + row for row in _dump(content).splitlines())
+    return text[:start].rstrip(" ") + text[end:line] + block + text[line:]
 
 
 def save_settings(
@@ -428,20 +516,43 @@ def save_settings(
     """Write some settings to the configuration file and return its path.
 
     Comments and layout stay. The new text must parse to the old settings plus
-    the new ones; if an edit of the text does not give this, for example in a
-    file with ``{...}`` blocks, the whole file is written again without comments.
+    the new ones. If an edit of the text does not give this, for example for a
+    setting in an alias, the whole file is written again without comments, and
+    the earlier file stays as a copy.
     *check* gets the new settings before the write and can refuse them.
 
     An older ``config.yml`` or ``config.json`` moves to ``config.yaml``.
     """
+    for _ in range(100):
+        path = _save_settings(changes, check)
+        if path is not None:
+            return path
+    raise ConfigFileError("Another program writes to the configuration file all the time.")
+
+
+def _save_settings(
+    changes: Sequence[tuple[Sequence[str], object]],
+    check: Callable[[ConfigDict], object] | None,
+) -> Path | None:
+    """One try of :func:`save_settings`; ``None`` if another program was faster."""
+
+    def content() -> bytes | None:
+        try:
+            return old.read_bytes()
+        except FileNotFoundError:
+            return None
+
     old, path = config_read_path(), edit_path()
     try:
-        text = _read_text(old) if old.exists() else ""
+        raw = content()
+        text = _decoded(raw or b"")
         data = _settings(old, text)
     except (OSError, ValueError) as exc:
         raise ConfigFileError(f"{old} cannot be read: {exc}") from None
     if old.suffix == ".json" and path.suffix != ".json":
         text = _dump(data) if data else ""
+    comments = path.suffix != ".json" and "#" in text
+    lost = False
     for parts, value in changes:
         data = _with_value(data, parts, value)
         if path.suffix == ".json":
@@ -452,13 +563,34 @@ def save_settings(
             kept = _yaml.safe_load(new) == data
         except _yaml.YAMLError:
             kept = False
+        lost = lost or not kept
         text = new if kept else _dump(data)
     if check is not None:
         check(data)
-    _write(path, text)
+    copy = None
+    if path.exists() and may_write(path) and (path != old or (lost and comments)):
+        copy = _keep(path)
+    if not _write(path, text, lambda: content() == raw):
+        if copy is not None:
+            copy.unlink()
+        return None
     if old != path and old.exists() and may_write(old):
-        os.replace(old, kept_name(old, "migrated"))
+        moved = kept_name(old, "migrated")
+        copy = moved if _put_away(lambda: os.replace(old, moved)) else old
+    if lost and comments:
+        print(f"tokenpak: the comments of {old} are only in {copy} now", file=sys.stderr)
     return path
+
+
+@contextmanager
+def without_file() -> Iterator[None]:
+    """Use the built-in values: a wrong value in the file must not stop its repair."""
+    global _config
+    before, _config = _config, {}
+    try:
+        yield
+    finally:
+        _config = before
 
 
 def save_setting(
@@ -475,16 +607,23 @@ def save_setting(
 
 def get_all() -> ConfigDict:
     """Get full merged config (file + env overrides) as flat dict."""
-    cfg = load_config()
+    return _all_settings(get)
 
-    # Build result with env var overrides
+
+def default_settings() -> ConfigDict:
+    """The built-in value of each setting of :func:`get_all`, whatever the file holds."""
+    return _all_settings(lambda key, default, env_var=None, cast=None: default)
+
+
+def _all_settings(get: Callable[..., Any]) -> ConfigDict:
     result: ConfigDict = {}
 
     # Core
     result["port"] = get("port", 8766, "TOKENPAK_PORT", int)
     result["mode"] = get("mode", "hybrid", "TOKENPAK_MODE", str)
     result["db"] = get("db", None, "TOKENPAK_DB", str)
-    result["listen_address"] = get("listen_address", "127.0.0.1", "TOKENPAK_BIND_ADDRESS", str)
+    # Only the variable: no file opens the proxy to other computers.
+    result["listen_address"] = os.environ.get("TOKENPAK_BIND_ADDRESS", "127.0.0.1")
     result["dashboard.require_token"] = get(
         "dashboard.require_token", False, "TOKENPAK_DASHBOARD_AUTH", bool
     )

@@ -117,12 +117,12 @@ spec:
 
 ```yaml
 port: 8766
-listen_address: 0.0.0.0
 mode: hybrid
 dashboard:
   require_token: true
 ```
 
+The file does not change the address: set `TOKENPAK_BIND_ADDRESS=0.0.0.0`, as above.
 `tokenpak config set <name> <value>` writes one setting, and `tokenpak config show`
 shows all of them.
 

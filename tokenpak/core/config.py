@@ -1,7 +1,8 @@
 """TokenPak switches that work without a restart of the proxy, stored in ``config.yaml``.
 
 This module handles a small set of runtime-mutable toggles (stats_footer, debug,
-capsule_builder, metrics.enabled). These can be changed without restarting the proxy.
+metrics.enabled). These can be changed without restarting the proxy. It also reads
+capsule_builder.enabled, which a running proxy reads only once.
 
 Precedence order (highest wins):
   1. Environment variable (TOKENPAK_STATS_FOOTER, TOKENPAK_DEBUG, etc.)
@@ -78,9 +79,12 @@ def _read(path: Path) -> dict[str, Any]:
 
 def _load() -> dict[str, Any]:
     """The settings of config.yaml, and those that only an older config.json has."""
-    from tokenpak.core.config_loader import config_read_path
+    from tokenpak.core.config_loader import _deep_get, config_read_path
 
-    return {**_read(_config_json_path()), **_read(config_read_path())}
+    data = _read(config_read_path())
+    older = _read(_config_json_path())
+    # The older file has `a.b` as one name.
+    return {**{k: v for k, v in older.items() if _deep_get(data, k) is None}, **data}
 
 
 def _switch(name: str) -> bool:
@@ -212,4 +216,5 @@ def debug_log(message: str, **context: Any) -> None:
     line = f"[DEBUG {ts}] {message}"
     if ctx_str:
         line += f" | {ctx_str}"
-    print(line, file=sys.stderr)
+    # One line: a client chooses the name of the model.
+    print("".join(c if c.isprintable() else " " for c in line), file=sys.stderr)
