@@ -31,10 +31,11 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Container
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, NamedTuple, Optional, Sequence
 
 from tokenpak._python_spawn import python_module_command
 from tokenpak.core.runtime import _storage_safety as _storage
@@ -92,6 +93,15 @@ class Op:
     plan_detail: str = ""
     # The step prints a report of its own, which must not get into --json.
     prints: bool = False
+
+
+class Companion(NamedTuple):
+    """A companion that this module must not import, with its own commands."""
+
+    name: str
+    installed: Callable[[], bool]
+    #: Returns 0, or another number if something of the companion stays.
+    remove: Callable[[], int]
 
 
 @dataclass
@@ -362,10 +372,13 @@ def _teardown_codex() -> "tuple[str, str]":
     return _OUTCOME_FAIL, f"codex teardown reported {rc} error(s)"
 
 
-def _teardown(name: str, run: Callable[[], int]) -> "tuple[str, str]":
-    """Remove the companion of *name* with its own command, which keeps user data."""
+def _teardown(companion: Companion) -> "tuple[str, str]":
+    """Remove a companion with its own command, which keeps user data."""
+    name = companion.name
     try:
-        code = run()
+        if not companion.installed():
+            return _OUTCOME_NOOP, f"{name} companion not present"
+        code = companion.remove()
     except Exception as exc:
         return _OUTCOME_FAIL, f"{name} teardown error: {exc}"
     if code == 0:
@@ -423,20 +436,32 @@ def _check_no_proxy() -> "tuple[str, str]":
     from tokenpak.core.runtime._proxy_port import selected_port
 
     port = selected_port(strict=False)
-    if lifecycle.port_in_use(port):
-        health = lifecycle.probe_health(port)[1]
-        if "version" in health and isinstance(health.get("pid"), int):
-            return _OUTCOME_FAIL, (
-                f"a TokenPak proxy (PID {health['pid']}) still runs on port {port}, and no pid "
-                "file names it. End this process. If it belongs to another TokenPak home, set "
-                "TOKENPAK_PORT to the port of this home."
-            )
+    if not lifecycle.port_in_use(port):
+        return _OUTCOME_NOOP, f"no TokenPak proxy on port {port}"
+    end_it = (
+        "End this program. If it does not use this TokenPak home, set TOKENPAK_PORT to "
+        "the port of this home."
+    )
+    try:
+        health = lifecycle._ask_health(port, _HEALTH_TIMEOUT_S)
+    except TimeoutError:
+        return _OUTCOME_FAIL, (
+            f"a program on port {port} does not answer, so it can be a busy TokenPak proxy. {end_it}"
+        )
+    except Exception:
+        health = {}  # No TokenPak proxy answers like this.
+    if "version" in health:
+        pid = health.get("pid")
+        return _OUTCOME_FAIL, (
+            f"a TokenPak proxy{f' (PID {pid})' if isinstance(pid, int) else ''} still runs on "
+            f"port {port}, and no pid file names it. {end_it}"
+        )
     return _OUTCOME_NOOP, f"no TokenPak proxy on port {port}"
 
 
 def _remove_path(target: Path) -> "tuple[str, str]":
     """Delete a file, a folder tree or a database. Idempotent; reports errors."""
-    if target.name == "run" and _has_entries(target / _WAITING_LINES):
+    if target.name.casefold() == _RUN and _has_entries(target / _WAITING_LINES):
         # A companion wrote them after the plan was made.
         return _OUTCOME_SKIP, "new lines for the journal wait in it; run uninstall again"
     try:
@@ -476,13 +501,19 @@ _HARD_PURGE_NAMES = (
 # Copies and the lock that the configuration commands leave beside the file.
 _CONFIG_LEFTOVER = re.compile(r"config\.(?:yaml|json)\.(?:bak|migrated)\d*|\.config\.yaml\.lock")
 
-# User data that is NEVER deleted by default (AC-S3), with all files of the
-# databases: committed rows can be in ``journal.db-wal`` only.
+# User data that is NEVER deleted by default (AC-S3), with each file whose name
+# starts with the name of a database: committed rows can be in ``journal.db-wal``
+# only, and a copy can have any ending.
 _PROTECTED_DATABASES = ("journal.db", "budget.db")
-_COMPANION_PROTECTED = (*_PROTECTED_DATABASES, "capsules")
+_CAPSULES = "capsules"
 
-# Lines for the journal wait here until a companion process stores them.
+# Lines for the journal wait in this folder of ``run`` until a companion process
+# stores them.
+_RUN = "run"
 _WAITING_LINES = "pre-send-pending"
+
+# A busy proxy can need some time for its answer.
+_HEALTH_TIMEOUT_S = 5.0
 
 # The other databases that TokenPak makes in companion/.
 _COMPANION_DATABASES = ("recall.db",)
@@ -512,6 +543,25 @@ class _Purge:
         if path not in self.delete and self.plain(path):
             self.delete.append(path)
 
+    def add_database(self, file: Path, owned: Container[str]) -> bool:
+        """Sort one file of a database. Return whether it is one.
+
+        The files of an *owned* database go with it. A copy such as
+        ``monitor.db.bak`` stays: somebody made it on purpose.
+        """
+        name = os.path.normcase(file.name)
+        database = _storage.database_of(name)
+        if database is None:
+            return False
+        if database not in owned:
+            self.kept.append((file, "TokenPak did not make this database"))
+        elif name in (database, *(database + ending for ending in _storage.SIDECARS)):
+            main = file.with_name(database)
+            self.add(main if os.path.lexists(main) else file)
+        else:
+            self.kept.append((file, f"it is a copy of {database}"))
+        return True
+
 
 def _owned_databases() -> "frozenset[str]":
     """The databases that TokenPak makes directly in its home, without the budget history."""
@@ -519,6 +569,29 @@ def _owned_databases() -> "frozenset[str]":
 
     owned = {name for name in _paths.product_state_names() if _storage.database_of(name) == name}
     return frozenset(owned.difference(_PROTECTED_DATABASES))
+
+
+def _is_record(name: str) -> bool:
+    """Whether *name* is a journal or a budget history, or a file beside one.
+
+    Windows and macOS open ``JOURNAL.DB`` as ``journal.db``.
+    """
+    return name.casefold().startswith(_PROTECTED_DATABASES)
+
+
+def _holds_records(folder: Path) -> bool:
+    """Whether a journal or a budget history is somewhere in *folder*.
+
+    ``TOKENPAK_COMPANION_JOURNAL_DIR`` can name a folder inside ``companion/``.
+    """
+    for place, folders, files in os.walk(folder):
+        if any(_is_record(name) for name in files):
+            return True
+        try:
+            folders[:] = [name for name in folders if not _storage.is_link(Path(place, name))]
+        except OSError:
+            return True  # Nobody knows what is in it.
+    return False
 
 
 def _hard_targets(home: Path, keep_data: bool) -> _Purge:
@@ -542,36 +615,30 @@ def _hard_targets(home: Path, keep_data: bool) -> _Purge:
             purge.add(home / name)
 
     for child in _children(home, purge):
-        database = _storage.database_of(child.name)
-        if _CONFIG_LEFTOVER.fullmatch(child.name):
+        name = os.path.normcase(child.name)
+        if _CONFIG_LEFTOVER.fullmatch(name):
             purge.add(child)
-        elif database in _PROTECTED_DATABASES:
+        elif _is_record(child.name):
             purge.retained.append(child)
-        elif database in owned:
-            # Copies such as monitor.db.bak stay: somebody made them on purpose.
-            if child.name in (database, *(database + ending for ending in _storage.SIDECARS)):
-                purge.add(child.with_name(database))
-        elif database == child.name:
-            purge.kept.append((child, "TokenPak did not make this database"))
+        else:
+            purge.add_database(child, owned)
 
     companion = home / "companion"
     if not purge.plain(companion):
         return purge
     for child in _children(companion, purge):
-        database = _storage.database_of(child.name)
-        if child.name in _COMPANION_PROTECTED or database in _PROTECTED_DATABASES:
+        name = child.name.casefold()
+        if _is_record(name) or name == _CAPSULES:
             purge.retained.append(child)
-        elif not purge.plain(child):
+        elif not purge.plain(child) or purge.add_database(child, _COMPANION_DATABASES):
             continue
-        elif database in _COMPANION_DATABASES:
-            purge.add(child.with_name(database))
-        elif database:
-            purge.kept.append((child, "TokenPak did not make this database"))
-        elif child.name == "run" and _has_entries(child / _WAITING_LINES):
+        elif name == _RUN and _has_entries(child / _WAITING_LINES):
             purge.retained.append(child / _WAITING_LINES)
             for entry in _children(child, purge):
-                if entry.name != _WAITING_LINES:
+                if entry.name.casefold() != _WAITING_LINES:
                     purge.add(entry)
+        elif _holds_records(child):
+            purge.kept.append((child, "a session journal or a budget history is in it"))
         else:
             purge.add(child)
     return purge
@@ -608,7 +675,7 @@ def _build_plan(
     hard: bool,
     keep_data: bool,
     home: Path,
-    teardowns: "Sequence[tuple[str, Callable[[], int]]]" = (),
+    teardowns: Sequence[Companion] = (),
 ) -> "tuple[list[Op], list[Path]]":
     """Assemble the ordered operation plan and the retained-path list."""
     ops: list[Op] = []
@@ -630,11 +697,13 @@ def _build_plan(
             prints=True,
         )
     )
-    for name, run in teardowns:
+    for companion in teardowns:
         ops.append(
             Op(
-                describe=f"Reverse {name} companion install (retains journal/budget/capsules)",
-                run=partial(_teardown, name, run),
+                describe=(
+                    f"Reverse {companion.name} companion install (retains journal/budget/capsules)"
+                ),
+                run=partial(_teardown, companion),
                 phase="soft",
                 prints=True,
             )
@@ -867,12 +936,12 @@ def run_uninstall(
     yes: bool = False,
     keep_data: bool = False,
     output_json: bool = False,
-    teardowns: "Sequence[tuple[str, Callable[[], int]]]" = (),
+    teardowns: Sequence[Companion] = (),
 ) -> int:
     """Run the uninstall flow. Returns a process exit code.
 
-    *teardowns* are more companions to remove, as (name, command) pairs. The
-    caller gives them, because this module must not import the companion.
+    *teardowns* are more companions to remove. The caller gives them, because
+    this module must not import the companion.
 
     Exit codes:
       0  success (incl. dry-run, incl. clean no-op)

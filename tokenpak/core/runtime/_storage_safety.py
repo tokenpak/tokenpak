@@ -4,7 +4,8 @@
 SQLite keeps committed rows in ``<name>-wal`` until a connection moves them
 into the database. So the files of a database are kept together, or they are
 deleted together, the database first. A link (a symbolic link or an NTFS
-junction) can point at anything, so no command deletes it or goes through it.
+junction) can point at anything, so :func:`delete` refuses it, and a link inside
+a folder goes without what it points at.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from pathlib import Path
 #: The files that SQLite and TokenPak keep beside a database.
 SIDECARS = ("-wal", "-shm", "-journal", ".nonempty")
 
-_DATABASE = re.compile(r"(.+?\.(?:db3?|sqlite3?))(?:[-.].*)?")
+_DATABASE = re.compile(r"(.+?\.(?:db3?|sqlite3?))(?:[-.].*)?", re.IGNORECASE)
 
 
 def database_of(name: str) -> str | None:
