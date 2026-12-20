@@ -47,12 +47,14 @@ fields and settings. On Linux and macOS, a background process keeps the figures 
 session up to date. Windows has no such process yet, so the footer has the facts of Codex,
 the budget and the cache there, but no guard state and no forecast.
 
-### Older versions of Codex
+### If Codex does not show the footer
 
-On Linux and macOS, `tokenpak codex` opens a small forecast pane below an older Codex.
+On Linux and macOS, `tokenpak codex` then opens a small forecast pane below Codex: for an
+older Codex, for a status line of your own, and if the settings of Codex cannot be read or
+switch the footer off.
 Inside tmux it uses the current session; outside tmux it opens a private terminal
 session. The pane closes when that companion exits. `--status-surface=tmux` selects the
-pane also for a newer Codex. There is no pane on Windows.
+pane for each version of Codex. There is no pane on Windows.
 
 The pane requires `tmux`. If it is missing, the default launch explains the
 dependency and continues without the footer. Explicit `--status-surface=tmux`

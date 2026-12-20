@@ -86,9 +86,9 @@ The companion starts, prints a startup banner to stderr, then execs into the
 fragment already wired in.
 
 Interactive Claude and Codex launches include a session forecast footer by
-default. Claude and newer versions of Codex show it in their own footer. For an older
-Codex on Linux and macOS, TokenPak opens a tmux pane, in a private tmux session when
-needed. Use `--status-surface=off` to disable it. See the
+default. Claude and newer versions of Codex show it in their own footer. If Codex cannot
+do that, or if you chose another status line in Codex, TokenPak opens a tmux pane on Linux
+and macOS, in a private tmux session when needed. Use `--status-surface=off` to disable it. See the
 [session forecast guide](../../docs/companion-session-forecast.md) for estimates,
 session selection, existing status lines, and disabling the display.
 
@@ -217,10 +217,12 @@ The MCP server of the companion offers the same fields as a status line of Codex
 
 - If you chose a status line in Codex (`tui.status_line` or `tui.status_line_provider` in
   your settings, in a profile, in the project or with `-c`), Codex shows that one. For one
-  launch, `--status-surface=native` selects the TokenPak footer instead.
+  launch, `--status-surface=native` selects the TokenPak footer instead. It does not
+  replace a status line that you name with `-c` in the same command.
 - In a session, `/statusline` and **Choose a status line provider** change it. Codex
   stores that choice for later sessions.
-- `--status-surface=off` or `TOKENPAK_CODEX_STATUSLINE=0` switches it off.
+- `--status-surface=off` or `TOKENPAK_CODEX_STATUSLINE=0` switches it off. The variable
+  can also be in the `env` table of the MCP server in your Codex settings.
 - Codex asks for the footer again each second, so a change of `footer.json` shows at
   once. `tokenpak codex` gives `TOKENPAK_HOME`, `TOKENPAK_FOOTER_ITEMS` and
   `TOKENPAK_FOOTER_PRESET` to the MCP server for the session. Codex alone does not.

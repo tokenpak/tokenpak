@@ -252,15 +252,100 @@ def test_what_is_switched_off_stays_off(home, place, asked):
 
 
 @pytest.mark.parametrize(
-    "content", [b"[tui\n", b"\xff\xfe", b"a = 1\na = 2\n", b"a = " + b"[" * 100_000, None]
+    "content",
+    [b"[tui\n", b"\xff\xfe", b"a = 1\na = 2\n", b"a = " + b"[" * 100_000, None]
+    + [b"a." * 40_000 + b"a = 1\n", b"#" * 1_000_001],
 )
 @pytest.mark.parametrize("asked", [True, False])
 def test_a_file_that_nobody_can_read_changes_nothing(home, fake, content, asked):
     path = home / "config.toml"
     path.mkdir() if content is None else path.write_bytes(content)
+    start = time.perf_counter()
     said = problem(home, asked=asked)
-    assert said.startswith("a settings file of Codex cannot be read")
+    assert time.perf_counter() - start < 5
+    assert said.startswith("the settings of Codex cannot be read")
     assert str(home) not in said and not fake.calls
+
+
+@pytest.mark.parametrize("step", ["stat", "read_bytes"])
+def test_a_file_without_permission_is_not_a_missing_file(home, monkeypatch, step):
+    write(home, "user", CHOICES[0])
+    original = getattr(Path, step)
+
+    def refuse(self, *args, **kwargs):
+        if self.name == "config.toml":
+            raise PermissionError(13, "no", str(self))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, step, refuse)
+    assert problem(home) == "the settings of Codex cannot be read (PermissionError)"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a pipe with a name")
+def test_a_pipe_in_a_project_does_not_hold_the_start(home):
+    path = home.parent / "project" / ".codex" / "config.toml"
+    path.parent.mkdir()
+    os.mkfifo(path)
+    assert problem(home).startswith("the settings of Codex cannot be read")
+
+
+def test_a_file_with_a_byte_order_mark(home):
+    (home / "config.toml").write_bytes(b"\xef\xbb\xbf" + CHOICES[0].encode())
+    assert problem(home) == OWN_CHOICE
+
+
+@pytest.mark.parametrize("key", ["tui", "features", "mcp_servers", "tui.status_line_provider"])
+def test_a_newer_form_of_a_table_is_a_choice(home, key):
+    """Codex knows TOML 1.1, where a table can have a comma at its end."""
+    try:
+        _native_footer.tomllib.loads('x={x="y",}')
+        expected = OWN_CHOICE if "provider" in key else ""
+    except ValueError:  # This Python does not know it.
+        expected = "the settings of Codex cannot be read (TOMLDecodeError)"
+    assert problem(home, ["-c", f'{key}={{x="y",}}']) == expected
+    assert problem(home, ["-c", "developer_instructions={x", "-c", "tui.theme=x{"]) == ""
+
+
+SERVER = f"mcp_servers.{SERVER_NAME}"
+SWITCH = f"{SERVER}.env.{_native_footer.SWITCH}"
+
+
+def test_the_switch_can_be_in_the_settings_of_codex(home):
+    off = f"{_native_footer.SWITCH} switches it off"
+    write(home, "user", f'{SWITCH} = " Off "\n')
+    assert problem(home) == off
+    assert problem(home, TOKENPAK_CODEX_STATUSLINE=" ") == off
+    # What counts for this launch is stronger than a file.
+    assert problem(home, asked=True) == ""
+    assert problem(home, TOKENPAK_CODEX_STATUSLINE="1") == ""
+    for asked in (True, False):
+        assert problem(home, ["-c", f'{SWITCH}="0"'], asked, TOKENPAK_CODEX_STATUSLINE="1") == off
+        assert problem(home, ["-c", f'{SWITCH}="1"'], asked, TOKENPAK_CODEX_STATUSLINE="0") == ""
+
+
+@pytest.mark.parametrize(
+    "tools,shown",
+    [
+        ('disabled_tools = ["tokenpak_statusline"]', False),
+        ('disabled_tools = ["other"]', True),
+        ('enabled_tools = ["other"]', False),
+        ("enabled_tools = []", False),
+        ('enabled_tools = ["other", "tokenpak_statusline"]', True),
+        ('enabled_tools = "x"\ndisabled_tools = 5', True),
+    ],
+)
+@pytest.mark.parametrize("asked", [True, False])
+def test_the_tool_of_the_footer_can_be_switched_off(home, tools, shown, asked):
+    write(home, "user", f"[{SERVER}]\n{tools}\n")
+    said = problem(home, asked=asked)
+    assert said == "" if shown else "its footer is switched off" in said
+
+
+def test_codex_gets_no_home_that_does_not_exist(home, fake):
+    """It refuses one, and there is none before the first start."""
+    missing = home / "missing"
+    assert problem(missing, CODEX_HOME="/other", PATH="p") == ""
+    assert fake.calls[-1][1]["env"] == {"PATH": "p"}
 
 
 # ── Which launches have a footer ────────────────────────────────────────────
@@ -279,6 +364,8 @@ def test_a_file_that_nobody_can_read_changes_nothing(home, fake, content, asked)
         (["resume", "--last"], True),
         (["-V"], False),
         (["--", "exec"], True),
+        *[([command], False) for command in sorted(launch._CODEX_COMMANDS)],
+        *[([option, "exec", "fix it"], True) for option in sorted(launch._CODEX_VALUES)],
     ],
 )
 def test_the_options_of_codex(monkeypatch, args, expected):
@@ -292,6 +379,29 @@ def test_claude_code_keeps_its_options(monkeypatch):
     monkeypatch.setattr(launch.sys.stdout, "isatty", lambda: True)
     assert not launch.interactive(["-p", "task"])
     assert launch.interactive(["update"])
+
+
+def test_the_lists_for_codex_are_complete():
+    """From the help of Codex 0.179.0."""
+    assert len(launch._CODEX_COMMANDS) == 13 and len(launch._CODEX_VALUES) == 10
+
+
+@pytest.mark.parametrize("client", ["claude", "codex", "gemini"])
+@pytest.mark.parametrize(
+    "word,surface",
+    [("", "on"), (" ", "on"), ("Off", "off"), (" TMUX ", "tmux"), ("0", "off"), ("no", "off")]
+    + [("False", "off"), ("yes", "on"), ("1", "on"), ("true", "on"), ("5", "on"), ("\u6771", "on")],
+)
+def test_a_word_in_the_environment_never_stops_a_launch(capsys, client, word, surface):
+    environ = {"TOKENPAK_STATUS_SURFACE": word}
+    assert launch.options(["x"], client, environ) == (["x"], surface)
+    assert ("supports on, auto" in capsys.readouterr().err) is (word in ("5", "\u6771"))
+    assert launch.options(["--status-surface=auto"], client, environ) == ([], "auto")
+    assert capsys.readouterr().err == ""
+    with pytest.raises(ValueError, match="--status-surface supports"):
+        launch.options(["--status-surface=Off"], client, environ)
+    with pytest.raises(ValueError, match="--status-surface supports"):
+        launch.options(["--status-surface="], client, environ)
 
 
 def test_the_surface_can_come_from_another_environment(monkeypatch):

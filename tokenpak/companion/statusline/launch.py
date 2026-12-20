@@ -38,7 +38,7 @@ def options(
     args: list[str], client: str, environ: Mapping[str, str] | None = None
 ) -> tuple[list[str], str]:
     forwarded = []
-    surface = (os.environ if environ is None else environ).get("TOKENPAK_STATUS_SURFACE", "on")
+    surface = None
     index = 0
     while index < len(args):
         arg = args[index]
@@ -55,9 +55,31 @@ def options(
         else:
             forwarded.append(arg)
         index += 1
-    if surface not in {"on", "auto", "native", "tmux", "off"}:
+    if surface is None:
+        surface = _surface_of(os.environ if environ is None else environ)
+    if surface not in _SURFACES:
         raise ValueError("--status-surface supports on, auto, native, tmux or off")
     return forwarded, surface
+
+
+_SURFACES = ("on", "auto", "native", "tmux", "off")
+_WORDS = {"": "on", "1": "on", "true": "on", "yes": "on"} | dict.fromkeys(
+    ("0", "false", "no"), "off"
+)
+
+
+def _surface_of(environ: Mapping[str, str]) -> str:
+    """The choice in the environment. A wrong word there does not stop the launch."""
+    value = (environ.get("TOKENPAK_STATUS_SURFACE") or "").strip().lower()
+    surface = _WORDS.get(value, value)
+    if surface in _SURFACES:
+        return surface
+    print(
+        "tokenpak: TOKENPAK_STATUS_SURFACE supports on, auto, native, tmux or off. "
+        f"This launch uses on, not {value!r}",
+        file=sys.stderr,
+    )
+    return "on"
 
 
 # Commands and options of Codex that Claude Code does not have. ``-p`` names a profile there.

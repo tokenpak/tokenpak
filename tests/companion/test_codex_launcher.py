@@ -257,14 +257,28 @@ def test_the_choice_of_the_user_counts_before_the_version(monkeypatch, tmp_path,
     assert PROVIDER not in command and ("panel" in events) is (surface == "tmux")
 
 
-@pytest.mark.parametrize("why", ["exec", "disabled", "not registered"])
-def test_codex_draws_no_footer_without_a_screen_or_a_server(monkeypatch, tmp_path, why):
+@pytest.mark.parametrize("surface", ["on", "auto", "native"])
+@pytest.mark.parametrize("tmux", [True, False])
+def test_without_the_server_there_is_a_reason_and_the_old_panel(
+    monkeypatch, tmp_path, capsys, surface, tmux
+):
+    """For example, if Codex cannot write its settings file."""
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(launcher._native_footer, "problem", lambda *a, **kw: "")
+    monkeypatch.setattr(mcp_config, "_register", lambda env_vars=None, codex_home=None: False)
+    events, command = _footer_launch(monkeypatch, [f"--status-surface={surface}"], tmux=tmux)
+    assert PROVIDER not in command
+    panel = tmux and surface != "native"
+    assert events == (["writer", "panel", "stop w"] if panel else ["stop None"])
+    assert "no footer in Codex: the MCP server" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("why", ["exec", "disabled"])
+def test_codex_draws_no_footer_without_a_screen(monkeypatch, tmp_path, why):
     _stub_setup(monkeypatch, tmp_path)
     monkeypatch.setattr(launcher._native_footer, "problem", lambda *a, **kw: "")
     if why == "disabled":
         launcher.CompanionConfig.from_env().enabled = False
-    if why == "not registered":
-        monkeypatch.setattr(mcp_config, "_register", lambda env_vars=None, codex_home=None: False)
     events, command = _footer_launch(monkeypatch, ["exec"] if why == "exec" else [])
     assert events == ["stop None"] and PROVIDER not in command
 
