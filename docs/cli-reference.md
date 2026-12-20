@@ -807,7 +807,7 @@ Read request metadata from monitor.db, newest first. Works offline. Provider cac
 
 ### `tokenpak preview`
 
-Preview compression result for input text (dry-run).
+Preview compression of input text without sending it (token counts are estimates).
 
 **Flags:**
 

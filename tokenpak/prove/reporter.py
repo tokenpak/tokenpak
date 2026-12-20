@@ -3,19 +3,22 @@
 
 Supports N-arm matrix comparisons.  The first arm is used as the
 baseline for delta calculations.  Works for 2 arms (legacy A/B)
-or any number of arms (matrix mode).
+or any number of arms (matrix mode).  Only arms that finished every turn
+are compared, and only by numbers that the provider sent.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Optional
 
 from tokenpak import _paths
 
+from . import _comparison as _compare
 from .adapter import ArmResult
+from .adapter import TurnResult as _Turn
 
 # ═══════════════════════════════════════════════════════════════════════
 # Matrix report (N arms)
@@ -48,80 +51,37 @@ def format_matrix_report(
 
     # ── Summary header row ──────────────────────────────────
     label_w = 22
+    versus = f"[{len(arms)}] vs [1]" if len(arms) > 1 else ""
     hdr = f"  {'':>{label_w}s}" + "".join(f"{n:>{w}s}" for n in names)
-    if len(arms) > 1:
-        hdr += f"{'vs [1]':>{w}s}"
-    lines.append(hdr)
-    lines.append("  " + "-" * (label_w + w * len(arms) + (w if len(arms) > 1 else 0)))
+    lines.append(hdr + (f"{versus:>{w}s}" if versus else ""))
+    rule = "  " + "-" * (label_w + w * len(arms) + (w if versus else 0))
+    lines.append(rule)
 
-    # Descriptor row: platform/provider
-    desc_row = f"  {'platform/provider':>{label_w}s}"
-    for a in arms:
-        tag = f"{a.platform}/{a.provider}"
-        desc_row += f"{tag:>{w}s}"
-    lines.append(desc_row)
+    def text_row(label: str, values: Sequence[str]) -> str:
+        return f"  {label:>{label_w}s}" + "".join(f"{v[:max_name]:>{w}s}" for v in values)
 
-    model_row = f"  {'model':>{label_w}s}"
-    for a in arms:
-        model_row += f"{a.model[:max_name]:>{w}s}"
-    lines.append(model_row)
+    problems = _compare.problems(arms)
+    lines.append(text_row("platform/provider", [f"{a.platform}/{a.provider}" for a in arms]))
+    lines.append(text_row("model", [a.model for a in arms]))
+    lines.append(text_row("result", ["NOT COMPLETE" if p else "complete" for p in problems]))
     lines.append("")
 
     # ── Aggregate metrics ───────────────────────────────────
-    baseline = arms[0]
+    # The last arm against the first one. There is no difference to a broken arm.
+    compared = len(arms) > 1 and not problems[0] and not problems[-1]
 
-    lines.append(
-        _metric_row(
-            "Input tokens",
-            [a.total_input_tokens for a in arms],
-            baseline.total_input_tokens,
-            label_w,
-            w,
-            fmt="int",
-        )
-    )
-    lines.append(
-        _metric_row(
-            "Cache-read tokens",
-            [a.total_cache_read_tokens for a in arms],
-            None,
-            label_w,
-            w,
-            fmt="int",
-        )
-    )
-    lines.append(
-        _metric_row(
-            "Output tokens",
-            [a.total_output_tokens for a in arms],
-            baseline.total_output_tokens,
-            label_w,
-            w,
-            fmt="int",
-        )
-    )
-    lines.append(
-        _metric_row(
-            "Total cost",
-            [a.total_cost_usd for a in arms],
-            baseline.total_cost_usd,
-            label_w,
-            w,
-            fmt="usd",
-        )
-    )
-    lines.append(
-        _metric_row(
-            "Total time",
-            [a.total_latency_s for a in arms],
-            baseline.total_latency_s,
-            label_w,
-            w,
-            fmt="time",
-        )
-    )
+    def total_row(
+        label: str, values: Sequence[int | float | None], fmt: str, delta: bool = True
+    ) -> str:
+        return _metric_row(label, values, compared and delta, label_w, w, fmt, problems)
 
-    lines.append("  " + "-" * (label_w + w * len(arms) + (w if len(arms) > 1 else 0)))
+    cached = [a.total_cache_read_tokens if _compare.usage_known(a) else None for a in arms]
+    lines.append(total_row("Prompt tokens", [_compare.total_prompt(a) for a in arms], "int"))
+    lines.append(total_row("of these, cache reads", cached, "int", delta=False))
+    lines.append(total_row("Output tokens", [_compare.total_output(a) for a in arms], "int"))
+    lines.append(total_row("Total cost", [_compare.total_cost(a) for a in arms], "usd"))
+    lines.append(total_row("Total time", [_compare.total_time(a) for a in arms], "time"))
+    lines.append(rule)
 
     # ── Per-turn breakdown ──────────────────────────────────
     lines.append("")
@@ -130,51 +90,52 @@ def format_matrix_report(
     for t_idx in range(n_turns):
         turn_data = [a.turns[t_idx] if t_idx < len(a.turns) else None for a in arms]
         label = next((t.label for t in turn_data if t), f"Turn {t_idx + 1}")
-
         lines.append(f"\n  Turn {t_idx + 1}: {label}")
 
-        inputs = [t.input_tokens if t else 0 for t in turn_data]
-        lines.append(
-            _metric_row("  Input", inputs, inputs[0] if inputs else 0, label_w, w, fmt="int")
-        )
+        def turn_row(
+            label: str,
+            value: Callable[[ArmResult, _Turn], int | float | None],
+            fmt: str,
+            delta: bool = True,
+            turns: Sequence[_Turn | None] = tuple(turn_data),
+        ) -> str:
+            values = [value(a, t) if t and not t.error else None for a, t in zip(arms, turns)]
+            return _metric_row(f"  {label}", values, delta and len(arms) > 1, label_w, w, fmt)
 
-        caches = [t.cache_read_tokens if t else 0 for t in turn_data]
-        if any(c > 0 for c in caches):
-            lines.append(_metric_row("  Cached", caches, None, label_w, w, fmt="int"))
-
-        outputs = [t.output_tokens if t else 0 for t in turn_data]
-        lines.append(
-            _metric_row("  Output", outputs, outputs[0] if outputs else 0, label_w, w, fmt="int")
-        )
-
-        costs = [t.cost_usd if t else 0 for t in turn_data]
-        lines.append(_metric_row("  Cost", costs, costs[0] if costs else 0, label_w, w, fmt="usd"))
-
-        times = [t.latency_s if t else 0 for t in turn_data]
-        lines.append(_metric_row("  Time", times, times[0] if times else 0, label_w, w, fmt="time"))
-
-    # ── Feature highlights ──────────────────────────────────
-    highlights = []
-    for a in arms:
-        if a.total_cache_read_tokens:
-            highlights.append(f"    {a.arm_name}: {a.total_cache_read_tokens:,} cache-read tokens")
-        input_diff = baseline.total_input_tokens - a.total_input_tokens
-        if input_diff > 0:
-            pct = (
-                input_diff / baseline.total_input_tokens * 100 if baseline.total_input_tokens else 0
+        lines.append(turn_row("Prompt", _compare.turn_prompt, "int"))
+        if any(t and t.cache_read_tokens for t in turn_data):
+            lines.append(
+                turn_row(
+                    "Cache reads",
+                    lambda _a, t: t.cache_read_tokens if t.usage_known else None,
+                    "int",
+                    delta=False,
+                )
             )
-            highlights.append(
-                f"    {a.arm_name}: {input_diff:,} fewer input tokens ({pct:.1f}% compression)"
-            )
-        cost_diff = baseline.total_cost_usd - a.total_cost_usd
-        if cost_diff > 0:
-            pct = cost_diff / baseline.total_cost_usd * 100 if baseline.total_cost_usd else 0
-            highlights.append(f"    {a.arm_name}: ${cost_diff:.4f} saved ({pct:.1f}% cheaper)")
+        lines.append(
+            turn_row("Output", lambda _a, t: t.output_tokens if t.usage_known else None, "int")
+        )
+        lines.append(turn_row("Cost", lambda _a, t: _compare.turn_cost(t), "usd"))
+        lines.append(turn_row("Time", lambda _a, t: t.latency_s, "time"))
 
-    if highlights:
-        lines.append("")
-        lines.append("  Highlights (vs first arm):")
-        lines.extend(highlights)
+    # ── What the numbers say ────────────────────────────────
+    if any(problems):
+        lines += ["", "  Not compared (* = only the turns that ran):"]
+        lines += [f"    {a.arm_name}: {p}" for a, p in zip(arms, problems) if p]
+    if len(arms) > 1:
+        lines += ["", "  Compared with the first arm:"]
+        lines += _differences(arms, problems)
+        cheapest = _compare.best(arms, _compare.total_cost, _COST_DIGITS)
+        fastest = _compare.best(arms, _compare.total_time, _TIME_DIGITS)
+        lines.append(f"  Lowest cost:   {cheapest.arm_name if cheapest else 'no arm'}")
+        lines.append(f"  Shortest time: {fastest.arm_name if fastest else 'no arm'}")
+        lines += [
+            "",
+            "  The arms ran one after the other. A later arm can read what an earlier one",
+            "  wrote to the cache of the provider, so a difference can come from the order.",
+        ]
+    if any(_compare.total_cost(a) is None for a in arms):
+        lines += ["", "  n/a: the provider sent no token counts, or the model has no price here."]
 
     # ── Footer ──────────────────────────────────────────────
     lines.append("")
@@ -182,6 +143,32 @@ def format_matrix_report(
     lines.append("")
 
     return "\n".join(lines)
+
+
+_COST_DIGITS = 6  # as in the saved result
+_TIME_DIGITS = 2
+
+
+def _differences(arms: list[ArmResult], problems: list[str]) -> list[str]:
+    """How the other complete arms differ from the first one."""
+    first, lines = arms[0], []
+    if not problems[0]:
+        for arm, reason in zip(arms[1:], problems[1:]):
+            if reason:
+                continue
+            base, prompt = _compare.total_prompt(first), _compare.total_prompt(arm)
+            if base and prompt is not None and prompt != base:
+                share = f"{abs(prompt - base) / base * 100:.1f}%"
+                word = "fewer" if prompt < base else "more"
+                lines.append(
+                    f"    {arm.arm_name}: {abs(prompt - base):,} {word} prompt tokens ({share})"
+                )
+            paid, cost = _compare.total_cost(first), _compare.total_cost(arm)
+            if paid and cost is not None and round(cost - paid, _COST_DIGITS):
+                share = f"{abs(cost - paid) / paid * 100:.1f}%"
+                word = "less" if cost < paid else "more"
+                lines.append(f"    {arm.arm_name}: ${abs(cost - paid):.4f} {word} ({share})")
+    return lines or ["    nothing to compare" if any(problems) else "    no difference"]
 
 
 # ── Legacy 2-arm wrapper (backwards compat) ─────────────────────────
@@ -212,23 +199,24 @@ def save_result(
 
     path = output_dir / f"{proof_id}.json"
 
-    baseline = arms[0] if arms else None
-
+    cheapest = _compare.best(arms, _compare.total_cost, _COST_DIGITS)
+    fastest = _compare.best(arms, _compare.total_time, _TIME_DIGITS)
     result = {
         "proof_id": proof_id,
         "scenario": scenario_name,
-        "arms": [_arm_to_dict(a) for a in arms],
+        "arms": [_arm_to_dict(a, p) for a, p in zip(arms, _compare.problems(arms))],
         "summary": {
             "arm_count": len(arms),
             "baseline": arms[0].arm_name if arms else "",
-            "best_cost": min(a.total_cost_usd for a in arms) if arms else 0,
-            "best_cost_arm": min(arms, key=lambda a: a.total_cost_usd).arm_name if arms else "",
-            "best_time": min(a.total_latency_s for a in arms) if arms else 0,
-            "best_time_arm": min(arms, key=lambda a: a.total_latency_s).arm_name if arms else "",
+            # Without two complete arms, or with a tie, there is no best one.
+            "best_cost": cheapest.total_cost_usd if cheapest else None,
+            "best_cost_arm": cheapest.arm_name if cheapest else "",
+            "best_time": fastest.total_latency_s if fastest else None,
+            "best_time_arm": fastest.arm_name if fastest else "",
         },
     }
 
-    path.write_text(json.dumps(result, indent=2))
+    path.write_text(json.dumps(result, indent=2), encoding="utf-8")
     return path
 
 
@@ -237,63 +225,76 @@ def save_result(
 # ═══════════════════════════════════════════════════════════════════════
 
 
-def _arm_to_dict(arm: ArmResult) -> dict[str, object]:
+def _rounded(value: float | None, digits: int) -> float | None:
+    return None if value is None else round(value, digits)
+
+
+def _arm_to_dict(arm: ArmResult, problem: str) -> dict[str, object]:
+    """The arm for the saved result. ``null`` means that the number is not known."""
+    known = _compare.usage_known(arm)
     return {
         "arm_name": arm.arm_name,
         "platform": arm.platform,
         "provider": arm.provider,
         "model": arm.model,
         "via_tokenpak": arm.via_tokenpak,
-        "total_input_tokens": arm.total_input_tokens,
-        "total_output_tokens": arm.total_output_tokens,
-        "total_cache_read_tokens": arm.total_cache_read_tokens,
-        "total_cost_usd": round(arm.total_cost_usd, 6),
-        "total_latency_s": round(arm.total_latency_s, 2),
+        "complete": not problem,
+        "problem": problem,
+        "total_prompt_tokens": _compare.total_prompt(arm),
+        "total_input_tokens": arm.total_input_tokens if known else None,
+        "total_output_tokens": _compare.total_output(arm),
+        "total_cache_read_tokens": arm.total_cache_read_tokens if known else None,
+        "total_cost_usd": _rounded(_compare.total_cost(arm), _COST_DIGITS),
+        "total_latency_s": round(arm.total_latency_s, _TIME_DIGITS),
         "error": arm.error,
-        "turns": [
-            {
-                "turn": t.turn_number,
-                "label": t.label,
-                "input_tokens": t.input_tokens,
-                "output_tokens": t.output_tokens,
-                "cache_read_tokens": t.cache_read_tokens,
-                "latency_s": round(t.latency_s, 2),
-                "cost_usd": round(t.cost_usd, 6),
-                "error": t.error,
-            }
-            for t in arm.turns
-        ],
+        "turns": [_turn_to_dict(arm, turn) for turn in arm.turns],
+    }
+
+
+def _turn_to_dict(arm: ArmResult, turn: _Turn) -> dict[str, object]:
+    def known(tokens: int) -> int | None:
+        return tokens if turn.usage_known else None
+
+    return {
+        "turn": turn.turn_number,
+        "label": turn.label,
+        "prompt_tokens": _compare.turn_prompt(arm, turn),
+        "input_tokens": known(turn.input_tokens),
+        "output_tokens": known(turn.output_tokens),
+        "cache_read_tokens": known(turn.cache_read_tokens),
+        "cache_creation_tokens": known(turn.cache_creation_tokens),
+        "cache_creation_1h_tokens": known(turn.cache_creation_1h_tokens),
+        "latency_s": round(turn.latency_s, _TIME_DIGITS),
+        "cost_usd": _rounded(_compare.turn_cost(turn), _COST_DIGITS),
+        "stop_reason": turn.stop_reason,
+        "error": turn.error,
     }
 
 
 def _metric_row(
     label: str,
-    values: Sequence[int | float],
-    baseline_val: int | float | None,
+    values: Sequence[int | float | None],
+    delta: bool,
     label_w: int,
     col_w: int,
-    fmt: str = "int",
+    fmt: str,
+    problems: Sequence[str] = (),
 ) -> str:
-    """Build one row of the comparison table."""
-    row = f"  {label:>{label_w}s}"
-
-    for v in values:
-        if fmt == "int":
-            row += f"{v:>{col_w},d}" if isinstance(v, int) else f"{int(v):>{col_w},d}"
+    """Build one row of the comparison table. *delta*: compare the last with the first."""
+    cells = []
+    for value in values:
+        if value is None:
+            cells.append("n/a")
         elif fmt == "usd":
-            row += f"{'$' + f'{v:.4f}':>{col_w}s}"
+            cells.append(f"${value:.4f}")
         elif fmt == "time":
-            row += f"{f'{v:.1f}s':>{col_w}s}"
+            cells.append(f"{value:.1f}s")
         else:
-            row += f"{str(v):>{col_w}s}"
-
-    # Delta column (last arm vs first arm)
-    if len(values) > 1 and baseline_val is not None and baseline_val != 0:
-        last = values[-1]
-        diff = (last - baseline_val) / baseline_val * 100
-        if abs(diff) < 0.1:
-            row += f"{'0.0%':>{col_w}s}"
-        else:
-            row += f"{f'{diff:+.1f}%':>{col_w}s}"
-
-    return row
+            cells.append(f"{int(value):,d}")
+    for index, reason in enumerate(problems):
+        if reason and values[index] is not None:
+            cells[index] += "*"
+    if delta and values[0] and values[-1] is not None:
+        diff = (values[-1] - values[0]) / values[0] * 100
+        cells.append("0.0%" if abs(diff) < 0.1 else f"{diff:+.1f}%")
+    return f"  {label:>{label_w}s}" + "".join(f"{cell:>{col_w}s}" for cell in cells)

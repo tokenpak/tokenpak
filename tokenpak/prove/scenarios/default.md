@@ -5,7 +5,7 @@ provider: anthropic
 system: |
   You are a senior software engineer. Write clean, well-tested Python code.
   Be thorough but concise in your explanations. Include type hints.
-max_tokens: 4096
+max_tokens: 8192
 ---
 
 ## Turn 1: Architecture review

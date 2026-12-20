@@ -121,23 +121,19 @@ def calendar():
         if datetime.now().date() == now.date():
             return pairs
 
-def redundancy():
-    # Two equal requests today, and a group of rows on each side of the limit of seven days.
-    while True:
-        now = datetime.now()
-        noon = now.replace(hour=12, minute=0, second=0, microsecond=0)
-        stamps = [now] * 2 + [noon - timedelta(days=7)] * 50 + [noon - timedelta(days=8)] * 50
-        with closing(sqlite3.connect(db)) as conn:
-            conn.execute("DELETE FROM requests WHERE session_id = 'extra'")
+def last_day():
+    # The requests of the most used model on each side of the limit of 24 hours.
+    now = datetime.now()
+    with closing(sqlite3.connect(db)) as conn:
+        for hours, count_ in ((0, 30), (23, 20), (25, 40)):
             conn.executemany(
                 "INSERT INTO requests (timestamp, model, input_tokens, output_tokens, session_id)"
                 " VALUES (?, 'equal', 70, 7, 'extra')",
-                [(stamp.isoformat(),) for stamp in stamps],
+                [((now - timedelta(hours=hours)).isoformat(),)] * count_,
             )
-            conn.commit()
-        found = optimize._analyze_redundancy()
-        if datetime.now().date() == now.date():
-            return found
+        conn.commit()
+    found = optimize._analyze_model({})
+    return [found["current_model"], found["requests"]]
 
 # Without the table of days, which has its own numbers.
 status_window = {h: status._query_tip_cache_attribution(db, hours=h)["requests"] for h in (1, 24)}
@@ -175,7 +171,7 @@ print(json.dumps({
     "session_cost": session_state.session_cumulative_cost("writer", window_seconds=3600, monitor_db_path=db),
     "request_time": request_time(),
     "calendar": calendar(),
-    "redundancy": redundancy(),
+    "last_day": last_day(),
 }))
 monitor.stop()
 """
@@ -251,11 +247,8 @@ def test_the_status_report_measures_the_last_hour_only(report):
     assert report["request_time"] == ["100ms", "(last", "hour)"]
 
 
-def test_redundancy_is_counted_per_local_day(report):
-    found = report["redundancy"]
-    assert found["duplicate_memory_blocks"] == 1
-    assert found["redundant_tokens"] == 2 * 77
-    assert found["expired_telemetry_caches"] == 1
+def test_the_session_review_counts_the_last_24_hours(report):
+    assert report["last_day"] == ["equal", 50]
 
 
 def test_a_window_that_starts_in_the_repeated_hour_holds_all_of_it():

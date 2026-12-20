@@ -501,53 +501,53 @@ def detect_anti_patterns(
 # ---------------------------------------------------------------------------
 
 
+def _outline(
+    messages: list[dict[str, Any]], *, has_tools: bool = False, trace_id: str = ""
+) -> tuple[list[Segment], dict[int, str]]:
+    """The type and the size of each message, without a comparison of the messages."""
+    segments: list[Segment] = []
+    content_map: dict[int, str] = {}
+    last_msg_idx = len(messages) - 1
+    for order, msg in enumerate(messages):
+        is_last_assistant = (msg.get("role", "") == "assistant") and (order == last_msg_idx)
+        seg_type = _classify(msg, is_last_assistant=is_last_assistant, has_tools=has_tools)
+        content_map[order] = _content_to_str(msg.get("content", ""))
+        segments.append(
+            Segment(
+                trace_id=trace_id,
+                segment_id=_make_segment_id(trace_id, order),
+                order=order,
+                segment_type=seg_type.value,
+                raw_hash=_sha256(content_map[order]),
+                raw_len=len(content_map[order]),
+                tokens_raw=_estimate_tokens(content_map[order]),
+            )
+        )
+    return segments, content_map
+
+
 def segmentize(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
     *,
     trace_id: str = "",
 ) -> list[Segment]:
-    """Classify *messages* into an ordered list of :class:`Segment` objects."""
+    """Classify *messages* into an ordered list of :class:`Segment` objects.
+
+    ``raw_len`` is the size of these messages. Nothing here makes them smaller, so
+    ``final_len`` stays 0 until a caller knows the final text.
+    """
     if not messages:
         return []
 
-    for i, msg in enumerate(messages):
-        if msg.get("role") == "assistant":
-            pass
-
     has_tools = bool(tools)
-    segments: list[Segment] = []
-    content_map: dict[int, str] = {}
-
-    last_msg_idx = len(messages) - 1
+    segments, content_map = _outline(messages, has_tools=has_tools, trace_id=trace_id)
     scoring_context = {
         "total_turns": len(messages),
-        "current_turn_index": last_msg_idx,
+        "current_turn_index": len(messages) - 1,
     }
-
-    for order, msg in enumerate(messages):
-        role = msg.get("role", "")
-        content = msg.get("content", "")
-        is_last_assistant = (role == "assistant") and (order == last_msg_idx)
-
-        seg_type = _classify(msg, is_last_assistant=is_last_assistant, has_tools=has_tools)
-        content_str = _content_to_str(content)
-        content_map[order] = content_str
-        raw_hash = _sha256(content_str)
-        raw_len = len(content_str)
-        tokens_raw = _estimate_tokens(content_str)
-
-        seg = Segment(
-            trace_id=trace_id,
-            segment_id=_make_segment_id(trace_id, order),
-            order=order,
-            segment_type=seg_type.value,
-            raw_hash=raw_hash,
-            raw_len=raw_len,
-            tokens_raw=tokens_raw,
-        )
+    for seg in segments:
         seg.relevance_score = score_segment_relevance(seg, scoring_context)
-        segments.append(seg)
 
     if has_tools:
         tools_str = json.dumps(tools, ensure_ascii=False)

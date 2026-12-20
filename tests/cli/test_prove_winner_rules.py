@@ -1,0 +1,626 @@
+# SPDX-License-Identifier: Apache-2.0
+"""What a proof may say: no winner, saving or cost without a measurement."""
+
+import json
+import sys
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from tokenpak import _cli_core, _paths
+from tokenpak.cli.commands import test as interactive_test
+from tokenpak.prove import adapter, reporter, scenario
+
+SONNET = "claude-sonnet-4-6"  # 3 USD input, 0.30 cache read, 15 output for 1M tokens
+MILLION = 1_000_000
+Client = httpx.Client  # The fixture `ask` replaces the name in httpx.
+
+
+@pytest.fixture(autouse=True)
+def hermetic(monkeypatch, tmp_path):
+    """No keys, no own providers, no waits."""
+    for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY"):
+        monkeypatch.setenv(name, "test")
+    monkeypatch.setenv("TOKENPAK_PORT", "28801")
+    monkeypatch.setattr(adapter, "_USER_CONFIG_PATH", tmp_path / "providers.yaml")
+    monkeypatch.setattr(adapter, "_user_providers", None)
+    monkeypatch.setattr(adapter.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(_paths, "write_home", lambda: tmp_path)
+
+
+# ── The report ──────────────────────────────────────────────────────────────
+
+
+def turn(number=1, tokens=1000, output=100, cost=0.01, seconds=2.0, **more):
+    return adapter.TurnResult(
+        turn_number=number,
+        label=f"Turn {number}",
+        input_tokens=tokens,
+        output_tokens=output,
+        cost_usd=cost,
+        latency_s=seconds,
+        **more,
+    )
+
+
+def arm(name, *turns, provider="openai", expected=2, error=""):
+    result = adapter.ArmResult(
+        arm_name=name,
+        platform="api",
+        provider=provider,
+        model="m",
+        turns=list(turns),
+        format=provider,
+        expected_turns=expected,
+        error=error,
+    )
+    result.finalize()
+    return result
+
+
+def outcome(tmp_path, *arms):
+    """The saved summary, and the lines of the report without runs of spaces."""
+    summary = json.loads(reporter.save_result(list(arms), "s", "p", tmp_path).read_text("utf-8"))
+    text = reporter.format_matrix_report(list(arms), "s", "p")
+    return summary, [" ".join(line.split()) for line in text.splitlines()]
+
+
+WHOLE = (turn(1), turn(2))
+REFUSED = turn(2, 0, 0, 0.0, 0.1, error="HTTP 402: limit", usage_known=False, cost_known=False)
+
+BROKEN = {
+    "refused at once": (arm("B", REFUSED, error="Turn 1: HTTP 402: limit"), "HTTP 402"),
+    "refused later": (arm("B", turn(1), REFUSED), "Turn 2: HTTP 402"),
+    "never ran": (arm("B", error="Unknown platform: x"), "Unknown platform"),
+    "one turn is missing": (arm("B", turn(1)), "1 of 2 turns ran"),
+    "cut": (arm("B", turn(1), turn(2, stop_reason="max_tokens")), "cut (max_tokens)"),
+    "cut by Google": (arm("B", turn(1), turn(2, stop_reason="SAFETY")), "cut (SAFETY)"),
+    "missing turn of an arm without a plan": (arm("B", turn(1), expected=0), "1 of 2 turns"),
+}
+
+
+@pytest.mark.parametrize("name", BROKEN)
+@pytest.mark.parametrize("first", [False, True])
+def test_a_broken_arm_never_wins(tmp_path, name, first):
+    broken, reason = BROKEN[name]
+    whole = arm("A", *WHOLE)
+    saved, lines = outcome(tmp_path, *((broken, whole) if first else (whole, broken)))
+    assert saved["summary"] == {
+        "arm_count": 2,
+        "baseline": "B" if first else "A",
+        "best_cost": None,
+        "best_cost_arm": "",
+        "best_time": None,
+        "best_time_arm": "",
+    }
+    assert "Lowest cost: no arm" in lines and "Shortest time: no arm" in lines
+    assert "nothing to compare" in lines
+    assert any(line.startswith("B: ") and reason in line for line in lines)
+    assert not any(" less (" in line or "fewer" in line for line in lines)
+    (row,) = [line for line in lines if line.startswith("Total cost")]
+    assert "%" not in row
+    arms = {row["arm_name"]: row for row in saved["arms"]}
+    assert (arms["A"]["complete"], arms["A"]["problem"]) == (True, "")
+    assert not arms["B"]["complete"] and reason in arms["B"]["problem"]
+
+
+def test_two_whole_arms_have_a_winner_besides_a_broken_one(tmp_path):
+    cheap = arm("cheap", turn(1, 500, cost=0.004), turn(2, 500, cost=0.005))
+    saved, lines = outcome(tmp_path, arm("first", *WHOLE), arm("B", REFUSED, error="no"), cheap)
+    assert saved["summary"]["best_cost_arm"] == "cheap"
+    assert saved["summary"]["best_cost"] == pytest.approx(0.009)
+    assert saved["summary"]["best_time_arm"] == ""  # A tie.
+    assert "cheap: 1,000 fewer prompt tokens (50.0%)" in lines
+    assert "cheap: $0.0110 less (55.0%)" in lines
+    assert "Lowest cost: cheap" in lines and "Shortest time: no arm" in lines
+
+
+def test_the_report_says_when_an_arm_costs_more(tmp_path):
+    dear = arm("dear", turn(1, 1500, cost=0.02, seconds=1.0), turn(2, seconds=1.0))
+    saved, lines = outcome(tmp_path, arm("first", *WHOLE), dear)
+    assert "dear: 500 more prompt tokens (25.0%)" in lines
+    assert "dear: $0.0100 more (50.0%)" in lines
+    assert saved["summary"]["best_cost_arm"] == "first"
+    assert saved["summary"]["best_time_arm"] == "dear"
+
+
+def test_equal_arms_have_no_winner(tmp_path):
+    saved, lines = outcome(tmp_path, arm("A", *WHOLE), arm("B", *WHOLE))
+    assert (saved["summary"]["best_cost_arm"], saved["summary"]["best_cost"]) == ("", None)
+    assert "no difference" in lines
+    assert any("ran one after the other" in line for line in lines)
+
+
+def test_one_arm_is_not_the_best_of_one(tmp_path):
+    saved, lines = outcome(tmp_path, arm("A", *WHOLE))
+    assert saved["summary"]["best_cost_arm"] == ""
+    assert not any("Lowest" in line or "after the other" in line for line in lines)
+
+
+def test_cache_reads_are_not_fewer_prompt_tokens(tmp_path):
+    """Anthropic counts them apart, so the plain input of a cached turn is small."""
+    plain = arm("A", turn(1, 10_000), turn(2, 10_000), provider="anthropic")
+    cached = arm(
+        "B",
+        turn(1, 100, cache_creation_tokens=9_900),
+        turn(2, 100, cache_read_tokens=9_900),
+        provider="anthropic",
+    )
+    saved, lines = outcome(tmp_path, plain, cached)
+    assert [row["total_prompt_tokens"] for row in saved["arms"]] == [20_000, 20_000]
+    assert [row["total_input_tokens"] for row in saved["arms"]] == [20_000, 200]
+    assert "Prompt tokens 20,000 20,000 0.0%" in lines
+    assert "of these, cache reads 0 9,900" in lines
+    assert "compression" not in " ".join(lines)
+    assert "no difference" in lines
+
+
+def test_unknown_numbers_are_not_zero(tmp_path):
+    unpriced = arm("B", *(turn(n, 500, cost=0.0, cost_known=False) for n in (1, 2)))
+    silent = arm(
+        "C", *(turn(n, 0, 0, 0.0, 1.0, usage_known=False, cost_known=False) for n in (1, 2))
+    )
+    saved, lines = outcome(tmp_path, arm("A", *WHOLE), unpriced, silent)
+    assert [row["total_cost_usd"] for row in saved["arms"]] == [0.02, None, None]
+    assert [row["total_prompt_tokens"] for row in saved["arms"]] == [2000, 1000, None]
+    assert saved["arms"][2]["turns"][0]["output_tokens"] is None
+    assert saved["summary"]["best_cost_arm"] == ""  # One price is no comparison.
+    assert saved["summary"]["best_time_arm"] == "C"  # The time of each arm is known.
+    assert "Total cost $0.0200 n/a n/a" in lines
+    assert any(line.startswith("n/a: the provider sent no token counts") for line in lines)
+
+
+# ── The requests ────────────────────────────────────────────────────────────
+
+
+def events(*objects, done=False):
+    text = "".join(f"data: {json.dumps(event)}\n\n" for event in objects)
+    return text + ("data: [DONE]\n\n" if done else "")
+
+
+def anthropic_answer(output=MILLION, reason="end_turn", **usage):
+    return events(
+        {"type": "message_start", "message": {"usage": {"input_tokens": MILLION, **usage}}},
+        {"type": "content_block_delta", "delta": {"text": "hello"}},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": reason},
+            "usage": {"output_tokens": output},
+        },
+        {"type": "message_stop"},
+    )
+
+
+def openai_answer(**usage):
+    counts = {"prompt_tokens": 1000, "completion_tokens": 100, **usage}
+    return events(
+        {"choices": [{"delta": {"content": "hello"}, "finish_reason": None}]},
+        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+        {"choices": [], "usage": counts},
+        done=True,
+    )
+
+
+def google_answer(**usage):
+    return events(
+        {"candidates": [{"content": {"parts": [{"text": "idea", "thought": True}]}}]},
+        {
+            "candidates": [{"content": {"parts": [{"text": "hello"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": MILLION, "candidatesTokenCount": 10, **usage},
+        },
+    )
+
+
+ANSWERS = {"anthropic": anthropic_answer, "openai": openai_answer, "google": google_answer}
+
+
+@pytest.fixture
+def ask(monkeypatch):
+    """Run one arm with one turn. Each call of the provider gets the next answer."""
+
+    def run(*answers, platform="api", provider="anthropic", model=SONNET, turns=1, **more):
+        requests, left = [], list(answers)
+
+        def provide(request):
+            requests.append(request)
+            answer = left.pop(0) if len(left) > 1 else left[0]
+            if isinstance(answer, Exception):
+                raise answer
+            status, text = answer if isinstance(answer, tuple) else (200, answer)
+            return httpx.Response(status, text=text)
+
+        client = Client(transport=httpx.MockTransport(provide))
+        monkeypatch.setattr(adapter.httpx, "Client", lambda **_options: client)
+        cfg = adapter.ArmConfig(
+            name="arm", platform=platform, provider=provider, model=model, **more
+        )
+        prompts = [SimpleNamespace(number=n + 1, label="l", prompt="p") for n in range(turns)]
+        return adapter.run_arm(cfg, prompts, "system", 100), requests
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("provider", "platform", "base_url", "url"),
+    [
+        ("anthropic", "api", "", "https://api.anthropic.com/v1/messages"),
+        ("anthropic", "proxy", "", "http://127.0.0.1:28801/v1/messages"),
+        ("openai", "api", "", "https://api.openai.com/v1/chat/completions"),
+        ("openai", "proxy", "", "http://127.0.0.1:28801/v1/chat/completions"),
+        ("xai", "api", "", "https://api.x.ai/v1/chat/completions"),
+        ("xai", "proxy", "http://p.test/xai/v1/", "http://p.test/xai/v1/chat/completions"),
+        (
+            "google",
+            "api",
+            "",
+            "https://generativelanguage.googleapis.com/v1beta/models/m:streamGenerateContent?alt=sse",
+        ),
+        (
+            "google",
+            "proxy",
+            "",
+            "http://127.0.0.1:28801/v1beta/models/m:streamGenerateContent?alt=sse",
+        ),
+    ],
+)
+def test_the_address_of_each_provider(ask, monkeypatch, provider, platform, base_url, url):
+    monkeypatch.delenv("TOKENPAK_PROXY_URL", raising=False)
+    answer = ANSWERS["openai" if provider == "xai" else provider]()
+    result, requests = ask(
+        answer, platform=platform, provider=provider, model="m", base_url=base_url
+    )
+    assert result.error == ""
+    assert str(requests[0].url).replace("localhost", "127.0.0.1") == url
+    assert result.turns[0].response_text == "hello"
+    key = {"anthropic": "x-api-key", "google": "x-goog-api-key"}.get(provider, "authorization")
+    assert requests[0].headers[key] in ("test", "Bearer test")
+
+
+def test_the_proxy_does_not_get_a_request_for_an_unknown_provider(ask):
+    """It would go to OpenAI, with the key of the other provider."""
+    for _ in range(2):
+        result, requests = ask(openai_answer(), platform="proxy", provider="xai", model="grok-3")
+        assert "no own route for provider xai" in result.error
+        assert (requests, result.turns) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("usage", "cost"),
+    [
+        ({}, 18.0),
+        ({"cache_read_input_tokens": MILLION}, 18.3),
+        ({"cache_creation_input_tokens": MILLION}, 21.75),
+        (
+            {
+                "cache_creation_input_tokens": MILLION,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": 0,
+                    "ephemeral_1h_input_tokens": MILLION,
+                },
+            },
+            24.0,
+        ),
+        (
+            {
+                "cache_creation_input_tokens": MILLION,
+                "cache_creation": {"ephemeral_1h_input_tokens": MILLION // 2},
+            },
+            22.875,
+        ),
+    ],
+)
+def test_the_cost_of_each_cache_lifetime(ask, usage, cost):
+    result, _ = ask(anthropic_answer(**usage))
+    assert result.total_cost_usd == pytest.approx(cost)
+    assert result.turns[0].cost_known
+
+
+def test_the_lifetime_counts_for_prices_of_the_user_too(ask, tmp_path):
+    (tmp_path / "providers.yaml").write_text(
+        "providers:\n  anthropic:\n    models:\n      own: {input: 1, output: 0, cached: 0}\n"
+    )
+    written = {"cache_creation_input_tokens": MILLION}
+    result, _ = ask(anthropic_answer(**written), model="own")
+    assert result.total_cost_usd == pytest.approx(2.25)
+    written["cache_creation"] = {"ephemeral_1h_input_tokens": MILLION}
+    result, _ = ask(anthropic_answer(**written), model="own")
+    assert result.total_cost_usd == pytest.approx(3.0)
+
+
+def test_google_thoughts_are_paid_output(ask):
+    result, _ = ask(
+        google_answer(thoughtsTokenCount=90), provider="google", model="gemini-3.8-flash"
+    )
+    assert result.total_output_tokens == 100
+    assert result.total_cost_usd == pytest.approx(1.5 + 100 * 7.5 / MILLION)
+
+
+@pytest.mark.parametrize(
+    ("provider", "usage"),
+    [
+        ("anthropic", {"input_tokens": None}),
+        ("anthropic", {"output": None}),
+        ("anthropic", {"output": -5}),
+        ("openai", {"prompt_tokens": None}),
+        ("openai", {"completion_tokens": "100"}),
+        ("google", {"promptTokenCount": True}),
+        ("google", {"candidatesTokenCount": None}),
+    ],
+)
+def test_an_answer_without_counts_has_no_cost(ask, provider, usage):
+    model = {"anthropic": SONNET, "openai": "gpt-4o", "google": "gemini-3.8-flash"}[provider]
+    result, _ = ask(ANSWERS[provider](**usage), provider=provider, model=model)
+    (only,) = result.turns
+    assert (result.error, only.usage_known, only.cost_known, only.cost_usd) == ("", False, False, 0)
+
+
+def test_a_model_without_a_price_has_no_cost(ask):
+    result, _ = ask(anthropic_answer(), model="claude-opus-99")
+    assert (result.error, result.turns[0].usage_known) == ("", True)
+    assert not result.turns[0].cost_known
+
+
+@pytest.mark.parametrize("provider", ANSWERS)
+def test_an_answer_that_ends_early_is_a_failure(ask, provider):
+    whole = ANSWERS[provider]()
+    for blocks in range(whole.count("\n\n")):
+        answer = "\n\n".join(whole.split("\n\n")[:blocks]) + "\n\n"
+        if "finish" in answer or "stop_reason" in answer:
+            continue
+        result, requests = ask(answer, provider=provider, turns=2)
+        assert "ended before it was complete" in result.error
+        assert (len(requests), len(result.turns)) == (1, 1)  # It was paid. No second try.
+        assert not result.turns[0].cost_known
+
+
+@pytest.mark.parametrize("provider", ANSWERS)
+@pytest.mark.parametrize("error", [{"message": "overloaded"}, "overloaded"])
+def test_an_error_in_the_stream_is_a_failure(ask, provider, error):
+    answer = ANSWERS[provider]().split("\n\n")[0] + "\n\n"
+    result, requests = ask(answer + events({"type": "error", "error": error}), provider=provider)
+    assert result.error == "Turn 1: overloaded"
+    assert len(requests) == 1
+
+
+def test_a_blocked_prompt_is_a_failure(ask):
+    answer = events({"promptFeedback": {"blockReason": "SAFETY"}})
+    assert "blocked the prompt: SAFETY" in ask(answer, provider="google")[0].error
+
+
+@pytest.mark.parametrize("provider", ANSWERS)
+@pytest.mark.parametrize("first", [(429, "slow"), (529, "busy"), httpx.ConnectError("refused")])
+def test_a_second_try_after_no_work(ask, monkeypatch, provider, first):
+    waits = []
+    clock = [0.0]
+
+    def sleep(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(adapter.time, "sleep", sleep)
+    monkeypatch.setattr(adapter.time, "perf_counter", lambda: clock[0])
+    result, requests = ask(first, first, ANSWERS[provider](), provider=provider)
+    assert (result.error, len(requests), len(waits)) == ("", 3, 2)
+    assert result.total_latency_s == 0.0  # The waits are not the time of the provider.
+    result, requests = ask(first, provider=provider)
+    assert result.error and len(requests) == 4
+
+
+@pytest.mark.parametrize(
+    "answer", [(402, "limit"), (500, "broken"), httpx.ReadTimeout("slow"), httpx.ReadError("x")]
+)
+def test_no_second_try_when_the_provider_may_have_worked(ask, answer):
+    result, requests = ask(answer)
+    assert result.error and len(requests) == 1
+
+
+# ── The commands ────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def program(monkeypatch):
+    """Stands for claude and codex. Each call gives the next output."""
+    calls = []
+
+    def use(*outputs):
+        left = list(outputs)
+
+        def run(command, **options):
+            calls.append((command, options["input"]))
+            code, text = left.pop(0)
+            return SimpleNamespace(returncode=code, stdout=text, stderr="warning\nlast line")
+
+        monkeypatch.setattr(adapter.subprocess, "run", run)
+        monkeypatch.setattr(adapter.shutil, "which", lambda name: f"/bin/{name}")
+        return calls
+
+    return use
+
+
+def run_command(command, provider, model, turns=2):
+    cfg = adapter.ArmConfig(
+        name="cli", platform="cli", provider=provider, model=model, cli_command=command
+    )
+    prompts = [SimpleNamespace(number=n, label="l", prompt=f"-p {n} \u6771") for n in range(turns)]
+    return adapter.run_arm(cfg, prompts, "system", 100)
+
+
+def codex_output(*events_, thread="t-1"):
+    lines = [{"type": "thread.started", "thread_id": thread}, {"type": "turn.started"}, *events_]
+    return "\n".join(["a note", *(json.dumps(line) for line in lines)]) + "\n"
+
+
+def codex_done(tokens, cached, output):
+    usage = {
+        "input_tokens": tokens,
+        "cached_input_tokens": cached,
+        "cache_write_input_tokens": 0,
+        "output_tokens": output,
+        "reasoning_output_tokens": 1,
+    }
+    return {"type": "turn.completed", "usage": usage}
+
+
+@pytest.mark.parametrize("command", ["codex exec", "tokenpak codex exec"])
+def test_codex_continues_its_thread(program, command):
+    """The shapes are those of Codex, which counts the tokens of the whole thread."""
+    said = {"type": "item.completed", "item": {"type": "agent_message", "text": "hi"}}
+    calls = program(
+        (0, codex_output(said, codex_done(1000, 100, 10))),
+        (0, codex_output(said, codex_done(3000, 300, 30))),
+        (0, codex_output(said, codex_done(6000, 600, 60))),
+    )
+    result = run_command(command, "openai", "gpt-4o", turns=3)
+    assert result.error == ""
+    words = command.split()
+    first, *rest = [f"/bin/{words[0]}", *words[1:]], ["--json", "--model", "gpt-4o"]
+    assert calls[0] == ([*first, *rest[0], "-"], "-p 0 \u6771")
+    assert calls[1] == ([*first, "resume", *rest[0], "t-1", "-"], "-p 1 \u6771")
+    assert [t.input_tokens for t in result.turns] == [1000, 2000, 3000]
+    assert [t.cache_read_tokens for t in result.turns] == [100, 200, 300]
+    assert [t.output_tokens for t in result.turns] == [10, 20, 30]
+    assert result.total_cost_usd == pytest.approx((5400 * 2.5 + 600 * 1.25 + 60 * 10) / MILLION)
+
+
+def test_codex_errors(program):
+    failed = {"type": "turn.failed", "error": {"message": "402 Payment Required"}}
+    program((1, codex_output({"type": "error", "message": "402"}, failed)))
+    result = run_command("codex exec", "openai", "gpt-4o")
+    assert result.error == "Turn 0: 402 Payment Required"
+    assert (len(result.turns), result.turns[0].cost_known) == (1, False)
+    program((0, codex_output({"type": "error", "message": "again"}, codex_done(9, 0, 1))))
+    assert run_command("codex exec", "openai", "gpt-4o", turns=1).error == ""
+    program((2, ""))
+    assert run_command("codex exec", "openai", "gpt-4o").error == "Turn 0: warning\nlast line"
+    program((0, codex_output()))
+    assert "ended before" in run_command("codex exec", "openai", "gpt-4o").error
+
+
+def claude_output(**more):
+    return json.dumps(
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": "hi",
+            "session_id": "s-2",
+            "total_cost_usd": 9.0,
+            "usage": {
+                "input_tokens": 10,
+                "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 1000,
+                "cache_creation": {"ephemeral_1h_input_tokens": 1000},
+                "output_tokens": 100,
+            },
+            **more,
+        }
+    )
+
+
+@pytest.mark.parametrize("command", ["claude -p", "tokenpak claude -p", "claude"])
+def test_claude_continues_its_session(program, command):
+    calls = program((0, claude_output()), (0, claude_output()))
+    result = run_command(command, "anthropic", SONNET)
+    assert result.error == ""
+    for (words, prompt), flag, number in zip(calls, ["--session-id", "--resume"], [0, 1]):
+        assert words.count("-p") == 1
+        assert words[-6:-1] == ["--model", SONNET, "--output-format", "json", flag]
+        assert prompt == f"-p {number} \u6771"
+    assert len(calls[0][0][-1]) == 36 and calls[1][0][-1] == "s-2"
+    assert result.total_cost_usd == pytest.approx(2 * (10 * 3 + 1000 * 6 + 100 * 15) / MILLION)
+
+
+@pytest.mark.parametrize(
+    ("code", "output", "error"),
+    [
+        (1, claude_output(is_error=True, result="API Error: 402 limit"), "API Error: 402 limit"),
+        (0, claude_output(is_error=True, result="no money"), "no money"),
+        (0, claude_output(subtype="error_max_turns", result=None), "error_max_turns"),
+        (1, claude_output(), "warning\nlast line"),
+        (0, "plain text", "The answer ended before it was complete"),
+        (0, "", "The answer ended before it was complete"),
+    ],
+)
+def test_claude_errors(program, code, output, error):
+    program((code, output))
+    result = run_command("claude -p", "anthropic", SONNET)
+    assert result.error == f"Turn 0: {error}"
+    assert (len(result.turns), result.turns[0].cost_known) == (1, False)
+
+
+def test_a_command_without_counts_has_no_estimate(program):
+    program((0, claude_output(usage=None)))
+    result = run_command("claude -p", "anthropic", SONNET, turns=1)
+    assert (result.error, result.turns[0].response_text) == ("", "hi")
+    assert (result.turns[0].usage_known, result.turns[0].input_tokens) == (False, 0)
+
+
+def test_another_program_is_refused(program):
+    calls = program()
+    assert "not 'gemini -p'" in run_command("gemini -p", "google", "m").error
+    assert calls == []
+
+
+# ── The exit code ───────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def prove(monkeypatch, tmp_path):
+    (tmp_path / "two.md").write_text(
+        "---\nname: Two\nmatrix:\n"
+        "  - {name: A, platform: api, provider: anthropic, model: claude-sonnet-4-6}\n"
+        "  - {name: B, platform: api, provider: anthropic, model: claude-sonnet-4-6}\n"
+        "---\n## Turn 1: One\nSay hello.\n"
+    )
+    monkeypatch.setattr(scenario, "_USER_DIR", tmp_path)
+
+    def run(*answers, name="two"):
+        left = list(answers)
+        monkeypatch.setitem(adapter._PLATFORM_DISPATCH, "api", lambda *_args: left.pop(0))
+        monkeypatch.setattr(sys, "argv", ["tokenpak", "prove", "run", name, "--no-live"])
+        try:
+            _cli_core.main()
+        except SystemExit as exc:
+            return exc.code or 0
+        return 0
+
+    return run
+
+
+def test_the_exit_code_of_a_proof(prove, monkeypatch, capsys, tmp_path):
+    assert prove(turn(1), turn(1, 900)) == 0
+    assert prove(turn(1), adapter.TurnResult(error="HTTP 402: limit")) == 1
+    assert "B: Turn 1: HTTP 402: limit" in capsys.readouterr().out
+    assert prove(name="missing") == 1
+    assert "Scenario 'missing' not found" in capsys.readouterr().err
+
+    def full(*_args, **_options):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("tokenpak.prove.runner.save_result", full)
+    assert prove(turn(1), turn(1, 900)) == 1
+    output = capsys.readouterr()
+    assert "Lowest cost" in output.out and "the result is not saved" in output.err
+
+
+def test_the_result_of_the_interactive_test(monkeypatch, capsys):
+    cfg = [adapter.ArmConfig("A", "api", "anthropic", SONNET) for _ in range(2)]
+    monkeypatch.setattr(interactive_test, "_map_platform_to_adapter", lambda *_args: cfg)
+    monkeypatch.setattr("tokenpak.prove.display.LiveDisplay.start", lambda self: "")
+    monkeypatch.setitem(
+        interactive_test._SCENARIOS, "t", {"name": "T", "turns": [("One", "Go.")], "system": ""}
+    )
+
+    def run(*answers):
+        left = list(answers)
+        monkeypatch.setitem(adapter._PLATFORM_DISPATCH, "api", lambda *_args: left.pop(0))
+        return interactive_test.run_test("api", "anthropic", SONNET, "t")
+
+    assert run(turn(1), turn(1)) is True
+    assert run(turn(1), adapter.TurnResult(error="HTTP 402: limit")) is False
+    monkeypatch.setattr(
+        "tokenpak.prove.reporter.save_result", lambda *_a: (_ for _ in ()).throw(OSError("full"))
+    )
+    assert run(turn(1), turn(1)) is False
+    assert "not saved: full" in capsys.readouterr().err

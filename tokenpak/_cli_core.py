@@ -2647,7 +2647,7 @@ def _display_text(text: str) -> str:
 
 
 def cmd_preview(args: CommandArgs) -> int | None:
-    """Preview compression result for input text (dry-run)."""
+    """Preview compression of input text without sending it (token counts are estimates)."""
     import sys
     from pathlib import Path
 
@@ -2792,11 +2792,12 @@ def cmd_preview(args: CommandArgs) -> int | None:
         print(f"Input:     {inp:,} tokens")
         print(f"Output:    {out:,} tokens")
         print(f"Saved:     {saved:,} tokens ({ratio * 100:.1f}%)")
-        print(f"Applied:   {'yes' if result.applied else 'no (compression would expand input)'}")
+        verdict = "yes" if result.applied else "no (the input would not become smaller)"
+        print(f"Applied:   {verdict}")
         print()
         print("Blocks:")
         for block in result.blocks:
-            state = "retained" if block.retained else "removed"
+            state = f"retained, now {block.final_chars}" if block.retained else "removed"
             print(f"  - {block.block_id} [{block.segment_type}]: {block.raw_chars} chars ({state})")
     else:
         # Pretty format (default)
@@ -2818,8 +2819,7 @@ def cmd_preview(args: CommandArgs) -> int | None:
                 print("  redundancy repeated across conversation turns, so there is")
                 print("  little for it to remove here. To measure your own savings,")
                 print("  preview a conversation export (a JSON array of messages,")
-                print(_display_text("  a provider request body, or JSONL — one message per line),"))
-                print("  or run `tokenpak serve` and measure live traffic.")
+                print(_display_text("  a provider request body, or JSONL — one message per line)."))
         print()
 
         retained = [b for b in result.blocks if b.retained]
@@ -2827,7 +2827,12 @@ def cmd_preview(args: CommandArgs) -> int | None:
         if retained:
             print(f"  Retained blocks ({len(retained)}):")
             for block in retained:
-                print(_display_text(f"    • {block.segment_type:<20} {block.raw_chars:>6,} chars"))
+                now = f" → {block.final_chars:,}" if block.final_chars != block.raw_chars else ""
+                print(
+                    _display_text(
+                        f"    • {block.segment_type:<20} {block.raw_chars:>6,} chars{now}"
+                    )
+                )
             print()
         if removed:
             print(f"  Removed blocks ({len(removed)}):")
@@ -3525,11 +3530,16 @@ def cmd_prove(args: CommandArgs) -> None:
     action = getattr(args, "prove_action", None)
 
     if action == "run":
+        from .prove._comparison import problems
         from .prove.runner import run_proof
         from .prove.scenario import resolve_scenario
 
         scenario_name = getattr(args, "scenario", "default")
-        scenario = resolve_scenario(scenario_name)
+        try:
+            scenario = resolve_scenario(scenario_name)
+        except (OSError, ValueError) as exc:  # No such scenario, or one without turns.
+            print(f"tokenpak prove: {exc}", file=sys.stderr)
+            sys.exit(1)
         # Apply CLI overrides
         if getattr(args, "model", None):
             scenario.model = args.model
@@ -3539,7 +3549,13 @@ def cmd_prove(args: CommandArgs) -> None:
         if getattr(args, "provider", None):
             scenario.provider = args.provider
         no_live = getattr(args, "no_live", False)
-        run_proof(scenario, live=not no_live)
+        try:
+            results, _ = run_proof(scenario, live=not no_live)
+        except OSError as exc:
+            print(f"tokenpak prove: the result is not saved: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if any(problems(results)):
+            sys.exit(1)
 
     elif action == "list":
         from .prove.scenario import list_scenarios
@@ -3566,8 +3582,8 @@ def cmd_prove(args: CommandArgs) -> None:
             if matches:
                 path = matches[0]
             else:
-                print(f"Proof '{proof_id}' not found in {results_dir}")
-                return
+                print(f"Proof '{proof_id}' not found in {results_dir}", file=sys.stderr)
+                sys.exit(1)
         data = json.loads(path.read_text())
         print(json.dumps(data, indent=2))
 
@@ -3631,7 +3647,7 @@ def _prove_create_scenario(args: CommandArgs) -> None:
         f"name: {name}",
         f"model: {model}",
         "system: You are a helpful software engineer. Be concise and precise.",
-        "max_tokens: 4096",
+        "max_tokens: 8192",
         "---",
         "",
     ]
@@ -4764,7 +4780,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dashboard.set_defaults(func=cmd_dashboard)
 
     p_preview = sub.add_parser(
-        "preview", help="Preview compression dry-run (show token savings before sending)"
+        "preview", help="Preview compression dry-run (estimated token savings, nothing is sent)"
     )
     p_preview.add_argument(
         "input", nargs="?", default=None, help="Input text to preview (or reads from stdin)"
@@ -11365,7 +11381,7 @@ def _build_optimize_parser(sub: Subparsers) -> argparse.ArgumentParser:
         help="Suggest edits to a prompt or review the current session",
         description=(
             "Read a UTF-8 prompt from a file or pipe and suggest edits without changing it.\n"
-            "In an interactive terminal, omit the file to review session efficiency.\n\n"
+            "In an interactive terminal, omit the file to see the measured tokens and cost.\n\n"
             "Example:\n"
             "  tokenpak optimize < myprompt.txt\n"
             "  tokenpak optimize --file myfile.txt"
