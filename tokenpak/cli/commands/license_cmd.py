@@ -26,7 +26,11 @@ def _render_summary(s: dict[str, Any]) -> str:
         lines.append(f"  Activated {s['activated_at']}")
     if s.get("expires_at"):
         lines.append(f"  Expires   {s['expires_at']}")
-    if s.get("has_key"):
+    if s.get("signature"):
+        lines.append(f"  License   signed file ({s['license_path']})")
+        if s["signature"] == "verified" and s["status"] == "active":
+            lines.append(f"  Entitlement  {_lic.internal_tier_label(s['tier'])} (from license)")
+    elif s.get("has_key"):
         lines.append(f"  Key       stored ({s['license_path']})")
         # Entitlement tier is metadata about a verified key, shown only when a
         # key exists. It is not an offering the reader could have chosen.
@@ -34,6 +38,23 @@ def _render_summary(s: dict[str, Any]) -> str:
     else:
         lines.append("  Key       (none)")
     lines.append("")
+    if s["status"] == "unverified":
+        lines.append(
+            f"  ⚠ The signature of the license file is not right ({s['signature']}), so the "
+            "license does not unlock Pro.\n"
+            "     Activate the file again as you received it: tokenpak activate <file>\n"
+            "     A license that is newer than this version of TokenPak can need an update."
+        )
+        lines.append("")
+    elif s["status"] == "pending_validation":
+        lines.append(
+            "  ⏳ A license key is stored, but a key alone does not unlock Pro.\n"
+            "     With a signed license file, run: tokenpak activate <file>"
+        )
+        lines.append("")
+    elif s["tier"] == _lic.TIER_FREE and s["status"] != "active":
+        lines.append(f"  ⚠ This license is {s['status']}, so its features are not active.")
+        lines.append("")
     if s["tier"] == _lic.TIER_FREE:
         # Previously "Gated features enabled: 0 / 52", which framed the edition
         # most users run as zero percent of the product.
@@ -50,11 +71,10 @@ def _render_summary(s: dict[str, Any]) -> str:
             f"     {_lic.EDITION_BASE} features remain active in the meantime."
         )
         lines.append("")
-    elif s["status"] == "pending_validation":
+    elif s["status"] != "active":
         lines.append(
-            "  ⏳ Pending validation — license key is stored but the validator "
-            "is not yet live.\n"
-            f"     {_lic.EDITION_BASE} features remain active in the meantime."
+            f"  ⚠ This license is {s['status']}, so Pro is not active.\n"
+            f"     {_lic.EDITION_BASE} features remain active."
         )
         lines.append("")
     return "\n".join(lines)
@@ -100,13 +120,13 @@ def run_plan(args: argparse.Namespace) -> int:
     print("")
     print("  Use:")
     print("    tokenpak features            see every feature + entitlement state")
-    print("    tokenpak activate <key>      install a license key you were issued")
+    print("    tokenpak activate <file>     install the license file you were issued")
     print("")
     return 0
 
 
 def run_activate(args: argparse.Namespace) -> int:
-    """`tokenpak activate <key>` — store a license key.
+    """`tokenpak activate <file or key>` — install a signed license file, or store a key.
 
     Per Beta 1 hardening (Packet G), this rejects obviously invalid
     inputs (empty, too short, wrong charset, placeholder strings) and
@@ -118,7 +138,7 @@ def run_activate(args: argparse.Namespace) -> int:
     key = (getattr(args, "key", "") or "").strip()
     email = (getattr(args, "email", "") or "").strip()
     if not key:
-        print("activate: provide a license key → tokenpak activate <key>", file=_sys.stderr)
+        print("activate: provide your license file → tokenpak activate <file>", file=_sys.stderr)
         _sys.exit(2)
     result = _lic.activate(key, email=email)
     if not result.ok:
@@ -127,9 +147,10 @@ def run_activate(args: argparse.Namespace) -> int:
             print(f"  detail: {result.error}", file=_sys.stderr)
         _sys.exit(1)
     print("")
-    print(f"  ✅ {result.summary}")
+    unlocked = result.license is not None and result.license.status == "active"
+    print(f"  {'✅' if unlocked else '•'} {result.summary}")
+    print(f"  stored at: {_lic._license_path()}")
     if result.license and result.license.activated_at:
-        print(f"  stored at: {_lic._license_path()}")
         print(f"  activated: {result.license.activated_at}")
     print("")
     return 0

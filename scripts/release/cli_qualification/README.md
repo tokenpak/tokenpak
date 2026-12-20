@@ -44,4 +44,4 @@ With `QUAL_WORK` exported, run `bash run-matrix.sh A` and then `bash run-matrix.
 
 ## Limits
 
-The sentinel license is not a signed license, so unchanged bytes do not show that a valid signed license is preserved. The OSS CLI has no signature-failure path without the Pro daemon, and a staged activation is not one. The harness does not qualify any server environment.
+The sentinel license is not a signed license, so unchanged bytes do not show that a valid signed license is preserved. The harness does not cover the signature check of `tokenpak activate <file>`, and a staged activation is not one. The harness does not qualify any server environment.

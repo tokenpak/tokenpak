@@ -19,9 +19,8 @@ What this file pins
 -------------------
 - A license past ``expires_at`` (plus any issuer ``grace_days``) unlocks no
   gated feature through its tier; a current or open-ended one still does
-  (the guard does not over-correct). An explicit ``features_override`` is a
-  separate, pre-existing grant that still applies — see the characterization
-  test below; this change does not alter that policy.
+  (the guard does not over-correct). An explicit ``features_override`` ends
+  with the license too.
 - An unreadable ``expires_at`` fails closed, and a ``grace_days`` too large to
   add (past a timedelta, or past the last representable date) is ignored
   rather than raised out of the gate, the CLI or ``activate``.
@@ -33,9 +32,8 @@ What this file pins
 - ``license`` / ``features`` output says ``expired`` and does not say Pro is
   active.
 
-All state lives in ``tmp_path``; no daemon, network or signing material is
-used. The "signed" license below carries a dummy signature value — it is only
-a payload the OSS side must not destroy, never something verified.
+All state lives in ``tmp_path``; no daemon or network is used. The license below
+is signed with a key for tests.
 """
 
 from __future__ import annotations
@@ -46,6 +44,7 @@ import json
 
 import pytest
 
+from tests.license_signing import sign, trust
 from tokenpak import licensing
 from tokenpak.cli.commands import features as features_cmd
 from tokenpak.cli.commands import license_cmd
@@ -73,25 +72,22 @@ def _sandbox(tmp_path, monkeypatch):
     monkeypatch.setenv("TOKENPAK_LICENSE_FILE", str(tmp_path / "license.json"))
     monkeypatch.delenv("TOKENPAK_LICENSE_DEV_SHIM", raising=False)
     monkeypatch.setattr(daemon_probe, "detect_daemon_state", lambda **_: "unavailable")
+    trust(monkeypatch)
     yield
 
 
 def _install_signed(tmp_path, *, expires_at: str | None = _FUTURE) -> bytes:
-    """Write a signed-shaped Pro license the way the Pro package installs one."""
+    """Write a signed Pro license the way the Pro package installs one."""
     payload = {
         "plan": "pro",
         "tier": "pro",
         "features": ["model_routing_intelligent"],
         "grace_days": 3,
         "last_revalidated_at": "2026-10-02T00:00:00+00:00",
-        "signature": {
-            "algorithm": "ed25519",
-            "key_id": "tokenpak-license-v2",
-            "value": "SYNTHETIC-NOT-A-REAL-SIGNATURE",
-        },
     }
     if expires_at is not None:
         payload["expires_at"] = expires_at
+    payload = sign(payload)
     path = tmp_path / "license.json"
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
     return path.read_bytes()
@@ -214,20 +210,14 @@ def test_corrupt_grace_on_disk_does_not_crash_activate_or_the_cli(tmp_path, caps
     assert activate("RENEWED-KEY-0123456789").ok is True
 
 
-def test_expiry_does_not_remove_an_explicit_features_override():
-    """Characterization, not endorsement: an override grant predates this change.
-
-    ``is_feature_enabled`` has always let an explicit per-license
-    ``features_override`` win over status, so an expired license that carries one
-    still reports that feature enabled on the OSS ``features`` display. Expiry
-    removes the tier grant only. Whether an override should survive expiry is a
-    policy question this change deliberately leaves open.
-    """
+@pytest.mark.parametrize(
+    "ended", [{"status": "active", "expires_at": _PAST}, {"status": "revoked"}, {"status": "odd"}]
+)
+def test_an_explicit_features_override_ends_with_the_license(ended):
     feature = _PRO_FEATURES[0]
-    lic = License(tier=TIER_PRO, status="active", expires_at=_PAST, features_override=[feature])
-    assert _license_status(lic) == "expired"
-    assert is_feature_enabled(feature, lic=lic) is True
-    assert not any(is_feature_enabled(f, lic=lic) for f in _PRO_FEATURES if f != feature)
+    lic = License(tier=TIER_PRO, features_override=[feature], **ended)
+    assert not any(is_feature_enabled(f, lic=lic) for f in _PRO_FEATURES)
+    assert is_feature_enabled(feature, lic=License(features_override=[feature])) is True
 
 
 def test_status_reports_expired_for_a_lapsed_active_license():

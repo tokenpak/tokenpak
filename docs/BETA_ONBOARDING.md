@@ -305,20 +305,24 @@ tokenpak features
 The `features` table shows every gated feature with its required
 tier and current state (active / locked / etc.).
 
-To activate a paid license:
+Compression, automatic failover and the semantic cache are free. They need no license.
+
+To activate a paid license, give the license file that you received:
 
 ```bash
-tokenpak activate <your-license-key>
+tokenpak activate tokenpak-license.json
 ```
 
-**Beta 1 note on license validation:** the Beta 1 OSS activate
-command performs input validation (rejecting empty, too-short, or
-non-printable keys) and stores valid-looking keys with status
-`pending_validation`. The full Pro daemon with cryptographic
-license verification ships in a follow-on slice. Until then, **any
-plausibly-shaped license key stores but does not unlock Pro
-features** — entitlements remain Free. This is the intended
-fail-safe behavior.
+TokenPak checks the signature, the end date and the status of the file, and then installs
+it. If something is not right, it says what, and the installed license stays as it is.
+`tokenpak license` shows the plan and the state.
+
+**License keys:** `tokenpak activate <your-license-key>` also accepts a key and stores it
+with the status `pending_validation`. A key alone does not unlock Pro features, because
+TokenPak cannot check it without the Pro package.
+
+A license that is expired or withdrawn gives no Pro features, also not the single features
+that it names.
 
 To remove a stored license:
 
