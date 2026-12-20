@@ -161,27 +161,35 @@ def _row(feature: str, required: str, active_tier: str, lic: Any) -> dict[str, s
     from tokenpak import licensing as _lic
 
     enabled = _lic.is_feature_enabled(feature, lic=lic)
+    status = _lic._license_status(lic) if lic else "active"
     if enabled:
         state = "active"
-        reason = f"{active_tier} ≥ {required}"
-    elif lic and getattr(lic, "status", "") == "pending_validation":
+        given = feature in lic.features_override
+        reason = "The license gives this feature." if given else f"{active_tier} ≥ {required}"
+    elif status == "pending_validation":
         state = "locked"
         reason = (
-            "License key stored but not yet validated — entitlements "
-            "remain Free until validation completes."
+            "A license key is stored, but a key alone does not unlock Pro. "
+            "Activate the signed license file: tokenpak activate <file>"
         )
-    elif lic and _lic._license_status(lic) == "expired":
+    elif status == "expired":
         state = "locked"
         when = f" {lic.expires_at}" if lic.expires_at else ""
         reason = (
             f"License expired{when}; {required} features stay locked "
             "until a current license is installed."
         )
+    elif status == "unverified":
+        state = "locked"
+        reason = f"The signature of the license file is not right ({lic.signature})."
+    elif status != "active":
+        state = "locked"
+        reason = f"The license is {status}."
     else:
         state = "locked"
         reason = (
             f"Requires {required}; current tier is {active_tier}. "
-            f"Run `tokenpak activate <key>` after purchasing."
+            f"With a license file, run `tokenpak activate <file>`."
         )
     return {
         "feature": feature,
