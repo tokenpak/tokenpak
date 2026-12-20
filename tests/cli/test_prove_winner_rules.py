@@ -40,7 +40,7 @@ def turn(number=1, tokens=1000, output=100, cost=0.01, seconds=2.0, **more):
         output_tokens=output,
         cost_usd=cost,
         latency_s=seconds,
-        **more,
+        **{"response_text": "hello", **more},
     )
 
 
@@ -76,6 +76,12 @@ BROKEN = {
     "one turn is missing": (arm("B", turn(1)), "1 of 2 turns ran"),
     "cut": (arm("B", turn(1), turn(2, stop_reason="max_tokens")), "cut (max_tokens)"),
     "cut by Google": (arm("B", turn(1), turn(2, stop_reason="SAFETY")), "cut (SAFETY)"),
+    "cut by OpenAI": (arm("B", turn(1), turn(2, stop_reason="length")), "cut (length)"),
+    "refused by the model": (arm("B", turn(1), turn(2, stop_reason="refusal")), "cut (refusal)"),
+    "without an answer": (
+        arm("B", turn(1, cost=0.001), turn(2, 1, 1, 0.0, 0.1, response_text=" \n")),
+        "Turn 2: the answer has no text",
+    ),
     "missing turn of an arm without a plan": (arm("B", turn(1), expected=0), "1 of 2 turns"),
 }
 
@@ -98,9 +104,15 @@ def test_a_broken_arm_never_wins(tmp_path, name, first):
     assert "nothing to compare" in lines
     assert any(line.startswith("B: ") and reason in line for line in lines)
     assert not any(" less (" in line or "fewer" in line for line in lines)
-    (row,) = [line for line in lines if line.startswith("Total cost")]
-    assert "%" not in row
+    for label in ("Total cost", "Total time", "Prompt ", "Output", "Cost", "Time"):
+        rows = [line for line in lines if line.startswith(label)]
+        assert rows and not any("%" in row for row in rows)
+        for row in rows:  # Each number of the broken arm has a mark.
+            number = row.split()[-2 if first else -1]
+            assert number == "n/a" or number.endswith("*")
+            assert row.count("*") == number.count("*")
     arms = {row["arm_name"]: row for row in saved["arms"]}
+    assert (arms["B"]["total_latency_s"] is None) == (name == "never ran")
     assert (arms["A"]["complete"], arms["A"]["problem"]) == (True, "")
     assert not arms["B"]["complete"] and reason in arms["B"]["problem"]
 
@@ -121,6 +133,7 @@ def test_the_report_says_when_an_arm_costs_more(tmp_path):
     saved, lines = outcome(tmp_path, arm("first", *WHOLE), dear)
     assert "dear: 500 more prompt tokens (25.0%)" in lines
     assert "dear: $0.0100 more (50.0%)" in lines
+    assert not any("dear:" in line and "output" in line for line in lines)
     assert saved["summary"]["best_cost_arm"] == "first"
     assert saved["summary"]["best_time_arm"] == "dear"
 
@@ -128,7 +141,7 @@ def test_the_report_says_when_an_arm_costs_more(tmp_path):
 def test_equal_arms_have_no_winner(tmp_path):
     saved, lines = outcome(tmp_path, arm("A", *WHOLE), arm("B", *WHOLE))
     assert (saved["summary"]["best_cost_arm"], saved["summary"]["best_cost"]) == ("", None)
-    assert "no difference" in lines
+    assert "B: the same tokens and cost" in lines
     assert any("ran one after the other" in line for line in lines)
 
 
@@ -153,7 +166,21 @@ def test_cache_reads_are_not_fewer_prompt_tokens(tmp_path):
     assert "Prompt tokens 20,000 20,000 0.0%" in lines
     assert "of these, cache reads 0 9,900" in lines
     assert "compression" not in " ".join(lines)
-    assert "no difference" in lines
+    assert "B: the same tokens and cost" in lines
+
+
+def test_a_difference_that_is_not_known_is_not_called_the_same(tmp_path):
+    long = [turn(n, output=1_000, cost=0.0, cost_known=False) for n in (1, 2)]
+    silent = [turn(n, 0, 0, 0.0, usage_known=False, cost_known=False) for n in (1, 2)]
+    free = [turn(n, cost=0.0) for n in (1, 2)]
+    _, lines = outcome(tmp_path, arm("A", *WHOLE), arm("long", *long), arm("silent", *silent))
+    assert "long: 1,800 more output tokens (900.0%)" in lines
+    assert "long: not known: cost" in lines
+    assert "silent: not known: prompt tokens, output tokens, cost" in lines
+    _, lines = outcome(tmp_path, arm("free", *free), arm("B", *WHOLE))
+    assert "B: $0.0200 more" in lines  # Nobody can say how many percent of nothing.
+    assert "Lowest cost: free" in lines
+    assert not any("the same" in line for line in lines)
 
 
 def test_unknown_numbers_are_not_zero(tmp_path):
@@ -277,12 +304,48 @@ def test_the_address_of_each_provider(ask, monkeypatch, provider, platform, base
     assert requests[0].headers[key] in ("test", "Bearer test")
 
 
-def test_the_proxy_does_not_get_a_request_for_an_unknown_provider(ask):
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "",
+        "http://127.0.0.1:28801",
+        "http://127.0.0.1:28801/",
+        "http://127.0.0.1:28801/v1",
+        "http://LOCALHOST:28801",
+        "http://localhost.:28801/xai",
+        "http://[::1]:28801",
+        "http://127.0.0.2:28801",
+        "https://127.0.0.1:28801",
+    ],
+)
+def test_the_proxy_does_not_get_a_request_for_an_unknown_provider(ask, monkeypatch, base_url):
     """It would go to OpenAI, with the key of the other provider."""
-    for _ in range(2):
-        result, requests = ask(openai_answer(), platform="proxy", provider="xai", model="grok-3")
-        assert "no own route for provider xai" in result.error
-        assert (requests, result.turns) == ([], [])
+    monkeypatch.delenv("TOKENPAK_PROXY_URL", raising=False)
+    result, requests = ask(
+        openai_answer(), platform="proxy", provider="xai", model="grok-3", base_url=base_url
+    )
+    assert "no route for provider xai. Use platform: api" in result.error
+    assert (requests, result.turns) == ([], [])
+
+
+@pytest.mark.parametrize("base_url", ["http://127.0.0.1:28802", "http://h.test:28801"])
+def test_another_gateway_can_have_any_provider(ask, monkeypatch, base_url):
+    monkeypatch.delenv("TOKENPAK_PROXY_URL", raising=False)
+    result, requests = ask(
+        openai_answer(), platform="proxy", provider="xai", model="grok-3", base_url=base_url
+    )
+    assert (result.error, len(requests)) == ("", 1)
+
+
+@pytest.mark.parametrize("provider", ANSWERS)
+@pytest.mark.parametrize("end", ["\n", "\r\n", "\r"])
+def test_a_line_separator_in_an_answer_is_no_line_end(ask, provider, end):
+    """JSON allows these characters, and the events of a stream end only with \\n or \\r."""
+    said = "a\u2028b\u2029c\x85d\x0be\x0cf"
+    answer = ANSWERS[provider]().replace("hello", said.replace("\x0b", "").replace("\x0c", ""))
+    result, _ = ask(answer.replace("\n", end), provider=provider, model=SONNET)
+    assert (result.error, result.turns[0].usage_known) == ("", True)
+    assert result.turns[0].response_text == "a\u2028b\u2029c\x85def"
 
 
 @pytest.mark.parametrize(
@@ -326,6 +389,26 @@ def test_the_lifetime_counts_for_prices_of_the_user_too(ask, tmp_path):
     written["cache_creation"] = {"ephemeral_1h_input_tokens": MILLION}
     result, _ = ask(anthropic_answer(**written), model="own")
     assert result.total_cost_usd == pytest.approx(3.0)
+
+
+@pytest.mark.parametrize("cached", ["null", "text", "-1", ".nan", "[1]"])
+def test_a_wrong_cache_price_of_the_user_counts_as_input(ask, tmp_path, cached):
+    (tmp_path / "providers.yaml").write_text(
+        f"providers:\n  anthropic:\n    models:\n      own: {{input: 1, output: 0, cached: {cached}}}\n"
+    )
+    result, _ = ask(anthropic_answer(cache_read_input_tokens=MILLION), model="own")
+    assert (result.error, result.total_cost_usd) == ("", pytest.approx(2.0))
+
+
+def test_a_long_prompt_has_its_own_price(ask):
+    """claude-haiku-5-5 costs more above 100,000 tokens, with the cached ones."""
+    rates = adapter._get_model_rates
+    short, long = (rates("anthropic", "claude-haiku-5-5", n) for n in (1_000, 200_000))
+    assert long["input"] > short["input"]
+    usage = {"input_tokens": 1_000, "cache_read_input_tokens": 199_000}
+    result, _ = ask(anthropic_answer(1_000, **usage), model="claude-haiku-5-5")
+    expected = 1_000 * long["input"] + 199_000 * long["cached"] + 1_000 * long["output"]
+    assert result.total_cost_usd == pytest.approx(expected / MILLION)
 
 
 def test_google_thoughts_are_paid_output(ask):
@@ -384,8 +467,20 @@ def test_an_error_in_the_stream_is_a_failure(ask, provider, error):
 
 
 def test_a_blocked_prompt_is_a_failure(ask):
-    answer = events({"promptFeedback": {"blockReason": "SAFETY"}})
+    answer = events({"promptFeedback": {"blockReason": "SAFETY"}}, {"usageMetadata": {}})
     assert "blocked the prompt: SAFETY" in ask(answer, provider="google")[0].error
+
+
+@pytest.mark.parametrize(
+    ("reason", "outcome"),
+    [("end_turn", "COMPLETE"), ("max_tokens", "NOT COMPLETE: Turn 1: the answer was cut")],
+)
+def test_the_log_says_the_same_as_the_report(ask, monkeypatch, tmp_path, reason, outcome):
+    path = tmp_path / "logs" / "arm.log"
+    real = adapter.run_arm
+    monkeypatch.setattr(adapter, "run_arm", lambda *args: real(*args, log_path=path))
+    ask(anthropic_answer(reason=reason))
+    assert f"\n  {outcome}" in path.read_text("utf-8")
 
 
 @pytest.mark.parametrize("provider", ANSWERS)
@@ -427,9 +522,12 @@ def program(monkeypatch):
         left = list(outputs)
 
         def run(command, **options):
-            calls.append((command, options["input"]))
+            assert not {"text", "encoding", "universal_newlines"} & set(options)
+            calls.append((command, options["input"].decode()))
             code, text = left.pop(0)
-            return SimpleNamespace(returncode=code, stdout=text, stderr="warning\nlast line")
+            return SimpleNamespace(
+                returncode=code, stdout=text.encode(), stderr=b"warning\r\nlast line"
+            )
 
         monkeypatch.setattr(adapter.subprocess, "run", run)
         monkeypatch.setattr(adapter.shutil, "which", lambda name: f"/bin/{name}")
@@ -549,6 +647,24 @@ def test_claude_errors(program, code, output, error):
     assert (len(result.turns), result.turns[0].cost_known) == (1, False)
 
 
+def test_the_output_of_claude_code_with_other_shapes(program):
+    """With ``verbose`` it is one list. A text can have any character."""
+    said = "a\u2028b\x85c"
+    result_line = claude_output(result=said).encode().decode("unicode_escape")
+    assert "\u2028" in result_line
+    others = json.dumps({"type": "system"}), json.dumps({"type": "assistant"})
+    for output in (
+        result_line,
+        f"note\r\n{result_line}\r\n",
+        f"[{others[0]},{others[1]},{result_line}]\n",
+        f"[{result_line},{others[1]}, 7, null]",
+        f"[not JSON\n{result_line}",
+    ):
+        program((0, output))
+        result = run_command("claude -p", "anthropic", SONNET, turns=1)
+        assert (result.error, result.turns[0].response_text) == ("", said)
+
+
 def test_a_command_without_counts_has_no_estimate(program):
     program((0, claude_output(usage=None)))
     result = run_command("claude -p", "anthropic", SONNET, turns=1)
@@ -560,6 +676,13 @@ def test_another_program_is_refused(program):
     calls = program()
     assert "not 'gemini -p'" in run_command("gemini -p", "google", "m").error
     assert calls == []
+
+
+def test_a_program_that_is_not_there(program, monkeypatch):
+    calls = program()
+    monkeypatch.setattr(adapter.shutil, "which", lambda _name: None)
+    result = run_command("claude -p", "anthropic", SONNET)
+    assert (result.error, result.turns, calls) == ("Command not found: claude", [], [])
 
 
 # ── The exit code ───────────────────────────────────────────────────────────
@@ -604,6 +727,43 @@ def test_the_exit_code_of_a_proof(prove, monkeypatch, capsys, tmp_path):
     assert "Lowest cost" in output.out and "the result is not saved" in output.err
 
 
+def test_no_request_if_there_will_be_nothing_to_compare(prove, monkeypatch, capsys, tmp_path):
+    """Arm A was paid, and then arm B could not run."""
+    path = tmp_path / "two.md"
+    text = path.read_text()
+    path.write_text(text.replace("name: B, platform: api", "name: B, platform: x"))
+    asked = []
+    assert prove(*asked) == 1  # An answer would be missing here.
+    output = capsys.readouterr()
+    assert "No request was sent" in output.err and "B: Unknown platform: x" in output.err
+    assert "Value Proof" not in output.out and not (tmp_path / "prove" / "results").exists()
+
+    # Two of three arms can run, so there is a comparison. The third one has no log.
+    path.write_text(
+        text.replace("---\n##", "  - {name: C, platform: x, provider: anthropic}\n---\n##")
+    )
+    assert prove(turn(1), turn(1, 900)) == 1
+    output = capsys.readouterr()
+    assert "C: Unknown platform: x" in output.out and "B: 100 fewer prompt tokens" in output.out
+    assert "_arm_2.log" in output.err and "_arm_3.log" not in output.err
+
+    monkeypatch.delenv("XAI_API_KEY")
+    with pytest.raises(adapter.CannotRun, match="C: No API key found for xai"):
+        adapter.check_arms([adapter.ArmConfig("C", "api", "xai", "grok-3")])
+
+
+def test_show_of_an_unknown_proof(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["tokenpak", "prove", "show", "prf_0"])
+    with pytest.raises(SystemExit) as stop:
+        _cli_core.main()
+    assert stop.value.code == 1 and "'prf_0' not found" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("item", scenario.list_scenarios(), ids=lambda item: item["id"])
+def test_the_built_in_scenarios_leave_room_for_whole_answers(item):
+    assert scenario.resolve_scenario(item["id"]).max_tokens >= 8192
+
+
 def test_the_result_of_the_interactive_test(monkeypatch, capsys):
     cfg = [adapter.ArmConfig("A", "api", "anthropic", SONNET) for _ in range(2)]
     monkeypatch.setattr(interactive_test, "_map_platform_to_adapter", lambda *_args: cfg)
@@ -624,3 +784,25 @@ def test_the_result_of_the_interactive_test(monkeypatch, capsys):
     )
     assert run(turn(1), turn(1)) is False
     assert "not saved: full" in capsys.readouterr().err
+    cfg[1].platform = "x"
+    assert run() is False
+    assert "A: Unknown platform: x" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_the_exit_code_of_the_interactive_test(monkeypatch, whole):
+    picks = iter(["api", "claude-sonnet-4-6", "coding", "start"])
+    monkeypatch.setattr(interactive_test, "_pick", lambda *_args: next(picks))
+    monkeypatch.setattr(interactive_test, "_detect_platforms", lambda: [("api", "API")])
+    monkeypatch.setattr(interactive_test, "_detect_providers", lambda: [("anthropic", "A")])
+    monkeypatch.setattr(interactive_test, "_detect_proxy_running", lambda: False)
+    monkeypatch.setattr(interactive_test, "_count_active_sessions", dict)
+    asked = []
+    monkeypatch.setattr(interactive_test, "run_test", lambda *a: asked.append(a) or whole)
+    if whole:
+        interactive_test.run()
+    else:
+        with pytest.raises(SystemExit) as stop:
+            interactive_test.run()
+        assert stop.value.code == 1
+    assert asked == [("api", "anthropic", "claude-sonnet-4-6", "coding")]

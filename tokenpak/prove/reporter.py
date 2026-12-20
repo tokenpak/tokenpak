@@ -100,7 +100,7 @@ def format_matrix_report(
             turns: Sequence[_Turn | None] = tuple(turn_data),
         ) -> str:
             values = [value(a, t) if t and not t.error else None for a, t in zip(arms, turns)]
-            return _metric_row(f"  {label}", values, delta and len(arms) > 1, label_w, w, fmt)
+            return _metric_row(f"  {label}", values, compared and delta, label_w, w, fmt, problems)
 
         lines.append(turn_row("Prompt", _compare.turn_prompt, "int"))
         if any(t and t.cache_read_tokens for t in turn_data):
@@ -120,7 +120,7 @@ def format_matrix_report(
 
     # ── What the numbers say ────────────────────────────────
     if any(problems):
-        lines += ["", "  Not compared (* = only the turns that ran):"]
+        lines += ["", "  Not complete, so not compared (*):"]
         lines += [f"    {a.arm_name}: {p}" for a, p in zip(arms, problems) if p]
     if len(arms) > 1:
         lines += ["", "  Compared with the first arm:"]
@@ -151,24 +151,30 @@ _TIME_DIGITS = 2
 
 def _differences(arms: list[ArmResult], problems: list[str]) -> list[str]:
     """How the other complete arms differ from the first one."""
-    first, lines = arms[0], []
-    if not problems[0]:
-        for arm, reason in zip(arms[1:], problems[1:]):
-            if reason:
-                continue
-            base, prompt = _compare.total_prompt(first), _compare.total_prompt(arm)
-            if base and prompt is not None and prompt != base:
-                share = f"{abs(prompt - base) / base * 100:.1f}%"
-                word = "fewer" if prompt < base else "more"
-                lines.append(
-                    f"    {arm.arm_name}: {abs(prompt - base):,} {word} prompt tokens ({share})"
-                )
-            paid, cost = _compare.total_cost(first), _compare.total_cost(arm)
-            if paid and cost is not None and round(cost - paid, _COST_DIGITS):
-                share = f"{abs(cost - paid) / paid * 100:.1f}%"
-                word = "less" if cost < paid else "more"
-                lines.append(f"    {arm.arm_name}: ${abs(cost - paid):.4f} {word} ({share})")
-    return lines or ["    nothing to compare" if any(problems) else "    no difference"]
+    lines: list[str] = []
+    for arm, reason in zip(arms[1:], problems[1:]):
+        if reason or problems[0]:
+            continue
+        said: list[str] = []
+        unknown: list[str] = []
+        for name, total in (
+            ("prompt tokens", _compare.total_prompt),
+            ("output tokens", _compare.total_output),
+            ("cost", _compare.total_cost),
+        ):
+            base, value = total(arms[0]), total(arm)
+            if base is None or value is None:
+                unknown.append(name)
+            elif change := round(value - base, _COST_DIGITS):
+                amount, less, more = f"{abs(change):,} ", "fewer ", "more "
+                if name == "cost":
+                    amount, less, more, name = f"${abs(change):.4f} ", "less", "more", ""
+                share = f" ({abs(change) / base * 100:.1f}%)" if base else ""
+                said.append(f"{amount}{less if change < 0 else more}{name}{share}")
+        if unknown:
+            said.append(f"not known: {', '.join(unknown)}")
+        lines += [f"    {arm.arm_name}: {text}" for text in said or ["the same tokens and cost"]]
+    return lines or ["    nothing to compare"]
 
 
 # ── Legacy 2-arm wrapper (backwards compat) ─────────────────────────
@@ -245,7 +251,7 @@ def _arm_to_dict(arm: ArmResult, problem: str) -> dict[str, object]:
         "total_output_tokens": _compare.total_output(arm),
         "total_cache_read_tokens": arm.total_cache_read_tokens if known else None,
         "total_cost_usd": _rounded(_compare.total_cost(arm), _COST_DIGITS),
-        "total_latency_s": round(arm.total_latency_s, _TIME_DIGITS),
+        "total_latency_s": _rounded(_compare.total_time(arm), _TIME_DIGITS),
         "error": arm.error,
         "turns": [_turn_to_dict(arm, turn) for turn in arm.turns],
     }

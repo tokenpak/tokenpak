@@ -2809,6 +2809,9 @@ def cmd_preview(args: CommandArgs) -> int | None:
         print(f"  Input:          {inp:,} tokens")
         print(_display_text(f"  → Compressed:   {out:,} tokens"))
         print(f"  Savings:        {saved:,} tokens ({ratio * 100:.1f}% reduction)")
+        chars = sum(block.raw_chars for block in result.blocks)
+        if chars - 4 * inp > max(100, chars // 20):  # Less comes from rounding.
+            print(f"  Not counted:    tool calls and results (~{chars - 4 * inp:,} characters)")
         if not result.applied:
             print(_display_text("  Applied:        no — the original is retained unchanged."))
             if prov and prov.input_kind == "single_turn":
@@ -3531,6 +3534,7 @@ def cmd_prove(args: CommandArgs) -> None:
 
     if action == "run":
         from .prove._comparison import problems
+        from .prove.adapter import CannotRun
         from .prove.runner import run_proof
         from .prove.scenario import resolve_scenario
 
@@ -3551,6 +3555,9 @@ def cmd_prove(args: CommandArgs) -> None:
         no_live = getattr(args, "no_live", False)
         try:
             results, _ = run_proof(scenario, live=not no_live)
+        except CannotRun as exc:
+            print(f"tokenpak prove: {exc}", file=sys.stderr)
+            sys.exit(1)
         except OSError as exc:
             print(f"tokenpak prove: the result is not saved: {exc}", file=sys.stderr)
             sys.exit(1)

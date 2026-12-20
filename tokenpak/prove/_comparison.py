@@ -69,6 +69,8 @@ def problem(arm: ArmResult, turns: int = 0) -> str:
             return f"Turn {turn.turn_number}: {turn.error}"
         if turn.stop_reason.lower() not in _COMPLETE:
             return f"Turn {turn.turn_number}: the answer was cut ({turn.stop_reason})"
+        if not turn.response_text.strip():
+            return f"Turn {turn.turn_number}: the answer has no text"
     expected = arm.expected_turns or turns
     if not arm.turns or len(arm.turns) < expected:
         return f"{len(arm.turns)} of {expected} turns ran"

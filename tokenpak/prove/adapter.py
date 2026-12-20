@@ -61,13 +61,14 @@ __all__ = (
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol, TextIO, TypedDict, cast
 from urllib.parse import quote, urlsplit
@@ -82,7 +83,7 @@ from tokenpak.core._usage_facts import measurement as _measurement
 from tokenpak.models import ModelInfo
 from tokenpak.models import get_registry as _get_registry
 from tokenpak.models._cache_pricing import RequestRates, model_rates
-from tokenpak.prove._comparison import turn_summary
+from tokenpak.prove._comparison import problem, turn_summary
 from tokenpak.prove.scenario import read_text
 
 # ── Data classes ────────────────────────────────────────────────────────
@@ -296,10 +297,12 @@ def _listed_rates(provider: str, name: str) -> _Rates | None:
     row: object = _get_provider(provider).get("models", {}).get(name)
     if not isinstance(row, dict):
         return None
-    prices = [_measurement(row.get(key)) for key in ("input", "output")]
-    if None in prices:
+    prices = {key: _measurement(row.get(key)) for key in ("input", "output", "cached")}
+    if prices["input"] is None or prices["output"] is None:
         return None
-    return cast(_Rates, {"cached": row["input"], **row})
+    if prices["cached"] is None:
+        prices["cached"] = prices["input"]
+    return cast(_Rates, prices)
 
 
 def _price_source(provider: str, model: str) -> tuple[ModelInfo | None, _Rates | None]:
@@ -545,21 +548,35 @@ def _stream_turn(
 def _read_stream(
     answer: _Answer, resp: httpx.Response, read_event: Callable[[_Answer, _Event], None]
 ) -> None:
-    for line in resp.iter_lines():
-        if not line.startswith("data:"):
+    for line in _lines(resp):
+        if not line.startswith(b"data:"):
             continue
         data = line[5:].strip()
-        if data == "[DONE]":
+        if data == b"[DONE]":
             answer.ended = True
             return
         try:
             event = json.loads(data)
-        except json.JSONDecodeError:
+        except ValueError:
             continue
         answer.error = _error_text(_part(event))
+        if not answer.error:
+            read_event(answer, _part(event))
         if answer.error:
             return
-        read_event(answer, _part(event))
+
+
+def _lines(resp: httpx.Response) -> Iterator[bytes]:
+    """The lines of a stream. ``iter_lines`` would also cut a JSON string at U+2028."""
+    rest = b""
+    for data in resp.iter_bytes():
+        first, *others = re.split(rb"[\r\n]", data)
+        rest += first
+        if others:
+            yield rest
+            yield from others[:-1]
+            rest = others[-1]
+    yield rest
 
 
 def _v1_url(base_url: str, path: str) -> str:
@@ -767,10 +784,9 @@ def _execute_turn_api(
     api_key = _resolve_api_key(cfg.provider, cfg.api_key_env)
     if not api_key:
         return TurnResult(error=f"No API key found for {cfg.provider}")
-    run_fn = _FORMAT_DISPATCH.get(cfg.format)
-    if not run_fn:
-        return TurnResult(error=f"Unknown format: {cfg.format}")
-    return run_fn(client, cfg.base_url, api_key, cfg.model, system, messages, max_tokens, log_file)
+    return _FORMAT_DISPATCH[cfg.format](
+        client, cfg.base_url, api_key, cfg.model, system, messages, max_tokens, log_file
+    )
 
 
 def _execute_turn_proxy(
@@ -787,10 +803,9 @@ def _execute_turn_proxy(
     proxy can use the credentials that it is configured with.
     """
     api_key = os.environ.get(cfg.api_key_env, "")
-    run_fn = _FORMAT_DISPATCH.get(cfg.format)
-    if not run_fn:
-        return TurnResult(error=f"Unknown format: {cfg.format}")
-    return run_fn(client, cfg.base_url, api_key, cfg.model, system, messages, max_tokens, log_file)
+    return _FORMAT_DISPATCH[cfg.format](
+        client, cfg.base_url, api_key, cfg.model, system, messages, max_tokens, log_file
+    )
 
 
 def _execute_turn_cli(
@@ -808,29 +823,24 @@ def _execute_turn_cli(
     The counts come from the JSON output of the program, never from the length of a text.
     """
     words = cfg.cli_command.split()
-    if not words:
-        return TurnResult(error=f"No cli_command configured for provider {cfg.provider}")
-    names = [Path(word).stem.lower() for word in words]
-    if any("claude" in name for name in names):
+    if _program(words) == "claude":
         command, read_output = _claude_command(cfg, words, len(messages) > 1), _read_claude
-    elif any("codex" in name for name in names):
-        command, read_output = _codex_command(cfg, words), _read_codex
     else:
-        return TurnResult(error=f"prove can run claude and codex, not {cfg.cli_command!r}")
+        command, read_output = _codex_command(cfg, words), _read_codex
 
     answer, t0 = _Answer(log_file), time.perf_counter()
     try:
         proc = subprocess.run(
             [shutil.which(command[0]) or command[0], *command[1:]],
-            input=messages[-1]["content"] if messages else "",
+            # Bytes, because Windows changes the line ends of a text.
+            input=messages[-1]["content"].encode(errors="replace") if messages else b"",
             capture_output=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=300,
         )
-        read_output(cfg, answer, proc.stdout)
+        read_output(cfg, answer, proc.stdout.decode(errors="replace"))
         if proc.returncode and not answer.error:
-            answer.error = proc.stderr.strip()[-300:] or f"Exit code {proc.returncode}"
+            said = proc.stderr.decode(errors="replace").strip().replace("\r\n", "\n")
+            answer.error = said[-300:] or f"Exit code {proc.returncode}"
     except subprocess.TimeoutExpired:
         answer.error = "CLI command timed out (300s)"
     except FileNotFoundError:
@@ -840,15 +850,25 @@ def _execute_turn_cli(
     return answer.turn(time.perf_counter() - t0)
 
 
+def _program(words: list[str]) -> str:
+    """Which program a command starts, or nothing for another one."""
+    names = [Path(word).stem.lower() for word in words]
+    return next((name for name in ("claude", "codex") if any(name in n for n in names)), "")
+
+
 def _json_lines(output: str) -> list[_Event]:
-    """The JSON objects of an output that can have other lines too."""
-    events = []
-    for line in output.splitlines():
-        if line.startswith("{"):
+    """The JSON objects of an output that can have other lines too.
+
+    With its setting ``verbose``, Claude Code puts all objects into one list.
+    """
+    events: list[_Event] = []
+    for line in output.split("\n"):  # splitlines() would also cut a text at U+2028.
+        if line.startswith(("{", "[")):
             try:
-                events.append(_part(json.loads(line)))
-            except json.JSONDecodeError:
-                pass
+                value = json.loads(line)
+            except ValueError:
+                continue
+            events += map(_part, value if isinstance(value, list) else [value])
     return events
 
 
@@ -931,6 +951,73 @@ _PLATFORM_DISPATCH: dict[str, _TurnExecutor] = {
 
 
 # ═══════════════════════════════════════════════════════════════════════
+# Checks before the first request
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class CannotRun(ValueError):
+    """Too few arms can run. No request was sent."""
+
+
+def arm_problem(cfg: ArmConfig) -> str:
+    """Why this arm cannot run, as far as that is known without a request."""
+    cfg = replace(cfg).resolve()
+    if cfg.platform not in _PLATFORM_DISPATCH:
+        return f"Unknown platform: {cfg.platform}"
+    if cfg.platform == "cli":
+        words = cfg.cli_command.split()
+        if not words:
+            return f"No cli_command configured for provider {cfg.provider}"
+        if not _program(words):
+            return f"prove can run claude and codex, not {cfg.cli_command!r}"
+        return "" if shutil.which(words[0]) else f"Command not found: {words[0]}"
+    if cfg.format not in _FORMAT_DISPATCH:
+        return f"Unknown format: {cfg.format}"
+    if (
+        cfg.platform == "proxy"
+        and cfg.provider not in _PROXY_PROVIDERS
+        and _place(cfg.base_url) == _place(proxy_base_url())
+    ):
+        # The request, and its key, would go to the provider of the same format.
+        return (
+            f"The TokenPak proxy has no route for provider {cfg.provider}. "
+            "Use platform: api for this arm."
+        )
+    return ""
+
+
+def _missing_key(cfg: ArmConfig) -> str:
+    cfg = replace(cfg).resolve()
+    if cfg.platform != "api" or _resolve_api_key(cfg.provider, cfg.api_key_env):
+        return ""
+    return f"No API key found for {cfg.provider}"
+
+
+def _place(url: str) -> tuple[str, int | None]:
+    """The computer and the port of an address. All names of this computer are the same."""
+    try:
+        parts = urlsplit(url)
+        host, port = (parts.hostname or "").rstrip("."), parts.port
+    except ValueError:  # No address. The request will say so.
+        return url, None
+    if host in ("localhost", "::1", "0.0.0.0", "::") or host.startswith("127."):
+        host = "localhost"
+    return host, port or {"http": 80, "https": 443}.get(parts.scheme)
+
+
+def check_arms(arms: Sequence[ArmConfig]) -> None:
+    """Stop before the first paid request, if there will be nothing to compare.
+
+    Raises:
+        CannotRun: fewer than two arms can run, or the only one cannot.
+    """
+    found = [(cfg.name, arm_problem(cfg) or _missing_key(cfg)) for cfg in arms]
+    broken = [f"\n    {name}: {reason}" for name, reason in found if reason]
+    if broken and len(arms) - len(broken) < min(2, len(arms)):
+        raise CannotRun("No request was sent. These arms cannot run:" + "".join(broken))
+
+
+# ═══════════════════════════════════════════════════════════════════════
 # Public API — execute a full arm
 # ═══════════════════════════════════════════════════════════════════════
 
@@ -956,7 +1043,6 @@ def run_arm(
     Returns:
         ArmResult with per-turn and aggregate metrics.
     """
-    own_address = cfg.base_url not in ("", proxy_base_url())
     cfg = cfg.resolve()
     cfg._session_id, cfg._counted = "", {}
     if cfg.platform == "cli" and "claude" in cfg.cli_command:
@@ -972,18 +1058,10 @@ def run_arm(
         expected_turns=len(turns),
     )
 
-    if cfg.platform == "proxy" and not own_address and cfg.provider not in _PROXY_PROVIDERS:
-        # It would send the request, and its key, to the provider of the same format.
-        result.error = (
-            f"The proxy has no own route for provider {cfg.provider}. "
-            "Set base_url of this arm to a route of your proxy for it."
-        )
+    result.error = arm_problem(cfg)
+    if result.error:
         return result
-
-    executor = _PLATFORM_DISPATCH.get(cfg.platform)
-    if not executor:
-        result.error = f"Unknown platform: {cfg.platform}"
-        return result
+    executor = _PLATFORM_DISPATCH[cfg.platform]
 
     log_file = None
     if log_path:
@@ -1041,7 +1119,8 @@ def run_arm(
 
     finally:
         if log_file:
-            outcome = f"FAILED: {result.error}" if result.error else "COMPLETE"
+            reason = problem(result)
+            outcome = f"NOT COMPLETE: {reason}" if reason else "COMPLETE"
             log_file.write(f"\n{'=' * 60}\n  {outcome}\n{'=' * 60}\n")
             log_file.flush()
             log_file.close()

@@ -25,6 +25,7 @@ from tokenpak import _paths
 
 from ._comparison import turn_summary as _turn_summary
 from .adapter import ArmConfig, ArmResult, TurnResult
+from .adapter import check_arms as _check_arms
 from .adapter import run_arm as adapter_run_arm
 from .display import LiveDisplay
 from .reporter import format_matrix_report, save_result
@@ -79,11 +80,13 @@ def run_proof(
         (list_of_arm_results, proof_id)
 
     Raises:
+        CannotRun: there would be nothing to compare. No request was sent.
         OSError: the result could not be saved. The report is already printed.
     """
     proof_id = f"prf_{hashlib.sha1(f'{scenario.name}{time.time()}'.encode()).hexdigest()[:8]}"
 
     arms = _build_arms(scenario)
+    _check_arms(arms)
     n_arms = len(arms)
     n_turns = len(scenario.turns)
 
@@ -149,10 +152,11 @@ def run_proof(
     report = format_matrix_report(results, scenario.name, proof_id)
     print(report, file=sys.stdout)
 
-    log_files = [log_dir / f"{proof_id}_arm_{i + 1}.log" for i in range(n_arms)]
-    print(f"  Logs:  {log_files[0]}", file=sys.stderr)
-    for lf in log_files[1:]:
-        print(f"         {lf}", file=sys.stderr)
+    label = "Logs:"
+    for log_path in (log_dir / f"{proof_id}_arm_{i + 1}.log" for i in range(n_arms)):
+        if log_path.exists():  # An arm that cannot run has none.
+            print(f"  {label:<6} {log_path}", file=sys.stderr)
+            label = ""
 
     if display:
         print(

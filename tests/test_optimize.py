@@ -69,6 +69,7 @@ def ledger(tmp_path, monkeypatch):
 NOTHING = {
     "current_model": None,
     "requests": None,
+    "count_sources": None,
     "cost_per_request": None,
     "avg_input_tokens": None,
     "avg_cache_read_tokens": None,
@@ -117,7 +118,7 @@ def test_the_share_that_compression_removed(capsys, raw, saved, share):
     expected = (
         "not available (no proxy, or no request yet)"
         if share is None
-        else f"{saved:,} of {raw:,} input tokens ({share}%)"
+        else f"{saved:,} of {raw:,} input tokens ({share}%, estimated from the text)"
     )
     assert f"Removed by compression: {expected}" in lines
 
@@ -153,6 +154,7 @@ def test_the_most_used_model_and_the_same_tokens_with_a_cheaper_one(capsys, ledg
     assert model == {
         "current_model": "claude-opus-4-6",
         "requests": 4,
+        "count_sources": {"provider": 0, "estimate": 4, "unknown": 0},
         "cost_per_request": pytest.approx(per_request),
         "avg_input_tokens": tokens[0],
         "avg_cache_read_tokens": tokens[1],
@@ -172,6 +174,58 @@ def test_the_most_used_model_and_the_same_tokens_with_a_cheaper_one(capsys, ledg
     assert any(line.startswith(f"The same tokens with: {cheaper}: $") for line in lines)
     assert any("Nobody measured the quality" in line for line in lines)
     assert "Average cache read: 75,000 tokens" in review(capsys, verbose=True)
+
+
+def test_an_unknown_count_is_not_zero(capsys, ledger):
+    ledger("claude-opus-4-6", 1_000, 500)
+    ledger("claude-opus-4-6", 1_000, None, count=2)
+    ledger("claude-opus-4-6", None, 9)
+    ledger("claude-opus-4-6", "many", 9)
+    model = review(capsys, as_json=True)["model"]
+    assert model["count_sources"] == {"provider": 0, "estimate": 1, "unknown": 4}
+    assert (model["requests"], model["avg_output_tokens"]) == (5, 500)
+    assert model["cost_per_request"] == pytest.approx((1_000 * 5 + 500 * 25) / MILLION)
+    lines = review(capsys)
+    assert "Answered requests: 5" in lines
+    assert "Their token counts: 1 estimated, 4 unknown" in lines
+
+
+def test_a_ledger_without_any_count(capsys, ledger):
+    ledger("claude-opus-4-6", None, None, None, None)
+    model = review(capsys, as_json=True)["model"]
+    assert (model["requests"], model["cost_per_request"], model["avg_input_tokens"]) == (
+        1,
+        None,
+        None,
+    )
+    lines = review(capsys, verbose=True)
+    assert "Average cost: not available (no counts)" in lines
+    assert "Average output: not available" in lines
+
+
+def test_the_counts_of_the_provider_have_their_name(tmp_path, monkeypatch, capsys):
+    """The table of the current version, and a row without an answer of the provider."""
+    path = tmp_path / "own.db"
+    monkeypatch.setenv("TOKENPAK_DB", str(path))
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE requests (timestamp TEXT, model TEXT, status_code INTEGER,"
+            " input_tokens INTEGER, output_tokens INTEGER, provider_input_tokens INTEGER,"
+            " provider_output_tokens INTEGER, provider_cache_read_tokens INTEGER,"
+            " provider_cache_creation_tokens INTEGER, provider_usage_source TEXT,"
+            " provider_usage_provider TEXT)"
+        )
+        now = datetime.now().isoformat()
+        counted = (40, 500, 1_000, 500, 9_000, 0, "provider_usage_object", "anthropic")
+        guessed = (40, 75, None, None, None, None, None, None)
+        conn.executemany(
+            "INSERT INTO requests VALUES (?, 'claude-opus-4-6', 200, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [(now, *counted), (now, *guessed)],
+        )
+    model = review(capsys, as_json=True)["model"]
+    assert model["count_sources"] == {"provider": 1, "estimate": 1, "unknown": 0}
+    assert (model["avg_input_tokens"], model["avg_cache_read_tokens"]) == (520, 9_000)
+    assert "Their token counts: 1 from the provider, 1 estimated" in review(capsys)
 
 
 def test_equal_requests_and_old_ones_are_not_a_problem_to_repair(capsys, ledger):
