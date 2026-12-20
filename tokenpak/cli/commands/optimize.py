@@ -286,7 +286,7 @@ def _render_text(compression: Dict[str, Any], model: Dict[str, Any], verbose: bo
         _token_line("Average output", model["avg_output_tokens"])
     other = model["best_alternative"]
     if other is None:
-        _line("Cheaper model", "none found for these tokens")
+        _line("Cheaper model", unknown if cost is None else "none found for these tokens")
     else:
         _line(
             "The same tokens with",

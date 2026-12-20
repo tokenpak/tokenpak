@@ -605,7 +605,12 @@ def _map_platform_to_adapter(platform: str, provider: str, model: str) -> list[A
       - codex: `codex exec` vs `tokenpak codex exec`
       - api/proxy: direct HTTP vs proxy HTTP (raw API key route)
     """
-    from tokenpak.prove.adapter import ArmConfig, _get_provider, _resolve_api_key
+    from tokenpak.prove.adapter import (
+        _PROXY_PROVIDERS,
+        ArmConfig,
+        _get_provider,
+        _resolve_api_key,
+    )
 
     proxy_available = _detect_proxy_running()
 
@@ -668,7 +673,8 @@ def _map_platform_to_adapter(platform: str, provider: str, model: str) -> list[A
                     base_url=reg.get("base_url", ""),
                 )
             )
-        if proxy_available:
+        # For another provider, the proxy has no route and the direct arm runs alone.
+        if proxy_available and provider in _PROXY_PROVIDERS:
             arms.append(
                 ArmConfig(
                     name="w/ TokenPak",

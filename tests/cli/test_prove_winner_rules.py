@@ -3,6 +3,7 @@
 
 import json
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -255,7 +256,9 @@ def ask(monkeypatch):
             if isinstance(answer, Exception):
                 raise answer
             status, text = answer if isinstance(answer, tuple) else (200, answer)
-            return httpx.Response(status, text=text)
+            return httpx.Response(
+                status, content=text.encode() if hasattr(text, "encode") else text
+            )
 
         client = Client(transport=httpx.MockTransport(provide))
         monkeypatch.setattr(adapter.httpx, "Client", lambda **_options: client)
@@ -304,28 +307,36 @@ def test_the_address_of_each_provider(ask, monkeypatch, provider, platform, base
     assert requests[0].headers[key] in ("test", "Bearer test")
 
 
+@pytest.mark.parametrize("platform", ["proxy", "api"])
 @pytest.mark.parametrize(
     "base_url",
     [
-        "",
         "http://127.0.0.1:28801",
         "http://127.0.0.1:28801/",
         "http://127.0.0.1:28801/v1",
         "http://LOCALHOST:28801",
         "http://localhost.:28801/xai",
+        "http://tokenpak.localhost:28801",
         "http://[::1]:28801",
         "http://127.0.0.2:28801",
         "https://127.0.0.1:28801",
     ],
 )
-def test_the_proxy_does_not_get_a_request_for_an_unknown_provider(ask, monkeypatch, base_url):
+def test_the_proxy_gets_no_request_for_an_unknown_provider(ask, monkeypatch, platform, base_url):
     """It would go to OpenAI, with the key of the other provider."""
     monkeypatch.delenv("TOKENPAK_PROXY_URL", raising=False)
-    result, requests = ask(
-        openai_answer(), platform="proxy", provider="xai", model="grok-3", base_url=base_url
-    )
-    assert "no route for provider xai. Use platform: api" in result.error
+    arm = {"platform": platform, "provider": "xai", "model": "grok-3"}
+    result, requests = ask(openai_answer(), **arm, base_url=base_url)
+    assert "no route for provider xai. Use platform: api without" in result.error
     assert (requests, result.turns) == ([], [])
+
+
+def test_without_an_address_only_the_proxy_arm_goes_to_the_proxy(ask, monkeypatch):
+    monkeypatch.delenv("TOKENPAK_PROXY_URL", raising=False)
+    arm = {"provider": "xai", "model": "grok-3"}
+    assert "no route" in ask(openai_answer(), **arm, platform="proxy")[0].error
+    result, requests = ask(openai_answer(), **arm, platform="api")
+    assert (result.error, requests[0].url.host) == ("", "api.x.ai")
 
 
 @pytest.mark.parametrize("base_url", ["http://127.0.0.1:28802", "http://h.test:28801"])
@@ -346,6 +357,17 @@ def test_a_line_separator_in_an_answer_is_no_line_end(ask, provider, end):
     result, _ = ask(answer.replace("\n", end), provider=provider, model=SONNET)
     assert (result.error, result.turns[0].usage_known) == ("", True)
     assert result.turns[0].response_text == "a\u2028b\u2029c\x85def"
+
+
+@pytest.mark.parametrize("provider", ANSWERS)
+@pytest.mark.parametrize("size", [1, 7, 64, 100_000])
+def test_the_network_can_cut_an_answer_anywhere(ask, provider, size):
+    data = ANSWERS[provider]().replace("hello", "h\u00e9llo ?").encode()
+    data = data.replace(b"?", b"\xff")  # Not UTF-8.
+    pieces = [data[start : start + size] for start in range(0, len(data), size)]
+    result, _ = ask(iter(pieces), provider=provider)
+    assert (result.error, result.turns[0].usage_known) == ("", True)
+    assert result.turns[0].response_text == "h\u00e9llo \ufffd"
 
 
 @pytest.mark.parametrize(
@@ -678,6 +700,25 @@ def test_another_program_is_refused(program):
     assert calls == []
 
 
+@pytest.mark.parametrize("command", ["/a dir with space/claude -p", "claude -p"])
+def test_the_path_of_a_program_can_have_spaces(program, monkeypatch, command):
+    path = command.removesuffix(" -p")
+    calls = program((0, claude_output()))
+    monkeypatch.setattr(adapter.shutil, "which", lambda name: name if name == path else None)
+    assert run_command(command, "anthropic", SONNET, turns=1).error == ""
+    assert calls[0][0][:2] == [path, "-p"]
+
+
+def test_the_line_ends_of_a_prompt_stay(program, monkeypatch):
+    program()
+    sent = []
+    monkeypatch.setattr(adapter.subprocess, "run", lambda _c, **options: sent.append(options))
+    cfg = adapter.ArmConfig("cli", "cli", "anthropic", SONNET, cli_command="claude -p")
+    prompt = SimpleNamespace(number=1, label="l", prompt="one\r\ntwo\nthree")
+    adapter.run_arm(cfg, [prompt], "", 100)
+    assert sent[0]["input"] == b"one\r\ntwo\nthree" and "text" not in sent[0]
+
+
 def test_a_program_that_is_not_there(program, monkeypatch):
     calls = program()
     monkeypatch.setattr(adapter.shutil, "which", lambda _name: None)
@@ -778,6 +819,10 @@ def test_the_result_of_the_interactive_test(monkeypatch, capsys):
         return interactive_test.run_test("api", "anthropic", SONNET, "t")
 
     assert run(turn(1), turn(1)) is True
+    logs = [
+        line.split("]: ")[1] for line in capsys.readouterr().out.splitlines() if "Log [" in line
+    ]
+    assert len(logs) == 2 and all(Path(log).is_file() for log in logs)
     assert run(turn(1), adapter.TurnResult(error="HTTP 402: limit")) is False
     monkeypatch.setattr(
         "tokenpak.prove.reporter.save_result", lambda *_a: (_ for _ in ()).throw(OSError("full"))
@@ -787,6 +832,28 @@ def test_the_result_of_the_interactive_test(monkeypatch, capsys):
     cfg[1].platform = "x"
     assert run() is False
     assert "A: Unknown platform: x" in capsys.readouterr().err
+
+
+def test_the_interactive_test_names_only_logs_that_exist(monkeypatch, capsys):
+    arms = [adapter.ArmConfig(name, "api", "anthropic", SONNET) for name in "ABC"]
+    arms[2].platform = "x"
+    monkeypatch.setattr(interactive_test, "_map_platform_to_adapter", lambda *_args: arms)
+    monkeypatch.setattr("tokenpak.prove.display.LiveDisplay.start", lambda self: "")
+    monkeypatch.setattr(interactive_test.time, "sleep", lambda _seconds: None)
+    monkeypatch.setitem(adapter._PLATFORM_DISPATCH, "api", lambda *_args: turn(1))
+    assert interactive_test.run_test("api", "anthropic", SONNET, "coding") is False
+    output = capsys.readouterr().out
+    assert "Log [A]" in output and "Log [B]" in output and "Log [C]" not in output
+
+
+@pytest.mark.parametrize(
+    "provider,arms", [("xai", ["Direct"]), ("openai", ["Direct", "w/ TokenPak"])]
+)
+def test_the_interactive_test_uses_the_proxy_only_for_its_providers(monkeypatch, provider, arms):
+    monkeypatch.setattr(interactive_test, "_detect_proxy_running", lambda: True)
+    found = interactive_test._map_platform_to_adapter("api", provider, "m")
+    assert [arm.name for arm in found] == arms
+    adapter.check_arms(found)
 
 
 @pytest.mark.parametrize("whole", [True, False])
