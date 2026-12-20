@@ -89,9 +89,9 @@ def _stub_side_effects(monkeypatch):
     """Stub the codex teardown + pip so tests never touch the real system."""
     monkeypatch.setattr(U, "_teardown_codex", lambda: (U._OUTCOME_NOOP, "codex absent"))
 
-    # _run_pip_uninstall is only reached with --yes --hard; default to a no-op
+    # _remove_package is only reached with --yes --hard; default to a no-op
     # that records a benign line.
-    def _fake_pip(receipt):
+    def _fake_pip(receipt, package):
         receipt.lines.append(
             {
                 "phase": "package",
@@ -101,7 +101,9 @@ def _stub_side_effects(monkeypatch):
             }
         )
 
-    monkeypatch.setattr(U, "_run_pip_uninstall", _fake_pip)
+    monkeypatch.setattr(U, "_remove_package", _fake_pip)
+    command = U._installation.PackageCommand("pip", ("pip", "uninstall", "tokenpak"))
+    monkeypatch.setattr(U._installation, "removal_command", lambda: command)
 
 
 # ---------------------------------------------------------------------------

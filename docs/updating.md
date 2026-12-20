@@ -27,8 +27,20 @@ successful command shows:
     Choose [u/S]:
 ```
 
-- **Update** runs the existing safe `tokenpak update` flow. Pip installs are
-  upgraded in place; pipx installs use `pipx upgrade tokenpak`.
+- **Update** runs the existing safe `tokenpak update` flow. It uses the program
+  that installed TokenPak: pip, pipx or uv. Sometimes it changes nothing and
+  prints the command for you instead:
+  - on Windows with pip or pipx, because these cannot replace `tokenpak.exe`
+    while it runs;
+  - when the new version does not work with your TokenPak Pro;
+  - for `uvx` and for a source folder (`pip install -e`).
+
+  An installation of `uv tool install` gets the new version with `uv pip install`,
+  in the environment of the tool. `uv tool upgrade` is not the same: it goes back
+  to a version that you gave with `uv tool install tokenpak==...`, and it removes
+  packages that you added in another way, such as TokenPak Pro. On Windows, uv keeps
+  copies of the commands. If a later version has a new command, add it with
+  `uv tool install --force tokenpak@latest`, and then install your other packages again.
 - **Skip** suppresses that exact release. A later release can notify again.
 - JSON/CSV/JSONL/raw/Markdown output, quiet, non-interactive, CI, server,
   browser-launching, and long-running invocations never prompt or check.
@@ -68,7 +80,7 @@ tokenpak update --dry-run
 
 | Component | Update Source | User Files Touched? |
 |-----------|--------------|---------------------|
-| CLI / Library | PyPI (`pip install --upgrade`) | No |
+| CLI / Library | PyPI, with pip, pipx or uv | No |
 | Proxy (`proxy.py`) | Git / PyPI | Yes — core only |
 | Config defaults | Git vault | No (user config preserved) |
 | Lock file | Auto-updated after update | Yes |
@@ -89,7 +101,7 @@ tokenpak update --core-only # Skip config merge
 ## Update Flow
 
 1. Check PyPI for latest `tokenpak` version
-2. Download and install through the active package manager (`pip` or `pipx`)
+2. Download and install with the program that installed TokenPak (pip, pipx or uv)
 3. If proxy was running → restart it
 4. Refresh the configured TokenPak version lock with the new version and hash
 

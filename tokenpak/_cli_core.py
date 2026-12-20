@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     Subparsers = argparse._SubParsersAction[argparse.ArgumentParser]
     from tokenpak.cli.goals import GoalManager
     from tokenpak.compression.recipes import CompressionRecipeEngine
+    from tokenpak.core.runtime._installation import PackageCommand
     from tokenpak.orchestration.triggers.store import TriggerStore
     from tokenpak.routing.rules import RouteRule, RouteStore
     from tokenpak.telemetry.budget import BudgetTracker
@@ -6776,36 +6777,40 @@ def _maybe_prompt_for_update(command: str, machine_output: bool = False) -> None
         return
 
 
-def _pip_upgrade_tokenpak(verbose: bool = True) -> Tuple[bool, str, str]:
+def _pip_upgrade_tokenpak(upgrade: "PackageCommand", verbose: bool = True) -> Tuple[bool, str, str]:
     """Upgrade the running ``tokenpak`` package, tolerant of PEP 668.
 
     Installs into whichever interpreter is currently executing (``sys.executable``).
     On an externally-managed interpreter (e.g. a distro system Python — PEP 668) a
     plain ``pip install`` is refused; we retry into the per-user site with
     ``--break-system-packages``, which writes only to the user site (``~/.local``)
-    and never touches system/distro-managed packages. pipx-managed installs are
-    detected and upgraded through the external ``pipx`` executable instead of
-    running pip inside the pipx venv.
+    and never touches system/distro-managed packages. An installation that uv or
+    pipx made is upgraded with this program, never with pip.
 
     Returns ``(ok, method, detail)`` where ``method`` is ``pip`` / ``pip-bsp`` /
-    ``pipx`` and ``detail`` carries trimmed stderr on failure.
+    ``pipx`` / ``uv tool`` / ``uv pip`` and ``detail`` carries trimmed stderr on
+    failure.
     """
     import shutil as _shutil
     import subprocess as _sp
 
-    # pipx-managed: running pip inside the pipx venv is the wrong tool.
-    if "/pipx/venvs/" in (sys.prefix or "").replace(os.sep, "/"):
-        pipx = _shutil.which("pipx")
-        if not pipx:
-            return False, "pipx", "pipx executable not found on PATH"
+    method = upgrade.manager
+    if method != "pip":
+        program, *arguments = upgrade.command
+        found = _shutil.which(program)
+        if not found:
+            return False, method, f"{program} executable not found on PATH"
         result = _sp.run(
-            [pipx, "upgrade", "tokenpak"],
+            [found, *arguments],
             capture_output=True,
             text=True,
+            # The current folder can have settings for uv.
+            cwd=sys.prefix,
+            env={**os.environ, **upgrade.variables},
         )
         if result.returncode == 0:
-            return True, "pipx", ""
-        return False, "pipx", (result.stderr or result.stdout or "")[:400]
+            return True, method, ""
+        return False, method, (result.stderr or result.stdout or "")[:400]
 
     in_venv = sys.prefix != getattr(sys, "base_prefix", sys.prefix)
     # Match where the package currently lives so we upgrade it in place.
@@ -6928,12 +6933,22 @@ def cmd_update(args: CommandArgs) -> int | None:
     if check_only:
         return None
 
+    from tokenpak.core.runtime import _installation
+
+    upgrade = _installation.update_command(latest)
+    if upgrade.problem:
+        print(f"\n✗ {'Would not update' if dry_run else 'Not updated'}: {upgrade.problem}")
+        if upgrade.advice:
+            print(f"  {upgrade.advice}")
+        return None if dry_run else 1
+
     if dry_run:
-        print("\nWould run: pip install --upgrade tokenpak")
-        print(
-            "  (retries into the user site with --break-system-packages on "
-            "externally-managed / PEP 668 environments)"
-        )
+        print(f"\nWould run: {upgrade.text}")
+        if upgrade.manager == "pip":
+            print(
+                "  (retries into the user site with --break-system-packages on "
+                "externally-managed / PEP 668 environments)"
+            )
         print("Would restart proxy if running.")
         return None
 
@@ -6942,17 +6957,17 @@ def cmd_update(args: CommandArgs) -> int | None:
     proxy_running = "error" not in proxy_info
 
     print("\nUpdating TokenPak...")
-    ok, method, detail = _pip_upgrade_tokenpak()
+    ok, method, detail = _pip_upgrade_tokenpak(upgrade)
     if ok:
         if method == "pip-bsp":
             print("  ✓ tokenpak updated (user site, --break-system-packages)")
-        elif method == "pipx":
-            print("  ✓ tokenpak updated with pipx")
+        elif method != "pip":
+            print(f"  ✓ tokenpak updated with {method}")
         else:
             print("  ✓ tokenpak updated")
-    elif method == "pipx":
-        print(f"  ✗ pipx upgrade failed: {detail or 'unknown error'}")
-        print("    Retry with: pipx upgrade tokenpak")
+    elif method not in ("pip", "pip-bsp"):
+        print(f"  ✗ {method} upgrade failed: {detail or 'unknown error'}")
+        print(f"    {upgrade.first}Retry with: {upgrade.text}")
         return 1
     else:
         print(f"  ✗ pip install failed:\n{detail}")
