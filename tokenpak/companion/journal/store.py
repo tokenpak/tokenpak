@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, cast
 
+from tokenpak.telemetry import _sqlite_uri
+
 from .. import _sqlite as _db
 
 
@@ -51,14 +53,26 @@ class SessionRecord:
     capsule_path: Optional[str] = None
 
 
-class JournalStore:
-    """Persistent session journal backed by SQLite."""
+_READER_WAIT_MS = 500
 
-    def __init__(self, db_path: Path) -> None:
+
+class JournalStore:
+    """Persistent session journal backed by SQLite.
+
+    With *read_only* it makes no journal and no table. Only the waiting lines of the
+    prompt hook go in first, because they are a part of the journal. While another
+    program writes, they can wait until the next time.
+    """
+
+    def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
         self._db_path = db_path
+        self._read_only = read_only
         self._write_lock = threading.RLock()
         self._write_conn: sqlite3.Connection | None = None
-        self._init_db()
+        if not read_only:
+            self._init_db()
+        elif db_path.name == "journal.db":
+            _db.flush_pre_send_events(db_path.parent, wait_ms=_READER_WAIT_MS)
 
     def _init_db(self) -> None:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -102,6 +116,9 @@ class JournalStore:
         """Open the journal DB via the shared companion connection factory
         (busy_timeout is applied before the WAL switch there, so concurrent
         first-openers wait for the conversion instead of failing)."""
+        if self._read_only:
+            uri = _sqlite_uri.readonly_uri(self._db_path)
+            return sqlite3.connect(uri, uri=True, check_same_thread=False)
         return _db.connect(self._db_path, check_same_thread=False)
 
     def _writer(self) -> sqlite3.Connection:

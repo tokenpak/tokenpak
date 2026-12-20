@@ -20,7 +20,8 @@ import copy
 import os
 import shlex
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -181,6 +182,43 @@ def install_gemini_hooks(
     return target
 
 
+def _drop_double_entries(groups: list[Any], own: Callable[[Any], bool]) -> bool:
+    """Keep TokenPak's entry of one event only once. Returns whether one went away.
+
+    An entry in a group for everything replaces all others. Without one, each
+    matcher keeps its first entry, because the user chose these matchers.
+    """
+
+    def matcher(group: dict[str, Any]) -> Any:
+        return group.get("matcher") or "*"
+
+    with_own = [
+        group
+        for group in groups
+        if isinstance(group, dict)
+        and isinstance(group.get("hooks"), list)
+        and any(map(own, group["hooks"]))
+    ]
+    seen: list[Any] = []
+    emptied: list[int] = []
+    changed = False
+    for group in sorted(with_own, key=lambda group: matcher(group) != "*"):
+        keep = "*" not in seen and matcher(group) not in seen
+        seen.append(matcher(group))
+        entries = []
+        for entry in group["hooks"]:
+            if not own(entry) or keep:
+                entries.append(entry)
+                keep = keep and not own(entry)
+        if len(entries) < len(group["hooks"]):
+            changed = True
+            group["hooks"] = entries
+            if group == {"matcher": "*", "hooks": []}:  # As TokenPak added it.
+                emptied.append(id(group))
+    groups[:] = [group for group in groups if id(group) not in emptied]
+    return changed
+
+
 def _install_gemini(target: Path) -> list[str]:
     """Install Gemini CLI hooks; return notes about events left alone."""
     notes: list[str] = []
@@ -213,6 +251,7 @@ def _install_gemini(target: Path) -> list[str]:
             if not isinstance(groups, list):
                 notes.append(f"hooks.{event} in {target} is not a list; left in place")
                 continue
+            changed = _drop_double_entries(groups, partial(record.owns, key)) or changed
             found = False
             for group in groups:
                 entries = group.get("hooks") if isinstance(group, dict) else None
