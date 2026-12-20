@@ -20,19 +20,27 @@ the ``email`` rule is opt-in in ``warn`` and ``block`` mode: pass
 it on by default (support bundles rely on it), and ``TOKENPAK_DLP_PII_EMAIL=0``
 or ``pii_email=False`` turns it off there.
 
+A value after a name such as ``DB_PASSWORD=`` or ``"client_secret":`` counts
+only when it looks like a secret: not ``$DB_PASSWORD``, ``<your-secret>``,
+``os.environ[...]`` or a plain word. Only the value is replaced, not the name.
+The text can be a JSON body: an escape such as ``\\n`` or ``\\"`` before or in a
+secret does not hide it.
+
 Scanning cost is linear in the text. Each rule's regex is tried only where its
 match can start: at a literal prefix (``AKIA``, ``ghp_``, ``xox``,
 ``sk_live_``, ``SG.``, ``-----BEGIN``, ``password``, ``api_key`` and so on,
 ASCII case-insensitive where the rule is) or at the start of a run of three
-ASCII digits (SSN and phone). Token and value lengths are bounded (1024
-characters), and the case-insensitive rules fold and match spaces in ASCII
-only.
+ASCII digits (SSN and phone). Value lengths are bounded where a failed match
+could be repeated (1024 characters), and the case-insensitive rules fold and
+match spaces in ASCII only.
 
 Pattern source: written from public specifications.
   - AWS key formats: AWS documentation (public)
   - SSN format: NIST / US government public specification
   - Email: RFC 5321 / OWASP reference patterns
-  - GitHub/Slack/Stripe tokens: vendor public documentation formats
+  - Anthropic/OpenAI/GitHub/Google/Slack/Stripe tokens: vendor public
+    documentation formats
+  - PEM: RFC 7468; JWT: RFC 7519; HTTP authentication: RFC 6750, RFC 7617
   - No code or patterns were copied from the gitleaks project source tree.
     The gitleaks project is MIT-licensed; these patterns are independently
     derived from public sources and are compatible with Apache-2.0.
@@ -52,6 +60,7 @@ Environment variables:
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import math
@@ -61,7 +70,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -114,59 +123,530 @@ class _Rule:
     requires: Tuple[bytes, ...] = ()
     # Not in the default rule set (DLPScanner ``pii_email``).
     opt_in: bool = False
+    # A second look at a match of the pattern.
+    accept: Optional[Callable[["re.Match[str]"], bool]] = None
+    # The pattern takes a limited part of a long value. The rest goes as well.
+    long_values: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Parts of the patterns
+# ---------------------------------------------------------------------------
+
+# The start of a token: not inside a word, or after a JSON escape, a colour code
+# of a terminal or an escape of a URL.
+_START = (
+    r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrtbf])|(?<=\\u[0-9a-fA-F]{4})"
+    r"|(?<=[\[;][0-9]m)|(?<=[\[;][0-9]{2}m)|(?<=%[0-9A-F]{2}))"
+)
+# A quote, also the one of a JSON text inside another one: \" or \\\".
+_QUOTE = r"\\{0,7}['\"]"
+# After a name: `=`, `:`, `=>`, `:=`, `: str =`, also after the closing quote of a
+# JSON key.
+_EQUALS = r"\s*(?:=>|:=|(?::\s*[a-z&\[\]]{2,16}\s*)?=|:)\s*"
+_IS = rf"(?:{_QUOTE})?{_EQUALS}"
+# The name and the value of a list entry: `- name: DB_PASSWORD`, `value: …`.
+_NAMED = rf"(?:{_QUOTE})?,?(?:\s|\\{{1,7}}[nrt]){{0,32}}(?:{_QUOTE})?value(?:{_QUOTE})?\s*[=:]\s*"
+# A value without quotes ends at a space, a quote or the escape of one. A comma,
+# a bracket and so on end it only when no other part of the value follows.
+_PLAIN = r"[^\s'\"`,;&)\]}\\]"
+_JOINT = (
+    r"(?:[,;&)\]}](?![\s'\"`,;&)\]}\\]|\Z|[a-z_][a-z0-9_.\-]{0,64}=)"
+    r"|\\[\\/]|\\(?![nrtbfu\"'\\/]))"
+)
+_TEXT = r"[^'\"]{7,1023}[^'\"\\]"
+# The value after a name: `name = "text"`, `"name": "field"`, `<name>element</name>`,
+# or one without a closing quote.
+_VALUE = (
+    rf"(?:(?:{_EQUALS}|{_NAMED}){_QUOTE}(?P<text>{_TEXT})(?={_QUOTE})"
+    rf"|{_QUOTE}{_EQUALS}{_QUOTE}(?P<field>{_TEXT})(?={_QUOTE})"
+    r"|>(?P<element>[^\s<>]{8,256})(?=<\\{0,7}/)"
+    rf"|(?:{_IS}|{_NAMED})(?:{_QUOTE})?"
+    rf"(?P<value>{_PLAIN}{{0,256}}(?:{_JOINT}{_PLAIN}{{0,32}}){{0,8}}))"
+)
+# The rest of a value that is longer than a pattern takes, up to its next joint.
+_REST = re.compile(rf"(?ai)(?:{_PLAIN}+|{_JOINT}){_PLAIN}*")
+_MAX_RESTS = 64
+
+# A value that has only these words is a placeholder or a name: `change_me`,
+# `your-password-here`, `db_password`, `REQUIRED`, `confirmPassword`.
+_WORDS = re.compile(r"[A-Za-z]+(?:[-_. ][A-Za-z]+)*")
+_WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+")
+_NO_SECRET_WORDS = frozenset(
+    "a access and any api app auth be boolean by change changeit changeme ci client config confirm "
+    "confirmation credential credentials current database db default disabled dummy empty enabled "
+    "enter env example fake false field for forgot goes hash here hidden in input insert int is "
+    "jwt key keys managed me must my name new none not null nullable number object of old optional "
+    "or pass passwd password passwords placeholder please provided pwd redacted repeat replace "
+    "required reset sample secret secrets set should show some string test text the this to todo "
+    "token tokens true type undefined unset user username value var variable via with your".split()
+)
+# In quotes: a reference, a mask or a place. Anything else can be a password.
+_STORES = (
+    r"(?:https?|file|env|op|arn|awssm|azkv|gcpsm|keychain|keyring|ref\+\w+|secrets?|ssm|vault)://"
+)
+_FOLDERS = (
+    r"(?:/(?:app|config|etc|home|mnt|opt|root|run|srv|tmp|usr|users|var)"
+    r"|projects/[\w\-]+/secrets)/"
+)
+_QUOTED_REFERENCE = re.compile(
+    rf"""(?aix)
+      # $NAME, ${{NAME}}, %NAME%, %(name)s
+      \$(?: [a-z_]+[0-9]{{0,2}} | (?-i:[A-Z_][A-Z0-9_]*) | \{{.*\}} | \(.*\) )
+    | %(?: [a-z_]+ | (?-i:[A-Z_][A-Z0-9_]*) )% | %[(\{{][\w.:]+[)\}}][a-z]?
+      # {{{{ name }}}}, {{% name %}}, [[ name ]], {{name}}
+    | \{{\{{(?:\s.*|.*\}}\}}) | \{{%.*%\}} | \[\[.*\]\] | \{{[a-z_.!:]+[0-9]{{0,2}}\}}
+      # <your-password>, ***, your-key..., ***REDACTED***
+    | <[a-z][a-z _.:/\-]*> | [*.\u2022x\-]+ | [a-z \-_]*(?:\.{{3}}|\u2026)
+    | [^a-z0-9]*redacted(?::[a-z\-]+)?[^a-z0-9]*
+    | {_STORES}\S* | {_FOLDERS}[\w./\-]*
+    """
+)
+# Without quotes: the same, also when the value ends inside of it.
+_REFERENCE = re.compile(
+    rf"""(?aix)
+      \$(?: [a-z_]+[0-9]{{0,2}}(?:/|\Z) | (?-i:[A-Z_][A-Z0-9_]*)(?:/|\Z) | [(\{{] )
+    | %(?: [a-z_]+%\Z | (?-i:[A-Z_][A-Z0-9_]*)%\Z | [(\{{] )
+    | \{{[\{{%] | \[\[ | \{{[a-z_.!:]+[0-9]{{0,2}}\}}?\Z
+    | <[a-z][a-z _.:/\-]*>?\Z | [*.\u2022x\-]+\Z | {_STORES} | {_FOLDERS}
+    """
+)
+# An expression in the code of a program.
+_CODE = re.compile(
+    r"""(?aix)
+      [!~&*(+\-]*[a-z_$][\w$]*
+      (?: (?:\.[a-z_$][\w$]*)*[(\[]                                  # a.call(), a[
+        | -> | :: | \?[.?] | \|\|? | && | [=!]= | => | \$[0-9]+\Z )  # a?.b, str|None, a=>b
+    | (?:await|false|function|new|nil|none|null|true|typeof|undefined|void)(?![\w\-])
+    | [=>] | ![0-9] | [!~]+[a-z_$][\w.$]*\Z | 0x[0-9a-f]{1,8}\Z      # ==, !0, !!user.name
+    """
+)
+# `form.password1.value`, `user?.secret!`, `password.length>=8`
+_PATH = re.compile(r"(?ai)([a-z_$][\w$\-]*(?:[?!]?\.[a-z_$#][\w$\-]*)+)[?!]?(?:[<>=)]|\Z)")
+_DIGIT_IN_WORD, _MIXED = re.compile(r"[0-9][A-Za-z]"), re.compile(r"[0-9][A-Za-z]|[A-Za-z][0-9]")
+_NAMES_WITH_DIGITS = re.compile(
+    r"(?ai)(?:oauth|auth|base|sha|utf|k|s|ec|x|v|i)[0-9]{1,4}(?=[a-z_])"
+)
+_OBJECTS = _NO_SECRET_WORDS.union(
+    "arg args cfg conf context creds ctx data environ exports opts options os params process props "
+    "req request res response self settings state this vars".split()
+)
+# The name of a secret in a cluster: `secret: db-credentials-v2`.
+_RESOURCE = re.compile(r"[a-z]+(?:-[a-z]+)*-v?[0-9]{1,2}")
+# After the end of a text: `input("Password: ", stream=None)`.
+_AFTER_A_TEXT = re.compile(r"[,;)\]}+]{0,4}(?:\s|\\[nrt])")
+_NUMBER = re.compile(r"[0-9.]+")
+_MINIFIED = re.compile(r"(?ai)[,;)\]}][a-z_$][\w$]*[:=(]|[)\]}][=.(]")
+
+_DIGIT, _LETTER = re.compile("[0-9]"), re.compile("[A-Za-z]")
+# A plain word after `password:` is the text of a sentence, not a secret.
+_NO_WORD = re.compile(r"[0-9!@#$%^*+=~?|]")
+# `abcd efgh ijkl mnop`, as some providers show a password for one program.
+_APP_PASSWORD = re.compile(r"[a-z]{4}(?: [a-z]{4}){3}")
+_AFTER_A_JSON_KEY = re.compile(r"['\"]\s*(?:=>|[=:])\s*\Z")
+
+
+def _is_placeholder(value: str, quoted: bool = False) -> bool:
+    if _QUOTED_REFERENCE.fullmatch(value):
+        return True
+    if not quoted:
+        if _REFERENCE.match(value):
+            return True
+        value = value.lstrip("*&")  # The name of a value in a YAML file.
+    return _WORDS.fullmatch(value) is not None and all(
+        word.lower() in _NO_SECRET_WORDS for word in _WORD.findall(value)
+    )
+
+
+_NAME_OF_A_SECRET = re.compile(r"(?i)pass|secret|token|hash|_hex|_key")
+
+
+def _is_code(value: str) -> bool:
+    path = _PATH.match(value)
+    if path and any(word.lower() in _OBJECTS for word in _WORD.findall(path[1])):
+        # A token can have dots and one such word by chance: `hvs.CAES…`. It also
+        # has digits before letters. The name of a variable has few of these.
+        if not _DIGIT_IN_WORD.search(_NAMES_WITH_DIGITS.sub("", path[1])):
+            return True
+    return _CODE.match(value) is not None or _MINIFIED.search(value) is not None
+
+
+def _is_secret_value(match: "re.Match[str]") -> bool:
+    """Whether the value after a name is a secret, and not code or a placeholder."""
+    kind = match.lastgroup
+    value = match[kind or 0]
+    name = match.string[match.start() : match.start(kind or 0)]
+    if name.startswith("_pass") and (_NUMBER.fullmatch(value) or not _NO_WORD.search(value)):
+        return False  # `second_pass = 12`: a word of other programs too.
+    if kind == "text":
+        return not (_AFTER_A_TEXT.match(value) or _is_placeholder(value, quoted=True))
+    if kind == "field":  # A text with spaces is a secret when its first word looks like one.
+        first = value.split(None, 1)[0] if value.strip() else ""
+        looks_secret = len(first) >= 8 and _NO_WORD.search(first) is not None
+        if looks_secret and _CODE.match(first):  # `Ab12|xyz!9` can be a password.
+            mixed = _MIXED.search(value) is not None
+            looks_secret = first == value and mixed and value[-1] not in ")]};"
+        if not looks_secret and not _APP_PASSWORD.fullmatch(value):
+            return False
+        return not _is_placeholder(value, quoted=True)
+    if len(value) < 8 or _is_placeholder(value):
+        return False
+    if _AFTER_A_JSON_KEY.search(name):
+        if not (_DIGIT.search(value) and _LETTER.search(value)):
+            return False  # A number or a word of the JSON itself.
+        if value[0] in "[{" or _MEASURE.fullmatch(value):
+            return False
+        if _NAME_OF_A_SECRET.search(value):
+            return False  # `"password": password1` in source code.
+    if name.lower().startswith("pwd") and re.match(r"[/~]|[A-Za-z]:", value):
+        return False  # The current folder of a shell.
+    if name[:-1].isupper() and name[-1:] == "=":  # DB_PASSWORD=… in a file or a shell.
+        return not value.endswith(("(", "[", "()"))
+    if _is_code(value) or (value.endswith(":") and "\n" in name):
+        return False  # Or the next key of a YAML file.
+    if name.lower().startswith("secret") and _RESOURCE.fullmatch(value):
+        return False
+    if match.string[match.start() - 1 : match.start()] == ":" and name.endswith(":"):
+        return False  # A part of a name, as in arn:aws:secretsmanager:…:secret:…
+    return _NO_WORD.search(value) is not None
+
+
+# A number with its unit, or a time: `1.25e-06`, `812.45ms`, `35.2tok/s`.
+_MEASURE = re.compile(
+    r"(?ai)[$~+\-]?[0-9]+(?:[.,_][0-9]+)*(?:e[+\-]?[0-9]{1,3})?"
+    r"(?:[mnu]?s|sec|min|[kmgt]i?b|bytes|[km]|x[0-9]+)?(?:/[0-9]*[a-z]{1,8})?"
+    r"|[0-9]{4}-[0-9]{2}-[0-9]{2}t[0-9:.]+(?:z|[+\-][0-9:]{2,5})?"
+)
+# The mark of a next page, an ID of one request, or a token of one form on a page.
+_UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+_OWN_TOKENS = ("api", "server", "account")
+_OTHER_TOKENS = ("next", "page", "continuation", "tik", "request", "csrf", "xsrf", "authenticity")
+
+
+def _is_token_value(match: "re.Match[str]") -> bool:
+    """The same for a token: a number or a word is none, nor are ``_OTHER_TOKENS``."""
+    value = match[match.lastgroup or 0]
+    if value[:1] in "<[{(" or " " in value[:20]:
+        return False  # A part of a vocabulary, or the text of a message.
+    before = match.string[max(0, match.start() - 16) : match.start()].lower()
+    if before.endswith(("access_", "auth_", "bearer_")) and len(value) >= 20:
+        if match.lastgroup == "value" and not _DIGIT.search(value) and _is_code(value):
+            return False
+        return not _is_placeholder(value, quoted=match.lastgroup != "value")
+    if _MEASURE.fullmatch(value):
+        return False  # A price or a time.
+    if before.rstrip("_").endswith(_OTHER_TOKENS):
+        return False
+    if _UUID.fullmatch(value) and not before.rstrip("_-").endswith(_OWN_TOKENS):
+        return False  # "ClientRequestToken", "ChangeToken": the ID of one change.
+    if before.endswith("x-amz-security-"):
+        return False  # A part of a signed address, which is for one file and a short time.
+    if not before[-1:].isalpha() and before[-1:] != "_" and len(value) < 20:
+        return False  # `token=` alone can be a word of a text.
+    mixed = _DIGIT.search(value) and _LETTER.search(value)
+    return mixed is not None and not _is_code(value) and _is_secret_value(match)
+
+
+def _is_api_key(match: "re.Match[str]") -> bool:
+    value = match["value"]
+    if re.match(r"(?i)your[-_]", value) and not _DIGIT.search(value):
+        return False
+    return "=>" not in match[0] or _DIGIT.search(value) is not None
+
+
+def _is_http_credential(match: "re.Match[str]") -> bool:
+    value = match["value"]
+    if match["scheme"].lower() == "basic":
+        try:
+            return b":" in base64.b64decode(value + "=" * (-len(value) % 4))
+        except ValueError:
+            return False
+    if len(value) < 16 or _is_placeholder(value):
+        return False
+    return len(value) >= 32 or _DIGIT.search(value) is not None
+
+
+def _is_private_key_in_base64(match: "re.Match[str]") -> bool:
+    return b"PRIVATE KEY" in base64.b64decode(match["value"][:52])
+
+
+def _is_url_password(match: "re.Match[str]") -> bool:
+    value = match["value"]
+    return not (_is_placeholder(value) or re.match(r"[0-9]{2,5}[,;?#]", value))
+
+
+# A private key with its last line, or what is left of it when that is missing.
+_PEM_START = r"-----BEGIN (?:[A-Z0-9]{1,16} ){0,4}PRIVATE KEY(?: BLOCK)?-----"
+# A line of a key, after which comes the end of the line, or where the text was cut.
+# Not the next name or number of the JSON around it: `"oldString": "…", "filePath": …`.
+_PEM_END = r"(?![A-Za-z0-9+/=_:(\[]|\\{0,7}['\"]\s*:)"
+# Not a number of the JSON around the key, nor the next name in it.
+_PEM_NO_JSON = (
+    r"(?!-?[0-9]+(?:\.[0-9]+)?(?:[eE][+\-]?[0-9]+)?(?:\s|\\{1,7}[nrt]){0,64}[,\]}]"
+    r"|(?:[^'\"\\\r\n]|\\{1,7}u[0-9A-Fa-f]{4}){0,64}\\{0,7}['\"]\s{0,64}:"
+    # Nor a part of an escape: `\n`, or \u65e5. An escaped `+`, `/` or `=` can be in a key.
+    r"|(?<=\\)(?:[nrt]|u(?!00(?:2[BFbf]|3[Dd]))[0-9A-Fa-f]{4}))"
+)
+_PEM_LINE = (
+    r"(?:[A-Za-z0-9+/=]{0,256}(?:\\/[A-Za-z0-9+/=]{0,256}){1,64}|[A-Za-z0-9+/=]{16,})" + _PEM_END
+)
+# Between two lines: also `> `, the letters of the escapes `\r` and `\n` (or \u000a), and
+# the number of a line. No bracket: in JSON, another value starts or ends there.
+_PEM_GAP = (
+    r"(?:[^A-Za-z0-9+/=\-\[\]{}'\"]|['\"](?!\s{0,64}:)|-(?!----)"
+    r"|(?<=\\)(?:[nrt]|u000[9ADad])){1,64}"
+)
+_PEM_NEXT = rf"{_PEM_GAP}{_PEM_NO_JSON}(?:[0-9]{{1,6}}(?![A-Za-z0-9+/=]){_PEM_GAP}{_PEM_NO_JSON})?"
+# Any character of one line, but not the last quote of a JSON text.
+_PEM_BEFORE = r"(?:[^\r\n\"]|\"(?!(?:\s|\\{1,7}[nrt]){0,64}[:,\]}]))"
+_PEM_REST = (
+    rf"[A-Za-z0-9+/=]*(?:{_PEM_GAP}(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):"
+    r"[^\r\n\\'\"]{0,200}){0,8}"
+    # The last line can be short, but a word is the text after the key.
+    rf"(?:(?:{_PEM_NEXT}{_PEM_LINE}){{1,2048}}"
+    rf"(?:{_PEM_NEXT}(?![A-Z]?[a-z]+(?![A-Za-z0-9+/=]))[A-Za-z0-9+/=]{{1,15}}{_PEM_END})?"
+    # Or each line has a text before it: the name of a file, a time, a colour.
+    rf"|(?:{_PEM_BEFORE}{{0,16}}?(?:\r?\n|\\n){_PEM_BEFORE}{{0,80}}?[A-Za-z0-9+/=]{{40,}}"
+    + _PEM_END
+    + r"){1,2048})?"
+)
+_PEM = (
+    rf"{_PEM_START}(?:[^\-]{{0,65536}}(?:-(?!----)[^\-]{{0,2048}}){{0,512}}"
+    rf"-{{5,8}}END [^\-\r\n\\]{{0,64}}-{{0,5}}|{_PEM_REST})"
+)
 
 
 # Patterns written from public specifications — NOT copied from gitleaks source.
 # See module docstring for licensing rationale.
+# A format of a vendor comes before the general names, so its name is in the
+# placeholder when both find the same text.
 _RULES: List[_Rule] = [
     # AWS key formats — from AWS documentation (public specification)
     _Rule(
         "aws-access-key",
         "AWS Access Key ID",
-        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+        # A signed address for one file holds the ID of a temporary key, but not the key.
+        re.compile(
+            _START
+            + r"(?:AKIA|(?<!X-Amz-Credential=)(?:ASIA|ABIA|ACCA))[0-9A-Z]{16}(?![A-Za-z0-9_])"
+        ),
         "critical",
-        needles=(b"AKIA",),
-        requires=(b"K",),
+        needles=(b"AKIA", b"ASIA", b"ABIA", b"ACCA"),
+        requires=(b"A",),
     ),
     _Rule(
         "aws-secret-key",
         "AWS Secret Access Key",
         re.compile(
-            r"(?ai)(?:aws_secret(?:_access)?_key|secret_access_key)\s*[=:]\s*['\"]?([0-9a-zA-Z/+=]{40})['\"]?"
+            r"(?ai)(?:aws_secret(?:_access)?_key|secret_access_key|secretaccesskey)"
+            rf"{_IS}(?:{_QUOTE})?(?P<value>[0-9a-zA-Z/+=]{{40}})"
         ),
         "critical",
-        needles=(b"aws_secret", b"secret_access_key"),
+        needles=(b"aws_secret", b"secret_access_key", b"secretaccesskey"),
         fold=True,
-        requires=(b"_", b"=:"),
+        requires=(b"=:",),
+    ),
+    # Cryptographic key blocks
+    _Rule(
+        "private-key-block",
+        "Private Key PEM Block",
+        re.compile(_PEM),
+        "critical",
+        needles=(b"-----BEGIN ",),
+        requires=(b"-",),
+    ),
+    _Rule(
+        "private-key-block",
+        "Private Key PEM Block",
+        # The same in Base64: `client-key-data`, `tls.key`.
+        re.compile(_START + r"(?P<value>LS0tLS1CRUdJTi[A-Za-z0-9+/]{40})"),
+        "critical",
+        needles=(b"LS0tLS1CRUdJTi",),
+        requires=(b"L",),
+        accept=_is_private_key_in_base64,
+        long_values=True,
+    ),
+    # Vendor-specific token formats — from public vendor documentation
+    _Rule(
+        "anthropic-api-key",
+        "Anthropic API Key",
+        re.compile(_START + r"sk-ant-(?![xX]{8})[A-Za-z0-9_\-]{20,}"),
+        "critical",
+        needles=(b"sk-ant-",),
+        requires=(b"-",),
+    ),
+    _Rule(
+        "openai-api-key",
+        "OpenAI API Key",
+        # Without a kind: the older format, which other providers use as well.
+        # After a "-" (`-sk-…`, a removed line of a diff) only when the text ends
+        # there: in a long base64url text these letters can stand by chance.
+        re.compile(
+            _START
+            + r"sk-(?:(?:proj|svcacct|admin|live|or-v1)-(?![xX]{8})[A-Za-z0-9_\-]{20,}"
+            + r"|(?![xX]{8})[A-Za-z0-9]{32,}(?![A-Za-z0-9_\-])"
+            + r"|(?<!-sk-)(?![xX]{8})[A-Za-z0-9]{32,})"
+        ),
+        "critical",
+        needles=(b"sk-",),
+        requires=(b"-",),
+    ),
+    _Rule(
+        "github-token",
+        "GitHub Token",
+        re.compile(
+            _START
+            + r"(?:(?<!-)gh[pousr]_(?=[A-Za-z0-9_\-.]{36})[A-Za-z0-9_\-]+(?:\.[A-Za-z0-9_\-]+){0,8}"
+            r"|gh[pousr]_[A-Za-z0-9]{36,}(?![A-Za-z0-9_\-])|github_pat_[A-Za-z0-9_]{22,})"
+        ),
+        "critical",
+        needles=(b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_", b"github_pat_"),
+        requires=(b"_",),
+    ),
+    _Rule(
+        "google-api-key",
+        "Google API Key",
+        re.compile(_START + r"AIza[0-9A-Za-z_\-]{35}(?![0-9A-Za-z_\-])"),
+        "critical",
+        needles=(b"AIza",),
+        requires=(b"z",),
+    ),
+    _Rule(
+        "slack-token",
+        "Slack API Token",
+        re.compile(_START + r"(?:xox[a-z]|xapp-[0-9])-[0-9A-Za-z\-]{10,}"),
+        "high",
+        needles=(b"xox", b"xapp-"),
+        requires=(b"-",),
+    ),
+    _Rule(
+        "stripe-secret-key",
+        "Stripe Secret Key",
+        re.compile(_START + r"(?:[sr]k_live_[0-9a-zA-Z]{24,}|whsec_[0-9a-zA-Z+/=]{24,})"),
+        "critical",
+        needles=(b"sk_live_", b"rk_live_", b"whsec_"),
+        requires=(b"_",),
+    ),
+    _Rule(
+        "sendgrid-key",
+        "SendGrid API Key",
+        re.compile(_START + r"SG\.[0-9A-Za-z._\-]{22,1024}(?<![.\-])"),
+        "high",
+        needles=(b"SG.",),
+        requires=(b"G",),
+        long_values=True,
+    ),
+    _Rule(
+        "service-token",
+        "Token of Another Service",
+        # GitLab, npm, PyPI, Hugging Face, DigitalOcean, Google OAuth, xAI, Groq.
+        re.compile(
+            _START
+            + r"(?:glpat-[A-Za-z0-9_\-]{20,}|npm_[A-Za-z0-9]{36,}|pypi-AgE[A-Za-z0-9_\-]{50,}"
+            r"|hf_[A-Za-z0-9]{30,}(?![A-Za-z0-9_\-])|(?<!-)hf_[A-Za-z0-9]{30,}|do[opr]_v1_[0-9a-f]{64}|GOCSPX-[A-Za-z0-9_\-]{28,}"
+            r"|ya29\.[A-Za-z0-9_\-]{50,}|(?:xai-|gsk_)[A-Za-z0-9]{50,})"
+        ),
+        "critical",
+        needles=(
+            *(b"glpat-", b"npm_", b"pypi-AgE", b"hf_", b"doo_v1_", b"dop_v1_"),
+            *(b"dor_v1_", b"GOCSPX-", b"ya29.", b"xai-", b"gsk_"),
+        ),
+        requires=(b"-_.",),
+    ),
+    _Rule(
+        "jwt-token",
+        "JSON Web Token",
+        # Signed: header.payload.signature. Encrypted: five parts.
+        re.compile(
+            _START + r"(?<!-)"
+            r"eyJ[A-Za-z0-9_\-]{10,}(?:\.eyJ[A-Za-z0-9_\-]{10,}(?:\.[A-Za-z0-9_\-]*)?"
+            r"|(?:\.[A-Za-z0-9_\-]*){3}\.[A-Za-z0-9_\-]{10,})"
+        ),
+        "high",
+        needles=(b"eyJ",),
+        requires=(b"J", b"."),
+    ),
+    # Places where a secret stands
+    _Rule(
+        "http-auth-header",
+        "HTTP Authorization Header",
+        re.compile(
+            rf"(?ai)authorization(?:{_QUOTE})?\]?\s*(?:=>|[=:,])(?:\s|\\{{1,7}}t){{0,16}}"
+            # Also ["Bearer …"], and "value": "Bearer …" in a list of headers.
+            rf"(?:{_QUOTE}value{_QUOTE}\s*:\s*)?\[?(?:[bfru]?{_QUOTE}|`)?"
+            r"(?P<scheme>bearer|basic|token|apikey)(?:\s|\\{1,7}t){1,16}(?P<value>[a-z0-9._~+/\-]{8,}={0,2})"
+        ),
+        "high",
+        needles=(b"authorization",),
+        fold=True,
+        requires=(b"=:,",),
+        accept=_is_http_credential,
+    ),
+    _Rule(
+        "url-password",
+        "Password in a URL",
+        # postgresql://user:password@host, also https:// and others.
+        re.compile(
+            r"://[^\s:/@'\"`<>\\\[]{0,128}:(?P<value>[^\s/'\"`<>\\]{3,256})"
+            # Not `docker://image:tag@sha256:…`.
+            r"@(?!sha[0-9]{3}:)(?=[a-zA-Z0-9\[.$%{\-])"
+        ),
+        "high",
+        needles=(b"://",),
+        requires=(b"@",),
+        accept=_is_url_password,
     ),
     # Generic API key assignment patterns
     _Rule(
         "generic-api-key",
         "Generic API Key",
-        re.compile(r"(?ai)api[_-]?key\s*[=:]\s*['\"]?[0-9a-zA-Z_\-]{20,1024}['\"]?"),
+        re.compile(rf"(?ai)api[_-]?key{_IS}(?:{_QUOTE})?(?P<value>[0-9a-zA-Z_\-]{{20,}})"),
         "high",
         needles=(b"api_key", b"api-key", b"apikey"),
         fold=True,
         requires=(b"=:",),
+        accept=_is_api_key,
     ),
     # Password / secret assignments in code
     _Rule(
         "password",
         "Password in Code",
-        re.compile(r"(?ai)(?:password|passwd|pwd)\s*[=:]\s*['\"][^'\"]{8,1024}['\"]"),
+        re.compile(
+            r"(?ai)(?:password|passwd|passphrase|pwd|_pass)"
+            # Also `--password value`, as on a command line.
+            rf"(?:{_VALUE}|(?<=--password)\s{{1,8}}(?:{_QUOTE})?(?P<argument>[^\s'\"\\`]{{8,1024}}))"
+        ),
         "high",
-        needles=(b"password", b"passwd", b"pwd"),
+        needles=(b"password", b"passwd", b"passphrase", b"pwd", b"_pass"),
         fold=True,
-        requires=(b"=:", b"'\""),
+        requires=(b"=:->",),
+        accept=_is_secret_value,
+        long_values=True,
     ),
     _Rule(
         "generic-secret",
         "Generic Secret Assignment",
-        re.compile(r"(?ai)(?:secret|api_secret|client_secret)\s*[=:]\s*['\"][^'\"]{8,1024}['\"]"),
+        re.compile(rf"(?ai)secret(?:[_-]?key)?(?:_base)?{_VALUE}"),
         "high",
-        needles=(b"secret", b"api_secret", b"client_secret"),
+        needles=(b"secret",),
         fold=True,
-        requires=(b"=:", b"'\""),
+        requires=(b"=:>",),
+        accept=_is_secret_value,
+        long_values=True,
+    ),
+    _Rule(
+        "access-token",
+        "Access / Bearer Token Assignment",
+        re.compile(
+            rf"(?ai)token(?:{_VALUE}"
+            rf"|(?<=--token)\s{{1,8}}(?:{_QUOTE})?(?P<argument>[^\s'\"\\`]{{8,1024}}))"
+        ),
+        "high",
+        needles=(b"token",),
+        fold=True,
+        requires=(b"=:->",),
+        accept=_is_token_value,
+        long_values=True,
     ),
     # PII patterns
     _Rule(
@@ -196,59 +676,6 @@ _RULES: List[_Rule] = [
         re.compile(r"\b[0-9]{3}[-. ][0-9]{3}[-. ][0-9]{4}\b"),
         "low",
         digits=True,
-    ),
-    # Cryptographic key blocks
-    _Rule(
-        "private-key-block",
-        "Private Key PEM Block",
-        re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"),
-        "critical",
-        needles=(b"-----BEGIN ",),
-        requires=(b"-",),
-    ),
-    # Vendor-specific token formats — from public vendor documentation
-    _Rule(
-        "github-token",
-        "GitHub Personal Access Token",
-        re.compile(r"\bghp_[A-Za-z0-9]{36}\b"),
-        "critical",
-        needles=(b"ghp_",),
-        requires=(b"_",),
-    ),
-    _Rule(
-        "slack-token",
-        "Slack API Token",
-        re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,1024}\b"),
-        "high",
-        needles=(b"xox",),
-        requires=(b"-",),
-    ),
-    _Rule(
-        "stripe-secret-key",
-        "Stripe Secret Key",
-        re.compile(r"\bsk_live_[0-9a-zA-Z]{24}\b"),
-        "critical",
-        needles=(b"sk_live_",),
-        requires=(b"_",),
-    ),
-    _Rule(
-        "sendgrid-key",
-        "SendGrid API Key",
-        re.compile(r"\bSG\.[0-9A-Za-z._\-]{22,1024}\b"),
-        "high",
-        needles=(b"SG.",),
-        requires=(b"G",),
-    ),
-    _Rule(
-        "access-token",
-        "Access / Bearer Token Assignment",
-        re.compile(
-            r"(?ai)(?:access_token|auth_token|bearer_token)\s*[=:]\s*['\"]?[0-9a-zA-Z._\-]{20,1024}['\"]?"
-        ),
-        "high",
-        needles=(b"access_token", b"auth_token", b"bearer_token"),
-        fold=True,
-        requires=(b"_", b"=:"),
     ),
 ]
 
@@ -319,8 +746,16 @@ def _candidate_starts(rule: _Rule, hay: _Haystack) -> List[int]:
     return sorted(set(found)) if len(rule.needles) > 1 else found
 
 
+# The longest name of a rule with a second look, with quotes and spaces around it.
+_LONGEST_NAME = 96
+
+
 def _rule_matches(rule: _Rule, text: str, hay: _Haystack) -> Iterator["re.Match[str]"]:
-    """Non-overlapping matches of a rule, left to right, as ``finditer`` gives."""
+    """Matches of a rule, left to right, as ``finditer`` gives.
+
+    A value can end with the next name: ``token=a1;my_token = b2``. So a rule
+    with a second look also tries a name at the end of its last match.
+    """
     if not rule.digits and not rule.needles:
         # Email: a match starts before its "@"; the bounded pattern is linear.
         if "@" in text:
@@ -328,12 +763,26 @@ def _rule_matches(rule: _Rule, text: str, hay: _Haystack) -> Iterator["re.Match[
         return
     end = -1
     for start in _candidate_starts(rule, hay):
-        if start < end:
+        if start < end - (0 if rule.accept is None else _LONGEST_NAME):
             continue
         match = rule.pattern.match(text, start)
-        if match is not None:
+        if match is None or match.end() <= end:
+            continue
+        if rule.accept is None or rule.accept(match):
             yield match
-            end = max(match.end(), start + 1)
+            end = max(match.end(), _span(rule, match)[1], start + 1)
+
+
+def _span(rule: _Rule, match: "re.Match[str]") -> Tuple[int, int]:
+    """The part of a match that is the finding: its last named group, or all of it."""
+    start, end = match.span(match.lastgroup or 0)
+    if rule.long_values and (match.lastgroup == "value" or end - start >= 256):
+        for _ in range(_MAX_RESTS):
+            rest = _REST.match(match.string, end)
+            if rest is None:
+                break
+            end = rest.end()
+    return start, end
 
 
 # ---------------------------------------------------------------------------
@@ -399,6 +848,9 @@ def _warn_findings(
 
 # String fields that hold opaque provider data, which redaction would corrupt.
 _OPAQUE_JSON_FIELDS = frozenset({"encrypted_content"})
+# What the provider needs to sign in to an MCP server for the user.
+_MCP_SERVER_LISTS = ("mcp_servers", "tools")
+_MCP_SERVER_FIELDS = frozenset({"authorization_token", "authorization", "headers"})
 
 
 def _refuse_json_constant(name: str) -> Any:
@@ -473,17 +925,20 @@ class DLPScanner:
         Returns a list of :class:`DLPMatch` objects (empty if clean).
         Does not modify *text* regardless of the scanner mode.
         """
-        return [
-            DLPMatch(
-                rule_id=rule.rule_id,
-                description=rule.description,
-                match_text=m.group(0),
-                start=m.start(),
-                end=m.end(),
-                severity=rule.severity,
+        found: List[DLPMatch] = []
+        for rule, match in self._matches(text):
+            start, end = _span(rule, match)
+            found.append(
+                DLPMatch(
+                    rule_id=rule.rule_id,
+                    description=rule.description,
+                    match_text=text[start:end],
+                    start=start,
+                    end=end,
+                    severity=rule.severity,
+                )
             )
-            for rule, m in self._matches(text)
-        ]
+        return found
 
     def redact(self, text: str) -> str:
         """Return a copy of *text* with all secrets replaced by
@@ -495,7 +950,7 @@ class DLPScanner:
         """
         # Sorted by start only: on a tie the earlier rule's placeholder wins.
         spans = sorted(
-            ((m.start(), m.end(), f"[REDACTED:{rule.rule_id}]") for rule, m in self._matches(text)),
+            ((*_span(rule, m), f"[REDACTED:{rule.rule_id}]") for rule, m in self._matches(text)),
             key=lambda span: span[0],
         )
         if not spans:
@@ -528,7 +983,8 @@ class DLPScanner:
         (``"type": "thinking"`` or ``"redacted_thinking"``) are left as they
         are: the provider checks their ``signature`` against the ``thinking``
         or ``data`` text. Opaque ``encrypted_content`` values (OpenAI
-        reasoning items) are kept as well. Object keys, numbers and literals
+        reasoning items) are kept as well, and so is the sign-in of an MCP
+        server that the provider calls. Object keys, numbers and literals
         are kept. The result is re-serialized only when something was
         redacted. Text that is not a JSON object or array, and JSON that
         re-serializing would change beyond the redaction (``NaN``,
@@ -546,6 +1002,11 @@ class DLPScanner:
             return self.redact(text)
         if not isinstance(parsed, (dict, list)):
             return self.redact(text)
+        servers: Set[int] = set()
+        if isinstance(parsed, dict):
+            for field in _MCP_SERVER_LISTS:
+                entries = parsed.get(field)
+                servers.update(map(id, entries if isinstance(entries, list) else ()))
         changed = False
         stack: List[Any] = [parsed]
         while stack:
@@ -553,7 +1014,10 @@ class DLPScanner:
             if isinstance(node, dict):
                 if node.get("type") in ("thinking", "redacted_thinking"):
                     continue
-                items = [(k, v) for k, v in node.items() if k not in _OPAQUE_JSON_FIELDS]
+                kept = _OPAQUE_JSON_FIELDS
+                if id(node) in servers and node.get("type") in ("url", "mcp"):
+                    kept |= _MCP_SERVER_FIELDS
+                items = [(k, v) for k, v in node.items() if k not in kept]
             else:
                 items = list(enumerate(node))
             for key, value in items:
