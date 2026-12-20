@@ -2,16 +2,22 @@
 """One check of the configuration file, for every command and for the start.
 
 A problem is an *error* when a value is wrong: the proxy then refuses to start,
-refuses requests, or uses another value. It is a warning when the file has a
-name that no part of TokenPak reads, so that the setting has no effect.
+refuses requests, or uses another value. It is a warning when the setting has no
+effect: no part of TokenPak reads the name, or no part uses the value.
+
+``check_variables`` finds the same two faults in the ``TOKENPAK_*`` variables.
 """
 
 from __future__ import annotations
 
 import difflib
+import importlib.util
 import math
+import os
+import re
 import sys
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import asdict
 from functools import lru_cache
 from itertools import islice
@@ -33,6 +39,8 @@ LIVE_SWITCHES = (
 _MORE: dict[str, object] = {
     "budget_total_tokens": 100_000,
     "capsule_builder.enabled": False,
+    "failover.chain": [],
+    "failover.enabled": False,
     "features.capsule_hot_window": 12,
     "features.capsule_min_chars": 400,
     "features.term_resolver_max_bytes": 512,
@@ -54,6 +62,74 @@ _MORE: dict[str, object] = {
     "reroute.write_handoff_pak": True,
     "status.session_economics.enabled": True,
     "time_forecast_bands.enabled": False,
+}
+
+_LATER = "not active yet"
+_HELPER = "only for programs that call compact_request_body"
+#: Settings whose value no part of TokenPak uses, and what to say about them.
+#: ``tests/config/test_unused_settings.py`` compares this list with the code.
+UNUSED: dict[str, str] = {
+    "budget.total_tokens": "",
+    "budget_total_tokens": "",
+    "budget.validation_gate_cap": "",
+    "capsule.hot_window": "use features.capsule_hot_window",
+    "capsule.min_chars": "use features.capsule_min_chars",
+    "compression.cache_size": _HELPER,
+    "compression.enabled": _LATER,
+    "compression.max_chars": _HELPER,
+    "compression.max_time_ms": _LATER,
+    "compression.max_tokens": _HELPER,
+    "compression.threshold_tokens": _HELPER,
+    "db": "use the variable TOKENPAK_DB with the path of a ledger",
+    "dashboard.require_token": "other computers need TOKENPAK_PROXY_AUTH_TOKEN",
+    "failover.enabled": _LATER,
+    "features.budget_controller": "",
+    "features.cache_registry": "",
+    "features.chat_footer": "",
+    "features.compression_dict": _LATER,
+    "features.error_normalizer": "",
+    "features.failure_memory": "",
+    "features.fidelity_tiers": "",
+    "features.http100_keepalive": "",
+    "features.precondition_gates": "",
+    "features.prefix_registry": "",
+    "features.query_rewriter": "",
+    "features.request_logger": "",
+    "features.retrieval_watchdog": "",
+    "features.router": "",
+    "features.salience_router": "",
+    "features.semantic_cache": _LATER,
+    "features.session_capsules": "",
+    "features.shadow_reader": _HELPER,
+    "features.skeleton": _LATER,
+    "features.stability_scorer": "",
+    "features.stable_cache_control_auto": "",
+    "features.strict_mode": "",
+    "features.trace": "",
+    "features.validation_gate": "",
+    "features.validation_gate_soft": "",
+    "logging.include_request_body": "the log has only the size",
+    "logging.include_response_body": "the log has only the size",
+    "plugins.enabled": "the proxy loads plugins, but never runs them",
+    "plugins.registry_path": "",
+    "rate_limit_rpm": "TokenPak does not limit the requests per minute",
+    "spend_guard.audit_min_cost_usd": "",
+    "spend_guard.default_basis": "",
+    "spend_guard.default_dollar_cap": "use spend_guard.block_cost_usd",
+    "spend_guard.dollar_cap_enabled_by_default": "a limit that you set is always on",
+    "term_resolver.max_bytes": "use features.term_resolver_max_bytes",
+    "term_resolver.top_k": "use features.term_resolver_top_k",
+    "upstream.ollama_timeout": "",
+    "upstream.timeout": "use TOKENPAK_POOL_READ_TIMEOUT",
+    "validation.strict": "use validation.mode: strict",
+    "vault.inject_min_prompt": "",
+    "vault.inject_skip_models": "",
+}
+
+#: The variables of the Spend Guard for settings in this list.
+_GUARD_VARIABLES = {
+    "spend_guard.default_basis": "TOKENPAK_SPEND_GUARD_DEFAULT_BASIS",
+    "spend_guard.dollar_cap_enabled_by_default": "TOKENPAK_SPEND_GUARD_DOLLAR_CAP_ENABLED",
 }
 
 #: Sections with names of their own: providers, channels, keys, rules.
@@ -168,7 +244,14 @@ def _profiles_and_policy() -> tuple[tuple[str, ...], ModuleType]:
 
             return tuple(_PROFILE_PRESETS), policy
     except ValueError as exc:  # A variable. Its value can be a key in the wrong place.
-        raise ValueError(str(exc).partition(":")[0]) from None
+        text = str(exc)
+        wrong = [
+            name
+            for name, value in os.environ.items()
+            if name.startswith("TOKENPAK_") and repr(value) in text
+        ]
+        text = f"{' or '.join(wrong)} has a wrong value" if wrong else text.partition(":")[0]
+        raise ValueError(text) from None
     finally:
         for name in [name for name in sys.modules if name not in before]:
             parent, _, child = name.rpartition(".")
@@ -206,9 +289,138 @@ def known_settings() -> dict[str, object]:
     return known
 
 
-def similar(name: str, known: Mapping[str, object]) -> str:
+def _is(value: object, default: object) -> bool:
+    """Whether *value*, perhaps the text of a variable, is the *default*."""
+    if isinstance(default, bool):
+        return (str(value).strip().lower() in ("1", "true", "yes", "on")) == default
+    if isinstance(default, (int, float)):
+        try:
+            return float(str(value)) == default
+        except ValueError:
+            return False
+    return str(value) == str(default)
+
+
+def _not_used(names: Iterable[str], of: Mapping[str, str]) -> list[Problem]:
+    """One warning for all *names* that change nothing."""
+    texts = [f"{name} ({of[name]})" if of[name] else name for name in sorted(names)]
+    text = f"This version does not use: {', '.join(texts)}."
+    return [Problem(False, "", text)] if texts else []
+
+
+@lru_cache(maxsize=1)
+def variables_in_the_code() -> frozenset[str]:
+    """Each ``TOKENPAK_*`` name in the code of TokenPak and TokenPak Pro."""
+    names: set[bytes] = set()
+    for package in ("tokenpak", "tokenpak_paid"):
+        spec = importlib.util.find_spec(package)
+        for root in map(Path, (spec and spec.submodule_search_locations) or ()):
+            for file in root.rglob("*"):
+                if file.suffix in (".py", ".sh", ".ps1", ".cmd"):
+                    if "tests" not in file.relative_to(root).parts:
+                        with suppress(OSError):  # For example a folder with this name.
+                            text = file.read_bytes()
+                            names.update(re.findall(rb"""["'$%{:](TOKENPAK_\w+)""", text))
+    return frozenset(name.decode("ascii", "ignore") for name in names)
+
+
+#: ``int(os.environ.get("TOKENPAK_…"``, ``int(env["TOKENPAK_…"]`` and
+#: ``get("name", 1, "TOKENPAK_…", int)``.
+_NUMBER_VARIABLE = re.compile(
+    rb"""\b(int|float)\(\s*(?:(?:os\.)?environ\.get\(|\w+\[)\s*"(TOKENPAK_\w+)"(.*)"""
+    rb"""|"(TOKENPAK_\w+)",\s*(?:"\w+",\s*)?(int|float)\b"""
+)
+
+
+#: ``proxy/memory_guard.py`` reads these in a loop, and refuses an empty one.
+_MEMORY_NUMBERS = {
+    "TOKENPAK_MEMORY_TARGET_MB": int,
+    "TOKENPAK_MEMORY_CEILING_MB": int,
+    "TOKENPAK_MEMORY_CHECK_SECS": float,
+    "TOKENPAK_MEMORY_COOLDOWN_SECS": float,
+}
+
+
+@lru_cache(maxsize=1)
+def number_variables() -> dict[str, tuple[type, bool]]:
+    """Each variable that the proxy reads as a number, its type, and if it can be empty."""
+    from tokenpak.core.config_loader import setting_variables
+
+    spec = importlib.util.find_spec("tokenpak")
+    found: dict[str, tuple[type, bool]] = {
+        name: (_MEMORY_NUMBERS[name], False) for name in _MEMORY_NUMBERS
+    }
+    for root in map(Path, (spec and spec.submodule_search_locations) or ()):
+        others = (root / "core/config_loader.py", root / "vault/retrieval/vault_index.py")
+        for file in (*(root / "proxy").rglob("*.py"), *others):
+            for kind, name, rest, other, cast in _NUMBER_VARIABLE.findall(file.read_bytes()):
+                type_ = int if (kind or cast) == b"int" else float
+                # get() and the Spend Guard take an empty variable for a missing one.
+                can_be_empty = bool(other) or b" or " in rest
+                variable = (name or other).decode()
+                found[variable] = (type_, can_be_empty and found.get(variable, (type_, True))[1])
+    # Only ProxyServer() without a port refuses an empty one. Each command gives it a port.
+    found["TOKENPAK_PORT"] = (int, True)
+    settings = setting_variables()
+    for name in UNUSED.keys() & settings.keys():  # These have a message of their own.
+        found.pop(settings[name], None)
+    return found
+
+
+def _wrong_numbers(environ: Mapping[str, str]) -> list[Problem]:
+    """An error for each variable that must be a number and is none."""
+    if not any(name.startswith("TOKENPAK_") for name in environ):
+        return []
+    problems = []
+    for name, (type_, can_be_empty) in sorted(number_variables().items()):
+        value = environ.get(name)
+        if value is None or (can_be_empty and not value.strip()):
+            continue
+        try:
+            type_(value)
+        except ValueError:
+            kind = "a whole number" if type_ is int else "a number"
+            problems.append(Problem(True, name, f"must be {kind}."))
+    return problems
+
+
+def check_variables(environ: Mapping[str, str], *, names: bool = True) -> list[Problem]:
+    """A warning for each variable that changes nothing, and an error for a wrong value.
+
+    Without *names* only the known ones: the search for names that nothing reads
+    goes through the complete code (about 0.2 s).
+    """
+    from tokenpak.core.config_loader import setting_variables
+
+    problems = _wrong_numbers(environ)
+    settings = setting_variables() | _GUARD_VARIABLES
+    try:
+        known = known_settings()
+    except ValueError as exc:
+        return problems or [Problem(True, "", f"The variables were not checked. {exc}.")]
+    used = {variable for name, variable in settings.items() if name not in UNUSED}
+    found = {
+        variable: UNUSED[name].replace("use validation.mode: ", "use TOKENPAK_REQUEST_VALIDATION=")
+        for name, variable in settings.items()
+        if name in UNUSED
+        and variable not in used
+        and not UNUSED[name].startswith(("use features.", "use the variable"))
+        and not _is(environ.get(variable) or known[name], known[name])
+    }
+    problems += _not_used(found, found)
+    if names:
+        read = variables_in_the_code() | set(settings.values())
+        starts = tuple(name for name in read if name.endswith("_"))
+        for name in sorted(environ):
+            if name.startswith("TOKENPAK_") and name not in read and not name.startswith(starts):
+                text = f"no part of TokenPak reads this variable.{similar(name, read)}"
+                problems.append(Problem(False, name, text))
+    return problems
+
+
+def similar(name: str, known: Iterable[str]) -> str:
     """`` Similar: a, b.`` or nothing."""
-    close = difflib.get_close_matches(name, known, 3)
+    close = difflib.get_close_matches(name, sorted(known), 3)
     return f" Similar: {', '.join(close)}." if close else ""
 
 
@@ -248,6 +460,7 @@ def check_settings(data: Mapping[str, Any]) -> list[Problem]:
     known = known_settings()
 
     found: dict[str, Problem] = {}
+    without_effect: list[str] = []
 
     def add(error: bool, name: str, text: str) -> None:
         if text:
@@ -264,6 +477,13 @@ def check_settings(data: Mapping[str, Any]) -> list[Problem]:
                 add(True, "proxy.port", "must be a whole number from 1 to 65535.")
         if proxy.get("host") not in (None, "127.0.0.1", "localhost", "::1"):
             add(False, "proxy.host", _ADDRESS)
+
+    cap = _deep_get(data, "budget.validation_gate_cap")
+    if cap is not None:
+        try:
+            _configured_validation_gate_cap(cap)
+        except ValueError:
+            add(True, "budget.validation_gate_cap", "must be a whole number, 0 or more.")
 
     sections = {name.split(".")[0] for name in known if "." in name}
     for key, value in data.items():
@@ -284,6 +504,9 @@ def check_settings(data: Mapping[str, Any]) -> list[Problem]:
             found_by_the_reader = "." not in key and _deep_get(data, name) is not None
             if name in known and (name in _FLAT_NAMES or found_by_the_reader):
                 add(True, name, _wrong(name, content, known[name]))
+                usual = f"spend_guard.{name.partition('.')[2]}" if key in GUARD_SECTIONS else name
+                if usual in UNUSED and name not in found and not _is(content, known[name]):
+                    without_effect.append(usual)
                 continue
             if name in known and key not in GUARD_SECTIONS:
                 first, _, rest = name.partition(".")
@@ -294,12 +517,6 @@ def check_settings(data: Mapping[str, Any]) -> list[Problem]:
             close = similar(name, known) if len(found) < 20 else ""
             # The guard refuses all requests for a name that it does not know.
             add(key in GUARD_SECTIONS, name, f"no setting has this name{hint or '.'}{close}")
-    cap = _deep_get(data, "budget.validation_gate_cap")
-    if cap is not None:
-        try:
-            _configured_validation_gate_cap(cap)
-        except ValueError:
-            add(True, "budget.validation_gate_cap", "must be a whole number, 0 or more.")
     for name, allowed in {**_WORDS, "profile": profiles}.items():
         chosen = _deep_get(data, name)
         if chosen is None or name in found:
@@ -320,7 +537,8 @@ def check_settings(data: Mapping[str, Any]) -> list[Problem]:
             policy.load_config(raw_config=guard)
         except (OverflowError, TypeError, ValueError) as exc:
             add(True, "spend_guard", str(exc))
-    return sorted(found.values(), key=lambda problem: not problem.error)
+    problems = [*found.values(), *_not_used(without_effect, UNUSED)]
+    return sorted(problems, key=lambda problem: not problem.error)
 
 
 def check_file(path: Path) -> list[Problem]:

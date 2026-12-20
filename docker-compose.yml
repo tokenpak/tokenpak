@@ -1,6 +1,6 @@
 # TokenPak Docker Compose Configuration
 # Quick start: docker compose up -d
-# With Redis cache: docker compose --profile with-cache up -d
+# With Redis for your own programs: docker compose --profile with-cache up -d
 
 services:
   tokenpak:
@@ -63,7 +63,7 @@ services:
     networks:
       - tokenpak-network
 
-  # --- Optional: Redis for distributed caching ---
+  # --- Optional: Redis for your own programs (TokenPak does not use it) ---
   # Enable with: docker compose --profile with-cache up -d
   redis:
     image: redis:7-alpine

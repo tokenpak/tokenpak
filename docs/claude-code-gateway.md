@@ -139,7 +139,7 @@ api.anthropic.com ← sees identical request to direct Claude Code
 
 | Feature | How | Notes |
 |---------|-----|-------|
-| **Vault injection** | Byte-level splice into system array | Budget-limited, relevance-gated |
+| **Vault injection** | Byte-level splice into system array | Off by default (`TOKENPAK_VAULT_INJECTION`); budget-limited, relevance-gated |
 | **Cost tracking** | Response-side `usage` field extraction | Per-model pricing to SQLite |
 | **Request logging** | Structured JSON logs | Model, tokens, latency, status |
 | **Budget enforcement** | Pre-send token estimate check | Returns 429 if exceeded |
@@ -166,9 +166,10 @@ Instead of `json.loads → modify → json.dumps`, the proxy:
 4. All other bytes remain untouched
 
 **Relevance gate:** Injection is skipped when:
-- User prompt is too short (< `TOKENPAK_CC_INJECT_MIN_QUERY` chars, default 50)
+- User prompt is too short (less than 50 characters)
 - No vault blocks score above threshold (`INJECT_MIN_SCORE`, default 2.0)
-- Budget is zero (`TOKENPAK_CC_INJECT_MAX_CHARS=0`)
+
+At most 2,000 characters (about 500 tokens) are added. This limit is fixed.
 
 ### How Claude Code Authenticates
 
@@ -195,13 +196,10 @@ currently not supported."
 | Environment variable | Default | Description |
 |-----------------------------------|---------|--------------------------------------------------------|
 | `ANTHROPIC_BASE_URL` | — | Set to `http://127.0.0.1:8766` for Claude Code clients |
-| `TOKENPAK_CC_INJECT_MAX_CHARS` | `2000` | Max vault injection chars for Claude Code (~500 tokens) |
-| `TOKENPAK_CC_INJECT_MIN_QUERY` | `50` | Min user prompt length to trigger vault injection |
 | `TOKENPAK_INJECT_MIN_SCORE` | `2.0` | Min BM25 relevance score for vault blocks |
 | `TOKENPAK_INJECT_BUDGET` | `4000` | Vault search budget (tokens) — results trimmed by CC max |
 | `TOKENPAK_RETRIEVAL_TIMEOUT_MS` | `2000` | Vault retrieval deadline; timeout forwards the original request unchanged |
-| `TOKENPAK_SEMANTIC_CACHE` | `0` | Enable semantic cache (`1` to enable) |
-| `TOKENPAK_UPSTREAM_TIMEOUT` | `90` | Upstream request timeout in seconds |
+| `TOKENPAK_POOL_READ_TIMEOUT` | `300` | Longest time without data from the provider, in seconds |
 
 ---
 

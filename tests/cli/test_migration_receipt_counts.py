@@ -639,8 +639,9 @@ def test_doctor_displays_fix_output_paths_in_strict_utf8(surrogate_home, mode, s
     assert f"  \u2713 Created {shown(config)}" in text
     assert "caf\u00e9-\\xff" in text
     if scenario == "reset":
-        assert f"  \u2713 Backed up invalid config \u2192 {shown(config)}.backup" in text
-        assert Path(str(config) + ".backup").read_text(encoding="utf-8") == "a: [\n"
+        (copy,) = [file for file in canonical.glob("config.yaml*") if file != config]
+        assert f"  \u2713 Backed up invalid config \u2192 {shown(copy)}" in text.splitlines()
+        assert copy.read_text(encoding="utf-8") == "a: [\n"
     assert (canonical / "cache").is_dir()
 
 

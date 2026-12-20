@@ -303,12 +303,12 @@ docker run -d \
  tokenpak/tokenpak:latest
 ```
 
-Or use Docker Compose for a full stack with Redis cache:
+Or use Docker Compose:
 
 ```bash
 cp config/tokenpak.config.json.example config/tokenpak.config.json
 # Edit config/tokenpak.config.json with your settings
-docker compose --profile with-cache up -d
+docker compose up -d
 ```
 
 ### Monitoring

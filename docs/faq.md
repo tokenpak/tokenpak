@@ -229,7 +229,7 @@ rm ~/.tokenpak/stats.db # nuclear option
 | Data | Location |
 |------|----------|
 | Configuration | `~/.tpk/config.yaml` (`tokenpak config path` shows the file in effect) |
-| Session database | `~/.tokenpak/monitor.db` (or `TOKENPAK_DB` env var) |
+| Session database | `~/.tpk/monitor.db` (`TOKENPAK_HOME` selects another folder) |
 | Vault index | `.tokenpak/registry.db` |
 | Calibration profile | `~/.tokenpak/calibration.json` |
 | Recipes | `~/.tokenpak/recipes/` |
@@ -309,13 +309,6 @@ tokenpak budget alert --at 80
 [DEBUG] Input tokens raw: 8,240 | after compression: 4,891 | saved: 3,349 (40.6%)
 [DEBUG] Forwarding request to api.anthropic.com
 [DEBUG] Response: 200 OK in 1,234ms
-```
-
-### Failover event
-
-```
-[WARN] Primary provider failed: anthropic (timeout)
-[INFO] Failover: anthropic → openai (gpt-4o)
 ```
 
 ### Systemd log commands

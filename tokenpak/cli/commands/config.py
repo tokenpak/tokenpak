@@ -130,7 +130,13 @@ def _in_effect(key: str) -> object:
 def run_set(key: str, value: str) -> int:
     """Write one setting to the configuration file. Returns the exit code."""
     from tokenpak.cli.exit_codes import EXIT_FAILURE, EXIT_OK, EXIT_USAGE
-    from tokenpak.config.check import LIVE_SWITCHES, check_settings, known_settings, similar
+    from tokenpak.config.check import (
+        LIVE_SWITCHES,
+        UNUSED,
+        check_settings,
+        known_settings,
+        similar,
+    )
     from tokenpak.core.config import _config_json_path, _read
     from tokenpak.core.config_loader import (
         GUARD_SECTIONS,
@@ -172,7 +178,7 @@ def run_set(key: str, value: str) -> int:
         return EXIT_FAILURE
 
     print(f"✔ {key} = {parsed}  (saved to {path})")
-    with suppress(ValueError):  # Another wrong value in the file.
+    with suppress(OverflowError, ValueError):  # Another wrong value in the file.
         used = _in_effect(key)
         if used not in (None, parsed):
             print(f"⚠ In effect is {key} = {used}.", file=sys.stderr)
@@ -180,7 +186,10 @@ def run_set(key: str, value: str) -> int:
     if key == "metrics.enabled" and parsed:
         print("  Anonymous metrics: token counts, model, compression ratio, latency only.")
         print("  No prompt/response content is ever collected.")
-    if key not in LIVE_SWITCHES:
+    if key in UNUSED:
+        hint = f" ({UNUSED[key]})" if UNUSED[key] else ""
+        print(f"⚠ This version does not use {key}{hint}.", file=sys.stderr)
+    elif key not in LIVE_SWITCHES:
         print("  Restart the proxy to use it: tokenpak restart")
     return EXIT_OK
 

@@ -50,8 +50,8 @@ class LoggingConfig:
  level: LogLevel = "info" # debug, info, warn, error
  destination: Destination = "file" # file, stdout, syslog
  retention_days: int = 30 # Log file retention
- include_request_body: bool = False # Include full request (privacy)
- include_response_body: bool = False # Include full response (privacy)
+ include_request_body: bool = False # Not used: the log has only the size
+ include_response_body: bool = False # Not used: the log has only the size
  log_dir: Optional[str] = None # Default: ~/.tokenpak/logs
  async_buffer_size: int = 1000 # Buffer size before flush
  flush_interval_sec: int = 5 # Async flush interval
