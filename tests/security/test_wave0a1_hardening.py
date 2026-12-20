@@ -703,7 +703,7 @@ def test_resolve_ctx_schema_has_no_store_path_or_recipient():
     from tokenpak.companion.mcp.tools import TOOLS
 
     schema = {t.name: t for t in TOOLS}["resolve_ctx"].input_schema
-    assert set(schema["properties"]) == {"sha256", "max_bytes"}
+    assert set(schema["properties"]) == {"sha256", "max_bytes", "offset", "length"}
 
 
 def test_estimate_tokens_tool_reads_file_locally(tmp_path, monkeypatch):
