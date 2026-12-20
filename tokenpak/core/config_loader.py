@@ -11,6 +11,7 @@ writes a setting moves the older file to ``config.yaml``.
 
 import json as _json
 import locale
+import math
 import os
 import re
 import sys
@@ -117,57 +118,66 @@ def read_file(path: Path) -> ConfigDict:
 GUARD_SECTIONS = ("spend_guard", "tip_spend_guard")
 
 
-#: What the guard reads in `rolling_caps`, with `per_agent_` for a name in `per_agent`.
-_ROLLING_LIMITS = (
-    "enabled",
-    "window_seconds",
-    "per_agent_max_cost_usd",
-    "per_agent_max_tokens_total",
-    "per_agent_max_cache_read_tokens",
-    "per_fleet_max_cost_usd",
-    "per_fleet_max_tokens_total",
-    "per_fleet_max_cache_read_tokens",
-)
+def is_number(value: object) -> bool:
+    try:
+        return value is not True and math.isfinite(float(cast(Any, value)))
+    except (OverflowError, TypeError, ValueError):
+        return False
 
 
-def _one_spelling(section: Mapping[str, object]) -> Iterator[tuple[str, object]]:
-    """``rolling_caps.per_fleet.max_cost_usd`` as ``rolling_caps_per_fleet_max_cost_usd``.
+def _rolling_caps(block: Mapping[str, object]) -> Iterator[tuple[str, object]]:
+    """``rolling_caps: {per_fleet: {…}}`` as ``rolling_caps_per_fleet_…``.
 
-    The nested names come last, because they win. The guard ignores other
-    names and empty values in ``rolling_caps``, and so does this.
+    A name that the guard does not know stays, because the guard refuses it.
     """
-    yield from ((name, value) for name, value in section.items() if name != "rolling_caps")
-    limits = section.get("rolling_caps")
-    for name, value in limits.items() if isinstance(limits, dict) else ():
-        inner = value.items() if isinstance(value, dict) else ()
-        for flat, content in [(name, value), *((f"{name}_{key}", v) for key, v in inner)]:
-            if flat in _ROLLING_LIMITS and content is not None:
-                yield f"rolling_caps_{flat}", content
+    for name, value in block.items():
+        if name in ("enabled", "window_seconds"):
+            yield f"rolling_caps_{name}", value
+        elif name not in ("per_agent", "per_fleet"):
+            yield f"rolling_caps.{name}", value
+        elif isinstance(value, dict):
+            yield from ((f"rolling_caps_{name}_{inner}", limit) for inner, limit in value.items())
 
 
 def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
     """The guard settings of several configurations as one section; a later one wins.
 
-    Each setting has its flat name here. So one spelling cannot hide a limit in
-    another one. A name without a value replaces nothing.
+    Each setting has its flat name here, so one spelling cannot hide a limit in
+    another one. In one configuration the nested names win, as for the guard.
+    What the guard ignores replaces nothing: a name without a value, and a
+    limit that is not a number.
     """
     merged: ConfigDict = {}
+
+    def add(name: str, value: object) -> None:
+        limit = name.startswith(("rolling_caps_per_agent_", "rolling_caps_per_fleet_"))
+        if name not in merged or (value is not None and (not limit or is_number(value))):
+            merged[name] = value
+
     for source in sources:
-        for alias in GUARD_SECTIONS:
-            section = source.get(alias)
-            for name, value in _one_spelling(section) if isinstance(section, dict) else ():
-                if value is not None or name not in merged:
-                    merged[name] = value
+        found = [source.get(name) for name in GUARD_SECTIONS]
+        sections = [section for section in found if isinstance(section, dict)]
+        for section in sections:
+            for name, value in section.items():
+                if name != "rolling_caps":
+                    add(name, value)
+        for section in sections:
+            nested = section.get("rolling_caps")
+            for name, value in _rolling_caps(nested) if isinstance(nested, dict) else ():
+                add(name, value)
     return merged
 
 
 def with_guard_settings(data: ConfigDict, *older: Mapping[str, object]) -> ConfigDict:
     """*data* with the guard settings that only *older* configurations have."""
-    if any(not isinstance(data.get(name) or {}, dict) for name in GUARD_SECTIONS):
-        return data  # The guard refuses this section.
-    merged = guard_settings(*older, data)
+    for source in (data, *older):
+        for name in GUARD_SECTIONS:
+            if not isinstance(source.get(name) or {}, dict):
+                return {**data, name: source[name]}  # The guard refuses this section.
+    if not guard_settings(*older):
+        return data
     rest = {name: value for name, value in data.items() if name not in GUARD_SECTIONS}
-    return {**rest, GUARD_SECTIONS[0]: merged} if merged else rest
+    return {**rest, GUARD_SECTIONS[0]: guard_settings(*older, data)}
 
 
 def read_current() -> ConfigDict:

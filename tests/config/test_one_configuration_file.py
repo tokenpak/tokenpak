@@ -784,9 +784,7 @@ NAME = "per_fleet_max_tokens_total"
 FLAT, NESTED = f"rolling_caps_{NAME}", "rolling_caps.per_fleet.max_tokens_total"
 
 
-@pytest.mark.parametrize(
-    "text", ["null", "5", "[1]", "{per_fleet: null}", "{per_fleet: 5, nope: 1}"]
-)
+@pytest.mark.parametrize("text", ["null", "5", "[1]", "{per_fleet: null}", "{per_fleet: 5}"])
 def test_a_wrong_nested_limit_stays_without_effect(home, text):
     """As before: an update must not refuse all requests for it."""
     _put(home / "config.yaml", f"spend_guard: {{rolling_caps: {text}, {FLAT}: 5}}\n")
