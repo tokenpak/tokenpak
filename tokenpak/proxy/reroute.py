@@ -932,10 +932,27 @@ def build_reroute_handoff_pak(
     return pak_dict, seed_prompt
 
 
+def _is_from_live_request(path: Path, session_id: str) -> bool:
+    """Whether *path* holds what a real request of this session handed off."""
+    try:
+        metadata = json.loads(path.read_text(encoding="utf-8"))["pak"]["reroute_metadata"]
+        return bool(metadata["live_request"] and metadata["source_session_id"] == session_id)
+    except (OSError, ValueError, LookupError, TypeError, RecursionError):
+        return False
+
+
 def persist_handoff_pak(
-    pak_dict: dict[str, Any], seed_prompt: str, cfg: RerouteConfig, session_id: str
+    pak_dict: dict[str, Any],
+    seed_prompt: str,
+    cfg: RerouteConfig,
+    session_id: str,
+    *,
+    keep_live: bool = False,
 ) -> Optional[str]:
-    """Write a TIP Handoff Pak to ``<tokenpak_home>/paks/handoffs/`` best-effort."""
+    """Write a TIP Handoff Pak to ``<tokenpak_home>/paks/handoffs/`` best-effort.
+
+    With *keep_live*, a file that a real request of this session wrote stays.
+    """
     if not cfg.write_handoff_pak:
         return None
     try:
@@ -943,6 +960,8 @@ def persist_handoff_pak(
         out_dir.mkdir(parents=True, exist_ok=True)
         safe_sid = re.sub(r"[^a-zA-Z0-9_.-]+", "_", session_id or "default")[:48]
         out_path = out_dir / f"reroute_{safe_sid}.pak.json"
+        if keep_live and session_id and _is_from_live_request(out_path, session_id):
+            return None
         payload = {"pak": pak_dict, "seed_prompt": seed_prompt}
         out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return str(out_path)
@@ -970,11 +989,13 @@ def evaluate_reroute(
     horizon_turns_override: Optional[int] = None,
     now_epoch: Optional[float] = None,
     include_handoff: bool = True,
+    live_request: bool = False,
 ) -> RerouteDecision:
     """Compute continue-vs-cold-start economics, topic drift, and reroute recommendation.
 
     Works both on live ``/v1/messages`` proxy requests (with optional ``monitor.db``
     session history) and offline simulations (via ``*_override`` parameters).
+    *live_request* is for a request that goes to the provider, not a question about one.
     """
     cfg = config or load_reroute_config()
     model = str(body.get("model") or "")
@@ -983,6 +1004,7 @@ def evaluate_reroute(
     )
 
     sys_tok, hist_tok, cur_tok, markers, _ = _decompose(body)
+    has_earlier_messages = hist_tok > 0
     if system_tokens_override is not None:
         sys_tok = max(0, int(system_tokens_override))
     if history_tokens_override is not None:
@@ -1184,8 +1206,18 @@ def evaluate_reroute(
             tokens_shed=tokens_shed,
             savings_usd=savings_usd,
         )
+        if live_request:
+            pak_dict["reroute_metadata"]["live_request"] = True
         if action == "reroute":
-            handoff_path = persist_handoff_pak(pak_dict, seed_prompt, cfg, session_id)
+            # A question without the earlier messages knows less than the last real
+            # request of the session, so it does not replace what that request wrote.
+            handoff_path = persist_handoff_pak(
+                pak_dict,
+                seed_prompt,
+                cfg,
+                session_id,
+                keep_live=not (live_request or has_earlier_messages),
+            )
 
     return RerouteDecision(
         action=action,

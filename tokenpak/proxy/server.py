@@ -174,6 +174,9 @@ from .proxy_auth import (
     PROXY_AUTH_ENV_VAR as _PROXY_AUTH_ENV_VAR,
 )
 from .proxy_auth import (
+    _is_proxy_credential,
+)
+from .proxy_auth import (
     check_proxy_auth as _check_proxy_auth,
 )
 from .proxy_auth import (
@@ -1443,6 +1446,11 @@ def _filter_allowlisted_forward_headers(
     }
 
 
+def _is_session_name(value: object) -> bool:
+    """Whether a body can name a session like this: it goes into a file name and a query."""
+    return isinstance(value, str) and len(value) <= 256 and value.strip().isprintable()
+
+
 class _ProxyHandler(BaseHTTPRequestHandler):
     """
     HTTP request handler for the TokenPak proxy.
@@ -1524,18 +1532,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         """Return True iff the request may proceed past the proxy auth gate.
 
         On deny, sends the 401/403 response itself and returns False — the
-        verb handler must return immediately. On allow via the Bearer path,
+        verb handler must return immediately. On allow with the proxy token,
         sets ``self._tokenpak_user_id`` (SHA-256 hex of the supplied token)
-        and ``self._tokenpak_proxy_auth_header`` (the raw client header
-        value) for downstream telemetry + I5 stripping.
+        for downstream telemetry.
         """
         client_ip = self.client_address[0] if self.client_address else ""
         decision = _check_proxy_auth(client_ip, self.headers)
-        # Always initialise the slots so downstream code can rely on them.
+        # Always initialise the slot so downstream code can rely on it.
         if not hasattr(self, "_tokenpak_user_id"):
             self._tokenpak_user_id: str | None = None
-        if not hasattr(self, "_tokenpak_proxy_auth_header"):
-            self._tokenpak_proxy_auth_header: str | None = None
         if not decision.allowed:
             try:
                 self.send_response(decision.status_code)
@@ -1550,12 +1555,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             return False
         if decision.user_id_hash:
             self._tokenpak_user_id = decision.user_id_hash
-            # Capture the raw Authorization value so the upstream-forwarding
-            # path can strip exactly that string (I5 invariant).
-            for k, v in self.headers.items():
-                if isinstance(k, str) and k.lower() == "authorization":
-                    self._tokenpak_proxy_auth_header = v
-                    break
         return True
 
     def _declare_length(self, body: bytes | None, received: bytes | None) -> None:
@@ -2977,7 +2976,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
                         _rr_session = _rr_resolve_session(self.headers, "")
                         _rr_transparent = ps.compilation_mode == "transparent"
-                        if _rr_transparent and _rr_cfg.write_handoff_pak:
+                        # A web page must not choose what a file of the user says.
+                        if (
+                            _rr_transparent or _is_from_web_page(self.headers)
+                        ) and _rr_cfg.write_handoff_pak:
                             from dataclasses import replace as _rr_replace
 
                             _rr_cfg = _rr_replace(_rr_cfg, write_handoff_pak=False)
@@ -2990,6 +2992,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             include_handoff=(
                                 _rr_cfg.mode == "enforce" or _rr_cfg.write_handoff_pak
                             ),
+                            live_request=True,
                         )
                         _rr_bypassed = bool(
                             _rr_decision.bypassed or _rr_pre_bypass or _rr_body_has_skip
@@ -3488,14 +3491,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             fwd_headers["Content-Length"] = str(len(body))
 
         # ── I5 header-allowlist: strip the proxy auth Bearer ──────────
-        # When the proxy auth gate accepted the request via the Bearer path,
-        # the Authorization header carries OUR proxy token, not an upstream
-        # provider credential. It must not leak upstream. Subsequent injection
-        # paths (creds_router, codex OAuth) may set their own Authorization;
-        # those are upstream credentials and remain.
-        _client_auth = getattr(self, "_tokenpak_proxy_auth_header", None)
-        if _client_auth:
-            _strip_proxy_auth_for_upstream(fwd_headers, _client_auth)
+        # An Authorization header can carry OUR proxy token, not an upstream
+        # provider credential. It must not leak upstream, whoever sent it and
+        # in whichever line. Subsequent injection paths (creds_router, codex
+        # OAuth) may set their own Authorization; those are upstream
+        # credentials and remain, like the client's own provider credential.
+        for _name, _value in tuple(fwd_headers.items()):
+            if _name.lower() == "authorization" and _is_proxy_credential(_value):
+                _strip_proxy_auth_for_upstream(fwd_headers, _value)
 
         # A custom route owns its configured credential source. Resolve only
         # the env-var value for this request and never fall through to the
@@ -5053,12 +5056,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         Accepts Messages, Chat Completions and Responses JSON (plus optional override fields:
         ``horizon_turns``, ``cache_state``, ``drift``, ``history_tokens``,
-        ``system_tokens``, ``include_handoff``). No upstream calls or API key required.
+        ``system_tokens``, ``include_handoff``, ``session_id``). ``cache_warmth`` and
+        ``emit_handoff_pak`` are the names that the SDKs and the MCP tool send; the names
+        above win. No upstream calls or API key required.
         """
         from tokenpak.proxy._request_text import has_request_content
         from tokenpak.proxy.config import MONITOR_DB
         from tokenpak.proxy.request_pipeline import _resolve_session_id
-        from tokenpak.proxy.reroute import evaluate_reroute
+        from tokenpak.proxy.reroute import evaluate_reroute, load_reroute_config
         from tokenpak.proxy.token_cache import counter_name
 
         def _send_err(msg: str) -> None:
@@ -5085,9 +5090,31 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             )
             return
 
+        def _given(*names: str) -> Any:
+            return next((payload[n] for n in names if payload.get(n) is not None), None)
+
+        include_handoff = _given("include_handoff", "emit_handoff_pak")
+        if include_handoff is None:
+            # ``null`` under the first name has always meant no handoff.
+            include_handoff = "include_handoff" not in payload
+        if not isinstance(include_handoff, bool):
+            _send_err("include_handoff (or emit_handoff_pak) must be true or false")
+            return
+        session_id = _resolve_session_id(self.headers, "").strip()
+        if not session_id and payload.get("session_id") is not None:
+            if not _is_session_name(payload["session_id"]):
+                _send_err("session_id must be a string of at most 256 printable characters")
+                return
+            session_id = payload["session_id"].strip()
+
         try:
-            session_id = _resolve_session_id(self.headers, "")
-            cache_override = payload.get("cache_state")
+            config = load_reroute_config()
+            if _is_from_web_page(self.headers):
+                # A web page must not choose what a file of the user says.
+                from dataclasses import replace as _replace
+
+                config = _replace(config, write_handoff_pak=False)
+            cache_override = _given("cache_state", "cache_warmth")
             if cache_override not in ("warm", "expired", "cold"):
                 cache_override = None
             horizon_raw = payload.get("horizon_turns")
@@ -5098,12 +5125,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             hist_override = int(hist_raw) if hist_raw is not None else None
             sys_raw = payload.get("system_tokens")
             sys_override = int(sys_raw) if sys_raw is not None else None
-            include_handoff = bool(payload.get("include_handoff", True))
 
             decision = evaluate_reroute(
                 payload,
                 db_path=MONITOR_DB,
                 session_id=session_id,
+                config=config,
                 cache_state_override=cache_override,
                 horizon_turns_override=horizon_override,
                 drift_override=drift_override,
