@@ -80,7 +80,7 @@
       if (this._msgBound) return;
       this._msgBound = true;
       window.addEventListener('message', e => {
-        if (!this._state.dataSource || !e.origin.startsWith(new URL(this._state.dataSource).origin)) return;
+        if (!this._state.dataSource || e.origin !== new URL(this._state.dataSource).origin) return;
         if (e.data.type === 'tp-filter-change') this._emit('tp-filter-change', e.data.payload);
         if (e.data.type === 'tp-trace-click') this._emit('tp-trace-click', e.data.payload);
       });

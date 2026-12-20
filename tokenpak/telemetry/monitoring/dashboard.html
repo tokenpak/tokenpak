@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TokenPak Monitor</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --bad: #c0392b; --good: #1e8449; }
+  body { font: 15px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 60rem; padding: 1.5rem; }
+  header { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; align-items: baseline; }
+  h1 { font-size: 1.4rem; margin: 0; }
+  h2 { font-size: 1.1rem; margin: 2rem 0 .5rem; }
+  #state { font-weight: 600; }
+  #state.up { color: var(--good); }
+  #state.down { color: var(--bad); }
+  dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .75rem; margin: 1.5rem 0 0; }
+  dl div { border: 1px solid var(--line); border-radius: .5rem; padding: .75rem 1rem; }
+  dt { font-size: .85rem; opacity: .75; }
+  dd { font-size: 1.4rem; margin: 0; font-variant-numeric: tabular-nums; }
+  .table { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border-bottom: 1px solid var(--line); padding: .4rem .6rem .4rem 0; text-align: left; vertical-align: top; }
+  td { overflow-wrap: anywhere; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>TokenPak Monitor</h1>
+  <span id="state" role="status">Connecting…</span>
+  <a id="dashboard" href="{{ proxy_dashboard }}" hidden>Open the proxy dashboard</a>
+</header>
+
+<p id="help" hidden>
+  The monitor gets no answer from the proxy. Start the proxy with <code>tokenpak start</code>.
+  This page shows its numbers when it runs.
+</p>
+
+<dl id="numbers" hidden>
+  <div><dt>Requests</dt><dd data-key="requests"></dd></div>
+  <div><dt>Errors</dt><dd data-key="errors"></dd></div>
+  <div><dt>Input tokens</dt><dd data-key="input_tokens"></dd></div>
+  <div><dt>Output tokens</dt><dd data-key="output_tokens"></dd></div>
+  <div><dt>Tokens read from cache</dt><dd data-key="cache_read_tokens"></dd></div>
+  <div><dt>Tokens saved</dt><dd data-key="saved_tokens"></dd></div>
+  <div><dt>Cost</dt><dd data-key="cost" data-money></dd></div>
+  <div><dt>Cost saved</dt><dd data-key="cost_saved" data-money></dd></div>
+</dl>
+
+<h2>Logged errors of the last three days</h2>
+<p id="no-errors">No errors in the log.</p>
+<div class="table" id="error-table" hidden>
+  <table>
+    <thead><tr><th>Time</th><th>Type</th><th>Model</th><th>Message</th></tr></thead>
+    <tbody id="errors"></tbody>
+  </table>
+</div>
+
+<script>
+  const byId = id => document.getElementById(id);
+  const number = new Intl.NumberFormat();
+  const money = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
+
+  async function get(path) {
+    const answer = await fetch(path, { cache: 'no-store' });
+    if (!answer.ok) throw new Error(`HTTP ${answer.status}`);
+    return answer.json();
+  }
+
+  async function showNumbers() {
+    let session = null;
+    try { session = (await get('/api/stats')).session || null; } catch { /* The monitor stopped. */ }
+    byId('state').textContent = session ? 'The proxy runs' : 'The proxy does not answer';
+    byId('state').className = session ? 'up' : 'down';
+    byId('help').hidden = Boolean(session);
+    byId('numbers').hidden = byId('dashboard').hidden = !session;
+    for (const field of document.querySelectorAll('[data-key]')) {
+      const value = session ? session[field.dataset.key] : null;
+      field.textContent = typeof value !== 'number' ? '—' : ('money' in field.dataset ? money : number).format(value);
+    }
+  }
+
+  async function showErrors() {
+    let errors = [];
+    try { errors = (await get('/api/errors?limit=50')).errors; } catch { return; }
+    byId('errors').replaceChildren(...errors.map(entry => {
+      const row = document.createElement('tr');
+      for (const value of [entry.timestamp, entry.error_type, entry.context?.model, entry.message]) {
+        row.insertCell().textContent = value ?? '—';  // Text, not HTML: the log holds text of others.
+      }
+      return row;
+    }));
+    byId('error-table').hidden = !errors.length;
+    byId('no-errors').hidden = Boolean(errors.length);
+  }
+
+  async function repeat(show, seconds) {
+    if (!document.hidden) await show();
+    setTimeout(repeat, seconds * 1000, show, seconds);
+  }
+  repeat(showNumbers, 3);
+  repeat(showErrors, 30);
+</script>
+</body>
+</html>

@@ -19,7 +19,7 @@
     ] %}
     {% for val, label in presets %}
     <button class="preset-btn {% if compare_range == val %}active{% endif %}"
-            onclick="CompareMode.setRange('{{ val }}')">{{ label }}</button>
+            data-click="compare" data-value="{{ val }}">{{ label }}</button>
     {% endfor %}
   </div>
 </div>

@@ -94,7 +94,7 @@
     const cost = data.cost || {};
     const segments = data.segments || [];
 
-    const exportBtn = `<button class="btn btn-sm" onclick="TokenPakPersona.exportTrace(${escHtml(JSON.stringify(data))})">⬇ Export JSON</button>`;
+    const exportBtn = `<button class="btn btn-sm" data-export-trace>⬇ Export JSON</button>`;
 
     let segRows = '';
     if (segments.length) {
@@ -107,8 +107,8 @@
               ${segments.map(s => `
                 <tr>
                   <td>${escHtml(s.segment_type || '—')}</td>
-                  <td>${s.raw_token_count || 0}</td>
-                  <td>${s.final_token_count || 0}</td>
+                  <td>${escHtml(s.raw_token_count || 0)}</td>
+                  <td>${escHtml(s.final_token_count || 0)}</td>
                 </tr>`).join('')}
             </tbody>
           </table>
@@ -125,14 +125,16 @@
           <div class="trace-kv"><span>Provider</span><strong>${escHtml(event.provider || '—')}</strong></div>
           <div class="trace-kv"><span>Model</span><strong>${escHtml(event.model || '—')}</strong></div>
           <div class="trace-kv"><span>Status</span><strong>${escHtml(event.status || '—')}</strong></div>
-          <div class="trace-kv"><span>Duration</span><strong>${event.duration_ms ? event.duration_ms + 'ms' : '—'}</strong></div>
-          <div class="trace-kv"><span>Input tokens</span><strong>${usage.input_tokens || '—'}</strong></div>
-          <div class="trace-kv"><span>Output tokens</span><strong>${usage.output_tokens || '—'}</strong></div>
+          <div class="trace-kv"><span>Duration</span><strong>${escHtml(event.duration_ms ? event.duration_ms + 'ms' : '—')}</strong></div>
+          <div class="trace-kv"><span>Input tokens</span><strong>${escHtml(usage.input_tokens || '—')}</strong></div>
+          <div class="trace-kv"><span>Output tokens</span><strong>${escHtml(usage.output_tokens || '—')}</strong></div>
           <div class="trace-kv"><span>Actual cost</span><strong>${cost.actual_cost != null ? '$' + Number(cost.actual_cost).toFixed(6) : '—'}</strong></div>
           <div class="trace-kv"><span>Savings</span><strong>${cost.savings != null ? '$' + Number(cost.savings).toFixed(6) : '—'}</strong></div>
         </div>
         ${segRows}
       </div>`;
+    container.querySelector('[data-export-trace]')
+      .addEventListener('click', () => window.TokenPakPersona.exportTrace(data));
   }
 
   function escHtml(str) {

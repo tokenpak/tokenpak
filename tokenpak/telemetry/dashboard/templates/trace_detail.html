@@ -2,7 +2,7 @@
 <div class="table-card" style="margin-top:1.5rem;">
   <div class="table-card-header">
     <span class="table-card-title">Trace: <span class="mono" style="color:var(--tp-accent2); font-family:var(--tp-mono);">{{ trace.trace_id }}</span></span>
-    <a href="/v1/exports/trace/{{ trace.trace_id }}" class="btn" target="_blank">⬇ Export JSON</a>
+    <a href="/v1/exports/trace/{{ trace.trace_id|urlencode }}" class="btn" target="_blank">⬇ Export JSON</a>
   </div>
 
   <!-- Summary row -->

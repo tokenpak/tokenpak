@@ -33,7 +33,7 @@ created: 2026-03-24T19:05:55Z
 | `provider` | string | — | Filter to provider (e.g. `anthropic`) |
 | `model` | string | — | Filter to model (e.g. `claude-sonnet-4-5`) |
 | `compact` | boolean | `false` | Compact mode (minimal chrome) |
-| `auth-token` | string | — | API authentication token |
+| `auth-token` | string | — | Not used. An `<iframe>` cannot send a token |
 
 ## JavaScript API
 
@@ -78,20 +78,15 @@ tokenpak-dashboard {
 </iframe>
 ```
 
-## CORS Configuration
+## Embedding on another site
 
-For cross-origin embeds, configure CORS in `server.py`:
+The component shows the dashboard in an `<iframe>`, so it needs no CORS headers. Do not add
+`CORSMiddleware` with `*`: each web page could then read your telemetry.
 
-```python
-from fastapi.middleware.cors import CORSMiddleware
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["https://yoursite.com"],
-    allow_methods=["GET"],
-    allow_headers=["*"],
-)
-```
+- Use `localhost`, an IP address or a name in `TOKENPAK_ALLOWED_HOSTS` in `data-source`.
+- A browser on another computer needs `TOKENPAK_PROXY_AUTH_TOKEN`, which an `<iframe>`
+  cannot send. Put a reverse proxy before the server that adds the `Authorization` header
+  and checks who the user is.
 
 ## Browser Support
 

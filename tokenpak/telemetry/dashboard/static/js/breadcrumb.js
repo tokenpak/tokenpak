@@ -156,13 +156,13 @@
     const chips = filters.map(f => `
       <span class="filter-chip-nav" data-filter-type="${escAttr(f.type)}">
         <span class="chip-label">${escHtml(f.label)}: <strong>${escHtml(truncate(f.value, 20))}</strong></span>
-        <button class="chip-remove" onclick="removeFilter('${escAttr(f.type)}')" aria-label="Remove ${escHtml(f.label)} filter">×</button>
+        <button class="chip-remove" data-remove-filter="${escAttr(f.type)}" aria-label="Remove ${escHtml(f.label)} filter">×</button>
       </span>`).join('');
 
     const searchChip = search
       ? `<span class="filter-chip-nav chip-search">
            <span class="chip-label">ID: <strong>${escHtml(search)}</strong></span>
-           <button class="chip-remove" onclick="removeFilter('search')" aria-label="Remove search filter">×</button>
+           <button class="chip-remove" data-remove-filter="search" aria-label="Remove search filter">×</button>
          </span>`
       : '';
 
@@ -171,10 +171,10 @@
       : '';
 
     container.innerHTML = chips + searchChip + clearAll;
+    container.querySelectorAll('[data-remove-filter]').forEach(btn => {
+      btn.addEventListener('click', () => removeFilter(btn.dataset.removeFilter));
+    });
   }
-
-  // Expose removeFilter globally for chip onclick
-  window.removeFilter = removeFilter;
 
   // ─── Depth indicator render ───────────────────────────────────────────────
 

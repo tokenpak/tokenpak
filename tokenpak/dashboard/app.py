@@ -14,6 +14,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 
 from tokenpak import _json_output
+from tokenpak.core._local_http_guard import _LocalHttpGuard
 from tokenpak.dashboard.settings_persistence import (
     load_settings_context,
     validate_settings,
@@ -765,6 +766,7 @@ def api_settings_current():
 
 def create_dashboard_app() -> FastAPI:
     app = FastAPI(title="TokenPak Dashboard", version="5.0.0")
+    app.add_middleware(_LocalHttpGuard)
     app.include_router(router)
 
     @app.get("/health")
@@ -780,6 +782,7 @@ def create_combined_app() -> FastAPI:
     from tokenpak.vault.ingest.api import router as ingest_router
 
     app = FastAPI(title="TokenPak API + Dashboard", version="5.3.0")
+    app.add_middleware(_LocalHttpGuard)
     app.include_router(ingest_router)
     app.include_router(query_router)
     app.include_router(router)

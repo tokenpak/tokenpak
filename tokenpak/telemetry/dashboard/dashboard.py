@@ -32,7 +32,7 @@ import time
 import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence, TypedDict
 
@@ -41,6 +41,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from tokenpak import _json_output
+from tokenpak.core._local_http_guard import _file_name_part
 from tokenpak.telemetry.rollups import RollupEngine
 from tokenpak.telemetry.storage import TelemetryDB
 
@@ -261,6 +262,26 @@ def _safe_list_traces(
     except Exception as e:
         logger.warning(f"list_traces failed: {e}")
         return []
+
+
+def _utc_time(seconds: object) -> str:
+    """The text for a stored time, or an empty one when it is no time."""
+    try:
+        return datetime.fromtimestamp(float(str(seconds)), timezone.utc).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+    except (ValueError, OverflowError, OSError):
+        return ""
+
+
+def _segment_view(segment: dict[str, Any]) -> dict[str, Any]:
+    """A stored segment with the names that the page and the drawer read."""
+    return {
+        **segment,
+        "tokens_qmd": segment.get("tokens_after_qmd"),
+        "tokens_tp": segment.get("tokens_after_tp"),
+        "content_hash": segment.get("final_hash"),
+    }
 
 
 def _build_glossary_context() -> dict[str, object]:
@@ -707,7 +728,7 @@ def create_dashboard_router(
             indent=2,
         )
 
-        filename = f"tokenpak-trace-{trace_id}.json"
+        filename = f"tokenpak-trace-{_file_name_part(trace_id)}.json"
         return Response(
             content=json_content,
             media_type="application/json",
@@ -759,15 +780,30 @@ def create_dashboard_router(
         request: Request,
         trace_id: str,
         days: int = Query(7),
+        format: str = Query("html"),
     ) -> Response:
-        """HTMX drilldown — full trace detail with segments and hash chain."""
+        """Full trace detail with segments and hash chain.
+
+        HTML for the panel below the timeline, or ``format=json`` for the drawer.
+        """
         loop = asyncio.get_event_loop()
 
         trace_data = await loop.run_in_executor(_executor, storage.get_trace, trace_id)
         event = trace_data.get("event") or {}
         usage = trace_data.get("usage") or {}
         cost = trace_data.get("cost") or {}
-        segments = trace_data.get("segments") or []
+        segments = [_segment_view(segment) for segment in trace_data.get("segments") or []]
+        if event:
+            event = {**event, "ts_iso": _utc_time(event.get("ts"))}
+
+        if format == "json":
+            return Response(
+                _json_output.dumps(
+                    {"event": event, "usage": usage, "cost": cost, "segments": segments}
+                ),
+                status_code=200 if event else 404,
+                media_type="application/json",
+            )
 
         ctx = {
             "request": request,
