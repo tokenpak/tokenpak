@@ -142,6 +142,17 @@ def test_utf_16_stays_as_it_is(path, monkeypatch, text, encoding):
     )
 
 
+def test_a_lone_return_after_a_windows_section_stays(path):
+    path.write_bytes((NOW.replace("\n", "\r\n") + "x\r").encode())
+    assert clean_agents_md(path)[0] is True
+    assert path.read_bytes() == b"x\r"
+
+
+def test_a_heading_with_spaces_is_a_section(path):
+    path.write_bytes(f"{HEADING}  \nMine.\n".encode())
+    assert install(path) == f"{HEADING}  \nMine.\n".encode()
+
+
 def test_a_section_in_a_file_with_old_line_ends(path):
     """Classic Mac files have only returns. There is never a second section."""
     was = ("# Mine\n\n" + NOW).replace("\n", "\r").encode()
