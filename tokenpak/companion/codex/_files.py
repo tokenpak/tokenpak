@@ -35,20 +35,26 @@ def read_bytes(path: Path) -> bytes:
 
 
 def write_text(path: Path, text: str, *, keep_mark: bool = True) -> None:
-    """Write *text* in one step, so that Codex never reads a part of the file.
-
-    The line ends stay as they are, and with *keep_mark* also a byte order mark.
-    """
-    target = path.resolve() if path.is_symlink() else path
+    """Write *text* in one step. The line ends stay, and with *keep_mark* a byte order mark."""
     try:
-        before, old = target.stat(), read_bytes(target)
+        old = read_bytes(path)
     except FileNotFoundError:
-        target.write_bytes(text.replace("\n", os.linesep).encode("utf-8", "surrogateescape"))
-        return
+        old = b""
     line_end = "\r\n" if b"\r\n" in old else "\n" if b"\n" in old else os.linesep
     data = text.replace("\n", line_end).encode("utf-8", "surrogateescape")
     if keep_mark and old.startswith(BOM_UTF8):
         data = BOM_UTF8 + data
+    write_bytes(path, data)
+
+
+def write_bytes(path: Path, data: bytes) -> None:
+    """Write *data* in one step, so that Codex never reads a part of the file."""
+    target = path.resolve() if path.is_symlink() else path
+    try:
+        before = target.stat()
+    except FileNotFoundError:
+        target.write_bytes(data)
+        return
     other_owner = hasattr(os, "geteuid") and before.st_uid != os.geteuid()
     if other_owner or before.st_nlink > 1 or not os.access(target, os.W_OK):
         # A new file would belong to another user (sudo), cut a hard link, or ignore the
