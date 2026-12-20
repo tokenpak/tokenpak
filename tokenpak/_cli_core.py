@@ -4262,15 +4262,18 @@ def _build_stub_parsers(sub: Subparsers) -> None:
                 src = cfg.get("models_source", "?")
                 added = cfg.get("providers_added", [])
                 updated = cfg.get("providers_updated", [])
-                cc = cfg.get("claude_code_backend", False)
+                removed = cfg.get("providers_removed", [])
                 print(f"    Models source {src}")
                 if added:
                     print(f"    Providers +   {', '.join(added)}")
                 if updated:
                     print(f"    Providers ~   {', '.join(updated)}")
-                if cc:
-                    print("    Backend       tokenpak-claude-code enabled")
-                if not (added or updated):
+                if removed:
+                    print(f"    Providers -   {', '.join(removed)}")
+                    print(
+                        "                  This backend is gone. Choose another model in OpenClaw."
+                    )
+                if not (added or updated or removed):
                     print("    No changes — already in sync.")
             print("")
             return 0

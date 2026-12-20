@@ -34,7 +34,6 @@ def nonfinite(request):
 def _handler(cls=ForwardProxyHandler):
     handler = cls.__new__(cls)
     handler.wfile = io.BytesIO()
-    handler.wfile.close = Mock()  # SSE closes the connection after its last event.
     handler.send_response = Mock()
     handler.send_header = Mock()
     handler.end_headers = Mock()
@@ -76,36 +75,6 @@ def test_cost_forecast(nonfinite, monkeypatch):
     build.assert_called_once()
     _assert_payload(handler.wfile.getvalue())
     handler.send_response.assert_called_once_with(200)
-
-
-def test_local_backend_sse(nonfinite):
-    handler = _handler()
-    handler._send_claude_code_sse(
-        {
-            "content": [{"type": "text", "text": "hello"}],
-            "usage": {
-                "input_tokens": nonfinite,
-                "output_tokens": nonfinite,
-                "cache_creation_input_tokens": nonfinite,
-                "cache_read_input_tokens": nonfinite,
-            },
-        }
-    )
-    lines = handler.wfile.getvalue().decode().splitlines()
-    events = [
-        loads_strict(line[6:])
-        for line in lines
-        if line.startswith("data: ") and line != "data: [DONE]"
-    ]
-    assert len(events) == 6
-    assert events[0]["message"]["usage"] == {
-        "input_tokens": None,
-        "output_tokens": 0,
-        "cache_creation_input_tokens": None,
-        "cache_read_input_tokens": None,
-    }
-    assert events[4]["usage"]["output_tokens"] is None
-    assert events[2]["delta"]["text"] == "hello"
 
 
 @pytest.mark.parametrize("path", ["/stats/last", "/stats/session"])

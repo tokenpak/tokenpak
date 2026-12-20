@@ -33,13 +33,13 @@
 #
 # DOCTOR COMPATIBILITY (summary):
 #   `openclaw doctor` and `doctor --repair` are SAFE to run alongside this
-#   integration. Provider entries, auth profiles, and the X-TokenPak-Backend
-#   header are preserved. If `doctor --repair` normalises per-model
-#   contextWindow values, the next gateway restart re-runs this script and
-#   restores them automatically. Don't try to use `$include` indirection to
-#   isolate TokenPak settings — OpenClaw's config writer expands and
-#   inlines includes on every write-back; the ExecStartPre re-injection
-#   pattern is the only resilient strategy on current OpenClaw releases.
+#   integration. Provider entries and auth profiles are preserved. If
+#   `doctor --repair` normalises per-model contextWindow values, the next
+#   gateway restart re-runs this script and restores them automatically.
+#   Don't try to use `$include` indirection to isolate TokenPak settings —
+#   OpenClaw's config writer expands and inlines includes on every
+#   write-back; the ExecStartPre re-injection pattern is the only resilient
+#   strategy on current OpenClaw releases.
 
 set -euo pipefail
 
@@ -169,6 +169,8 @@ def interleave(model_cfg, pm):
 
     # Find the original (non-tokenpak) primary
     prov = primary.split("/", 1)[0] if "/" in primary else ""
+    if prov == "tokenpak-claude-code":
+        return model_cfg, False  # Its backend is gone: the agent needs its fallbacks.
     if is_tp(prov):
         # Already tokenpak — just clear fallbacks
         if model_cfg.get("fallbacks", []):
@@ -297,21 +299,6 @@ def copy_auth(config, pm):
             order[tpn] = [k.replace(f"{orig}:", f"{tpn}:") for k in order[orig]]
             changed = True
 
-    # Claude Code backend uses anthropic auth (same OAuth token)
-    cc_name = "tokenpak-claude-code"
-    cc_profile = f"{cc_name}:manual"
-    if cc_profile not in profiles:
-        # Copy from tokenpak-anthropic or anthropic
-        for src in ["tokenpak-anthropic:manual", "anthropic:manual"]:
-            if src in profiles:
-                profiles[cc_profile] = {**profiles[src], "provider": cc_name}
-                changed = True
-                log(f"Copied auth: {src} -> {cc_profile}")
-                break
-    if cc_name not in order:
-        order[cc_name] = [cc_profile]
-        changed = True
-
     return changed
 
 def copy_auth_files(pm):
@@ -327,14 +314,6 @@ def copy_auth_files(pm):
                         new_key = key.replace(f"{orig}:", f"{tpn}:")
                         if new_key not in profiles:
                             profiles[new_key] = {k: v for k, v in {**prof, "provider": tpn}.items() if k != "apiKey"}; mod = True
-            # Claude Code backend auth — copy from anthropic
-            cc_profile = "tokenpak-claude-code:manual"
-            if cc_profile not in profiles:
-                for src in ["tokenpak-anthropic:manual", "anthropic:manual"]:
-                    if src in profiles:
-                        profiles[cc_profile] = {**profiles[src], "provider": "tokenpak-claude-code"}
-                        mod = True
-                        break
             if mod: save_json(Path(af), auth); changed = True
         except Exception as e:
             log(f"Warning: {af}: {e}")
@@ -342,51 +321,21 @@ def copy_auth_files(pm):
 
 # ── 5. Process ────────────────────────────────────────────────────────
 
-def inject_claude_code_provider(providers):
-    """Add tokenpak-claude-code provider — routes OpenClaw through Claude Code CLI.
-
-    Dynamically copies models from tokenpak-anthropic (or anthropic) so new
-    models are picked up automatically. Each model gets a "(Claude Code)"
-    suffix in the display name.
-    """
+def remove_claude_code_provider(config):
+    """Remove tokenpak-claude-code: TokenPak 1.37.0 has no such backend any more."""
     name = "tokenpak-claude-code"
-
-    # Copy models from the anthropic provider (tokenpak-anthropic or anthropic)
-    source = providers.get("tokenpak-anthropic") or providers.get("anthropic") or {}
-    source_models = source.get("models", [])
-
-    models = []
-    for m in source_models:
-        cc_model = dict(m)
-        # Add "(Claude Code)" suffix to display name
-        orig_name = cc_model.get("name", cc_model["id"])
-        if "(Claude Code)" not in orig_name:
-            cc_model["name"] = f"{orig_name} (Claude Code)"
-        # Zero cost — subscription billing
-        cc_model["cost"] = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
-        models.append(cc_model)
-
-    if not models:
-        log(f"Skipped {name}: no anthropic models to copy")
-        return False
-
-    want = {
-        "baseUrl": PROXY_URL,
-        "api": "anthropic-messages",
-        "headers": {"X-TokenPak-Backend": "claude-code"},
-        "models": models,
-    }
-
-    existing = providers.get(name, {})
-    existing_ids = {m["id"] for m in existing.get("models", [])}
-    want_ids = {m["id"] for m in models}
-    if (existing.get("baseUrl") == PROXY_URL
-            and existing.get("headers", {}).get("X-TokenPak-Backend") == "claude-code"
-            and existing_ids == want_ids):
-        return False  # already up to date
-
-    providers[name] = want
-    log(f"Injected: {name} (Claude Code backend, {len(models)} models — synced from anthropic)")
+    providers = config["models"]["providers"]
+    headers = providers.get(name, {}).get("headers")
+    if not isinstance(headers, dict) or headers.get("X-TokenPak-Backend") != "claude-code":
+        return False  # There is none, or it is not ours.
+    del providers[name]
+    auth = config.get("auth", {})
+    auth.get("profiles", {}).pop(f"{name}:manual", None)
+    auth.get("order", {}).pop(name, None)
+    allowlist = config.get("agents", {}).get("defaults", {}).get("models", {})
+    for ref in [ref for ref in allowlist if ref.startswith(f"{name}/")]:
+        del allowlist[ref]
+    log(f"Removed: {name} (this backend is gone; choose another model for agents that use it)")
     return True
 
 def process_main(path):
@@ -399,7 +348,7 @@ def process_main(path):
     config["models"]["mode"] = "merge"
 
     c1, pm = mirror_providers(config["models"]["providers"])
-    c1b = inject_claude_code_provider(config["models"]["providers"])
+    c1b = remove_claude_code_provider(config)
     c2 = interleave_defaults(config, pm)  # no-op when not EXCLUSIVE
     c3 = interleave_agents(config, pm)    # no-op when not EXCLUSIVE
     c4 = update_allowlist(config, pm)
@@ -537,13 +486,13 @@ def sync_codex_jwt():
 #
 # The openclaw-adapter hook (initiative
 # 2026-04-28-openclaw-adapter-session-binding) writes
-# ``~/.openclaw/sessions/active.json`` on every ``message:received`` /
+# ``sessions/active.json`` in the OpenClaw folder on every ``message:received`` /
 # ``message:sent`` event so the tokenpak proxy can bind the session UUID
 # as ``journal.db.session_id``. Installing it on a fleet host:
 #   1. Copy bundle (``handler.js`` + ``HOOK.md`` + ``tests/test-active-json.js``)
-#      to ``~/.openclaw/hooks/openclaw-adapter/``.
+#      to ``hooks/openclaw-adapter/`` in the OpenClaw folder.
 #   2. Add (or upgrade) ``hooks.internal.entries.openclaw-adapter`` in
-#      ``~/.openclaw/openclaw.json``.
+#      ``openclaw.json``.
 #   3. Idempotent — re-running is a clean no-op when nothing has changed,
 #      a clean upgrade when the bundle drifted.
 # Additive only (``feedback_tokenpak_additive_only``) — never removes the
@@ -659,7 +608,7 @@ def install_openclaw_adapter():
 
     desired = {
         "enabled": True,
-        "path": str(Path("~/.openclaw/hooks/openclaw-adapter")),
+        "path": str(Path("~") / ".openclaw" / "hooks" / "openclaw-adapter"),
     }
     current = entries.get("openclaw-adapter") or {}
     needs_patch = (

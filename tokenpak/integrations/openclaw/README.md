@@ -2,15 +2,18 @@
 
 This directory contains TokenPak's local OpenClaw integration scripts and hook
 bundle. The integration is additive: it installs a session-binding hook for
-OpenClaw traffic and leaves existing provider/runtime configuration intact.
+OpenClaw traffic and leaves existing provider/runtime configuration intact. One
+entry goes: the provider `tokenpak-claude-code` that earlier versions added,
+because TokenPak 1.37.0 removed its backend. Choose another model for agents
+that use it.
 
 ## Inventory
 
 | Path | Purpose |
 |---|---|
-| `tokenpak-inject.sh` | Installs or upgrades the OpenClaw hook bundle and patches `~/.openclaw/openclaw.json` with an enabled `openclaw-adapter` entry. |
+| `tokenpak-inject.sh` | Installs or upgrades the OpenClaw hook bundle and patches `openclaw.json` in the OpenClaw folder with an enabled `openclaw-adapter` entry. |
 | `tokenpak-uninstall.sh` | Removes the `openclaw-adapter` hook bundle and its `openclaw.json` entry. |
-| `hooks/openclaw-adapter/handler.js` | Writes the active OpenClaw session to `~/.openclaw/sessions/active.json` on message events. |
+| `hooks/openclaw-adapter/handler.js` | Writes the active OpenClaw session to `sessions/active.json` in the OpenClaw folder on message events. |
 | `hooks/openclaw-adapter/HOOK.md` | Documents the hook events, output schema, safeguards, compatibility, and rollback path. |
 | `hooks/openclaw-adapter/tests/test-active-json.js` | Node smoke test for the hook's `active.json` writer behavior. |
 

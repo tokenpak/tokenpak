@@ -1,38 +1,17 @@
 """tokenpak.sdk.openclaw — OpenClaw gateway adapter.
 
-Supports two execution backends:
-
-  **api** (default): OpenClaw → tokenpak proxy → Anthropic API
-      Standard HTTP forwarding with full pipeline (compression, caching, dedup).
-
-  **claude_code**: OpenClaw → tokenpak proxy → claude -p --resume
-      Routes through Claude Code for tool use, CLAUDE.md context, subscription
-      billing, and persistent multi-turn sessions via --resume.
-
-The backend is selected by the ``X-TokenPak-Backend: claude-code`` header
-on the incoming request. OpenClaw configures this per-provider in its
-config (e.g. ``tokenpak-claude-code`` provider vs ``tokenpak-anthropic``).
-
-Session mapping:
-  Each OpenClaw session ID (from ``X-OpenClaw-Session`` header or message
-  metadata) maps to a Claude Code session UUID. The mapping persists in
-  ``~/.tokenpak/openclaw_sessions.json`` so conversations survive restarts.
+OpenClaw sends its requests to the TokenPak proxy, which forwards them to the
+provider (compression, caching and deduplication as for other clients).
 """
 
 from __future__ import annotations
 
 import json
 import os
-import subprocess
-import time
-import uuid
 from pathlib import Path
-from typing import Any, TypedDict, cast
+from typing import TypedDict, cast
 
-from tokenpak import _paths
 from tokenpak.sdk.base import TokenPakAdapter
-
-_SESSION_MAP_PATH = _paths.write_home() / "openclaw_sessions.json"
 
 
 class _ModelConfig(TypedDict, total=False):
@@ -52,257 +31,13 @@ class _SetupResult(TypedDict, total=False):
     path: str
     providers_added: list[str]
     providers_updated: list[str]
-    claude_code_backend: bool
+    providers_removed: list[str]
     models_source: str
     error: str
 
 
-def _find_claude_binary() -> str | None:
-    """Locate the Claude Code CLI.
-
-    The tokenpak proxy runs under systemd user units whose PATH is often
-    ``/usr/bin:/bin`` — it does NOT include npm/pip-user install dirs.
-    Mirrors the discovery walk a deployment-specific wrapper script performs,
-    so instances stay consistent without per-host env tweaks.
-
-    Override: ``TOKENPAK_CLAUDE_BIN`` env var (absolute path) wins.
-    """
-    override = os.environ.get("TOKENPAK_CLAUDE_BIN", "").strip()
-    if override and Path(override).is_file() and os.access(override, os.X_OK):
-        return override
-
-    # Fleet-standard candidate dirs, in precedence order. Matches
-    # agent-claude-worker.sh's discover_bin() walk.
-    import shutil as _shutil
-
-    home = Path.home()
-    candidates = [
-        home / ".npm-global" / "bin" / "claude",
-        home / ".local" / "bin" / "claude",
-        Path("/usr/local/bin/claude"),
-        Path("/usr/bin/claude"),
-        home / "bin" / "claude",
-    ]
-    for p in candidates:
-        if p.is_file() and os.access(p, os.X_OK):
-            return str(p)
-
-    # Last resort: PATH lookup (honors whatever env systemd gave us)
-    found = _shutil.which("claude")
-    if found:
-        return found
-    return None
-
-
-_SESSION_MAP: dict[str, str] | None = None
-
-
-def _load_session_map() -> dict[str, str]:
-    global _SESSION_MAP
-    if _SESSION_MAP is not None:
-        return _SESSION_MAP
-    if _SESSION_MAP_PATH.exists():
-        try:
-            _SESSION_MAP = cast(dict[str, str], json.loads(_SESSION_MAP_PATH.read_text()))
-        except Exception:
-            _SESSION_MAP = {}
-    else:
-        _SESSION_MAP = {}
-    return _SESSION_MAP
-
-
-def _save_session_map() -> None:
-    if _SESSION_MAP is None:
-        return
-    _SESSION_MAP_PATH.parent.mkdir(parents=True, exist_ok=True)
-    _SESSION_MAP_PATH.write_text(json.dumps(_SESSION_MAP, indent=2))
-
-
-def _get_claude_session(openclaw_session: str) -> tuple[str, bool]:
-    """Map an OpenClaw session ID to a Claude Code session UUID.
-
-    Returns (claude_session_uuid, is_new).
-    """
-    smap = _load_session_map()
-    if openclaw_session in smap:
-        return smap[openclaw_session], False
-    # New session
-    claude_id = str(uuid.uuid4())
-    smap[openclaw_session] = claude_id
-    _save_session_map()
-    return claude_id, True
-
-
-def execute_via_claude_code(
-    openclaw_session: str,
-    messages: list[dict[str, Any]],
-    model: str = "",
-    system: str = "",
-    max_tokens: int = 4096,
-    workspace: str = "",
-) -> dict[str, Any]:
-    """Execute a request through Claude Code via ``tokenpak claude -p --resume``.
-
-    This is called by the proxy when ``X-TokenPak-Backend: claude-code`` is set.
-
-    Args:
-        openclaw_session: OpenClaw's session/conversation ID.
-        messages: Anthropic-format messages array.
-        model: Model to use. Empty means "let the CLI use its configured
-            default" — the response then reports the model as empty/unknown
-            rather than inventing a model id.
-        system: System prompt (if any).
-        max_tokens: Max output tokens.
-
-    Returns:
-        Anthropic-format response dict with usage metrics.
-    """
-    claude_session, is_new = _get_claude_session(openclaw_session)
-
-    # Extract the latest user message (Claude Code maintains history via --resume)
-    latest_msg = ""
-    for m in reversed(messages):
-        if m.get("role") == "user":
-            content = m.get("content", "")
-            if isinstance(content, list):
-                latest_msg = " ".join(b.get("text", "") for b in content if b.get("type") == "text")
-            else:
-                latest_msg = str(content)
-            break
-
-    if not latest_msg:
-        return _error_response("No user message found in request")
-
-    # Build the command — use `claude` directly (not `tokenpak claude`)
-    # to avoid the companion launcher re-setting ANTHROPIC_BASE_URL to the proxy.
-    claude_bin = _find_claude_binary()
-    if claude_bin is None:
-        return _error_response(
-            "claude binary not found — install Claude Code CLI or set "
-            "TOKENPAK_CLAUDE_BIN to its absolute path"
-        )
-    cmd = [claude_bin]
-    if model:
-        cmd.extend(["--model", model])
-
-    if is_new:
-        cmd.extend(["--session-id", claude_session])
-    else:
-        cmd.extend(["--resume", claude_session])
-
-    cmd.extend(["--output-format", "json"])
-    cmd.append("-p")
-    # Message goes via stdin — avoids OS arg size limit (~128KB)
-
-    # Execute — use a clean env that points directly at Anthropic API,
-    # NOT back through the proxy (which would create a request loop).
-    _env = os.environ.copy()
-    _env.pop("ANTHROPIC_BASE_URL", None)  # remove proxy redirect
-    _env["DISABLE_PROMPT_CACHING"] = "1"  # avoid cache overhead for short msgs
-    # Bare mode: strip Claude Code native context (CLAUDE.md, auto memory,
-    # prompt history, permissions) — OpenClaw injects its own.
-    _env["TOKENPAK_COMPANION_BARE"] = "1"
-
-    # Working directory: use explicit workspace, or resolve from OpenClaw default
-    _cwd = workspace or os.environ.get(
-        "OPENCLAW_WORKSPACE",
-        str(Path.home() / ".openclaw" / "workspace"),
-    )
-    if not Path(_cwd).is_dir():
-        _cwd = str(Path.home())  # fallback to home if workspace doesn't exist
-
-    t0 = time.monotonic()
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=latest_msg,
-            capture_output=True,
-            text=True,
-            timeout=300,
-            env=_env,
-            cwd=_cwd,
-        )
-    except subprocess.TimeoutExpired:
-        return _error_response("Claude Code session timed out (300s)")
-    except FileNotFoundError:
-        return _error_response("tokenpak or claude command not found")
-
-    elapsed = time.monotonic() - t0
-
-    if proc.returncode != 0 and not proc.stdout.strip():
-        error_msg = proc.stderr.strip()[:300] or f"Exit code {proc.returncode}"
-        return _error_response(error_msg)
-
-    # Parse Claude Code JSON output
-    output = proc.stdout.strip()
-    if output.startswith("{"):
-        try:
-            data = json.loads(output)
-            # Convert Claude Code JSON to Anthropic API response format
-            return _format_anthropic_response(data, model, elapsed)
-        except json.JSONDecodeError:
-            pass
-
-    # Plain text fallback
-    return {
-        "id": f"msg_{uuid.uuid4().hex[:24]}",
-        "type": "message",
-        "role": "assistant",
-        "content": [{"type": "text", "text": output}],
-        "model": model,
-        "stop_reason": "end_turn",
-        "usage": {
-            "input_tokens": len(latest_msg) // 4,
-            "output_tokens": len(output) // 4,
-        },
-    }
-
-
-def _format_anthropic_response(
-    data: dict[str, object], model: str, elapsed: float
-) -> dict[str, object]:
-    """Convert Claude Code --output-format json to Anthropic API format."""
-    result_text = data.get("result", "")
-    usage = cast(dict[str, object], data.get("usage", {}) or {})
-    cost = data.get("cost_usd", 0)
-
-    # If the JSON already has Anthropic-format fields, pass through
-    if data.get("type") == "message":
-        return data
-
-    return {
-        "id": f"msg_{uuid.uuid4().hex[:24]}",
-        "type": "message",
-        "role": "assistant",
-        "content": [{"type": "text", "text": result_text}],
-        "model": model,
-        "stop_reason": data.get("stop_reason", "end_turn"),
-        "usage": {
-            "input_tokens": usage.get("input_tokens", 0),
-            "output_tokens": usage.get("output_tokens", 0),
-            "cache_read_input_tokens": usage.get("cache_read_input_tokens", 0),
-            "cache_creation_input_tokens": usage.get("cache_creation_input_tokens", 0),
-        },
-    }
-
-
-def _error_response(message: str) -> dict[str, object]:
-    """Build an Anthropic-format error response."""
-    return {
-        "type": "error",
-        "error": {
-            "type": "api_error",
-            "message": message,
-        },
-    }
-
-
 class OpenClawAdapter(TokenPakAdapter):
-    """Adapter for OpenClaw gateway environments.
-
-    Supports ``backend="api"`` (default HTTP forwarding) and
-    ``backend="claude_code"`` (route through Claude Code CLI).
-    """
+    """Adapter for OpenClaw gateway environments."""
 
     provider_name = "openclaw"
 
@@ -327,8 +62,7 @@ class OpenClawAdapter(TokenPakAdapter):
         }
 
     def send(self, prepared_request: dict[str, object]) -> dict[str, object]:
-        """Send via HTTP (standard path). For claude_code backend,
-        the proxy calls execute_via_claude_code() directly."""
+        """Send the request over HTTP."""
         import httpx
 
         headers = {"content-type": "application/json"}
@@ -499,9 +233,6 @@ _PROVIDER_TEMPLATES: dict[str, _ProviderConfig] = {
             {"id": "gemini-2.5-pro", "name": "Gemini 2.5 Pro", "cost": {"input": 0, "output": 0}},
         ],
     },
-    # tokenpak-claude-code is NOT in this static template — its models
-    # are synced dynamically from the anthropic provider at setup time.
-    # See _build_claude_code_provider() below.
 }
 
 
@@ -510,57 +241,30 @@ def detect_openclaw() -> bool:
     return bool(discover_openclaw_configs())
 
 
-def _build_claude_code_provider(
-    providers: dict[str, _ProviderConfig],
-    proxy_url: str,
-    result: _SetupResult,
-) -> None:
-    """Build tokenpak-claude-code by syncing models from anthropic provider.
+def _remove_claude_code_provider(config: dict[str, object]) -> bool:
+    """Remove the provider for the old claude-code backend, which answers 410 now.
 
-    Copies all models from tokenpak-anthropic (or anthropic), appends
-    "(Claude Code)" to display names, and sets the X-TokenPak-Backend header.
-    Automatically picks up new models when the anthropic provider is updated.
+    Only the entry that TokenPak wrote goes, with its sign-in and its models in
+    the list of allowed models. An agent that uses one of these models keeps its
+    setting, because only the user can choose another one.
     """
     name = "tokenpak-claude-code"
-    source: _ProviderConfig = (
-        providers.get("tokenpak-anthropic") or providers.get("anthropic") or {}
-    )
-    source_models = source.get("models", [])
 
-    if not source_models:
-        return
+    def part(*path: str) -> dict[str, object]:
+        value: object = config
+        for key in path:
+            value = value.get(key) if isinstance(value, dict) else None
+        return value if isinstance(value, dict) else {}
 
-    models: list[_ModelConfig] = []
-    for m in source_models:
-        cc = cast(_ModelConfig, dict(m))
-        orig_name = cc.get("name", cc["id"])
-        if "(Claude Code)" not in orig_name:
-            cc["name"] = f"{orig_name} (Claude Code)"
-        cc["cost"] = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
-        models.append(cc)
-
-    existing = providers.get(name, {})
-    existing_ids = {m["id"] for m in existing.get("models", [])}
-    want_ids = {m["id"] for m in models}
-
-    if (
-        existing.get("baseUrl") == proxy_url
-        and existing.get("headers", {}).get("X-TokenPak-Backend") == "claude-code"
-        and existing_ids == want_ids
-    ):
-        return  # already up to date
-
-    providers[name] = {
-        "baseUrl": proxy_url,
-        "api": "anthropic-messages",
-        "headers": {"X-TokenPak-Backend": "claude-code"},
-        "models": models,
-    }
-
-    if name in existing_ids:
-        result["providers_updated"].append(name)
-    else:
-        result["providers_added"].append(name)
+    if part("models", "providers", name, "headers").get("X-TokenPak-Backend") != "claude-code":
+        return False
+    del part("models", "providers")[name]
+    part("auth", "profiles").pop(f"{name}:manual", None)
+    part("auth", "order").pop(name, None)
+    allowed = part("agents", "defaults", "models")
+    for model in [model for model in allowed if model.startswith(f"{name}/")]:
+        del allowed[model]
+    return True
 
 
 def _setup_single_openclaw(
@@ -576,7 +280,7 @@ def _setup_single_openclaw(
         "path": str(config_path),
         "providers_added": [],
         "providers_updated": [],
-        "claude_code_backend": False,
+        "providers_removed": [],
     }
 
     if not config_path.exists():
@@ -638,8 +342,8 @@ def _setup_single_openclaw(
             if providers[name].get("baseUrl", "").startswith("http://localhost"):
                 providers[name]["baseUrl"] = proxy_url
 
-    # Build tokenpak-claude-code dynamically from anthropic models
-    _build_claude_code_provider(providers, proxy_url, result)
+    if _remove_claude_code_provider(config):
+        result["providers_removed"].append("tokenpak-claude-code")
 
     # Ensure auth profiles exist for tokenpak providers
     if "auth" not in config:
@@ -650,17 +354,9 @@ def _setup_single_openclaw(
     if "order" not in auth:
         auth["order"] = {}
 
-    # Auth profile set = every tokenpak-* provider we just
-    # templated + the dynamically-built tokenpak-claude-code (when
-    # present). Keeping the list derived from `providers` avoids a
-    # hardcoded enum and honors the always-build-dynamic rule.
-    auth_targets = [n for n in _PROVIDER_TEMPLATES]
-    if "tokenpak-claude-code" in providers:
-        auth_targets.append("tokenpak-claude-code")
-
     profiles = cast(dict[str, object], auth["profiles"])
     order = cast(dict[str, object], auth["order"])
-    for name in auth_targets:
+    for name in _PROVIDER_TEMPLATES:
         profile_key = f"{name}:manual"
         if profile_key not in profiles:
             profiles[profile_key] = {
@@ -669,10 +365,6 @@ def _setup_single_openclaw(
             }
         if name not in order:
             order[name] = [profile_key]
-
-    # Check if claude-code backend is configured
-    if "tokenpak-claude-code" in providers:
-        result["claude_code_backend"] = True
 
     # Atomic write
     tmp = config_path.with_suffix(".json.tmp")
@@ -703,7 +395,7 @@ def setup_openclaw(
         {
           "configs": [
             {"path": str, "providers_added": [...], "providers_updated": [...],
-             "claude_code_backend": bool, "models_source": str},
+             "providers_removed": [...], "models_source": str},
             ...
           ],
           "total_added": int,
@@ -734,7 +426,6 @@ def setup_openclaw(
 
 __all__ = [
     "OpenClawAdapter",
-    "execute_via_claude_code",
     "detect_openclaw",
     "discover_openclaw_configs",
     "setup_openclaw",

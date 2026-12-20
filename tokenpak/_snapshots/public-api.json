@@ -14709,10 +14709,6 @@
     },
     {
       "module": "tokenpak.sdk.openclaw",
-      "name": "execute_via_claude_code"
-    },
-    {
-      "module": "tokenpak.sdk.openclaw",
       "name": "setup_openclaw"
     },
     {

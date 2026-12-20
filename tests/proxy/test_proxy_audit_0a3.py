@@ -16,6 +16,7 @@ import random
 import re
 import socket
 import sqlite3
+import subprocess
 import threading
 import time
 from contextlib import closing, contextmanager
@@ -830,103 +831,23 @@ def test_creds_router_explicit_and_rule_layers_respect_scope_hosts(
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture
-def backend_calls(monkeypatch):
-    from tokenpak.proxy import server as server_module
-
-    calls: list[bytes] = []
-
-    def backend(self, body):
-        calls.append(body)
-        self.send_response(200)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
-    monkeypatch.setattr(server_module._ProxyHandler, "_handle_claude_code_backend", backend)
-    return calls
-
-
-@pytest.mark.parametrize(
-    ("env", "token", "auth", "status"),
-    [
-        (None, None, None, 410),
-        (None, "proxy-token", "Bearer proxy-token", 410),
-        ("1", None, None, 410),
-        ("1", None, "Bearer anything", 410),
-        ("1", "proxy-token", None, 410),
-        ("1", "proxy-token", "Bearer wrong-token", 410),
-        ("1", "proxy-token", "Basic proxy-token", 410),
-        ("1", "proxy-token", "Bearer", 410),
-        ("0", "proxy-token", "Bearer proxy-token", 410),
-        ("maybe", "proxy-token", "Bearer proxy-token", 410),
-        ("1", "proxy-token", "Bearer proxy-token", 200),
-        ("true", "proxy-token", "bearer  proxy-token ", 200),
-    ],
-)
-def test_claude_code_backend_is_gone_unless_opted_in_with_proxy_auth(
-    tmp_path, monkeypatch, sink, backend_calls, env, token, auth, status
-):
-    with _running_proxy(tmp_path, monkeypatch, sink) as (port, _):
-        if env is not None:
-            monkeypatch.setenv("TOKENPAK_CLAUDE_CODE_BACKEND", env)
-        if token is not None:
-            monkeypatch.setenv("TOKENPAK_PROXY_AUTH_TOKEN", token)
-        headers = {"Content-Type": "application/json", "X-TokenPak-Backend": "claude-code"}
-        if auth is not None:
-            headers["Authorization"] = auth
-        got, _, raw = _request(port, "POST", "/v1/messages", body=_messages_body(), headers=headers)
-    assert got == status
-    if status == 410:
-        assert _error_type(raw) == "backend_gone"
-        assert backend_calls == []
-    else:
-        assert len(backend_calls) == 1
-    assert sink.requests == []
-
-
-@pytest.mark.parametrize(
-    ("user_id", "headers", "expected"),
-    [
-        pytest.param("earlier-request", {}, False, id="earlier-auth-no-header"),
-        pytest.param(
-            "earlier-request", {"Authorization": "Bearer wrong"}, False, id="earlier-wrong"
-        ),
-        pytest.param(None, {"Authorization": "Bearer proxy-token"}, True, id="valid"),
-        pytest.param(None, {"Authorization": "Bearer \ud800"}, False, id="surrogate"),
-        pytest.param(None, {"Authorization": "Bearer  "}, False, id="empty-token"),
-        pytest.param(None, None, False, id="no-headers"),
-    ],
-)
-def test_backend_opt_in_checks_the_token_on_every_request(monkeypatch, user_id, headers, expected):
-    from tokenpak.proxy import server as server_module
-
-    monkeypatch.setenv("TOKENPAK_PROXY_AUTH_TOKEN", "proxy-token")
-
-    class _Handler:
-        pass
-
-    handler = _Handler()
-    # A keep-alive connection keeps the identity of an earlier request;
-    # it must not stand in for this request's token.
-    handler._tokenpak_user_id = user_id
-    handler.headers = headers
-    assert server_module._ProxyHandler._has_proxy_auth_token(handler) is expected
-
-
 @pytest.mark.parametrize("value", ["claude-code", "Claude-Code", " claude-code "])
-def test_claude_code_backend_header_spellings_are_all_gone(
-    tmp_path, monkeypatch, sink, backend_calls, value
-):
+@pytest.mark.parametrize("old_settings", [False, True])
+def test_the_claude_code_backend_is_gone(tmp_path, monkeypatch, sink, value, old_settings):
+    """Up to 1.36.1 the variable and the proxy token started a local program."""
+    headers = {"Content-Type": "application/json", "x-tokenpak-backend": value}
+    monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_options: pytest.fail("started"))
     with _running_proxy(tmp_path, monkeypatch, sink) as (port, _):
-        line = _raw(
-            port,
-            (
-                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n"
-                f"x-tokenpak-backend: {value}\r\n\r\n{{}}"
-            ).encode(),
+        if old_settings:  # _running_proxy deletes both variables.
+            monkeypatch.setenv("TOKENPAK_CLAUDE_CODE_BACKEND", "1")
+            monkeypatch.setenv("TOKENPAK_PROXY_AUTH_TOKEN", "proxy-token")
+            headers["Authorization"] = "Bearer proxy-token"
+        status, _, raw = _request(
+            port, "POST", "/v1/messages", body=_messages_body(), headers=headers
         )
-    assert _status(line) == 410
-    assert backend_calls == []
+    assert (status, _error_type(raw)) == (410, "backend_gone")
+    assert "Send the request without X-TokenPak-Backend." in str(raw)
+    assert sink.requests == []
 
 
 @pytest.mark.parametrize(
@@ -1052,9 +973,7 @@ def test_the_asgi_server_refuses_a_compliance_route_too(monkeypatch):
     asyncio.run(run())
 
 
-def test_other_backend_values_and_bytes_are_routed_normally(
-    tmp_path, monkeypatch, sink, backend_calls
-):
+def test_other_backend_values_and_bytes_are_routed_normally(tmp_path, monkeypatch, sink):
     with _running_proxy(tmp_path, monkeypatch, sink) as (port, _):
         statuses = [
             _request(
@@ -1076,7 +995,6 @@ def test_other_backend_values_and_bytes_are_routed_normally(
         )
     assert statuses == [200, 200, 200]
     assert encoded < 500
-    assert backend_calls == []
 
 
 # ---------------------------------------------------------------------------
