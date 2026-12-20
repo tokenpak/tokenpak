@@ -426,16 +426,22 @@ Vault injection is disabled for the `claude-code-sdk` profile.
 TokenPak does not send requests through Amazon Bedrock or another compliance
 provider. Earlier versions of this page said that
 `TOKENPAK_COMPLIANCE_PROVIDER=bedrock` and the header
-`X-TokenPak-Compliance: bedrock` do this. That was wrong: up to version 1.36.1
-these requests went to the normal provider, for Claude Code to
-`api.anthropic.com`. If you used one of them for data that must stay in Bedrock,
-check what you sent.
+`X-TokenPak-Compliance: bedrock` do this. That was wrong: these requests went to
+the normal provider, for Claude Code to `api.anthropic.com`. If you used one of
+them for data that must stay in Bedrock, check what you sent.
 
-Later versions refuse such a request with HTTP 400
-(`compliance_route_unavailable`) and do not send it.
+Versions after 1.36.1 stop such a request when TokenPak can see the setting:
 
-To use Claude Code with Bedrock, connect it directly (`CLAUDE_CODE_USE_BEDROCK=1`).
-These requests do not go through TokenPak.
+| Where the setting is | After 1.36.1 |
+|----------------------|--------------|
+| The variable, for the proxy when it starts | The proxy refuses each model request with HTTP 400 (`compliance_route_unavailable`) |
+| The header line `X-TokenPak-Compliance: bedrock` in a request | The proxy refuses this request in the same way |
+| The variable, for `tokenpak claude` | Claude Code does not start |
+| The variable, only in the shell where you start `claude` | **Nothing sees it: the request goes to the normal provider** |
+
+To use Claude Code with Bedrock, connect it directly with
+`CLAUDE_CODE_USE_BEDROCK=1` and your AWS credentials. These requests do not go
+through TokenPak.
 
 ---
 

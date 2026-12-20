@@ -1217,7 +1217,10 @@ async def _handle_connect_tunnel(
     Handle an HTTP CONNECT tunnel request by bridging client ↔ remote TCP.
     Called from the custom TCP server when CONNECT is detected.
     """
-    if _should_intercept(f"https://{host}") and _compliance_route.refusal(None) is not None:
+    from .server import _FORWARD_PROVIDER_DOMAINS, _host_in_domains, _normalize_policy_host
+
+    known_provider = _host_in_domains(_normalize_policy_host(host), _FORWARD_PROVIDER_DOMAINS)
+    if known_provider and _compliance_route.refusal(None) is not None:
         client_writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
         await client_writer.drain()
         client_writer.close()
