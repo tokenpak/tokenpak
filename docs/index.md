@@ -151,7 +151,7 @@ tokenpak cost # Cost report
 tokenpak savings # Token savings
 
 # Compression
-tokenpak compress # Dry-run compression
+tokenpak compress --file request.json # Make JSON smaller, offline
 tokenpak demo # Offline fixture demo
 tokenpak debug list # View recent request traces
 

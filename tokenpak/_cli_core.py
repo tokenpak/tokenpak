@@ -11268,11 +11268,13 @@ def _build_compress_parser(sub: Subparsers) -> argparse.ArgumentParser:
     """Build the compress command parser."""
     p_compress = sub.add_parser(
         "compress",
-        help="Compress text/JSON/code content",
+        help="Make JSON smaller without loss, or shorten text with --lossy",
         description=(
-            "Compress a piece of text, JSON, or code using TokenPak's compression.\n"
+            "Make JSON smaller without loss. Text, code and all other content stay as they are.\n"
             "Shows estimated token savings. Use --raw to pipe just the UTF-8 result.\n"
-            "JSON requests retain all fields. Simple message arrays can lose exact duplicates.\n\n"
+            "--lossy shortens other content: it removes lines and says how many. Of exact copies\n"
+            "in a plain array of messages, only the last one stays. Other JSON, and text that\n"
+            "starts like JSON (with [ or {), never loses anything.\n\n"
             "The default HTTP proxy does not invoke this body-compaction path.\n"
             "Use this command explicitly to compress arbitrary content.\n\n"
             "Example:\n"
@@ -11283,6 +11285,15 @@ def _build_compress_parser(sub: Subparsers) -> argparse.ArgumentParser:
     p_compress.add_argument("--file", "-f", help="Input file path (reads from stdin if omitted)")
     p_compress.add_argument(
         "--verbose", "-v", action="store_true", help="Preview compressed content"
+    )
+    p_compress.add_argument(
+        "--lossy", action="store_true", help="Shorten content that is not JSON. Lines get lost"
+    )
+    p_compress.add_argument(
+        "--target-tokens",
+        type=int,
+        metavar="N",
+        help="With --lossy: also cut the result at about N tokens",
     )
     output = p_compress.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="Output as machine-readable JSON")
