@@ -2,16 +2,16 @@
 TokenPak Proxy-Level Authentication Gate
 ========================================
 
-Opt-in middleware that enforces ``Authorization: Bearer <token>`` on
-**non-localhost** requests when ``TOKENPAK_PROXY_AUTH_TOKEN`` is set in the
-environment. Localhost (``127.0.0.1`` / ``::1``) is always trusted to preserve
+Opt-in middleware that enforces ``Authorization: Bearer <token>`` or
+``X-TokenPak-Auth: <token>`` on **non-localhost** requests when
+``TOKENPAK_PROXY_AUTH_TOKEN`` is set in the environment. Localhost (``127.0.0.1`` / ``::1``) is always trusted to preserve
 the long-standing single-user developer workflow.
 
 Decision tree
 -------------
 
 ================== ============================== ============= ====================
-client_ip          TOKENPAK_PROXY_AUTH_TOKEN      Authorization Decision
+client_ip          TOKENPAK_PROXY_AUTH_TOKEN      Token sent    Decision
 ================== ============================== ============= ====================
 localhost          (any)                           (any)         allow (mode=localhost)
 non-localhost      unset                           (any)         403 (mode=forbidden)
@@ -27,12 +27,15 @@ on; unset, empty, ``0``, ``false``, ``no`` and ``off`` leave it off (case and
 surrounding spaces are ignored). Any other value turns it on, so a mistyped
 value never opens the proxy to the network.
 
-Bearer comparison uses :func:`hmac.compare_digest` to be timing-safe.
+``X-TokenPak-Auth`` is for a client that needs ``Authorization`` for its provider, as
+OpenAI clients do. One correct header is enough.
+
+The comparison uses :func:`hmac.compare_digest` to be timing-safe.
 
 Identity
 --------
 
-When the gate allows a request via the Bearer path, the decision exposes
+When the gate allows a request with the token, the decision exposes
 ``user_id_hash`` — the lower-case hex SHA-256 of the supplied token. This is
 the *only* identity that downstream telemetry (``telemetry-row.user_id``) ever
 sees. The raw token is never logged, persisted, or copied to outbound headers.
@@ -40,8 +43,9 @@ sees. The raw token is never logged, persisted, or copied to outbound headers.
 I5 header-allowlist
 -------------------
 
-The Authorization header that carried the *proxy* auth token must NOT be
-forwarded upstream. The upstream provider (Anthropic, OpenAI, Google, …) gets
+A header that carried the *proxy* auth token must NOT be forwarded upstream.
+No ``X-TokenPak-*`` header ever is (see ``proxy/headers.py``), and an
+``Authorization`` with another value is the credential of the provider and stays. The upstream provider (Anthropic, OpenAI, Google, …) gets
 its own credential from the request's ``x-api-key`` header or from a credential
 the proxy injects server-side; the proxy auth Bearer token lives only between
 the client and the proxy. :func:`strip_proxy_auth_for_upstream` enforces this
@@ -70,6 +74,12 @@ _REQUIRE_LOCALHOST_OFF: frozenset[str] = frozenset({"", "0", "false", "no", "off
 LOCAL_IPS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 """Client addresses that bypass the auth gate (single-user dev workflow)."""
 
+_WRAPPER_HEADER = "x-tokenpak-auth"
+#: Headers with a key of TokenPak itself. Nothing may store them.
+_OWN_KEY_HEADERS: frozenset[str] = frozenset(
+    {_WRAPPER_HEADER, "x-tokenpak-dashboard-token", "x-tokenpak-key", "x-tpk-key"}
+)
+
 _DECISION_LOCALHOST = "localhost"
 _DECISION_BEARER = "bearer"
 _DECISION_MISSING = "missing"
@@ -94,11 +104,11 @@ class ProxyAuthDecision:
     error_body : bytes
         JSON body to send when ``allowed`` is False (empty otherwise).
     user_id_hash : str | None
-        SHA-256 hex of the proxy auth token when the Bearer path matched, else
+        SHA-256 hex of the proxy auth token when the request carried it, else
         None. Downstream telemetry must use this — never the raw token.
     mode : str
-        One of ``localhost``, ``bearer``, ``missing``, ``forbidden`` — useful
-        for structured logging.
+        One of ``localhost``, ``bearer`` (the token in one of its two headers),
+        ``missing``, ``forbidden`` — useful for structured logging.
     """
 
     allowed: bool
@@ -138,20 +148,43 @@ def _require_localhost(env: Mapping[str, str]) -> bool:
     return raw.strip().lower() not in _REQUIRE_LOCALHOST_OFF
 
 
-def _extract_authorization(headers: object) -> Optional[str]:
-    """Return the Authorization header value (case-insensitive) or None."""
+def _first_value(headers: object, wanted: str) -> Optional[str]:
+    """Return the first value of the header *wanted* (case-insensitive) or None."""
     if headers is None:
         return None
     if hasattr(headers, "items"):
         for k, v in headers.items():
-            if isinstance(k, str) and k.lower() == "authorization" and isinstance(v, str):
+            if isinstance(k, str) and k.lower() == wanted.lower() and isinstance(v, str):
                 return v
     if hasattr(headers, "get"):
-        for variant in ("Authorization", "authorization", "AUTHORIZATION"):
+        for variant in (wanted.title(), wanted.lower(), wanted.upper()):
             v = headers.get(variant)
             if isinstance(v, str) and v:
                 return v
     return None
+
+
+def _sent_proxy_token(headers: object, expected: str) -> Optional[str]:
+    """Return the proxy token when the request carries it in one of its two headers."""
+    scheme, *rest = (_first_value(headers, "Authorization") or "").strip().split(None, 1) or [""]
+    bearer = rest[0] if rest and scheme.lower() == "bearer" else ""
+    for supplied in (_first_value(headers, _WRAPPER_HEADER) or "", bearer):
+        supplied = supplied.strip()
+        # Bytes, because ``compare_digest`` refuses text that is not ASCII.
+        if supplied and hmac.compare_digest(
+            supplied.encode("utf-8", "surrogatepass"), expected.encode("utf-8", "surrogatepass")
+        ):
+            return supplied
+    return None
+
+
+def _is_proxy_credential(authorization: str) -> bool:
+    """Whether an ``Authorization`` on its way to a provider is the proxy token."""
+    expected = os.environ.get(PROXY_AUTH_ENV_VAR, "").strip()
+    value = authorization.strip()
+    return bool(expected) and (
+        value == expected or value.endswith((f" {expected}", f"\t{expected}"))
+    )
 
 
 def hash_token(token: str) -> str:
@@ -228,28 +261,8 @@ def check_proxy_auth(
             mode=_DECISION_FORBIDDEN,
         )
 
-    auth_header = _extract_authorization(headers)
-    if not auth_header:
-        return ProxyAuthDecision(
-            allowed=False,
-            status_code=401,
-            error_body=_err("unauthorized", "invalid or missing proxy auth token"),
-            user_id_hash=None,
-            mode=_DECISION_MISSING,
-        )
-
-    parts = auth_header.strip().split(None, 1)
-    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1]:
-        return ProxyAuthDecision(
-            allowed=False,
-            status_code=401,
-            error_body=_err("unauthorized", "invalid or missing proxy auth token"),
-            user_id_hash=None,
-            mode=_DECISION_MISSING,
-        )
-
-    supplied = parts[1].strip()
-    if not hmac.compare_digest(supplied, expected):
+    supplied = _sent_proxy_token(headers, expected)
+    if supplied is None:
         return ProxyAuthDecision(
             allowed=False,
             status_code=401,
