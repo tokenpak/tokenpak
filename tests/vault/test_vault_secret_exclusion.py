@@ -7,7 +7,6 @@ them reads the files on its own.
 
 from __future__ import annotations
 
-import gc
 import json
 import os
 import sqlite3
@@ -912,8 +911,11 @@ def test_the_repair_deletes_the_search_files(tmp_path, caplog):
     assert "An old search cache stays" in caplog.text
 
 
+@pytest.mark.filterwarnings(
+    "error::ResourceWarning", "error::pytest.PytestUnraisableExceptionWarning"
+)
 def test_a_running_search_goes_on_after_a_repair(tmp_path, capsys):
-    """The proxy looks for a new index only every few minutes."""
+    """The proxy looks for a new index only every few minutes, and leaves no file open."""
     write(tmp_path, "note.md")
     health = VaultHealth(vault_dir=tmp_path, stale_seconds=-1)
     health.repair()
@@ -922,11 +924,9 @@ def test_a_running_search_goes_on_after_a_repair(tmp_path, capsys):
     words = SECRET.replace("-", " ")
     for _ in range(2):
         assert len(running.search(words, 5, 0.0)) == 1
-        gc.collect()  # Windows does not delete a file that is open.
         health.repair()
         assert not running.db_path.exists()
     assert len(running.search(words, 5, 0.0)) == 1
-    gc.collect()
     running.db_path.write_bytes(b"")  # As after a search of an older version
     assert len(running.search(words, 5, 0.0)) == 1
     assert "error" not in capsys.readouterr().out
@@ -941,12 +941,10 @@ def test_searches_at_the_same_time_after_a_repair_all_find_the_text(tmp_path):
     words = SECRET.replace("-", " ")
     with ThreadPoolExecutor(8) as pool:
         for _ in range(4):
-            gc.collect()
             health.repair()
             found = list(pool.map(lambda _: len(running.search(words, 5, 0.0)), range(8)))
             assert found == [5] * 8
     with patch.object(running, "_reload", side_effect=sqlite3.OperationalError("locked")):
-        gc.collect()
         health.repair()
         assert running.db_path.exists() or running.search(words, 5, 0.0) == []
 
@@ -962,7 +960,6 @@ def test_the_search_database_keeps_no_text_of_a_dropped_file(tmp_path):
     health.repair()
     os.utime(health.index_path, (time.time() + 9, time.time() + 9))
     search_in_sqlite(health.tokenpak_dir, "ordinary")
-    gc.collect()  # The last connection that closes writes everything into the file.
     assert SECRET.encode() not in stored(health.tokenpak_dir / "retrieval.db")
 
 

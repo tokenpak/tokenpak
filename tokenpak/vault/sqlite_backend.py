@@ -44,6 +44,7 @@ import re
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Dict, List, Tuple, TypedDict, cast
 
@@ -165,8 +166,8 @@ class SQLiteRetrievalBackend:
 
         with self._lock:
             try:
-                conn = self._connect()
-                return self._bm25_search(conn, query_terms, top_k, min_score)
+                with closing(self._connect()) as conn:
+                    return self._bm25_search(conn, query_terms, top_k, min_score)
             except sqlite3.Error as e:
                 print(f"  ⚠️ SQLite retrieval search error: {e}")
                 return []
@@ -233,12 +234,17 @@ class SQLiteRetrievalBackend:
     # ------------------------------------------------------------------
 
     def _connect(self) -> sqlite3.Connection:
+        """Open the database. The caller closes it: an open file cannot be deleted on Windows."""
         conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA cache_size=-16000")  # 16 MB page cache
-        # The text of a block must not stay in the database after its row.
-        conn.execute("PRAGMA secure_delete=ON").fetchall()
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA cache_size=-16000")  # 16 MB page cache
+            # The text of a block must not stay in the database after its row.
+            conn.execute("PRAGMA secure_delete=ON").fetchall()
+        except sqlite3.Error:
+            conn.close()
+            raise
         return conn
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
@@ -286,10 +292,9 @@ class SQLiteRetrievalBackend:
         if not self.db_path.exists():
             return 0.0
         try:
-            conn = self._connect()
-            self._ensure_schema(conn)
-            row = conn.execute("SELECT value FROM meta WHERE key='index_mtime'").fetchone()
-            conn.close()
+            with closing(self._connect()) as conn:
+                self._ensure_schema(conn)
+                row = conn.execute("SELECT value FROM meta WHERE key='index_mtime'").fetchone()
             return float(row[0]) if row else 0.0
         except sqlite3.Error:
             return 0.0
@@ -564,13 +569,12 @@ class SQLiteRetrievalBackend:
         if not self.db_path.exists():
             return {}
         try:
-            conn = self._connect()
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                "SELECT block_id, source_path, risk_class, must_keep, raw_tokens, content "
-                "FROM blocks"
-            ).fetchall()
-            conn.close()
+            with closing(self._connect()) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    "SELECT block_id, source_path, risk_class, must_keep, raw_tokens, content "
+                    "FROM blocks"
+                ).fetchall()
             return {
                 str(r["block_id"]): {
                     "block_id": str(r["block_id"]),
