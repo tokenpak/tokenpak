@@ -170,3 +170,30 @@ def test_broken_plugin_environment_is_safe(monkeypatch):
 
     discovered = _cli_core._discover_plugin_commands(force=True)
     assert discovered == {}
+
+
+@pytest.mark.parametrize(
+    ("needed", "message"),
+    [
+        (1, ""),
+        (2, "tokenpak update"),
+        ("1", "wrong plugin_api_version: '1'"),
+        (None, "wrong plugin_api_version: None"),
+        (True, "wrong plugin_api_version: True"),
+        (0, "wrong plugin_api_version: 0"),
+    ],
+)
+def test_a_command_for_a_later_interface_does_not_start(monkeypatch, capsys, needed, message):
+    """The command says which version it needs. Without that, it is version 1."""
+    called = []
+
+    def _command(argv):
+        called.append(argv)
+        return 5
+
+    _command.plugin_api_version = needed
+    _patch_entry_points(monkeypatch, [_FakeEntryPoint("daemon", _command)])
+    assert _cli_core._dispatch_plugin_command("daemon", []) == (3 if message else 5)
+    assert bool(called) == (not message)
+    error = capsys.readouterr().err
+    assert message in error and bool(error) == bool(message)

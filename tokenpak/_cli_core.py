@@ -46,10 +46,16 @@ from tokenpak._update_cache import (
     _update_cache_lock,
     _update_nudge_opted_out,
 )
+from tokenpak.core.contracts._plugin_protocol import (
+    API_VERSION,
+    PRO_COMMANDS,
+    PluginCommand,
+    plugin_commands,
+    supports,
+)
 
 CommandArgs = argparse.Namespace
 CommandHandler = Callable[[CommandArgs], object]
-PluginCommand = Callable[[list[str]], int | None]
 JsonObject = dict[str, object]
 
 if TYPE_CHECKING:
@@ -448,8 +454,8 @@ _COMMAND_GROUPS = {
         ("lock", "File lock management"),
         ("run", "Schedule macro runs"),
         ("replay", "Replay captured sessions"),
-        ("audit", "Audit log surface (Pro)"),
-        ("compliance", "Compliance report surface (Pro)"),
+        ("audit", "Not implemented"),
+        ("compliance", "Compliance reports (Pro)"),
         ("validate", "Validate JSON files"),
         ("config-check", "Validate config"),
         ("diff", "Show context changes"),
@@ -529,7 +535,7 @@ def _core_command_names(parser: argparse.ArgumentParser | None = None) -> set[st
 
     Plugin discovery also excludes every name in this set, so widening it to
     the real parser strictly improves the guarantee that a plugin cannot
-    shadow a built-in.
+    shadow a built-in. The one exception is ``PRO_COMMANDS`` for TokenPak Pro.
     """
     names = set(_ALL_COMMANDS) | set(_EXTRA_KNOWN_COMMANDS)
     try:
@@ -562,74 +568,21 @@ def registered_command_names(
     return names
 
 
-# ── Plugin command discovery (tokenpak.commands entry-point group) ────────────
+# ── Plugin commands (tokenpak.commands entry-point group) ─────────────────────
 #
-# Installed plugins (e.g. the premium tier) register additional CLI verbs under
-# the ``tokenpak.commands`` setuptools entry-point group. Each entry point
-# resolves to a callable that takes the remaining argv list and returns an int
-# exit code; that callable is the plugin's own gated wrapper, so entitlement
-# enforcement lives entirely inside the plugin — the core CLI only routes to it.
-#
-# Built-in verbs always win on a name collision: a plugin can never shadow a
-# command that ships in the core CLI. Discovery is lazy (only walked when an
-# unknown verb is seen or full help is rendered) and cached for the process.
-#
-# Discovery is on by default. Set ``TOKENPAK_ENABLE_PLUGINS=0`` to disable it
-# (e.g. for a fully hermetic core-only invocation).
+# Installed packages can add commands (see tokenpak/plugin_api.py). A plugin's
+# callable has its own license check. The core CLI only starts it. Packages are
+# read when an unknown command or the full help needs them, and only once.
 
 _plugin_commands_cache: dict[str, EntryPoint] | None = None
 
 
-def _plugins_enabled() -> bool:
-    """Return False only when discovery is explicitly disabled via env."""
-    val = os.environ.get("TOKENPAK_ENABLE_PLUGINS")
-    if val is None:
-        return True
-    return val.strip().lower() not in ("0", "false", "no", "off")
-
-
 def _discover_plugin_commands(force: bool = False) -> dict[str, EntryPoint]:
-    """Discover CLI verbs registered under the ``tokenpak.commands`` group.
-
-    Returns a mapping of ``verb name -> entry point``, excluding any verb whose
-    name collides with a built-in command (built-ins always win). The result is
-    cached for the lifetime of the process. Returns an empty dict when discovery
-    is disabled or no plugins are installed. Never raises — a broken plugin
-    environment must not break the core CLI.
-    """
+    """The commands of installed plugins, which replace no command that works here."""
     global _plugin_commands_cache
-    if _plugin_commands_cache is not None and not force:
-        return _plugin_commands_cache
-
-    discovered: dict[str, EntryPoint] = {}
-    if not _plugins_enabled():
-        _plugin_commands_cache = discovered
-        return discovered
-
-    core_names = _core_command_names()
-    try:
-        from importlib.metadata import entry_points
-
-        eps = entry_points()
-        # Python 3.12+ exposes .select(); older returns a dict-like mapping.
-        command_eps: Sequence[EntryPoint]
-        if hasattr(eps, "select"):
-            command_eps = tuple(eps.select(group="tokenpak.commands"))
-        else:  # pragma: no cover - legacy importlib.metadata
-            legacy_eps = cast(Mapping[str, Sequence[EntryPoint]], eps)
-            command_eps = legacy_eps.get("tokenpak.commands", [])
-
-        for ep in command_eps:
-            # Built-in verbs win on collision: never let a plugin shadow core.
-            if ep.name in core_names or ep.name in discovered:
-                continue
-            discovered[ep.name] = ep
-    except Exception:
-        # Any failure to read entry points leaves the core CLI fully functional.
-        discovered = {}
-
-    _plugin_commands_cache = discovered
-    return discovered
+    if _plugin_commands_cache is None or force:
+        _plugin_commands_cache = plugin_commands(_core_command_names())
+    return _plugin_commands_cache
 
 
 def _dispatch_plugin_command(verb: str, argv: list[str]) -> int:
@@ -652,6 +605,21 @@ def _dispatch_plugin_command(verb: str, argv: list[str]) -> int:
     except Exception as exc:  # pragma: no cover - defensive
         print(
             f"❌ Failed to load plugin command '{verb}': {exc}",
+            file=sys.stderr,
+        )
+        return 3
+    needed = getattr(func, "plugin_api_version", 1)
+    if type(needed) is not int or needed < 1:
+        print(
+            f"❌ The plugin command '{verb}' has a wrong plugin_api_version: {needed!r}. "
+            "It must be a whole number from 1. Tell its author.",
+            file=sys.stderr,
+        )
+        return 3
+    if not supports(needed):
+        print(
+            f"❌ The plugin command '{verb}' needs version {needed!r} of the plugin interface. "
+            f"This TokenPak has version {API_VERSION}. Run `tokenpak update`.",
             file=sys.stderr,
         )
         return 3
@@ -3927,17 +3895,22 @@ def _build_stub_parsers(sub: Subparsers) -> None:
     instead of a traceback.
     """
     _STUBS = {
-        "audit": ("Audit log surface (Pro); see docs/guides/enterprise/security-architecture.md"),
-        "compliance": (
-            "Compliance report surface (Pro); see docs/guides/enterprise/compliance-mapping.md"
-        ),
-        "watch": ("Not implemented. Use `tokenpak dashboard` for savings you can look at."),
+        "audit": "Not implemented. Use `tokenpak last` for records of recent requests.",
+        "compliance": "Compliance reports are a function of TokenPak Pro.",
+        "watch": "Not implemented. Use `tokenpak dashboard` for savings you can look at.",
     }
 
     def _make_stub(name: str, desc: str) -> CommandHandler:
         def handler(args: CommandArgs) -> None:
             print(f"tokenpak {name}: {desc}")
-            print("This command is planned but not yet available in this version.")
+            if name in _discover_plugin_commands():
+                print(f"Write it directly after `tokenpak`: tokenpak {name}", file=sys.stderr)
+                sys.exit(2)
+            if name in PRO_COMMANDS:
+                print(
+                    "This installation does not have it, "
+                    "or TOKENPAK_ENABLE_PLUGINS=0 switches it off."
+                )
 
         return handler
 
@@ -7677,18 +7650,17 @@ def _main() -> None:
     # ── Intercept unknown commands for typo suggestions ───────────────────────
     parser = build_parser()
     raw_cmd = sys.argv[1] if len(sys.argv) > 1 else ""
-    # Authoritative built-in verb set (grouped + argparse/stub commands). Plugin
-    # verbs are dispatched only when raw_cmd is NOT in this set, so built-ins
-    # always win on a name collision.
+    # Authoritative built-in verb set (grouped + argparse/stub commands).
     known_cmds = _core_command_names(parser)
     # ── Plugin verbs (tokenpak.commands entry-point group) ────────────────────
     # A verb that is not a built-in but is registered by an installed plugin is
     # routed straight to the plugin's own (already gated) callable. Built-ins win
-    # on collision because this branch only runs for verbs not in known_cmds, and
-    # discovery itself excludes any name that shadows a core command. Everything
+    # on collision, except the ones that do nothing without TokenPak Pro. Everything
     # after the verb is forwarded verbatim so the plugin owns its own flags
     # (including its own --help). Entitlement gating is the plugin's job.
-    if raw_cmd and not raw_cmd.startswith("-") and raw_cmd not in known_cmds:
+    if raw_cmd in PRO_COMMANDS or (
+        raw_cmd and not raw_cmd.startswith("-") and raw_cmd not in known_cmds
+    ):
         _plugin_cmds = _discover_plugin_commands()
         if raw_cmd in _plugin_cmds:
             _verb_idx = sys.argv.index(raw_cmd)

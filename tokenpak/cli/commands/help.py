@@ -153,32 +153,6 @@ def print_intermediate_help() -> None:
     print("Run `tokenpak help <command>` for details on any command.")
 
 
-def _discover_plugin_command_names(known: set[str]) -> list[str]:
-    """Return verbs registered under the ``tokenpak.commands`` entry-point group.
-
-    Excludes any name already known to the core CLI (built-ins win) and honors
-    the ``TOKENPAK_ENABLE_PLUGINS=0`` opt-out. Never raises — a broken plugin
-    environment must not break help rendering.
-    """
-    import os
-
-    val = os.environ.get("TOKENPAK_ENABLE_PLUGINS")
-    if val is not None and val.strip().lower() in ("0", "false", "no", "off"):
-        return []
-    try:
-        from importlib.metadata import entry_points
-
-        eps = entry_points()
-        if hasattr(eps, "select"):
-            command_eps = eps.select(group="tokenpak.commands")
-        else:  # pragma: no cover - legacy importlib.metadata
-            command_eps = cast(Any, eps).get("tokenpak.commands", [])
-        names = {ep.name for ep in command_eps if ep.name not in known}
-        return sorted(names)
-    except Exception:
-        return []
-
-
 def print_full_help(tier: Optional[str] = None) -> None:
     """Print the supported surface, then the rest — labelled, not hidden.
 
@@ -187,9 +161,14 @@ def print_full_help(tier: Optional[str] = None) -> None:
     are outside the supported surface, so a reader can tell the difference
     between "this is ready" and "this is reachable".
     """
+    from tokenpak.core.contracts._plugin_protocol import plugin_commands
     from tokenpak.core.registry import beta_surface
 
     commands = _load_registry()
+    plugins = plugin_commands(
+        beta_surface.supported_commands() | beta_surface.excluded_commands().keys()
+    )
+    commands = [c for c in commands if c.get("command") not in plugins]
     supported = [c for c in commands if beta_surface.is_supported(c.get("command", ""))]
     other = [c for c in commands if not beta_surface.is_supported(c.get("command", ""))]
     groups = _group_commands(supported)
@@ -215,11 +194,9 @@ def print_full_help(tier: Optional[str] = None) -> None:
             print(f"    {name:<16} {reason}")
         print()
 
-    known = cast(set[str], {c.get("command") for c in commands})
-    plugin_names = _discover_plugin_command_names(known)
-    if plugin_names:
+    if plugins:
         print("  Pro / plugins:")
-        for name in plugin_names:
+        for name in sorted(plugins):
             print(f"    {name:<16} Provided by an installed plugin")
         print()
 
