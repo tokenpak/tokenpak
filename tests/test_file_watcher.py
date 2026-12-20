@@ -327,7 +327,7 @@ def test_unicode_watch_paths_lifecycle(tmp_path, name, monkeypatch, capsys):
     (folder / ".gitignore").write_text("*.log\n", encoding="utf-8")
     modules, observer = TestStartStop()._make_mock_watchdog()
     watcher = VaultWatcher(WatcherConfig(watch_paths=[str(folder)]))
-    assert watcher._gitignore_patterns == ["*.log"]
+    assert watcher._should_ignore(str(folder / "app.log"))
     monkeypatch.setattr("tokenpak.vault.watcher.signal.signal", lambda *args: None)
     monkeypatch.setattr("tokenpak.vault.watcher.time.sleep", lambda _: watcher.stop())
     with patch.dict("sys.modules", modules), patch("tokenpak.vault.watcher.threading.Thread"):
@@ -552,20 +552,20 @@ class TestIgnoreFiles:
         gi.write_text("*.log\nbuild/\n# comment\n\n.env\n")
         cfg = WatcherConfig(watch_paths=[str(tmp_path)], use_gitignore=True)
         w = VaultWatcher(cfg)
-        assert "*.log" in w._gitignore_patterns
-        assert "build/" in w._gitignore_patterns
-        assert ".env" in w._gitignore_patterns
+        assert w._should_ignore(str(tmp_path / "app.log"))
+        assert w._should_ignore(str(tmp_path / "build" / "app.py"))
+        assert w._should_ignore(str(tmp_path / ".env"))
         # Comments and blanks are excluded
-        assert "# comment" not in w._gitignore_patterns
-        assert "" not in w._gitignore_patterns
+        assert not w._should_ignore(str(tmp_path / "# comment"))
+        assert not w._should_ignore(str(tmp_path / "app.py"))
 
     def test_load_tokenpakignore_patterns(self, tmp_path):
         tpi = tmp_path / ".tokenpakignore"
         tpi.write_text("secrets/\n*.key\n")
         cfg = WatcherConfig(watch_paths=[str(tmp_path)], use_tokenpakignore=True)
         w = VaultWatcher(cfg)
-        assert "secrets/" in w._tokenpakignore_patterns
-        assert "*.key" in w._tokenpakignore_patterns
+        assert w._should_ignore(str(tmp_path / "secrets" / "app.py"))
+        assert w._should_ignore(str(tmp_path / "a.key"))
 
     def test_gitignore_patterns_applied_in_should_ignore(self, tmp_path):
         gi = tmp_path / ".gitignore"
@@ -588,7 +588,6 @@ class TestIgnoreFiles:
         gi.write_text("*.log\n")
         cfg = WatcherConfig(watch_paths=[str(tmp_path)], use_gitignore=False)
         w = VaultWatcher(cfg)
-        assert w._gitignore_patterns == []
         # Pattern not applied — .log is not ignored via gitignore
         # (default patterns don't include *.log)
         assert not w._should_ignore(str(tmp_path / "app.log"))
@@ -599,13 +598,12 @@ class TestIgnoreFiles:
             watch_paths=[str(tmp_path)], use_gitignore=True, use_tokenpakignore=True
         )
         w = VaultWatcher(cfg)
-        assert w._gitignore_patterns == []
-        assert w._tokenpakignore_patterns == []
+        assert not w._should_ignore(str(tmp_path / "app.log"))
 
-    def test_negation_lines_skipped(self, tmp_path):
+    def test_negation_lines_include_a_file_again(self, tmp_path):
         gi = tmp_path / ".gitignore"
         gi.write_text("*.log\n!important.log\n")
         cfg = WatcherConfig(watch_paths=[str(tmp_path)], use_gitignore=True)
         w = VaultWatcher(cfg)
-        assert "!important.log" not in w._gitignore_patterns
-        assert "*.log" in w._gitignore_patterns
+        assert not w._should_ignore(str(tmp_path / "important.log"))
+        assert w._should_ignore(str(tmp_path / "app.log"))

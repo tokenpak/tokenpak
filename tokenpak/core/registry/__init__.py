@@ -200,6 +200,8 @@ class BlockRegistry:
             conn.execute("PRAGMA busy_timeout=30000")  # 30s busy timeout
             conn.execute("PRAGMA temp_store=MEMORY")
             conn.execute("PRAGMA mmap_size=268435456")  # 256MB mmap
+            # The text of a file must not stay in the database after its row.
+            conn.execute("PRAGMA secure_delete=ON").fetchall()
         conn_obj: sqlite3.Connection = self._local.conn
         return conn_obj
 

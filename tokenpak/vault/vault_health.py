@@ -42,11 +42,19 @@ from pathlib import Path
 from typing import Optional, cast
 
 from tokenpak.vault._atomic import _atomic_write
+from tokenpak.vault.walker import (
+    _IndexFilter,
+    _remove_block_files,
+    _unused_block_files,
+    _vault_files,
+)
 
 logger = logging.getLogger(__name__)
 
 # Default staleness threshold: index older than 24 hours is considered stale
 DEFAULT_STALE_SECONDS = 86400  # 24 hours
+
+_SKIP_DIRS = ("__pycache__", "node_modules", "venv", "dist", "build")  # And all hidden ones.
 
 
 class IndexStatus:
@@ -187,10 +195,25 @@ class VaultHealth:
             raise RuntimeError(result.error or "Rebuild failed")
         return result.to_dict()
 
+    def _holds_unwanted_files(self) -> bool:
+        """Whether the index holds a file that none may hold, such as ``.env``.
+
+        A walk does not give these files, but an older version put them in.
+        """
+        try:
+            blocks = json.loads(self.index_path.read_text(encoding="utf-8"))["blocks"]
+            paths = _vault_files(blocks).values()
+        except (OSError, ValueError, LookupError, TypeError, AttributeError):
+            return False  # Not an index; check() reports that.
+        allowed = _IndexFilter(self.vault_dir, skip_dirs=_SKIP_DIRS)
+        if not all(allowed.path(str(self.vault_dir / path)) for path in paths):
+            return True
+        return bool(_unused_block_files(self.blocks_dir, (), blocks))
+
     def repair(self) -> RepairResult:
-        """Detect staleness and rebuild if needed."""
+        """Rebuild an index that is stale or holds files that none may hold."""
         check_result = self.check()
-        if check_result.is_ok():
+        if check_result.is_ok() and not self._holds_unwanted_files():
             return RepairResult(
                 success=True,
                 index_entries=check_result.block_count,
@@ -237,19 +260,8 @@ class VaultHealth:
             ".sql",
             ".css",
         }
-        DATA_EXTS = {".json", ".yaml", ".yml", ".toml", ".csv", ".env", ".cfg", ".ini"}
+        DATA_EXTS = {".json", ".yaml", ".yml", ".toml", ".csv", ".cfg", ".ini"}
         SUPPORTED_EXTS = TEXT_EXTS | CODE_EXTS | DATA_EXTS
-        SKIP_DIRS = {
-            ".git",
-            ".tokenpak",
-            "__pycache__",
-            "node_modules",
-            ".venv",
-            "venv",
-            "dist",
-            "build",
-            ".mypy_cache",
-        }
         MAX_FILE_BYTES = 1 * 1024 * 1024  # 1 MB
         MAX_FILES = 50_000
 
@@ -281,8 +293,9 @@ class VaultHealth:
                 error=f"Vault directory not found: {self.vault_dir}",
             )
 
+        allowed = _IndexFilter(self.vault_dir, skip_dirs=_SKIP_DIRS)
         for dirpath, dirnames, filenames in os.walk(str(self.vault_dir)):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+            dirnames[:] = [d for d in dirnames if allowed.folder(os.path.join(dirpath, d))]
 
             for filename in filenames:
                 if files_processed >= MAX_FILES:
@@ -291,7 +304,7 @@ class VaultHealth:
                 filepath = Path(dirpath) / filename
                 ext = filepath.suffix.lower()
 
-                if ext not in SUPPORTED_EXTS:
+                if ext not in SUPPORTED_EXTS or not allowed.file(str(filepath)):
                     files_skipped += 1
                     continue
 
@@ -321,7 +334,9 @@ class VaultHealth:
 
                     # Incremental: skip unchanged blocks
                     old = old_blocks.get(block_id)
-                    if old and old.get("content_hash") == content_hash:
+                    same = {"content_hash": content_hash, "source_path": rel_path}
+                    # The path too: `.env.yaml` and `env.yaml` have one block id.
+                    if old and {key: old.get(key) for key in same} == same:
                         new_blocks[block_id] = old
                         files_processed += 1
                         continue
@@ -361,26 +376,10 @@ class VaultHealth:
                     new_blocks[bid] = entry
                     preserved_non_filesystem += 1
 
-        # Prune blocks for deleted files (filesystem-source only)
-        entries_removed = 0
-        for bid in list(new_blocks.keys()):
-            entry = new_blocks[bid]
-            src_type = entry.get("source_type", "filesystem")
-            if src_type != "filesystem":
-                continue
-            source_path = entry.get("source_path", "")
-            src = self.vault_dir / str(source_path)
-            if not src.exists():
-                del new_blocks[bid]
-                entries_removed += 1
-                block_file = self.blocks_dir / f"{bid}.txt"
-                if block_file.exists():
-                    try:
-                        block_file.unlink()
-                    except OSError:
-                        pass
-
-        entries_added = len(new_blocks) - (len(old_blocks) - entries_removed)
+        # Files that are deleted, or that no index holds
+        removed = _vault_files(old_blocks).keys() - new_blocks.keys()
+        entries_removed = len(removed)
+        entries_added = len(new_blocks.keys() - old_blocks.keys())
         elapsed = time.time() - t0
         index_entries = len(new_blocks)
 
@@ -404,7 +403,7 @@ class VaultHealth:
         try:
             _atomic_write(
                 self.index_path,
-                json.dumps(index_data, indent=2, ensure_ascii=False),
+                json.dumps(index_data, indent=2),  # ASCII: a name can be no valid Unicode.
             )
         except OSError as exc:
             return RepairResult(
@@ -415,6 +414,19 @@ class VaultHealth:
                 error=f"Failed to write index.json: {exc}",
                 rebuild_time_seconds=elapsed,
             )
+
+        # Readers have the new index now, so nothing points to these texts.
+        _remove_block_files(self.blocks_dir, removed, new_blocks)
+        try:  # They hold words and texts of the files. The next reader makes them again.
+            for name in (
+                ".bm25_cache.json",
+                "retrieval.db",
+                "retrieval.db-wal",
+                "retrieval.db-shm",
+            ):
+                (self.tokenpak_dir / name).unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("An old search cache stays, perhaps with removed texts: %s", exc)
 
         try:
             index_size = self.index_path.stat().st_size
