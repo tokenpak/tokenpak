@@ -1051,7 +1051,7 @@ def run_arm(
     """
     cfg = cfg.resolve()
     cfg._session_id, cfg._counted = "", {}
-    if cfg.platform == "cli" and "claude" in cfg.cli_command:
+    if cfg.platform == "cli" and _program(_command_words(cfg.cli_command)) == "claude":
         cfg._session_id = str(uuid.uuid4())  # Codex gives its own.
 
     result = ArmResult(
