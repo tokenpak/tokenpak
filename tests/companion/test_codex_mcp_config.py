@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from tokenpak import _paths
 from tokenpak._python_spawn import python_module_command
 from tokenpak.companion.codex import _mcp_env, mcp_config
 from tokenpak.companion.config import CompanionConfig
@@ -98,7 +99,7 @@ def passed(args=(), environ=None, **other) -> dict[str, str]:
     environ = {"TOKENPAK_PROXY_URL": PROXY} if environ is None else environ
     given = {
         "session_dir": Path("/run/launch-1"),
-        "journal_dir": Path("/journal"),
+        "journal_dir": "/journal",
         "profile": "balanced",
         "budget": 0.0,
         **other,
@@ -116,7 +117,7 @@ def passed(args=(), environ=None, **other) -> dict[str, str]:
 def test_every_launch_passes_the_settings_of_today() -> None:
     """Also the ones with the usual value: an older value can be stored for the server."""
     assert passed() == {
-        "TOKENPAK_COMPANION_SESSION_DIR": str(Path("/run/launch-1")),
+        "TOKENPAK_COMPANION_SESSION_DIR": os.path.abspath("/run/launch-1"),
         "TOKENPAK_COMPANION_JOURNAL_DIR": os.path.abspath("/journal"),
         "TOKENPAK_COMPANION_PROFILE": "balanced",
         "TOKENPAK_COMPANION_BUDGET": "0",
@@ -143,9 +144,29 @@ def test_paths_do_not_depend_on_the_working_folder(monkeypatch, tmp_path) -> Non
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path / "me"))
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "me"))
-    found = passed(environ={"TOKENPAK_HOME": "state"}, journal_dir=Path("~/journal"))
+    run = Path("state", "companion", "run", "launch-1")  # Python before 3.12 gives such a path.
+    found = passed(environ={"TOKENPAK_HOME": "state"}, journal_dir="~/journal", session_dir=run)
     assert found["TOKENPAK_HOME"] == str(tmp_path / "state")
+    assert found["TOKENPAK_COMPANION_SESSION_DIR"] == str(tmp_path / run)
     assert found["TOKENPAK_COMPANION_JOURNAL_DIR"] == str(tmp_path / "me" / "journal")
+
+
+def test_without_a_chosen_journal_the_server_still_reads_the_old_folder(
+    monkeypatch, tmp_path
+) -> None:
+    """State can be in ``~/.tpk`` with a journal of an old version in ``~/.tokenpak``."""
+    found = passed(journal_dir="")["TOKENPAK_COMPANION_JOURNAL_DIR"]
+    assert found == ""  # It must be there: an old folder can be stored for the server.
+    for name in (".tpk", ".tokenpak/companion"):
+        (tmp_path / name).mkdir(parents=True)
+    (tmp_path / ".tpk" / "config.json").write_text("{}")
+    (tmp_path / ".tokenpak" / "companion" / "journal.db").touch()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", found)
+    assert _paths.companion_file("journal.db") == (
+        tmp_path / ".tokenpak" / "companion" / "journal.db"
+    )
 
 
 @pytest.mark.parametrize("home", [None, "", "  "])
@@ -171,14 +192,23 @@ def test_nothing_else_of_the_environment_is_passed() -> None:
 @pytest.mark.parametrize(
     "url",
     ["http://me:pw" + "@proxy.test", "http://me" + "@proxy.test", "http://h.test?token=x"]
-    + ["http://h.test#token=x", "http://[broken"],
+    + ["http://h.test#token=x", "http://[broken", "http://h.test?", "http://h.test#"]
+    + [start + "me:pw" + "@h.test:1" for start in ("", "http:", "http:/", "http:///", "//")]
+    + ["http:\\\\me:pw" + "@h.test", "http://me:pw%40h.test:1", "http://me:pw:1", "ws://h.test"]
+    + [
+        "h.test:1",
+        "http://h.test/me:pw" + "@x",
+        "http://",
+        "http://h.test:x",
+        "http://pw%40h.test",
+    ],
 )
 def test_an_address_that_can_hold_a_secret_is_not_passed(url) -> None:
     found = _mcp_env.options(
         [],
         {"TOKENPAK_PROXY_URL": url},
         session_dir=Path("x"),
-        journal_dir=Path("x"),
+        journal_dir="x",
         profile="",
         budget=0,
     )
@@ -186,10 +216,18 @@ def test_an_address_that_can_hold_a_secret_is_not_passed(url) -> None:
 
 
 @pytest.mark.parametrize(
+    "url",
+    ["http://127.0.0.1:8766", "https://h-1.test/a/b", "http://[::1]:8766", "http://my_pc:1"],
+)
+def test_an_address_without_a_secret_is_passed(url) -> None:
+    assert passed(environ={"TOKENPAK_PROXY_URL": url})["TOKENPAK_PROXY_URL"] == url
+
+
+@pytest.mark.parametrize(
     "text", ["\u6771", "\U0001f600", 'a "b" \\ c', "C:\\new\\table", "a\nb\tc"]
 )
 def test_every_text_arrives_as_it_is(text) -> None:
-    assert passed(session_dir=text)["TOKENPAK_COMPANION_SESSION_DIR"] == text
+    assert passed(environ={"TOKENPAK_FOOTER_ITEMS": text})["TOKENPAK_FOOTER_ITEMS"] == text
 
 
 def test_a_path_that_is_not_utf8_does_not_stop_codex() -> None:
@@ -221,7 +259,17 @@ def test_a_setting_of_the_user_stays(args) -> None:
 
 @pytest.mark.parametrize("table", [TABLE, TABLE.removesuffix(".env"), "mcp_servers"])
 def test_a_whole_table_of_the_user_stays(table) -> None:
-    assert passed(["-c", f'{table}={{A="1"}}']) == {}
+    """Only the session folder comes to it: it is new for each launch."""
+    found = passed(["-c", f'{table}={{A="1"}}'])
+    assert list(found) == ["TOKENPAK_COMPANION_SESSION_DIR"]
+    mine = f'{TABLE}.TOKENPAK_COMPANION_SESSION_DIR="/x"'
+    assert "TOKENPAK_COMPANION_SESSION_DIR" not in passed(["-c", mine])
+
+
+def test_a_launch_without_the_settings_file_gets_no_options() -> None:
+    """`codex exec --ignore-user-config` does not know the server and would not start."""
+    assert passed(["exec", "--ignore-user-config", "hello"]) == {}
+    assert passed(["exec", "--", "--ignore-user-config"]) == passed()  # This is a prompt.
 
 
 @pytest.mark.parametrize(

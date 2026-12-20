@@ -115,8 +115,14 @@ def _has_mcp_server(binary: str, overrides: list[str], env: Mapping[str, str]) -
     """Whether Codex knows TokenPak's MCP server. If it gives no answer, it probably does."""
     command = [binary, *overrides, "mcp", "get", SERVER_NAME]
     try:
+        # No pipe: after the time limit, Windows would wait for each program that holds it.
         found = subprocess.run(
-            command, env=dict(env), stdin=subprocess.DEVNULL, capture_output=True, timeout=10
+            command,
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
         )
     except (OSError, subprocess.TimeoutExpired):
         return True
@@ -160,8 +166,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             if started or not healthy():
                 raise RuntimeError("TokenPak proxy did not become healthy")
-        journal = Path(env.get("TOKENPAK_COMPANION_JOURNAL_DIR", str(home / "companion")))
-        directory = create_launch_dir(journal / "run")
+        journal = env.get("TOKENPAK_COMPANION_JOURNAL_DIR", "").strip()
+        directory = create_launch_dir((Path(journal) if journal else home / "companion") / "run")
         env[ENV] = str(directory)
         env["TOKENPAK_COMPANION_PYTHON"] = sys.executable
         overrides, forwarded = split_overrides(args)
@@ -179,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
         env["TOKENPAK_FORECAST_ROUTING"] = "proxy"
         if _has_mcp_server(binary, overrides, env):
             route += _mcp_env.options(
-                overrides,
+                args,
                 env if home_chosen else {**env, "TOKENPAK_HOME": ""},
                 session_dir=directory,
                 journal_dir=journal,

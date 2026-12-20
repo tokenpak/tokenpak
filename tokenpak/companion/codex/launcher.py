@@ -1074,7 +1074,7 @@ def main(
                     args,
                     env,
                     session_dir=session_dir,
-                    journal_dir=config.journal_dir,
+                    journal_dir=env.get(_paths.COMPANION_DIR_ENV, "").strip(),
                     profile=config.profile,
                     budget=config.budget_daily_usd,
                 ),
