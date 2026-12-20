@@ -7,6 +7,7 @@ them reads the files on its own.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -24,10 +25,13 @@ import pytest
 from tokenpak import _cli_core
 from tokenpak.compression.core import index_directory as index_vault
 from tokenpak.core.registry import Block, BlockRegistry
+from tokenpak.proxy import vault_bridge
 from tokenpak.vault import walker
 from tokenpak.vault._atomic import _read_published_text
 from tokenpak.vault.blocks import BlockRecord, BlockStore, SliceStore
 from tokenpak.vault.indexer import VaultIndexer
+from tokenpak.vault.retrieval.base import RetrievalQuery
+from tokenpak.vault.retrieval.bm25 import BM25Retriever
 from tokenpak.vault.retrieval.vault_index import VaultIndex
 from tokenpak.vault.sqlite_backend import SQLiteRetrievalBackend
 from tokenpak.vault.vault_health import VaultHealth
@@ -880,7 +884,41 @@ def search_in_sqlite(folder: Path, words: str) -> list[str]:
     return [block["source_path"] for block, _score in backend.search(words, 50, 0.0)]
 
 
-@pytest.mark.parametrize("search", [search_in_vault_index, search_in_sqlite])
+def search_in_the_proxy(folder: Path, words: str) -> list[str]:
+    index = vault_bridge.VaultIndex(str(folder))
+    index.maybe_reload()
+    return [block["source_path"] for block, _score in index.search(words, 50, 0.0)]
+
+
+def search_with_the_retriever(folder: Path, words: str) -> list[str]:
+    found = asyncio.run(BM25Retriever(str(folder)).search(RetrievalQuery(text=words, top_k=50)))
+    return [result.metadata["source_path"] for result in found]
+
+
+def search_in_the_block_database(folder: Path, words: str) -> list[str]:
+    """The reader that ``TOKENPAK_USE_SQLITE_BLOCKS`` selects."""
+    entries = json.loads((folder / "index.json").read_text(encoding="utf-8"))["blocks"]
+    with closing(sqlite3.connect(folder / "blocks.db")) as connection, connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS blocks(id PRIMARY KEY, content)")
+        for block_id, entry in entries.items():
+            if entry["source_type"] == "filesystem":
+                text = (folder / "blocks" / f"{block_id}.txt").read_text(encoding="utf-8")
+                row = (f"{entry['source_path']}#1a2b3c4d", text)
+                connection.execute("INSERT OR REPLACE INTO blocks VALUES (?, ?)", row)
+    with patch.dict(os.environ, TOKENPAK_USE_SQLITE_BLOCKS="1"):
+        return [path.split("#")[0] for path in search_in_vault_index(folder, words)]
+
+
+READERS = [
+    search_in_the_block_database,
+    search_in_vault_index,
+    search_in_sqlite,
+    search_in_the_proxy,
+    search_with_the_retriever,
+]
+
+
+@pytest.mark.parametrize("search", READERS)
 def test_a_reader_leaves_out_the_secrets_of_an_old_index(tmp_path, search):
     health = old_vault_index(tmp_path, **{"prod.env": "prod.env", "note.md": "note.md"})
     with patch("tokenpak.vault.walker._never_indexed", lambda path: False):
@@ -961,6 +999,54 @@ def test_the_search_database_keeps_no_text_of_a_dropped_file(tmp_path):
     os.utime(health.index_path, (time.time() + 9, time.time() + 9))
     search_in_sqlite(health.tokenpak_dir, "ordinary")
     assert SECRET.encode() not in stored(health.tokenpak_dir / "retrieval.db")
+
+
+def test_the_block_database_with_odd_ids(tmp_path):
+    secret = [".env", "a#b.env", "c#/.env", "work/C#/secrets.json", "#1/id_rsa", "a/b.env#x"]
+    plain = ["#", "#x", "c#/note.md", "code.py", "notes#1.md"]
+    secret, plain = ([*names, *(f"{name}#1a2b3c4d" for name in names)] for names in (secret, plain))
+    (tmp_path / "index.json").write_text('{"blocks": {}}', encoding="utf-8")
+    with closing(sqlite3.connect(tmp_path / "blocks.db")) as connection, connection:
+        connection.execute("CREATE TABLE blocks(id PRIMARY KEY, content)")
+        rows = [(name, "zebra") for name in (*secret, *plain)]
+        connection.executemany("INSERT INTO blocks VALUES (?, ?)", rows)
+    with patch.dict(os.environ, TOKENPAK_USE_SQLITE_BLOCKS="1"):
+        assert sorted(search_in_vault_index(tmp_path, "zebra")) == sorted(plain)
+
+
+def test_a_wrong_entry_does_not_stop_the_retriever(tmp_path):
+    health = old_vault_index(tmp_path, **{"note.md": "note.md"})
+    index = json.loads(health.index_path.read_text(encoding="utf-8"))
+    index["blocks"] = {"a": None, "b": "text", "c": [1], **index["blocks"]}
+    (health.blocks_dir / "a.txt").write_text(SECRET, encoding="utf-8")
+    health.index_path.write_text(json.dumps(index), encoding="utf-8")
+    words = SECRET.replace("-", " ")
+    assert search_with_the_retriever(health.tokenpak_dir, words) == ["note.md"]
+
+
+def test_the_proxy_never_reads_the_secrets_of_an_old_index(tmp_path, monkeypatch, capsys):
+    health = old_vault_index(tmp_path, **{"prod.env": "prod.env", "note.md": "note.md"})
+    read = []
+    scan = vault_bridge.VaultIndex._scan_content_file
+
+    def scanned(path, *args):
+        read.append(Path(path).name)
+        return scan(path, *args)
+
+    monkeypatch.setattr(vault_bridge.VaultIndex, "_scan_content_file", staticmethod(scanned))
+    index = vault_bridge.VaultIndex(str(health.tokenpak_dir))
+    index.maybe_reload()
+    assert sorted(read) == ["chat.env.txt", "note.md.txt"]
+    assert sorted(index.blocks) == ["chat.env", "note.md"]
+    out = capsys.readouterr().out
+    assert "left out 4 block(s) of files that can hold secrets" in out
+    assert ".env" not in out and SECRET not in out
+    # The index is the same after the repair, and there is nothing to say any more.
+    health.repair()
+    os.utime(health.index_path, (time.time() + 9, time.time() + 9))
+    index = vault_bridge.VaultIndex(str(health.tokenpak_dir))
+    index.maybe_reload()
+    assert "left out" not in capsys.readouterr().out
 
 
 def test_an_entry_of_a_conversation_is_no_file_with_secrets():
