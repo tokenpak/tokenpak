@@ -178,7 +178,17 @@ from .proxy_auth import (
     strip_proxy_auth_for_upstream as _strip_proxy_auth_for_upstream,
 )
 from .readiness import LocalWork, find_problems, ready_answer
-from .request_body import MOST_DECLARED, BodyTooLarge, body_limit, decode_body, read_chunked
+from .request_body import (
+    MOST_DECLARED,
+    BodyTooLarge,
+    body_limit,
+    decode_body,
+    read_chunked,
+)
+from .request_body import READ_TIMEOUT_ENV as _READ_TIMEOUT_ENV
+from .request_body import ClientReader as _ClientReader
+from .request_body import ClientStalled as _ClientStalled
+from .request_body import read_timeout as _read_timeout
 from .route_policy import get_policy
 from .router import (
     GOOGLE_PATHS,
@@ -1465,12 +1475,28 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     # Response correlation header (X-TokenPak-Request-ID)
     # ------------------------------------------------------------------
 
+    def setup(self) -> None:
+        super().setup()
+        self.rfile.close()
+        self._client = _ClientReader(self.connection, _read_timeout())
+        self.rfile = io.BufferedReader(self._client)
+
     def handle_one_request(self) -> None:
         # Reset the correlation id at request ingress so every request on a
         # keep-alive connection gets its own value (the handler instance is
         # reused across requests on the same connection).
         self._tokenpak_request_id: str | None = None
+        self._answered = False
         super().handle_one_request()
+        # The call above ends quietly after a timeout. A client that sent nothing needs no
+        # answer. With this status, the usual clients send their request again.
+        if self._client.stalled and not self._answered and getattr(self, "command", None):
+            self._send_policy_refusal(
+                408,
+                "request_timeout",
+                "The rest of the request did not arrive in time. Set "
+                f"{_READ_TIMEOUT_ENV} to change the limit (seconds).",
+            )
 
     def _response_request_id(self) -> str:
         """Return the correlation id stamped on this request's response.
@@ -1491,6 +1517,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         accounting = getattr(self, "_guard_accounting", None)
         if accounting is not None:
             accounting.release_unsent_ticket()
+        self._answered = True
         super().send_response(code, message)
 
     def end_headers(self) -> None:
@@ -2326,6 +2353,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
             if _tp_try_post(self):
                 return
+        except _ClientStalled:
+            raise
         except Exception as _exc:
             import sys as _sys
 
