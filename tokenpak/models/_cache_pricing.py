@@ -126,7 +126,7 @@ def model_rates(info: ModelInfo, prompt_tokens: int) -> RequestRates:
     """The prices of *info* in USD per million tokens."""
     return request_rates(
         info.rate_bands,
-        PricingContext(max(0, prompt_tokens)),
+        PricingContext(max(0, int(prompt_tokens))),
         provider=info.provider,
         input_rate=info.input_per_mtok,
         output_rate=info.output_per_mtok,

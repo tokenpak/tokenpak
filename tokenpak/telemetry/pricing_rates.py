@@ -24,6 +24,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from typing import Optional
 
+from tokenpak.core import _usage_facts
 from tokenpak.core._ledger_rows import answered_only
 from tokenpak.core._ledger_time import requests_since
 from tokenpak.models import _cache_pricing
@@ -229,8 +230,8 @@ def _model_costs(db_path: str, windows: Sequence[int | None]) -> list[dict[str, 
     """The costs of each model in a ledger, for each number of hours in *windows*.
 
     None means all requests. Each request gets its own price, because that depends on
-    the size of the prompt and on the lifetime of the cache. A ledger that cannot be
-    read has no requests.
+    the size of the prompt and on the lifetime of the cache. The counts of the provider
+    come first, as in `tokenpak cache-audit`. A ledger that cannot be read has no requests.
     """
     table = _cache_pricing.RateTable()
     found: list[dict[str, _ModelCost]] = [{} for _ in windows]
@@ -239,17 +240,8 @@ def _model_costs(db_path: str, windows: Sequence[int | None]) -> list[dict[str, 
     try:
         with closing(sqlite3.connect(db_path)) as conn:
             have = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
-            counts = ", ".join(
-                f"COALESCE(CAST({name} AS INTEGER), 0)" if name in have else "0"
-                for name in (
-                    "input_tokens",
-                    "output_tokens",
-                    "cache_read_tokens",
-                    "cache_creation_tokens",
-                    "cache_creation_ephemeral_5m_tokens",
-                    "cache_creation_ephemeral_1h_tokens",
-                )
-            )
+            names = (*_usage_facts.USAGE_COLUMNS, *_usage_facts.LIFETIME_COLUMNS)
+            counts = ", ".join(name if name in have else "NULL" for name in names)
             rows = conn.execute(
                 f"""
                 SELECT model, {counts}, {inside}
@@ -258,16 +250,24 @@ def _model_costs(db_path: str, windows: Sequence[int | None]) -> list[dict[str, 
                 """,
                 [value for _condition, params in limits for value in params],
             )
-            for model, prompt, output, read, written, written_5m, written_1h, *wanted in rows:
-                # The ledger has the whole prompt in `input_tokens`. It can be an estimate
-                # that is smaller than the cached part; then it is the uncached part.
-                uncached = prompt - read - written
-                if uncached < 0:
-                    uncached, prompt = prompt, prompt + read + written
-                rates = table.rates(model or "", prompt)
-                cost = rates.cost(
-                    uncached, read, written, output, written_5m=written_5m, written_1h=written_1h
+            for model, *values in rows:
+                row = dict(zip(names, values))
+                usage = _usage_facts.recorded_usage(row)
+                read, written = usage.cache_read_tokens or 0, usage.cache_creation_tokens or 0
+                prompt = (usage.uncached_input or 0) + read + written
+                rates = table.rates(str(model or ""), prompt)
+                written_5m, written_1h = (
+                    _usage_facts.count(row[name]) or 0 for name in _usage_facts.LIFETIME_COLUMNS
                 )
+                cost = rates.cost(
+                    prompt - read - written,
+                    read,
+                    written,
+                    usage.output_tokens or 0,
+                    written_5m=written_5m,
+                    written_1h=written_1h,
+                )
+                wanted = values[len(names) :]
                 for models, counted in zip(found, wanted):
                     if counted:
                         total = models.setdefault(model, _ModelCost())

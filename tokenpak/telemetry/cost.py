@@ -1543,7 +1543,7 @@ def calculate_actual(
     final = max(0, final_input_tokens)
     read = min(final, max(0, cache_read_tokens))
     write = min(final - read, max(0, cache_write_tokens))
-    long_write = min(write, max(0, cache_write_1h_tokens))
+    long_write = _cache_pricing.known_lifetimes(write, 0, cache_write_1h_tokens)[1]
     context = replace(context or PricingContext(), input_tokens=final)
     return max(
         0.0,

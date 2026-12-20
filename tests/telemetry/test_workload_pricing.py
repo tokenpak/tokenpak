@@ -2,12 +2,16 @@
 
 import json
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
+from tokenpak.core import _usage_facts
 from tokenpak.models import (
     PricingContext,
     RateBand,
@@ -15,7 +19,9 @@ from tokenpak.models import (
     estimate_cost,
     get_registry,
 )
+from tokenpak.proxy.cache_audit import run_cache_audit
 from tokenpak.proxy.monitor import Monitor
+from tokenpak.services.providers import _registry
 from tokenpak.telemetry import pricing
 from tokenpak.telemetry.cost import (
     UNIT_BASIS_USD_PER_1K,
@@ -348,6 +354,13 @@ def test_each_token_of_a_request_counts_once_at_its_own_price(price):
     assert price(FABLE, 1_000, 200, 100, 100, output=1_000) == pytest.approx(FIXTURE_COST + 0.04)
 
 
+def test_counts_can_be_floats(price):
+    """As in the output of a report. `main` took them too."""
+    parts = (200.0, 100.0, 100.0)
+    assert price(FABLE, 1_000.0, *parts) == pytest.approx(FIXTURE_COST)
+    assert pricing.compute_baseline_cost(FABLE, 1_000.0) == pytest.approx(0.008)
+
+
 def test_the_cost_engine_prices_both_lifetimes(tmp_path):
     engine = CostEngine(str(tmp_path / "pricing.db"))
     tokens = dict(cache_read_tokens=200, cache_write_tokens=200, cache_write_1h_tokens=100)
@@ -357,10 +370,25 @@ def test_the_cost_engine_prices_both_lifetimes(tmp_path):
     tokens["cache_write_1h_tokens"] = 0
     result = engine.calculate(FABLE, 1_000, 1_000, 0, **tokens)
     assert result.actual_cost == pytest.approx(FIXTURE_COST - 100 * 6e-6)
-    # More one-hour tokens than written tokens are not possible.
-    tokens["cache_write_1h_tokens"] = 900
-    result = engine.calculate(FABLE, 1_000, 1_000, 0, **tokens)
-    assert result.actual_cost == pytest.approx(FIXTURE_COST + 100 * 6e-6)
+    # More one-hour tokens than written tokens are not possible: the count tells nothing.
+    for impossible in (900, -1):
+        tokens["cache_write_1h_tokens"] = impossible
+        result = engine.calculate(FABLE, 1_000, 1_000, 0, **tokens)
+        assert result.actual_cost == pytest.approx(FIXTURE_COST - 100 * 6e-6)
+
+
+def test_the_cost_engine_prices_a_long_write_in_a_long_prompt(tmp_path):
+    engine, model = CostEngine(str(tmp_path / "pricing.db")), "claude-haiku-5-5"
+    for tokens in (100_000, 100_001):
+        (band,) = (
+            band
+            for band in get_registry().resolve(model).rate_bands
+            if band.cache_ttl_seconds == 3600 and bool(band.min_input_tokens) == (tokens > 100_000)
+        )
+        result = engine.calculate(
+            model, tokens, tokens, 0, cache_write_tokens=tokens, cache_write_1h_tokens=tokens
+        )
+        assert result.actual_cost == pytest.approx(tokens * band.cache_write_per_mtok / 1e6)
 
 
 def test_the_cost_engine_takes_the_one_hour_price_of_the_same_workload(bands):
@@ -424,6 +452,49 @@ def test_a_ledger_adds_the_costs_of_requests(tmp_path):
     }
 
 
+def observed(provider, model, estimate, counted, **tokens):
+    """A request as the proxy writes it: its own estimate, and the counts of the provider."""
+    row = {**request(model, counted, **tokens), "provider_usage_source": "provider_usage_object"}
+    names = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
+    row |= {f"provider_{name}": row[name] for name in names}
+    return {**row, "provider_usage_provider": provider, "input_tokens": estimate}
+
+
+def test_a_ledger_has_the_counts_of_the_provider_first(tmp_path):
+    """The estimate has no system prompt and no tools, so most prompts are larger."""
+
+    def costs(name, *rows):
+        (tmp_path / name).mkdir()
+        db = ledger(tmp_path / name, rows)
+        result, audit = calculate_fleet_savings(db), run_cache_audit(db)["summary"]
+        assert result["total_saved"] == pytest.approx(audit["cache_saved_usd"], abs=1e-3)
+        return result["cost_with_tokenpak"]
+
+    # Claude counts cached tokens apart from the input: 600 of 1,000 tokens are new.
+    claude = observed("anthropic", FABLE, 550, 600, read=200, short=100, long=100)
+    assert costs("claude", *[claude] * 1_000) == pytest.approx(1_000 * FIXTURE_COST)
+    # OpenAI and Google count them in the input.
+    astra = observed("openai", "gpt-6.3-astra", 9_000, 300_000, read=150_000)
+    price = get_registry().resolve("gpt-6.3-astra").for_prompt(300_000)
+    expected = 0.15 * (price.input_per_mtok + price.cache_read_per_mtok)
+    assert costs("astra", astra) == pytest.approx(expected)
+    flash = observed("google", "gemini-3.5-flash", 9_000, 10_000, read=5_000)
+    price = get_registry().resolve("gemini-3.5-flash")
+    expected = 0.005 * (price.input_per_mtok + price.cache_read_per_mtok)
+    assert costs("flash", *[flash] * 100) == pytest.approx(100 * expected, abs=1e-3)
+
+
+def test_reports_know_each_provider_that_registers():
+    """Also one that does not load the parsers, as the reports of `telemetry`."""
+    program = (
+        "from tokenpak.core._usage_facts import INPUT_INCLUDES_CACHE as known; before = dict(known);"
+        "from tokenpak.services.providers import _registry as r;"
+        "assert before == {n: r.get_input_tokens_include_cache(n) for n in r._REGISTRY}, before"
+    )
+    subprocess.run([sys.executable, "-c", program], check=True, cwd=Path(__file__).parents[2])
+    assert _registry._INPUT_TOKENS_INCLUDE_CACHE is _usage_facts.INPUT_INCLUDES_CACHE
+
+
 def test_many_short_prompts_do_not_get_the_price_of_a_long_one(tmp_path):
     # Above 100,000 tokens, each token of this model costs five times as much.
     short = request("claude-haiku-5-5", 60_000)
@@ -464,6 +535,28 @@ def test_a_report_and_the_proxy_have_the_same_price_for_each_model(prompt):
             assert reported == pytest.approx(expected, abs=1e-6), (model, read, written)
 
 
+def test_each_lifetime_of_a_ledger_has_its_own_price(tmp_path):
+    rows = [request(FABLE, 400_000, short=300_000, long=100_000)]
+    result = calculate_fleet_savings(ledger(tmp_path, rows))
+    assert result["cost_with_tokenpak"] == pytest.approx(0.3 * 10 + 0.1 * 16)
+
+
+def test_the_most_used_model_of_a_ledger_comes_first(tmp_path):
+    models = ["claude-haiku-5-5", FABLE, FABLE, "gpt-5.4", FABLE, "gpt-5.4"]
+    result = calculate_fleet_savings(ledger(tmp_path, [request(m, 10) for m in models]))
+    assert [row["model"] for row in result["per_model"]] == [FABLE, "gpt-5.4", models[0]]
+
+
+@pytest.mark.parametrize(("period", "days"), [("1h", 0.04), ("24h", 1), ("7d", 7), ("30d", 30)])
+def test_each_period_of_a_ledger_has_its_own_length(tmp_path, period, days):
+    now = datetime.now()
+    rows = [
+        {**request(FABLE, 10), "timestamp": (now - timedelta(days=age)).isoformat()}
+        for age in (days * 0.9, days * 1.1)
+    ]
+    assert calculate_fleet_savings(ledger(tmp_path, rows), period)["total_requests"] == 1
+
+
 def test_a_window_of_a_ledger_has_only_its_requests(tmp_path):
     old = {**request(FABLE, 10_000, 10_000), "timestamp": "2026-01-01T00:00:00"}
     db = ledger(tmp_path, [request(FABLE, 10_000, 10_000), old, old])
@@ -484,12 +577,16 @@ def test_an_old_or_strange_ledger_still_has_a_report(tmp_path):
         conn.executemany(
             "INSERT INTO requests VALUES (datetime('now'), ?, ?, ?, ?, ?)",
             [(FABLE, 100_000, 0, 0, 100_000), (None, None, None, None, None), (FABLE, "x", 0, 0, 0)]
-            # An estimate of the prompt that is smaller than its cached part.
-            + [(FABLE, 100_000, 0, 1_000_000, 0)],
+            # An estimate of the prompt that is smaller than its cached part, so it is the
+            # other part, and the prompt has the long price of this model.
+            + [(FABLE, 100_000, 0, 1_000_000, 0), ("claude-haiku-5-5", 60_000, 0, 90_000, 0)],
         )
     result = calculate_fleet_savings(str(db))
     costs = {row["model"]: row["cost"] for row in result["per_model"]}
-    assert costs == {FABLE: pytest.approx(1.0 + 0.8 + 0.2), None: 0.0}
+    long = get_registry().resolve("claude-haiku-5-5").for_prompt(150_000)
+    haiku = 0.06 * long.input_per_mtok + 0.09 * long.cache_read_per_mtok
+    expected = {FABLE: 1.0 + 0.8 + 0.2, "claude-haiku-5-5": haiku, None: 0.0}
+    assert costs == pytest.approx(expected, abs=1e-4)
     assert calculate_fleet_savings(str(tmp_path / "none.db"))["total_requests"] == 0
 
 

@@ -22,6 +22,8 @@ import pkgutil
 from collections.abc import Callable, Iterable, Mapping
 from typing import Literal
 
+from tokenpak.core import _usage_facts
+
 # A usage parser takes the provider's usage object (already extracted
 # from the response body) and returns a dict conforming to
 # reasoning-usage-v1.schema.json.
@@ -35,7 +37,8 @@ CostPolicy = Literal[
 
 
 _REGISTRY: dict[str, UsageParser] = {}
-_INPUT_TOKENS_INCLUDE_CACHE: dict[str, bool] = {}
+# The same dict, so reports below this layer know each registered provider too.
+_INPUT_TOKENS_INCLUDE_CACHE = _usage_facts.INPUT_INCLUDES_CACHE
 _COST_POLICIES: dict[str, CostPolicy] = {}
 
 

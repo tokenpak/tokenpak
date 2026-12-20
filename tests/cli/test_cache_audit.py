@@ -244,3 +244,26 @@ def test_a_lost_prefix_is_written_again_for_the_same_time(tmp_path: Path) -> Non
     assert event["estimated_lost_savings_usd"] == pytest.approx(2 * 0.5 * (16 - 0.2))
     (event,) = _audit(tmp_path / "b", _tokens(1_000_000, 500_000), events=1)["invalidations"]
     assert event["estimated_lost_savings_usd"] == pytest.approx(0.5 * (10 - 0.2))
+
+
+def test_a_lost_prefix_has_the_price_of_each_prompt(tmp_path: Path) -> None:
+    """This model costs five times as much for prompts above 100,000 tokens."""
+
+    def lost(name: str, *rows: dict) -> float:
+        rows = tuple({**row, "model": "claude-haiku-5-5"} for row in rows)
+        (event,) = _audit(tmp_path / name, *rows, events=100)["invalidations"]
+        return event["estimated_lost_savings_usd"] / 100
+
+    # 90,000 tokens, read in a short prompt: 1.15 times the input price of $0.10.
+    # A long prompt that only wrote them does not count.
+    reads = [_tokens(90_000, 90_000)] * 9
+    assert lost("a", _tokens(150_000, unknown=150_000), *reads) == pytest.approx(0.09 * 0.115)
+    # 110,000 tokens, read in a long prompt: five times this price.
+    assert lost("b", _tokens(90_000, unknown=90_000), *[_tokens(110_000, 110_000)] * 5) == (
+        pytest.approx(0.11 * 0.575)
+    )
+    # Without any read, the written tokens are the prefix.
+    assert lost("c", _tokens(90_000, short=90_000), _tokens(10)) == pytest.approx(0.045 * 0.115)
+    # A model that wrote nothing has the price without a known lifetime.
+    assert lost("d", _tokens(90_000, 90_000)) == pytest.approx(0.09 * 0.115)
+    assert lost("e", _tokens(10)) == 0
