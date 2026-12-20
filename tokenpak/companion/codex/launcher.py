@@ -1091,7 +1091,12 @@ def main(
         setup["traffic_routing"] = "tokenpak_local_proxy" if proxy_routed else "client_default"
         env["TOKENPAK_FORECAST_PROXY"] = _tokenpak_openai_base_url()
         env["TOKENPAK_FORECAST_ROUTING"] = "proxy" if proxy_routed else "unknown"
-        native = native and mcp_registered
+        if native and not mcp_registered:
+            print(
+                "tokenpak: no footer in Codex: the MCP server of TokenPak is not registered there",
+                file=sys.stderr,
+            )
+            native, show_display = False, surface != "native" and bool(os.environ.get("TMUX"))
         if native:
             env[_native_footer.SWITCH] = "1"
             forwarded = [*_native_footer.options(), *forwarded]
