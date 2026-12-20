@@ -14,35 +14,8 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 from typing import Optional
-
-
-def _ensure_tmux() -> None:
-    """Install tmux if not present."""
-    if shutil.which("tmux"):
-        return
-
-    print("  Installing tmux...", file=sys.stderr, end=" ", flush=True)
-    for cmd in [
-        ["sudo", "apt-get", "install", "-y", "-qq", "tmux"],
-        ["sudo", "dnf", "install", "-y", "-q", "tmux"],
-        ["sudo", "pacman", "-S", "--noconfirm", "--quiet", "tmux"],
-        ["brew", "install", "-q", "tmux"],
-    ]:
-        pkg_mgr = cmd[1] if cmd[0] == "sudo" else cmd[0]
-        if not shutil.which(pkg_mgr):
-            continue
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-            if result.returncode == 0 and shutil.which("tmux"):
-                print("done.", file=sys.stderr)
-                return
-        except (subprocess.TimeoutExpired, FileNotFoundError):
-            continue
-
-    print("failed.", file=sys.stderr)
 
 
 class LiveDisplay:
@@ -64,9 +37,6 @@ class LiveDisplay:
         self.arm_b_log.parent.mkdir(parents=True, exist_ok=True)
         self.arm_a_log.touch()
         self.arm_b_log.touch()
-
-        if not shutil.which("tmux"):
-            _ensure_tmux()
 
         # Best: already inside tmux — split the current window
         if os.environ.get("TMUX") and shutil.which("tmux"):

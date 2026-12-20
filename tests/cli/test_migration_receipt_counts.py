@@ -648,12 +648,15 @@ def test_doctor_displays_fix_output_paths_in_strict_utf8(surrogate_home, mode, s
 def test_doctor_verbose_shows_valid_unicode_env_conflict_verbatim(homes, monkeypatch):
     # Valid non-ASCII digits stay verbatim in the verbose "\u2192" line.
     monkeypatch.setenv("TOKENPAK_PORT", "\uff18\uff10\uff18\uff10")
+    canonical = homes[1]
+    canonical.mkdir(parents=True, exist_ok=True)
+    (canonical / "config.yaml").write_text("port: 9000\n", encoding="utf-8")
 
     code, text, _ = _doctor_strict_utf8("verbose")
 
     assert code in (1, 2)
     assert (
-        "         \u2192 TOKENPAK_PORT=\uff18\uff10\uff18\uff10 (non-default; expected 8766)"
+        "         \u2192 TOKENPAK_PORT=\uff18\uff10\uff18\uff10 is used, not the saved port 9000"
         in text
     )
 
@@ -885,7 +888,7 @@ def test_doctor_port_display_uses_shared_escape(homes, monkeypatch, mode):
         parsed,
         text,
         "env_conflicts",
-        detail="TOKENPAK_PORT=caf\u00e9-\\xff (non-default; expected 8766)",
+        detail="TOKENPAK_PORT=caf\u00e9-\\xff is not a port from 1 to 65535",
     )
     assert code in (1, 2)
 

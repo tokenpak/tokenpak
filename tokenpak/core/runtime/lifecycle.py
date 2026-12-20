@@ -39,13 +39,16 @@ __all__ = (
     "write_pid",
 )
 
+import ipaddress
 import json
 import os
 import signal
+import socket
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
+from urllib.parse import urlsplit
 
 #: The proxy's PID file, relative to the TokenPak home.
 PID_FILENAME = "proxy.pid"
@@ -222,10 +225,8 @@ def snapshot(port: Optional[int] = None, *, probe: bool = True) -> LifecycleSnap
 
 def _client_routed(port: int) -> bool:
     """Best-effort check that a supported client points at our proxy."""
-    # `integrate` and `install` spell the loopback address differently.
-    bases = (f"http://localhost:{port}", f"http://127.0.0.1:{port}")
     for env_var in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "ANTHROPIC_API_URL"):
-        if str(os.environ.get(env_var, "")).rstrip("/").endswith(f":{port}"):
+        if _names_port(os.environ.get(env_var, ""), port):
             return True
     try:
         settings = Path.home() / ".claude" / "settings.json"
@@ -233,12 +234,40 @@ def _client_routed(port: int) -> bool:
             data = json.loads(settings.read_text())
             env = data.get("env") if isinstance(data, dict) else None
             if isinstance(env, dict):
-                for value in env.values():
-                    if isinstance(value, str) and any(base in value for base in bases):
-                        return True
+                return any(_names_port(value, port) for value in env.values())
     except Exception:
         pass
     return False
+
+
+def _names_port(value: object, port: int) -> bool:
+    """Whether *value* is an ``http`` address of this computer with this port."""
+    if not isinstance(value, str):
+        return False
+    try:
+        address = urlsplit(value.strip())
+        # The proxy speaks no TLS, so an ``https`` address is another program.
+        named = address.scheme == "http" and address.port == port
+    except ValueError:
+        return False
+    return named and _is_here(address.hostname or "")
+
+
+def _is_here(host: str) -> bool:
+    """Whether *host* is this computer. Nothing is sent, and no name is looked up."""
+    if host in ("localhost", socket.gethostname().lower()):
+        return True
+    try:
+        version = ipaddress.ip_address(host).version
+    except ValueError:
+        return False
+    try:
+        family = socket.AF_INET6 if version == 6 else socket.AF_INET
+        with socket.socket(family, socket.SOCK_STREAM) as probe:
+            probe.bind((host, 0))  # Works only for an address of this computer.
+    except OSError:
+        return False
+    return True
 
 
 def write_pid(pid: int) -> Path:
