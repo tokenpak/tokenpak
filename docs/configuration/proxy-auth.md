@@ -82,7 +82,7 @@ curl https://your-proxy-host:8766/v1/chat/completions \
 ## Security guarantees
 
 - **``X-TokenPak-Auth`` stays here** — no header that starts with ``X-TokenPak-`` goes to
-  a provider, and TokenPak stores no such token: not with a request that Spend Guard
+  a provider, and TokenPak stores no such token: not with a request that the guard
   holds and not in the record of a failed request.
 - **I5 header-allowlist** — the ``Authorization`` header carrying the proxy
   auth token is stripped before the request is forwarded upstream. The
