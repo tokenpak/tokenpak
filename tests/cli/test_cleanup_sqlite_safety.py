@@ -11,6 +11,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 from contextlib import closing
 from datetime import date, timedelta
@@ -554,12 +555,17 @@ def test_a_linked_database_is_not_changed(home, capsys, tmp_path):
     assert files(tmp_path / "other") == before
 
 
-@pytest.mark.parametrize(("free", "goes"), [(100, False), (20 * MB, True)])
-def test_a_full_disk(home, capsys, monkeypatch, free, goes):
+@pytest.mark.parametrize("one_disk", [True, False])
+@pytest.mark.parametrize(("free", "goes"), [(100, False), (15 * MB, True)])
+def test_a_full_disk(home, capsys, monkeypatch, free, goes, one_disk):
     """With some space the requests go, the file stays large, and the command says so."""
     times = ["2001-01-01", *["2999-01-01" + "0" * 1000] * 3000]
     path = ledger(home / "monitor.db", times, free=3 * MB)
-    assert 11 * MB < path.stat().st_size < 20 * MB
+    # A rewrite needs two copies of the 9 MB of data, and a third one if the
+    # folder for temporary files is on the same disk.
+    assert 11 * MB < path.stat().st_size < 15 * MB
+    temporary = home if one_disk else home / "missing"
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(temporary))
     usage = shutil.disk_usage(home)
     monkeypatch.setattr(shutil, "disk_usage", lambda path: usage._replace(free=free))
     receipt = run(capsys, older_than="30d", expect=1)
