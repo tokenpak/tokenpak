@@ -141,18 +141,22 @@ def _rolling_caps(block: Mapping[str, object]) -> Iterator[tuple[str, object]]:
             yield from ((f"rolling_caps_{name}_{inner}", limit) for inner, limit in value.items())
 
 
+_SWITCH_AND_WINDOW = ("rolling_caps_enabled", "rolling_caps_window_seconds")
+_LIMITS = ("rolling_caps_per_agent_", "rolling_caps_per_fleet_", "rolling_caps_window_seconds")
+
+
 def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
     """The guard settings of several configurations as one section; a later one wins.
 
     Each setting has its flat name here, so one spelling cannot hide a limit in
     another one. In one configuration the nested names win, as for the guard.
     What the guard ignores replaces nothing: a name without a value, and a
-    limit that is not a number.
+    limit or a window that is not a number.
     """
     merged: ConfigDict = {}
 
     def add(name: str, value: object) -> None:
-        limit = name.startswith(("rolling_caps_per_agent_", "rolling_caps_per_fleet_"))
+        limit = name.startswith(_LIMITS)
         if name not in merged or (value is not None and (not limit or is_number(name, value))):
             merged[name] = value
 
@@ -168,7 +172,8 @@ def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
             for name, value in _rolling_caps(block) if isinstance(block, dict) else ():
                 # The guard would use the last block alone, also an empty one. The
                 # limits of the first one stay, but not its switch and its window.
-                if block is blocks[-1] or name.startswith("rolling_caps_per_"):
+                # A wrong name stays, because the guard refuses it.
+                if block is blocks[-1] or name not in _SWITCH_AND_WINDOW:
                     add(name, value)
     return merged
 

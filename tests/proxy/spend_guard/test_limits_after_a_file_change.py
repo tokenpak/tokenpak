@@ -131,6 +131,18 @@ def test_a_removed_window_makes_no_limit_weaker(home, seconds, later):
     assert _effective_config().rolling_caps_window_seconds == later
 
 
+@pytest.mark.parametrize("wrong", ["1d", "''", "[]", "true", ".inf", "null"])
+def test_a_wrong_window_hides_no_longer_one(home, wrong):
+    path = home / "config.yaml"
+    day = "rolling_caps_window_seconds: 86400"
+    path.write_text(f"spend_guard: {{{day}, rolling_caps: {{window_seconds: {wrong}}}}}")
+    (home / "config.json").write_text('{"spend_guard": {"warn_tokens": 5}}')
+    assert _effective_config().rolling_caps_window_seconds == 86400
+    path.write_text(f"spend_guard: {{rolling_caps_window_seconds: {wrong}}}")
+    (home / "config.json").write_text('{"spend_guard": {"rolling_caps_window_seconds": 86400}}')
+    assert _effective_config().rolling_caps_window_seconds == 86400
+
+
 @pytest.mark.parametrize("switch", ["enabled", "rolling_caps_enabled"])
 def test_a_removed_switch_does_not_keep_the_guard_off(recording_proxy, home, switch):
     path = home / "config.yaml"
@@ -185,6 +197,11 @@ def test_the_limit_that_wins_in_one_file(recording_proxy, home, text, store, old
         ("port: 1", '{"spend_guard": [1]}'),
         ("port: 1", '{"tip_spend_guard": "off"}'),
         ("spend_guard: {warn_tokens: 5}", '{"spend_guard": {"rolling_caps": {"nope": 1}}}'),
+        (
+            "spend_guard: {rolling_caps: {per_flet: {max_tokens_total: 1}}}\n"
+            "tip_spend_guard: {rolling_caps: {per_agent: {max_cost_usd: 5}}}",
+            "{}",
+        ),
     ],
 )
 def test_a_wrong_guard_section_refuses(recording_proxy, home, config, older):
