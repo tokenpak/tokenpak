@@ -11,6 +11,7 @@ pip invocation happens (``subprocess.run`` is always mocked).
 import subprocess
 
 from tokenpak import _cli_core
+from tokenpak._python_spawn import python_module_command
 from tokenpak.core.runtime import update_pending
 
 PEP668_STDERR = (
@@ -50,7 +51,9 @@ def test_pep668_retries_with_break_system_packages(monkeypatch):
     assert "--break-system-packages" in calls[1]
     assert "--user" in calls[1]
     # Always targets the running interpreter and the tokenpak package.
-    assert calls[1][:3] == [_cli_core.sys.executable, "-m", "pip"]
+    command = python_module_command("pip")
+    assert command[0] == _cli_core.sys.executable
+    assert calls[1][: len(command)] == command
     assert calls[1][-1] == "tokenpak"
 
 

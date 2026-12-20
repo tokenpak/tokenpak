@@ -13,8 +13,8 @@ from pathlib import Path
 from urllib.request import urlopen
 
 from tokenpak import _paths
+from tokenpak._python_spawn import python_module_command
 from tokenpak.companion import _proxy_endpoint as _endpoint
-from tokenpak.companion._python_spawn import python_spawn_prefix
 from tokenpak.companion.config import CompanionConfig
 
 __all__: list[str] = []
@@ -45,11 +45,9 @@ def prepare_environment() -> None:
 
 def native_hook(action: str) -> dict:
     # Claude's exec-form args avoid Git Bash/PowerShell quoting and WSL bash.exe.
-    # The interpreter flags come from the shared version-aware helper, so a
-    # Python 3.10 interpreter never receives the 3.11-only ``-P`` flag.
     module = _PROMPT_MODULE if action == "prompt" else _NATIVE_MODULE
-    executable, *flags = python_spawn_prefix()
-    args = ["-X", "utf8", *flags, "-m", module]
+    executable, *start = python_module_command(module)
+    args = ["-X", "utf8", *start]
     if action != "prompt":
         args.append(action)
     return {"type": "command", "command": executable, "args": args, "timeout": 10}
@@ -60,21 +58,23 @@ def _owned_native_hook(hook: dict) -> bool:
     args = hook.get("args")
     if hook.get("type") != "command" or not isinstance(args, list):
         return False
-    return any(
-        args[index] == "-m" and args[index + 1] in (_PROMPT_MODULE, _NATIVE_MODULE)
-        for index in range(len(args) - 1)
-    )
+    starts = [
+        python_module_command(module, version_info=version)[-2:]
+        for module in (_PROMPT_MODULE, _NATIVE_MODULE)
+        for version in ((3, 10), (3, 11))
+    ]
+    return any(args[index : index + 2] in starts for index in range(len(args) - 1))
 
 
 def status_command() -> str:
     # statusLine lacks exec-form args. Encode a constant PowerShell invocation
     # so an enclosing Git Bash cannot reinterpret Windows paths or punctuation.
-    executable, *flags = python_spawn_prefix()
-    exe = executable.replace("'", "''")
-    switches = " ".join(["-X", "utf8", *flags])
+    command = python_module_command(_NATIVE_MODULE)
+    command[1:1] = ["-X", "utf8"]
+    quoted = " ".join("'" + part.replace("'", "''") + "'" for part in [*command, "status"])
     script = (
         "$OutputEncoding=[System.Text.UTF8Encoding]::new($false); "
-        f"$input | & '{exe}' {switches} -m {_NATIVE_MODULE} status; exit $LASTEXITCODE"
+        f"$input | & {quoted}; exit $LASTEXITCODE"
     )
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     return "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " + encoded
@@ -164,9 +164,9 @@ def main() -> int:
             return bool(_endpoint.bounded_call(answered, timeout))
 
         if not healthy():
-            executable, *flags = python_spawn_prefix()
+            executable, *start = python_module_command("tokenpak")
             result = subprocess.call(
-                [executable, "-X", "utf8", *flags, "-m", "tokenpak", "start", "--port", str(port)],
+                [executable, "-X", "utf8", *start, "start", "--port", str(port)],
                 cwd=_paths.home(),
             )
             if result or not healthy():

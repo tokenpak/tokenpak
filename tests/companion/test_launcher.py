@@ -44,8 +44,8 @@ SKIP_LAUNCHER_BANNER_TEXT_DRIFT = (
 )
 
 
+from tokenpak._python_spawn import python_module_command
 from tokenpak.companion import launcher
-from tokenpak.companion._python_spawn import python_module_command
 from tokenpak.companion.config import CompanionConfig
 
 # ---------------------------------------------------------------------------
@@ -90,9 +90,8 @@ def test_write_mcp_config_structure(tmp_path):
     mcp_data = json.loads((run_dir / "mcp.json").read_text())
     server = mcp_data["mcpServers"]["tokenpak-companion"]
     assert server["type"] == "stdio"
-    assert server["command"] == sys.executable
-    safe_path = ["-P"] if sys.version_info >= (3, 11) else []
-    assert server["args"] == [*safe_path, "-m", "tokenpak.companion.mcp.server"]
+    command = python_module_command("tokenpak.companion.mcp.server")
+    assert [server["command"], *server["args"]] == command
 
 
 def test_write_mcp_config_uses_safe_python_path(tmp_path):
@@ -115,7 +114,10 @@ def test_write_mcp_config_uses_safe_python_path(tmp_path):
 @pytest.mark.parametrize(
     ("version_info", "expected_args"),
     [
-        ((3, 10, 13, "final", 0), ["-m", "tokenpak.companion.mcp.server"]),
+        (
+            (3, 10, 13, "final", 0),
+            python_module_command("tokenpak.companion.mcp.server", version_info=(3, 10))[1:],
+        ),
         ((3, 11, 0, "final", 0), ["-P", "-m", "tokenpak.companion.mcp.server"]),
     ],
 )

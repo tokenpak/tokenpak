@@ -1779,7 +1779,7 @@ class TestUnencodableText:
     @pytest.mark.parametrize("client", ["antigravity", "gemini"])
     def test_hook_command_that_cannot_be_written_is_named(self, tmp_path, client):
         target = tmp_path / ("hooks.json" if client == "antigravity" else "settings.json")
-        with patch.object(hooks, "python_spawn_prefix", return_value=["C:/py\udcff/python"]):
+        with patch.object(hooks, "python_module_command", return_value=["C:/py\udcff/python"]):
             with pytest.raises(ValueError, match=r"command.*left unchanged"):
                 hooks.install_hooks(client, path=target)
         assert not target.exists()

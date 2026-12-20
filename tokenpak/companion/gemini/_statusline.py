@@ -23,8 +23,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from tokenpak._python_spawn import python_module_command
+
 from .. import _footer, _titles
-from .._python_spawn import python_spawn_prefix
 from . import _title as _agy_title
 
 __all__: list[str] = []
@@ -83,8 +84,8 @@ _FALSY = frozenset({"0", "false", "no", "off"})
 
 def statusline_command() -> str:
     """Build a cross-platform shell command for Antigravity's ``statusLine``."""
-    executable, *flags = python_spawn_prefix()
-    argv = [executable, "-X", "utf8", *flags, "-m", STATUSLINE_MODULE]
+    executable, *start = python_module_command(STATUSLINE_MODULE)
+    argv = [executable, "-X", "utf8", *start]
     if os.name == "nt":
         return subprocess.list2cmdline(argv)
     return shlex.join(argv)
