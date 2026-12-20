@@ -26,6 +26,11 @@ BAD = [
     ("box\x00", "me"),
     ("box", "me\x1b"),
     ("box other", None),
+    ("ssh://-oProxyCommand=run@box", None),
+    ("ssh://me@-Elog:22", None),
+    ("SSH://%2doProxyCommand=run@box", None),
+    ("ssh://me@box%20other", None),
+    ("ssh://", None),
     ("  ", "me"),
 ]
 GOOD = [
