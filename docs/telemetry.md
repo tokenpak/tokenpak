@@ -1,236 +1,84 @@
-# Telemetry: Data Privacy & Metrics
+# Local data and telemetry
 
-TokenPak collects operational metrics locally so you can track costs and debug issues. This page explains exactly what is collected, where it's stored, and what leaves your machine (nothing, by default).
+The proxy runs locally. A real model request still goes to a provider.
+Understanding those two steps helps you decide what to index, capture or
+share when debugging.
 
----
+## What the proxy handles
 
-## Privacy Model
+A configured client sends request headers and a body to the local proxy.
+The proxy routes the request and returns the upstream response to the client.
+Routing, usage accounting and any enabled request transformations may inspect
+the data in transit. The client continues to manage its sign-in.
 
-### What TokenPak sees
+Local reporting commands read recorded measurements. An offline demo or an
+SDK call that only compiles a prompt does not send that prompt to a model.
+Provider requests, configured exports and optional network services have
+separate destinations.
 
-The proxy sits between your LLM client and your provider. It reads:
+## What you may find on disk
 
-- **Request metadata**: model name, token counts, timestamps, HTTP status codes
-- **Sizes**: raw token count, compressed token count, cost estimate
-- **Routing**: which provider was used, whether failover occurred
+A fresh install normally uses `~/.tpk/`. An existing installation can retain
+`~/.tokenpak/`. A nonblank `TOKENPAK_HOME` selects a profile. Inspect the
+running configuration and explicit database overrides when locating a report.
 
-### What TokenPak does NOT read or store
+| Store | Purpose | What to consider before sharing |
+| --- | --- | --- |
+| `monitor.db` | Proxy request history | Times, model names, status, token counts and cost estimates can reveal activity. |
+| `budget.db` | Spend tracker | Recorded per-request costs and identifiers can reveal usage patterns. |
+| `budget_config.yaml` | Saved thresholds | Daily and monthly targets can be private. |
+| `registry.db` | Local search index | Paths and compressed source text may include an entire short file. |
+| `requests.jsonl` and other configured logs | Event history | Review the actual fields and retention settings of each enabled feature. |
 
-- Your prompts or message content
-- Your API keys (they're in the `Authorization` header and are forwarded as-is)
-- LLM responses
-- File contents during vault indexing (only metadata and extracted symbols)
+Optional capture, replay, debugging, plugins and external integrations can
+change the data recorded. Keep local databases, sidecar files, logs and
+backups out of source control. Use a synthetic example when reporting an issue.
 
-### What leaves your machine
+The default monitor lookup checks `TOKENPAK_DB` first and then
+`TOKENPAK_MONITOR_DB` when the first value is blank. A scoped home limits
+the home lookup. Multiple active installations can have different histories.
 
-**Nothing, by default.** All telemetry is stored in a local SQLite database (`~/.tokenpak/telemetry.db`). No data is sent to TokenPak servers.
+## Read the reports
 
-In the default configuration, TokenPak makes these outbound connections:
-1. Your LLM request, forwarded to your provider (Anthropic, OpenAI, Google)
-2. License validation — sends your license key hash, not usage data
-
-### Optional anonymous metrics
-
-If you want to help improve TokenPak, you can opt in to anonymous usage metrics:
-
-```bash
-TOKENPAK_METRICS_ENABLED=1 tokenpak serve
-```
-
-What anonymous metrics include:
-- Aggregate token counts (not content)
-- Compression ratio distribution (not individual requests)
-- Model names
-- OS/Python version
-- TokenPak version
-- **Active profile** — the loaded workflow profile name (e.g. `balanced`, `agentic`, `claude-code-cli`).
- This is an anonymous categorical string that tells us which mode users adopt most.
-- **Consumption mode** — the auto-detected invocation mode (one of `cli`, `tui`, `tmux`, `sdk`, `ide`, `cron`).
- Detected from environment variables at runtime; no user-identifying information.
-
-What they never include: prompts, responses, file names, API keys, user identifiers.
-
-To opt out (default): don't set `TOKENPAK_METRICS_ENABLED`, or set it to `0`.
-
-### Optional OpenTelemetry export
-
-Applications that explicitly call the [OpenTelemetry exporter](observability.md#opentelemetry-exporter) can send request spans and metrics to the collector configured by `TOKENPAK_OTEL_ENDPOINT`. The production proxy request path does not call the exporter.
-
----
-
-## Local Telemetry Storage
-
-### Schema
-
-Telemetry is stored in SQLite at `~/.tokenpak/telemetry.db` (and an agent-level DB at `~/.tokenpak/monitor.db`).
-
-**Core tables:**
-
-```sql
--- One row per LLM request
-tp_events (
- trace_id TEXT, -- unique per request
- request_id TEXT,
- event_type TEXT, -- e.g. "completion"
- ts REAL, -- unix timestamp
- provider TEXT, -- "anthropic" | "openai" | "google"
- model TEXT, -- e.g. "claude-opus-4-6"
- agent_id TEXT,
- duration_ms REAL,
- status TEXT, -- "ok" | "error"
- error_class TEXT
-)
-
--- Token counts and compression stats
-tp_usage (
- trace_id TEXT,
- input_tokens INT, -- tokens sent to provider (after compression)
- output_tokens INT,
- tokens_saved INT, -- how many were compressed away
- savings_pct REAL,
- cache_hit BOOLEAN -- provider-level cache hit if applicable
-)
-
--- Cost estimates
-tp_costs (
- trace_id TEXT,
- cost_usd REAL, -- estimated cost based on pricing catalog
- cost_saved_usd REAL
-)
-
--- Per-block segment breakdown
-tp_segments (
- trace_id TEXT,
- segment_type TEXT, -- "code" | "markdown" | "text" | etc.
- tokens_raw INT,
- tokens_after INT
-)
-```
-
-### Pricing catalog
-
-Cost estimates use a local pricing catalog (`tokenpak/telemetry/data/pricing_catalog.json`) that includes per-model rates for all major providers. The catalog ships with each TokenPak release and can be updated independently.
-
-For models not in the catalog, a conservative default is used (`$3.00/$15.00 per MTok input/output`).
-
-For context-dependent rates and explicit verified quotes, see [Workload pricing](workload-pricing.md).
-
----
-
-## What You Can Do With Telemetry
-
-### Cost reports
-
-```bash
-tokenpak cost --today
+```console
+tokenpak status
 tokenpak cost --week
-tokenpak cost --month
-tokenpak savings
+tokenpak savings --json
+tokenpak cache-audit --hours 24
 ```
 
-### Session stats
+Read [usage reports](guides/telemetry.md) for interpretation and export
+options. Cost estimates depend on available usage and rates. For model and
+context-dependent pricing see [workload pricing](workload-pricing.md).
 
-```bash
-tokenpak status --full
-# Sessions: 847 requests
-# Tokens saved: 2,847,341 (41.3% avg)
-# Cost saved: $8.54
+## Stats footer
+
+Start a single foreground proxy with the receipt enabled.
+
+```console
+tokenpak serve --stats-footer
 ```
 
-### Trace inspection
+The receipt appears in the **proxy terminal**. The footer does not append
+text to the provider's response stream. A request with preserved turns can
+show `0 tokens saved`. See [the measured request walkthrough](first-receipt.md)
+for the complete sequence.
 
-Every request gets a trace ID. Inspect individual requests:
+## Optional exports
 
-```bash
-tokenpak trace --last
-tokenpak trace --id <trace_id>
-```
+Review `TOKENPAK_METRICS_ENABLED` and any configured integrations before
+enabling external metrics. Aggregate usage, model names and environment
+details can still describe your workload.
 
-Output:
+Applications that explicitly call the [OpenTelemetry exporter](observability.md#opentelemetry-exporter)
+can send request spans and metrics to the collector configured by
+`TOKENPAK_OTEL_ENDPOINT`. Setting an endpoint alone does not instrument the
+production proxy request path.
 
-```
-Trace: req-a1b2c3
-Model: claude-opus-4-6 (anthropic)
-Time: 2026-03-06 08:14:22 PST
-Status: ok (1,847ms)
+## Retention and troubleshooting
 
-Pipeline:
- dedup: 0 removed
- segmentize: 12 blocks
- directives: applied
-
-Tokens:
- raw: 8,240
- compressed: 4,891
- saved: 3,349 (40.6%)
-
-Cost:
- estimated: $0.074
- saved: $0.050
-```
-
-### Export
-
-```bash
-tokenpak metrics export --format csv --out report.csv
-tokenpak metrics export --format json --out report.json
-```
-
-### Dashboard
-
-The web dashboard is served alongside the proxy at `http://localhost:8766/dashboard`. It shows:
-
-- FinOps view: cost trends, top models by spend, savings over time
-- Engineering view: latency distribution, error rates, compression efficiency
-- Audit log: per-request trace browser with filters
-
----
-
-## Stats Footer
-
-Optionally append a one-line summary to every LLM response:
-
-```bash
-TOKENPAK_STATS_FOOTER=1 tokenpak serve
-```
-
-The footer is appended as a trailing comment in the response stream:
-
-```
-⚡ TokenPak: -3,349 tokens (40.6%) | $0.050 saved
-```
-
-Disable by setting `TOKENPAK_STATS_FOOTER=0` or removing it from config.
-
----
-
-## Data Retention
-
-Telemetry accumulates indefinitely by default. Prune old records:
-
-```bash
-# Delete events older than 30 days
-tokenpak maintenance prune --days 30
-
-# Delete all telemetry (keeps config and vault index)
-tokenpak maintenance purge --telemetry
-```
-
-You can automate pruning with a cron job or systemd timer:
-
-```bash
-# crontab -e
-0 3 * * 0 tokenpak maintenance prune --days 90
-```
-
----
-
-## Disable Telemetry Entirely
-
-If you don't want any local storage:
-
-```bash
-TOKENPAK_DB=/dev/null tokenpak serve
-```
-
-This routes the SQLite DB to `/dev/null` — no disk writes. Cost reports and trace inspection won't work, but compression and proxy functions normally.
+Check the active home, monitor database override and enabled recording
+features before changing retention. A new profile leaves older files in
+place. Pointing SQLite at a null device is not a supported way to turn off
+recording. If a report looks empty, verify the selected paths and inspect
+the [FAQ](faq.md) before changing any files.

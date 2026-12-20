@@ -28,7 +28,7 @@ standard error:
 
 ```bash
 TOKENPAK_STATS_FOOTER=1 tokenpak serve
-# ⚡ TokenPak: -1,847 tokens (38%) | $0.014 saved
+# ⚡ TokenPak: 0 tokens saved
 ```
 
 Disable by unsetting or setting `TOKENPAK_STATS_FOOTER=0`.
@@ -40,131 +40,71 @@ and optional request-hook policies. Adapters fail open where their contract
 allows it, but a provider protocol change can still require an adapter update.
 Claude Code request bodies retain their byte-preserved route policy.
 
-### Does TokenPak send my data anywhere?
+### Where does my request go?
 
-No. TokenPak runs entirely locally. Your prompts, responses, API keys, and metadata never leave your machine. The proxy intercepts requests between your client and the provider, compresses them locally, and forwards them. There's no TokenPak cloud service involved.
+The client connects to the local TokenPak proxy. A provider-bound request
+continues to the configured upstream, which can process its contents and
+charge for usage. The proxy handles the request headers and body along that
+route. Keep authentication in the client and avoid posting credentials,
+headers or raw logs when troubleshooting. See [local data](telemetry.md).
 
-### How does TokenPak affect my API key?
+### Can I use multiple clients?
 
-It doesn't. Your API key is in the `Authorization` header and is passed through to the provider unchanged. TokenPak never reads or stores it — it's opaque to the proxy.
+Review the supported integrations with `tokenpak integrate`. Each client
+needs the right base URL, model and credentials for its provider. Start by
+verifying one route and one receipt before adding a second.
 
-### Can I use TokenPak with multiple providers at once?
+### How do I measure overhead?
 
-Yes. TokenPak detects the provider from the `Authorization` header format and routes accordingly. You can use Anthropic and OpenAI simultaneously through the same proxy port.
-
-### What's the performance overhead?
-
-Minimal. Compression adds 10–50ms to requests that benefit from it (typically those over 1,500 tokens). Small requests are passed through with near-zero overhead. Cold start overhead is under 100ms.
-
----
+Use comparable requests and the same model. Record first-run and warmed
+latencies separately. [Value proof](guides/value-proof.md) describes a
+comparison that sends real provider requests and can incur charges.
 
 ## Installation
 
-### `pip install tokenpak` fails with Python version error
+### The package installs but the command is missing
 
-TokenPak requires Python 3.10+. Check your version:
+Use the interpreter from your active project environment. Check that it is
+Python 3.10 or newer and that it can find the package.
 
-```bash
+```console
 python --version
-# If < 3.10:
-pip install "tokenpak>=0.1.0" --python-version 3.10
-# Or use pyenv to install Python 3.10
+python -m pip show tokenpak
+python -m tokenpak --version
 ```
 
-### `tokenpak: command not found` after install
-
-Your pip scripts directory isn't in `PATH`. Find it:
-
-```bash
-python -m site --user-base
-# e.g. /home/user/.local
-
-# Add to PATH:
-export PATH="$HOME/.local/bin:$PATH"
-```
-
-Add to `~/.bashrc` or `~/.zshrc` to persist.
-
-### Permission errors on install
-
-```bash
-pip install --user tokenpak
-# or use a virtual environment:
-python -m venv .venv && source .venv/bin/activate
-pip install tokenpak
-```
-
----
+If the module works and the command does not, activate the environment
+where you installed it or continue using `python -m tokenpak`. If the
+package is missing, use `python -m pip install tokenpak` in that environment.
+See the [installation guide](install-guide.md) for other options.
 
 ## Proxy
 
-### Proxy won't start — port already in use
+### The port is in use or the client gets a connection error
 
-```bash
-# Check what's on 8766
-lsof -i :8766
+Run `tokenpak status`. If the proxy is already serving this project,
+connect the client to the address in use. If another service owns the
+port, choose an unused one for a foreground session.
 
-# Use a different port
+```console
 tokenpak serve --port 8767
-
-# Kill the existing process
-tokenpak stop
 ```
 
-### My LLM client gets connection refused
+In another terminal, use the same port in the client. Clients that append
+`/chat/completions` need the `/v1` suffix. Clients that append `/v1/messages`
+need the base address without that suffix. Stop the foreground server with
+Ctrl+C when finished.
 
-Make sure the proxy is running:
+### Requests time out or the provider returns 401
 
-```bash
-tokenpak status
-# If not running:
-tokenpak serve
-```
-
-Check the URL format for your client:
-
-- Anthropic clients: `http://localhost:8766` (no `/v1`)
-- OpenAI clients: `http://localhost:8766/v1`
-
-### Requests are timing out
-
-The proxy might be waiting on the provider. Check provider connectivity:
-
-```bash
+```console
 tokenpak doctor
+tokenpak logs --lines 25
 ```
 
-If compression is adding too much latency on small requests:
-
-```bash
-tokenpak config set compression.mode strict
-# Strict mode disables compression.
-```
-
-### I'm getting 401 Unauthorized errors
-
-Your API key isn't reaching the provider. Debug:
-
-```bash
-tokenpak debug on --requests 1
-# Make a request...
-tokenpak debug off
-tokenpak trace --last
-# Check that Authorization header is present and unchanged
-```
-
-### Stats footer shows wrong costs
-
-The cost calculation is based on a built-in pricing catalog (`tokenpak/telemetry/data/pricing_catalog.json`). If you're using a model not in the catalog, TokenPak uses a default rate.
-
-Check which model is being detected:
-
-```bash
-tokenpak trace --last
-# Look for "model" field in the output
-```
-
----
+Check the configured provider, the client's sign-in and the selected port.
+If the proxy is healthy, check the upstream service and your network.
+Review any logs locally before sharing a minimal, redacted issue report.
 
 ## Compression
 
@@ -199,141 +139,73 @@ normalizer.
 
 ---
 
-## Cost & Telemetry
+## Cost and telemetry
 
-### The cost numbers look wrong
+### Why is the estimate different from my invoice?
 
-Check the model pricing config:
-
-```bash
-tokenpak config get pricing
-```
-
-Prices are periodically updated in the recipe definitions. If a model is missing:
-
-```bash
-tokenpak config set pricing.my-model.input_per_1k 0.003
-tokenpak config set pricing.my-model.output_per_1k 0.015
-```
-
-### How do I reset cost history?
-
-```bash
-tokenpak prune --older-than 0d # delete all history
-# or
-rm ~/.tokenpak/stats.db # nuclear option
-```
+Check the period and profile first. A live session can overlap today's
+recorded traffic. A local estimate depends on model identification, usage
+reported by the provider and available pricing. See [workload pricing](workload-pricing.md)
+and [reading reports](guides/telemetry.md).
 
 ### Where is my data stored?
 
-| Data | Location |
-|------|----------|
-| Configuration | `~/.tokenpak/config.json` |
-| Session database | `~/.tokenpak/monitor.db` (or `TOKENPAK_DB` env var) |
-| Vault index | `.tokenpak/registry.db` |
-| Calibration profile | `~/.tokenpak/calibration.json` |
-| Recipes | `~/.tokenpak/recipes/` |
-
----
+A fresh installation normally uses `~/.tpk/`. Existing installations may
+use `~/.tokenpak/`, and `TOKENPAK_HOME` selects a profile. Check
+`tokenpak config path` and the database path printed by `tokenpak index --status`.
+See [local data and telemetry](telemetry.md) before moving or sharing files.
 
 ## Indexing
 
-### Indexing is slow
+### How do I refresh or narrow the results?
 
-Run calibration first:
-
-```bash
-tokenpak calibrate ~/vault --max-workers 8 --rounds 2
-tokenpak index ~/vault --auto-workers
+```console
+tokenpak index notes
+tokenpak index --status
+tokenpak search "violet checkerboard" --top-k 3 --budget 256
 ```
 
-### Vault search returns irrelevant results
+Use the folder you actually indexed. A search can match file paths as
+well as stored text. If you see results from other projects, try a new
+database for this directory.
 
-Re-index your vault:
-
-```bash
-tokenpak index ~/vault --force
+```console
+tokenpak --db review.db index notes
+tokenpak --db review.db search checkerboard
 ```
 
-### Index is using too much disk space
+### What if the index is missing or unreadable?
 
-```bash
-tokenpak vault blocks --stale
-tokenpak prune --older-than 30d
-```
+Check that every command uses the same home and `--db` value. If a writer is
+busy, retry after it finishes. For a damaged file, keep the original and
+build a separate index from your source directory. Verify the new one before
+changing your setup. See [local indexing](cache.md) for storage details and
+calibration commands.
 
-### Registry DB is corrupt or missing
+## Budget and alerts
 
-```bash
-# Rebuild from scratch
-rm -f ~/.tokenpak/registry.db
-tokenpak index ./knowledge-base
-```
+### How do I set a threshold?
 
----
-
-## Budget & Cost Alerts
-
-### How do I set a monthly budget?
-
-```bash
-tokenpak budget set --monthly 50
-tokenpak budget alert --at 80 # alert at 80% of budget
-```
-
-### Budget alert isn't triggering
-
-```bash
+```console
+tokenpak budget set --monthly 50 --alert-at 80
 tokenpak budget status
-# Verify amount and percentage are set correctly
-tokenpak budget set --monthly 50
-tokenpak budget alert --at 80
 ```
 
----
+This example saves a $50 monthly target with an 80 percent threshold.
+If the status looks low, check `tokenpak budget history --month` and compare
+the recorded dates. For alerts, distinguish the CLI's reported threshold
+from an external notification or a pre-send [Spend Guard](spend-guard.md)
+decision.
 
-## Reading Logs
+## Getting help
 
-### Proxy startup (expected output)
+Include the TokenPak version, operating system, exact command with private
+values removed, expected result and actual output. Start with a minimal
+example in a temporary folder.
 
-```
-[INFO] TokenPak proxy starting on :8766
-[INFO] Telemetry: active → ~/.tokenpak/telemetry.db
-[INFO] Ready.
-```
-
-### Per-request trace from an explicitly enabled reduction hook
-
-```
-[DEBUG] POST /v1/messages → anthropic (claude-opus-4-6)
-[DEBUG] Input tokens raw: 8,240 | after compression: 4,891 | saved: 3,349 (40.6%)
-[DEBUG] Forwarding request to api.anthropic.com
-[DEBUG] Response: 200 OK in 1,234ms
+```console
+tokenpak --version
+tokenpak doctor
 ```
 
-### Failover event
-
-```
-[WARN] Primary provider failed: anthropic (timeout)
-[INFO] Failover: anthropic → openai (gpt-4o)
-```
-
-### Systemd log commands
-
-```bash
-journalctl --user -u tokenpak -f # live logs
-journalctl --user -u tokenpak -n 100 # last 100 lines
-journalctl --user -u tokenpak -p err # errors only
-```
-
----
-
-## Getting Help
-
-```bash
-tokenpak doctor # comprehensive self-diagnosis
-tokenpak logs --errors # recent errors
-tokenpak --version # version info for bug reports
-```
-
-File issues at: https://github.com/tokenpak/tokenpak/issues
+[Report a reproducible issue](https://github.com/tokenpak/tokenpak/issues).

@@ -11,11 +11,17 @@ configuration change.
 ## Quick Start
 
 ```bash
+# List the local scenarios without sending a prompt.
+tokenpak prove list
+```
+
+**Running a proof sends real requests on multiple routes.** Check the scenario,
+your configured providers and their usage limits before you run it. Each
+provider can charge for its part of the comparison.
+
+```bash
 # Run the built-in default scenario.
 tokenpak prove run
-
-# List available scenarios.
-tokenpak prove list
 
 # Run a named custom scenario.
 tokenpak prove run my-scenario
@@ -69,16 +75,16 @@ Your first prompt here.
 Your follow-up that references context from Turn 1.
 ```
 
-Store custom scenarios at `~/.tokenpak/prove/scenarios/<name>.md`, then run
+Store custom scenarios at `prove/scenarios/<name>.md` inside your active TokenPak home, then run
 `tokenpak prove list` to confirm discovery.
 
 ## Saved Results
 
-Each run saves a JSON result under `~/.tokenpak/prove/results/`. Use the proof
+Each run saves a JSON result under `prove/results/` in that home. Use the proof
 ID shown at the bottom of the report with `tokenpak prove show <proof_id>` to
 replay the report later.
 
 ## See Also
 
-- [CLI Reference: `tokenpak prove`](../cli-reference.md#tokenpak-prove)
+- Run `tokenpak prove --help` for the options included in your installation.
 - [Telemetry and Dashboard](telemetry.md)
