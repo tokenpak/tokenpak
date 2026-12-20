@@ -41,38 +41,20 @@ logger = logging.getLogger(__name__)
 
 
 def _load_channel_configs() -> list[dict[str, Any]]:
-    """Load channel configs from ~/.tokenpak/config.yaml (or config.json fallback).
+    """Load channel configs from the TokenPak configuration file.
 
     Falls back to env-var-based channel selection when no file config exists.
     """
-    import json
-    from pathlib import Path
+    from tokenpak.core.config_loader import config_read_path, read_file
 
-    from tokenpak import _paths
-
-    for config_path in (
-        _paths.under("config.yaml"),
-        _paths.under("config.json"),
-    ):
-        if not config_path.exists():
-            continue
+    config_path = config_read_path()
+    if config_path.exists():
         try:
-            if config_path.suffix == ".yaml":
-                try:
-                    import yaml
-
-                    with open(config_path) as f:
-                        data = yaml.safe_load(f) or {}
-                except ImportError:
-                    with open(config_path) as f:
-                        data = json.load(f)
-            else:
-                with open(config_path) as f:
-                    data = json.load(f)
-            channels = data.get("alerts", {}).get("channels", [])
+            alerts = read_file(config_path).get("alerts")
+            channels = alerts.get("channels") if isinstance(alerts, dict) else None
             if channels:
                 return cast(list[dict[str, Any]], channels)
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             logger.debug("failed to load channel config from %s: %s", config_path, exc)
 
     # Env-var fallback — single channel selected by TOKENPAK_ALERT_CHANNEL

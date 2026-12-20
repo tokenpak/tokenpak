@@ -68,15 +68,16 @@ def cmd_doctor(args):
         results["fail"] += 1
 
     # Check 2: Config file
-    config_path = _paths.write_home() / "config.json"
+    from tokenpak.core.config_loader import config_read_path, read_file, write_default_config
+
+    config_path = config_read_path()
     if config_path.exists():
         try:
-            with open(config_path) as f:
-                json.load(f)
+            read_file(config_path)
             print(Colors.ok(f"Config file         {config_path} — valid"))
             results["pass"] += 1
-        except json.JSONDecodeError:
-            print(Colors.fail(f"Config file         {config_path} — invalid JSON"))
+        except (OSError, ValueError) as exc:
+            print(Colors.fail(f"Config file         {config_path} — not readable: {exc}"))
             results["fail"] += 1
             fixes_needed.append("reset config")
     else:
@@ -202,11 +203,7 @@ def cmd_doctor(args):
         print("\nAuto-fix requested. Fixing issues...")
         for fix in fixes_needed:
             if fix == "create config":
-                tokenpak_dir.mkdir(parents=True, exist_ok=True)
-                default_config = {"version": "1.0", "port": 8766, "compress": True}
-                with open(config_path, "w") as f:
-                    json.dump(default_config, f, indent=2)
-                print(f"  ✓ Created {config_path}")
+                print(f"  ✓ Created {write_default_config()[0]}")
 
     if results["fail"] > 0:
         sys.exit(1)

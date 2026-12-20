@@ -20,7 +20,7 @@ Canonical precedence (highest wins)::
     4. User env file       (<tpk-home>/.env — mode 0600, gitignored)
     5. [legacy fallback]   (<legacy-home>/.env, ONLY behind a fallback flag)   -- HELD
     6. Project config      (a config file named by TOKENPAK_CONFIG, if set)
-    7. User config         (<tpk-home>/config.yaml, then config.json toggles)
+    7. User config         (<tpk-home>/config.yaml, or config.json of an older version)
     8. Built-in defaults   (per-key defaults)
 
 Process env above ``.env`` (layers 2 > 3 > 4) is deliberate: a value the

@@ -211,27 +211,26 @@ def _endpoint():
     return _proxy_endpoint.proxy_base_url()
 
 
-def test_readers_never_migrate_config_and_agree_with_start(profile, monkeypatch, tmp_path):
+def test_no_reader_moves_the_configuration(profile, monkeypatch, tmp_path):
     other = tmp_path / ".tpk"
     other.mkdir(exist_ok=True)
     (other / "config.yaml").write_text("api_keys: {}\nport: 13001\n", encoding="utf-8")
     profile.parent.mkdir()
     legacy = profile.with_suffix(".json")
     legacy.write_text('{"api_keys": {}, "port": 10020}', encoding="utf-8")
-    # Start moves the scoped config.json into config.yaml before it reads the
-    # port. Readers report that port without moving the file themselves.
+    # No command moves the file of the older version only to read it.
     assert cli._proxy_base_url() == "http://127.0.0.1:10020"
     assert not profile.exists()
     assert legacy.read_text(encoding="utf-8") == '{"api_keys": {}, "port": 10020}'
     seen = _alive(monkeypatch)
     assert cli.cmd_start(argparse.Namespace()) == 0
     assert seen == [10020]
-    assert profile.exists() and not legacy.exists()
+    assert not profile.exists() and legacy.exists()
     monkeypatch.setenv("TOKENPAK_CONFIG", str(other / "config.yaml"))
     assert cli._proxy_base_url() == "http://127.0.0.1:13001"
 
 
-def test_unreadable_legacy_json_is_skipped_like_the_migration(profile, monkeypatch, tmp_path):
+def test_unreadable_legacy_json_does_not_hide_the_configuration(profile, monkeypatch, tmp_path):
     _write_config(tmp_path / ".tpk" / "config.yaml", 13001)
     profile.parent.mkdir()
     legacy = profile.with_suffix(".json")
@@ -666,7 +665,6 @@ def test_malformed_saved_port_stops_launches_and_readers_keep_the_default(
         ("api_keys: {}\nproxy: 19566\n", 8766),
         ("api_keys: {}\nproxy: []\n", 8766),
         ("", 8766),
-        ("- port\n", 8766),
     ],
     ids=[
         "missing",
@@ -675,7 +673,6 @@ def test_malformed_saved_port_stops_launches_and_readers_keep_the_default(
         "scalar-proxy",
         "empty-proxy",
         "empty",
-        "list",
     ],
 )
 def test_saved_port_shapes_match_start(profile, monkeypatch, text, port):
@@ -685,11 +682,12 @@ def test_saved_port_shapes_match_start(profile, monkeypatch, text, port):
     assert set(_readers_port(monkeypatch).values()) == {port}
 
 
+@pytest.mark.parametrize("text", ["proxy: [\n", "- port\n", "port:19566\n", "1: x\n"])
 def test_unparseable_saved_config_stops_launches_and_readers_keep_the_default(
-    profile, monkeypatch, capsys
+    profile, monkeypatch, capsys, text
 ):
     profile.parent.mkdir()
-    profile.write_text("proxy: [\n", encoding="utf-8")
+    profile.write_text(text, encoding="utf-8")
     seen = _alive(monkeypatch)
     assert cli.cmd_start(argparse.Namespace()) == EXIT_CORRUPT_STATE
     assert not seen
@@ -795,10 +793,7 @@ def test_a_second_setup_keeps_the_saved_port(profile):
 
 _REFUSED_BY_THE_GUARD = {
     "unknown key": "spend_guard: {block_tokns: 5}\n",
-    "no space": "port:19566\n",
-    "a list": "- port: 19566\n",
-    "a number as key": "1: x\nport: 19566\n",
-    "empty": "# port: 19566\n",
+    "no settings": "spend_guard: many\n",
 }
 
 
@@ -818,44 +813,37 @@ def test_start_refuses_settings_with_which_the_guard_refuses_every_request(
     assert cli._start_proxy(argparse.Namespace(), restart=restart) == EXIT_NOT_CONFIGURED
     told = capsys.readouterr().err
     assert "Could not validate" in told
-    assert ("spend_guard.block_tokns" if "block_tokns" in text else str(profile)) in told
+    assert "spend_guard" in told
 
 
-@pytest.mark.parametrize("name", list(_REFUSED_BY_THE_GUARD))
-def test_start_without_the_guard(profile, monkeypatch, name):
+@pytest.mark.parametrize("text", _REFUSED_BY_THE_GUARD.values(), ids=list(_REFUSED_BY_THE_GUARD))
+def test_start_refuses_them_also_without_the_guard(profile, monkeypatch, text):
     from tokenpak.proxy.spend_guard.policy import load_config
 
     profile.parent.mkdir()
-    profile.write_text(_REFUSED_BY_THE_GUARD[name], encoding="utf-8")
+    profile.write_text(text, encoding="utf-8")
     monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "0")
-    if name != "unknown key":
-        assert not load_config().enabled
-        seen = _alive(monkeypatch)
-        assert cli._start_proxy(argparse.Namespace(), restart=False) == 0
-        assert seen
-        return
     with pytest.raises(ValueError):  # This also stops each request.
         load_config()
     monkeypatch.setattr(lifecycle, "snapshot", lambda *a, **kw: pytest.fail("a start was tried"))
     assert cli._start_proxy(argparse.Namespace(), restart=False) == EXIT_NOT_CONFIGURED
 
 
-def test_an_empty_file_does_not_hide_the_limits_of_the_older_home(
-    profile, monkeypatch, tmp_path, capsys
-):
-    """The loader goes on to the older home; the guard must not read "no limits" here."""
+def test_an_empty_file_does_not_hide_the_limits_of_the_older_home(profile, monkeypatch, tmp_path):
     from tokenpak.proxy.guard_snapshot_endpoint import _effective_config
+    from tokenpak.proxy.spend_guard.policy import load_config
 
     monkeypatch.delenv("TOKENPAK_HOME")
     limits = "spend_guard: {reservations_enabled: true, rolling_caps_per_fleet_max_tokens_total: 1}"
     for name, text in ((".tokenpak", limits), (".tpk", "# empty\n")):
         (tmp_path / name).mkdir()
         (tmp_path / name / "config.yaml").write_text(text, encoding="utf-8")
-    with pytest.raises(ValueError, match="config must be an object"):
-        _effective_config()
-    monkeypatch.setattr(lifecycle, "snapshot", lambda *a, **kw: pytest.fail("a start was tried"))
-    assert cli._start_proxy(argparse.Namespace(), restart=False) == EXIT_NOT_CONFIGURED
-    assert str(tmp_path / ".tpk" / "config.yaml") in capsys.readouterr().err
+    for guard in (_effective_config(), load_config()):
+        assert guard.reservations_enabled
+        assert guard.rolling_caps_per_fleet_max_tokens_total == 1
+    seen = _alive(monkeypatch)
+    assert cli._start_proxy(argparse.Namespace(), restart=False) == 0
+    assert seen
 
 
 def test_start_with_a_port_ignores_a_wrong_port_variable(profile, tmp_path):

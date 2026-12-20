@@ -11,9 +11,12 @@ All external I/O (HTTP, filesystem, /proc) is mocked — no live calls are made.
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 # ---------------------------------------------------------------------------
@@ -1240,37 +1243,35 @@ class TestAlertResponse(unittest.TestCase):
 
 
 class TestGetTelegramToken(unittest.TestCase):
-    def test_reads_from_config_json(self):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.config = Path(folder.name) / "config.yaml"
+        patched = mock.patch.dict("os.environ", {"TOKENPAK_CONFIG": str(self.config)})
+        patched.start()
+        self.addCleanup(patched.stop)
+        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+
+    def test_reads_from_the_configuration(self):
         import tokenpak.telemetry.monitoring.swap_alert as sa
 
         fake_config = {"channels": {"telegram": {"botToken": "bot-from-config"}}}
-        mock_open = mock.mock_open(read_data=json.dumps(fake_config))
-        with (
-            mock.patch("builtins.open", mock_open),
-            mock.patch.dict("os.environ", {"TOKENPAK_HOME": "test-home"}, clear=True),
-        ):
-            token = sa._get_telegram_token()
-        self.assertEqual(token, "bot-from-config")
+        self.config.write_text(json.dumps(fake_config))
+        self.assertEqual(sa._get_telegram_token(), "bot-from-config")
 
     def test_falls_back_to_env_var(self):
         import tokenpak.telemetry.monitoring.swap_alert as sa
 
-        with (
-            mock.patch("builtins.open", side_effect=FileNotFoundError),
-            mock.patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "env-token"}),
-        ):
-            token = sa._get_telegram_token()
-        self.assertEqual(token, "env-token")
+        os.environ["TELEGRAM_BOT_TOKEN"] = "env-token"
+        for text in (None, "channels: {telegram: 5}\n", "damaged: [\n"):
+            if text is not None:
+                self.config.write_text(text)
+            self.assertEqual(sa._get_telegram_token(), "env-token")
 
     def test_returns_none_when_no_token(self):
         import tokenpak.telemetry.monitoring.swap_alert as sa
 
-        with (
-            mock.patch("builtins.open", side_effect=FileNotFoundError),
-            mock.patch.dict("os.environ", {"TOKENPAK_HOME": "test-home"}, clear=True),
-        ):
-            token = sa._get_telegram_token()
-        self.assertIsNone(token)
+        self.assertIsNone(sa._get_telegram_token())
 
 
 if __name__ == "__main__":

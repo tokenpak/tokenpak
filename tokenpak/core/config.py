@@ -1,26 +1,21 @@
-"""TokenPak Agent Config — runtime-mutable toggles stored in <tpk-home>/config.json.
+"""TokenPak switches that work without a restart of the proxy, stored in ``config.yaml``.
 
 This module handles a small set of runtime-mutable toggles (stats_footer, debug,
-capsule_builder, metrics.enabled). These can be changed without restarting the proxy.
+metrics.enabled). These can be changed without restarting the proxy. It also reads
+capsule_builder.enabled, which a running proxy reads only once.
 
 Precedence order (highest wins):
   1. Environment variable (TOKENPAK_STATS_FOOTER, TOKENPAK_DEBUG, etc.)
-  2. JSON overrides (<tpk-home>/config.json) — runtime-mutable
-  3. YAML config (<tpk-home>/config.yaml via config_loader.py) — for overlapping keys
+  2. The configuration file (config.yaml), which ``config_loader`` finds
+  3. A config.json of an older version, for a switch that config.yaml does not have
   4. Defaults (False for all toggles)
 
-<tpk-home> resolves through ``tokenpak._paths.home()`` with drift-respect: a
-config.json living only under the legacy ``~/.tokenpak`` keeps being read AND
-written there (state never splits across homes) until ``tokenpak config
-migrate`` reconciles; new files land in the resolved (canonical) home.
-
-The full proxy/routing/compression config is handled by config_loader.py (YAML).
-This module only handles the lightweight toggle layer.
+Each read looks at the file again, so a running proxy sees a change. All other
+settings are in ``config_loader``, which reads the file once for each process.
 """
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 from typing import Any
@@ -63,34 +58,47 @@ _ENV_OVERRIDES: dict[str, str] = {
 }
 
 
-def _load() -> dict[str, Any]:
-    """Load config from disk, returning an empty dict if missing or corrupt."""
+#: The parsed file of each path, with the state of the file at that time.
+_parsed: dict[Path, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+
+def _read(path: Path) -> dict[str, Any]:
+    """The settings in *path*; none if the file is missing or damaged."""
+    from tokenpak.core import config_loader
+
     try:
-        path = _config_json_path()
-        return json.loads(path.read_text()) if path.exists() else {}
-    except (json.JSONDecodeError, OSError):
+        info = path.stat()
+        state = (info.st_mtime_ns, info.st_size)
+        known = _parsed.get(path)
+        if known is None or known[0] != state:
+            known = _parsed[path] = (state, config_loader.read_file(path))
+        return known[1]
+    except Exception:
         return {}
 
 
-def _save(data: dict[str, Any]) -> None:
-    """Persist config to disk, creating parent dirs as needed."""
-    path = _config_json_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2))
+def _load() -> dict[str, Any]:
+    """The settings of config.yaml, and those that only an older config.json has."""
+    from tokenpak.core.config_loader import _deep_get, config_read_path
+
+    data = _read(config_read_path())
+    older = _read(_config_json_path())
+    # The older file has `a.b` as one name.
+    return {**{k: v for k, v in older.items() if _deep_get(data, k) is None}, **data}
+
+
+def _switch(name: str) -> bool:
+    """A switch of the configuration file: ``a.b`` as one name, or ``b`` in ``a``."""
+    from tokenpak.core.config_loader import _bool_env, _deep_get
+
+    data = _load()
+    value = data[name] if name in data else _deep_get(data, name, False)
+    return _bool_env(value) if isinstance(value, str) else bool(value)
 
 
 def get_config() -> dict[str, Any]:
-    """Return a merged view: env > JSON overrides > YAML config > defaults."""
-    # Start with YAML base (config_loader.py) for overlapping keys
-    try:
-        from tokenpak.core.config_loader import load_config as _load_yaml_config
-
-        base = _load_yaml_config()
-    except Exception:
-        base = {}
-    # JSON overrides on top
-    json_data = _load()
-    base.update(json_data)
+    """Return a merged view: env > config.yaml > an older config.json > defaults."""
+    base = _load()
     # Env vars win
     for key, env_var in _ENV_OVERRIDES.items():
         env_val = os.environ.get(env_var)
@@ -100,10 +108,10 @@ def get_config() -> dict[str, Any]:
 
 
 def set_config(key: str, value: Any) -> None:
-    """Persist a config key to file (env vars still override at read time)."""
-    data = _load()
-    data[key] = value
-    _save(data)
+    """Persist a config key to config.yaml (env vars still override at read time)."""
+    from tokenpak.core.config_loader import save_setting
+
+    save_setting(key, value)
 
 
 def get_metrics_enabled() -> bool:
@@ -111,14 +119,13 @@ def get_metrics_enabled() -> bool:
 
     Resolution order:
       1. TOKENPAK_METRICS_ENABLED env var (1/true → on)
-      2. ~/.tokenpak/config.json "metrics.enabled" key
+      2. "metrics.enabled" in the configuration file
       3. Default: False (opt-in — disabled by default)
     """
     env_val = os.environ.get("TOKENPAK_METRICS_ENABLED")
     if env_val is not None:
         return env_val not in ("0", "false", "False", "no")
-    data = _load()
-    return bool(data.get("metrics.enabled", False))
+    return _switch("metrics.enabled")
 
 
 def get_stats_footer_enabled() -> bool:
@@ -126,14 +133,13 @@ def get_stats_footer_enabled() -> bool:
 
     Resolution order:
       1. TOKENPAK_STATS_FOOTER env var (1/true → on, 0/false → off)
-      2. ~/.tokenpak/config.json "stats_footer" key
+      2. "stats_footer" in the configuration file
       3. Default: False (opt-in)
     """
     env_val = os.environ.get("TOKENPAK_STATS_FOOTER")
     if env_val is not None:
         return env_val not in ("0", "false", "False", "no")
-    data = _load()
-    return bool(data.get("stats_footer", False))
+    return _switch("stats_footer")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -146,7 +152,7 @@ def get_capsule_builder_enabled() -> bool:
 
     Resolution order:
       1. TOKENPAK_CAPSULE_BUILDER env var (1/true → on, 0/false → off)
-      2. ~/.tokenpak/config.json "capsule_builder.enabled" key
+      2. "capsule_builder.enabled" in the configuration file
       3. Default: False (opt-in)
     """
     env_val = os.environ.get("TOKENPAK_CAPSULE_BUILDER")
@@ -161,11 +167,7 @@ def get_capsule_builder_enabled() -> bool:
 
 def set_capsule_builder_enabled(enabled: bool) -> None:
     """Enable or disable capsule builder in config file."""
-    data = _load()
-    if "capsule_builder" not in data or not isinstance(data["capsule_builder"], dict):
-        data["capsule_builder"] = {}
-    data["capsule_builder"]["enabled"] = enabled
-    _save(data)
+    set_config("capsule_builder.enabled", enabled)
 
 
 def load_config() -> dict[str, Any]:
@@ -183,14 +185,13 @@ def get_debug_enabled() -> bool:
 
     Resolution order:
       1. TOKENPAK_DEBUG env var (1/true → on, 0/false → off)
-      2. ~/.tokenpak/config.json "debug" key
+      2. "debug" in the configuration file
       3. Default: False
     """
     env_val = os.environ.get("TOKENPAK_DEBUG")
     if env_val is not None:
         return env_val not in ("0", "false", "False", "no")
-    data = _load()
-    return bool(data.get("debug", False))
+    return _switch("debug")
 
 
 def set_debug_enabled(enabled: bool) -> None:
@@ -215,4 +216,5 @@ def debug_log(message: str, **context: Any) -> None:
     line = f"[DEBUG {ts}] {message}"
     if ctx_str:
         line += f" | {ctx_str}"
-    print(line, file=sys.stderr)
+    # One line: a client chooses the name of the model.
+    print("".join(c if c.isprintable() else " " for c in line), file=sys.stderr)

@@ -24,7 +24,7 @@ The engine inspects HTTP status codes from exception messages/attributes:
   - 500/502/503/504   → retry immediately (server error)
   - 401/403 (auth)    → alert immediately, skip escalation
 
-Configuration (~/.tokenpak/config.json)
+Configuration (`retry` in the TokenPak configuration file)
 ---------------------------------------
     {
       "retry": {
@@ -88,7 +88,6 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_STATE_DIR = _paths.write_home() / "retry_state"
 RETRY_EVENT_LOG = _paths.write_home() / "retry_events.jsonl"
-CONFIG_PATH = _paths.write_home() / "config.json"
 
 MODEL_DOWNGRADE_PATH: list[str] = [
     "claude-opus-4-5",
@@ -144,17 +143,14 @@ TaskResult = TypeVar("TaskResult")
 
 
 def _load_retry_config() -> RetryConfig:
-    """Load the retry section from ~/.tokenpak/config.json (fail-safe)."""
+    """Load the retry section of the configuration file (fail-safe)."""
+    from tokenpak.core.config_loader import config_read_path, read_file
+
     try:
-        if CONFIG_PATH.exists():
-            data = json.loads(CONFIG_PATH.read_text())
-            if isinstance(data, dict):
-                retry = data.get("retry", {})
-                if isinstance(retry, dict):
-                    return cast(RetryConfig, retry)
-    except (json.JSONDecodeError, OSError):
-        pass
-    return {}
+        retry = read_file(config_read_path()).get("retry")
+    except (OSError, ValueError):
+        retry = None
+    return cast(RetryConfig, retry) if isinstance(retry, dict) else {}
 
 
 def _extract_http_status(exc: Exception) -> Optional[str]:

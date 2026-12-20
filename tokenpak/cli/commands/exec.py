@@ -30,9 +30,9 @@ def _op_reindex(params: dict[str, Any], dry_run: bool) -> int:
 
 
 def _op_validate_config(params: dict[str, Any], dry_run: bool) -> int:
-    cfg_path = Path(
-        os.path.expanduser(str(params.get("path", _paths.write_home() / "config.json")))
-    )
+    from tokenpak.core.config_loader import config_read_path, read_file
+
+    cfg_path = Path(os.path.expanduser(str(params.get("path", config_read_path()))))
 
     if dry_run:
         click.echo(f"[dry-run] validate-config path={cfg_path}")
@@ -43,13 +43,9 @@ def _op_validate_config(params: dict[str, Any], dry_run: bool) -> int:
         return 1
 
     try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as e:
-        click.echo(f"✖ Invalid JSON in {cfg_path}: {e}")
-        return 1
-
-    if not isinstance(data, dict):
-        click.echo("✖ Config must be a JSON object")
+        read_file(cfg_path)
+    except (OSError, ValueError) as e:
+        click.echo(f"✖ Cannot read {cfg_path}: {e}")
         return 1
 
     click.echo(f"✓ Config valid: {cfg_path}")

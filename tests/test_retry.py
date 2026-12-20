@@ -3,7 +3,7 @@
 The public names under test (``RetryEngine``, ``RetryExhaustedError``, etc.)
 are imported from ``tokenpak.orchestration.retry`` to exercise the re-export
 that keeps existing callers working. Module-level mutable state
-(``RETRY_EVENT_LOG`` / ``CONFIG_PATH`` / ``DEFAULT_STATE_DIR`` / ``time``) is
+(``RETRY_EVENT_LOG`` / ``DEFAULT_STATE_DIR`` / ``time``) is
 patched on ``tokenpak.core.retry`` instead, since that is the module whose
 globals the implementation actually reads at runtime.
 """
@@ -26,14 +26,14 @@ from tokenpak.orchestration.retry import (
 def _isolate_retry_module_paths(tmp_path, monkeypatch):
     """Repoint the module-level ``~/.tokenpak`` paths at tmp_path.
 
-    ``RETRY_EVENT_LOG`` / ``CONFIG_PATH`` / ``DEFAULT_STATE_DIR`` are resolved
+    ``RETRY_EVENT_LOG`` / ``DEFAULT_STATE_DIR`` are resolved
     from ``Path.home()`` at import time, so env-level HOME isolation (the
     session fixture in tests/conftest.py) cannot reach them. Without this
     fixture every ``RetryEngine.run()`` in this suite appends events to the
     real ``~/.tokenpak/retry_events.jsonl`` and reads the real user config.
     """
     monkeypatch.setattr(retry_mod, "RETRY_EVENT_LOG", tmp_path / "retry_events.jsonl")
-    monkeypatch.setattr(retry_mod, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(tmp_path / "config.yaml"))
     monkeypatch.setattr(retry_mod, "DEFAULT_STATE_DIR", tmp_path / "retry_state")
 
 
@@ -352,31 +352,18 @@ def test_all_providers_fail_triggers_alert(tmp_path):
 
 def test_wait_seconds_default_is_1_2_4(tmp_path):
     """Default wait_seconds should be [1, 2, 4] per spec."""
-    import tokenpak.core.retry as retry_mod  # noqa: F811 — module-level alias exists; kept local for clarity
-
-    # Temporarily override config path to avoid reading real config
-    original = retry_mod.CONFIG_PATH
-    retry_mod.CONFIG_PATH = tmp_path / "nonexistent_config.json"
-    try:
-        engine = RetryEngine(fn=make_fn(), context={"task_id": "x"}, state_dir=tmp_path)
-        assert engine.wait_seconds == [1.0, 2.0, 4.0]
-    finally:
-        retry_mod.CONFIG_PATH = original
+    engine = RetryEngine(fn=make_fn(), context={"task_id": "x"}, state_dir=tmp_path)
+    assert engine.wait_seconds == [1.0, 2.0, 4.0]
 
 
-def test_config_file_overrides_wait_seconds(tmp_path):
+@pytest.mark.parametrize("name", ["config.yaml", "config.json"])
+def test_config_file_overrides_wait_seconds(tmp_path, monkeypatch, name):
     """Config file retry section should override defaults."""
-    import tokenpak.core.retry as retry_mod  # noqa: F811 — module-level alias exists; kept local for clarity
-
-    cfg_file = tmp_path / "config.json"
+    cfg_file = tmp_path / name
     cfg_file.write_text(json.dumps({"retry": {"wait_seconds": [0.5, 1.0, 2.0]}}))
-    original = retry_mod.CONFIG_PATH
-    retry_mod.CONFIG_PATH = cfg_file
-    try:
-        engine = RetryEngine(fn=make_fn(), context={"task_id": "x"}, state_dir=tmp_path)
-        assert engine.wait_seconds == [0.5, 1.0, 2.0]
-    finally:
-        retry_mod.CONFIG_PATH = original
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(cfg_file))
+    engine = RetryEngine(fn=make_fn(), context={"task_id": "x"}, state_dir=tmp_path)
+    assert engine.wait_seconds == [0.5, 1.0, 2.0]
 
 
 # ── shadow / event logging ────────────────────────────────────────────────────

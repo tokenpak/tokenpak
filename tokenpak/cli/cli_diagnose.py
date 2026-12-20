@@ -94,15 +94,10 @@ def _effective(env_var: str, default: str) -> str:
 
 def _check_config(verbose: bool) -> DiagResult:
     """Validate config syntax and required fields using comprehensive validator."""
-    config_path = _paths.under("config.yaml")
-    alt_path = _paths.under("config.json")
+    from tokenpak.core.config_loader import config_read_path
 
-    # Try YAML first, then JSON
-    found_path: Optional[Path] = None
-    if config_path.exists():
-        found_path = config_path
-    elif alt_path.exists():
-        found_path = alt_path
+    config_path = config_read_path()
+    found_path: Optional[Path] = config_path if config_path.exists() else None
 
     if found_path is None:
         return DiagResult(

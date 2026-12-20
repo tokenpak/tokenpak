@@ -97,15 +97,13 @@ def _get_swap_mb() -> tuple[float, float, float]:
 
 def _get_telegram_token() -> Optional[str]:
     """Read Telegram bot token from tokenpak config."""
-    config_path = str(_paths.write_home() / "config.json")
+    from tokenpak.core.config_loader import _deep_get, config_read_path, read_file
+
     try:
-        with open(config_path) as f:
-            cfg = json.load(f)
-        return cfg.get("channels", {}).get("telegram", {}).get("botToken") or os.environ.get(
-            "TELEGRAM_BOT_TOKEN"
-        )
-    except Exception:
-        return os.environ.get("TELEGRAM_BOT_TOKEN")
+        token = _deep_get(read_file(config_read_path()), "channels.telegram.botToken")
+    except (OSError, ValueError):
+        token = None
+    return str(token) if token else os.environ.get("TELEGRAM_BOT_TOKEN")
 
 
 def _send_telegram(message: str) -> bool:

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """runtime load-order repoint — acceptance coverage (doctor fix).
 
-The runtime loaders (core/config_loader.py for config.yaml, core/config.py
-for the config.json toggle layer) must resolve through the canonical home
+The runtime loaders (core/config_loader.py for all settings, core/config.py
+for the switches that work without a restart) must resolve through the canonical home
 resolver instead of the hardcoded legacy literal, with drift-respect:
 
 - $TOKENPAK_CONFIG still wins (layer 6).
@@ -11,8 +11,8 @@ resolver instead of the hardcoded legacy literal, with drift-respect:
 - Split-home with both configs → canonical wins (the D7 remedy).
 - Split-home where only legacy holds the file → legacy keeps working
   (no silent config loss mid-migration).
-- The loaders never create or move files across homes; JSON→YAML
-  auto-migration stays an in-place, same-directory rename.
+- The loaders never create or move files. A command that writes a setting
+  moves the config.json of an older version to config.yaml in its home.
 
 All tests are hermetic: HOME is a tmp dir, TOKENPAK_HOME/TOKENPAK_CONFIG are
 cleared, and the loader's module cache is reset around each test.
@@ -24,6 +24,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tokenpak.core import config as toggle_config
 from tokenpak.core import config_loader
@@ -106,65 +107,81 @@ class TestYamlResolution:
 
 
 # ---------------------------------------------------------------------------
-# JSON → YAML auto-migration (in place, never cross-home)
+# The config.json of an older version
 # ---------------------------------------------------------------------------
 
 
-class TestJsonAutoMigration:
-    def test_legacy_only_json_migrates_in_place(self, homes):
-        canonical, legacy = homes
-        _put(legacy / "config.json", json.dumps({"port": 8888}))
-        cfg = config_loader.load_config()
-        assert cfg["port"] == 8888
-        assert (legacy / "config.yaml").exists()
-        assert (legacy / "config.json.migrated").exists()
-        assert not (legacy / "config.json").exists()
-        assert not canonical.exists()  # nothing crossed homes
+class TestOlderJson:
+    @pytest.mark.parametrize("home", [0, 1], ids=["canonical", "legacy"])
+    def test_a_reader_uses_it_and_changes_nothing(self, homes, home):
+        path = homes[home] / "config.json"
+        _put(path, json.dumps({"port": 8888}))
+        assert config_loader.load_config()["port"] == 8888
+        assert [p.name for p in path.parent.iterdir()] == ["config.json"]
+        assert not homes[1 - home].exists()
 
-    def test_split_home_legacy_json_migrates_within_legacy(self, homes):
-        canonical, legacy = homes
-        canonical.mkdir(parents=True)
-        _put(legacy / "config.json", json.dumps({"port": 9999}))
-        cfg = config_loader.load_config()
-        assert cfg["port"] == 9999
-        assert (legacy / "config.yaml").exists()
-        assert not (canonical / "config.yaml").exists()
-        assert not (canonical / "config.json").exists()
+    @pytest.mark.parametrize("home", [0, 1], ids=["canonical", "legacy"])
+    def test_a_writer_moves_it_to_yaml_in_its_home(self, homes, home):
+        folder = homes[home]
+        _put(folder / "config.json", json.dumps({"port": 8888, "debug": True}))
+        assert config_loader.save_setting("mode", "safe") == folder / "config.yaml"
+        assert yaml.safe_load((folder / "config.yaml").read_text(encoding="utf-8")) == {
+            "port": 8888,
+            "debug": True,
+            "mode": "safe",
+        }
+        assert json.loads((folder / "config.json.migrated").read_text())["port"] == 8888
+        assert not (folder / "config.json").exists()
+        assert not (homes[1 - home] / "config.yaml").exists()
 
-    def test_canonical_json_migrates_within_canonical(self, homes):
-        canonical, legacy = homes
-        _put(canonical / "config.json", json.dumps({"port": 1212}))
-        cfg = config_loader.load_config()
-        assert cfg["port"] == 1212
-        assert (canonical / "config.yaml").exists()
-        assert (canonical / "config.json.migrated").exists()
-        assert not legacy.exists()
-
-    def test_yaml_present_suppresses_migration(self, homes):
+    def test_yaml_of_the_same_home_wins(self, homes):
         canonical, legacy = homes
         _put(canonical / "config.yaml", "port: 1\n")
         _put(canonical / "config.json", json.dumps({"port": 2}))
         assert config_loader.load_config()["port"] == 1
         assert (canonical / "config.json").exists()  # untouched
 
+    def test_it_wins_over_the_yaml_of_a_later_home(self, homes):
+        canonical, legacy = homes
+        _put(canonical / "config.json", json.dumps({"port": 2}))
+        _put(legacy / "config.yaml", "port: 1\n")
+        assert config_loader.load_config()["port"] == 2
+
+    @pytest.mark.parametrize("text", ['{"debug": true}', "{}", "", "{damaged", "[1]"])
+    def test_a_file_without_settings_does_not_hide_a_later_home(self, homes, text):
+        """Before, the switches of `debug on` replaced the whole configuration."""
+        canonical, legacy = homes
+        _put(canonical / "config.json", text)
+        _put(legacy / "config.yaml", "port: 1\n")
+        assert config_loader.load_config() == {"port": 1}
+        assert toggle_config.get_debug_enabled() is ("true" in text)
+
 
 # ---------------------------------------------------------------------------
-# config.json toggle layer (core/config.py)
+# Switches that work without a restart (core/config.py)
 # ---------------------------------------------------------------------------
 
 
-class TestToggleJsonResolution:
-    def test_legacy_resident_file_is_read_and_written_in_place(self, homes):
+class TestSwitches:
+    def test_a_switch_stays_with_the_configuration(self, homes):
         canonical, legacy = homes
         canonical.mkdir(parents=True)  # split-home
-        _put(legacy / "config.json", json.dumps({"debug": True}))
-        assert toggle_config.CONFIG_PATH == legacy / "config.json"
-        assert toggle_config.get_debug_enabled() is True
+        _put(legacy / "config.yaml", "# mine\nport: 1\n")
         toggle_config.set_config("stats_footer", True)
-        # State stayed together in the legacy file; canonical untouched.
-        on_disk = json.loads((legacy / "config.json").read_text())
-        assert on_disk == {"debug": True, "stats_footer": True}
-        assert not (canonical / "config.json").exists()
+        text = (legacy / "config.yaml").read_text(encoding="utf-8")
+        assert text.startswith("# mine\nport: 1\n")
+        assert yaml.safe_load(text) == {"port": 1, "stats_footer": True}
+        assert list(canonical.iterdir()) == []
+        assert toggle_config.get_stats_footer_enabled() is True
+
+    def test_the_new_value_wins_over_an_older_file(self, homes):
+        canonical, legacy = homes
+        _put(legacy / "config.json", json.dumps({"debug": True, "stats_footer": True}))
+        _put(canonical / "config.yaml", "port: 1\n")
+        assert toggle_config.get_debug_enabled() is True
+        toggle_config.set_debug_enabled(False)
+        assert toggle_config.get_debug_enabled() is False
+        assert toggle_config.get_stats_footer_enabled() is True
 
     def test_canonical_wins_when_both_files_exist(self, homes):
         canonical, legacy = homes
@@ -176,9 +193,23 @@ class TestToggleJsonResolution:
     def test_new_file_lands_in_resolved_home(self, homes):
         canonical, legacy = homes
         toggle_config.set_config("debug", True)
-        assert (canonical / "config.json").exists()
+        assert (canonical / "config.yaml").exists()
         assert not legacy.exists()
         assert toggle_config.get_debug_enabled() is True
+
+    def test_a_switch_survives_the_next_command(self, homes, monkeypatch):
+        """Before, the next command moved config.json and the switch was off again."""
+        toggle_config.set_config("debug", True)
+        for _ in range(2):
+            monkeypatch.setattr(config_loader, "_config", None)
+            config_loader.load_config()
+            assert toggle_config.get_debug_enabled() is True
+
+    def test_a_running_program_sees_a_change(self, homes):
+        path = homes[0] / "config.yaml"
+        for value in (True, False, True):
+            _put(path, f"debug: {str(value).lower()}\n")
+            assert toggle_config.get_debug_enabled() is value
 
     def test_env_var_still_overrides_file(self, homes, monkeypatch):
         canonical, legacy = homes
