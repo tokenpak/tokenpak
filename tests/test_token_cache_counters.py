@@ -79,6 +79,7 @@ def test_cache_stats_distinguish_local_and_provider_hits(monkeypatch):
         _ps=proxy,
         _send_json=captured.append,
         path="/cache-stats",
+        headers={},
         _check_auth=lambda: True,
         _enforce_proxy_auth=lambda: True,
         _admit_request=lambda: True,

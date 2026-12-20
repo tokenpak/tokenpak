@@ -126,6 +126,8 @@ from tokenpak.telemetry.monitoring.request_logger import new_request_id as _new_
 
 from . import _compliance_route
 from ._cache_attribution import cache_markers, cache_origin, price_request, whole_prompt
+from ._dashboard_access import is_from_web_page as _is_from_web_page
+from ._dashboard_access import refusal as _dashboard_refusal
 from .capsule_integration import RequestHook
 from .circuit_breaker import (
     get_circuit_breaker_registry,
@@ -247,22 +249,6 @@ def _has_upstream_credential(headers: Mapping[str, str], target_url: str) -> boo
         )
     except (TypeError, ValueError):
         return False
-
-
-def _is_from_web_page(headers: Mapping[str, str]) -> bool:
-    """Whether a browser sent the request for a web page.
-
-    A browser adds ``Origin`` or ``Sec-Fetch-Site``, and other clients do not. It
-    can leave both out for a simple GET, so its ``User-Agent`` decides too.
-    PowerShell uses the same form, with its own name in it.
-    """
-    for name, value in headers.items():
-        name, value = str(name).lower(), str(value).lower()
-        if name in ("origin", "sec-fetch-site"):
-            return True
-        if name == "user-agent" and value.startswith("mozilla/") and "powershell/" not in value:
-            return True
-    return False
 
 
 def _set_upstream_credential_header(
@@ -1554,12 +1540,20 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.headers["Content-Length"] = str(len(body))
 
     def _admit_request(self) -> bool:
-        """Run the proxy auth gate, the request-target policy (TPK-001), then check the body size."""
+        """Run the proxy auth gate, the request-target policy (TPK-001), then check the
+        token of the dashboard and the body size."""
         return (
             self._enforce_proxy_auth()
             and self._enforce_request_target()
+            and self._allow_dashboard_data()
             and self._accept_body_framing()
         )
+
+    def _allow_dashboard_data(self) -> bool:
+        refused = _dashboard_refusal(self.path, self.headers)
+        if refused is not None:
+            self._send_policy_refusal(*refused)
+        return refused is None
 
     def _accept_body_framing(self) -> bool:
         """Make sure that ``Content-Length`` gives the size of the body.
@@ -2050,27 +2044,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 }
             )
             return
+        if path.split("?")[0] == "/v1/dashboard/summary":
+            self._send_json({"status": ps.status(), **self._dashboard_summary()})
+            return
         if path == "/v1/spend-guard/summary" or path.startswith("/v1/spend-guard/summary?"):
             import sqlite3 as _sq_sg
             from contextlib import closing as _closing_sg
-            from datetime import datetime as _dt_sg
-            from datetime import timedelta as _td_sg
-            from urllib.parse import parse_qs as _pqs_sg
-            from urllib.parse import urlparse as _up_sg
 
-            from tokenpak.proxy.config import MONITOR_DB as _SG_MON_DB
             from tokenpak.proxy.spend_guard.policy import load_config as _sg_load_cfg
 
-            qs = _pqs_sg(_up_sg(path).query)
-            hours_raw = qs.get("hours", ["24"])[0]
-            try:
-                hours_sg = (
-                    None
-                    if str(hours_raw).lower() in ("all", "none", "0")
-                    else max(1, int(hours_raw))
-                )
-            except (ValueError, TypeError):
-                hours_sg = 24
+            summary = self._dashboard_summary()
+            hours_sg = cast("int | None", summary["window_hours"])
 
             try:
                 sg_cfg = _sg_load_cfg()
@@ -2143,54 +2127,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
 
-            # Window spend & burn rate from monitor.db (read-only, single query).
-            win_reqs = 0
-            win_spend = 0.0
-            win_errors = 0
-            mon_target = Path(
-                str(ps.monitor.db_path) if ps.monitor is not None else str(_SG_MON_DB)
-            )
-            if mon_target.is_file():
-                try:
-                    with _closing_sg(_sq_sg.connect(str(mon_target), timeout=2.0)) as mconn:
-                        mconn.execute("PRAGMA query_only = ON")
-                        if hours_sg:
-                            cutoff_local = (_dt_sg.now() - _td_sg(hours=hours_sg)).strftime(
-                                "%Y-%m-%d %H:%M:%S"
-                            )
-                            row = mconn.execute(
-                                "SELECT COUNT(*), COALESCE(SUM(estimated_cost), 0.0), "
-                                "SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) "
-                                "FROM requests WHERE REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= ?",
-                                (cutoff_local,),
-                            ).fetchone()
-                        else:
-                            row = mconn.execute(
-                                "SELECT COUNT(*), COALESCE(SUM(estimated_cost), 0.0), "
-                                "SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) FROM requests"
-                            ).fetchone()
-                        if row:
-                            win_reqs = int(row[0] or 0)
-                            win_spend = float(row[1] or 0.0)
-                            win_errors = int(row[2] or 0)
-                except Exception:
-                    pass
-
-            eff_hours = (
-                float(hours_sg)
-                if hours_sg
-                else max(1.0, (time.time() - getattr(ps, "start_time", time.time())) / 3600.0)
-            )
             self._send_json(
                 {
                     "config": cfg_out,
                     "window_hours": hours_sg,
-                    "window": {
-                        "requests": win_reqs,
-                        "spend_usd": round(win_spend, 4),
-                        "burn_usd_per_hr": round(win_spend / max(1.0, eff_hours), 4),
-                        "errors": win_errors,
-                    },
+                    "window": summary["window"],
                     "counts": counts,
                     "recent_events": recent_events,
                 }
@@ -5477,6 +5418,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         except Exception:
             pass
+
+    def _dashboard_summary(self) -> dict[str, object]:
+        from tokenpak.proxy._dashboard_summary import window_hours, window_totals
+        from tokenpak.proxy.config import MONITOR_DB
+
+        ps = self._ps
+        db_path = str(MONITOR_DB if ps.monitor is None else ps.monitor.db_path)
+        return window_totals(db_path, window_hours(self.path), ps.session["start_time"])
 
     def _handle_metrics_dashboard(self) -> None:
         """GET /metrics/dashboard — dashboard JSON with top-20 sessions panel.

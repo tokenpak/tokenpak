@@ -83,7 +83,6 @@ UNUSED: dict[str, str] = {
     "compression.max_tokens": _HELPER,
     "compression.threshold_tokens": _HELPER,
     "db": "use the variable TOKENPAK_DB with the path of a ledger",
-    "dashboard.require_token": "other computers need TOKENPAK_PROXY_AUTH_TOKEN",
     "failover.enabled": _LATER,
     "features.budget_controller": "",
     "features.cache_registry": "",

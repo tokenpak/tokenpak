@@ -606,6 +606,11 @@
         </header>
 
         <div class="empty-banner" id="empty-banner" hidden></div>
+        <form class="empty-banner" id="access-form" hidden>
+            <label for="access-token" id="access-message"></label>
+            <input class="filter-input" type="password" id="access-token" autocomplete="off" required>
+            <button class="action-btn" type="submit">Open</button>
+        </form>
 
         <!-- ── Live Proxy Status Strip ────────────────────────────────── -->
         <section class="status-strip" id="status-strip" aria-live="polite" aria-label="Proxy status">
@@ -822,13 +827,15 @@
                 <code>tokenpak reroute status</code>
                 <code>tokenpak doctor</code>
             </div>
-            <span>Local-only telemetry · auto-refreshes every 5s when visible</span>
+            <span>Local-only telemetry · totals refresh every 10s and details every 30s when visible</span>
         </footer>
     </div>
 
     <script>
-        const REFRESH_INTERVAL = 5000;
-        const FETCH_TIMEOUT_MS = 4500;
+        const REFRESH_INTERVAL = 10000;
+        const DETAILS_INTERVAL = 30000;
+        const FETCH_TIMEOUT_MS = 9000;
+        const TOKEN_HEADER = 'X-TokenPak-Dashboard-Token';
 
         const EMPTY_STATES = {
             no_requests: "No requests routed through TokenPak yet. Run `tokenpak setup` then `tokenpak start`.",
@@ -908,9 +915,49 @@
             return 'All time';
         }
 
+        // ── Access token (only with `dashboard.require_token`) ───────────
+        let accessToken = '';
+        let tokenRefused = false;
+
+        function keepToken(token) {
+            accessToken = token;
+            try {
+                sessionStorage.setItem(TOKEN_HEADER, token);
+            } catch (_) { /* Without storage the token is kept until a reload. */ }
+        }
+
+        function readToken() {
+            // A browser never sends the part after "#", but it keeps it in its history.
+            const given = typeof location === 'undefined'
+                ? null : new URLSearchParams(location.hash.slice(1)).get('token');
+            if (given) {
+                history.replaceState(null, '', location.href.split('#')[0]);
+                keepToken(given);
+                return;
+            }
+            try {
+                accessToken = sessionStorage.getItem(TOKEN_HEADER) || '';
+            } catch (_) { /* No storage. */ }
+        }
+
+        function renderAccess() {
+            document.getElementById('access-form').hidden = !tokenRefused;
+            if (!tokenRefused) return;
+            document.getElementById('access-message').textContent = accessToken
+                ? 'This is not the access token. `tokenpak dashboard --show-token` shows the right one:'
+                : 'This dashboard needs its access token. `tokenpak dashboard --show-token` shows it:';
+            document.getElementById('status-dot').className = 'status-dot degraded';
+            document.getElementById('status-label').textContent = 'Locked';
+            document.getElementById('status-cause').textContent = 'access token needed';
+        }
+
         async function fetchJSON(url, signal) {
             try {
-                const resp = await fetch(url, { signal });
+                // A header with other characters would be an error and not a refusal.
+                const sendable = /^[\x21-\x7e]+$/.test(accessToken);
+                const headers = sendable ? { [TOKEN_HEADER]: accessToken } : {};
+                const resp = await fetch(url, { signal, headers });
+                if (resp.status === 401) tokenRefused = true;
                 if (!resp.ok) return null;
                 return await resp.json();
             } catch (_) {
@@ -1040,12 +1087,10 @@
         }
 
         // ── KPI 1 + KPI 3 + Spend Guard Tab ──────────────────────────────
-        function renderSpendGuard(sg, health) {
-            const winLbl = windowLabel();
-            document.getElementById('kpi-spend-label').textContent = `API Spend (${winLbl})`;
+        function renderSpend(w) {
+            document.getElementById('kpi-spend-label').textContent = `API Spend (${windowLabel()})`;
 
             // A session total and a selected time window are different measurements.
-            const w = sg?.window;
             const spend = document.getElementById('kpi-spend-value');
             const sub = document.getElementById('kpi-spend-sub');
             const errPill = document.getElementById('kpi-errors-pill');
@@ -1061,8 +1106,10 @@
                 errPill.textContent = 'No data';
                 errPill.className = 'pill';
             }
+        }
 
-            // Spend Guard KPI
+        function renderSpendGuard(sg, health) {
+            const winLbl = windowLabel();
             const guardPill = document.getElementById('kpi-guard-pill');
             if (!sg?.config) {
                 guardPill.textContent = 'Unknown';
@@ -1167,9 +1214,12 @@
             subEl.textContent = `${readLabel} · -${fmtUsd(s.cache_write_overhead_usd || 0)} write overhead`;
 
             // The origin endpoint only reports 24 hours.
-            const orig = (activeHours === '24' && cacheStats?.window_24h?.cache_read_by_origin) || {};
-            if ((orig.client || 0) + (orig.proxy || 0) > 0) {
-                origPill.textContent = `client ${fmtNum(orig.client || 0)} · proxy ${fmtNum(orig.proxy || 0)}`;
+            const day = (activeHours === '24' && cacheStats?.window_24h) || {};
+            const orig = day.cache_read_by_origin_detail || day.cache_read_by_origin || {};
+            const origins = [['client', 'client'], ['proxy', 'proxy'], ['provider_auto', 'provider']]
+                .filter(([name]) => orig[name] > 0);
+            if (origins.length > 0) {
+                origPill.textContent = origins.map(([name, label]) => `${label} ${fmtNum(orig[name])}`).join(' · ');
                 origPill.className = 'pill ok';
             } else {
                 origPill.textContent = `${Number(s.cache_hit_requests || 0).toLocaleString()} / ${Number(s.requests || 0).toLocaleString()} hits`;
@@ -1329,7 +1379,9 @@
             badgeEl.textContent = items.length > 0 ? `(${items.length})` : '';
             cachedHandoffSeeds = items.map((h) => String(h.seed_prompt || ''));
             const paksWrap = document.getElementById('handoff-paks-wrap');
-            if (items.length === 0) {
+            if (!handoffs) {
+                paksWrap.innerHTML = '<p class="empty-state">Saved paks unavailable.</p>';
+            } else if (items.length === 0) {
                 paksWrap.innerHTML =
                     '<p class="empty-state">No saved TIP Handoff Paks on disk yet. Paks are written automatically when Session Reroute triggers, or on demand via <code>tokenpak reroute pack</code>.</p>';
             } else {
@@ -1358,6 +1410,10 @@
         // ── Flight Recorder (Recent Requests) ────────────────────────────
         function renderRecentTable() {
             const tbody = document.getElementById('recentBody');
+            if (!cachedRecentRows) {
+                tbody.innerHTML = '<tr><td colspan="10" class="empty-state">Recent requests unavailable.</td></tr>';
+                return;
+            }
             const q = (document.getElementById('recent-filter')?.value || '').trim().toLowerCase();
             const filtered = q
                 ? cachedRecentRows.filter((r) =>
@@ -1397,7 +1453,8 @@
             const tbody = document.getElementById('sessionsBody');
             const sessions = Array.isArray(dashPayload?.sessions) ? dashPayload.sessions : [];
             if (sessions.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="8" class="empty-state">No session telemetry recorded yet.</td></tr>';
+                const why = dashPayload ? 'No session telemetry recorded yet.' : 'Top sessions unavailable.';
+                tbody.innerHTML = `<tr><td colspan="8" class="empty-state">${why}</td></tr>`;
                 return;
             }
             const sorted = [...sessions].sort((a, b) => Number(b.cost || 0) - Number(a.cost || 0));
@@ -1418,15 +1475,14 @@
             }).join('');
         }
 
-        function renderCompaction(stats, savings) {
-            const savedTok = Number(savings?.total_tokens_saved ?? stats?.tokens_saved ?? 0);
-            const savedUsd = Number(savings?.total_cost_saved_usd ?? stats?.session_total_saved ?? 0);
-            const rawTok = Number(stats?.tokens_raw || 0);
-            const pct = rawTok > 0 ? (savedTok / rawTok) * 100 : 0;
+        function renderCompaction(savings) {
+            const box = (label, value, cls = '') =>
+                `<div class="kv-box"><div class="kv-box-label">${label}</div><div class="kv-box-val ${cls}">${value}</div></div>`;
+            const both = (part) => part ? `${fmtUsd(part.usd)} · ${fmtNum(part.tokens)} tokens` : 'Unavailable';
             document.getElementById('compaction-grid').innerHTML = [
-                `<div class="kv-box"><div class="kv-box-label">Explicit Compaction Saved</div><div class="kv-box-val">${fmtNum(savedTok)} tokens (${pct.toFixed(1)}%)</div></div>`,
-                `<div class="kv-box"><div class="kv-box-label">Explicit Compaction USD</div><div class="kv-box-val">${fmtUsd(savedUsd)}</div></div>`,
-                `<div class="kv-box"><div class="kv-box-label">Provider Cache Value (Separate)</div><div class="kv-box-val teal">${fmtUsd(savings?.client_cache_read_est_usd_not_counted || 0)}</div></div>`,
+                box(`Saved by Compaction (${esc(windowLabel())})`, both(savings?.compression)),
+                box('Cache Reads by TokenPak Markers', both(savings?.proxy_cache)),
+                box('Other Cache Reads (Not a TokenPak Saving)', both(savings?.other_cache), 'teal'),
             ].join('');
         }
 
@@ -1459,8 +1515,13 @@
         }
 
         let activeRefresh;
+        let detailsAt = 0;
         let requestedHours = activeHours;
-        async function refreshAll() {
+        const refreshAll = () => refresh(true);
+
+        // With details: all panels. Otherwise the totals and the newest requests, which
+        // the proxy answers quickly with a large ledger too.
+        async function refresh(details) {
             // Cancel obsolete work. Ignore callbacks already queued when the window changed.
             activeRefresh?.abort();
             // Keep current data visible on a periodic refresh of the same window.
@@ -1468,42 +1529,66 @@
                 requestedHours = activeHours;
                 showWindowLoading();
             }
-            const refresh = new AbortController();
-            activeRefresh = refresh;
-            const timeout = setTimeout(() => refresh.abort(), FETCH_TIMEOUT_MS);
-            const load = (url) => fetchJSON(url, refresh.signal);
+            const started = Date.now();
+            const cycle = new AbortController();
+            activeRefresh = cycle;
+            tokenRefused = false;
+            const timeout = setTimeout(() => cycle.abort(), FETCH_TIMEOUT_MS);
+            const load = (url) => fetchJSON(url, cycle.signal);
             const current = (render) => (value) => {
-                if (refresh === activeRefresh) render(value);
+                if (cycle === activeRefresh) render(value);
             };
             const hParam = encodeURIComponent(activeHours);
 
             const pHealth = load('/health');
-            const pStatus = load('/status');
-            const pStats = load('/stats/session');
-            const pSavings = load('/savings');
-            const pCacheStats = load('/cache-stats');
-            const pAudit = load(`/v1/cache-audit?hours=${hParam}`);
-            const pReroute = load(`/v1/reroute/scan?hours=${hParam}`);
-            const pHandoffs = load('/v1/paks/handoffs?limit=12');
-            const pGuard = load(`/v1/spend-guard/summary?hours=${hParam}`);
+            const pSummary = load(`/v1/dashboard/summary?hours=${hParam}`);
             const pRecent = load('/recent?limit=20');
-            const pDash = load('/metrics/dashboard');
-
-            const results = await Promise.allSettled([
-                Promise.all([pHealth, pStatus]).then(current(([h, st]) => renderStatus(h, st))),
-                Promise.all([pGuard, pHealth]).then(current(([sg, h]) => renderSpendGuard(sg, h))),
-                Promise.all([pAudit, pCacheStats]).then(current(([au, cs]) => renderCacheForensics(au, cs))),
-                Promise.all([pReroute, pHandoffs]).then(current(([rr, hf]) => renderReroute(rr, hf))),
-                pRecent.then(current((rec) => {
-                    cachedRecentRows = Array.isArray(rec?.requests) ? rec.requests : [];
+            const readable = (sum) => sum?.window && sum.window.available !== false;
+            // Without a readable ledger, an empty list does not mean "none".
+            const withTotals = (list) => Promise.all([list, pSummary])
+                .then(([value, sum]) => readable(sum) ? value : null);
+            const panels = [
+                Promise.all([pHealth, pSummary]).then(current(([h, sum]) => renderStatus(h, sum?.status))),
+                pSummary.then(current((sum) => {
+                    renderSpend(sum?.window);
+                    renderCompaction(sum?.savings);
+                })),
+                withTotals(pRecent).then(current((rec) => {
+                    cachedRecentRows = Array.isArray(rec?.requests) ? rec.requests : null;
                     renderRecentTable();
                 })),
-                pDash.then(current(renderTopSessions)),
-                Promise.all([pStats, pSavings]).then(current(([s, sv]) => renderCompaction(s, sv))),
-            ]);
+            ];
+            if (details) {
+                const pCacheStats = load('/cache-stats');
+                const pAudit = load(`/v1/cache-audit?hours=${hParam}`);
+                const pReroute = load(`/v1/reroute/scan?hours=${hParam}`);
+                const pHandoffs = load('/v1/paks/handoffs?limit=12');
+                const pGuard = load(`/v1/spend-guard/summary?hours=${hParam}`);
+                const pDash = load('/metrics/dashboard');
+                panels.push(
+                    Promise.all([pGuard, pHealth]).then(current(([sg, h]) => renderSpendGuard(sg, h))),
+                    Promise.all([pAudit, pCacheStats]).then(current(([au, cs]) => renderCacheForensics(au, cs))),
+                    Promise.all([pReroute, pHandoffs]).then(current(([rr, hf]) => renderReroute(rr, hf))),
+                    withTotals(pDash).then(current(renderTopSessions)),
+                );
+            }
+            const results = await Promise.allSettled(panels);
             clearTimeout(timeout);
-            if (activeRefresh !== refresh) return;
+            if (activeRefresh !== cycle) return;
             activeRefresh = null;
+            if (!readable(await pSummary)) {
+                // No panel keeps old numbers.
+                if (!details) {
+                    renderSpendGuard(null, null);
+                    renderCacheForensics(null, null);
+                    renderReroute(null, null);
+                    renderTopSessions(null);
+                }
+                detailsAt = 0;
+            } else if (details) {
+                detailsAt = started;
+            }
+            renderAccess();
             document.getElementById('last-update').textContent = results.some(r => r.status === 'rejected')
                 ? 'Some panels could not refresh'
                 : `Updated ${new Date().toLocaleTimeString()}`;
@@ -1549,10 +1634,30 @@
             chip.addEventListener('click', () => copyText(chip.dataset.copy, chip));
         });
 
+        document.getElementById('access-form').addEventListener('submit', (event) => {
+            event.preventDefault();
+            const field = document.getElementById('access-token');
+            keepToken(field.value.trim());
+            field.value = '';
+            refreshAll();
+        });
+        // The address of an open page can get a token too.
+        window.onhashchange = () => {
+            readToken();
+            refreshAll();
+        };
+
+        function tick() {
+            // A slow answer must not start a second cycle. Without its token the page waits.
+            if (document.hidden || activeRefresh || tokenRefused) return;
+            // A timer can be a little early.
+            refresh(Date.now() - detailsAt > DETAILS_INTERVAL - 1000);
+        }
+
+        readToken();
         refreshAll();
-        setInterval(() => {
-            if (!document.hidden) refreshAll();
-        }, REFRESH_INTERVAL);
+        setInterval(tick, REFRESH_INTERVAL);
+        document.onvisibilitychange = tick;
     </script>
 </body>
 </html>
