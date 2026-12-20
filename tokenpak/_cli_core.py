@@ -7004,7 +7004,8 @@ def cmd_update(args: CommandArgs) -> int | None:
 
 def cmd_uninstall(args: CommandArgs) -> int:
     """Un-route (``--soft``) or purge + offer package removal (``--hard``)."""
-    from .cli.commands.uninstall import run_uninstall
+    from .cli.commands.uninstall import Companion, run_uninstall
+    from .companion.gemini import uninstall as gemini
 
     return run_uninstall(
         soft=getattr(args, "soft", False),
@@ -7013,6 +7014,7 @@ def cmd_uninstall(args: CommandArgs) -> int:
         yes=getattr(args, "yes", False),
         keep_data=getattr(args, "keep_data", False),
         output_json=getattr(args, "json", False),
+        teardowns=[Companion("Gemini", gemini.is_installed, lambda: gemini.run(client="all"))],
     )
 
 

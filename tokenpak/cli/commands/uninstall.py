@@ -5,13 +5,15 @@ Unifies the fragmented teardown primitives into one truthful,
 reversible-by-default command.
 
   --soft  un-route only: removes Claude Code routing, tears down the
-          Codex companion install, stops a running proxy. Leaves
+          Codex and Gemini companion installs, stops a running proxy. Leaves
           config/state/dbs and the package intact. Reversible — ``tokenpak
           setup`` re-routes Claude Code; ``tokenpak codex --install-only``
           restores the Codex companion.
-  --hard  soft + purge the resolved TokenPak home (EXCEPT user data:
-          companion/journal.db, companion/budget.db, companion/capsules/) +
-          offer ``pip uninstall tokenpak`` as the final step.
+  --hard  soft + purge the resolved TokenPak home (EXCEPT user data: the
+          session journal and the budget history with all files of their
+          databases, journal lines that still wait, and the capsules) +
+          offer ``pip uninstall tokenpak`` as the final step. Links and
+          databases that TokenPak did not make stay too, with the reason.
 
 Design contract (so dry-run output exactly mirrors the real run): every
 side-effect is expressed as an ``Op`` in a single ordered plan. ``--dry-run``
@@ -26,15 +28,17 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
+import re
 import subprocess
 import sys
+from collections.abc import Container
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, NamedTuple, Optional, Sequence
 
 from tokenpak._python_spawn import python_module_command
+from tokenpak.core.runtime import _storage_safety as _storage
 
 from ._loopback_url import matches_any, same_endpoint
 from .install import _DEFAULT_CLAUDE_PROXY_URL
@@ -81,11 +85,23 @@ class Op:
 
     describe: str
     run: Callable[[], "tuple[str, str]"]
-    # Cosmetic grouping label for the receipt ("soft" / "hard" / "package").
+    # Grouping label for the receipt: "soft", "check", "hard" (deletes), "keep" or
+    # "package".
     phase: str = "soft"
     # Shown under the op line in --dry-run when the plan already knows why the
     # step cannot do its job (e.g. the parse error of an unreadable file).
     plan_detail: str = ""
+    # The step prints a report of its own, which must not get into --json.
+    prints: bool = False
+
+
+class Companion(NamedTuple):
+    """A companion that this module must not import, with its own commands."""
+
+    name: str
+    installed: Callable[[], bool]
+    #: Returns 0, or another number if something of the companion stays.
+    remove: Callable[[], int]
 
 
 @dataclass
@@ -356,16 +372,28 @@ def _teardown_codex() -> "tuple[str, str]":
     return _OUTCOME_FAIL, f"codex teardown reported {rc} error(s)"
 
 
+def _teardown(companion: Companion) -> "tuple[str, str]":
+    """Remove a companion with its own command, which keeps user data."""
+    name = companion.name
+    try:
+        if not companion.installed():
+            return _OUTCOME_NOOP, f"{name} companion not present"
+        code = companion.remove()
+    except Exception as exc:
+        return _OUTCOME_FAIL, f"{name} teardown error: {exc}"
+    if code == 0:
+        return _OUTCOME_DONE, f"{name} companion install reversed (user data retained)"
+    return _OUTCOME_FAIL, f"{name} teardown reported an error"
+
+
 def _proxy_pid_paths() -> list[Path]:
     """Candidate proxy pid files: resolved home first, then legacy."""
     from ... import _paths
 
-    seen: list[Path] = []
-    for base in (_paths.home(), _paths.legacy_home()):
-        p = base / "proxy.pid"
-        if p not in seen:
-            seen.append(p)
-    return seen
+    homes = [_paths.home()]
+    if not os.environ.get(_paths.ENV_VAR, "").strip():  # A chosen home stands alone.
+        homes.append(_paths.legacy_home())
+    return [home / "proxy.pid" for home in dict.fromkeys(homes)]
 
 
 def _stop_proxy() -> "tuple[str, str]":
@@ -374,15 +402,20 @@ def _stop_proxy() -> "tuple[str, str]":
     no-op, mirroring cmd_stop's termination logic."""
     from tokenpak.core.runtime import lifecycle
 
+    done: list[str] = []
     for pid_path in _proxy_pid_paths():
         if not pid_path.exists():
             continue
         try:
             pid = int(pid_path.read_text().strip())
-        except Exception:
-            # Unparsable pid file: remove it, treat as cleanup.
-            pid_path.unlink(missing_ok=True)
-            return _OUTCOME_DONE, f"removed unreadable pid file ({pid_path})"
+        except (OSError, ValueError):
+            # It names no proxy. `_check_no_proxy` looks for one before a delete.
+            try:
+                pid_path.unlink(missing_ok=True)
+            except OSError as exc:
+                return _OUTCOME_FAIL, f"could not remove {pid_path}: {exc}"
+            done.append(f"removed unreadable pid file ({pid_path})")
+            continue
         try:
             outcome = lifecycle.stop_proxy(pid, pid_path)
         except Exception as exc:
@@ -391,23 +424,52 @@ def _stop_proxy() -> "tuple[str, str]":
             return _OUTCOME_FAIL, f"proxy PID {pid} has not ended; try `tokenpak stop --force`"
         pid_path.unlink(missing_ok=True)
         if outcome == "stopped":
-            return _OUTCOME_DONE, f"stopped proxy PID {pid} ({pid_path})"
-        return _OUTCOME_DONE, f"removed stale pid file, proxy not running ({pid_path})"
-    return _OUTCOME_NOOP, "no running proxy"
+            done.append(f"stopped proxy PID {pid} ({pid_path})")
+        else:
+            done.append(f"removed stale pid file, proxy not running ({pid_path})")
+    return (_OUTCOME_DONE, "; ".join(done)) if done else (_OUTCOME_NOOP, "no running proxy")
+
+
+def _check_no_proxy() -> "tuple[str, str]":
+    """Look for a proxy that no pid file names, before its files are deleted."""
+    from tokenpak.core.runtime import lifecycle
+    from tokenpak.core.runtime._proxy_port import selected_port
+
+    port = selected_port(strict=False)
+    if not lifecycle.port_in_use(port):
+        return _OUTCOME_NOOP, f"no TokenPak proxy on port {port}"
+    end_it = (
+        "End this program. If it is no proxy of this TokenPak home, set TOKENPAK_PORT to "
+        "a port that no program uses."
+    )
+    try:
+        health = lifecycle._ask_health(port, _HEALTH_TIMEOUT_S)
+    except TimeoutError:
+        return _OUTCOME_FAIL, (
+            f"a program on port {port} does not answer, so it can be a busy TokenPak proxy. {end_it}"
+        )
+    except Exception:
+        health = {}  # No TokenPak proxy answers like this.
+    # ``pid`` is newer than the two other names. Many programs have a ``version`` only.
+    if "version" in health and ("pid" in health or "compression_ratio_avg" in health):
+        pid = health.get("pid")
+        return _OUTCOME_FAIL, (
+            f"a TokenPak proxy{f' (PID {pid})' if isinstance(pid, int) else ''} still runs on "
+            f"port {port}, and no pid file names it. {end_it}"
+        )
+    return _OUTCOME_NOOP, f"no TokenPak proxy on port {port}"
 
 
 def _remove_path(target: Path) -> "tuple[str, str]":
-    """Delete a file or directory tree. Idempotent; reports permission errors."""
-    if not target.exists() and not target.is_symlink():
-        return _OUTCOME_NOOP, f"absent ({target})"
+    """Delete a file, a folder tree or a database. Idempotent; reports errors."""
+    if target.name.casefold() == _RUN and _has_entries(target / _WAITING_LINES):
+        # A companion wrote them after the plan was made.
+        return _OUTCOME_SKIP, "new lines for the journal wait in it; run uninstall again"
     try:
-        if target.is_dir() and not target.is_symlink():
-            shutil.rmtree(target)
-        else:
-            target.unlink(missing_ok=True)
+        found = _storage.delete(target)
     except Exception as exc:
         return _OUTCOME_FAIL, f"could not remove {target}: {exc}"
-    return _OUTCOME_DONE, f"removed {target}"
+    return (_OUTCOME_DONE, f"removed {target}") if found else (_OUTCOME_NOOP, f"absent ({target})")
 
 
 # ---------------------------------------------------------------------------
@@ -437,12 +499,113 @@ _HARD_PURGE_NAMES = (
     "cards",
 )
 
-# User data inside companion/ that is NEVER deleted by default (AC-S3).
-_COMPANION_PROTECTED = ("journal.db", "budget.db", "capsules")
+# Copies and the lock that the configuration commands leave beside the file.
+_CONFIG_LEFTOVER = re.compile(r"config\.(?:yaml|json)\.(?:bak|migrated)\d*|\.config\.yaml\.lock")
+
+# User data that is NEVER deleted by default (AC-S3), with each file whose name
+# starts with the name of a database: committed rows can be in ``journal.db-wal``
+# only, and a copy can have any ending.
+_PROTECTED_DATABASES = ("journal.db", "budget.db")
+_CAPSULES = "capsules"
+
+# Lines for the journal wait in this folder of ``run`` until a companion process
+# stores them.
+_RUN = "run"
+_WAITING_LINES = "pre-send-pending"
+
+# A busy proxy can need some time for its answer.
+_HEALTH_TIMEOUT_S = 5.0
+
+# The other databases that TokenPak makes in companion/.
+_COMPANION_DATABASES = ("recall.db",)
 
 
-def _enumerate_hard_targets(home: Path, keep_data: bool) -> "tuple[list[Path], list[Path]]":
-    """Return (to_delete, retained) absolute paths under *home* for --hard.
+@dataclass
+class _Purge:
+    """What ``--hard`` deletes, the user data it keeps, and what else stays and why."""
+
+    delete: list[Path] = field(default_factory=list)
+    retained: list[Path] = field(default_factory=list)
+    kept: list[tuple[Path, str]] = field(default_factory=list)
+
+    def plain(self, path: Path) -> bool:
+        """Whether *path* is no link. A link stays, with the reason."""
+        try:
+            reason = "it is a link, which uninstall does not follow"
+            if not _storage.is_link(path):
+                return True
+        except OSError as exc:
+            reason = f"it cannot be read: {exc.strerror or exc}"
+        self.kept.append((path, reason))
+        return False
+
+    def add(self, path: Path) -> None:
+        """Delete *path*, unless it is a link."""
+        if path not in self.delete and self.plain(path):
+            self.delete.append(path)
+
+    def add_unless_records(self, path: Path) -> None:
+        """Delete *path*, unless it is a folder with records in it."""
+        if _holds_records(path):
+            self.kept.append((path, "records of your sessions or your budget are in it"))
+        else:
+            self.add(path)
+
+    def add_database(self, file: Path, owned: Container[str]) -> bool:
+        """Sort one file of a database. Return whether it is one.
+
+        The files of an *owned* database go with it. A copy such as
+        ``monitor.db.bak`` stays: somebody made it on purpose.
+        """
+        name = os.path.normcase(file.name)
+        database = _storage.database_of(name)
+        if database is None:
+            return False
+        if database not in owned:
+            self.kept.append((file, "TokenPak did not make this database"))
+        elif name in (database, *(database + ending for ending in _storage.SIDECARS)):
+            main = file.with_name(database)
+            self.add(main if os.path.lexists(main) else file)
+        else:
+            self.kept.append((file, f"it is a copy of {database}"))
+        return True
+
+
+def _owned_databases() -> "frozenset[str]":
+    """The databases that TokenPak makes directly in its home, without the budget history."""
+    from ... import _paths
+
+    owned = {name for name in _paths.product_state_names() if _storage.database_of(name) == name}
+    return frozenset(owned.difference(_PROTECTED_DATABASES))
+
+
+def _is_record(name: str) -> bool:
+    """Whether *name* is a journal or a budget history, or a file beside one.
+
+    Windows and macOS open ``JOURNAL.DB`` as ``journal.db``.
+    """
+    return name.casefold().startswith(_PROTECTED_DATABASES)
+
+
+def _holds_records(folder: Path) -> bool:
+    """Whether a journal, a budget history, capsules or waiting lines are in *folder*.
+
+    ``TOKENPAK_COMPANION_JOURNAL_DIR`` can name a folder inside ``companion/``.
+    """
+    for place, folders, files in os.walk(folder):
+        if any(_is_record(name) for name in files):
+            return True
+        if Path(place).name.casefold() in (_CAPSULES, _WAITING_LINES) and (folders or files):
+            return True
+        try:
+            folders[:] = [name for name in folders if not _storage.is_link(Path(place, name))]
+        except OSError:
+            return True  # Nobody knows what is in it.
+    return False
+
+
+def _hard_targets(home: Path, keep_data: bool) -> _Purge:
+    """List what ``--hard`` does with each file under *home*.
 
     Pure / read-only: it inspects the filesystem to list real targets but
     deletes nothing. The same enumeration drives both --dry-run and the real
@@ -451,34 +614,65 @@ def _enumerate_hard_targets(home: Path, keep_data: bool) -> "tuple[list[Path], l
     --keep-data widens the retain set to the whole home (config + dbs kept);
     only the routing/companion teardown from --soft has run by then.
     """
+    purge = _Purge()
     if keep_data:
-        return [], [home]
+        purge.retained.append(home)
+        return purge
 
-    to_delete: list[Path] = []
-    retained: list[Path] = []
-
-    # Top-level files/dirs.
+    owned = _owned_databases()
     for name in _HARD_PURGE_NAMES:
-        p = home / name
-        if p.exists() or p.is_symlink():
-            to_delete.append(p)
+        if name not in owned and os.path.lexists(home / name):
+            purge.add(home / name)
 
-    # Any other top-level *.db (monitor/telemetry variants we did not name).
-    for child in sorted(home.glob("*.db")):
-        if child not in to_delete:
-            to_delete.append(child)
+    for child in _children(home, purge):
+        name = os.path.normcase(child.name)
+        if _CONFIG_LEFTOVER.fullmatch(name):
+            purge.add(child)
+        elif _is_record(child.name):
+            purge.retained.append(child)
+        else:
+            purge.add_database(child, owned)
 
-    # Companion subtree: delete everything EXCEPT protected user data.
     companion = home / "companion"
-    if companion.exists():
-        protected = {companion / n for n in _COMPANION_PROTECTED}
-        retained.extend(sorted(p for p in protected if p.exists()))
-        for child in sorted(companion.iterdir()):
-            if child in protected:
-                continue
-            to_delete.append(child)
+    if not purge.plain(companion):
+        return purge
+    for child in _children(companion, purge):
+        name = child.name.casefold()
+        if _is_record(name) or name == _CAPSULES:
+            purge.retained.append(child)
+        elif not purge.plain(child) or purge.add_database(child, _COMPANION_DATABASES):
+            continue
+        elif name == _RUN and _has_entries(child / _WAITING_LINES):
+            purge.retained.append(child / _WAITING_LINES)
+            for entry in _children(child, purge):
+                if _is_record(entry.name):
+                    purge.retained.append(entry)
+                elif entry.name.casefold() != _WAITING_LINES:
+                    purge.add_unless_records(entry)
+        else:
+            purge.add_unless_records(child)
+    return purge
 
-    return to_delete, retained
+
+def _has_entries(folder: Path) -> bool:
+    """Whether something is in *folder*, or it cannot be read."""
+    try:
+        return any(folder.iterdir())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _children(folder: Path, purge: _Purge) -> list[Path]:
+    """The entries of *folder*. One that cannot be read stays, with the reason."""
+    try:
+        return sorted(folder.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as exc:
+        purge.kept.append((folder, f"it cannot be read: {exc.strerror or exc}"))
+        return []
 
 
 # ---------------------------------------------------------------------------
@@ -486,7 +680,13 @@ def _enumerate_hard_targets(home: Path, keep_data: bool) -> "tuple[list[Path], l
 # ---------------------------------------------------------------------------
 
 
-def _build_plan(*, hard: bool, keep_data: bool, home: Path) -> "tuple[list[Op], list[Path]]":
+def _build_plan(
+    *,
+    hard: bool,
+    keep_data: bool,
+    home: Path,
+    teardowns: Sequence[Companion] = (),
+) -> "tuple[list[Op], list[Path]]":
     """Assemble the ordered operation plan and the retained-path list."""
     ops: list[Op] = []
 
@@ -504,13 +704,26 @@ def _build_plan(*, hard: bool, keep_data: bool, home: Path) -> "tuple[list[Op], 
             describe="Reverse Codex companion install (retains journal/budget/capsules)",
             run=_teardown_codex,
             phase="soft",
+            prints=True,
         )
     )
+    for companion in teardowns:
+        ops.append(
+            Op(
+                describe=(
+                    f"Reverse {companion.name} companion install (retains journal/budget/capsules)"
+                ),
+                run=partial(_teardown, companion),
+                phase="soft",
+                prints=True,
+            )
+        )
     ops.append(Op(describe="Stop running proxy (if any)", run=_stop_proxy, phase="soft"))
 
     retained: list[Path] = []
     if hard:
-        to_delete, retained = _enumerate_hard_targets(home, keep_data)
+        purge = _hard_targets(home, keep_data)
+        to_delete, retained = purge.delete, purge.retained
         if keep_data:
             ops.append(
                 Op(
@@ -520,6 +733,13 @@ def _build_plan(*, hard: bool, keep_data: bool, home: Path) -> "tuple[list[Op], 
                 )
             )
         else:
+            ops.append(
+                Op(
+                    describe="Check that no other proxy runs",
+                    run=_check_no_proxy,
+                    phase="check",
+                )
+            )
             for target in to_delete:
                 ops.append(
                     Op(
@@ -536,8 +756,21 @@ def _build_plan(*, hard: bool, keep_data: bool, home: Path) -> "tuple[list[Op], 
                         phase="hard",
                     )
                 )
+            for path, reason in purge.kept:
+                ops.append(
+                    Op(
+                        describe=f"Keep {path}",
+                        run=partial(_keep, reason),
+                        phase="keep",
+                        plan_detail=reason,
+                    )
+                )
 
     return ops, retained
+
+
+def _keep(reason: str) -> "tuple[str, str]":
+    return _OUTCOME_SKIP, reason
 
 
 # ---------------------------------------------------------------------------
@@ -558,6 +791,11 @@ def _confirm_hard(ops: list[Op], retained: list[Path], run_pip: bool) -> bool:
         print(_c("  Retained (user data):", _DIM))
         for r in retained:
             print(f"    {r}")
+    kept = [op for op in ops if op.phase == "keep"]
+    if kept:
+        print(_c("  Not deleted:", _DIM))
+        for op in kept:
+            print(f"    {op.describe.removeprefix('Keep ')}: {op.plan_detail}")
     if run_pip:
         print(_c("  Then: pip uninstall tokenpak", _YELLOW))
     try:
@@ -649,6 +887,7 @@ def _print_receipt(receipt: Receipt) -> None:
     if not receipt.hard:
         print(_c("Re-route Claude Code any time with: tokenpak setup", _GREEN))
         print(_c("Re-route Codex any time with: tokenpak codex --install-only", _GREEN))
+        print(_c("Re-route Gemini any time with: tokenpak gemini --install-only", _GREEN))
     if receipt.errors:
         print(
             _c(f"{receipt.errors} operation(s) failed — see ❌ lines above.", _RED),
@@ -677,8 +916,9 @@ def _choose_mode() -> "Optional[str]":
     print()
     print(f"  {_c('[1] Un-route', _GREEN)} (recommended) — stop routing your clients through")
     print("      tokenpak. Configuration, history and saved data are all kept.")
-    print("      Reversible: `tokenpak setup` re-routes Claude Code; Codex")
-    print("      users re-run `tokenpak codex --install-only`.")
+    print("      Reversible: `tokenpak setup` re-routes Claude Code; Codex and")
+    print("      Gemini users re-run `tokenpak codex --install-only` or")
+    print("      `tokenpak gemini --install-only`.")
     print()
     print(f"  {_c('[2] Remove stored state', _YELLOW)} — un-route, then delete")
     print("      stored state including your configuration, caches, local")
@@ -706,8 +946,12 @@ def run_uninstall(
     yes: bool = False,
     keep_data: bool = False,
     output_json: bool = False,
+    teardowns: Sequence[Companion] = (),
 ) -> int:
     """Run the uninstall flow. Returns a process exit code.
+
+    *teardowns* are more companions to remove. The caller gives them, because
+    this module must not import the companion.
 
     Exit codes:
       0  success (incl. dry-run, incl. clean no-op)
@@ -755,7 +999,9 @@ def run_uninstall(
             return 2
 
     # ── Build the single ordered plan (drives dry-run AND real run) ─────────
-    ops, retained_paths = _build_plan(hard=hard, keep_data=keep_data, home=home)
+    ops, retained_paths = _build_plan(
+        hard=hard, keep_data=keep_data, home=home, teardowns=teardowns
+    )
     retained = [str(p) for p in retained_paths]
 
     receipt = Receipt(
@@ -796,17 +1042,20 @@ def run_uninstall(
             return 2
 
     # ── Execute the plan in order ───────────────────────────────────────────
-    # Codex prints its own report; suppress noise under --json so output stays
-    # parseable.
+    # A companion prints its own report; suppress noise under --json so output
+    # stays parseable.
     proxy_runs = False
     for op in ops:
-        if proxy_runs and op.phase == "hard":
+        if proxy_runs and op.phase in ("check", "hard"):
             outcome, detail = _OUTCOME_SKIP, "not deleted: the proxy still runs"
-        elif output_json and op.run is _teardown_codex:
+            if op.phase == "check":
+                detail = "the proxy still runs"
+        elif output_json and op.prints:
             outcome, detail = _silenced(op.run)
         else:
             outcome, detail = op.run()
-        proxy_runs = proxy_runs or (op.run is _stop_proxy and outcome == _OUTCOME_FAIL)
+        if op.run in (_stop_proxy, _check_no_proxy) and outcome == _OUTCOME_FAIL:
+            proxy_runs = True
         receipt.record(op, outcome, detail)
 
     # ── Package removal LAST (after all home purging) ───────────────────────
@@ -846,13 +1095,17 @@ def run_uninstall(
 
 
 def _silenced(fn: Callable[[], "tuple[str, str]"]) -> "tuple[str, str]":
-    """Run *fn* with stdout redirected to /dev/null (keeps --json clean)."""
+    """Run *fn* without its output, which keeps ``--json`` clean. Errors go to stderr."""
     import contextlib
     import io
 
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        return fn()
+        result = fn()
+    for line in buf.getvalue().splitlines():
+        if line.lstrip().startswith("[!!]"):  # The reason of an error is in no receipt.
+            print(line.strip(), file=sys.stderr)
+    return result
 
 
 def _finish(receipt: Receipt, output_json: bool, *, dry: bool) -> int:
