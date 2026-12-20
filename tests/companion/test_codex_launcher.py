@@ -772,7 +772,7 @@ def test_every_launch_gives_the_server_the_settings_of_today(monkeypatch, tmp_pa
     settings, rest = _mcp_settings(argv)
     assert settings == {
         "TOKENPAK_COMPANION_SESSION_DIR": env["TOKENPAK_COMPANION_SESSION_DIR"],
-        "TOKENPAK_COMPANION_JOURNAL_DIR": str(tmp_path / "journal"),
+        "TOKENPAK_COMPANION_JOURNAL_DIR": "",
         "TOKENPAK_COMPANION_PROFILE": "balanced",
         "TOKENPAK_COMPANION_BUDGET": "0",
         "TOKENPAK_PROXY_URL": "http://127.0.0.1:8123",
@@ -781,6 +781,21 @@ def test_every_launch_gives_the_server_the_settings_of_today(monkeypatch, tmp_pa
         "TOKENPAK_FORECAST_ROUTING": "proxy" if healthy else "unknown",
     }
     assert rest[-1] == "--foo"
+
+
+@pytest.mark.parametrize("journal", ["", "own"])
+def test_the_budget_and_the_profile_of_the_user_reach_the_server(monkeypatch, tmp_path, journal):
+    config = launcher.CompanionConfig.from_env
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(launcher.CompanionConfig, "from_env", config)
+    monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "5")
+    monkeypatch.setenv("TOKENPAK_COMPANION_PROFILE", "lean")
+    chosen = str(tmp_path / journal) if journal else ""
+    monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", chosen)
+    settings, _ = _mcp_settings(_launch(monkeypatch, ["--foo"])[0])
+    assert settings["TOKENPAK_COMPANION_BUDGET"] == "5.0"
+    assert settings["TOKENPAK_COMPANION_PROFILE"] == "lean"
+    assert settings["TOKENPAK_COMPANION_JOURNAL_DIR"] == chosen
 
 
 def test_a_setting_of_the_user_stays(monkeypatch, tmp_path):

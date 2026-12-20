@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Iterator, Mapping
+from itertools import takewhile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -36,21 +38,25 @@ def options(
     environ: Mapping[str, str],
     *,
     session_dir: Path,
-    journal_dir: Path,
+    journal_dir: str,
     profile: str,
     budget: float | str,
 ) -> list[str]:
     """The ``-c`` options for this launch. What *args* set already is the user's choice.
 
     Use them only if Codex knows the server: it refuses to start with a server that has
-    settings but no command.
+    settings but no command. *journal_dir* is empty if the user chose no folder.
     """
+    if "--ignore-user-config" in takewhile(lambda arg: arg != "--", args):
+        return []  # Then Codex does not know the server.
     table = f"mcp_servers.{SERVER_NAME}.env"
     chosen = tuple(_keys(args))
     found: list[str] = []
     for name, value in _values(environ, session_dir, journal_dir, profile, budget):
         key = f"{table}.{name}"
-        if any(key == own or key.startswith(f"{own}.") for own in chosen) or not _is_utf8(value):
+        # A whole table of the user cannot name the session folder, which is new each time.
+        whole = name != _SESSION_DIR and any(key.startswith(f"{own}.") for own in chosen)
+        if key in chosen or whole or not _is_utf8(value):
             continue
         # TOML does not know the escapes of JSON for an emoji, so the text stays as it is.
         found += ["-c", f"{key}={json.dumps(value, ensure_ascii=False)}"]
@@ -69,13 +75,14 @@ def _is_utf8(value: str) -> bool:
 def _values(
     environ: Mapping[str, str],
     session_dir: Path,
-    journal_dir: Path,
+    journal_dir: str,
     profile: str,
     budget: float | str,
 ) -> Iterator[tuple[str, str]]:
-    yield _SESSION_DIR, str(session_dir)
-    yield "TOKENPAK_COMPANION_JOURNAL_DIR", _absolute(str(journal_dir))
-    # These two are always there: a stored one would count again after the user removed it.
+    yield _SESSION_DIR, _absolute(str(session_dir))
+    # These three are always there: a stored one would count again after the user removed it.
+    # Without a folder, the server finds the usual ones itself, also those of old versions.
+    yield "TOKENPAK_COMPANION_JOURNAL_DIR", _absolute(journal_dir) if journal_dir else ""
     yield "TOKENPAK_COMPANION_PROFILE", profile.strip() or "balanced"
     yield "TOKENPAK_COMPANION_BUDGET", _amount(budget)
     url = _endpoint.proxy_base_url(environ)
@@ -107,7 +114,9 @@ def _has_no_secret(url: str) -> bool:
         parts = urlsplit(url)
     except ValueError:
         return False
-    return not ("@" in parts.netloc or parts.query or parts.fragment)
+    # Only a name or a number, and a port. "me:password@host" without "//" is all path.
+    host = re.fullmatch(r"([\w.-]+|\[[\w:.%]+\])(:\d*)?", parts.netloc)
+    return bool(host) and parts.scheme in ("http", "https") and not set("@?#") & set(url)
 
 
 def _keys(args: list[str]) -> Iterator[str]:

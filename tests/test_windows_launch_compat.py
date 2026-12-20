@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -269,6 +270,50 @@ def test_windows_codex_gives_the_server_the_settings_of_today(
     assert windows_launcher.main(["exec", "hello"]) == 0
     home = table + "TOKENPAK_HOME=" + json.dumps(str(tmp_path / "chosen"))
     assert (home in calls[-1][0]) is known
+    calls.clear()
+    assert windows_launcher.main(["exec", "--ignore-user-config", "hello"]) == 0
+    assert not any(word.startswith(table) for word in calls[-1][0])
+
+
+@pytest.mark.parametrize("journal", [None, "", " ", "own"])
+def test_windows_codex_takes_the_budget_the_profile_and_the_journal_of_the_user(
+    codex_profile, monkeypatch, tmp_path, journal
+):
+    _state, _binary = codex_profile
+    calls = []
+    monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
+    monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *_: True)
+    monkeypatch.setattr(
+        windows_launcher.subprocess, "call", lambda args, **kw: calls.append((args, kw)) or 0
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "5")
+    monkeypatch.setenv("TOKENPAK_COMPANION_PROFILE", "lean")
+    monkeypatch.delenv("TOKENPAK_COMPANION_JOURNAL_DIR", raising=False)
+    chosen = str(tmp_path / journal) if journal == "own" else ""
+    if journal is not None:
+        monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", chosen or journal)
+    assert windows_launcher.main(["exec", "hello"]) == 0
+    ((args, options),) = calls
+    table = f"mcp_servers.{windows_launcher.SERVER_NAME}.env.TOKENPAK_COMPANION_"
+    for name, value in {"BUDGET": "5.0", "PROFILE": "lean", "JOURNAL_DIR": chosen}.items():
+        assert f"{table}{name}={json.dumps(value)}" in args
+    parent = Path(chosen) if chosen else Path(options["env"]["TOKENPAK_HOME"]) / "companion"
+    assert Path(options["env"][binding.ENV]).parent == parent / "run"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a .cmd file and its child program")
+def test_windows_codex_does_not_wait_for_a_child_of_a_command_file(monkeypatch, tmp_path):
+    """The child holds the output of the command file after the time limit."""
+    binary = tmp_path / "codex.cmd"
+    binary.write_text(f'@"{sys.executable}" -c "import time; time.sleep(6)"\n')
+    run = subprocess.run
+    monkeypatch.setattr(
+        windows_launcher.subprocess, "run", lambda *args, **kw: run(*args, **{**kw, "timeout": 1})
+    )
+    start = time.perf_counter()
+    assert windows_launcher._has_mcp_server(str(binary), [], os.environ) is True
+    assert time.perf_counter() - start < 4
 
 
 @pytest.mark.parametrize("writable", [True, False])
