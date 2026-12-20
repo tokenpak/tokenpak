@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
 import sqlite3
 import sys
 import threading
+import time
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -118,12 +120,51 @@ def test_a_companion_that_still_writes_loses_nothing(home, capsys):
     assert count(path) == 2
 
 
-def test_copies_of_the_journal_stay(home, capsys):
-    names = ["journal.db-journal", "journal.db.bak", "budget.db-old", "journal.db.migrate-tmp"]
+@pytest.mark.parametrize("folder", ["", "companion"])
+def test_copies_of_the_journal_stay(home, capsys, folder):
+    names = [
+        "BUDGET.DB.bak",
+        "budget.db-old",
+        "budget.db_2026",
+        "journal.db (1)",
+        "journal.db-journal",
+        "journal.db.migrate-tmp",
+        "journal.db_backup",
+        "journal.db~",
+    ]
     for name in names:
-        (home / "companion" / name).write_text("records")
+        (home / folder / name).write_text("records")
+    receipt = run(capsys)
+    assert {str(home / folder / name) for name in names} <= set(receipt["retained"])
+    assert set(names) <= set(os.listdir(home / folder))
+
+
+def test_records_stay_also_in_another_case(home, capsys):
+    """Windows and macOS open ``JOURNAL.DB`` as ``journal.db``."""
+    companion = home / "companion"
+    stopped_in_the_middle(companion / "JOURNAL.DB")
+    files = [
+        companion / "Capsules" / "a.json",
+        companion / "Run" / "pre-send-pending" / "line.json",
+        companion / "Run" / "launch-1" / "x",
+    ]
+    for file in files:
+        file.parent.mkdir(parents=True)
+        file.write_text("{}")
     run(capsys)
-    assert sorted(os.listdir(home / "companion")) == sorted(names)
+    assert count(companion / "JOURNAL.DB") == 3
+    assert [file.exists() for file in files] == [True, True, False]
+    assert uninstall._remove_path(companion / "Run")[0] == "skip"
+
+
+def test_a_journal_in_another_folder_stays(home, capsys):
+    stopped_in_the_middle(home / "companion" / "work" / "today" / "journal.db")
+    (home / "companion" / "titles").mkdir()
+    kept = outcomes(run(capsys), "Keep ")
+    reason = "a session journal or a budget history is in it"
+    assert kept == {home / "companion" / "work": ("skip", reason)}
+    assert count(home / "companion" / "work" / "today" / "journal.db") == 3
+    assert os.listdir(home / "companion") == ["work"]
 
 
 def test_a_deleted_database_leaves_no_files(home, capsys):
@@ -132,12 +173,18 @@ def test_a_deleted_database_leaves_no_files(home, capsys):
     (home / "telemetry.db-wal").write_bytes(b"left by an earlier uninstall")
     (home / "spend_guard.db-journal").write_bytes(b"x")
     (home / "spend_guard.db").write_bytes(b"x")
-    (home / "monitor.db.bak-2026").write_bytes(b"a copy that somebody made")
+    copies = [home / "companion" / "recall.db.bak", home / "monitor.db.bak-2026"]
+    for copy in copies:
+        copy.write_bytes(b"a copy that somebody made")
     receipt = run(capsys)
     deleted = {path.name for path in outcomes(receipt, "Delete ")}
-    assert deleted == {"monitor.db", "telemetry.db", "spend_guard.db", "recall.db"}
+    assert deleted == {"monitor.db", "telemetry.db-wal", "spend_guard.db", "recall.db"}
+    assert sorted(outcomes(receipt, "Keep ").items()) == [
+        (copies[0], ("skip", "it is a copy of recall.db")),
+        (copies[1], ("skip", "it is a copy of monitor.db")),
+    ]
     assert sorted(os.listdir(home)) == ["companion", "monitor.db.bak-2026"]
-    assert os.listdir(home / "companion") == []
+    assert os.listdir(home / "companion") == ["recall.db.bak"]
 
 
 def test_the_sidecars_stay_when_the_database_cannot_be_deleted(home, capsys, monkeypatch):
@@ -156,13 +203,13 @@ def test_the_sidecars_stay_when_the_database_cannot_be_deleted(home, capsys, mon
 
 
 def test_other_databases_stay_and_the_reason_is_shown(home, capsys):
-    for path in (home / "mine.db", home / "companion" / "mine.sqlite3"):
-        path.write_bytes(b"mine")
+    names = ["mine.db", "mine.db-wal", "companion/mine.sqlite3", "companion/other.DB"]
+    for name in names:
+        (home / name).write_bytes(b"mine")
     planned = outcomes(run(capsys, dry_run=True), "Keep ")
     assert planned == outcomes(run(capsys), "Keep ")
     assert planned == {
-        home / "mine.db": ("skip", "TokenPak did not make this database"),
-        home / "companion" / "mine.sqlite3": ("skip", "TokenPak did not make this database"),
+        home / name: ("skip", "TokenPak did not make this database") for name in names
     }
     assert (home / "mine.db").read_bytes() == b"mine"
 
@@ -238,13 +285,20 @@ def test_a_folder_that_cannot_be_read_stays(home, capsys, monkeypatch):
 
 class _Answer(BaseHTTPRequestHandler):
     health: dict = {}
+    #: Seconds before each byte of the answer.
+    delay = 0.0
 
     def do_GET(self):
         body = json.dumps(self.health).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        with contextlib.suppress(OSError):  # The other side does not wait for ever.
+            for byte in body if self.delay else ():
+                time.sleep(self.delay)
+                self.wfile.write(bytes([byte]))
+            if not self.delay:
+                self.wfile.write(body)
 
     def log_message(self, *_args):
         pass
@@ -263,6 +317,9 @@ def program(monkeypatch):
 @pytest.mark.parametrize("record", [None, "", "not a number"])
 def test_a_proxy_without_a_record_stops_the_delete(home, capsys, monkeypatch, program, record):
     monkeypatch.setattr(_Answer, "health", {"status": "ok", "version": "1.0.0", "pid": 4321})
+    # No HTTP proxy of the environment is asked for an address of this computer.
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
     (home / "monitor.db").write_bytes(b"rows")
     if record is not None:
         (home / "proxy.pid").write_text(record)
@@ -274,8 +331,33 @@ def test_a_proxy_without_a_record_stops_the_delete(home, capsys, monkeypatch, pr
     assert (home / "monitor.db").read_bytes() == b"rows"
 
 
-def test_another_program_on_the_port_stops_nothing(home, capsys, monkeypatch, program):
-    monkeypatch.setattr(_Answer, "health", {"status": "ok"})
+def test_a_proxy_that_names_no_pid_stops_the_delete(home, capsys, monkeypatch, program):
+    monkeypatch.setattr(_Answer, "health", {"status": "ok", "version": "1.0.0"})
+    (home / "monitor.db").write_bytes(b"rows")
+    receipt = run(capsys, code=1)
+    (check,) = (line for line in receipt["operations"] if line["phase"] == "check")
+    assert check["detail"].startswith(f"a TokenPak proxy still runs on port {program}, ")
+    assert (home / "monitor.db").exists()
+
+
+def test_a_program_without_a_whole_answer_stops_the_delete(home, capsys, monkeypatch, program):
+    """A byte now and then never reaches the time limit of a socket."""
+    monkeypatch.setattr(_Answer, "health", {"version": "x" * 200})
+    monkeypatch.setattr(_Answer, "delay", 0.05)
+    monkeypatch.setattr(uninstall, "_HEALTH_TIMEOUT_S", 0.4)
+    (home / "monitor.db").write_bytes(b"rows")
+    start = time.monotonic()
+    receipt = run(capsys, code=1)
+    assert time.monotonic() - start < 5
+    (check,) = (line for line in receipt["operations"] if line["phase"] == "check")
+    assert f"a program on port {program} does not answer" in check["detail"]
+    assert (home / "monitor.db").exists()
+    assert lifecycle.probe_health(program, timeout=0.2) == (False, {})
+
+
+@pytest.mark.parametrize("health", [{"status": "ok"}, ["version"], "version", None])
+def test_another_program_on_the_port_stops_nothing(home, capsys, monkeypatch, program, health):
+    monkeypatch.setattr(_Answer, "health", health)
     (home / "monitor.db").write_bytes(b"rows")
     run(capsys)
     assert not (home / "monitor.db").exists()
@@ -298,22 +380,55 @@ def test_a_chosen_home_leaves_the_usual_proxy_alone(home, tmp_path, monkeypatch)
     assert asked == [77]
 
 
-@pytest.mark.parametrize("mode", ["soft", "hard"])
-def test_the_command_removes_the_gemini_companion(home, capsys, tmp_path, monkeypatch, mode):
+def install_gemini():
     from tokenpak.companion.gemini import hooks, mcp_config
 
     for client in ("gemini", "antigravity"):
         mcp_config.register_mcp(client)
         hooks.install_hooks(client)
-    before = [path for path in tmp_path.rglob("*.json") if "tokenpak" in path.read_text()]
-    assert before
+
+
+def uninstall_gemini(capsys, mode="soft"):
+    """Run the real command. Return its exit code and the result of the Gemini step."""
     args = argparse.Namespace(soft=mode == "soft", hard=mode == "hard", yes=True, json=True)
     capsys.readouterr()
-    assert _cli_core.cmd_uninstall(args) == 0
+    code = _cli_core.cmd_uninstall(args)
     receipt = json.loads(capsys.readouterr().out)
     (line,) = (line for line in receipt["operations"] if "Gemini" in line["op"])
-    assert line["outcome"] == "done"
+    return code, line["outcome"], line["detail"]
+
+
+@pytest.mark.parametrize("mode", ["soft", "hard"])
+def test_the_command_removes_the_gemini_companion(home, capsys, tmp_path, mode):
+    install_gemini()
+    before = [path for path in tmp_path.rglob("*.json") if "tokenpak" in path.read_text()]
+    assert before
+    assert uninstall_gemini(capsys, mode)[:2] == (0, "done")
     assert [path for path in before if path.exists() and "tokenpak" in path.read_text()] == []
+    assert uninstall_gemini(capsys, mode) == (0, "noop", "Gemini companion not present")
+
+
+@pytest.mark.parametrize("name", ["settings.json", "config/mcp_config.json", "config/hooks.json"])
+def test_a_gemini_file_that_cannot_be_read_is_an_error(home, capsys, tmp_path, name):
+    """Gemini CLI accepts comments in its settings, the removal does not."""
+    install_gemini()
+    file = tmp_path / ".gemini" / name
+    text = "// my own note\n" + file.read_text(encoding="utf-8")
+    file.write_text(text, encoding="utf-8")
+    assert uninstall_gemini(capsys)[:2] == (1, "fail")
+    assert file.read_text(encoding="utf-8") == text
+    # Without an entry of TokenPak, the same file is no problem.
+    file.write_text("// my own note\n{}", encoding="utf-8")
+    assert uninstall_gemini(capsys)[0] == 0
+
+
+def test_a_user_without_the_gemini_companion_gets_no_files(home, capsys, tmp_path):
+    folder = tmp_path / ".gemini"
+    folder.mkdir()
+    (folder / "settings.json").write_text('{"theme": "dark"} // mine')
+    (folder / "GEMINI.md").write_text("My rules", encoding="utf-16")
+    assert uninstall_gemini(capsys) == (0, "noop", "Gemini companion not present")
+    assert sorted(os.listdir(folder)) == ["GEMINI.md", "settings.json"]
 
 
 @pytest.mark.parametrize("result", [1, OSError("denied")])
@@ -323,7 +438,8 @@ def test_a_companion_that_stays_is_an_error(home, capsys, result):
             raise result
         return result
 
-    receipt = run(capsys, code=1, teardowns=[("Other", remove)])
+    other = uninstall.Companion("Other", lambda: True, remove)
+    receipt = run(capsys, code=1, teardowns=[other])
     (line,) = (line for line in receipt["operations"] if "Other" in line["op"])
     assert line["outcome"] == "fail"
 
@@ -333,6 +449,7 @@ def test_a_companion_that_stays_is_an_error(home, capsys, result):
     [
         ("a.db", "a.db"),
         ("a.db-wal", "a.db"),
+        ("A.DB-wal", "A.DB"),
         ("a.db.nonempty", "a.db"),
         ("a.b.sqlite3-shm", "a.b.sqlite3"),
         ("a.db.bak.db", "a.db"),

@@ -39,6 +39,7 @@ __all__ = (
     "write_pid",
 )
 
+import contextlib
 import ipaddress
 import json
 import os
@@ -162,14 +163,55 @@ def port_in_use(port: int, host: str = "127.0.0.1") -> bool:
         return sock.connect_ex((host, port)) == 0
 
 
+_MAX_HEALTH_BYTES = 1 << 20
+
+
+def _ask_health(port: int, timeout: float) -> Dict[str, Any]:
+    """The answer of ``/health`` on this computer, without an HTTP proxy of the environment.
+
+    Raise ``TimeoutError`` if the whole answer is not there after *timeout* seconds,
+    and another error if it is not the JSON object that a TokenPak proxy sends.
+    """
+    import http.client
+    import socket
+    import threading
+
+    late = threading.Event()
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    connection.connect()
+    stream = connection.sock
+
+    def stop() -> None:
+        # A program that sends a little at a time never reaches the limit of the socket.
+        late.set()
+        with contextlib.suppress(OSError):
+            stream.shutdown(socket.SHUT_RDWR)
+
+    limit = threading.Timer(timeout, stop)
+    limit.daemon = True
+    limit.start()
+    try:
+        connection.request("GET", "/health")
+        with connection.getresponse() as answer:
+            if not 200 <= answer.status <= 299:
+                raise ValueError(f"status {answer.status}")
+            payload = json.loads(answer.read(_MAX_HEALTH_BYTES))
+    except Exception as exc:
+        if late.is_set():
+            raise TimeoutError(f"no answer after {timeout:g} seconds") from exc
+        raise
+    finally:
+        limit.cancel()
+        connection.close()
+    if not isinstance(payload, dict):
+        raise ValueError("the answer is no JSON object")
+    return payload
+
+
 def probe_health(port: int, timeout: float = 2.0) -> tuple[bool, Dict[str, Any]]:
     """GET ``/health``. Returns ``(ok, payload)``; never raises."""
-    import urllib.request
-
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode())
-        return (isinstance(payload, dict), payload if isinstance(payload, dict) else {})
+        return True, _ask_health(port, timeout)
     except Exception:
         return False, {}
 
