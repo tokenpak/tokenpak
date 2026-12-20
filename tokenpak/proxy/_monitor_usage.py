@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
-from tokenpak.core._ledger_rows import ANSWERED
+from tokenpak.core._ledger_rows import ANSWERED, is_answered
 from tokenpak.services.providers._registry import get_input_tokens_include_cache
 
 USAGE_COLUMNS = (
@@ -24,6 +24,13 @@ USAGE_COLUMNS = (
     "provider_cache_creation_tokens",
     "provider_usage_source",
     "provider_usage_provider",
+)
+
+#: How long the provider keeps the tokens written to its cache. Parts of
+#: ``cache_creation_tokens``, for a provider that tells.
+LIFETIME_COLUMNS = (
+    "cache_creation_ephemeral_5m_tokens",
+    "cache_creation_ephemeral_1h_tokens",
 )
 
 
@@ -104,7 +111,10 @@ def metadata_rows(
                 "guard_reservation_id",
                 "estimated_cost",
                 "cost_basis",
+                "proxy_overhead_ms",
+                "proxy_compressed_tokens",
                 *USAGE_COLUMNS,
+                *LIFETIME_COLUMNS,
             ),
         ),
         "cache_invalidations": ("FROM cache_invalidations", event_columns),
@@ -166,8 +176,7 @@ def measurement(value: object) -> float | None:
 
 def estimated_cost(row: Mapping[str, object]) -> float | None:
     """Exclude subscription, failed and unknown-basis placeholders."""
-    status = count(row.get("status_code"))
-    if "status_code" in row and (status is None or not 200 <= status < 300):
+    if not is_answered(row.get("status_code")):
         return None
     if row.get("cost_basis") not in (
         None,

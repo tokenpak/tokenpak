@@ -20,9 +20,9 @@ Usage::
     )
     # cost.actual_cost, cost.savings_total
 
-Anthropic cache multipliers (when not overridden by catalog entry):
-    cache_read  = 0.10 × input price per token
-    cache_write = 1.25 × input price per token
+A cache write for one hour has its own price, in the ``pricing_bands`` of the model.
+Anthropic models without bands have twice the input price. Some models also cost more
+per token above a prompt size.
 """
 
 from __future__ import annotations
@@ -36,7 +36,8 @@ from os.path import commonprefix
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-from tokenpak.models._registry import _catalog_aliases, _is_catalog_rate
+from tokenpak.models import _cache_pricing, _pricing
+from tokenpak.models._registry import _catalog_aliases, _catalog_bands, _is_catalog_rate
 from tokenpak.telemetry.models import Cost
 
 logger = logging.getLogger(__name__)
@@ -156,6 +157,8 @@ class ModelPricing:
         USD cost per cache-read token (``None`` if caching not supported).
     cache_write_per_token:
         USD cost per cache-write token (``None`` if caching not supported).
+    rate_bands:
+        Prices for a cache lifetime or a prompt size, in USD per 1M tokens.
     """
 
     def __init__(
@@ -166,6 +169,7 @@ class ModelPricing:
         output_per_token: float,
         cache_read_per_token: Optional[float],
         cache_write_per_token: Optional[float],
+        rate_bands: tuple[_pricing.RateBand, ...] = (),
     ) -> None:
         self.model = model
         self.provider = provider
@@ -173,6 +177,7 @@ class ModelPricing:
         self.output_per_token = output_per_token
         self.cache_read_per_token = cache_read_per_token
         self.cache_write_per_token = cache_write_per_token
+        self.rate_bands = rate_bands
 
     @classmethod
     def from_dict(cls, model: str, data: dict[str, Any]) -> "ModelPricing":
@@ -198,6 +203,20 @@ class ModelPricing:
             output_per_token=_per_token(output_pm),
             cache_read_per_token=cache_read,
             cache_write_per_token=cache_write,
+            rate_bands=_catalog_bands(model, data.get("pricing_bands", [])),
+        )
+
+    def _rates_for(self, prompt_tokens: int) -> _cache_pricing.RequestRates:
+        """The prices per token for one prompt of this size, cached tokens included."""
+        return _cache_pricing.request_rates(
+            self.rate_bands,
+            _pricing.PricingContext(max(0, prompt_tokens)),
+            provider=self.provider,
+            input_rate=self.input_per_token,
+            output_rate=self.output_per_token,
+            read_rate=self.cache_read_per_token,
+            write_rate=self.cache_write_per_token,
+            unit=1_000_000.0,
         )
 
     def __repr__(self) -> str:
@@ -462,6 +481,9 @@ class PricingCatalog:
         trace_id: str = "",
         savings_qmd: float = 0.0,
         savings_tp: float = 0.0,
+        *,
+        cache_write_5m: int = 0,
+        cache_write_1h: int = 0,
     ) -> Cost:
         """Compute cost and compression savings for a single LLM call.
 
@@ -473,7 +495,8 @@ class PricingCatalog:
         baseline_input_tokens:
             Token count *before* any compression (for savings calculation).
         actual_input_tokens:
-            Token count *after* compression, actually sent to the model.
+            Token count *after* compression, actually sent to the model,
+            with the tokens read from and written to the cache.
         output_tokens:
             Output tokens billed by the provider.
         cache_read:
@@ -486,6 +509,9 @@ class PricingCatalog:
             Savings (USD) to attribute to QMD compression pass.
         savings_tp:
             Savings (USD) to attribute to TokenPak compression pass.
+        cache_write_5m, cache_write_1h:
+            How many of the *cache_write* tokens the provider keeps for five
+            minutes and for one hour. The others get the standard write price.
 
         Returns
         -------
@@ -505,27 +531,19 @@ class PricingCatalog:
         pricing = self.models[resolved]
 
         # --- baseline cost (no compression, no cache) -------------------
-        baseline_cost = (
-            baseline_input_tokens * pricing.input_per_token
-            + output_tokens * pricing.output_per_token
+        baseline_cost = pricing._rates_for(baseline_input_tokens).cost(
+            baseline_input_tokens, output=output_tokens
         )
 
         # --- actual cost ------------------------------------------------
-        # Input tokens are billed at the standard rate; cache-read tokens
-        # are billed at the (lower) cache-read rate; cache-write tokens are
-        # billed at the (higher) cache-write rate.
-        cr_rate = pricing.cache_read_per_token if pricing.cache_read_per_token is not None else 0.0
-        cw_rate = (
-            pricing.cache_write_per_token if pricing.cache_write_per_token is not None else 0.0
-        )
-
-        # Actual input = tokens sent minus cache-read tokens (already cached)
-        effective_input = max(0, actual_input_tokens - cache_read)
-        actual_cost = (
-            effective_input * pricing.input_per_token
-            + cache_read * cr_rate
-            + cache_write * cw_rate
-            + output_tokens * pricing.output_per_token
+        # Each token counts once: read from the cache, written to it, or neither.
+        actual_cost = pricing._rates_for(actual_input_tokens).cost(
+            max(0, actual_input_tokens - cache_read - cache_write),
+            cache_read,
+            cache_write,
+            output_tokens,
+            written_5m=cache_write_5m,
+            written_1h=cache_write_1h,
         )
 
         savings_total = max(0.0, baseline_cost - actual_cost)
@@ -594,7 +612,7 @@ def compute_baseline_cost(model: str, raw_input_tokens: int) -> float:
         logger.warning("compute_baseline_cost: unknown model %r — returning 0.0", model)
         return 0.0
 
-    return raw_input_tokens * pricing.input_per_token
+    return raw_input_tokens * pricing._rates_for(raw_input_tokens).input
 
 
 # ---------------------------------------------------------------------------

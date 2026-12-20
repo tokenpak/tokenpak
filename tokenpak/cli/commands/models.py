@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from tokenpak.cli._ui import console_text, fmt_usd, render_table
+from tokenpak.core._ledger_rows import is_answered
 from tokenpak.proxy._monitor_usage import (
     USAGE_COLUMNS,
     InputMix,
@@ -105,8 +106,7 @@ def _aggregate(path: Path | None, target: str) -> tuple[list[_Totals], _Totals]:
         conn.row_factory = sqlite3.Row
         for record in metadata_rows(conn, "requests", _COLUMNS, cutoff=start, before=stop):
             row = dict(record)
-            status = count(row.get("status_code"))
-            if "status_code" in row and (status is None or not 200 <= status < 300):
+            if not is_answered(row.get("status_code")):
                 continue
             model = str(row.get("model") or "unknown").strip() or "unknown"
             if target and target.casefold() not in model.casefold():

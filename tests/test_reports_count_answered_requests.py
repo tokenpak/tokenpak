@@ -12,16 +12,18 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 
 from tokenpak.cli import _impl, fleet
-from tokenpak.cli.commands import cost, optimize, status
+from tokenpak.cli.commands import cost, models, optimize, status
 from tokenpak.core import _ledger_rows
-from tokenpak.core._ledger_rows import answered_only
-from tokenpak.proxy import app_endpoints, server
+from tokenpak.core._ledger_rows import answered_only, is_answered
+from tokenpak.proxy import _monitor_usage, app_endpoints, server
+from tokenpak.proxy.cache_audit import run_cache_audit
 from tokenpak.proxy.cache_stats import _get_cache_stats_by_window
 from tokenpak.proxy.monitor import Monitor
 from tokenpak.telemetry import query_dsl
@@ -116,6 +118,8 @@ REPORTS = {
     "savings by rates": lambda m: calculate_fleet_savings(str(m.db_path)),
     "savings by rates of a day": lambda m: calculate_fleet_savings(str(m.db_path), "24h"),
     "dashboard": dashboard,
+    "models": lambda m: models._aggregate(Path(m.db_path), ""),
+    "cache audit": lambda m: {**run_cache_audit(m.db_path), "db_path": None},
     "usage costs": lambda m: query_dsl.get_cost_summary(m.db_path),
     "usage models": lambda m: query_dsl.get_model_usage(m.db_path),
     "usage savings": lambda m: query_dsl.get_savings_report(m.db_path),
@@ -276,6 +280,69 @@ def test_a_broken_connection_is_not_a_successful_event(tmp_path):
     monitor = ledger(tmp_path / "a", [ANSWERED[0], REFUSED[0], REFUSED[-2]])
     events = query_dsl.get_recent_events(monitor.db_path)
     assert [event["error_class"] for event in events] == ["http_0", "http_429", None]
+
+
+def test_a_request_without_a_status_counts_everywhere(tmp_path):
+    rows = [ANSWERED[0], (*ANSWERED[1][:-1], None), REFUSED[0]]
+    monitor = ledger(tmp_path / "a", rows)
+    _by_model, total = models._aggregate(Path(monitor.db_path), "")
+    assert (total.requests, total.cost) == (2, pytest.approx(0.09))
+    assert run_cache_audit(monitor.db_path)["summary"]["requests"] == 2
+    assert calculate_fleet_savings(str(monitor.db_path))["total_requests"] == 2
+
+
+def test_a_subscription_has_no_cost_with_or_without_a_status():
+    for state in (200, None):
+        row = {"status_code": state, "estimated_cost": 0.5}
+        assert _monitor_usage.estimated_cost(row) == 0.5
+        row["cost_basis"] = "subscription_billed_cost_unknown"
+        assert _monitor_usage.estimated_cost(row) is None
+    assert _monitor_usage.estimated_cost({"status_code": 429, "estimated_cost": 0.5}) is None
+
+
+@pytest.mark.parametrize("kind", ["INTEGER", "TEXT", ""])
+def test_the_rule_is_the_same_for_a_row_and_for_the_database(kind):
+    values = [
+        None,
+        0,
+        199,
+        200,
+        201,
+        204,
+        299,
+        299.5,
+        300,
+        429,
+        502,
+        -200,
+        "200",
+        "429",
+        "x",
+        b"200",
+    ]
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute(f"CREATE TABLE requests (status_code {kind})")
+        conn.executemany("INSERT INTO requests VALUES (?)", [(value,) for value in values])
+        rows = conn.execute(
+            f"SELECT status_code, {answered_only(conn)} FROM requests ORDER BY rowid"
+        ).fetchall()
+    for value, answered in rows:
+        if kind == "" and isinstance(value, str):
+            continue  # SQLite does not compare a text with a number in a column without a type.
+        assert is_answered(value) == bool(answered), value
+
+
+def test_the_optional_columns_of_a_ledger_can_be_read():
+    names = (*_monitor_usage.LIFETIME_COLUMNS, "proxy_overhead_ms", "proxy_compressed_tokens")
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE requests (timestamp TEXT, model TEXT)")
+        assert _monitor_usage.metadata_rows(conn, "requests", names) == ()
+        for number, name in enumerate(names):
+            conn.execute(f"ALTER TABLE requests ADD COLUMN {name} INTEGER DEFAULT {number}")
+        conn.execute("INSERT INTO requests (timestamp, model) VALUES ('t', 'm')")
+        (row,) = _monitor_usage.metadata_rows(conn, "requests", names)
+        assert dict(row) == {name: number for number, name in enumerate(names)}
 
 
 def test_an_error_counter_still_counts_refused_requests(tmp_path):

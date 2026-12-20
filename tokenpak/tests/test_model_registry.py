@@ -559,7 +559,7 @@ class TestContextAwareRateBands:
         with pytest.raises(ValueError, match="ambiguous pricing rate bands"):
             info.rate_band_for(PricingContext(input_tokens=200_000, service_tier="batch"))
 
-    def test_band_requires_complete_provenance(self, tmp_path):
+    def test_band_requires_complete_provenance(self, tmp_path, caplog):
         catalog = {
             "models": {
                 "invalid-model": {
@@ -576,8 +576,11 @@ class TestContextAwareRateBands:
         path = tmp_path / "catalog.json"
         path.write_text(json.dumps(catalog), encoding="utf-8")
 
-        with pytest.raises(ValueError, match="source_url"):
-            ModelRegistry().reload(path)
+        registry = ModelRegistry()
+        registry.reload(path)
+        assert registry.resolve("invalid-model").model_id == "invalid-model"
+        assert registry.resolve("invalid-model").rate_bands == ()
+        assert "invalid-model" in caplog.text and "source_url" in caplog.text
 
 
 # ---------------------------------------------------------------------------
