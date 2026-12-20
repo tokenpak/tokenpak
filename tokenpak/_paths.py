@@ -49,6 +49,7 @@ import os
 import re
 import sqlite3
 import stat
+from contextlib import closing
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Optional
@@ -962,14 +963,15 @@ def _is_valid_monitor_db(p: Path) -> bool:
             return False
         if resolved.stat().st_size < 100:
             return False
-        conn = sqlite3.connect(str(resolved), timeout=2)
-        cur = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-            (_MONITOR_TABLE,),
-        )
-        found = cur.fetchone() is not None
-        conn.close()
-        return found
+        with closing(sqlite3.connect(str(resolved), timeout=2)) as conn:
+            cur = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                (_MONITOR_TABLE,),
+            )
+            return cur.fetchone() is not None
+    except sqlite3.OperationalError as exc:
+        # It is a database that another program uses. Another file must not take its place.
+        return "locked" in str(exc)
     except Exception:
         return False
 
