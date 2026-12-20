@@ -43,7 +43,18 @@ _PROFILE_PRESETS = {
         "TOKENPAK_BUDGET_CONTROLLER": "true",
         "TOKENPAK_TRACE": "true",
     },
+    "transparent": {
+        "TOKENPAK_MODE": "transparent",
+        "TOKENPAK_COMPACT_THRESHOLD_TOKENS": "99999999",
+        "TOKENPAK_SKELETON_ENABLED": "false",
+        "TOKENPAK_CAPSULE_BUILDER": "false",
+        "TOKENPAK_SHADOW_ENABLED": "false",
+        "TOKENPAK_BUDGET_CONTROLLER": "false",
+        "TOKENPAK_ROUTER_ENABLED": "false",
+        "TOKENPAK_TRACE": "true",
+    },
 }
+_PROFILE_PRESETS["minimal"] = _PROFILE_PRESETS["safe"]
 
 ALL_PROFILE_KEYS = {
     "TOKENPAK_MODE",
@@ -140,14 +151,14 @@ class TestProfileResolution:
         assert "TOKENPAK_MODE" not in env
 
     def test_all_profiles_set_shadow_enabled(self):
-        for profile in _PROFILE_PRESETS:
+        for profile in set(_PROFILE_PRESETS) - {"transparent"}:
             env = _simulate_profile_injection(profile)
             assert env.get("TOKENPAK_SHADOW_ENABLED") == "true", (
                 f"Profile {profile} should enable shadow reader"
             )
 
     def test_all_profiles_set_budget_controller(self):
-        for profile in _PROFILE_PRESETS:
+        for profile in set(_PROFILE_PRESETS) - {"transparent"}:
             env = _simulate_profile_injection(profile)
             assert env.get("TOKENPAK_BUDGET_CONTROLLER") == "true", (
                 f"Profile {profile} should enable budget controller"
@@ -158,8 +169,15 @@ class TestProfileResolution:
             env = _simulate_profile_injection(profile)
             assert env.get("TOKENPAK_TRACE") == "true", f"Profile {profile} should enable trace"
 
-    def test_all_four_profiles_defined(self):
-        assert set(_PROFILE_PRESETS.keys()) == {"safe", "balanced", "aggressive", "agentic"}
+    def test_all_profiles_defined(self):
+        assert set(_PROFILE_PRESETS) == {
+            "minimal",
+            "safe",
+            "balanced",
+            "aggressive",
+            "agentic",
+            "transparent",
+        }
 
     def test_all_profiles_have_all_keys(self):
         for profile, flags in _PROFILE_PRESETS.items():

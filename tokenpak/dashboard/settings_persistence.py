@@ -322,9 +322,11 @@ def load_settings_context(path: Path | None = None) -> dict[str, Any]:
         except ValueError:
             return default
 
+    from tokenpak.proxy.config import ACTIVE_PROFILE
+
     return {
         # Active profile
-        "active_profile": _s("TOKENPAK_ACTIVE_PROFILE") or _s("TOKENPAK_PROFILE", "balanced"),
+        "active_profile": _s("TOKENPAK_ACTIVE_PROFILE") or _s("TOKENPAK_PROFILE", ACTIVE_PROFILE),
         "available_profiles": sorted(_valid_profiles()),
         # Vault injection
         "vault_inject_enabled": _b("TOKENPAK_VAULT_INJECT_ENABLED", "1"),
