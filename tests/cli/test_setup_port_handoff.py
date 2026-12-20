@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import socket
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -814,12 +815,65 @@ def test_start_refuses_settings_with_which_the_guard_refuses_every_request(
     monkeypatch.setattr(cli, "cmd_stop", lambda args: pytest.fail("the running proxy was stopped"))
     monkeypatch.setattr(lifecycle, "snapshot", lambda *a, **kw: pytest.fail("a start was tried"))
     assert cli._start_proxy(argparse.Namespace(), restart=restart) == EXIT_NOT_CONFIGURED
-    assert "Could not validate" in capsys.readouterr().err
-    # Without the guard the proxy does not read these settings.
+    told = capsys.readouterr().err
+    assert "Could not validate" in told and str(profile) in told
+
+
+@pytest.mark.parametrize("name", list(_REFUSED_BY_THE_GUARD))
+def test_start_without_the_guard(profile, monkeypatch, name):
+    from tokenpak.proxy.spend_guard.policy import load_config
+
+    profile.parent.mkdir()
+    profile.write_text(_REFUSED_BY_THE_GUARD[name], encoding="utf-8")
     monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "0")
+    if name != "unknown key":
+        assert not load_config().enabled
+        seen = _alive(monkeypatch)
+        assert cli._start_proxy(argparse.Namespace(), restart=False) == 0
+        assert seen
+        return
+    with pytest.raises(ValueError):  # This also stops each request.
+        load_config()
+    monkeypatch.setattr(lifecycle, "snapshot", lambda *a, **kw: pytest.fail("a start was tried"))
+    assert cli._start_proxy(argparse.Namespace(), restart=False) == EXIT_NOT_CONFIGURED
+
+
+@pytest.mark.parametrize("text", ["", "\n", "# port: 1\n"])
+def test_an_empty_file_does_not_stop_a_start(profile, monkeypatch, text):
+    profile.parent.mkdir()
+    profile.write_text(text, encoding="utf-8")
     seen = _alive(monkeypatch)
     assert cli._start_proxy(argparse.Namespace(), restart=False) == 0
     assert seen
+
+
+def test_start_with_a_port_ignores_a_wrong_port_variable(profile, tmp_path):
+    """The modules of the proxy load with a wrong TOKENPAK_PORT, and `--port` wins."""
+    code = (
+        "import tokenpak.proxy.config as c, tokenpak.proxy.proxy_watchdog as w;"
+        "import tokenpak._cli_core as cli;"
+        "print(c.PROXY_PORT, w.PROXY_PORT, cli._resolve_serve_port(19567))"
+    )
+    env = {**os.environ, "TOKENPAK_PORT": "abc", "TOKENPAK_HOME": str(tmp_path)}
+    ran = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert ran.stdout.split() == ["8766", "8766", "19567"], ran.stderr
+
+
+@pytest.mark.parametrize("text", ["port: [\n", "proxy: {port: 70000}\n"])
+def test_integrate_restores_a_client_without_a_usable_port(profile, monkeypatch, text):
+    from tokenpak.cli.commands import integrate
+
+    profile.parent.mkdir()
+    profile.write_text(text, encoding="utf-8")
+    monkeypatch.delenv("TOKENPAK_PROXY_URL", raising=False)
+    seen = []
+    monkeypatch.setattr(integrate, "run_integrate", lambda args: seen.append(args.revert) or 0)
+    monkeypatch.setattr(sys, "argv", ["tokenpak", "integrate", "claude-code", "--revert"])
+    try:
+        cli.main()
+    except SystemExit as stopped:
+        assert not stopped.code
+    assert seen == [True]
 
 
 @pytest.mark.parametrize("command", ["config init", "home init", "setup"])
@@ -994,12 +1048,11 @@ def test_version_and_update_ask_the_local_proxy_despite_a_proxy_url(
 
 @pytest.mark.parametrize(
     "environment, port",
-    [({}, 19566), ({"TOKENPAK_PORT": " "}, 19566), ({"TOKENPAK_PORT": "19567"}, 19567)],
+    [({}, None), ({"TOKENPAK_PORT": " "}, None), ({"TOKENPAK_PORT": "19567"}, 19567)],
 )
-def test_the_proxy_program_uses_the_saved_port(profile, monkeypatch, environment, port):
+def test_the_proxy_program_uses_the_saved_port(saved, monkeypatch, environment, port):
     from tokenpak.proxy import server
 
-    _setup()
     monkeypatch.setattr(sys, "argv", ["tokenpak.proxy"])
     monkeypatch.setattr(logging, "basicConfig", lambda **_: None)
     for name, value in environment.items():
@@ -1015,7 +1068,7 @@ def test_the_proxy_program_uses_the_saved_port(profile, monkeypatch, environment
     with monkeypatch.context() as patch, pytest.raises(Started) as started:
         patch.setattr(os, "environ", dict(os.environ))
         server.main()
-    assert started.value.args == (port,)
+    assert started.value.args == (port or saved,)
 
 
 def test_the_proxy_program_refuses_a_bad_saved_port(profile, monkeypatch, capsys):

@@ -1382,7 +1382,7 @@ def _start_proxy(args: CommandArgs, *, restart: bool) -> int:
     )
 
     # Validate config on boot (P1-T5)
-    from tokenpak.core.config_loader import config_load_error, get, load_config
+    from tokenpak.core.config_loader import config_load_error, load_config
     from tokenpak.core.runtime import lifecycle as _lifecycle
     from tokenpak.platform.process import start_background
 
@@ -1427,16 +1427,22 @@ def _start_proxy(args: CommandArgs, *, restart: bool) -> int:
             print("  • Run 'tokenpak setup' to regenerate the local config", file=_sys.stderr)
             print("  • Or use: tokenpak config-check <file>", file=_sys.stderr)
             return EXIT_NOT_CONFIGURED
-        if get("spend_guard.enabled", True, "TOKENPAK_SPEND_GUARD_ENABLED", bool):
-            # The proxy refuses every request if the guard cannot read its settings.
-            from tokenpak.proxy.guard_snapshot_endpoint import _effective_config
+        # The proxy refuses every request if the guard cannot read its settings.
+        # An unknown setting counts also when the guard is off.
+        from tokenpak.proxy.guard_snapshot_endpoint import _effective_config
+        from tokenpak.proxy.spend_guard.policy import load_config as guard_config
 
+        if guard_config().enabled:
             try:
                 _effective_config()
             except FileNotFoundError:
                 pass  # TOKENPAK_CONFIG names a file that does not exist.
     except Exception as _e:
-        print(f"Could not validate proxy configuration: {_e}", file=sys.stderr)
+        from tokenpak.core.config_loader import config_read_path
+
+        print(
+            f"Could not validate proxy configuration ({config_read_path()}): {_e}", file=sys.stderr
+        )
         return EXIT_NOT_CONFIGURED
 
     if restart:
@@ -4074,7 +4080,9 @@ def _build_stub_parsers(sub: Subparsers) -> None:
 
             try:
                 # The integration default's spelling, on the port start selects.
-                args.proxy_url = f"http://localhost:{selected_port(strict=True)}"
+                # To restore the old settings of a client, no port is necessary.
+                strict = not getattr(args, "revert", False)
+                args.proxy_url = f"http://localhost:{selected_port(strict=strict)}"
             except SavedPortError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 return 2

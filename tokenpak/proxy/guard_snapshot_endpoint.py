@@ -53,7 +53,7 @@ def _raw_config():
         if not callable(parser):
             raise ValueError("config parser unavailable")
         with path.open(encoding="utf-8") as handle:
-            raw = parser(handle)
+            raw = parser(handle) or {}
         if not isinstance(raw, dict) or not all(isinstance(k, str) for k in raw):
             raise ValueError("config must be an object")
     return raw

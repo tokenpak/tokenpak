@@ -7150,7 +7150,9 @@ def main() -> None:
     from tokenpak.core.runtime._proxy_port import selected_port
 
     try:
-        port = int(os.environ.get("TOKENPAK_PORT", "").strip() or selected_port(strict=True))
+        # Only here, 0 gives any free port.
+        free = os.environ.get("TOKENPAK_PORT", "").strip() == "0"
+        port = 0 if free else selected_port(strict=True)
     except ValueError as exc:
         parser.error(str(exc))
     if not os.environ.get("TOKENPAK_CONFIG"):
