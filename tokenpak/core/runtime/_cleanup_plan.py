@@ -314,7 +314,7 @@ def ledger_file() -> Optional[Path]:
 
 
 def database_files() -> list[Path]:
-    """The request ledger, the journal and the store of the Spend Guard, if they exist."""
+    """The request ledger, the journal and the store of held requests, if they exist."""
     guard = os.environ.get("TOKENPAK_SPEND_GUARD_AUDIT_DB", "").strip()
     files = (
         ledger_file(),
