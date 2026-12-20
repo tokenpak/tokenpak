@@ -10,6 +10,7 @@ import os
 import socket
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -246,6 +247,8 @@ def test_a_short_read_error_does_not_last(home, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(config, "_load", busy)
         assert draw().startswith("TokenPak")
+        with pytest.raises(config.FooterConfigError, match="cannot be read"):
+            config.edit_config(lambda data: data.update(preset="minimal"))
     assert draw() == "context 50%"
 
 
@@ -499,7 +502,11 @@ def test_antigravity_gives_its_own_width(home):
     assert len(draw(payload, "antigravity")) > 30  # As before, without a choice of the user.
     short = draw(payload, "antigravity", environ={config.PRESET_ENV: "balanced"})
     assert 0 < len(short) <= 30
-    for choice in ({"modes": {"guard": "always"}}, {"rows": [["context"], ["@default"]]}):
+    for choice in (
+        {"modes": {"guard": "always"}},
+        {"rows": [["context"], ["@default"]]},
+        {"rows": [["session-cost", "@default"]]},
+    ):
         save(home, **choice)
         assert all(len(line) <= 30 for line in draw(payload, "antigravity").splitlines())
     (home / "footer.json").unlink()
@@ -971,16 +978,19 @@ def test_a_new_answer_counts_more_than_an_old_status(home, tmp_path):
             payload, environ=environ, session_dir=tmp_path, now_epoch=T0 + seconds, max_columns=80
         )
 
-    def cold(seconds, word="expired"):
+    def cold(seconds, word="expired", **other):
         moment = datetime.datetime.fromtimestamp(T0 + seconds, datetime.timezone.utc)
         data = economics(state={"cache_state": word, "idle_seconds": NO_VALUE})
-        write_snapshot(tmp_path, {**data, "as_of": moment.isoformat()}, written=T0 + seconds)
+        data = {**data, "as_of": moment.isoformat(), **other}
+        write_snapshot(tmp_path, data, written=T0 + seconds)
 
     assert at(0, 1) == "Cache Hot 5m00s"
     cold(10)
     assert at(11, 1) == "Cache Expired"
     assert [at(seconds, 2) for seconds in (12, 13)] == ["Cache Hot 5m00s", "Cache Hot 4m59s"]
     cold(20, "warm")
+    assert at(21, 2) == "Cache Hot 4m51s"
+    cold(20, as_of=None)  # Nobody knows if this is from before the last answer.
     assert at(21, 2) == "Cache Hot 4m51s"
     cold(20)
     assert at(21, 2) == "Cache Expired"
@@ -1275,24 +1285,41 @@ def test_the_folder_in_the_footer(tmp_path, monkeypatch):
 def test_notes_and_updates(home, tmp_path, monkeypatch):
     choice = {config.ITEMS_ENV: "recall,update-pending"}
     with monkeypatch.context() as patch:
-        patch.setattr(update_pending, "detect", lambda **_: pytest.fail("slow, and no marker"))
+        # Its package is slow to load, and looks for the home folder of the user.
+        patch.setitem(sys.modules, "tokenpak.core.runtime", None)
         assert draw(environ=choice) == ""
 
         def no_home(*_args):
             raise RuntimeError("Could not determine home directory.")
 
-        patch.setattr(update_pending, "marker_path", no_home)
+        patch.delenv("XDG_STATE_HOME")
+        patch.setattr(Path, "home", no_home)
         patch.setattr(_footer._paths, "companion_file", no_home)
         assert draw(environ={config.ITEMS_ENV: "context,recall,update-pending"}) == "context 50%"
     assert draw(environ=choice) == ""
     (home / "companion").mkdir()
     (home / "companion" / "journal.db.nonempty").touch()
-    marker = tmp_path / "pending.json"
-    marker.write_text(
-        json.dumps({"schema": update_pending.MARKER_SCHEMA, "release": {"oss": "9999.0.1"}})
-    )
-    monkeypatch.setattr(update_pending, "marker_path", lambda: marker)
+    stage_update("9999.0.1")
     assert draw(environ=choice) == "memory available | update 9999.0.1 pending"
+
+
+@pytest.mark.parametrize("base", [None, "", "relative"])
+def test_an_update_in_the_home_folder_of_the_user(tmp_path, monkeypatch, base):
+    if base is None:
+        monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    else:
+        monkeypatch.setenv("XDG_STATE_HOME", base)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path / "me"))
+    assert draw(environ={config.ITEMS_ENV: "update-pending"}) == ""
+    stage_update("9999.0.1")
+    assert draw(environ={config.ITEMS_ENV: "update-pending"}) == "update 9999.0.1 pending"
+
+
+def stage_update(version):
+    marker = update_pending.marker_path()
+    marker.parent.mkdir(parents=True)
+    document = {"schema": update_pending.MARKER_SCHEMA, "release": {"oss": version}}
+    marker.write_text(json.dumps(document), encoding="utf-8")
 
 
 # ── What a redraw may touch ─────────────────────────────────────────────────
@@ -1323,11 +1350,7 @@ def test_a_redraw_uses_no_network_database_or_program(home, tmp_path, monkeypatc
     monkeypatch.setattr(sqlite3, "connect", count("sqlite3"))
     monkeypatch.setattr(subprocess, "Popen", count("Popen"))
     monkeypatch.setattr(os, "system", count("system"))
-    marker = tmp_path / "pending.json"
-    marker.write_text(
-        json.dumps({"schema": update_pending.MARKER_SCHEMA, "release": {"oss": "0.0.1"}})
-    )
-    monkeypatch.setattr(update_pending, "marker_path", lambda: marker)
+    stage_update("0.0.1")
     save(home, modes=dict.fromkeys(("guard", "rate-limits", "request-health"), "always"))
     root = make_repository(tmp_path / "repo")
     payload = claude(

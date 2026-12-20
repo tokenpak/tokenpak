@@ -356,7 +356,12 @@ def edit_config(change: Callable[[dict[str, Any]], None]) -> Path:
         home = _paths.ensure_home()
         with _locked(home):
             found = config_path()
-            data = _parse(_load(found)) if found is not None else {}
+            try:
+                data = _parse(_load(found)) if found is not None else {}
+            except OSError as exc:
+                raise FooterConfigError(
+                    f"{FILE_NAME} cannot be read ({type(exc).__name__})"
+                ) from None
             data.setdefault("schema_version", SCHEMA_VERSION)
             change(data)
             _check(data)
