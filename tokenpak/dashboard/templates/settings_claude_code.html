@@ -311,27 +311,22 @@
     <!-- ── Compliance routing ─────────────────────────────────────── -->
     <div class="settings-card" id="card-compliance">
       <h2>Compliance Routing</h2>
-      <p class="card-desc">Pin all requests to a specific provider endpoint for compliance or data-residency requirements.</p>
+      <p class="card-desc">Not available. TokenPak cannot send requests through a compliance provider such as Amazon Bedrock. Connect the client directly to that provider.</p>
+      {% if compliance_provider %}
+      <div class="info-row">
+        <span class="info-key">Saved earlier, has no route</span>
+        <span class="info-val">{{ compliance_provider }}</span>
+      </div>
       <form action="/settings/claude-code/htmx/compliance" method="post"
             onsubmit="return htmxSubmit(this, 'status-compliance')">
+        <input type="hidden" name="compliance_provider" value="">
         <div class="form-row">
-          <div class="form-group">
-            <label for="compliance_provider">Compliance provider</label>
-            <input type="text" id="compliance_provider" name="compliance_provider"
-                   placeholder="e.g. azure-us-east, aws-gov"
-                   value="{{ compliance_provider }}">
-          </div>
-          <button type="submit" class="btn-save">Save
+          <button type="submit" class="btn-save">Remove
             <span class="badge badge-restart" style="margin-left:0.25rem">restart</span>
           </button>
         </div>
         <div class="settings-status" id="status-compliance"></div>
       </form>
-      {% if compliance_provider %}
-      <div class="info-row">
-        <span class="info-key">Current compliance provider</span>
-        <span class="info-val">{{ compliance_provider }}</span>
-      </div>
       {% endif %}
     </div>
 

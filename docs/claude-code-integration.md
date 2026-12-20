@@ -419,61 +419,29 @@ TOKENPAK_INJECT_TOP_K=3 TOKENPAK_INJECT_BUDGET=2000 claude "..."
 
 Vault injection is disabled for the `claude-code-sdk` profile.
 
-### Compliance Routing (Bedrock)
+### Amazon Bedrock
 
-**Status: shipped**
+**Status: not available**
 
-For teams in regulated industries (HIPAA, FedRAMP, SOC 2), tokenpak can route all Claude Code traffic through AWS Bedrock instead of `api.anthropic.com`. Claude Code never knows — the wire format is translated transparently in both directions.
+TokenPak does not send requests through Amazon Bedrock or another compliance
+provider. Earlier versions of this page said that
+`TOKENPAK_COMPLIANCE_PROVIDER=bedrock` and the header
+`X-TokenPak-Compliance: bedrock` do this. That was wrong: these requests went to
+the normal provider, for Claude Code to `api.anthropic.com`. If you used one of
+them for data that must stay in Bedrock, check what you sent.
 
-**Global opt-in (all requests):**
+Versions after 1.36.1 stop such a request when TokenPak can see the setting:
 
-```bash
-export TOKENPAK_COMPLIANCE_PROVIDER=bedrock
-export AWS_ACCESS_KEY_ID=<your-key>
-export AWS_SECRET_ACCESS_KEY=<your-secret>
-export AWS_DEFAULT_REGION=us-east-1 # default; change to your Bedrock region
+| Where the setting is | After 1.36.1 |
+|----------------------|--------------|
+| The variable, for the proxy when it starts | The proxy refuses each model request with HTTP 400 (`compliance_route_unavailable`) |
+| The header line `X-TokenPak-Compliance: bedrock` in a request | The proxy refuses this request in the same way |
+| The variable, for `tokenpak claude` | Claude Code does not start |
+| The variable, only in the shell where you start `claude` | **Nothing sees it: the request goes to the normal provider** |
 
-# Now all claude invocations route to Bedrock automatically
-claude "explain this function" < src/main.py
-```
-
-**Per-request opt-in (some sessions via Bedrock, others direct):**
-
-```bash
-# Set header for a single call — overrides TOKENPAK_COMPLIANCE_PROVIDER
-ANTHROPIC_CUSTOM_HEADERS='{"X-TokenPak-Compliance": "bedrock"}' \
- claude "sensitive query here"
-```
-
-**What happens under the hood:**
-
-1. tokenpak reads `TOKENPAK_COMPLIANCE_PROVIDER=bedrock` (or `X-TokenPak-Compliance: bedrock` header).
-2. Request body is translated: `model` field removed (moved to URL), `anthropic_version: bedrock-2023-05-31` added.
-3. Model ID is translated: `claude-3-5-sonnet-20241022` → `anthropic.claude-3-5-sonnet-20241022-v2:0`.
-4. Request is signed with AWS SigV4 using your env credentials — no boto3 required.
-5. Bedrock responds; tokenpak restores the original model ID and forwards as a standard Anthropic response.
-6. Streaming: Bedrock's camelCase event names (`messageStart`, `contentBlockDelta`) are translated to Anthropic snake_case (`message_start`, `content_block_delta`) mid-stream.
-
-**Supported models:**
-
-| Claude Code model alias | Bedrock model ID |
-|-------------------------|-----------------|
-| `claude-3-5-sonnet-20241022` | `anthropic.claude-3-5-sonnet-20241022-v2:0` |
-| `claude-3-5-haiku-20241022` | `anthropic.claude-3-5-haiku-20241022-v1:0` |
-| `claude-3-opus-20240229` | `anthropic.claude-3-opus-20240229-v1:0` |
-| `claude-sonnet-4-5` | `anthropic.claude-sonnet-4-5-20251101-v1:0` |
-| `claude-sonnet-4-6` | `anthropic.claude-sonnet-4-6-20260101-v1:0` |
-
-Unknown model IDs pass through unchanged (forward-compatible).
-
-**Troubleshooting:**
-
-| Problem | Fix |
-|---------|-----|
-| `403 Forbidden` from Bedrock | AWS credentials missing or invalid; check `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` |
-| `ValidationException: The model is not supported` | Model not enabled in your Bedrock account; enable it in the AWS console under Bedrock → Model access |
-| Wrong region | Set `AWS_DEFAULT_REGION` to the region where your Bedrock quota is provisioned |
-| Streaming stops mid-response | Your Bedrock endpoint may emit binary EventStream; tokenpak handles this automatically but verify `Content-Type: application/vnd.amazon.eventstream` is not being stripped by a network proxy |
+To use Claude Code with Bedrock, connect it directly with
+`CLAUDE_CODE_USE_BEDROCK=1` and your AWS credentials. These requests do not go
+through TokenPak.
 
 ---
 
