@@ -19,7 +19,7 @@ The proxy sits between your LLM client and your provider. It reads:
 - Your prompts or message content
 - Your API keys (they're in the `Authorization` header and are forwarded as-is)
 - LLM responses
-- File contents during vault indexing (only metadata and extracted symbols)
+- File contents. The [vault index](cache.md#vault-registry-semantic-index-cache) is separate: it holds text of the files that you index, on your computer
 
 ### What leaves your machine
 

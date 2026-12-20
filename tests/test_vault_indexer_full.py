@@ -66,7 +66,6 @@ def test_indexer_supports_full_extension_set(tmp_path: Path):
         "main.go": "package main\nfunc Run() bool { return true }\n",
         "app.rb": "VALUE = 1\ndef run\n  VALUE\nend\n",
         "settings.toml": "[app]\nname = 'tokenpak'\n",
-        ".env": "API_KEY=secret\n",
         "service.cfg": "mode=dev\n",
         "service.ini": "[app]\nmode=dev\n",
         "schema.sql": "CREATE TABLE users(id INTEGER PRIMARY KEY);\n",
@@ -77,7 +76,8 @@ def test_indexer_supports_full_extension_set(tmp_path: Path):
     for rel, content in files.items():
         (tmp_path / rel).write_text(content, encoding="utf-8")
 
-    # Binary or unsupported files should not be indexed.
+    # Binary or unsupported files and files with secrets should not be indexed.
+    (tmp_path / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
     (tmp_path / "image.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00")
     (tmp_path / "doc.pdf").write_bytes(b"%PDF-1.7\n")
     (tmp_path / "store.db").write_bytes(b"SQLite format 3\x00")
@@ -86,13 +86,14 @@ def test_indexer_supports_full_extension_set(tmp_path: Path):
     result = indexer.index_directory(str(tmp_path))
 
     assert result["files_indexed"] == len(files)
-    assert result["files_skipped"] >= 2
+    assert result["files_skipped"] == 1  # The PDF. The walk does not give the others.
     assert len(indexer.blocks.all()) == len(files)
 
     indexed_paths = {Path(record.path).name for record in indexer.blocks.all()}
     assert "image.png" not in indexed_paths
     assert "doc.pdf" not in indexed_paths
     assert "store.db" not in indexed_paths
+    assert ".env" not in indexed_paths
 
 
 @pytest.mark.quick

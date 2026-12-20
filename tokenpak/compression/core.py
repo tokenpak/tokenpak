@@ -8,7 +8,6 @@ Compatible with proxy.py VaultIndex reader.
 
 from __future__ import annotations
 
-import fnmatch
 import hashlib
 import json
 import os
@@ -18,6 +17,7 @@ from pathlib import Path
 from typing import Callable, Optional, cast
 
 from tokenpak.vault._atomic import _atomic_write, _read_published_text
+from tokenpak.vault.walker import _IndexFilter, _remove_block_files, _vault_files
 
 # ---------------------------------------------------------------------------
 # File classification
@@ -55,7 +55,6 @@ _CONFIG_EXTS = {
     ".cfg",
     ".ini",
     ".xml",
-    ".env",
 }
 _TEXT_EXTS = {
     ".md",
@@ -67,24 +66,6 @@ _TEXT_EXTS = {
     ".org",
 }
 _LEGAL_NAMES = {"license", "copying", "licence", "notice", "patents"}
-
-# Dirs to always skip
-_SKIP_DIRS = {
-    "node_modules",
-    ".git",
-    "__pycache__",
-    ".venv",
-    "venv",
-    ".tox",
-    ".mypy_cache",
-    ".pytest_cache",
-    "dist",
-    "build",
-    ".next",
-    ".nuxt",
-    "target",
-    ".cargo",
-}
 
 # Path patterns that indicate protected/sensitive content. Numbered
 # top-level vault sections (``NN_<name>/``) are kept verbatim so the index
@@ -133,34 +114,6 @@ def _make_block_id(rel_path: str) -> str:
     return rel_path.lower().replace("/", ".").replace("\\", ".")
 
 
-def _load_ignore_patterns(vault_dir: Path) -> list[str]:
-    """Load .tokenpakignore patterns."""
-    ignore_file = vault_dir / ".tokenpakignore"
-    patterns = []
-    if ignore_file.exists():
-        for line in ignore_file.read_text(errors="replace").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#"):
-                patterns.append(line)
-    return patterns
-
-
-def _is_ignored(rel_path: str, patterns: list[str]) -> bool:
-    """Check if a relative path matches any ignore pattern."""
-    for pat in patterns:
-        # Match against full path or just filename
-        if fnmatch.fnmatch(rel_path, pat):
-            return True
-        if fnmatch.fnmatch(Path(rel_path).name, pat):
-            return True
-        # Check if any path component matches
-        parts = rel_path.replace("\\", "/").split("/")
-        for part in parts:
-            if fnmatch.fnmatch(part, pat):
-                return True
-    return False
-
-
 def _estimate_tokens(text: str) -> int:
     """Rough token estimate: ~4 chars per token."""
     return max(1, len(text) // 4)
@@ -205,8 +158,6 @@ def index_directory(
     blocks_dir = tokenpak_dir / "blocks"
     blocks_dir.mkdir(parents=True, exist_ok=True)
 
-    ignore_patterns = _load_ignore_patterns(vault)
-
     stats = {"scanned": 0, "indexed": 0, "updated": 0, "skipped": 0, "errors": 0}
     new_blocks: dict[str, _BlockMetadata] = {}
 
@@ -220,15 +171,9 @@ def index_directory(
         except Exception:
             pass
 
+    allowed = _IndexFilter(vault)
     for dirpath, dirnames, filenames in os.walk(vault):
-        # Prune skip dirs
-        dirnames[:] = [
-            d
-            for d in dirnames
-            if d not in _SKIP_DIRS and not (d.startswith(".") and d != ".tokenpakignore")
-        ]
-        # Skip .tokenpak itself
-        dirnames[:] = [d for d in dirnames if d != ".tokenpak"]
+        dirnames[:] = [d for d in dirnames if allowed.folder(os.path.join(dirpath, d))]
 
         for filename in filenames:
             filepath = Path(dirpath) / filename
@@ -240,7 +185,7 @@ def index_directory(
             stats["scanned"] += 1
 
             # Check ignored
-            if _is_ignored(rel_path, ignore_patterns):
+            if not allowed.file(str(filepath)):
                 stats["skipped"] += 1
                 continue
 
@@ -314,15 +259,6 @@ def index_directory(
             if on_progress:
                 on_progress(rel_path)
 
-    # Prune blocks for files that no longer exist
-    for bid in list(new_blocks.keys()):
-        src = vault / cast(str, new_blocks[bid]["source_path"])
-        if not src.exists():
-            del new_blocks[bid]
-            block_file = blocks_dir / f"{bid}.txt"
-            if block_file.exists():
-                block_file.unlink()
-
     # Write index.json
     index_data = {
         "version": "1.0",
@@ -335,6 +271,7 @@ def index_directory(
     }
     # Atomic publish: concurrent readers must never observe a torn index.json.
     _atomic_write(index_file, json.dumps(index_data, indent=2))
+    _remove_block_files(blocks_dir, _vault_files(old_blocks).keys() - new_blocks.keys(), new_blocks)
 
     if verbose:
         print(f"\n✅ Index written: {index_file}")
