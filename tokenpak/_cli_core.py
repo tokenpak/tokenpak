@@ -413,6 +413,7 @@ _COMMAND_GROUPS = {
         ("benchmark", "Run benchmarks"),
         ("calibrate", "Calibrate workers"),
         ("doctor", "Run diagnostics"),
+        ("cleanup", "Free disk space: old launch folders, databases (shows first)"),
         ("diagnose", "Full health check"),
         ("dashboard", "Live dashboard"),
         ("reroute", "Continue-vs-cold-start session rerouting & Handoff Paks"),
@@ -2307,7 +2308,7 @@ def cmd_serve(args: CommandArgs) -> int | None:
         from tokenpak.proxy.server import start_proxy
 
         start_proxy(
-            host="127.0.0.1",
+            host=os.environ.get("TOKENPAK_BIND_ADDRESS") or "127.0.0.1",
             port=args.port,
             blocking=True,
             shutdown_timeout=shutdown_timeout,
@@ -4842,6 +4843,7 @@ def build_parser() -> argparse.ArgumentParser:
     _build_version_parser(sub)
     _build_update_parser(sub)
     _build_uninstall_parser(sub)
+    _build_cleanup_parser(sub)
     _build_config_mgmt_parser(sub)
     _build_fleet_parser(sub)
     _build_compress_parser(sub)
@@ -5504,6 +5506,13 @@ def cmd_savings(args: CommandArgs) -> None:
             payload["verification"] = verification
         print(fmt.raw(payload))
         return
+
+    if not report.available and (ledger := _paths.monitor_db("read")):
+        print(
+            f"Cannot read the request ledger, or another program locks it: {ledger}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     # Check for empty database: no successful request, whatever the cost
     if not report.observations:
@@ -6982,6 +6991,18 @@ def cmd_uninstall(args: CommandArgs) -> int:
     )
 
 
+def cmd_cleanup(args: CommandArgs) -> int:
+    """Show what can go from the TokenPak home, or remove it (``--apply``)."""
+    from .cli.commands.cleanup import run_cleanup
+
+    return run_cleanup(
+        apply=getattr(args, "apply", False),
+        yes=getattr(args, "yes", False),
+        older_than=getattr(args, "older_than", None),
+        output_json=getattr(args, "json", False),
+    )
+
+
 def cmd_config_sync(args: CommandArgs) -> None:
     """Pull latest config from canonical source (git/vault)."""
     import subprocess as _sp
@@ -7336,6 +7357,30 @@ def _build_uninstall_parser(sub: Subparsers) -> None:
         help="Emit a machine-readable receipt",
     )
     p.set_defaults(func=cmd_uninstall)
+
+
+def _build_cleanup_parser(sub: Subparsers) -> None:
+    p = sub.add_parser(
+        "cleanup",
+        help="Free disk space: old launch folders, expired handoffs, databases",
+        description=(
+            "Shows what can go from the TokenPak home. Nothing changes without --apply. "
+            "What a running program uses, or what TokenPak cannot check, stays."
+        ),
+    )
+    p.add_argument("--apply", action="store_true", help="Do it, after a question")
+    p.add_argument("--yes", action="store_true", help="Answer the question of --apply with yes")
+    p.add_argument(
+        "--older-than",
+        dest="older_than",
+        metavar="DAYS",
+        help=(
+            "Also delete requests from the ledger that are older, for example 90d, with the "
+            "notes about them. What a budget or a spend limit still counts stays"
+        ),
+    )
+    p.add_argument("--json", action="store_true", help="Emit a machine-readable receipt")
+    p.set_defaults(func=cmd_cleanup)
 
 
 def _build_config_mgmt_parser(sub: Subparsers) -> None:
@@ -11268,11 +11313,13 @@ def _build_compress_parser(sub: Subparsers) -> argparse.ArgumentParser:
     """Build the compress command parser."""
     p_compress = sub.add_parser(
         "compress",
-        help="Compress text/JSON/code content",
+        help="Make JSON smaller without loss, or shorten text with --lossy",
         description=(
-            "Compress a piece of text, JSON, or code using TokenPak's compression.\n"
+            "Make JSON smaller without loss. Text, code and all other content stay as they are.\n"
             "Shows estimated token savings. Use --raw to pipe just the UTF-8 result.\n"
-            "JSON requests retain all fields. Simple message arrays can lose exact duplicates.\n\n"
+            "--lossy shortens other content: it removes lines and says how many. Of exact copies\n"
+            "in a plain array of messages, only the last one stays. Other JSON, and text that\n"
+            "starts like JSON (with [ or {), never loses anything.\n\n"
             "The default HTTP proxy does not invoke this body-compaction path.\n"
             "Use this command explicitly to compress arbitrary content.\n\n"
             "Example:\n"
@@ -11283,6 +11330,15 @@ def _build_compress_parser(sub: Subparsers) -> argparse.ArgumentParser:
     p_compress.add_argument("--file", "-f", help="Input file path (reads from stdin if omitted)")
     p_compress.add_argument(
         "--verbose", "-v", action="store_true", help="Preview compressed content"
+    )
+    p_compress.add_argument(
+        "--lossy", action="store_true", help="Shorten content that is not JSON. Lines get lost"
+    )
+    p_compress.add_argument(
+        "--target-tokens",
+        type=int,
+        metavar="N",
+        help="With --lossy: also cut the result at about N tokens",
     )
     output = p_compress.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="Output as machine-readable JSON")

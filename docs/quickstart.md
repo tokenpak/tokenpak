@@ -76,8 +76,8 @@ boundary between the two.
 
 For trust review, start with
 [security architecture](./guides/enterprise/security-architecture.md) and
-[compliance mapping](./guides/enterprise/compliance-mapping.md). Those docs map
-deployment controls and report surfaces; they do not change the beta support
+[compliance](./guides/enterprise/compliance-mapping.md). Those docs name the
+controls and their limits; they do not change the beta support
 model or imply hosted processing by the OSS package.
 
 ---
@@ -298,7 +298,7 @@ If the health check fails, restart with `tokenpak restart`.
 
 - **Check your savings:** `tokenpak cost --week`
 - **Audit a prompt file:** `tokenpak optimize --file my-prompt.md` (reports whitespace bloat, repeated phrases, verbose phrasings with concrete replacements)
-- **Compress a sample:** `echo "long text here" | tokenpak compress` (works offline, no proxy required)
+- **Compress a sample:** `tokenpak compress --file request.json` (works offline, no proxy required; `--lossy` shortens text that is not JSON)
 - **License info:** `tokenpak license` (OSS Free by default) / `tokenpak plan` (list tiers)
 - **Tune compression:** See [compression.md](./compression.md) for aggressiveness settings
 - **Index your vault:** `tokenpak index ~/your-docs` for semantic search at zero token cost

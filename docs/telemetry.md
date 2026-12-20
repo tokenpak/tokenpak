@@ -14,12 +14,14 @@ The proxy sits between your LLM client and your provider. It reads:
 - **Sizes**: raw token count, compressed token count, cost estimate
 - **Routing**: which provider was used, whether failover occurred
 
-### What TokenPak does NOT read or store
+### What the telemetry does not store
 
 - Your prompts or message content
 - Your API keys (they're in the `Authorization` header and are forwarded as-is)
 - LLM responses
-- File contents. The [vault index](cache.md#vault-registry-semantic-index-cache) is separate: it holds text of the files that you index, on your computer
+- File contents
+
+Other functions store text on your computer: requests that Spend Guard held, the start of requests that failed, the companion's journal and summaries, and the [vault index](cache.md#vault-registry-semantic-index-cache). [This list](guides/enterprise/compliance-mapping.md#what-tokenpak-stores) has the files.
 
 ### What leaves your machine
 
@@ -27,7 +29,7 @@ The proxy sits between your LLM client and your provider. It reads:
 
 In the default configuration, TokenPak makes these outbound connections:
 1. Your LLM request, forwarded to your provider (Anthropic, OpenAI, Google)
-2. License validation — sends your license key hash, not usage data
+2. `tokenpak update` asks the Python package index (`pypi.org`) for the latest version. A check once per day runs only if you allowed it
 
 ### Optional anonymous metrics
 
@@ -48,7 +50,9 @@ What anonymous metrics include:
 - **Consumption mode** — the auto-detected invocation mode (one of `cli`, `tui`, `tmux`, `sdk`, `ide`, `cron`).
  Detected from environment variables at runtime; no user-identifying information.
 
-What they never include: prompts, responses, file names, API keys, user identifiers.
+- **Installation ID** — a random value that stays the same for this installation.
+
+What they never include: prompts, responses, file names, API keys, names or accounts.
 
 To opt out (default): don't set `TOKENPAK_METRICS_ENABLED`, or set it to `0`.
 
@@ -172,8 +176,7 @@ Cost:
 ### Export
 
 ```bash
-tokenpak metrics export --format csv --out report.csv
-tokenpak metrics export --format json --out report.json
+tokenpak last --limit 100 --json > report.json
 ```
 
 ### Dashboard
@@ -206,22 +209,22 @@ Disable by setting `TOKENPAK_STATS_FOOTER=0` or removing it from config.
 
 ## Data Retention
 
-Telemetry accumulates indefinitely by default. Prune old records:
+The request ledger (`monitor.db` in the TokenPak home) keeps a row for each
+request. TokenPak deletes none by itself. `tokenpak cleanup` deletes the old ones:
 
 ```bash
-# Delete events older than 30 days
-tokenpak maintenance prune --days 30
-
-# Delete all telemetry (keeps config and vault index)
-tokenpak maintenance purge --telemetry
+tokenpak cleanup --older-than 90d            # show what can go, change nothing
+tokenpak stop                                # the proxy must not use the ledger
+tokenpak cleanup --older-than 90d --apply    # delete, after a question
 ```
 
-You can automate pruning with a cron job or systemd timer:
-
-```bash
-# crontab -e
-0 3 * * 0 tokenpak maintenance prune --days 90
-```
+Do not start TokenPak or one of its clients until the command has ended. Reports then
+no longer show the deleted days. The requests of this month always stay, because the
+monthly budget counts them, and so do the requests in the time window of your spend
+limits. If you still have an old home (`~/.tokenpak`), a later `tokenpak home migrate
+--apply` brings its requests back. Without `--older-than`, no request is
+deleted: `cleanup` then removes only old launch folders and free space in the
+databases, and marks old handoffs as expired.
 
 ---
 

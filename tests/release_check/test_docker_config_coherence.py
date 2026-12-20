@@ -193,9 +193,9 @@ def test_docker_config_path_is_coherent():
     config_mounts = [
         mount for command in config_mount_commands for mount in _config_related_mounts(command)
     ]
-    assert len(config_mount_commands) == 3
-    assert len(config_mounts) == 3
-    assert config_mounts.count(GUIDE_FILE_CONFIG_MOUNT) == 2
+    assert len(config_mount_commands) == 2
+    assert len(config_mounts) == 2
+    assert config_mounts.count(GUIDE_FILE_CONFIG_MOUNT) == 1
     assert config_mounts.count(GUIDE_DIRECTORY_CONFIG_MOUNT) == 1
     assert all(_has_config_mount(command) for command in config_mount_commands)
     assert all(_has_exact_config_binding(command) for command in config_mount_commands)

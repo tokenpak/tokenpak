@@ -11,7 +11,11 @@ every remote request.
 
 - A second machine (e.g. another developer laptop, a CI runner, a phone) needs
   to hit your local proxy.
-- You are running TokenPak behind a reverse proxy on a non-loopback interface.
+- You are running TokenPak behind a reverse proxy on another computer or in another
+  container. **A reverse proxy on the same computer is different:** its requests come from
+  ``127.0.0.1``, so TokenPak does not check the token, for no client. The reverse proxy must
+  then check the clients itself
+  ([example for nginx](../guides/enterprise/deployment.md#2-put-tls-in-front-of-it)).
 - You are pre-staging for future multi-user RBAC work — the same env var
   is the v1 entry point.
 
@@ -51,6 +55,12 @@ request:
    client to the proxy.
 2. ``x-api-key: <provider-key>`` — the upstream provider's own API key (or
    server-side credential injection via the creds router).
+
+A client that sends its provider key in ``Authorization`` cannot do this, because a request
+has only one such header. These are the OpenAI clients, and Claude clients that use a sign-in
+and no API key. If TokenPak runs without a container, let them use an SSH tunnel, or a reverse
+proxy on the computer of TokenPak that checks another header
+([example for nginx](../guides/enterprise/deployment.md#2-put-tls-in-front-of-it)).
 
 If clients use a DNS name, set ``TOKENPAK_ALLOWED_HOSTS`` to that name on the
 proxy. Otherwise it answers HTTP 403 ``host_not_allowed``.
@@ -102,6 +112,36 @@ curl https://your-proxy-host:8766/v1/chat/completions \
   TEXT DEFAULT ''``), so existing databases upgrade in place — pre-A6 rows
   have an empty ``user_id``.
 - **Timing-safe comparison** — ``hmac.compare_digest`` is used, not ``==``.
+
+## Token of the web dashboard
+
+`TOKENPAK_DASHBOARD_AUTH=1` (or `dashboard.require_token: true` in the configuration
+file, then restart the proxy) makes the dashboard at `/dashboard` ask for a token.
+`tokenpak dashboard --show-token` shows it, and `tokenpak dashboard --new-token` makes a
+new one. The old one is invalid at once.
+
+- Everybody can open the page, because a browser cannot send a header for an address
+  that you type. The page has no data. It asks for the token, keeps it until you close
+  the tab, and sends it in the header `X-TokenPak-Dashboard-Token` with each request.
+- `http://127.0.0.1:8766/dashboard#token=<token>` gives the token to the page directly.
+  A browser does not send the part after `#`, and the page removes it from the address.
+  But the browser keeps the whole address in its history. On a computer that others use,
+  type the token into the field, or make a new token after that.
+- A token in the query (`?token=`) of a request for data is refused with HTTP 401,
+  because such addresses are stored in histories and log files.
+- The proxy does not forward the header and does not log it.
+
+The token is for browsers. A program on this computer that is not a browser, such as
+`tokenpak status` or `curl`, reads the data without it. A request with a header such as
+`X-Forwarded-For` or `Via` needs the token, because its client can be on another
+computer. So a reverse proxy in front of TokenPak must send one of them. To keep other
+computers out, use `TOKENPAK_PROXY_AUTH_TOKEN`.
+
+The routes below `/tpk/v1/` and `/pak/v1/` need the token in the same way, or their own
+key if you set `TOKENPAK_PROXY_KEY`. They do not answer the question that a browser asks
+before it sends a header to another address. So a web page from
+`TOKENPAK_PROXY_CORS_ORIGINS` cannot use them while this setting is on. `/health` and `/ready` stay open. They have the
+version, the state of the providers, and the counts of requests and errors.
 
 ## Other TokenPak servers
 

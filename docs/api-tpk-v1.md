@@ -12,6 +12,10 @@ the endpoints the companion MCP server calls — and that external tooling
 - **Optional key auth.** If `TOKENPAK_PROXY_KEY` is set in the proxy's
  environment, all `/tpk/v1/*` requests must include the header
  `X-TPK-Key: <same-value>`.
+- **The token of the web dashboard.** With `TOKENPAK_DASHBOARD_AUTH=1` and without
+ `TOKENPAK_PROXY_KEY`, a browser or a forwarded request must include the header
+ `X-TokenPak-Dashboard-Token` (otherwise `401`). See
+ [proxy-auth.md](configuration/proxy-auth.md#token-of-the-web-dashboard).
 - **Guard snapshots require this key.** The session guard snapshot route
  rejects access when the key is unconfigured, including loopback requests.
 - **Loopback-only proxy.** Setting `TOKENPAK_PROXY_AUTH_REQUIRE_LOCALHOST=1`

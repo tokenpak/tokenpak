@@ -72,8 +72,7 @@ def launch(args: list[str], parent: Path, *, receipt_out=None, run_id=None) -> i
         subprocess.call([*base, "attach-session", "-t", "companion"])
         if result_path.exists():
             code = int(result_path.read_text())
-            result_path.unlink()
-            directory.rmdir()
+            shutil.rmtree(directory, ignore_errors=True)
             return code
         # A user-requested detach preserves the managed child and its normal lease.
         print(f"tokenpak: panel detached; resume with tmux -L {socket} attach", file=sys.stderr)
@@ -86,8 +85,7 @@ def launch(args: list[str], parent: Path, *, receipt_out=None, run_id=None) -> i
                 file=sys.stderr,
             )
         else:
-            with contextlib.suppress(OSError):
-                directory.rmdir()
+            shutil.rmtree(directory, ignore_errors=True)
         return 1
 
 

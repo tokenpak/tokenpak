@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, TypedDict
 from urllib.parse import parse_qs, urlparse
 
+from tokenpak.proxy._dashboard_access import refusal as _dashboard_refusal
 from tokenpak.proxy._usage_ingest import _read_usage, _save_usage
 
 if TYPE_CHECKING:
@@ -117,6 +118,11 @@ class ProxyRoutesMixin:
                     {"error": "Unauthorized — missing or invalid X-TokenPak-Key header"}
                 ).encode()
             )
+            return
+        refused = _dashboard_refusal(self.path, self.headers)
+        if refused is not None:
+            error = {"type": refused.code, "message": refused.message}
+            self._send_json({"error": error}, status=refused.status)
             return
 
         if self.path == "/" or self.path == "":
@@ -650,7 +656,6 @@ class ProxyRoutesMixin:
     def _serve_dashboard(self) -> None:
         """Serve static dashboard files (HTML/CSS/JS)."""
         from tokenpak.dashboard import CCI09_DASHBOARD_MODES
-        from tokenpak.proxy.config import DASHBOARD_AUTH_ENABLED
 
         parsed = urlparse(self.path)
         mode = parse_qs(parsed.query).get("mode", [None])[0]
@@ -661,25 +666,6 @@ class ProxyRoutesMixin:
             )
             return
 
-        if DASHBOARD_AUTH_ENABLED:
-            params = parse_qs(parsed.query)
-            provided = params.get("token", [None])[0]
-            from tokenpak.telemetry.token_manager import load_or_create_token
-
-            expected = load_or_create_token()
-            if not provided or provided != expected:
-                self._send_json(
-                    {
-                        "error": {
-                            "type": "unauthorized",
-                            "message": "Dashboard token required. Append ?token=<your-token> to the URL.",
-                        }
-                    },
-                    status=401,
-                )
-                return
-            self.path = parsed.path
-
         dashboard_dir = Path(__file__).parents[1] / "dashboard"
 
         dashboard_request_path = parsed.path
@@ -689,7 +675,7 @@ class ProxyRoutesMixin:
         else:
             rel_path = dashboard_request_path[len("/dashboard/") :]
             file_path = (dashboard_dir / rel_path).resolve()
-            if not str(file_path).startswith(str(dashboard_dir.resolve())):
+            if not file_path.is_relative_to(dashboard_dir.resolve()):
                 self._send_json(
                     {"error": {"type": "forbidden", "message": "Access denied"}}, status=403
                 )

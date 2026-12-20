@@ -147,7 +147,7 @@ except ImportError:
 def _coerce(value: str, converter: Optional[Callable[[str], _ConfigValue]]) -> _ConfigValue:
     """Convert a raw string setting to its declared type."""
     if converter is bool:
-        return cast(_ConfigValue, value.lower() in ("1", "true", "yes", "on"))
+        return cast(_ConfigValue, value.strip().lower() in ("1", "true", "yes", "on"))
     return converter(value) if converter else cast(_ConfigValue, value)
 
 
@@ -439,7 +439,7 @@ def profile_settings() -> dict[str, object]:
         if not value:
             continue
         if key.startswith("features."):
-            found[key] = value.lower() in ("1", "true", "yes", "on")
+            found[key] = value.strip().lower() in ("1", "true", "yes", "on")
         else:
             found[key] = int(value) if value.isdecimal() else value
     return found

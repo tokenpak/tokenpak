@@ -1,0 +1,509 @@
+# SPDX-License-Identifier: Apache-2.0
+"""What ``tokenpak cleanup`` can remove from the TokenPak home, and how.
+
+Looking changes nothing. It reads sizes from the files and opens a database only
+in a way that cannot write. A change needs proof that nobody uses the target:
+
+- A launch folder goes if the process of its lease has ended. A folder without a
+  lease (made by an older TokenPak) goes if nothing in it changed for 14 days, and
+  one from another computer after 90 days. No running program may name the folder in
+  its command line, and no client of the ended process may still run.
+- A database becomes smaller only while this process is the only one that has it
+  open. SQLite itself moves the rows of the ``-wal`` file into the database. These
+  files are never deleted here, because they can hold the newest rows.
+- Rows are deleted only from the request ledger, and only with a limit of age that
+  the user gives. The rows that a budget or a spend limit still counts stay.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import stat
+import subprocess
+import tempfile
+import time
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Callable, Iterator, Optional
+
+from tokenpak import _paths
+from tokenpak.core.runtime import _launch_lease
+from tokenpak.core.runtime._storage_safety import delete, is_link
+from tokenpak.platform import process
+
+RECLAIMABLE = "reclaimable"
+RETAINED = "retained"
+BUSY = "busy"
+UNVERIFIABLE = "unverifiable"
+
+FOLDER = "launch_folder"
+DATABASE = "database"
+ROWS = "ledger_rows"
+
+#: What a change came to.
+DONE = "done"
+FAILED = "failed"
+SKIPPED = "skipped"
+
+KEEP_DAYS = 14
+#: The programs of another computer are not visible here, so its folders stay longer.
+KEEP_DAYS_ELSEWHERE = 90
+#: A launch folder has the name that ``tempfile.mkdtemp`` gives it.
+_FOLDER_NAME = re.compile(r"(?:launch|session)-[a-z0-9_]{8}")
+#: A client and its helpers get the place of their folder in this variable.
+_SESSION_DIR_ENV = "TOKENPAK_COMPANION_SESSION_DIR"
+_NOT_VISIBLE = "the running programs are not visible"
+_ELSEWHERE = "made on another computer or in another container"
+
+_MAGIC = b"SQLite format 3\0"
+_LOCK_WAIT_S = 0.5
+_PROGRAMS_WAIT_S = 20
+#: A rewrite must free this much, and this part of the file.
+_WORTH_BYTES = 1 << 20
+_WORTH_PART = 20
+
+JOURNAL = "journal.db"
+#: A row without a date is never old.
+_DATED = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*"
+#: The tables of the ledger that grow with each request.
+_DELETE_OLD = {
+    "requests": "DELETE FROM requests WHERE timestamp < ? AND timestamp GLOB ?",
+    "mutation_audit": "DELETE FROM mutation_audit WHERE timestamp < ? AND timestamp GLOB ?",
+    "cache_invalidator_events": (
+        "DELETE FROM cache_invalidator_events WHERE timestamp < ? AND timestamp GLOB ?"
+    ),
+}
+
+
+@dataclass
+class Target:
+    """One thing that cleanup looked at."""
+
+    kind: str
+    path: Path
+    state: str
+    reason: str = ""
+    bytes: int = 0
+    count: int = 1
+    outcome: str = ""
+
+
+class Stopped(Exception):
+    """The user said stop before something was deleted."""
+
+
+class InUse(Exception):
+    """Another program uses the target."""
+
+
+# -- launch folders ----------------------------------------------------------
+
+
+def running_programs() -> Optional[str]:
+    """The command lines of all programs in one text. ``None`` if they are not visible.
+
+    On Windows each line also has the number of the process that started the program.
+    It stays the same when that process ends.
+    """
+    if process.is_windows():
+        root = os.environ.get("SystemRoot", r"C:\Windows")
+        command = [
+            rf"{root}\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_Process | "
+            "ForEach-Object { 'parent={0} {1}' -f $_.ParentProcessId, $_.CommandLine }",
+        ]
+    else:
+        found = []
+        for entry in Path("/proc").glob("[0-9]*"):
+            for name in ("cmdline", "environ"):
+                with contextlib.suppress(OSError):  # It has ended, or another user runs it.
+                    found.append((entry / name).read_bytes())
+        if found:
+            return b"\n".join(found).decode("utf-8", "replace")
+        command = ["ps", "-axww", "-o", "command="]
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, errors="replace", timeout=_PROGRAMS_WAIT_S
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # This process is always in the list.
+    return result.stdout if result.returncode == 0 and result.stdout.strip() else None
+
+
+def _measure(folder: Path) -> tuple[int, float]:
+    """The size of *folder* and the time of its newest change. Links are not followed."""
+    size, newest, open_folders = 0, os.lstat(folder).st_mtime, [folder]
+    while open_folders:
+        for path in open_folders.pop().iterdir():
+            info = os.lstat(path)
+            newest = max(newest, info.st_mtime)
+            if stat.S_ISREG(info.st_mode):
+                size += info.st_size
+            elif stat.S_ISDIR(info.st_mode) and not is_link(path):
+                open_folders.append(path)
+    return size, newest
+
+
+def _look_at_folder(folder: Path, programs: Callable[[], Optional[str]]) -> Target:
+    def target(state: str, reason: str = "", size: int = 0) -> Target:
+        return Target(FOLDER, folder, state, reason, size)
+
+    try:
+        if is_link(folder):
+            return target(UNVERIFIABLE, "is a link")
+        size, newest = _measure(folder)
+    except OSError as exc:
+        return target(UNVERIFIABLE, f"is not readable ({exc.strerror or exc})")
+    use, pid = _launch_lease.use(folder)
+    unchanged_days = (time.time() - newest) / 86_400
+    if use == _launch_lease.RUNNING or os.environ.get(_SESSION_DIR_ENV) == str(folder):
+        return target(BUSY, "in use by a running client", size)
+    if use == _launch_lease.ELSEWHERE and unchanged_days < KEEP_DAYS_ELSEWHERE:
+        return target(UNVERIFIABLE, _ELSEWHERE, size)
+    if use == _launch_lease.UNKNOWN and unchanged_days < KEEP_DAYS:
+        return target(RETAINED, f"changed in the last {KEEP_DAYS} days", size)
+    text = programs()
+    if text is None:
+        return target(UNVERIFIABLE, _NOT_VISIBLE, size)
+    if folder.name in text:
+        return target(BUSY, "named by a running program", size)
+    if use == _launch_lease.ENDED and f"parent={pid} " in text:
+        return target(BUSY, "its client still runs", size)
+    return target(RECLAIMABLE, "", size)
+
+
+def launch_folders(programs: Optional[Callable[[], Optional[str]]] = None) -> list[Target]:
+    """Each launch folder of this home. Other files beside them are never a target."""
+    companion = _paths.companion_write_dir()
+    place = _paths.companion_run_dir()
+    try:
+        for folder in (companion, place):
+            if is_link(folder):
+                return [Target(FOLDER, folder, UNVERIFIABLE, "is a link")]
+        names = sorted(path.name for path in place.iterdir() if _FOLDER_NAME.fullmatch(path.name))
+        folders = [place / name for name in names if not (place / name).is_file()]
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        return [Target(FOLDER, place, UNVERIFIABLE, f"is not readable ({exc.strerror or exc})")]
+    programs = programs or functools.lru_cache(maxsize=1)(running_programs)
+    return [_look_at_folder(folder, programs) for folder in folders]
+
+
+def may_have_a_client(folder: Target) -> bool:
+    """Whether a client of this computer can still use *folder*."""
+    return folder.state != RECLAIMABLE and folder.reason != _ELSEWHERE
+
+
+def remove_folder(target: Target, programs: Callable[[], Optional[str]]) -> None:
+    """Delete the folder if it is still free, and note the result in *target*."""
+    now = _look_at_folder(target.path, programs)
+    target.state, target.reason, target.bytes = now.state, now.reason, now.bytes
+    if now.state != RECLAIMABLE:
+        target.outcome = SKIPPED
+        return
+    # Windows does not rename a folder with an open file, so it stays complete.
+    prefix = target.path.name.partition("-")[0]
+    away = target.path.with_name(f"{prefix}-{secrets.token_hex(4)}")
+    place, lease = target.path, None
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            lease = (target.path / _launch_lease.NAME).read_bytes()
+        target.path.rename(away)
+        place = away
+        delete(away)
+        target.outcome = DONE
+    except FileNotFoundError:
+        target.outcome, target.reason, target.bytes = SKIPPED, "another cleanup deleted it", 0
+    except OSError as exc:
+        target.outcome, target.reason, target.path = FAILED, exc.strerror or str(exc), place
+        if lease is not None:  # The next cleanup can then delete the rest.
+            with contextlib.suppress(OSError):
+                (place / _launch_lease.NAME).write_bytes(lease)
+
+
+# -- databases ---------------------------------------------------------------
+
+
+def _pages(path: Path) -> Optional[tuple[int, int]]:
+    """The bytes of all pages and of the free pages, from the first bytes of the file.
+
+    ``None`` if it is no SQLite database. Opening it with SQLite could change it.
+    """
+    with path.open("rb") as stream:
+        head = stream.read(100)
+    if len(head) < 100 or not head.startswith(_MAGIC):
+        return None
+    page = int.from_bytes(head[16:18], "big")
+    page = 65_536 if page == 1 else page
+    return path.stat().st_size, page * int.from_bytes(head[36:40], "big")
+
+
+def _size(path: Path) -> int:
+    """The size of a database with its ``-wal`` file."""
+    size = 0
+    for file in (path, path.with_name(path.name + "-wal")):
+        with contextlib.suppress(FileNotFoundError):
+            size += file.stat().st_size
+    return size
+
+
+def _worth_a_rewrite(total: int, free: int) -> bool:
+    return free >= _WORTH_BYTES and free * _WORTH_PART >= total
+
+
+def _open_to_read(path: Path, options: str = "") -> sqlite3.Connection:
+    where = f"{path.absolute().as_uri()}?mode=ro{options}"
+    return sqlite3.connect(where, uri=True, timeout=_LOCK_WAIT_S)
+
+
+def _read(path: Path, question: Callable[[sqlite3.Connection], int]) -> int:
+    """Ask the database at *path* without a change to its files.
+
+    ``immutable`` does not see the newest rows in a ``-wal`` file. If the last program
+    ended while it moved them, the database alone is not readable. Only then SQLite
+    reads both files, and makes a ``-shm`` file.
+    """
+    try:
+        with closing(_open_to_read(path, "&immutable=1")) as connection:
+            return question(connection)
+    except sqlite3.DatabaseError:
+        if _size(path) == path.stat().st_size:
+            raise
+    with closing(_open_to_read(path)) as connection:
+        return question(connection)
+
+
+def _has_requests(path: Path) -> bool:
+    def question(connection: sqlite3.Connection) -> bool:
+        return "requests" in _aging_tables(connection)
+
+    if _read(path, question):
+        return True
+    if _size(path) == path.stat().st_size:
+        return False
+    with closing(_open_to_read(path)) as connection:  # The table can be only in the ``-wal``.
+        return question(connection)
+
+
+def ledger_file() -> Optional[Path]:
+    """The request ledger. ``_paths.monitor_db`` finds it too, but opens it for writing."""
+    for path in _paths._monitor_db_candidates():
+        with contextlib.suppress(OSError):
+            if not path.is_file() or not _pages(path):
+                continue
+            try:
+                if not _has_requests(path):
+                    continue
+            except sqlite3.Error:
+                pass  # Locked or damaged. The other functions say so.
+            return path
+    return None
+
+
+def database_files() -> list[Path]:
+    """The request ledger, the journal and the store of held requests, if they exist."""
+    guard = os.environ.get("TOKENPAK_SPEND_GUARD_AUDIT_DB", "").strip()
+    files = (
+        ledger_file(),
+        _paths.companion_write_dir() / JOURNAL,
+        Path(guard).expanduser() if guard else _paths.write_home() / "spend_guard.db",
+    )
+    return list(dict.fromkeys(path for path in files if path and path.is_file()))
+
+
+def look_at_database(path: Path, busy: Optional[str]) -> Target:
+    """*busy* is the reason why a program can have it open, or ``None``."""
+    try:
+        if is_link(path):
+            return Target(DATABASE, path, UNVERIFIABLE, "it is a link")
+        pages = _pages(path)
+        if pages is None:
+            return Target(DATABASE, path, UNVERIFIABLE, "it is no SQLite database")
+        total, free = pages
+        wal = _size(path) - total
+    except OSError as exc:
+        return Target(DATABASE, path, UNVERIFIABLE, f"it cannot be read ({exc.strerror or exc})")
+    win = (free if _worth_a_rewrite(total, free) else 0) + (wal if wal >= _WORTH_BYTES else 0)
+    if not win:
+        return Target(DATABASE, path, RETAINED, "it has little free space")
+    if busy:
+        return Target(DATABASE, path, BUSY, busy, win)
+    return Target(DATABASE, path, RECLAIMABLE, "", win)
+
+
+def first_day_to_keep(days: int, counted_s: float = 0, today: Optional[date] = None) -> str:
+    """Rows of *days* days, of this month, and of the last *counted_s* seconds stay."""
+    today = today or date.today()
+    with contextlib.suppress(OverflowError):
+        counted = timedelta(seconds=counted_s, days=1)
+        return min(today - timedelta(days=days), today.replace(day=1), today - counted).isoformat()
+    return date.min.isoformat()
+
+
+def look_at_old_rows(path: Path, first_day: str, busy: Optional[str]) -> Target:
+    """The requests in the ledger from before *first_day*."""
+
+    def target(state: str, reason: str = "", count: int = 0) -> Target:
+        return Target(ROWS, path, state, reason, count=count)
+
+    if busy:
+        return target(BUSY, busy)
+    if is_link(path):
+        return target(UNVERIFIABLE, "it is a link")
+    try:
+        count = _read(path, lambda connection: _count_old_rows(connection, first_day))
+    except (OSError, sqlite3.Error) as exc:
+        return target(UNVERIFIABLE, f"it cannot be read ({exc})")
+    if count < 0:
+        return target(RETAINED, "it has no requests")
+    if not count:
+        return target(RETAINED, f"no request is from before {first_day}")
+    return target(RECLAIMABLE, "", count)
+
+
+def _count_old_rows(connection: sqlite3.Connection, first_day: str) -> int:
+    if "requests" not in _aging_tables(connection):
+        return -1
+    count: int = connection.execute(
+        "SELECT count(*) FROM requests WHERE timestamp < ? AND timestamp GLOB ?",
+        (first_day, _DATED),
+    ).fetchone()[0]
+    return count
+
+
+def _aging_tables(connection: sqlite3.Connection) -> list[str]:
+    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master")}
+    return [name for name in _DELETE_OLD if name in tables]
+
+
+@contextlib.contextmanager
+def _maintenance_lock(path: Path) -> Iterator[sqlite3.Connection]:
+    """The only connection to the database at *path*, up to the end of the block.
+
+    Raise :class:`InUse` if another program has it open. A program that comes later
+    waits for its own time limit and then gets "locked".
+    """
+    where = f"{path.absolute().as_uri()}?mode=rw"
+    connection = sqlite3.connect(where, uri=True, timeout=_LOCK_WAIT_S, isolation_level=None)
+    with closing(connection):
+        connection.execute("PRAGMA locking_mode=EXCLUSIVE")
+        try:
+            connection.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc):
+                raise InUse("another program has it open") from exc
+            raise
+        connection.execute("COMMIT")  # The lock stays until the connection is closed.
+        yield connection
+
+
+def _lacks_room(path: Path, needed: int) -> str:
+    if shutil.disk_usage(path.parent).free >= needed:
+        return ""
+    return f"this needs {needed:,} free bytes on the disk"
+
+
+def _rewrite_needs(path: Path, used: int) -> int:
+    """A rewrite makes a second and a third copy of the data for a short time."""
+    copies = 2
+    with contextlib.suppress(OSError):
+        copies += os.stat(tempfile.gettempdir()).st_dev == os.stat(path).st_dev
+    return copies * used
+
+
+def _check(connection: sqlite3.Connection) -> None:
+    state = connection.execute("PRAGMA quick_check(1)").fetchone()[0]
+    if state != "ok":
+        raise sqlite3.DatabaseError(f"it is damaged ({state})")
+
+
+def _check_without_a_change(path: Path) -> bool:
+    """Look for damage before SQLite moves the rows of the ``-wal`` file.
+
+    Return ``False`` if only a connection that writes can read the database.
+    """
+    with closing(_open_to_read(path)) as connection:
+        try:
+            _check(connection)
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc):
+                raise InUse("another program has it open") from exc
+            return False
+    return True
+
+
+def tidy_database(
+    path: Path, first_day: Optional[str] = None, stopped: Callable[[], bool] = lambda: False
+) -> tuple[int, int, str]:
+    """Make the database smaller.
+
+    Return the number of deleted requests, the freed bytes, and why the file did not
+    become smaller (empty if it did). *first_day* deletes the older rows of the ledger
+    first. Raise :class:`InUse`, :class:`Stopped`, ``sqlite3.Error`` or ``OSError`` if
+    nothing changed. The other rows are safe in each case, also if the computer stops in the
+    middle. If *stopped* says so after the delete, the file keeps its size.
+    """
+    if is_link(path):
+        raise OSError("it is a link")
+    before, deleted, problem = _size(path), 0, ""
+    checked = _check_without_a_change(path)
+    with _maintenance_lock(path) as connection:
+        if not checked:
+            _check(connection)
+        if first_day is not None:
+            problem = _lacks_room(path, before)  # SQLite first notes each change.
+            if problem:
+                raise OSError(problem)
+            deleted = _delete_old_rows(connection, first_day, stopped)
+        elif stopped():
+            raise Stopped
+        page, total, free = (
+            connection.execute(f"PRAGMA {name}").fetchone()[0]
+            for name in ("page_size", "page_count", "freelist_count")
+        )
+        try:
+            if stopped():
+                problem = "stopped"
+            elif _worth_a_rewrite(page * total, page * free):
+                problem = _lacks_room(path, _rewrite_needs(path, page * (total - free)))
+                if not problem:
+                    connection.execute("VACUUM")
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except (OSError, sqlite3.Error) as exc:
+            problem = str(exc)
+    return deleted, max(0, before - _size(path)), problem
+
+
+def _delete_old_rows(
+    connection: sqlite3.Connection, first_day: str, stopped: Callable[[], bool]
+) -> int:
+    """Delete all of them or, after an error or a stop, none."""
+    deleted = 0
+    connection.execute("BEGIN")
+    try:
+        for table in _aging_tables(connection):
+            if stopped():
+                raise Stopped
+            count = connection.execute(_DELETE_OLD[table], (first_day, _DATED)).rowcount
+            deleted += count if table == "requests" else 0
+        if stopped():
+            raise Stopped
+        connection.execute("COMMIT")
+    except BaseException:
+        if connection.in_transaction:  # After some errors SQLite has done this itself.
+            connection.execute("ROLLBACK")
+        raise
+    return deleted

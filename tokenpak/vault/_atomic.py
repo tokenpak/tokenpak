@@ -91,6 +91,7 @@ def _atomic_write(
     content: Union[str, bytes, bytearray],
     *,
     fsync: bool = True,
+    mode: int | None = None,
 ) -> None:
     """Write ``content`` to ``target`` atomically.
 
@@ -106,6 +107,8 @@ def _atomic_write(
         fsync: When True (default), flush + ``os.fsync`` the tmp file before
             the swap. This flushes file data. Directory durability
             depends on the filesystem.
+        mode: The rights of the new file, from its first byte. None means the
+            usual rights.
 
     Raises:
         OSError: Propagated from open/write/fsync/replace. Caller is
@@ -115,16 +118,25 @@ def _atomic_write(
     tmp = target_path.parent / f"{target_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
 
     is_binary = isinstance(content, (bytes, bytearray))
-    mode = "xb" if is_binary else "x"
+    kind = "xb" if is_binary else "x"
     encoding = None if is_binary else "utf-8"
     # The index has the hash of the text as it is. Windows would write other line ends.
     newline = None if is_binary else "\n"
 
     # Open exclusively before the cleanup scope. A pre-existing file
     # belongs to another writer and must survive a name collision.
-    staged = open(tmp, mode, encoding=encoding, newline=newline)
+    rights = 0o666 if mode is None else mode
+    staged = open(
+        tmp,
+        kind,
+        encoding=encoding,
+        newline=newline,
+        opener=lambda name, how: os.open(name, how, rights),
+    )
     try:
         with staged:
+            if mode is not None and hasattr(os, "fchmod"):
+                os.fchmod(staged.fileno(), mode)  # The umask took some rights away.
             staged.write(content)
             staged.flush()
             if fsync:
