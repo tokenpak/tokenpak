@@ -72,8 +72,8 @@ def _key_in_file(key: str) -> str:
         data = read_file(config_read_path())
     except (OSError, ValueError):
         return key
-    for alias in reversed(GUARD_SECTIONS):
-        for spelling in (_nested(flat), flat):
+    for spelling in (_nested(flat), flat):
+        for alias in reversed(GUARD_SECTIONS):
             if _deep_get(data, f"{alias}.{spelling}") is not None:
                 return f"{alias}.{spelling}"
     return key

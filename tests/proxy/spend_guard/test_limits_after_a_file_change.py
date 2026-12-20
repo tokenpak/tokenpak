@@ -92,14 +92,101 @@ def test_the_limit_stays(recording_proxy, home, monkeypatch, named, store, later
         _assert_the_limit_refuses(recording_proxy)
 
 
-def test_a_file_that_is_right_again_works(recording_proxy, home):
+@pytest.mark.parametrize(
+    ("wrong", "right"),
+    [
+        ("nope: 1", ""),
+        ("reservation_ttl_seconds: abc", ""),
+        ("default_context_window_percent: 200", ""),
+        ("hard_stop_context_window_percent: 50", ""),
+        ("rolling_caps_per_fleet_max_tokens_total: -1", ""),
+        ("rolling_caps_window_seconds: abc", ""),
+        (
+            "default_context_window_percent: 99, hard_stop_context_window_percent: 99, "
+            "rolling_caps_per_fleet_max_tokens_total: 1",
+            "hard_stop_context_window_percent: 95, rolling_caps_per_fleet_max_tokens_total: 900000",
+        ),
+    ],
+)
+def test_a_file_that_is_right_again_works(recording_proxy, home, wrong, right):
     path = home / "config.yaml"
     audit = json.dumps(str(home / "guard.db"))
-    right = f"reservations_enabled: true, audit_db_path: {audit}"
-    path.write_text(f"spend_guard: {{{right}, nope: 1}}")
+    always = f"reservations_enabled: true, audit_db_path: {audit}"
+    path.write_text(f"spend_guard: {{{always}, {wrong}}}")
+    config_loader.load_config()
+    first = _ask(recording_proxy).status
+    assert first == 402 or "window_seconds" in wrong  # The guard ignores this one.
+    path.write_text(f"spend_guard: {{{always}, {right}}}")
+    assert _ask(recording_proxy).status == 200
+
+
+@pytest.mark.parametrize("switch", ["enabled", "rolling_caps_enabled"])
+def test_a_removed_switch_does_not_keep_the_guard_off(recording_proxy, home, switch):
+    path = home / "config.yaml"
+    audit = json.dumps(str(home / "guard.db"))
+    limit = f"reservations_enabled: true, audit_db_path: {audit}, {LIMIT}"
+    path.write_text(f"spend_guard: {{{limit}, {switch}: false}}")
+    config_loader.load_config()
+    assert _ask(recording_proxy).status == 200
+    recording_proxy.received.clear()
+    path.write_text(f"spend_guard: {{{limit}}}")
+    _assert_the_limit_refuses(recording_proxy)
+
+
+CAP, MORE = "rolling_caps_per_fleet_max_tokens_total", "900000"
+NESTED = "rolling_caps: {per_fleet: {max_tokens_total: %s}}"
+
+
+@pytest.mark.parametrize("older", [False, True], ids=["one file", "with a config.json"])
+@pytest.mark.parametrize("store", ["true", "false"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"spend_guard: {{{NESTED % 1}}}\ntip_spend_guard: {{{CAP}: {MORE}}}\n",
+        f"spend_guard: {{{CAP}: {MORE}, {NESTED % 1}}}\n",
+        f"spend_guard: {{{NESTED % MORE}}}\ntip_spend_guard: {{{NESTED % 1}}}\n",
+        f"spend_guard: {{{CAP}: {MORE}}}\ntip_spend_guard: {{{CAP}: 1}}\n",
+        *(
+            f"spend_guard: {{{CAP}: 1, {NESTED % wrong}}}\n"
+            for wrong in ("abc", "[]", "true", "''")
+        ),
+    ],
+)
+def test_the_limit_that_wins_in_one_file(recording_proxy, home, text, store, older):
+    """The nested name wins, then ``tip_spend_guard``. What is no number hides no limit."""
+    audit = json.dumps(str(home / "guard.db"))
+    more = f"spend_guard: {{reservations_enabled: {store}, audit_db_path: {audit}, "
+    (home / "config.yaml").write_text(text.replace("spend_guard: {", more, 1))
+    if older:
+        (home / "config.json").write_text('{"spend_guard": {"warn_tokens": 900000}}')
+    config_loader.load_config()
+    _assert_the_limit_refuses(recording_proxy)
+
+
+@pytest.mark.parametrize(
+    ("config", "older"),
+    [
+        (f"spend_guard: {{{CAP}: 1, rolling_caps: {{per_fleet_max_tokens_total: {MORE}}}}}", "{}"),
+        (f"spend_guard: {{{CAP}: 1, rolling_caps_per_fleet: {{max_tokens_total: {MORE}}}}}", "{}"),
+        ("port: 1", '{"spend_guard": [1]}'),
+        ("port: 1", '{"tip_spend_guard": "off"}'),
+        ("spend_guard: {warn_tokens: 5}", '{"spend_guard": {"rolling_caps": {"nope": 1}}}'),
+    ],
+)
+def test_a_wrong_guard_section_refuses(recording_proxy, home, config, older):
+    (home / "config.yaml").write_text(config)
+    (home / "config.json").write_text(older)
     config_loader.load_config()
     assert _ask(recording_proxy).status == 402
-    path.write_text(f"spend_guard: {{{right}}}")
+    assert recording_proxy.received == []
+
+
+@pytest.mark.parametrize("scope", ["per_fleet", "per_agent"])
+@pytest.mark.parametrize("older", ["{}", '{"spend_guard": {"warn_tokens": 900000}}'])
+def test_a_scope_without_a_limit_refuses_nothing(recording_proxy, home, scope, older):
+    (home / "config.yaml").write_text(f"spend_guard:\n  rolling_caps:\n    {scope}:\n")
+    (home / "config.json").write_text(older)
+    config_loader.load_config()
     assert _ask(recording_proxy).status == 200
 
 

@@ -13,6 +13,7 @@ import hmac
 import json
 import math
 import os
+from collections.abc import Iterator
 from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -34,22 +35,36 @@ _ROLLING_FIELDS = (
 )
 
 
-def _raw_config():
+def _limits_from_start() -> Iterator[tuple[str, Any]]:
+    """The rolling limits, their window and their database from the start of the proxy.
+
+    Only values that work: the file can be repaired since then.
+    """
+    from tokenpak.core import config_loader
+
+    start = config_loader.guard_settings(config_loader.load_config())
+    for name in (*_ROLLING_FIELDS[1:], "audit_db_path"):
+        value: Any = start.get(name)
+        if name == "audit_db_path":
+            if isinstance(value, str) and value:
+                yield name, value
+        elif config_loader.is_number(value) and float(value) > 0:
+            yield name, value
+
+
+def _raw_config() -> dict[str, Any]:
     """Read the selected configuration without its cache.
 
-    The guard settings from the start of the proxy stay until the file sets
+    A rolling limit from the start of the proxy stays until the file sets
     another value: an empty file or a removed line switches no limit off.
     """
     from tokenpak.core import config_loader
-    from tokenpak.proxy.spend_guard.policy import _KNOWN_SPEND_GUARD_KEYS
 
     path = config_loader.config_read_path()
     if os.environ.get("TOKENPAK_CONFIG", "").strip() and not path.exists():
         raise FileNotFoundError(f"TOKENPAK_CONFIG names a missing file: {path}")
-    start = config_loader.guard_settings(config_loader.load_config())
-    # Not a wrong name from the start: the file can be repaired since then.
-    start = {name: start[name] for name in start if name in _KNOWN_SPEND_GUARD_KEYS}
-    return config_loader.with_guard_settings(config_loader.read_current(), {"spend_guard": start})
+    start = {"spend_guard": dict(_limits_from_start())}
+    return config_loader.with_guard_settings(config_loader.read_current(), start)
 
 
 def _effective_config() -> SpendGuardConfig:
