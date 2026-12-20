@@ -1003,6 +1003,41 @@ def test_routing_accepts_both_loopback_spellings(profile, monkeypatch, tmp_path,
     assert lifecycle._client_routed(8766) is False
 
 
+@pytest.mark.parametrize(
+    ("address", "routed"),
+    [
+        ("http://localhost:3000", True),
+        ("http://localhost:3000/", True),
+        ("http://localhost:3000/v1", True),
+        (" http://LOCALHOST:3000 ", True),
+        ("http://localhost:30001", False),
+        ("http://127.0.0.1:30001/v1", False),
+        ("http://localhost:13000", False),
+        ("http://localhost:8766/?next=http://localhost:3000", False),
+        ("http://localhost:3000@example.com", False),
+        ("http://localhost:99999", False),
+        ("http://[::1", False),
+        ("http://localhost", False),
+        ("", False),
+        (3000, False),
+        (None, False),
+        (["http://localhost:3000"], False),
+    ],
+)
+def test_routing_compares_the_whole_port(profile, monkeypatch, tmp_path, address, routed):
+    for var in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "ANTHROPIC_API_URL"):
+        monkeypatch.delenv(var, raising=False)
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    env = {"OTHER": "x", "ANTHROPIC_BASE_URL": address}
+    settings.write_text(json.dumps({"env": env}), encoding="utf-8")
+    assert lifecycle._client_routed(3000) is routed
+    settings.unlink()
+    if isinstance(address, str):
+        monkeypatch.setenv("OPENAI_BASE_URL", address)
+        assert lifecycle._client_routed(3000) is routed
+
+
 def test_integration_on_the_saved_port_counts_as_routed(saved, monkeypatch, tmp_path, capsys):
     _refuse_urls(monkeypatch)
     _run_cli(monkeypatch, "integrate", "claude-code", "--apply")

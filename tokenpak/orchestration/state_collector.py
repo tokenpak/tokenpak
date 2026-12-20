@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
 from dataclasses import asdict, dataclass, field
@@ -252,7 +253,7 @@ class StateCollector:
 
         if rc == 0:
             for port in self.WATCHED_PORTS:
-                if f":{port}" in out or f" {port} " in out:
+                if re.search(rf"[: ]{port}(?=\s|$)", out):
                     state.open_ports.append(port)
 
         return state

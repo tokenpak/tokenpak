@@ -20,6 +20,8 @@ from typing import Any, cast
 
 from tokenpak import _paths
 
+from ._ssh_target import ssh_target
+
 __all__: list[str] = []
 
 DEFAULT_LOCAL_PORT = 8766
@@ -79,15 +81,13 @@ def _safe_label(value: str) -> str:
 
 def build_ssh_target(host: str, ssh_user: str | None = None) -> str:
     """Return the OpenSSH target, accepting either ``host`` or ``user@host``."""
-    raw_host = (host or "").strip()
-    if not raw_host:
-        raise DashboardTunnelError("Host is required.")
-    if "@" in raw_host:
-        return raw_host
-    user = (ssh_user or os.environ.get("TOKENPAK_DASHBOARD_SSH_USER") or getpass.getuser()).strip()
-    if not user:
-        return raw_host
-    return f"{user}@{raw_host}"
+    user = ssh_user or os.environ.get("TOKENPAK_DASHBOARD_SSH_USER")
+    if not user and "@" not in (host or ""):
+        user = getpass.getuser()
+    try:
+        return ssh_target(host, user)
+    except ValueError as exc:
+        raise DashboardTunnelError(str(exc)) from exc
 
 
 def state_paths(target: str, local_port: int, remote_port: int) -> TunnelPaths:
@@ -159,6 +159,7 @@ def build_ssh_command(
         "ExitOnForwardFailure=yes",
         "-L",
         f"{local_port}:127.0.0.1:{remote_port}",
+        "--",
         target,
     ]
 
@@ -208,12 +209,17 @@ def _cleanup_record(record: dict[str, Any]) -> None:
 def _run_ssh_control(target: str, control_socket: Path, operation: str) -> bool:
     if not control_socket.exists():
         return False
+    try:
+        target = ssh_target(target)  # It comes from a file.
+    except ValueError:
+        return False
     cmd = [
         os.environ.get("TOKENPAK_SSH_BIN", "ssh"),
         "-S",
         str(control_socket),
         "-O",
         operation,
+        "--",
         target,
     ]
     try:

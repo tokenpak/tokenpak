@@ -8,6 +8,8 @@ import re
 from io import StringIO
 from unittest.mock import patch
 
+import pytest
+
 from tokenpak.cli.commands import doctor
 
 
@@ -25,7 +27,7 @@ class _ClosedSocket:
 def _prepare_doctor(monkeypatch, tmp_path) -> None:
     fake_home = tmp_path / "home"
     tokenpak_home = fake_home / ".tpk"
-    tokenpak_home.mkdir(parents=True)
+    tokenpak_home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("TOKENPAK_HOME", str(tokenpak_home))
     monkeypatch.setattr(doctor, "_route_state", lambda: ("not routed", None))
@@ -195,3 +197,32 @@ def test_proxy_health_hint_names_a_real_command(monkeypatch, tmp_path):
     # A proxy that is not running is started, not restarted.
     assert "tokenpak start" in message, message
     assert "tokenpak proxy " + "restart" not in message
+
+
+@pytest.mark.parametrize(
+    ("variable", "saved", "issue"),
+    [
+        ("9000", None, None),
+        ("9000", 9000, None),
+        (" 9000 ", 9000, None),
+        ("8766", None, None),
+        ("", 9000, None),
+        ("8766", 9000, "TOKENPAK_PORT=8766 is used, not the saved port 9000"),
+        ("9000", 9100, "TOKENPAK_PORT=9000 is used, not the saved port 9100"),
+        ("70000", None, "TOKENPAK_PORT=70000 is not a port from 1 to 65535"),
+        ("nine", 9000, "TOKENPAK_PORT=nine is not a port from 1 to 65535"),
+    ],
+)
+def test_doctor_names_a_port_that_is_not_the_saved_one(
+    monkeypatch, tmp_path, variable, saved, issue
+):
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TOKENPAK_PORT", variable)
+    if saved:
+        home = tmp_path / "home" / ".tpk"
+        home.mkdir(parents=True)
+        (home / "config.yaml").write_text(f"proxy:\n  port: {saved}\n", encoding="utf-8")
+    check = _find_check(_doctor_json(monkeypatch, tmp_path), "env_conflicts")
+    assert check["status"] == ("warn" if issue else "pass")
+    assert (check.get("detail") or None) == issue
