@@ -101,7 +101,8 @@ def _atomic_write(
 
     Args:
         target: Final destination path.
-        content: ``str`` or ``bytes``/``bytearray`` payload.
+        content: ``str`` or ``bytes``/``bytearray`` payload. The line ends of a ``str``
+            stay as they are on each system.
         fsync: When True (default), flush + ``os.fsync`` the tmp file before
             the swap. This flushes file data. Directory durability
             depends on the filesystem.
@@ -116,10 +117,12 @@ def _atomic_write(
     is_binary = isinstance(content, (bytes, bytearray))
     mode = "xb" if is_binary else "x"
     encoding = None if is_binary else "utf-8"
+    # The index has the hash of the text as it is. Windows would write other line ends.
+    newline = None if is_binary else "\n"
 
     # Open exclusively before the cleanup scope. A pre-existing file
     # belongs to another writer and must survive a name collision.
-    staged = open(tmp, mode, encoding=encoding)
+    staged = open(tmp, mode, encoding=encoding, newline=newline)
     try:
         with staged:
             staged.write(content)

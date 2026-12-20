@@ -410,7 +410,7 @@ class VaultIndex:
 
         try:
             data = json.loads(_read_published_text(index_path))
-        except (json.JSONDecodeError, OSError) as e:
+        except (ValueError, OSError) as e:
             print(f"  ⚠️ Vault index load error: {e}")
             return
 

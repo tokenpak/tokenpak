@@ -135,8 +135,8 @@ class BM25Retriever(Retriever):
             return
 
         try:
-            data = json.loads(index_file.read_text())
-        except (json.JSONDecodeError, OSError):
+            data = json.loads(index_file.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
             return
 
         raw_blocks = data.get("blocks", {})
@@ -155,7 +155,7 @@ class BM25Retriever(Retriever):
             if content_file is None or not content_file.exists():
                 continue
             try:
-                content = content_file.read_text(errors="replace")
+                content = content_file.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
             documents.append(
