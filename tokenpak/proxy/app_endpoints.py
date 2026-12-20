@@ -43,11 +43,12 @@ import datetime as _dt
 import json
 import os
 import re
+import sqlite3
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from tokenpak import _json_output, _paths
 from tokenpak.companion.recall import (
@@ -340,7 +341,9 @@ def try_handle_get(handler: Any) -> bool:
 
     # ── /tpk/v1/vault/block/{block_id} ───────────────────────────────────
     if path.startswith("/tpk/v1/vault/block/"):
-        block_id = path[len("/tpk/v1/vault/block/") :]
+        # A block ID is `<path>#<hash>`, so a client must encode it. Nothing decodes it
+        # again, and _contained_block_file checks the decoded one.
+        block_id = unquote(path[len("/tpk/v1/vault/block/") :])
         _handle_vault_block(handler, block_id)
         return True
 
@@ -590,7 +593,7 @@ def _handle_vault_block(handler: Any, block_id: str) -> None:
             return
         try:
             if content_path.exists():
-                content = content_path.read_text(errors="replace")
+                content = content_path.read_text(encoding="utf-8", errors="replace")
         except Exception:
             pass
 
@@ -639,6 +642,23 @@ def _get_journal_store() -> Any:
     from tokenpak.companion.journal.store import JournalStore
 
     return JournalStore(db_path=_companion_dir() / "journal.db")
+
+
+def _read_journal(read: Callable[[Any], list[Any]]) -> list[Any]:
+    """What *read* finds in the journal.
+
+    A GET request makes no database, and it does not wait for a program that writes.
+    """
+    from tokenpak.companion.journal.store import JournalStore
+
+    path = _companion_dir() / "journal.db"
+    store = JournalStore(path, read_only=True)
+    if not path.exists() and not path.parent.is_file():
+        return []
+    try:
+        return read(store)
+    except sqlite3.Error:
+        return read(_get_journal_store())  # It brings the tables of an older version up to date.
 
 
 # ---------------------------------------------------------------------------
@@ -812,8 +832,7 @@ def _handle_journal_sessions(handler: Any, qs: dict[str, list[str]]) -> None:
         limit = 10
     limit = max(1, min(100, limit))
     try:
-        store = _get_journal_store()
-        sessions = store.recent_sessions(limit=limit)
+        sessions = _read_journal(lambda store: store.recent_sessions(limit=limit))
     except Exception as exc:
         _send_error(handler, 500, "journal_unavailable", str(exc))
         return
@@ -845,8 +864,9 @@ def _handle_journal_get(handler: Any, session_id: str, qs: dict[str, list[str]])
         limit = 20
     limit = max(1, min(500, limit))
     try:
-        store = _get_journal_store()
-        entries = store.get_entries(session_id, entry_type=entry_type, limit=limit)
+        entries = _read_journal(
+            lambda store: store.get_entries(session_id, entry_type=entry_type, limit=limit)
+        )
     except Exception as exc:
         _send_error(handler, 500, "journal_unavailable", str(exc))
         return
@@ -1372,8 +1392,6 @@ def _try_handle_pak_get(handler: Any, path: str, parsed: Any) -> bool:
     # vault block IDs — clients MUST percent-encode as ``%23``; the handler
     # decodes via :func:`urllib.parse.unquote` to recover the canonical id.
     if path.startswith("/pak/v1/inspect/"):
-        from urllib.parse import unquote
-
         pak_id = unquote(path[len("/pak/v1/inspect/") :])
         _handle_pak_inspect(handler, pak_id)
         return True

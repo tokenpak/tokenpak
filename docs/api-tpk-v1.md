@@ -151,12 +151,14 @@ BM25 search over the indexed vault. `limit` defaults to 5, capped at 20.
 
 ### `GET /tpk/v1/vault/block/{block_id}`
 
-Full content + metadata of a specific block.
+Full content + metadata of a specific block. A block ID is `<path>#<hash>`, so
+percent-encode all of it, also `/` and `#`:
+`/tpk/v1/vault/block/docs%2Fguides%2Fexample.md%231a2b3c4d`.
 
 ```json
 {
- "block_id": "docs.guides.example.md",
- "path": "docs.guides.example.md",
+ "block_id": "docs/guides/example.md#1a2b3c4d",
+ "path": "docs/guides/example.md",
  "tokens": 312,
  "content": "---\ntitle: ...\n..."
 }
