@@ -124,6 +124,7 @@ def configure_native_settings(
             hooks.setdefault(event, []).append({"hooks": [native_hook("prompt")]})
         if run_dir is not None:
             hooks.setdefault("SessionStart", []).append({"hooks": [native_hook("bind")]})
+            hooks["SessionStart"].append({"matcher": "compact", "hooks": [native_hook("compact")]})
         # Title restoration remains cosmetic; preserve any pre-existing custom title.
         if not any(
             e.get("hooks") for e in hooks.get("SessionStart", []) if e.get("matcher") == "clear"
