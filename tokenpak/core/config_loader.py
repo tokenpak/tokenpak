@@ -163,12 +163,11 @@ def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
             for name, value in section.items():
                 if name != "rolling_caps":
                     add(name, value)
-        blocks = [section.get("rolling_caps") for section in sections]
-        blocks = [block for block in blocks if block and isinstance(block, dict)]
+        blocks = [section["rolling_caps"] for section in sections if "rolling_caps" in section]
         for block in blocks:
-            for name, value in _rolling_caps(cast(ConfigDict, block)):
-                # The guard would use the last block alone. The limits of the first
-                # one stay, but not its switch and its window.
+            for name, value in _rolling_caps(block) if isinstance(block, dict) else ():
+                # The guard would use the last block alone, also an empty one. The
+                # limits of the first one stay, but not its switch and its window.
                 if block is blocks[-1] or name.startswith("rolling_caps_per_"):
                     add(name, value)
     return merged

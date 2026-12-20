@@ -158,6 +158,8 @@ NESTED = "rolling_caps: {per_fleet: {max_tokens_total: %s}}"
         f"spend_guard: {{{NESTED % MORE}}}\ntip_spend_guard: {{{NESTED % 1}}}\n",
         f"spend_guard: {{{CAP}: {MORE}}}\ntip_spend_guard: {{{CAP}: 1}}\n",
         f"spend_guard: {{rolling_caps: {{enabled: false}}}}\ntip_spend_guard: {{{NESTED % 1}}}\n",
+        f"spend_guard: {{{CAP}: 1, rolling_caps: {{enabled: false}}}}\n"
+        "tip_spend_guard: {warn_tokens: 900000, rolling_caps: }\n",
         *(
             f"spend_guard: {{{CAP}: 1, {NESTED % wrong}}}\n"
             for wrong in ("abc", "[]", "true", "''", "1e6", "'1.5'")

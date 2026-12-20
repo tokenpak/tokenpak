@@ -74,8 +74,9 @@ def _key_in_file(key: str) -> str:
         data = read_file(config_read_path())
     except (OSError, ValueError):
         return key
-    present = [alias for alias in reversed(GUARD_SECTIONS) if data.get(alias)]
-    blocks = [alias for alias in present if _deep_get(data, f"{alias}.rolling_caps")]
+    found = {alias: data.get(alias) for alias in reversed(GUARD_SECTIONS)}
+    present = {alias: part for alias, part in found.items() if part and isinstance(part, dict)}
+    blocks = [alias for alias, part in present.items() if "rolling_caps" in part]
     for spelling in (_nested(flat), flat):
         for alias in present:
             if _deep_get(data, f"{alias}.{spelling}") is None:
@@ -85,7 +86,7 @@ def _key_in_file(key: str) -> str:
                 return f"{alias}.{spelling}"
     if name.startswith("rolling_caps.") and blocks:
         return f"{blocks[0]}.{name}"
-    return key if section in present or not present else f"{present[0]}.{name}"
+    return key if section in present or not present else f"{next(iter(present))}.{name}"
 
 
 def known_settings() -> dict[str, object]:
