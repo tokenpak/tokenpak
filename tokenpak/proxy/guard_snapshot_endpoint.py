@@ -52,10 +52,15 @@ def _raw_config():
         )
         if not callable(parser):
             raise ValueError("config parser unavailable")
-        with path.open(encoding="utf-8") as handle:
-            raw = parser(handle) or {}
+        try:
+            with path.open(encoding="utf-8") as handle:
+                raw = parser(handle)
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{path}: {exc}") from None
+        # An empty file too: the proxy can still have limits from before, or
+        # from the file of another home, and this reader must not drop them.
         if not isinstance(raw, dict) or not all(isinstance(k, str) for k in raw):
-            raise ValueError("config must be an object")
+            raise ValueError(f"{path}: config must be an object")
     return raw
 
 

@@ -798,6 +798,7 @@ _REFUSED_BY_THE_GUARD = {
     "no space": "port:19566\n",
     "a list": "- port: 19566\n",
     "a number as key": "1: x\nport: 19566\n",
+    "empty": "# port: 19566\n",
 }
 
 
@@ -816,7 +817,8 @@ def test_start_refuses_settings_with_which_the_guard_refuses_every_request(
     monkeypatch.setattr(lifecycle, "snapshot", lambda *a, **kw: pytest.fail("a start was tried"))
     assert cli._start_proxy(argparse.Namespace(), restart=restart) == EXIT_NOT_CONFIGURED
     told = capsys.readouterr().err
-    assert "Could not validate" in told and str(profile) in told
+    assert "Could not validate" in told
+    assert ("spend_guard.block_tokns" if "block_tokns" in text else str(profile)) in told
 
 
 @pytest.mark.parametrize("name", list(_REFUSED_BY_THE_GUARD))
@@ -838,13 +840,22 @@ def test_start_without_the_guard(profile, monkeypatch, name):
     assert cli._start_proxy(argparse.Namespace(), restart=False) == EXIT_NOT_CONFIGURED
 
 
-@pytest.mark.parametrize("text", ["", "\n", "# port: 1\n"])
-def test_an_empty_file_does_not_stop_a_start(profile, monkeypatch, text):
-    profile.parent.mkdir()
-    profile.write_text(text, encoding="utf-8")
-    seen = _alive(monkeypatch)
-    assert cli._start_proxy(argparse.Namespace(), restart=False) == 0
-    assert seen
+def test_an_empty_file_does_not_hide_the_limits_of_the_older_home(
+    profile, monkeypatch, tmp_path, capsys
+):
+    """The loader goes on to the older home; the guard must not read "no limits" here."""
+    from tokenpak.proxy.guard_snapshot_endpoint import _effective_config
+
+    monkeypatch.delenv("TOKENPAK_HOME")
+    limits = "spend_guard: {reservations_enabled: true, rolling_caps_per_fleet_max_tokens_total: 1}"
+    for name, text in ((".tokenpak", limits), (".tpk", "# empty\n")):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "config.yaml").write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="config must be an object"):
+        _effective_config()
+    monkeypatch.setattr(lifecycle, "snapshot", lambda *a, **kw: pytest.fail("a start was tried"))
+    assert cli._start_proxy(argparse.Namespace(), restart=False) == EXIT_NOT_CONFIGURED
+    assert str(tmp_path / ".tpk" / "config.yaml") in capsys.readouterr().err
 
 
 def test_start_with_a_port_ignores_a_wrong_port_variable(profile, tmp_path):
@@ -857,6 +868,14 @@ def test_start_with_a_port_ignores_a_wrong_port_variable(profile, tmp_path):
     env = {**os.environ, "TOKENPAK_PORT": "abc", "TOKENPAK_HOME": str(tmp_path)}
     ran = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
     assert ran.stdout.split() == ["8766", "8766", "19567"], ran.stderr
+
+
+def test_the_async_proxy_loads_with_a_wrong_port_variable(tmp_path):
+    pytest.importorskip("starlette")
+    code = "import tokenpak.proxy.server_async as a; print(a.PROXY_PORT)"
+    env = {**os.environ, "TOKENPAK_PORT": "abc", "TOKENPAK_HOME": str(tmp_path)}
+    ran = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert ran.stdout.split() == ["8766"], ran.stderr
 
 
 @pytest.mark.parametrize("text", ["port: [\n", "proxy: {port: 70000}\n"])
@@ -1048,7 +1067,12 @@ def test_version_and_update_ask_the_local_proxy_despite_a_proxy_url(
 
 @pytest.mark.parametrize(
     "environment, port",
-    [({}, None), ({"TOKENPAK_PORT": " "}, None), ({"TOKENPAK_PORT": "19567"}, 19567)],
+    [
+        ({}, None),
+        ({"TOKENPAK_PORT": " "}, None),
+        ({"TOKENPAK_PORT": "19567"}, 19567),
+        ({"TOKENPAK_PORT": "0"}, 0),
+    ],
 )
 def test_the_proxy_program_uses_the_saved_port(saved, monkeypatch, environment, port):
     from tokenpak.proxy import server
@@ -1068,7 +1092,7 @@ def test_the_proxy_program_uses_the_saved_port(saved, monkeypatch, environment, 
     with monkeypatch.context() as patch, pytest.raises(Started) as started:
         patch.setattr(os, "environ", dict(os.environ))
         server.main()
-    assert started.value.args == (port or saved,)
+    assert started.value.args == (saved if port is None else port,)
 
 
 def test_the_proxy_program_refuses_a_bad_saved_port(profile, monkeypatch, capsys):
