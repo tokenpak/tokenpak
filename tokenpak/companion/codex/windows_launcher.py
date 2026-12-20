@@ -19,6 +19,7 @@ from tokenpak import _paths
 from tokenpak._python_spawn import python_module_command
 from tokenpak.companion import _proxy_endpoint as _endpoint
 from tokenpak.companion import _titles
+from tokenpak.companion.codex import _mcp_env
 from tokenpak.companion.codex import hooks as _hooks
 from tokenpak.companion.codex.mcp_config import SERVER_NAME
 from tokenpak.companion.statusline import launch as _statusline_launch
@@ -110,6 +111,18 @@ def _repair_hooks(env: Mapping[str, str]) -> None:
     )
 
 
+def _has_mcp_server(binary: str, overrides: list[str], env: Mapping[str, str]) -> bool:
+    """Whether Codex knows TokenPak's MCP server. If it gives no answer, it probably does."""
+    command = [binary, *overrides, "mcp", "get", SERVER_NAME]
+    try:
+        found = subprocess.run(
+            command, env=dict(env), stdin=subprocess.DEVNULL, capture_output=True, timeout=10
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return found.returncode != 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     try:
@@ -119,7 +132,8 @@ def main(argv: list[str] | None = None) -> int:
         binary = codex_binary(env)
         if args in (["--version"], ["-V"], ["--help"], ["-h"]):
             return subprocess.call([binary, *args])
-        home = Path(env.get("TOKENPAK_HOME", str(_paths.home())))
+        home_chosen = bool(env.get("TOKENPAK_HOME", "").strip())
+        home = Path(env["TOKENPAK_HOME"]) if home_chosen else _paths.home()
         env["TOKENPAK_HOME"] = str(home)
         env["PYTHONUTF8"] = "1"
         # The same resolution every TokenPak launcher uses, read from this
@@ -159,10 +173,19 @@ def main(argv: list[str] | None = None) -> int:
             f"{provider}.wire_api": "responses",
             f"{provider}.requires_openai_auth": True,
             f"{provider}.supports_websockets": False,
-            f"mcp_servers.{SERVER_NAME}.env.{ENV}": str(directory),
         }
         for key, value in settings.items():
             route.extend(["-c", f"{key}={json.dumps(value)}"])
+        env["TOKENPAK_FORECAST_ROUTING"] = "proxy"
+        if _has_mcp_server(binary, overrides, env):
+            route += _mcp_env.options(
+                overrides,
+                env if home_chosen else {**env, "TOKENPAK_HOME": ""},
+                session_dir=directory,
+                journal_dir=journal,
+                profile=env.get("TOKENPAK_COMPANION_PROFILE", ""),
+                budget=env.get("TOKENPAK_COMPANION_BUDGET", ""),
+            )
         if (
             _statusline_launch.interactive(forwarded)
             and _titles.title_enabled(env)

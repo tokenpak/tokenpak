@@ -83,6 +83,8 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 args = sys.argv[1:]
+if args[-3:-1] == ["mcp", "get"]:
+    raise SystemExit(0)  # The launcher asks if the server is registered.
 record_path = Path(os.environ["SMOKE_RECORD"])
 record = {"args": args}
 # A rejected launch must detect a client even if it exits before HTTP.
