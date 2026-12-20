@@ -230,6 +230,8 @@ class _ModelCost:
     own_saved: float = 0.0
     client_reads: int = 0
     client_saved: float = 0.0
+    provider_reads: int = 0
+    provider_saved: float = 0.0
     removed_tokens: int = 0
     removed_cost: float = 0.0
     models: set[str] = field(default_factory=set)
@@ -297,6 +299,9 @@ def _ledger_costs(
                 elif origin == "client":
                     total.client_reads += read
                     total.client_saved += saved
+                elif origin == "provider_auto":
+                    total.provider_reads += read
+                    total.provider_saved += saved
                 total.removed_tokens += removed
                 total.removed_cost += removed * rates.input / 1_000_000
     return found

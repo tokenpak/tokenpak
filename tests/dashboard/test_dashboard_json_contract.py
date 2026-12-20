@@ -94,9 +94,10 @@ def test_the_counters_of_a_running_proxy(monkeypatch, tmp_path, capsys, path) ->
     answer = live(
         requests=90,
         errors=10,
+        prompt_tokens=30_000,
         input_tokens=4_000,
         sent_input_tokens=3_000,
-        saved_tokens=1_000,
+        saved_tokens=10_000,
         output_tokens=70,
         cost=1.25,
         cost_saved=0.5,
@@ -109,9 +110,9 @@ def test_the_counters_of_a_running_proxy(monkeypatch, tmp_path, capsys, path) ->
     expected = {
         "requests": 90,
         "errors": 10,
-        "tokens_in": 4_000,
+        "tokens_in": 30_000,
         "tokens_out": 70,
-        "saved_tokens": 1_000,
+        "saved_tokens": 10_000,
         "cost_usd": 1.25,
         "saved_usd": 0.5,
         "compression_percent": 25.0,
@@ -144,7 +145,8 @@ def test_the_error_rate_of_few_requests(monkeypatch, tmp_path, requests, errors,
 @pytest.mark.parametrize("bad", ["many", True, -1, 10**400, float("nan"), float("inf"), [], {}])
 def test_damaged_counters_are_not_measured(monkeypatch, tmp_path, capsys, bad) -> None:
     monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
-    names = ("requests", "errors", "input_tokens", "saved_tokens", "cost", "cost_saved")
+    names = ("requests", "errors", "input_tokens", "prompt_tokens", "saved_tokens")
+    names += ("cost", "cost_saved")
     damaged = live()["/stats"]
     damaged["session"] = {**damaged["session"], **dict.fromkeys(names, bad)}
     # An older version had the same names one level higher.

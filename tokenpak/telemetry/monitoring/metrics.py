@@ -363,7 +363,8 @@ class ProxyMetricsCollector:
         try:
             cache_read = int(session.get("cache_read_tokens", 0))
             cached = cache_read + int(session.get("cache_creation_tokens", 0))
-            total_input = int(session.get("input_tokens", 0))
+            # The second one is of a proxy that does not count the whole prompts.
+            total_input = int(session.get("prompt_tokens") or session.get("input_tokens", 0))
             # The input can be an estimate without the system prompt and the tools.
             # One that is smaller than its cached part does not include this part.
             if 0 < total_input < cached:
