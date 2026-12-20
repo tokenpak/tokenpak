@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -20,6 +19,7 @@ from tokenpak import _paths
 from tokenpak._python_spawn import python_module_command
 from tokenpak.companion import _proxy_endpoint as _endpoint
 from tokenpak.companion import _titles
+from tokenpak.companion.codex import hooks as _hooks
 from tokenpak.companion.codex.mcp_config import SERVER_NAME
 from tokenpak.companion.statusline import launch as _statusline_launch
 from tokenpak.status.binding import ENV, create_launch_dir
@@ -69,21 +69,9 @@ def split_overrides(args: list[str]) -> tuple[list[str], list[str]]:
 
 
 def codex_binary(environ: Mapping[str, str] | None = None) -> str:
-    env = os.environ if environ is None else environ
-    explicit = env.get("TOKENPAK_CODEX_BINARY")
-    candidates = [explicit, shutil.which("codex.exe")]
-    appdata = env.get("APPDATA")
-    if appdata:
-        candidates.append(
-            str(
-                Path(appdata)
-                / "npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64"
-                / "vendor/x86_64-pc-windows-msvc/bin/codex.exe"
-            )
-        )
-    for path in candidates:
-        if path and Path(path).is_file():
-            return path
+    binary = _hooks._native_codex(environ)
+    if binary:
+        return binary
     raise FileNotFoundError(
         "Native codex.exe not found; set TOKENPAK_CODEX_BINARY to its absolute path"
     )
@@ -102,6 +90,24 @@ def launch_environment() -> dict[str, str]:
             if isinstance(value, str) and (key.startswith("TOKENPAK_") or key in allowed):
                 env[key] = value
     return env
+
+
+def _repair_hooks(env: Mapping[str, str]) -> None:
+    """Replace the tokenpak hooks that Windows cannot start. All other hooks stay."""
+    home = Path(env["CODEX_HOME"]) if env.get("CODEX_HOME") else None
+    path = _hooks._selected_codex_home(home) / "hooks.json"
+    if not _hooks._needs_windows_hook_refresh(path):
+        return
+    try:
+        _hooks._install_hooks(codex_home=home, only_broken=True)
+    except OSError as exc:
+        print(f"tokenpak: Codex hooks do not work and cannot be repaired: {exc}", file=sys.stderr)
+        return
+    print(
+        f"tokenpak: Windows could not start the TokenPak hooks in {path}. They are repaired now. "
+        "Codex asks you once to trust them (/hooks).",
+        file=sys.stderr,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -165,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
             route.extend(["-c", "tui.terminal_title=[]"])
             env["TOKENPAK_CODEX_TITLE_MANAGED"] = "1"
             _titles.write_osc_title(_titles.DEFAULT_CODEX_TITLE)
+        _repair_hooks(env)
         # No approval, sandbox, or hook-trust bypass flags are added.
         return subprocess.call([binary, *overrides, *route, *forwarded], env=env)
     except (OSError, ValueError, RuntimeError) as exc:
