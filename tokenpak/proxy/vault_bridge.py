@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Generic, Protocol, TypeVar, cast
 
 from tokenpak.core.config_loader import get as _cfg
 from tokenpak.vault.walker import MAX_FILE_SIZE as _VAULT_BLOCK_MAX_BYTES
+from tokenpak.vault.walker import _secret_entry
 
 if TYPE_CHECKING:
     from tokenpak.companion.capsules.builder import CapsuleBuilder
@@ -644,6 +645,7 @@ class VaultIndex:
         unreadable_blocks = 0
         oversized_blocks = 0
         escaping_blocks = 0
+        secret_blocks = 0
 
         raw_blocks = data.get("blocks", {})
         if isinstance(raw_blocks, dict):
@@ -667,6 +669,11 @@ class VaultIndex:
                     cold_start=cold_start,
                 )
                 return
+
+            if _secret_entry(bid, bdata):
+                # An index of an older version. Its text is never read or sent.
+                secret_blocks += 1
+                continue
 
             contained = (
                 _contained_block_file(blocks_dir, bid, root=blocks_root)
@@ -801,6 +808,11 @@ class VaultIndex:
             print(f"  ⚠️ Vault index skipped {unreadable_blocks} unreadable or missing block(s)")
         if escaping_blocks:
             print(f"  ⚠️ Vault index refused {escaping_blocks} block id(s) outside blocks/")
+        if secret_blocks:
+            print(
+                f"  ⚠️ Vault index left out {secret_blocks} block(s) of files that can hold "
+                "secrets. `tokenpak vault repair` removes them from the index in ~/vault"
+            )
         if oversized_blocks:
             print(
                 f"  ⚠️ Vault index skipped {oversized_blocks} block(s) over "

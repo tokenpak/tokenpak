@@ -143,6 +143,7 @@ class BM25Retriever(Retriever):
         if not isinstance(raw_blocks, dict):
             return
 
+        from ..walker import _secret_entry
         from .vault_index import _blocks_root, _contained_block_file
 
         documents = []
@@ -151,6 +152,8 @@ class BM25Retriever(Retriever):
             # A block id that leaves blocks/ is skipped, not read.
             if blocks_root is None:
                 break
+            if not isinstance(bdata, dict) or _secret_entry(bid, bdata):
+                continue
             content_file = _contained_block_file(blocks_dir, bid, root=blocks_root)
             if content_file is None or not content_file.exists():
                 continue
