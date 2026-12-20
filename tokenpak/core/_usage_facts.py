@@ -53,6 +53,10 @@ ORIGINS = ("proxy", "client", "provider_auto", "unknown")
 COMPRESSION_ORIGINS = ("proxy", "provider_auto")
 
 
+#: What :func:`removed_tokens` reads.
+REMOVED_COLUMNS = ("compressed_tokens", "proxy_compressed_tokens", "cache_origin")
+
+
 def origin_sql(columns: Container[str]) -> str:
     """SQL for one of :data:`ORIGINS`. *columns* are those of the table, in lower case."""
     if "cache_origin" not in columns:
@@ -84,6 +88,19 @@ def removed_sql(columns: Container[str]) -> str:
             f"{changed} THEN compressed_tokens"
         )
     return f"(CASE {' '.join(parts)} ELSE 0 END)" if parts else "0"
+
+
+def removed_tokens(row: Mapping[str, object]) -> int | None:
+    """The same count as :func:`removed_sql`, or None if the row does not say it.
+
+    *row* has the columns :data:`REMOVED_COLUMNS` that its table has.
+    """
+    removed = count(row.get("proxy_compressed_tokens"))
+    if removed is None:
+        removed = count(row.get("compressed_tokens"))
+        if removed and "cache_origin" in row and row["cache_origin"] not in COMPRESSION_ORIGINS:
+            return 0
+    return removed
 
 
 def count(value: object) -> int | None:

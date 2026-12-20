@@ -15,6 +15,7 @@ from tokenpak import _paths
 from tokenpak.cli._ui import console_text, fmt_usd
 from tokenpak.cli.exit_codes import EXIT_FAILURE, EXIT_NO_DATA, EXIT_OK
 from tokenpak.proxy._monitor_usage import (
+    REMOVED_COLUMNS,
     USAGE_COLUMNS,
     count,
     estimated_cost,
@@ -22,6 +23,7 @@ from tokenpak.proxy._monitor_usage import (
     measurement,
     metadata_rows,
     recorded_usage,
+    removed_tokens,
 )
 from tokenpak.telemetry._sqlite_uri import readonly_uri
 
@@ -34,9 +36,9 @@ _RECEIPT_COLUMNS = (
     "model",
     "latency_ms",
     "ttfb_ms",
-    "compressed_tokens",
     "estimated_cost",
     "cost_basis",
+    *REMOVED_COLUMNS,
     *USAGE_COLUMNS,
 )
 
@@ -62,7 +64,7 @@ def _receipt(row: dict[str, Any], verbose: bool) -> dict[str, Any]:
         "output_source": usage.output_source,
         "cache_read_tokens": usage.cache_read_tokens,
         "cache_creation_tokens": usage.cache_creation_tokens,
-        "compressed_tokens": count(row.get("compressed_tokens")),
+        "compressed_tokens": removed_tokens(row),
         "latency_ms": measurement(row.get("latency_ms")),
         "ttfb_ms": measurement(row.get("ttfb_ms")),
         "estimated_cost_usd": estimated_cost(row),

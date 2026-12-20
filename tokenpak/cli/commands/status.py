@@ -40,6 +40,7 @@ import sqlite3
 import sys
 import time
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, cast
@@ -47,10 +48,10 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, cast
 from tokenpak import _paths
 from tokenpak.core._ledger_rows import answered_only
 from tokenpak.core._ledger_time import requests_since
-from tokenpak.core._usage_facts import origin_sql, removed_sql
 
 if TYPE_CHECKING:
     from tokenpak.core.contracts.session_economics import SessionEconomics
+    from tokenpak.telemetry.pricing_rates import _ModelCost
 
 try:
     import click
@@ -365,6 +366,31 @@ def _connect_db(db_path: Optional[str] = None) -> Optional[sqlite3.Connection]:
     return conn
 
 
+def _recent_times(db_path: Optional[str]) -> list[tuple[str, str]]:
+    """The averages of the last hour: the proxy's own time, and the whole request."""
+    labels = {"proxy_overhead_ms": "Proxy overhead", "latency_ms": "Request time"}
+    result = []
+    for column, label in labels.items():
+        text = "n/a"
+        try:
+            conn = _connect_db(db_path)
+            if conn is not None:
+                with closing(conn):
+                    recent, params = requests_since(3600)
+                    valid = f"typeof({column}) IN ('integer', 'real') AND {column} >= 0"
+                    (average,) = conn.execute(
+                        f"SELECT AVG({column}) FROM requests "
+                        f"WHERE {valid} AND {recent} AND {answered_only(conn)}",
+                        params,
+                    ).fetchone()
+                if average is not None:
+                    text = f"{average:.0f}ms (last hour)"
+        except sqlite3.Error:
+            pass  # A ledger of an older version has no time of the proxy.
+        result.append((label, text))
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Version helper
 # ---------------------------------------------------------------------------
@@ -398,10 +424,11 @@ def _calculate_fleet_savings(
     db_path: Optional[str] = None,
     period: Optional[str] = "24h",
 ) -> Dict[str, Any]:
-    """Query monitor.db for savings data grouped by model.
+    """What each model cost in the ledger, and what TokenPak saved.
 
-    Uses pricing.MODEL_RATES for correct per-model pricing instead of
-    naive cost-per-token averaging.
+    Each request has its own price, from the counts of the provider, as in
+    ``tokenpak cache-audit``. TokenPak gets credit only for compression and for the
+    cache reads of markers that it placed.
 
     Args:
         db_path: Path to monitor.db (auto-detected if None)
@@ -410,6 +437,8 @@ def _calculate_fleet_savings(
     Returns:
         Dict with keys: models (list), totals (dict), period (str)
     """
+    from tokenpak.telemetry.pricing_rates import _ledger_costs
+
     conn = _connect_db(db_path)
     if conn is None:
         return {"error": "db_not_found", "db_path": db_path or _get_db_path()}
@@ -428,63 +457,20 @@ def _calculate_fleet_savings(
         condition, params = requests_since(hours * 3600)
         where_clause = f"WHERE {condition}"
 
-    # Cache attribution: prefer the new `cache_origin` column (platform-agnostic).
-    # Legacy DBs without it get conservative treatment in the per-row math below.
-    columns = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(requests)")}
-    has_origin = "cache_origin" in columns
+    with closing(conn):
+        try:
+            (costs,) = _ledger_costs(conn, [hours])
+        except Exception as e:
+            return {"error": str(e)}
 
-    # Proxy-owned cache reads (tokenpak gets credit only for these)
-    proxy_cr_expr = (
-        "COALESCE(SUM(CASE WHEN COALESCE(cache_origin, 'unknown') = 'proxy' THEN cache_read_tokens ELSE 0 END), 0)"
-        if has_origin
-        else "0"
-    )
-    # Client-owned cache reads (upstream client placed cache_control)
-    client_cr_expr = (
-        "COALESCE(SUM(CASE WHEN COALESCE(cache_origin, 'unknown') = 'client' THEN cache_read_tokens ELSE 0 END), 0)"
-        if has_origin
-        else "0"
-    )
+        # Also get total row count
+        try:
+            total_rows = conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
+            refused = _refused_requests(conn, where_clause, params)
+        except Exception:
+            total_rows = refused = 0
 
-    try:
-        rows = conn.execute(
-            f"""
-            SELECT
-                model,
-                COUNT(*) AS requests,
-                COALESCE(SUM(input_tokens), 0) AS input_tokens,
-                COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-                COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-                -- Only compression by TokenPak. In a row that it passed on unchanged,
-                -- compressed_tokens is a difference of two estimates and no saving.
-                COALESCE(SUM({removed_sql(columns) if has_origin else "0"}), 0)
-                    AS compressed_tokens,
-                COALESCE(SUM(protected_tokens), 0) AS protected_tokens,
-                COALESCE(SUM(estimated_cost), 0.0) AS estimated_cost,
-                {proxy_cr_expr}  AS proxy_managed_cache_read,
-                {client_cr_expr} AS client_managed_cache_read
-            FROM requests
-            {where_clause or "WHERE 1"} AND {answered_only(conn)}
-            GROUP BY model
-            ORDER BY SUM(input_tokens) DESC
-            """,
-            params,
-        ).fetchall()
-    except Exception as e:
-        conn.close()
-        return {"error": str(e)}
-
-    # Also get total row count
-    try:
-        total_rows = conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
-        refused = _refused_requests(conn, where_clause, params)
-    except Exception:
-        total_rows = refused = 0
-
-    conn.close()
-
-    if not rows:
+    if not costs:
         return {
             "error": "no_data",
             "refused_requests": refused,
@@ -492,7 +478,6 @@ def _calculate_fleet_savings(
             "db_path": db_path or _get_db_path(),
         }
 
-    # Calculate per-model savings using real rates
     models: List[Dict[str, Any]] = []
     total_without = 0.0
     total_with = 0.0
@@ -502,77 +487,26 @@ def _calculate_fleet_savings(
 
     total_claude_code_savings = 0.0
 
-    for row in rows:
-        model_name = row["model"]
-        rates = get_rates(model_name)
-        input_rate = rates["input"]
-        cached_rate = rates["cached"]
-        output_rate = rates["output"]
-
-        req_count = row["requests"]
-        input_tok = row["input_tokens"]  # post-compression tokens actually sent
-        output_tok = row["output_tokens"]
-        cache_read = row["cache_read_tokens"]
-        cache_create = row["cache_creation_tokens"]
-        compressed_tok = row["compressed_tokens"]  # tokens removed by compression
-
-        # Attribution is platform-agnostic: rows log `cache_origin` as
-        # 'proxy' (tokenpak placed the cache_control markers), 'client' (upstream
-        # client did — any passthrough platform), or 'unknown' (pre-migration
-        # rows; conservatively treated as client so we never over-claim).
-        if has_origin:
-            proxy_managed_cr = (
-                row["proxy_managed_cache_read"] if "proxy_managed_cache_read" in row.keys() else 0
-            )
-            client_managed_cr = max(0, cache_read - proxy_managed_cr)
-        else:
-            # Legacy rows without origin → all observed cache attributed to client
-            proxy_managed_cr = 0
-            client_managed_cr = cache_read
-
-        # "Without TokenPak" cost: what you'd pay if tokenpak hadn't compressed.
-        # - Compressed tokens would have been sent at full input rate
-        # - Proxy-managed cache reads would have been full-price input (tokenpak caused the discount)
-        # - Client-managed cache reads stay at cached rate (Claude Code does this regardless)
-        # - Output at output rate
-        raw_input = input_tok + compressed_tok  # pre-compression input
-        baseline_input = (
-            raw_input + proxy_managed_cr
-        )  # only proxy-managed cache was tokenpak's doing
-        without_cost = (
-            (baseline_input / 1_000_000) * input_rate
-            + (client_managed_cr / 1_000_000) * cached_rate
-            + (output_tok / 1_000_000) * output_rate
-        )
-
-        # "With TokenPak" cost:
-        # Fresh input at input rate + all cache reads at cached rate + output at output rate
-        with_cost = (
-            (input_tok / 1_000_000) * input_rate
-            + (cache_read / 1_000_000) * cached_rate
-            + (output_tok / 1_000_000) * output_rate
-        )
-
+    for model_name, row in sorted(costs.items(), key=lambda item: -item[1].prompt_tokens):
+        # Without TokenPak: the removed tokens at the price of the input, and the
+        # reads of its own cache markers too. Other cache reads happen anyway.
+        with_cost = row.cost
+        cache_saving = row.own_saved
+        compression_saving = row.removed_cost
+        without_cost = with_cost + cache_saving + compression_saving
         saved = without_cost - with_cost
         pct = (saved / without_cost * 100) if without_cost > 0 else 0.0
 
-        # Breakdown: only proxy-managed cache counts as tokenpak savings
-        cache_saving = (proxy_managed_cr / 1_000_000) * (input_rate - cached_rate)
-        compression_saving = (compressed_tok / 1_000_000) * input_rate
+        # Savings of the cache of the client (observability — not tokenpak's doing)
+        claude_code_cache_saving = row.saved - row.own_saved
 
-        # Claude Code cache savings (observability — not tokenpak's doing)
-        claude_code_cache_saving = (client_managed_cr / 1_000_000) * (input_rate - cached_rate)
-
-        # Cache hit rate: all cache_read / total input handled (observability, not attribution)
-        total_input_handled = cache_read + input_tok
-        cache_hit_rate = (
-            (cache_read / total_input_handled * 100) if total_input_handled > 0 else 0.0
-        )
+        # Cache hit rate: the part of the prompts that came from a cache
+        cache_hit_rate = (row.reads / row.prompt_tokens * 100) if row.prompt_tokens > 0 else 0.0
 
         models.append(
             {
-                "model": model_name,
-                "requests": req_count,
+                "model": str(model_name or "unknown"),
+                "requests": row.requests,
                 "without_cost": round(without_cost, 2),
                 "with_cost": round(with_cost, 2),
                 "saved": round(saved, 2),
@@ -581,12 +515,13 @@ def _calculate_fleet_savings(
                 "cache_savings": round(cache_saving, 2),
                 "compression_savings": round(compression_saving, 2),
                 "claude_code_cache_savings": round(claude_code_cache_saving, 2),
-                "input_tokens": input_tok,
-                "output_tokens": output_tok,
-                "cache_read_tokens": cache_read,
-                "proxy_managed_cache_read": proxy_managed_cr,
-                "client_managed_cache_read": client_managed_cr,
-                "compressed_tokens": compressed_tok,
+                # The whole prompts, with the cached part.
+                "input_tokens": row.prompt_tokens,
+                "output_tokens": row.output_tokens,
+                "cache_read_tokens": row.reads,
+                "proxy_managed_cache_read": row.own_reads,
+                "client_managed_cache_read": row.reads - row.own_reads,
+                "compressed_tokens": row.removed_tokens,
             }
         )
 
@@ -595,7 +530,7 @@ def _calculate_fleet_savings(
         total_cache_savings += cache_saving
         total_compression_savings += compression_saving
         total_claude_code_savings += claude_code_cache_saving
-        total_requests += req_count
+        total_requests += row.requests
 
     total_saved = total_without - total_with
     total_pct = (total_saved / total_without * 100) if total_without > 0 else 0.0
@@ -751,15 +686,6 @@ def _window_seconds(days: int = 0, hours: int = 0) -> Optional[int]:
     return total_hours * 3600
 
 
-def _db_period_filter(days: int = 0, hours: int = 0) -> tuple[str, list[str]]:
-    """SQLite WHERE fragment for monitor.db request timestamps."""
-    seconds = _window_seconds(days, hours)
-    if seconds is None:
-        return "", []
-    condition, params = requests_since(max(3600, seconds))
-    return f"WHERE {condition}", params
-
-
 def _empty_tip_attribution(reason: str, db_path: Optional[str] = None) -> Dict[str, Any]:
     """Return an unavailable TIP attribution payload."""
     return {
@@ -805,21 +731,6 @@ def _line(tokens: int, usd: float) -> Dict[str, Any]:
         "usd": round(usd_f, 6),
         "status": "observed" if tokens_i > 0 or usd_f > 0 else "not_observed",
     }
-
-
-def _cache_savings_usd(model: str, tokens: int) -> float:
-    """Estimate provider cache discount savings for a model/token count."""
-    rates = get_rates(model)
-    input_rate = float(rates.get("input", 0.0) or 0.0)
-    cached_rate = float(rates.get("cached", 0.0) or 0.0)
-    return (max(0, int(tokens or 0)) / 1_000_000) * max(0.0, input_rate - cached_rate)
-
-
-def _compression_savings_usd(model: str, tokens: int) -> float:
-    """Estimate compression savings for tokens that TokenPak did not send."""
-    rates = get_rates(model)
-    input_rate = float(rates.get("input", 0.0) or 0.0)
-    return (max(0, int(tokens or 0)) / 1_000_000) * input_rate
 
 
 def _query_rollup_daily_tip_attribution(
@@ -972,7 +883,6 @@ def _query_tip_cache_attribution(
             conn.close()
             return rollup
 
-        col_names = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(requests)")}
         if "requests" not in {
             r[0]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -980,34 +890,9 @@ def _query_tip_cache_attribution(
             conn.close()
             return _empty_tip_attribution("requests_table_missing", db_path)
 
-        origin_expr = origin_sql(col_names)
-        compressed_expr = f"COALESCE(SUM({removed_sql(col_names)}), 0)"
-        cache_read_col = "cache_read_tokens" if "cache_read_tokens" in col_names else None
-        model_expr = "COALESCE(model, 'unknown')" if "model" in col_names else "'unknown'"
-        where, params = _db_period_filter(days, hours)
+        from tokenpak.telemetry.pricing_rates import _ledger_costs
 
-        if cache_read_col:
-            client_expr = f"COALESCE(SUM(CASE WHEN {origin_expr} = 'client' THEN {cache_read_col} ELSE 0 END), 0)"
-            proxy_expr = f"COALESCE(SUM(CASE WHEN {origin_expr} = 'proxy' THEN {cache_read_col} ELSE 0 END), 0)"
-            unknown_expr = f"COALESCE(SUM(CASE WHEN {origin_expr} IN ('unknown', 'provider_auto') THEN {cache_read_col} ELSE 0 END), 0)"
-        else:
-            client_expr = proxy_expr = unknown_expr = "0"
-
-        rows = conn.execute(
-            f"""
-            SELECT
-                {model_expr} AS model,
-                COUNT(*) AS requests,
-                {client_expr} AS platform_cache_tokens,
-                {proxy_expr} AS tokenpak_managed_cache_tokens,
-                {unknown_expr} AS unknown_cache_tokens,
-                {compressed_expr} AS tokenpak_compression_tokens
-            FROM requests
-            {where or "WHERE 1"} AND {answered_only(conn)}
-            GROUP BY model
-            """,
-            params,
-        ).fetchall()
+        (costs,) = _ledger_costs(conn, [max(0, days * 24 + hours) or None])
     except Exception as exc:
         conn.close()
         result = _empty_tip_attribution(str(exc), db_path)
@@ -1019,32 +904,8 @@ def _query_tip_cache_attribution(
         except Exception:
             pass
 
-    requests = 0
-    platform_tokens = 0
-    platform_usd = 0.0
-    compression_tokens = 0
-    compression_usd = 0.0
-    managed_cache_tokens = 0
-    managed_cache_usd = 0.0
-    unknown_cache_tokens = 0
-
-    for row in rows:
-        model = row["model"] or "unknown"
-        reqs = int(row["requests"] or 0)
-        client_tokens = int(row["platform_cache_tokens"] or 0)
-        proxy_tokens = int(row["tokenpak_managed_cache_tokens"] or 0)
-        unknown_tokens = int(row["unknown_cache_tokens"] or 0)
-        comp_tokens = int(row["tokenpak_compression_tokens"] or 0)
-
-        requests += reqs
-        platform_tokens += client_tokens
-        managed_cache_tokens += proxy_tokens
-        compression_tokens += comp_tokens
-        unknown_cache_tokens += unknown_tokens
-
-        platform_usd += _cache_savings_usd(model, client_tokens)
-        managed_cache_usd += _cache_savings_usd(model, proxy_tokens)
-        compression_usd += _compression_savings_usd(model, comp_tokens)
+    def total(name: str) -> Any:
+        return sum(getattr(model, name) for model in costs.values())
 
     companion_line = _companion_line(days=days, hours=hours)
 
@@ -1052,12 +913,12 @@ def _query_tip_cache_attribution(
         "available": True,
         "source": "monitor_db+companion_journal",
         "window": _tip_window_label(days, hours),
-        "requests": requests,
-        "unknown_cache_tokens": unknown_cache_tokens,
+        "requests": total("requests"),
+        "unknown_cache_tokens": total("reads") - total("own_reads") - total("client_reads"),
         "lines": {
-            "platform_cache": _line(platform_tokens, platform_usd),
-            "tokenpak_compression": _line(compression_tokens, compression_usd),
-            "tokenpak_managed_cache": _line(managed_cache_tokens, managed_cache_usd),
+            "platform_cache": _line(total("client_reads"), total("client_saved")),
+            "tokenpak_compression": _line(total("removed_tokens"), total("removed_cost")),
+            "tokenpak_managed_cache": _line(total("own_reads"), total("own_saved")),
             "companion_enrichment": companion_line,
         },
     }
@@ -1307,7 +1168,6 @@ def run(
         sent_tok = session.get("sent_input_tokens", 0)
         output_tok = session.get("output_tokens", 0)
         cache_read_tok = session.get("cache_read_tokens", 0)
-        cache_create_tok = session.get("cache_creation_tokens", 0)
         saved_tok = session.get("saved_tokens", 0)
         cost = session.get("cost", 0.0)
         errors = session.get("errors", 0)
@@ -1316,6 +1176,7 @@ def run(
         injected_sources = session.get("injected_source_names", []) or []
         start_time = session.get("start_time", time.time())
         uptime_s = time.time() - start_time
+        handled_tok = sent_tok + cache_read_tok
         source_label = "this session"
     else:
         # Fall back to DB
@@ -1356,7 +1217,7 @@ def run(
         saved_tok = sum(m["compressed_tokens"] for m in savings_all["models"])
         output_tok = sum(m["output_tokens"] for m in savings_all["models"])
         cache_read_tok = sum(m["cache_read_tokens"] for m in savings_all["models"])
-        cache_create_tok = 0
+        handled_tok = input_tok  # the cached part is in it
         cost = t["with_cost"]
         errors = 0
         injected_tok = 0
@@ -1382,8 +1243,8 @@ def run(
         cache_client_tok = int(origin.get("client", 0) or 0)
         cache_unknown_tok = int(origin.get("unknown", 0) or 0)
     else:
-        cache_proxy_tok = 0
-        cache_client_tok = cache_read_tok
+        cache_proxy_tok = sum(m["proxy_managed_cache_read"] for m in savings_all.get("models", []))
+        cache_client_tok = max(0, cache_read_tok - cache_proxy_tok)
         cache_unknown_tok = 0
 
     # --- Compute wire-side (proxy) attribution ---
@@ -1392,11 +1253,12 @@ def run(
     #   - cache reads it actually caused (proxy-owned markers)
     tp_compression_usd = 0.0
     proxy_cache_usd = 0.0
-    if total_reqs > 0:
-        total_billed_input = sent_tok + cache_read_tok
-        avg_input_rate = (
-            (cost / (total_billed_input / 1_000_000)) if total_billed_input > 0 else 3.0
-        )
+    if not (proxy_up and session):
+        # The ledger has a price for each request.
+        tp_compression_usd = savings_all["totals"]["compression_savings"]
+        proxy_cache_usd = savings_all["totals"]["cache_savings"]
+    elif total_reqs > 0:
+        avg_input_rate = (cost / (handled_tok / 1_000_000)) if handled_tok > 0 else 3.0
         avg_input_rate = min(avg_input_rate, 20.0)
         tp_compression_usd = (saved_tok / 1_000_000) * avg_input_rate
         proxy_cache_usd = (cache_proxy_tok / 1_000_000) * avg_input_rate * 0.9
@@ -1406,10 +1268,7 @@ def run(
     tp_compression_pct = (saved_tok / raw_input * 100) if raw_input > 0 else 0.0
 
     # Cache %: cache_read out of total input handled by provider (observability)
-    total_input_handled = sent_tok + cache_read_tok
-    provider_cache_pct = (
-        (cache_read_tok / total_input_handled * 100) if total_input_handled > 0 else 0.0
-    )
+    provider_cache_pct = (cache_read_tok / handled_tok * 100) if handled_tok > 0 else 0.0
 
     # --- Companion (prompt-side) savings ---
     # Tokens avoided before the wire via prune_context / load_pak / etc.
@@ -1536,10 +1395,9 @@ def run(
     # observability. Attribution (who placed the cache_control markers) is
     # displayed below so you can see which hits tokenpak actually caused.
     print()
-    total_cache_handled = sent_tok + cache_read_tok
     print("  🔄 Cache activity (observed)")
     print(
-        f"     Token cache rate     {provider_cache_pct:>9.0f}%   {_fmt_num(cache_read_tok)} of {_fmt_num(total_cache_handled)} input tokens"
+        f"     Token cache rate     {provider_cache_pct:>9.0f}%   {_fmt_num(cache_read_tok)} of {_fmt_num(handled_tok)} input tokens"
     )
     if tp_cache_hit_rate is None:
         print("     Request hit rate           n/a   no cache observations")
@@ -1576,8 +1434,7 @@ def run(
             inp = m["input_tokens"]
             cr = m["cache_read_tokens"]
             comp = m.get("compressed_tokens", 0)
-            total_h = inp + cr
-            c_pct = (cr / total_h * 100) if total_h > 0 else 0.0
+            c_pct = (cr / inp * 100) if inp > 0 else 0.0
             print(
                 f"     {name:<26} {reqs:>6}  {_fmt_num(inp):>8}"
                 f"  {c_pct:>5.0f}%  {_fmt_num(comp):>10}"
@@ -1587,35 +1444,14 @@ def run(
 
     # --- 4b. FULL: by-source and by-provider summaries inline ---
     if full:
-        _print_by_source_inline(db_path)
-        _print_by_provider_inline(db_path)
+        _print_breakdown_inline("📱 Sources", "Source", _SOURCE_CASE, db_path)
+        _print_breakdown_inline("🏢 Providers", "Provider", _PROVIDER_CASE, db_path)
 
     # --- PERFORMANCE ---
     print()
     print("  ⚡ Performance")
-    latency_str = "n/a"
-    if proxy_up and stats:
-        avg_lat = session.get("avg_latency_ms", 0)
-        if avg_lat > 0:
-            latency_str = f"{avg_lat:.0f}ms"
-    # Fallback: proxy's in-memory session dict may not expose avg_latency_ms
-    # (/stats endpoint omits it on some builds). Query monitor.db for recent
-    # per-request latency when the in-memory value is absent.
-    if latency_str == "n/a":
-        try:
-            _conn = _connect_db(db_path)
-            if _conn is not None:
-                _recent, _recent_params = requests_since(3600)
-                _row = _conn.execute(
-                    "SELECT AVG(latency_ms) FROM requests "
-                    f"WHERE latency_ms > 0 AND {_recent} AND {answered_only(_conn)}",
-                    _recent_params,
-                ).fetchone()
-                if _row and _row[0]:
-                    latency_str = f"{_row[0]:.0f}ms (db)"
-        except Exception:
-            pass
-    print(f"     Proxy overhead       {latency_str:>10}")
+    for label, value in _recent_times(db_path):
+        print(f"     {label:<20} {value:>10}")
 
     # Runtime state was reported at the top; this line only qualifies the data
     # source, so a reader knows whether they are looking at a live session or
@@ -1660,34 +1496,24 @@ _PROVIDER_CASE = """
 """
 
 
-def _query_breakdown(db_path: Optional[str], group_expr: str) -> list[sqlite3.Row]:
-    """Run a grouped breakdown query against monitor.db."""
+def _query_breakdown(db_path: Optional[str], group: str) -> list[tuple[str, _ModelCost]]:
+    """The costs of each group, from the one with the most requests. *group* is SQL."""
+    from tokenpak.telemetry.pricing_rates import _ledger_costs
+
     conn = _connect_db(db_path)
     if conn is None:
         return []
-    try:
-        return conn.execute(f"""
-            SELECT
-                {group_expr} AS label,
-                COUNT(*) AS reqs,
-                COALESCE(SUM(input_tokens), 0) AS input_tokens,
-                COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                COALESCE(SUM(cache_read_tokens), 0) AS cache_read,
-                COALESCE(SUM(compressed_tokens), 0) AS compressed,
-                COALESCE(SUM(estimated_cost), 0.0) AS cost,
-                GROUP_CONCAT(DISTINCT model) AS models
-            FROM requests
-            WHERE {answered_only(conn)}
-            GROUP BY label
-            ORDER BY reqs DESC
-        """).fetchall()
-    except Exception:
-        return []
-    finally:
-        conn.close()
+    with closing(conn):
+        (costs,) = _ledger_costs(conn, [None], group)
+    return sorted(costs.items(), key=lambda item: -item[1].requests)
 
 
-def _print_breakdown_table(title: str, emoji: str, rows: list[sqlite3.Row]) -> None:
+def _cache_percent(row: _ModelCost) -> float:
+    """The part of the prompts that came from a cache."""
+    return row.reads / row.prompt_tokens * 100 if row.prompt_tokens > 0 else 0.0
+
+
+def _print_breakdown_table(title: str, emoji: str, rows: list[tuple[str, _ModelCost]]) -> None:
     """Print a formatted breakdown table."""
     version = _get_version()
     print(f"\n  TOKENPAK {version}  |  {title}")
@@ -1701,20 +1527,13 @@ def _print_breakdown_table(title: str, emoji: str, rows: list[sqlite3.Row]) -> N
 
     total_reqs = 0
     total_cost = 0.0
-    for r in rows:
-        label = r["label"]
-        reqs = r["reqs"]
-        inp = r["input_tokens"]
-        cr = r["cache_read"]
-        comp = r["compressed"]
-        cost = r["cost"]
-        total_h = inp + cr
-        c_pct = (cr / total_h * 100) if total_h > 0 else 0.0
-        total_reqs += reqs
-        total_cost += cost
+    for label, row in rows:
+        total_reqs += row.requests
+        total_cost += row.cost
         print(
-            f"     {label:<20} {reqs:>7,}  {_fmt_num(inp):>8}"
-            f"  {c_pct:>5.0f}%  {_fmt_num(comp):>10}  {_fmt_cost(cost):>10}"
+            f"     {label:<20} {row.requests:>7,}  {_fmt_num(row.prompt_tokens):>8}"
+            f"  {_cache_percent(row):>5.0f}%  {_fmt_num(row.removed_tokens):>10}"
+            f"  {_fmt_cost(row.cost):>10}"
         )
 
     print(f"     {'─' * 20} {'─' * 7}  {'─' * 8}  {'─' * 6}  {'─' * 10}  {'─' * 10}")
@@ -1724,15 +1543,24 @@ def _print_breakdown_table(title: str, emoji: str, rows: list[sqlite3.Row]) -> N
 
     # Show models per source
     print()
-    for r in rows:
-        models = r["models"] or ""
-        model_list = sorted(set(models.split(",")))[:4]
-        if model_list:
-            suffix = (
-                f" +{len(set(models.split(','))) - 4}" if len(set(models.split(","))) > 4 else ""
-            )
-            print(f"     {r['label']:<20} {', '.join(model_list)}{suffix}")
+    for label, row in rows:
+        more = f" +{len(row.models) - 4}" if len(row.models) > 4 else ""
+        print(f"     {label:<20} {', '.join(sorted(row.models)[:4])}{more}")
     print()
+
+
+def _run_breakdown(title: str, emoji: str, group: str, db_path: Optional[str]) -> None:
+    try:
+        rows = _query_breakdown(db_path, group)
+    except Exception as exc:
+        print(f"The ledger cannot be read: {exc}")
+        return
+    if rows:
+        _print_breakdown_table(title, emoji, rows)
+        return
+    refused = _calculate_fleet_savings(db_path, None).get("refused_requests", 0)
+    nothing = "No data available. Run requests through the proxy first."
+    print(_all_refused(refused) if refused else nothing)
 
 
 def _run_by_source(
@@ -1740,13 +1568,7 @@ def _run_by_source(
     db_path: Optional[str] = None,
 ) -> None:
     """Print breakdown by request source."""
-    rows = _query_breakdown(db_path, _SOURCE_CASE)
-    if not rows:
-        refused = _calculate_fleet_savings(db_path, None).get("refused_requests", 0)
-        nothing = "No data available. Run requests through the proxy first."
-        print(_all_refused(refused) if refused else nothing)
-        return
-    _print_breakdown_table("By Source", "📱", rows)
+    _run_breakdown("By Source", "📱", _SOURCE_CASE, db_path)
 
 
 def _run_by_provider(
@@ -1754,47 +1576,27 @@ def _run_by_provider(
     db_path: Optional[str] = None,
 ) -> None:
     """Print breakdown by provider."""
-    rows = _query_breakdown(db_path, _PROVIDER_CASE)
-    if not rows:
-        refused = _calculate_fleet_savings(db_path, None).get("refused_requests", 0)
-        nothing = "No data available. Run requests through the proxy first."
-        print(_all_refused(refused) if refused else nothing)
+    _run_breakdown("By Provider", "🏢", _PROVIDER_CASE, db_path)
+
+
+def _print_breakdown_inline(title: str, name: str, group: str, db_path: Optional[str]) -> None:
+    """Print a compact table for --full mode."""
+    try:
+        rows = _query_breakdown(db_path, group)
+    except Exception as exc:
+        print(f"\n  {title}: the ledger cannot be read: {exc}")
         return
-    _print_breakdown_table("By Provider", "🏢", rows)
-
-
-def _print_by_source_inline(db_path: Optional[str] = None) -> None:
-    """Print compact by-source summary for --full mode."""
-    rows = _query_breakdown(db_path, _SOURCE_CASE)
     if not rows:
         return
     print()
-    print("  📱 Sources (all time)")
-    print(f"     {'Source':<20} {'Reqs':>7}  {'Cost':>10}  {'Cache%':>6}")
+    print(f"  {title} (all time)")
+    print(f"     {name:<20} {'Reqs':>7}  {'Cost':>10}  {'Cache%':>6}")
     print(f"     {'─' * 20} {'─' * 7}  {'─' * 10}  {'─' * 6}")
-    for r in rows:
-        inp = r["input_tokens"]
-        cr = r["cache_read"]
-        total_h = inp + cr
-        c_pct = (cr / total_h * 100) if total_h > 0 else 0.0
-        print(f"     {r['label']:<20} {r['reqs']:>7,}  {_fmt_cost(r['cost']):>10}  {c_pct:>5.0f}%")
-
-
-def _print_by_provider_inline(db_path: Optional[str] = None) -> None:
-    """Print compact by-provider summary for --full mode."""
-    rows = _query_breakdown(db_path, _PROVIDER_CASE)
-    if not rows:
-        return
-    print()
-    print("  🏢 Providers (all time)")
-    print(f"     {'Provider':<20} {'Reqs':>7}  {'Cost':>10}  {'Cache%':>6}")
-    print(f"     {'─' * 20} {'─' * 7}  {'─' * 10}  {'─' * 6}")
-    for r in rows:
-        inp = r["input_tokens"]
-        cr = r["cache_read"]
-        total_h = inp + cr
-        c_pct = (cr / total_h * 100) if total_h > 0 else 0.0
-        print(f"     {r['label']:<20} {r['reqs']:>7,}  {_fmt_cost(r['cost']):>10}  {c_pct:>5.0f}%")
+    for label, row in rows:
+        print(
+            f"     {label:<20} {row.requests:>7,}  {_fmt_cost(row.cost):>10}"
+            f"  {_cache_percent(row):>5.0f}%"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1831,6 +1633,8 @@ def _run_minimal(
         if savings.get("error"):
             refused = savings.get("refused_requests", 0)
             nothing = f"no usage, {refused:,} refused" if refused else "no recent data"
+            if savings["error"] not in ("no_data", "db_not_found"):
+                nothing = f"ledger unreadable: {savings['error']}"
             print(f"📦 TokenPak: proxy unreachable, {nothing}")
             return
         t = savings["totals"]

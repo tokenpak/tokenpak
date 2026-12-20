@@ -244,8 +244,8 @@ class TestEvaluateRule:
             return_value={"cache_hits": 0, "cache_misses": 0},
         ):
             fired, value = evaluate_rule(rule, stats={}, health={})
-        # 0/0 → 0.0 hit rate, which is < 80%, so fires
-        assert fired is True
+        # No request is no drop of the hit rate.
+        assert fired is False
         assert value == pytest.approx(0.0)
 
     # --- error_rate ---
