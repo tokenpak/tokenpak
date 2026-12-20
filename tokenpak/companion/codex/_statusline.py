@@ -38,6 +38,10 @@ from tokenpak.status.binding import valid_session
 __all__: list[str] = []
 
 _MAX_THREADS = 32
+#: Codex reads the thread on the screen about once a second. After a longer break, nobody
+#: knows when the requests since the last read were made.
+_MAX_BREAK_SECONDS = 10.0
+_MAX_COUNT = 2**63  # Codex counts in signed 64-bit numbers.
 # Codex refuses a tree with more than 16 KiB of text. A character has at most four bytes,
 # and each widget is at most once in a layout.
 _MAX_TEXT = 16 * 1024 // 4 // len(WIDGET_REGISTRY)
@@ -77,6 +81,7 @@ class _Usage(NamedTuple):
 @dataclass
 class _Thread:
     usage: _Usage
+    read_at: float
     hit_percent: float | None = None
     cache_touched_at: float | None = None
 
@@ -91,7 +96,7 @@ def _usage(thread: Mapping[str, Any]) -> _Usage | None:
         "output_tokens",
     ):
         count = counters.get(name)
-        if type(count) is not int or count < 0:
+        if type(count) is not int or not 0 <= count < _MAX_COUNT:
             return None
         counts.append(count)
     usage = _Usage(*counts)
@@ -105,7 +110,8 @@ def _usual_lifetime(model: str) -> float:
     """
     from tokenpak.models import get_registry  # Reads the price list.
 
-    bands = get_registry().resolve(model).rate_bands  # Empty for a model that it does not know.
+    # A new name counts as the known name that it begins with. Others have no bands.
+    bands = get_registry().resolve(model).rate_bands
     lifetimes = [band.cache_ttl_seconds for band in bands if band.cache_ttl_seconds]
     return float(min(lifetimes, default=DEFAULT_CACHE_TTL_SECONDS))
 
@@ -121,13 +127,17 @@ class CodexFooter:
 
         The first read of a thread says only where its counters are. It can be an old
         thread, so its sums say nothing about the last request or about a warm cache.
+        After a break, for example with another thread on the screen, they still give the
+        share of the cached tokens, but no time.
         """
-        known = self._threads.get(thread_id)
+        known = self._threads.pop(thread_id, None)
+        if known is not None:
+            self._threads[thread_id] = known  # The thread that was read last is at the end.
         if not thread_id or usage is None:
             return known
         if known is None or any(new < old for new, old in zip(usage, known.usage)):
             # A new thread, or one that the user took back to an earlier point.
-            known = _Thread(usage)
+            known = _Thread(usage, now)
             self._threads[thread_id] = known
             if len(self._threads) > _MAX_THREADS:
                 del self._threads[next(iter(self._threads))]
@@ -136,8 +146,9 @@ class CodexFooter:
         if total:
             known.hit_percent = 100.0 * read / total if 0 < read <= total else None
         if read or written:
-            known.cache_touched_at = now
-        known.usage = usage
+            seen = now - known.read_at <= _MAX_BREAK_SECONDS
+            known.cache_touched_at = now if seen else None
+        known.usage, known.read_at = usage, now
         return known
 
     def facts(

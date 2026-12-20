@@ -156,6 +156,9 @@ class _Connection:
     A tool can take minutes, and Codex gives up a footer that does not answer in five
     seconds. So one thread runs the tools, in the order of the calls, and the thread that
     reads stdin answers the rest at once.
+
+    A tool that starts a program must give it its own stdin, for example ``DEVNULL``. On
+    Windows, a program waits if it shares the stdin that this server reads.
     """
 
     def __init__(self, state: CompanionState) -> None:
@@ -252,7 +255,7 @@ class _Connection:
             req_id, params = call
             try:
                 _handle_tools_call(req_id, params, self._state)
-            except Exception:
+            except BaseException:
                 # The result is no JSON, or the client is gone. The next call must still run.
                 try:
                     _refuse(req_id, _INTERNAL_ERROR, "Internal error")
