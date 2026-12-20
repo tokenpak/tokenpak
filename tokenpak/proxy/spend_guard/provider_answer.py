@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from ._gemini import answer as gemini_answer
 from ._gemini import streams
 
-__all__ = ["render"]
+__all__: list[str] = []
 
 _JSON = "application/json"
 _SSE = "text/event-stream"

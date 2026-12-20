@@ -7,6 +7,17 @@ Original location: class Monitor (lines 2320-3204) + SQLite helpers (lines 2248-
 
 from __future__ import annotations
 
+__all__ = (
+    "BUDGET_ALERT_THRESHOLD_PCT",
+    "BUDGET_DAILY_LIMIT_USD",
+    "MIGRATION_AVAILABLE",
+    "Monitor",
+    "TYPE_CHECKING",
+    "db_migrate",
+    "get_current_schema_version",
+    "get_dropped_row_count",
+)
+
 import os
 import sqlite3
 import sys

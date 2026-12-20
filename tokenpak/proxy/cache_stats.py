@@ -14,6 +14,8 @@ functions accept them as parameters to keep unit tests side-effect-free.
 
 from __future__ import annotations
 
+__all__: list[str] = []
+
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional

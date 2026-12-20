@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+__all__: list[str] = []
+
 import gzip
 import io
 import os

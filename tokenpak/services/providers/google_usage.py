@@ -20,6 +20,12 @@ Reference fields observed in Gemini responses as of 2026-05:
 
 from __future__ import annotations
 
+__all__ = (
+    "PROVIDER_NAME",
+    "parse_usage",
+    "register_parser",
+)
+
 import hashlib
 import json
 from collections.abc import Mapping

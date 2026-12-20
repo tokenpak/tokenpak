@@ -11,6 +11,22 @@ Monitors proxy health and automatically fixes common issues:
 
 from __future__ import annotations
 
+__all__ = (
+    "CooldownManager",
+    "HEALTH_CHECK_INTERVAL",
+    "MAX_RESTART_ATTEMPTS",
+    "PROXY_PORT",
+    "ProxyWatchdog",
+    "RESTART_BACKOFF_BASE",
+    "STATS_INTERVAL",
+    "auth_profiles_file",
+    "configure_logging",
+    "cooldowns_file_path",
+    "main",
+    "proxy_pid_file",
+    "watchdog_log",
+)
+
 import json
 import logging
 import subprocess

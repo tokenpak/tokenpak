@@ -28,6 +28,13 @@ What the user sees:
 
 from __future__ import annotations
 
+__all__ = (
+    "Color",
+    "CompanionConfig",
+    "main",
+    "python_spawn_prefix",
+)
+
 import json
 import os
 import random

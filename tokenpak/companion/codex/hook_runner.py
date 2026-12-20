@@ -47,7 +47,7 @@ from tokenpak.status.binding import ENV, current_session, valid_session, write_s
 if TYPE_CHECKING:
     from tokenpak.companion.codex.usage import SessionUsage
 
-__all__ = ["handle", "main"]
+__all__: list[str] = []
 
 _OFF = {"0", "false", "no", "off"}
 

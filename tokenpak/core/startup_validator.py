@@ -12,6 +12,11 @@ Usage:
 
 from __future__ import annotations
 
+__all__ = (
+    "setup_validation_logging",
+    "validate_on_startup",
+)
+
 import logging
 import sys
 from pathlib import Path

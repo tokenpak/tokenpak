@@ -13,6 +13,27 @@ so adding a check is "define function, append to CHECKS list".
 
 from __future__ import annotations
 
+__all__ = (
+    "CHECKS",
+    "CompanionConfig",
+    "SERVER_NAME",
+    "bundled_skill_names",
+    "check_agents_md",
+    "check_codex_binary",
+    "check_databases",
+    "check_hooks_feature",
+    "check_hooks_json",
+    "check_mcp_import",
+    "check_mcp_ping",
+    "check_mcp_registered",
+    "check_rates_snapshot",
+    "check_skills_installed",
+    "default_snapshot_path",
+    "main",
+    "rates_count",
+    "run",
+)
+
 import contextvars
 import json
 import os
