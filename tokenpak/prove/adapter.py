@@ -65,6 +65,7 @@ import yaml
 from tokenpak import _paths
 from tokenpak._proxy_url import proxy_base_url
 from tokenpak.models import get_registry as _get_registry
+from tokenpak.prove.scenario import read_text
 
 # ── Data classes ────────────────────────────────────────────────────────
 
@@ -233,9 +234,7 @@ def _load_user_providers() -> dict[str, _ProviderConfig]:
     _user_providers = {}
     if _USER_CONFIG_PATH.exists():
         try:
-            data = cast(
-                dict[str, object], yaml.safe_load(_USER_CONFIG_PATH.read_text("utf-8")) or {}
-            )
+            data = cast(dict[str, object], yaml.safe_load(read_text(_USER_CONFIG_PATH)) or {})
             _user_providers = cast(dict[str, _ProviderConfig], data.get("providers", {}))
         except Exception:
             pass

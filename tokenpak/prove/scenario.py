@@ -87,7 +87,7 @@ class Scenario:
     @classmethod
     def from_file(cls, path: Path) -> "Scenario":
         """Parse a scenario .md file."""
-        text = path.read_text("utf-8")
+        text = read_text(path)
 
         # Split frontmatter from body
         fm, body = _split_frontmatter(text)
@@ -114,6 +114,14 @@ class Scenario:
             raise ValueError(f"No turns found in {path}. Use '## Turn N' headings.")
 
         return scenario
+
+
+def read_text(path: Path) -> str:
+    """The text of a file that the user or an earlier version wrote."""
+    try:
+        return path.read_text("utf-8-sig")
+    except UnicodeDecodeError:  # Up to 1.36.1 Windows used its own encoding.
+        return path.read_text()
 
 
 def _split_frontmatter(text: str) -> tuple[str, str]:
