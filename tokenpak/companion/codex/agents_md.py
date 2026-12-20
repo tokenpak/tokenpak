@@ -23,6 +23,7 @@ from . import _files
 
 _HEADING = "# TokenPak Companion"
 _STYLE_HEADING = "## Output style"
+_STYLE_START = "Write dense technical markdown.  Maximize information per token."
 
 # Up to 1.36.1, Windows wrote the dash of the text in its code page: Western and others,
 # simplified Chinese, traditional Chinese. The other code pages have no such dash.
@@ -133,8 +134,10 @@ def _install_agents_md(target: str = "global", *, codex_home: Path | None = None
 
 
 def _problem(path: Path) -> str:
-    """Why TokenPak's section cannot be in this file, or an empty text."""
-    return "" if not path.exists() or _is_text(_read(path)) else "it is not a UTF-8 text"
+    """Why TokenPak's section is not in this file, or an empty text."""
+    content = _read(path) if path.exists() else ""
+    ours = _has_section(_split(content)[1])
+    return "" if ours or _is_text(content) else "it is not a UTF-8 text"
 
 
 def _is_text(content: str) -> bool:
@@ -199,8 +202,9 @@ def _line_end(line: str) -> str:
 
 
 def _has_section(lines: list[str]) -> bool:
-    # A file can have old line ends: only ``\r``.
-    return any(part.strip() == _HEADING for line in lines for part in line.split("\r"))
+    # A file can have old line ends: only ``\r``. Four spaces before a line make it code.
+    parts = (part for line in lines for part in line.split("\r"))
+    return any(part.strip() == _HEADING and not part.startswith("    ") for part in parts)
 
 
 def _blocks(lines: list[str]) -> list[tuple[int, int]]:
@@ -220,10 +224,17 @@ def _shipped_lines(lines: list[str], start: int) -> int:
         text = joined.encode("utf-8", "surrogateescape")
         if _hashlib.sha256(text).hexdigest() != digest:
             continue
-        after = next((line.strip() for line in lines[start + count :] if line.strip()), "")
-        # The user changed the output style, so this is only the part before it.
-        return 0 if after == _STYLE_HEADING and after not in part else count
+        if _STYLE_HEADING not in part and _style_follows(lines[start + count :]):
+            return 0  # The user changed the part at the output style. This is only the rest.
+        return count
     return 0
+
+
+def _style_follows(lines: list[str]) -> bool:
+    """Whether TokenPak's output style comes after its rules, maybe with changes."""
+    rest = [line.rstrip() for line in lines if line.strip()]
+    end = next((index for index, line in enumerate(rest) if line.startswith("# ")), len(rest))
+    return rest[:1] == [_STYLE_HEADING] or _STYLE_START in rest[:end]
 
 
 def _cut(lines: list[str], start: int, count: int) -> None:
@@ -231,7 +242,7 @@ def _cut(lines: list[str], start: int, count: int) -> None:
     at_end, end = start + count == len(lines), _line_end(lines[start])
     del lines[start : start + count]
     blank_after = start >= len(lines) or not lines[start].strip()
-    if start and blank_after and not lines[start - 1].strip():
+    if start and blank_after and lines[start - 1] in ("", "\r"):
         del lines[start - 1]
     if at_end and lines:
         lines[-1] = lines[-1].removesuffix(end)  # Our line end, and not a ``\r`` of the user.

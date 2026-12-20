@@ -96,6 +96,8 @@ USER_TEXTS = {
     "deeper heading": "## TokenPak Companion\n\nMine.\n",
     "in a sentence": "See # TokenPak Companion in the guide.\n",
     "code": "```\n# not a heading\n```\n",
+    "our heading as code": "Like this:\n\n    # TokenPak Companion\n",
+    "a blank line with spaces at the end": "Keep it.\n  \n",
 }
 
 
@@ -110,10 +112,16 @@ def test_install_and_uninstall_give_the_file_back(path, name, style):
     windows = b"\r\n" in text if b"\n" in text else os.linesep == "\r\n"
     assert (f"{HEADING}\r\n".encode() in installed) == windows
     plain = installed.decode("utf-8-sig").replace("\r\n", "\n")
-    assert agents_md.generate_agents_md(style).rstrip("\n") in plain
+    assert "\n\n" + agents_md.generate_agents_md(style).rstrip("\n") in plain
     assert clean_agents_md(path) == (True, f"removed tokenpak section from {path}")
     assert path.read_bytes() == text
     assert clean_agents_md(path) == (False, "no TokenPak section to remove")
+
+
+def test_a_line_of_spaces_before_the_section_stays(path):
+    path.write_bytes(b"a\n  \n" + NOW.encode())
+    assert clean_agents_md(path)[0] is True
+    assert path.read_bytes() == b"a\n  \n"
 
 
 def test_bytes_that_are_not_text_stay(path):
@@ -140,6 +148,16 @@ def test_utf_16_stays_as_it_is(path, monkeypatch, text, encoding):
         False,
         "TokenPak section missing from AGENTS.md: it is not a UTF-8 text",
     )
+
+
+def test_a_section_that_an_old_version_added_to_utf_16(path, monkeypatch):
+    """It is still kept up to date, so nobody says that it is missing."""
+    start = "# Mine\r\n".encode("utf-16") + b"\n\n"
+    path.write_bytes(start + SHIPPED[0].encode())
+    assert install(path) == start + NOW.encode()
+    assert agents_md._problem(path) == ""
+    monkeypatch.setenv("CODEX_HOME", str(path.parent))
+    assert doctor.check_agents_md()[0] is True
 
 
 def test_a_lone_return_after_a_windows_section_stays(path):
@@ -182,6 +200,18 @@ def test_an_output_style_of_the_user_after_ours_stays(path):
     assert path.read_bytes() == mine.encode()
 
 
+def test_a_heading_of_the_user_ends_the_search_for_the_style(path):
+    """Text about the style in a later part does not stop the updates."""
+    mine = f"\n## Notes\n\nx\n\n# B\n\n{agents_md._STYLE_START}\n"
+    path.write_bytes((SHIPPED[0] + mine).encode())
+    assert install(path) == (NOW + mine).encode()
+
+
+def test_the_start_of_the_style_is_in_each_text_with_a_style():
+    for text in SHIPPED:
+        assert (agents_md._STYLE_START in text) is (agents_md._STYLE_HEADING in text)
+
+
 def changed_sections():
     lean = agents_md.generate_agents_md("lean")
     middle = NOW.index("- Prefer targeted")
@@ -192,6 +222,9 @@ def changed_sections():
     yield "own text", HEADING + "\n\nMine.\n"
     yield "the last line goes on", NOW.rstrip("\n") + " Mine.\n"
     yield "the style", lean.replace("Maximize information", "Maximize fun")
+    style = lean.index("\n## Output style")
+    yield "a rule before the style", lean[:style] + "- My rule.\n" + lean[style:]
+    yield "a part before the style", lean[:style] + "\n## Mine\n\nx\n" + lean[style:]
 
 
 @pytest.mark.parametrize("name,section", list(changed_sections()))
@@ -208,7 +241,7 @@ def test_a_section_that_the_user_changed_stays(path, monkeypatch, name, section,
     assert path.read_bytes() == text
     monkeypatch.setenv("CODEX_HOME", str(path.parent))
     good, detail = doctor.check_agents_md()
-    assert good and "you changed its section" in detail
+    assert good and "its section has changes" in detail
 
 
 def test_a_changed_section_and_one_of_ours(path):
