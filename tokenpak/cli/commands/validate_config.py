@@ -1,4 +1,8 @@
-"""validate-config command — validate TokenPak configuration files against schema."""
+"""The check of a configuration file for ``config validate``, ``validate-config`` and ``config-check``.
+
+``report`` is the check of all commands. The functions for the JSON schema below
+stay for callers outside of TokenPak; the schema does not know all settings.
+"""
 
 from __future__ import annotations
 
@@ -21,6 +25,35 @@ try:
     HAS_JSONSCHEMA = True
 except ImportError:
     HAS_JSONSCHEMA = False
+
+
+def report(path: Path) -> int:
+    """Print the problems of the configuration file *path*. Returns the exit code."""
+    from tokenpak.cli.commands.config_env import _display_text
+    from tokenpak.cli.exit_codes import (
+        EXIT_CORRUPT_STATE,
+        EXIT_FAILURE,
+        EXIT_NOT_CONFIGURED,
+        EXIT_OK,
+    )
+    from tokenpak.config.check import check_file, count
+
+    try:
+        problems = check_file(path)
+    except FileNotFoundError:
+        print(_display_text(f"✗ There is no configuration file {path}"))
+        print("  `tokenpak setup` or `tokenpak config init` writes one.")
+        return EXIT_NOT_CONFIGURED
+    except (OSError, ValueError) as exc:
+        print(_display_text(f"✗ {path} cannot be read: {exc}"))
+        print("  This is a corrupt config, not a missing one — repair or remove the file.")
+        return EXIT_CORRUPT_STATE
+    errors = any(problem.error for problem in problems)
+    result = count(problems) or "no problems"
+    print(_display_text(f"{'✗' if errors else '✓'} {path}: {result}"))
+    for problem in problems:
+        print(_display_text(f"  {'✗' if problem.error else '⚠'} {problem}"))
+    return EXIT_FAILURE if errors else EXIT_OK
 
 
 def load_schema() -> dict[str, Any]:

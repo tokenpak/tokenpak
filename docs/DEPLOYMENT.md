@@ -140,6 +140,7 @@ Default location: `~/.tpk/config.yaml`. `tokenpak config path` shows the file in
 tokenpak config init                 # writes the file with all settings and their default values
 tokenpak config set port 9000        # writes one setting and keeps the rest of the file
 tokenpak config show                 # shows the values in effect
+tokenpak config validate             # finds wrong values and unknown names
 ```
 
 ```yaml
