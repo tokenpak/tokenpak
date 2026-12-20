@@ -716,13 +716,18 @@ def run_test(
 ) -> bool:
     """Execute the test and display results. False: an arm failed, or nothing is saved."""
     from tokenpak.prove._comparison import problems, turn_summary
-    from tokenpak.prove.adapter import TurnResult, run_arm
+    from tokenpak.prove.adapter import CannotRun, TurnResult, check_arms, run_arm
 
     scenario = _SCENARIOS[test_id]
     arms_cfg = _map_platform_to_adapter(platform, provider, model)
 
     if not arms_cfg:
         print("  No valid test configuration. Aborting.", file=sys.stderr)
+        return False
+    try:
+        check_arms(arms_cfg)
+    except CannotRun as exc:
+        print(f"  {exc}", file=sys.stderr)
         return False
 
     proof_id = f"prf_{hashlib.sha1(f'{test_id}{time.time()}'.encode()).hexdigest()[:8]}"
@@ -815,8 +820,8 @@ def run_test(
     # Log file paths
     for i in range(n_arms):
         lf = log_dir / f"{proof_id}_{i + 1}.log"
-        label = arms_cfg[i].name
-        print(f"  Log [{label}]: {lf}")
+        if lf.exists():  # An arm that cannot run has none.
+            print(f"  Log [{arms_cfg[i].name}]: {lf}")
 
     # Clean up live display (tmux pane auto-closes, terminal stays for review)
     if display and display._method == "tmux-split":

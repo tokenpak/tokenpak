@@ -138,3 +138,24 @@ def test_what_the_command_shows(capsys, monkeypatch, tmp_path):
     assert sum(line.endswith("3 chars (retained, now 3)") for line in raw) == 1
     source.write_text(json.dumps([*map(user, TASKS)]), encoding="utf-8")
     assert any(" chars → " in line or " chars -> " in line for line in run())
+
+
+def test_the_totals_say_that_they_leave_out_tool_results(capsys, tmp_path):
+    """450 tokens for a conversation with 36,000 characters of output look like a saving."""
+    path = tmp_path / "talk.json"
+    result = {"type": "tool_result", "tool_use_id": "t", "content": "row 1\n" * 1_000}
+
+    def shown(*messages):
+        path.write_text(json.dumps(messages), encoding="utf-8")
+        with patch("sys.argv", ["tokenpak", "preview", "--file", str(path)]):
+            try:
+                _cli_core.main()
+            except SystemExit as exc:
+                assert not exc.code
+        return [line.split() for line in capsys.readouterr().out.splitlines() if "counted" in line]
+
+    ((*words, count, _characters),) = shown(user(SAME), {"role": "user", "content": [result]})
+    assert " ".join(words) == "Not counted: tool calls and results"
+    assert 6_000 < int(count.strip("(~").replace(",", "")) < 8_000
+    parts = [{"type": "text", "text": text} for text in TASKS]
+    assert shown(*map(user, TASKS), user(parts)) == shown(user("Go."), user("Yes")) == []

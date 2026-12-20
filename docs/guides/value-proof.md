@@ -48,10 +48,13 @@ means that a number is not known: the provider sent no token counts, or there is
 price for the model. It never means zero.
 
 Only complete arms are compared. An arm is not complete if a request failed (for
-example with HTTP 402 or 429), if an answer ended early, or if an answer was cut at
-the token limit. The report names the reason, and such an arm is never the one with
-the lowest cost or the shortest time. If an answer was cut, increase `max_tokens` in
-the scenario.
+example with HTTP 402 or 429), if an answer ended early or has no text, or if an
+answer was cut at the token limit. The report names the reason and marks the numbers
+of such an arm with `*`. It is never the one with the lowest cost or the shortest
+time. If an answer was cut, increase `max_tokens` in the scenario.
+
+If fewer than two arms can run, for example because an API key is missing, `prove`
+stops before the first request.
 
 The arms run one after the other. A later arm can read what an earlier one wrote to
 the cache of the provider, so repeat a run before you trust a small difference.
@@ -99,8 +102,9 @@ matrix:
   `tokenpak`. These programs add their own instructions and tools to the prompt and do
   not get the `system` text of the scenario. Compare them with each other, not with an
   `api` arm.
-- The proxy has routes for Anthropic, OpenAI, and Google. For another provider, give
-  the arm a `base_url` with a route of your proxy.
+- The TokenPak proxy has routes for Anthropic, OpenAI, and Google. Use `api` for
+  another provider. An arm with `proxy` can also have a `base_url`, for a gateway of
+  your own.
 
 ## Saved Results
 

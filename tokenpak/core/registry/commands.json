@@ -820,7 +820,7 @@
       "description": "Preview compression dry-run (estimated token savings, nothing is sent)",
       "aliases": [],
       "usage": "/tokenpak preview [--file PATH] [--json]",
-      "detail": "Runs the compression pipeline over your input, sends nothing, and reports token counts before and after. The counts are estimates: 4 characters count as 1 token. Reports no_data rather than a number when there is no input.",
+      "detail": "Runs the compression pipeline over your input, sends nothing, and reports token counts before and after. The counts are estimates: 4 characters of a text count as 1 token, and tool calls, tool results and images count as 0. Reports no_data rather than a number when there is no input.",
       "related": []
     },
     {

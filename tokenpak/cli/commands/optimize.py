@@ -1,9 +1,9 @@
 """optimize command — /tokenpak optimize, without a prompt to analyze.
 
-Shows what the proxy and the request ledger measured: the tokens that compression
+Shows what the proxy and the request ledger recorded: the tokens that compression
 removed, and the tokens and the cost of a request of the most used model. It also
 calculates the cost of the same tokens with the next cheaper model. A number that
-nobody measured is "not available", in JSON ``null``.
+nobody recorded is "not available", in JSON ``null``, and an estimate has that name.
 """
 
 from __future__ import annotations
@@ -123,6 +123,7 @@ def _analyze_model(session: Dict[str, Any]) -> Dict[str, Any]:
     found: Dict[str, Any] = {
         "current_model": None,
         "requests": None,
+        "count_sources": None,
         "cost_per_request": None,
         "avg_input_tokens": None,
         "avg_cache_read_tokens": None,
@@ -164,7 +165,8 @@ def _add_ledger(conn: sqlite3.Connection, found: Dict[str, Any]) -> None:
     cheaper = (_get_cheaper_alternative(model) or ("",))[0]
     models = [name for name in (model, cheaper) if name and _has_price(name)]
     prices, costs = _RateTable(), dict.fromkeys(models, 0.0)
-    totals, requests = [0] * 4, 0
+    totals, known = [0] * 4, [0] * 4
+    sources = {"provider": 0, "estimate": 0, "unknown": 0}
 
     have = {str(row[1]) for row in conn.execute("PRAGMA table_info(requests)")}
     names = (*_usage_facts.USAGE_COLUMNS, *_usage_facts.LIFETIME_COLUMNS)
@@ -173,19 +175,27 @@ def _add_ledger(conn: sqlite3.Connection, found: Dict[str, Any]) -> None:
         f"SELECT {columns} FROM requests WHERE {where} AND model = ?", [*params, top[0]]
     ):
         usage = _usage_facts.recorded_usage(dict(row))
-        tokens = [
-            usage.uncached_input or 0,
-            usage.cache_read_tokens or 0,
-            usage.cache_creation_tokens or 0,
-            usage.output_tokens or 0,
-        ]
+        if usage.uncached_input is None or usage.output_tokens is None:
+            sources["unknown"] += 1
+            continue
+        counted = {usage.input_source, usage.output_source} == {"provider"}
+        sources["provider" if counted else "estimate"] += 1
+        tokens = (
+            usage.uncached_input,
+            usage.cache_read_tokens,
+            usage.cache_creation_tokens,
+            usage.output_tokens,
+        )
+        for index, count in enumerate(tokens):
+            totals[index] += count or 0
+            known[index] += count is not None
+        new, read, written, output = (count or 0 for count in tokens)
         short, long = (_usage_facts.count(row[key]) or 0 for key in _usage_facts.LIFETIME_COLUMNS)
         for name in models:
-            rates = prices.rates(name, sum(tokens[:3]))
-            costs[name] += rates.cost(*tokens, written_5m=short, written_1h=long) / 1_000_000
-        totals = [total + count for total, count in zip(totals, tokens)]
-        requests += 1
-    averages = (round(total / requests) for total in totals)
+            rates = prices.rates(name, new + read + written)
+            cost = rates.cost(new, read, written, output, written_5m=short, written_1h=long)
+            costs[name] += cost / 1_000_000
+    averages = (round(total / rows) if rows else None for total, rows in zip(totals, known))
     found.update(
         zip(
             (
@@ -197,8 +207,12 @@ def _add_ledger(conn: sqlite3.Connection, found: Dict[str, Any]) -> None:
             averages,
         ),
         current_model=model,
-        requests=requests,
+        requests=sum(sources.values()),
+        count_sources=sources,
     )
+    requests = known[0]  # Those with counts.
+    if not requests:
+        return
     if model not in costs:
         return
     found["cost_per_request"] = round(costs[model] / requests, 4)
@@ -227,6 +241,10 @@ def _line(label: str, value: str) -> None:
     print(f"  {label + ':':<28}{value}")
 
 
+def _token_line(label: str, tokens: Optional[int]) -> None:
+    _line(label, "not available" if tokens is None else f"{tokens:,} tokens")
+
+
 def _render_text(compression: Dict[str, Any], model: Dict[str, Any], verbose: bool = False) -> None:
     unknown = "not available"
     print("\nTOKENPAK  |  Session Review")
@@ -239,7 +257,7 @@ def _render_text(compression: Dict[str, Any], model: Dict[str, Any], verbose: bo
         _line(
             "Removed by compression",
             f"{compression['tokens_saved']:,} of {compression['tokens_raw']:,} input tokens"
-            f" ({compression['current_pct']:.1f}%)",
+            f" ({compression['current_pct']:.1f}%, estimated from the text)",
         )
     print()
 
@@ -253,15 +271,19 @@ def _render_text(compression: Dict[str, Any], model: Dict[str, Any], verbose: bo
         return
     print(f"  Last 24 hours, {name} (the most used model)")
     _line("Answered requests", f"{model['requests']:,}")
-    _line(
-        "Average cost",
-        f"{unknown} (no price for this model)" if cost is None else f"${cost:.4f} per request",
-    )
+    words = {"provider": "from the provider", "estimate": "estimated", "unknown": "unknown"}
+    counts = [f"{n:,} {words[kind]}" for kind, n in model["count_sources"].items() if n]
+    _line("Their token counts", ", ".join(counts))
+    if cost is None:
+        missing = "price for this model" if model["avg_output_tokens"] is not None else "counts"
+        _line("Average cost", f"{unknown} (no {missing})")
+    else:
+        _line("Average cost", f"${cost:.4f} per request")
     if verbose:
-        _line("Average new input", f"{model['avg_input_tokens']:,} tokens")
-        _line("Average cache read", f"{model['avg_cache_read_tokens']:,} tokens")
-        _line("Average cache write", f"{model['avg_cache_creation_tokens']:,} tokens")
-        _line("Average output", f"{model['avg_output_tokens']:,} tokens")
+        _token_line("Average new input", model["avg_input_tokens"])
+        _token_line("Average cache read", model["avg_cache_read_tokens"])
+        _token_line("Average cache write", model["avg_cache_creation_tokens"])
+        _token_line("Average output", model["avg_output_tokens"])
     other = model["best_alternative"]
     if other is None:
         _line("Cheaper model", "none found for these tokens")
@@ -304,7 +326,6 @@ def run_optimize(verbose: bool = False, as_json: bool = False, apply: bool = Fal
 
 
 # ---------------------------------------------------------------------------
-# CLI wiring# ---------------------------------------------------------------------------
 # CLI wiring
 # ---------------------------------------------------------------------------
 
