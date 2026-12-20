@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Mapping
+from pathlib import Path
 
+from ._atomic_io import read_json_object
 from .clients import (
     AUTO_PRIORITY,
+    CLIENT_ANTIGRAVITY,
     CLIENT_LABELS,
     resolve_paths,
     resolve_target_clients,
@@ -21,9 +24,57 @@ from .clients import (
 from .gemini_md import clean_gemini_md
 from .hooks import check_antigravity_hooks, check_gemini_hooks, clean_hooks
 from .mcp_config import is_mcp_registered, unregister_mcp
-from .skills import uninstall_client_skills
+from .skills import list_client_skills, uninstall_client_skills
 
 __all__ = ["main", "run"]
+
+
+def _names_tokenpak(file: Path) -> bool:
+    """Whether the text of *file* names TokenPak, also if nothing else can read it."""
+    try:
+        data = file.read_bytes()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return b"tokenpak" in data.replace(b"\0", b"").lower()  # A UTF-16 text has zero bytes.
+
+
+def is_installed(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether a file or skill of a client can have something of TokenPak in it.
+
+    Nothing is changed and no lock file is made. Raise ``OSError`` if a file
+    cannot be read.
+    """
+    paths = resolve_paths(environ)
+    files = (
+        paths.antigravity_mcp_config,
+        paths.antigravity_hooks_config,
+        paths.gemini_settings,
+        paths.gemini_md,
+    )
+    return any(map(_names_tokenpak, files)) or any(
+        list_client_skills(client, environ=environ) for client in AUTO_PRIORITY
+    )
+
+
+def _cannot_be_cleaned(client: str, environ: Mapping[str, str] | None) -> list[str]:
+    """Why the configuration files of *client* still name TokenPak, if they are no JSON.
+
+    The clients accept comments in their JSON files, TokenPak does not.
+    """
+    paths = resolve_paths(environ)
+    files = (
+        (paths.antigravity_mcp_config, paths.antigravity_hooks_config)
+        if client == CLIENT_ANTIGRAVITY
+        else (paths.gemini_settings,)
+    )
+    problems = []
+    for file in files:
+        try:
+            if _names_tokenpak(file):
+                read_json_object(file)
+        except (OSError, ValueError) as exc:
+            problems.append(f"{file} still names TokenPak. Remove this by hand: {exc}")
+    return problems
 
 
 def _peer_still_configured(
@@ -88,6 +139,10 @@ def run(
             except Exception as exc:
                 errors.append(f"{step_label}: {exc}")
                 print(f"  [!!] {step_label}: {exc}")
+
+        for problem in _cannot_be_cleaned(target_client, environ):
+            errors.append(problem)
+            print(f"  [!!] {problem}")
 
         try:
             removed = uninstall_client_skills(target_client, environ=environ)

@@ -164,7 +164,7 @@ def _run_interactive(monkeypatch, answer):
     """Drive run_uninstall through the real chooser; capture _build_plan args."""
     seen = {}
 
-    def _capture_plan(*, hard, keep_data, home):
+    def _capture_plan(*, hard, **_options):
         seen["hard"] = hard
         return [], []
 
