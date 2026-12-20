@@ -394,10 +394,37 @@ def test_a_wrong_window_in_the_older_file_stops_the_command(home, capsys, monkey
     assert stamps(home / "monitor.db") == ["2001-01-01"]
 
 
-@pytest.mark.parametrize("name", ["SESSION_WINDOW_SECONDS", "ROLLING_WINDOW_SECONDS"])
-def test_a_wrong_variable_stops_the_command(home, capsys, monkeypatch, name):
+@pytest.mark.parametrize(
+    ("newer", "older"),
+    [
+        # A file that the variable names but that does not exist.
+        (None, {WINDOW: "30d"}),
+        (f"spend_guard.{WINDOW}: 2592000\nspend_guard:\n  {WINDOW}: 30d\n", None),
+        (f"spend_guard.{WINDOW}: 2592000\n", {WINDOW: "30d"}),
+    ],
+)
+def test_a_wrong_window_beside_another_setting_stops_the_command(
+    home, capsys, monkeypatch, newer, older
+):
+    """A warning about the same name must not hide the error."""
+    monkeypatch.setattr(config_loader, "_config", None)
     ledger(home / "monitor.db", ["2001-01-01"])
-    monkeypatch.setenv(f"TOKENPAK_SPEND_GUARD_{name}", "30d")
+    if older:
+        (home / "config.json").write_text(json.dumps({"spend_guard": older}))
+    if newer:
+        (home / "config.yaml").write_text(newer)
+    else:
+        monkeypatch.setenv("TOKENPAK_CONFIG", str(home / "missing.yaml"))
+    code = cleanup.run_cleanup(apply=True, yes=True, older_than="3d", output_json=False)
+    assert code == 2 and WINDOW in capsys.readouterr().err
+    assert stamps(home / "monitor.db") == ["2001-01-01"]
+
+
+@pytest.mark.parametrize("value", ["30d", "-5"])
+@pytest.mark.parametrize("name", ["SESSION_WINDOW_SECONDS", "ROLLING_WINDOW_SECONDS"])
+def test_a_wrong_variable_stops_the_command(home, capsys, monkeypatch, name, value):
+    ledger(home / "monitor.db", ["2001-01-01"])
+    monkeypatch.setenv(f"TOKENPAK_SPEND_GUARD_{name}", value)
     check._profiles_and_policy.cache_clear()
     code = cleanup.run_cleanup(apply=True, yes=True, older_than="3d", output_json=False)
     assert code == 2 and name in capsys.readouterr().err

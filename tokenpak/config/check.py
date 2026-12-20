@@ -269,14 +269,21 @@ def _guard_limits() -> Any:
     In place of a wrong value, the proxy takes the built-in one, which can look back
     for a shorter time. So a wrong setting raises ``ValueError`` here.
     """
-    from tokenpak.core.config_loader import config_load_error, config_read_path
+    from tokenpak.core.config_loader import config_load_error, config_read_path, load_config
 
     limits = _profiles_and_policy()[1].load_config()
     damaged = config_load_error()  # Without a file, the defaults count.
     if damaged:
         raise ValueError(f"{damaged[0]}: {damaged[1]}")
+    for name, variable in (
+        ("session_window_seconds", "SESSION_WINDOW_SECONDS"),
+        ("rolling_caps_window_seconds", "ROLLING_WINDOW_SECONDS"),
+    ):
+        if getattr(limits, name) < 0:  # The check of the variables allows it.
+            raise ValueError(f"{name} (TOKENPAK_SPEND_GUARD_{variable}) must be 0 or more")
     path = config_read_path()
-    problems = check_file(path) if path.exists() else []
+    # Without the file, the guard still reads the settings of an older config.json.
+    problems = check_file(path) if path.exists() else check_settings(load_config())
     problems += check_variables(os.environ, names=False)
     for problem in problems:
         of_the_guard = problem.name.startswith((*GUARD_SECTIONS, "TOKENPAK_SPEND_GUARD_"))
@@ -486,8 +493,8 @@ def check_settings(data: Mapping[str, Any]) -> list[Problem]:
     without_effect: list[str] = []
 
     def add(error: bool, name: str, text: str) -> None:
-        if text:
-            found.setdefault(name, Problem(error, name, text))
+        if text and (name not in found or (error and not found[name].error)):
+            found[name] = Problem(error, name, text)  # An error counts before a warning.
 
     for wrong in ConfigValidator().validate(dict(data)):
         add(True, str(wrong.field), f"{wrong.message}. {wrong.suggestion}.")
@@ -580,6 +587,8 @@ def check_file(path: Path) -> list[Problem]:
     if older.exists() and path != older.resolve() and path == config_read_path().resolve():
         # The guard uses the settings of both files.
         for problem in check_settings(with_guard_settings(data, _read(older))):
-            if problem.error and _flat(problem.name) not in {_flat(old.name) for old in problems}:
+            if problem.error and _flat(problem.name) not in {
+                _flat(old.name) for old in problems if old.error
+            }:
                 problems.insert(0, problem._replace(text=f"{problem.text} See also {older}."))
     return problems
