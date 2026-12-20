@@ -132,7 +132,7 @@ Returns proxy version + uptime + vault status.
 
 ```json
 {
-  "version": "1.36.1",
+  "version": "1.37.0",
  "uptime_s": 336.5,
  "vault": { "available": true, "blocks": 13443, "ready": true }
 }
@@ -286,7 +286,7 @@ the costs leave those out.
 
 ```json
 {
-  "version": "1.36.1",
+  "version": "1.37.0",
  "uptime_s": 71.4,
  "mode": "hybrid",
  "profile": "balanced",
