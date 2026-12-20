@@ -161,10 +161,34 @@ def test_a_journal_in_another_folder_stays(home, capsys):
     stopped_in_the_middle(home / "companion" / "work" / "today" / "journal.db")
     (home / "companion" / "titles").mkdir()
     kept = outcomes(run(capsys), "Keep ")
-    reason = "a session journal or a budget history is in it"
+    reason = "records of your sessions or your budget are in it"
     assert kept == {home / "companion" / "work": ("skip", reason)}
     assert count(home / "companion" / "work" / "today" / "journal.db") == 3
     assert os.listdir(home / "companion") == ["work"]
+
+
+@pytest.mark.parametrize("name", ["capsules/a.md", "Pre-Send-Pending/line.json"])
+def test_records_without_a_journal_stay(home, capsys, name):
+    record = home / "companion" / "work" / name
+    record.parent.mkdir(parents=True)
+    record.write_text("{}")
+    (home / "companion" / "empty" / "capsules").mkdir(parents=True)
+    run(capsys)
+    assert record.exists()
+    assert os.listdir(home / "companion") == ["work"]
+
+
+def test_a_journal_beside_waiting_lines_stays(home, capsys):
+    run_folder = home / "companion" / "run"
+    stopped_in_the_middle(run_folder / "journal.db")
+    stopped_in_the_middle(run_folder / "old" / "journal.db")
+    for folder in ("launch-1", "pre-send-pending"):
+        (run_folder / folder).mkdir()
+        (run_folder / folder / "line.json").write_text("{}")
+    run(capsys)
+    assert not (run_folder / "launch-1").exists()
+    assert (run_folder / "pre-send-pending" / "line.json").exists()
+    assert count(run_folder / "journal.db") == count(run_folder / "old" / "journal.db") == 3
 
 
 def test_a_deleted_database_leaves_no_files(home, capsys):
@@ -332,7 +356,9 @@ def test_a_proxy_without_a_record_stops_the_delete(home, capsys, monkeypatch, pr
 
 
 def test_a_proxy_that_names_no_pid_stops_the_delete(home, capsys, monkeypatch, program):
-    monkeypatch.setattr(_Answer, "health", {"status": "ok", "version": "1.0.0"})
+    """As versions before 1.16.0 answered."""
+    health = {"status": "ok", "version": "1.0.0", "compression_ratio_avg": 0.0}
+    monkeypatch.setattr(_Answer, "health", health)
     (home / "monitor.db").write_bytes(b"rows")
     receipt = run(capsys, code=1)
     (check,) = (line for line in receipt["operations"] if line["phase"] == "check")
@@ -355,7 +381,9 @@ def test_a_program_without_a_whole_answer_stops_the_delete(home, capsys, monkeyp
     assert lifecycle.probe_health(program, timeout=0.2) == (False, {})
 
 
-@pytest.mark.parametrize("health", [{"status": "ok"}, ["version"], "version", None])
+@pytest.mark.parametrize(
+    "health", [{"status": "ok"}, {"status": "ok", "version": "2.3.1"}, ["version"], "version", None]
+)
 def test_another_program_on_the_port_stops_nothing(home, capsys, monkeypatch, program, health):
     monkeypatch.setattr(_Answer, "health", health)
     (home / "monitor.db").write_bytes(b"rows")
@@ -389,13 +417,14 @@ def install_gemini():
 
 
 def uninstall_gemini(capsys, mode="soft"):
-    """Run the real command. Return its exit code and the result of the Gemini step."""
+    """Run the real command. Return its exit code, the Gemini step and the errors."""
     args = argparse.Namespace(soft=mode == "soft", hard=mode == "hard", yes=True, json=True)
     capsys.readouterr()
     code = _cli_core.cmd_uninstall(args)
-    receipt = json.loads(capsys.readouterr().out)
+    output = capsys.readouterr()
+    receipt = json.loads(output.out)
     (line,) = (line for line in receipt["operations"] if "Gemini" in line["op"])
-    return code, line["outcome"], line["detail"]
+    return code, line["outcome"], line["detail"], output.err
 
 
 @pytest.mark.parametrize("mode", ["soft", "hard"])
@@ -405,7 +434,7 @@ def test_the_command_removes_the_gemini_companion(home, capsys, tmp_path, mode):
     assert before
     assert uninstall_gemini(capsys, mode)[:2] == (0, "done")
     assert [path for path in before if path.exists() and "tokenpak" in path.read_text()] == []
-    assert uninstall_gemini(capsys, mode) == (0, "noop", "Gemini companion not present")
+    assert uninstall_gemini(capsys, mode) == (0, "noop", "Gemini companion not present", "")
 
 
 @pytest.mark.parametrize("name", ["settings.json", "config/mcp_config.json", "config/hooks.json"])
@@ -415,7 +444,8 @@ def test_a_gemini_file_that_cannot_be_read_is_an_error(home, capsys, tmp_path, n
     file = tmp_path / ".gemini" / name
     text = "// my own note\n" + file.read_text(encoding="utf-8")
     file.write_text(text, encoding="utf-8")
-    assert uninstall_gemini(capsys)[:2] == (1, "fail")
+    code, outcome, _, errors = uninstall_gemini(capsys)
+    assert (code, outcome, str(file) in errors) == (1, "fail", True)
     assert file.read_text(encoding="utf-8") == text
     # Without an entry of TokenPak, the same file is no problem.
     file.write_text("// my own note\n{}", encoding="utf-8")
@@ -427,7 +457,7 @@ def test_a_user_without_the_gemini_companion_gets_no_files(home, capsys, tmp_pat
     folder.mkdir()
     (folder / "settings.json").write_text('{"theme": "dark"} // mine')
     (folder / "GEMINI.md").write_text("My rules", encoding="utf-16")
-    assert uninstall_gemini(capsys) == (0, "noop", "Gemini companion not present")
+    assert uninstall_gemini(capsys) == (0, "noop", "Gemini companion not present", "")
     assert sorted(os.listdir(folder)) == ["GEMINI.md", "settings.json"]
 
 

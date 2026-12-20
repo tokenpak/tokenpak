@@ -439,8 +439,8 @@ def _check_no_proxy() -> "tuple[str, str]":
     if not lifecycle.port_in_use(port):
         return _OUTCOME_NOOP, f"no TokenPak proxy on port {port}"
     end_it = (
-        "End this program. If it does not use this TokenPak home, set TOKENPAK_PORT to "
-        "the port of this home."
+        "End this program. If it is no proxy of this TokenPak home, set TOKENPAK_PORT to "
+        "a port that no program uses."
     )
     try:
         health = lifecycle._ask_health(port, _HEALTH_TIMEOUT_S)
@@ -450,7 +450,8 @@ def _check_no_proxy() -> "tuple[str, str]":
         )
     except Exception:
         health = {}  # No TokenPak proxy answers like this.
-    if "version" in health:
+    # ``pid`` is newer than the two other names. Many programs have a ``version`` only.
+    if "version" in health and ("pid" in health or "compression_ratio_avg" in health):
         pid = health.get("pid")
         return _OUTCOME_FAIL, (
             f"a TokenPak proxy{f' (PID {pid})' if isinstance(pid, int) else ''} still runs on "
@@ -543,6 +544,13 @@ class _Purge:
         if path not in self.delete and self.plain(path):
             self.delete.append(path)
 
+    def add_unless_records(self, path: Path) -> None:
+        """Delete *path*, unless it is a folder with records in it."""
+        if _holds_records(path):
+            self.kept.append((path, "records of your sessions or your budget are in it"))
+        else:
+            self.add(path)
+
     def add_database(self, file: Path, owned: Container[str]) -> bool:
         """Sort one file of a database. Return whether it is one.
 
@@ -580,12 +588,14 @@ def _is_record(name: str) -> bool:
 
 
 def _holds_records(folder: Path) -> bool:
-    """Whether a journal or a budget history is somewhere in *folder*.
+    """Whether a journal, a budget history, capsules or waiting lines are in *folder*.
 
     ``TOKENPAK_COMPANION_JOURNAL_DIR`` can name a folder inside ``companion/``.
     """
     for place, folders, files in os.walk(folder):
         if any(_is_record(name) for name in files):
+            return True
+        if Path(place).name.casefold() in (_CAPSULES, _WAITING_LINES) and (folders or files):
             return True
         try:
             folders[:] = [name for name in folders if not _storage.is_link(Path(place, name))]
@@ -635,12 +645,12 @@ def _hard_targets(home: Path, keep_data: bool) -> _Purge:
         elif name == _RUN and _has_entries(child / _WAITING_LINES):
             purge.retained.append(child / _WAITING_LINES)
             for entry in _children(child, purge):
-                if entry.name.casefold() != _WAITING_LINES:
-                    purge.add(entry)
-        elif _holds_records(child):
-            purge.kept.append((child, "a session journal or a budget history is in it"))
+                if _is_record(entry.name):
+                    purge.retained.append(entry)
+                elif entry.name.casefold() != _WAITING_LINES:
+                    purge.add_unless_records(entry)
         else:
-            purge.add(child)
+            purge.add_unless_records(child)
     return purge
 
 
@@ -1085,13 +1095,17 @@ def run_uninstall(
 
 
 def _silenced(fn: Callable[[], "tuple[str, str]"]) -> "tuple[str, str]":
-    """Run *fn* with stdout redirected to /dev/null (keeps --json clean)."""
+    """Run *fn* without its output, which keeps ``--json`` clean. Errors go to stderr."""
     import contextlib
     import io
 
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        return fn()
+        result = fn()
+    for line in buf.getvalue().splitlines():
+        if line.lstrip().startswith("[!!]"):  # The reason of an error is in no receipt.
+            print(line.strip(), file=sys.stderr)
+    return result
 
 
 def _finish(receipt: Receipt, output_json: bool, *, dry: bool) -> int:
