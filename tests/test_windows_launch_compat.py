@@ -210,6 +210,67 @@ def test_windows_codex_launch_routes_without_bypass_and_propagates_exit(codex_pr
     assert env.get("PATH") != "ignored"
 
 
+@pytest.mark.parametrize(
+    "answer,known", [(0, True), (1, False), (2, True), (OSError(), True), ("late", True)]
+)
+def test_windows_codex_gives_the_server_the_settings_of_today(
+    codex_profile, monkeypatch, tmp_path, answer, known
+):
+    """Codex refuses a server that has settings but no command, so the launcher asks first."""
+    _state, binary = codex_profile
+    calls, questions = [], []
+
+    def ask(command, **options):
+        questions.append(command)
+        if answer == "late":
+            raise subprocess.TimeoutExpired(command, options["timeout"])
+        if isinstance(answer, OSError):
+            raise answer
+        return SimpleNamespace(returncode=answer)
+
+    monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
+    monkeypatch.setattr(windows_launcher.subprocess, "run", ask)
+    monkeypatch.setattr(
+        windows_launcher.subprocess, "call", lambda args, **kw: calls.append((args, kw)) or 0
+    )
+    for name, value in {
+        "TOKENPAK_COMPANION_JOURNAL_DIR": str(tmp_path / "journal"),
+        "TOKENPAK_PROXY_URL": "http://127.0.0.1:8123",
+        "TOKENPAK_FORECAST_ROUTING": "direct",
+        "TOKENPAK_FOOTER_ITEMS": "model",
+    }.items():
+        monkeypatch.setenv(name, value)
+    for name in ("TOKENPAK_HOME", "TOKENPAK_COMPANION_BUDGET", "TOKENPAK_COMPANION_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    table = f"mcp_servers.{windows_launcher.SERVER_NAME}.env."
+    mine = f'{table}TOKENPAK_FOOTER_ITEMS="guard"'
+    assert windows_launcher.main(["exec", "-c", mine, "hello"]) == 0
+    ((args, options),) = calls
+    assert questions == [
+        [str(binary), "-c", mine, "mcp", "get", windows_launcher.SERVER_NAME],
+    ]
+    found = [word.partition("=") for word in args if word.startswith(table)]
+    settings = {key.removeprefix(table): json.loads(value) for key, _, value in found}
+    expected = {
+        "TOKENPAK_COMPANION_SESSION_DIR": options["env"][binding.ENV],
+        "TOKENPAK_COMPANION_JOURNAL_DIR": str(tmp_path / "journal"),
+        "TOKENPAK_COMPANION_PROFILE": "balanced",
+        "TOKENPAK_COMPANION_BUDGET": "0",
+        "TOKENPAK_PROXY_URL": "http://127.0.0.1:8123",
+        "TOKENPAK_FORECAST_ROUTING": "proxy",
+    }
+    assert settings == {"TOKENPAK_FOOTER_ITEMS": "guard", **(expected if known else {})}
+    assert len(found) == len(settings)
+    assert options["env"]["TOKENPAK_FORECAST_ROUTING"] == "proxy"
+    assert not BYPASS_FLAGS & set(args)
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "chosen"))
+    (tmp_path / "chosen").mkdir()
+    assert windows_launcher.main(["exec", "hello"]) == 0
+    home = table + "TOKENPAK_HOME=" + json.dumps(str(tmp_path / "chosen"))
+    assert (home in calls[-1][0]) is known
+
+
 @pytest.mark.parametrize("writable", [True, False])
 def test_windows_codex_launch_repairs_hooks_that_cannot_start(
     codex_profile, monkeypatch, tmp_path, capsys, writable

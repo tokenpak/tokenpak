@@ -40,6 +40,7 @@ from tokenpak import _paths
 from .. import _proxy_endpoint as _endpoint
 from .. import _titles
 from ..config import CompanionConfig
+from . import _mcp_env
 from .accounting import (
     build_receipt,
     empty_usage,
@@ -1044,16 +1045,6 @@ def main(
         env["TOKENPAK_COMPANION_PYTHON"] = sys.executable
         session_dir = create_launch_dir(config.run_dir)
         env[session_dir_env] = str(session_dir)
-        # A per-launch override reaches the MCP subprocess even when its native
-        # environment allowlist omits inherited TokenPak variables. Never persist it.
-        args = [
-            "-c",
-            "mcp_servers.tokenpak-companion.env."
-            + session_dir_env
-            + "="
-            + json.dumps(str(session_dir)),
-            *args,
-        ]
         if receipt_out and run_id:
             env["TOKENPAK_CODEX_RECEIPT_OUT"] = receipt_out
             env["TOKENPAK_CODEX_RUN_ID"] = run_id
@@ -1074,6 +1065,21 @@ def main(
             forwarded, session_id=run_id or session_dir.name
         )
         setup["traffic_routing"] = "tokenpak_local_proxy" if proxy_routed else "client_default"
+        env["TOKENPAK_FORECAST_PROXY"] = _tokenpak_openai_base_url()
+        env["TOKENPAK_FORECAST_ROUTING"] = "proxy" if proxy_routed else "unknown"
+        if mcp_registered:
+            # These settings must count, whatever the first setup stored for the server.
+            forwarded = [
+                *_mcp_env.options(
+                    args,
+                    env,
+                    session_dir=session_dir,
+                    journal_dir=config.journal_dir,
+                    profile=config.profile,
+                    budget=config.budget_daily_usd,
+                ),
+                *forwarded,
+            ]
         if proxy_routed:
             print(
                 "tokenpak: Codex traffic routed through the healthy local TokenPak proxy",
@@ -1102,8 +1108,6 @@ def main(
         start_monotonic = time.monotonic()
         writer = None
         panel = None
-        env["TOKENPAK_FORECAST_PROXY"] = _tokenpak_openai_base_url()
-        env["TOKENPAK_FORECAST_ROUTING"] = "proxy" if proxy_routed else "unknown"
         try:
             if show_display and config.enabled:
                 try:
