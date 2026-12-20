@@ -19,6 +19,9 @@ Rules, in one place:
   created from a snapshot through the SQLite backup API; an existing one gets
   rows merged in a transaction. Two request ledgers of different versions get the
   schema of this version first, the legacy one in its snapshot only.
+* The entries of a context store (``ctx_store.db``) form a chain of hashes, so two
+  stores are never mixed. A store that continues the other one is kept or taken as a
+  whole. Two stores with different histories are a conflict.
 * Every target file is backed up under ``<canonical>/backups/home-migrate-<utc>/``
   immediately before it is first modified.
 * The default is a dry run. ``--apply`` writes, and only while TokenPak is idle.
@@ -69,6 +72,7 @@ _SQLITE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
 _BATCH = 5000
 _LICENSE = "license.json"
 _LEDGER = "monitor.db"
+_CONTEXT = "ctx_store.db"
 _LEGACY_SUFFIX = ".legacy"
 
 #: ``outcome`` in the JSON report. Only ``complete`` is a finished migration.
@@ -427,6 +431,53 @@ def _merge_table(
     return dest.total_changes - before
 
 
+def _merge_context(snapshot: Path, dest: sqlite3.Connection) -> tuple[Optional[str], int]:
+    """Take the context store *snapshot* as a whole if it continues *dest*, as ``_merge_db``."""
+    from tokenpak.context.store import _audit_hashes
+
+    with closing(sqlite3.connect(str(snapshot))) as src:
+        if difference := _schema_difference(_tables(src), _tables(dest)):
+            return difference, 0
+        if _digest(src) == _digest(dest):
+            return None, 0
+        # A store without objects has at most refusals in its audit. It counts as empty.
+        if not src.execute("SELECT COUNT(*) FROM ctx_objects").fetchone()[0]:
+            return None, 0
+        theirs = _audit_hashes(src)
+        dest.execute("PRAGMA secure_delete=ON")  # Revoked bytes must not stay in the file.
+        dest.execute("ATTACH DATABASE ? AS _legacy", (str(snapshot),))
+        try:
+            dest.execute("BEGIN IMMEDIATE")
+            try:
+                ours = _audit_hashes(dest)
+                before = dest.execute("SELECT COUNT(*) FROM main.ctx_objects").fetchone()[0]
+                if theirs is None or ours is None:
+                    which = "legacy" if theirs is None else "canonical"
+                    return f"{_HISTORY} (the {which} audit chain is broken)", 0
+                if not theirs or (before and not ours):
+                    which = "canonical" if theirs else "legacy"
+                    return f"{_HISTORY} (the {which} audit chain is empty)", 0
+                if theirs == ours[: len(theirs)]:
+                    return None, 0
+                if before and ours != theirs[: len(ours)]:
+                    return f"{_HISTORY} (both have entries of their own)", 0
+                for name in ("ctx_objects", "ctx_audit"):
+                    cols = ", ".join(row[1] for row in dest.execute(f"PRAGMA table_info({name})"))
+                    dest.execute(f"DELETE FROM main.{name}")
+                    dest.execute(
+                        f"INSERT INTO main.{name} ({cols}) SELECT {cols} FROM _legacy.{name}"
+                    )
+                after = dest.execute("SELECT COUNT(*) FROM main.ctx_objects").fetchone()[0]
+                dest.execute("COMMIT")
+            finally:
+                if dest.in_transaction:
+                    dest.execute("ROLLBACK")
+        finally:
+            dest.execute("DETACH DATABASE _legacy")
+        return None, max(0, len(theirs) - len(ours)) + max(0, after - before)
+
+
+_HISTORY = "two context stores cannot be mixed"
 _VIRTUAL = "virtual tables cannot be merged"
 
 
@@ -453,17 +504,13 @@ def _digest_path(path: Path) -> dict[str, tuple[Any, ...]]:
         conn.close()
 
 
-def _virtual_table_db(snap: Path, dest: Path, rel: str, ctx: _Ctx, same: bool) -> Item:
-    """A database with virtual tables is not merged row by row.
+def _database_beside(snap: Path, dest: Path, rel: str, ctx: _Ctx, reason: str) -> Item:
+    """Keep the canonical database and save the legacy one beside it.
 
-    Identical content is already migrated (SKIP-identical). Otherwise the
-    canonical database is kept and the legacy one is saved beside it, as for any
-    other file that differs.
+    For a database that is not merged row by row, as for any other file that differs.
     """
-    if same:
-        return Item(rel, SKIP_IDENTICAL, "same content")
     side = dest.with_name(dest.name + _LEGACY_SUFFIX)
-    detail = f"{_VIRTUAL}; canonical kept, legacy copy beside it as {side.name}"
+    detail = f"{reason}; canonical kept, legacy copy beside it as {side.name}"
     if side.exists() and _is_sqlite_content(side) and _digest_path(side) == _digest_path(snap):
         return Item(rel, CONFLICT, detail, side=side.name)
     if ctx.apply:
@@ -694,7 +741,8 @@ def _process_sqlite(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
     conn = sqlite3.connect(str(target), timeout=1.0, isolation_level=None)
     try:
         try:
-            reason, added = _merge_db(snap, conn)
+            merge = _merge_context if dest.name == _CONTEXT else _merge_db
+            reason, added = merge(snap, conn)
             if reason == _VIRTUAL:
                 same = _digest(conn) == _digest_path(snap)
             else:
@@ -705,8 +753,10 @@ def _process_sqlite(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
             raise
     finally:
         conn.close()
-    if reason == _VIRTUAL:
-        return _virtual_table_db(snap, dest, rel, ctx, same)
+    if same:
+        return Item(rel, SKIP_IDENTICAL, "same content")
+    if reason and reason.startswith((_VIRTUAL, _HISTORY)):
+        return _database_beside(snap, dest, rel, ctx, reason)
     if reason:
         return Item(rel, CONFLICT, f"{reason}; nothing copied")
     if added == 0:

@@ -627,19 +627,26 @@ def cmd_context_packcheck(args: Any) -> int:
     return 0 if all_ok else 1
 
 
-def cmd_context_store_put(args: Any) -> int:
-    from tokenpak.context import ContextStore
+def _store_error(exc: Any) -> int:
+    print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)
+    return 1
 
-    store = ContextStore(Path(args.store))
+
+def cmd_context_store_put(args: Any) -> int:
+    from tokenpak.context import ContextStore, HandoffCodecError
+
     data = Path(args.file).read_bytes()
-    entry = store.put(
-        data,
-        writer=args.writer,
-        recipients=args.recipient,
-        kind=args.kind,
-        summary=args.summary,
-        ttl_s=args.ttl,
-    )
+    try:
+        entry = ContextStore(Path(args.store)).put(
+            data,
+            writer=args.writer,
+            recipients=args.recipient,
+            kind=args.kind,
+            summary=args.summary,
+            ttl_s=args.ttl,
+        )
+    except HandoffCodecError as exc:
+        return _store_error(exc)
     if getattr(args, "json", False):
         print(json.dumps(entry.to_dict(), indent=2))
     else:
@@ -650,12 +657,14 @@ def cmd_context_store_put(args: Any) -> int:
 def cmd_context_store_resolve(args: Any) -> int:
     from tokenpak.context import ContextStore, HandoffCodecError
 
-    store = ContextStore(Path(args.store))
     try:
-        raw = store.resolve_chunk(args.sha256, recipient=args.recipient, max_bytes=args.max_bytes)
+        if not Path(args.store).is_file():  # A lookup never creates a store.
+            raise HandoffCodecError("not_resolvable", "artifact unavailable or unauthorized")
+        raw = ContextStore(Path(args.store)).resolve_chunk(
+            args.sha256, recipient=args.recipient, max_bytes=args.max_bytes
+        )
     except HandoffCodecError as exc:
-        print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)
-        return 1
+        return _store_error(exc)
     sys.stdout.buffer.write(raw)
     return 0
 
@@ -740,7 +749,7 @@ def cmd_context_route_eval(args: Any) -> int:
 
 
 def cmd_context_hook(args: Any) -> int:
-    from tokenpak.context import ContextStore, build_cache_stable_prompt
+    from tokenpak.context import ContextStore, HandoffCodecError, build_cache_stable_prompt
 
     raw_text = (
         sys.stdin.read()
@@ -754,24 +763,27 @@ def cmd_context_hook(args: Any) -> int:
     if not isinstance(chunks, list):
         raise ValueError("chunks must be a list of {kind, text} objects")
 
-    store = ContextStore(args.store)
     manifest: list[Any] = []
     raw_chunk_bytes = 0
-    for idx, ch in enumerate(chunks):
-        if not isinstance(ch, dict):
-            continue
-        kind = str(ch.get("kind", f"chunk-{idx}"))
-        text = str(ch.get("text", ""))
-        data = text.encode("utf-8")
-        raw_chunk_bytes += len(data)
-        entry = store.put(
-            data,
-            kind=kind,
-            writer=str(args.writer),
-            recipients=[str(args.recipient)],
-            ttl_s=float(args.ttl),
-        )
-        manifest.append(entry)
+    try:
+        store = ContextStore(args.store)
+        for idx, ch in enumerate(chunks):
+            if not isinstance(ch, dict):
+                continue
+            kind = str(ch.get("kind", f"chunk-{idx}"))
+            text = str(ch.get("text", ""))
+            data = text.encode("utf-8")
+            raw_chunk_bytes += len(data)
+            entry = store.put(
+                data,
+                kind=kind,
+                writer=str(args.writer),
+                recipients=[str(args.recipient)],
+                ttl_s=float(args.ttl),
+            )
+            manifest.append(entry)
+    except HandoffCodecError as exc:
+        return _store_error(exc)
 
     manifest_entries = [{**e.to_dict(), "uri": f"ctx://{e.sha256}"} for e in manifest]
     dynamic_blocks: list[dict[str, str]] = [
