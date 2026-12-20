@@ -22,6 +22,7 @@ import pytest
 from tests.cli._cleanup_home import database, folder, ledger, picture, stamps
 from tokenpak import _cli_core, _paths
 from tokenpak.cli.commands import cleanup
+from tokenpak.config import check
 from tokenpak.core import config_loader
 from tokenpak.core.runtime import _cleanup_plan, _launch_lease, lifecycle
 
@@ -347,6 +348,8 @@ def test_requests_that_a_spend_limit_counts_stay(home, capsys, monkeypatch):
     [
         ("windw_seconds: 9", "windw_seconds"),
         ("window_seconds: .inf", "infinity"),
+        ("window_seconds: 30 days", "rolling_caps.window_seconds: must be a whole number"),
+        ("window_seconds: -1", "must be 0 or more"),
         ("window_seconds: 99999999\n  broken: [", "config.yaml"),
     ],
 )
@@ -358,6 +361,59 @@ def test_settings_that_cannot_be_read_stop_the_command(home, capsys, monkeypatch
     code = cleanup.run_cleanup(apply=True, yes=True, older_than="7d", output_json=False)
     assert code == 2 and problem in capsys.readouterr().err
     assert stamps(home / "monitor.db") == ["2001-01-01"]
+
+
+WINDOW = "session_window_seconds"
+WRONG_NUMBERS = ["30d", "ten days", "2592000,0", "''", "[]", "true", "1.5"]
+
+
+@pytest.mark.parametrize("value", WRONG_NUMBERS)
+@pytest.mark.parametrize("section", ["spend_guard", "tip_spend_guard"])
+def test_a_wrong_window_in_the_file_stops_the_command(home, capsys, monkeypatch, section, value):
+    """The proxy takes one hour for it. But the user wanted more, so this must not count."""
+    monkeypatch.setattr(config_loader, "_config", None)
+    times = [str(date.today() - timedelta(days=days)) for days in (70, 40)]
+    ledger(home / "monitor.db", times)
+    (home / "config.yaml").write_text(f"{section}:\n  {WINDOW}: {value}\n")
+    for apply in (True, False):
+        code = cleanup.run_cleanup(apply=apply, yes=True, older_than="3d", output_json=False)
+        said = capsys.readouterr().err
+        assert code == 2 and WINDOW in said and "nothing was changed" in said
+    assert stamps(home / "monitor.db") == times
+
+
+@pytest.mark.parametrize("newer", [None, "profile: balanced\n"])
+def test_a_wrong_window_in_the_older_file_stops_the_command(home, capsys, monkeypatch, newer):
+    monkeypatch.setattr(config_loader, "_config", None)
+    ledger(home / "monitor.db", ["2001-01-01"])
+    (home / "config.json").write_text(json.dumps({"spend_guard": {WINDOW: "30d"}}))
+    if newer:
+        (home / "config.yaml").write_text(newer)
+    code = cleanup.run_cleanup(apply=True, yes=True, older_than="3d", output_json=False)
+    assert code == 2 and WINDOW in capsys.readouterr().err
+    assert stamps(home / "monitor.db") == ["2001-01-01"]
+
+
+@pytest.mark.parametrize("name", ["SESSION_WINDOW_SECONDS", "ROLLING_WINDOW_SECONDS"])
+def test_a_wrong_variable_stops_the_command(home, capsys, monkeypatch, name):
+    ledger(home / "monitor.db", ["2001-01-01"])
+    monkeypatch.setenv(f"TOKENPAK_SPEND_GUARD_{name}", "30d")
+    check._profiles_and_policy.cache_clear()
+    code = cleanup.run_cleanup(apply=True, yes=True, older_than="3d", output_json=False)
+    assert code == 2 and name in capsys.readouterr().err
+    assert stamps(home / "monitor.db") == ["2001-01-01"]
+
+
+def test_another_wrong_setting_and_a_warning_do_not_stop_it(home, capsys, monkeypatch):
+    monkeypatch.setattr(config_loader, "_config", None)
+    times = [str(date.today() - timedelta(days=days)) for days in (70, 40)]
+    ledger(home / "monitor.db", times)
+    (home / "config.yaml").write_text(
+        f"profile: zzz\nreroute:\n  mode: 7\nspend_guard:\n  {WINDOW}: {50 * 86_400}\n"
+        "  audit_min_cost_usd: 5\n"
+    )
+    assert run(capsys, older_than="3d")["ledger_rows", "monitor.db"]["count"] == 1
+    assert stamps(home / "monitor.db") == times[1:]
 
 
 def test_the_ledger_is_the_file_that_the_proxy_takes(home, capsys, tmp_path, monkeypatch):

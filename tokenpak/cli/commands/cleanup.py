@@ -81,16 +81,16 @@ def _first_day(older_than: Optional[str]) -> Optional[str]:
     found = re.fullmatch(r"([0-9]{1,6})d", older_than.strip())
     if not found or not int(found[1]):
         raise ValueError(f"--older-than needs a number of days such as 30d, not {older_than!r}")
-    from tokenpak.config.check import _profiles_and_policy
-    from tokenpak.core import config_loader
+    from tokenpak.config.check import _guard_limits
 
-    limits = _profiles_and_policy()[1].load_config()
-    damaged = config_loader.config_load_error()  # Without a file, the defaults count.
-    if damaged:
+    try:
+        limits = _guard_limits()
+    except (ValueError, OverflowError) as exc:
+        text = f"{exc}".rstrip(". ")
         raise ValueError(
-            f"{damaged[0]}: {damaged[1]} A spend limit in it can count old requests, "
-            "so nothing was changed."
-        )
+            f"{text}. A spend limit can count old requests, so nothing was changed. "
+            "`tokenpak config validate` checks all settings."
+        ) from None
     counted_s = max(limits.session_window_seconds, limits.rolling_caps_window_seconds)
     return _plan.first_day_to_keep(int(found[1]), counted_s)
 

@@ -263,6 +263,28 @@ def _profiles_and_policy() -> tuple[tuple[str, ...], ModuleType]:
                     delattr(holder, child)
 
 
+def _guard_limits() -> Any:
+    """The settings of the guard, for a command that deletes what its limits count.
+
+    In place of a wrong value, the proxy takes the built-in one, which can look back
+    for a shorter time. So a wrong setting raises ``ValueError`` here.
+    """
+    from tokenpak.core.config_loader import config_load_error, config_read_path
+
+    limits = _profiles_and_policy()[1].load_config()
+    damaged = config_load_error()  # Without a file, the defaults count.
+    if damaged:
+        raise ValueError(f"{damaged[0]}: {damaged[1]}")
+    path = config_read_path()
+    problems = check_file(path) if path.exists() else []
+    problems += check_variables(os.environ, names=False)
+    for problem in problems:
+        of_the_guard = problem.name.startswith((*GUARD_SECTIONS, "TOKENPAK_SPEND_GUARD_"))
+        if problem.error and (of_the_guard or not problem.name):
+            raise ValueError(str(problem))
+    return limits
+
+
 def _guard_settings() -> Iterator[tuple[str, object]]:
     """Each setting of the Spend Guard, with its default value."""
     policy = _profiles_and_policy()[1]
