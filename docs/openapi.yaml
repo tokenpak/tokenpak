@@ -222,11 +222,12 @@ paths:
         are reported as unavailable, never as an invented zero. Loopback
         clients require no proxy credential. Non-loopback clients must set
         `TOKENPAK_PROXY_AUTH_TOKEN` on the proxy and send the matching value as
-        `Authorization: Bearer <token>`; when the setting is absent,
+        `Authorization: Bearer <token>` or `X-TokenPak-Auth: <token>`; when the setting is absent,
         non-loopback access fails closed with 403.
       tags: [health]
       security:
         - ProxyBearerAuth: []
+        - ProxyTokenHeader: []
         - {}
       parameters:
         - name: deep
@@ -733,6 +734,13 @@ components:
         Proxy-level token from `TOKENPAK_PROXY_AUTH_TOKEN`. Required only for
         non-loopback clients. This credential is removed before upstream
         forwarding and is distinct from provider credentials.
+    ProxyTokenHeader:
+      type: apiKey
+      in: header
+      name: X-TokenPak-Auth
+      description: |
+        The same token for a client that needs `Authorization` for its provider.
+        This header is never forwarded.
 
   schemas:
 
