@@ -363,7 +363,7 @@ def test_a_line_separator_in_an_answer_is_no_line_end(ask, provider, end):
 @pytest.mark.parametrize("size", [1, 7, 64, 100_000])
 def test_the_network_can_cut_an_answer_anywhere(ask, provider, size):
     data = ANSWERS[provider]().replace("hello", "h\u00e9llo ?").encode()
-    data = data.replace(b"?", b"\xff")  # Not UTF-8.
+    data = data.replace(b"?", b"\xff").rstrip()  # Not UTF-8, and no end of the last line.
     pieces = [data[start : start + size] for start in range(0, len(data), size)]
     result, _ = ask(iter(pieces), provider=provider)
     assert (result.error, result.turns[0].usage_known) == ("", True)
@@ -582,7 +582,9 @@ def codex_done(tokens, cached, output):
     return {"type": "turn.completed", "usage": usage}
 
 
-@pytest.mark.parametrize("command", ["codex exec", "tokenpak codex exec"])
+@pytest.mark.parametrize(
+    "command", ["codex exec", "tokenpak codex exec", "/home/claude/bin/codex exec"]
+)
 def test_codex_continues_its_thread(program, command):
     """The shapes are those of Codex, which counts the tokens of the whole thread."""
     said = {"type": "item.completed", "item": {"type": "agent_message", "text": "hi"}}
@@ -638,7 +640,7 @@ def claude_output(**more):
     )
 
 
-@pytest.mark.parametrize("command", ["claude -p", "tokenpak claude -p", "claude"])
+@pytest.mark.parametrize("command", ["claude -p", "tokenpak claude -p", "claude", "Claude -p"])
 def test_claude_continues_its_session(program, command):
     calls = program((0, claude_output()), (0, claude_output()))
     result = run_command(command, "anthropic", SONNET)
