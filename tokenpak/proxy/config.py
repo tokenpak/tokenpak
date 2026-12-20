@@ -107,6 +107,7 @@ from typing import TYPE_CHECKING, Callable, Dict, Optional, TypeVar, cast
 import urllib3
 
 from tokenpak import _paths
+from tokenpak.core.runtime._proxy_port import selected_port
 from tokenpak.core.validation_gate import _configured_validation_gate_cap
 from tokenpak.proxy.adapters import build_default_registry
 
@@ -327,7 +328,8 @@ def setting_origin(env_var: str) -> str:
     return "default"
 
 
-PROXY_PORT = _cfg("port", 8766, "TOKENPAK_PORT", int)
+# A wrong value gives the default here; the commands that start a proxy refuse it.
+PROXY_PORT = selected_port(strict=False)
 LISTEN_ADDRESS = _cfg("listen_address", "127.0.0.1", "TOKENPAK_BIND_ADDRESS", str)
 PROXY_AUTH_KEY = os.environ.get("TOKENPAK_PROXY_KEY", "")
 DASHBOARD_AUTH_ENABLED = _cfg("dashboard.require_token", False, "TOKENPAK_DASHBOARD_AUTH", bool)

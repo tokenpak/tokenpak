@@ -128,6 +128,8 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 from starlette.types import ASGIApp
 
+from tokenpak.core.runtime._proxy_port import selected_port
+
 from .circuit_breaker import provider_from_url
 from .prompt_builder import apply_stable_cache_control, is_anthropic_messages_url
 from .router import GOOGLE_PATHS
@@ -156,7 +158,7 @@ class _BackgroundTask(Protocol):
 # Configuration
 # ---------------------------------------------------------------------------
 
-PROXY_PORT = int(os.environ.get("TOKENPAK_PORT", "8766"))
+PROXY_PORT = selected_port(strict=False)
 MAX_CONCURRENCY = int(os.environ.get("TOKENPAK_CONCURRENCY", "200"))
 HTTPX_POOL_SIZE = int(os.environ.get("TOKENPAK_HTTPX_POOL_SIZE", "100"))
 HTTPX_TIMEOUT = float(os.environ.get("TOKENPAK_HTTPX_TIMEOUT", "300"))
