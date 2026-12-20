@@ -272,8 +272,10 @@ def run_install_cmd(args: Any) -> None:
     if getattr(args, "systemd", False):
         install_systemd_unit(proxy_url=proxy_url)
 
-    # Auto-detect and configure OpenClaw if installed
-    _setup_openclaw_if_present(proxy_url)
+    # Never silently mutate unrelated OpenClaw configs during Claude Code setup.
+    # Require explicit opt-in via ``include_openclaw``.
+    if getattr(args, "include_openclaw", False):
+        _setup_openclaw_if_present(proxy_url)
 
 
 def _setup_openclaw_if_present(proxy_url: str) -> None:
