@@ -238,7 +238,7 @@ View and edit config
   - `--dry-run`
   - `--merge` — Merge strategy (default: merge) — choices: `replace`, `merge`, `diff`
 - `validate`
-  - `--config` — Path to proxy config file (JSON/YAML) to validate against schema
+  - `--config` — Check this file and not the one in effect (YAML or JSON)
 - `show`
   - `--json` — Output as JSON
 - `init`

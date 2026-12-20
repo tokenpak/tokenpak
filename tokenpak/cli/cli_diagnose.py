@@ -11,7 +11,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, cast
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
 from tokenpak import _paths
@@ -108,29 +108,17 @@ def _check_config(verbose: bool) -> DiagResult:
             data={"path": str(config_path), "found": False},
         )
 
-    # Use comprehensive config validator
     try:
-        from .cli_validate_config import ConfigValidator
+        from tokenpak.config.check import check_file, count
 
-        validator_factory = cast(Callable[[], Any], ConfigValidator)
-        validator = validator_factory()
-        exit_code, errors, warnings = validator.validate(str(found_path))
-
-        # Determine severity based on exit code
-        if exit_code == 0:
-            severity = OK
-            msg = f"Config: Valid ({found_path.name})"
-            detail = "All validation checks passed"
-        elif exit_code == 2:
-            severity = WARNING
-            msg = f"Config: Valid with warnings ({found_path.name})"
-            detail = (
-                f"{len(warnings)} warning(s) — review with: tokenpak validate-config {found_path}"
-            )
-        else:  # exit_code == 1
-            severity = ERROR
-            msg = f"Config: Invalid ({found_path.name})"
-            detail = f"{len(errors)} error(s) — run: tokenpak validate-config {found_path}"
+        problems = check_file(found_path)
+        errors = sum(problem.error for problem in problems)
+        severity = ERROR if errors else WARNING if problems else OK
+        state = "Invalid" if errors else "Valid with warnings" if problems else "Valid"
+        msg = "\n      ".join([f"Config: {state} ({found_path.name})", *map(str, problems)])
+        detail = "All validation checks passed"
+        if problems:
+            detail = f"{count(problems)} — run: tokenpak config validate"
 
         env_vars = {
             "TOKENPAK_PORT": _effective("TOKENPAK_PORT", "8766"),
@@ -153,8 +141,8 @@ def _check_config(verbose: bool) -> DiagResult:
                 "path": str(found_path),
                 "found": True,
                 "format": found_path.suffix.lstrip("."),
-                "errors": len(errors),
-                "warnings": len(warnings),
+                "errors": errors,
+                "warnings": len(problems) - errors,
             },
         )
     except Exception as exc:

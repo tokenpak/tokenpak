@@ -1012,7 +1012,7 @@ logging:
   include_response_body: false
 
 validation:
-  mode: warn  # silent|warn|strict
+  mode: warn  # off|warn|strict
   strict: false
 
 plugins:

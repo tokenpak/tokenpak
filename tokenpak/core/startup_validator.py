@@ -1,14 +1,13 @@
 """
-Startup config validator for TokenPak proxy.
+The check of the configuration file for a program that starts the proxy itself.
 
-Runs validation on proxy startup and logs warnings for any config issues.
-Does NOT block startup (warning mode only) to allow graceful degradation.
+It finds the wrong values that also stop ``tokenpak start``. The complete check is
+``tokenpak config validate``; ``core`` cannot use it, because it needs the proxy.
 
 Usage:
-    from tokenpak.startup_validator import validate_on_startup
+    from tokenpak.core.startup_validator import validate_on_startup
 
-    # Call once on proxy initialization
-    validate_on_startup()  # Logs warnings, never raises exceptions
+    validate_on_startup()  # Logs the problems, never raises an exception.
 """
 
 from __future__ import annotations
@@ -25,47 +24,33 @@ logger = logging.getLogger("tokenpak.startup")
 
 def validate_on_startup(config_path: Optional[str] = None, warn_only: bool = True) -> bool:
     """
-    Validate config at proxy startup.
+    Check the configuration file and log its problems.
 
     Args:
-        config_path: Path to config file (default: the configuration in effect)
-        warn_only: If True, log warnings but don't block startup. If False, raise on errors.
-
-    Returns:
-        True if valid, False if errors (but True if warn_only=True and errors exist)
+        config_path: The file (default: the one in effect; none is right too)
+        warn_only: False raises ``ValueError`` for a wrong value or a damaged
+            file, and ``OSError`` for a named file that cannot be read.
     """
-    from tokenpak.cli_validate_config import format_errors, validate_config_file
+    from tokenpak.core.config_loader import read_file
+    from tokenpak.core.config_validator import ConfigValidator
 
-    if config_path is None:
-        config_path = str(config_read_path())
-    expanded_path = str(Path(config_path).expanduser())
-
-    try:
-        is_valid, errors = validate_config_file(config_path)
-    except Exception as e:
-        msg = f"Failed to validate config at startup: {e}"
-        if warn_only:
-            logger.warning(msg)
-            return True  # Don't block startup
-        else:
-            logger.error(msg)
-            raise
-
-    if is_valid:
-        logger.info(f"Config validation passed: {expanded_path}")
+    path = Path(config_path).expanduser() if config_path else config_read_path()
+    if not config_path and not path.exists():
         return True
-
-    # We have errors
-    error_text = format_errors(errors, config_path)
-
-    if warn_only:
-        logger.warning(
-            f"Config validation warnings (proxy will start with defaults):\n{error_text}"
-        )
-        return True  # Don't block startup
-    else:
-        logger.error(f"Config validation failed (blocking startup):\n{error_text}")
-        raise ValueError(f"Invalid config: {len(errors)} error(s)")
+    try:
+        problems = ConfigValidator().validate(read_file(path))
+    except (OSError, ValueError) as exc:
+        if warn_only:
+            logger.warning("%s cannot be read: %s", path, exc)
+            return True
+        logger.error("%s cannot be read: %s", path, exc)
+        raise
+    for problem in problems:
+        level = logging.WARNING if warn_only else logging.ERROR
+        logger.log(level, "%s: %s: %s", path, problem.field, problem.message)
+    if problems and not warn_only:
+        raise ValueError(f"Invalid config {path}: {len(problems)} error(s)")
+    return True
 
 
 def setup_validation_logging(log_level: str = "INFO") -> None:

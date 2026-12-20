@@ -262,9 +262,10 @@ def load_reroute_config(config_path: Optional[Union[str, Path]] = None) -> Rerou
         os.environ.get("TOKENPAK_REROUTE_ENABLED", raw.get("enabled", True)),
         True,
     )
-    mode_raw = (
-        str(os.environ.get("TOKENPAK_REROUTE_MODE", raw.get("mode", "advise"))).strip().lower()
-    )
+    saved = raw.get("mode", "advise")
+    if saved is False:
+        saved = "off"  # YAML reads `mode: off` as false.
+    mode_raw = str(os.environ.get("TOKENPAK_REROUTE_MODE", saved)).strip().lower()
     mode: RerouteMode = mode_raw if mode_raw in ("off", "advise", "enforce") else "advise"  # type: ignore[assignment]
     if not enabled:
         mode = "off"
