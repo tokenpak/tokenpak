@@ -1,0 +1,346 @@
+# SPDX-License-Identifier: Apache-2.0
+"""``uninstall --hard`` keeps the records of the user complete, and deletes only its own files."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import threading
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import pytest
+
+from tokenpak import _cli_core
+from tokenpak.cli.commands import uninstall
+from tokenpak.core.runtime import _storage_safety as storage
+from tokenpak.core.runtime import lifecycle
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """An empty TokenPak home of a user without any client."""
+    monkeypatch.setattr(Path, "home", classmethod(lambda _: tmp_path))
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / ".tpk"))
+    monkeypatch.setenv("TOKENPAK_PORT", "1")
+    monkeypatch.setenv("NO_COLOR", "1")
+    for name in ("_teardown_codex", "_unroute_settings"):
+        monkeypatch.setattr(uninstall, name, lambda: (uninstall._OUTCOME_NOOP, ""))
+    monkeypatch.setattr(uninstall, "_run_pip_uninstall", lambda _receipt: None)
+    folder = tmp_path / ".tpk"
+    (folder / "companion").mkdir(parents=True)
+    return folder
+
+
+def run(capsys, *, code=0, **options):
+    """Run ``uninstall --hard --yes --json`` and return its receipt."""
+    capsys.readouterr()
+    result = uninstall.run_uninstall(
+        hard=True, yes=True, output_json=True, **{"dry_run": False, **options}
+    )
+    receipt = json.loads(capsys.readouterr().out)
+    assert result == code, receipt
+    return receipt
+
+
+def outcomes(receipt, word):
+    """The paths of all lines that start with *word*, with their result."""
+    return {
+        Path(line["op"].removeprefix(word)): (line["outcome"], line["detail"])
+        for line in receipt["operations"]
+        if line["op"].startswith(word)
+    }
+
+
+def stopped_in_the_middle(path, rows=3):
+    """A database whose rows are only in its WAL, as after the end of a killed program."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    source = path.with_name("source.db")
+    with closing(sqlite3.connect(source)) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("CREATE TABLE entries (id INTEGER)")
+        connection.commit()
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        connection.executemany("INSERT INTO entries VALUES (?)", [(n,) for n in range(rows)])
+        connection.commit()
+        for ending in ("", "-wal", "-shm"):
+            shutil.copyfile(f"{source}{ending}", f"{path}{ending}")
+    source.unlink()
+
+
+def count(path):
+    with closing(sqlite3.connect(path)) as connection:
+        return connection.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+
+
+def link(path, target):
+    """Make *path* a symbolic link, or a junction where this user may make no links."""
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "mine.txt").write_text("mine")
+    try:
+        path.symlink_to(target, target_is_directory=True)
+    except OSError:
+        if sys.platform != "win32":
+            raise
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(path))
+
+
+@pytest.mark.parametrize("name", ["companion/journal.db", "companion/budget.db", "budget.db"])
+def test_committed_rows_survive(home, capsys, name):
+    stopped_in_the_middle(home / name)
+    marker = home / f"{name}.nonempty"
+    marker.touch()
+    receipt = run(capsys)
+    assert marker.exists()
+    assert {str(home / name), str(marker), f"{home / name}-wal"} <= set(receipt["retained"])
+    assert count(home / name) == 3
+
+
+def test_a_companion_that_still_writes_loses_nothing(home, capsys):
+    path = home / "companion" / "journal.db"
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("CREATE TABLE entries (id INTEGER)")
+        writer.execute("INSERT INTO entries VALUES (1)")
+        writer.commit()
+        run(capsys)
+        writer.execute("INSERT INTO entries VALUES (2)")
+        writer.commit()
+    assert count(path) == 2
+
+
+def test_copies_of_the_journal_stay(home, capsys):
+    names = ["journal.db-journal", "journal.db.bak", "budget.db-old", "journal.db.migrate-tmp"]
+    for name in names:
+        (home / "companion" / name).write_text("records")
+    run(capsys)
+    assert sorted(os.listdir(home / "companion")) == sorted(names)
+
+
+def test_a_deleted_database_leaves_no_files(home, capsys):
+    stopped_in_the_middle(home / "monitor.db")
+    stopped_in_the_middle(home / "companion" / "recall.db")
+    (home / "telemetry.db-wal").write_bytes(b"left by an earlier uninstall")
+    (home / "spend_guard.db-journal").write_bytes(b"x")
+    (home / "spend_guard.db").write_bytes(b"x")
+    (home / "monitor.db.bak-2026").write_bytes(b"a copy that somebody made")
+    receipt = run(capsys)
+    deleted = {path.name for path in outcomes(receipt, "Delete ")}
+    assert deleted == {"monitor.db", "telemetry.db", "spend_guard.db", "recall.db"}
+    assert sorted(os.listdir(home)) == ["companion", "monitor.db.bak-2026"]
+    assert os.listdir(home / "companion") == []
+
+
+def test_the_sidecars_stay_when_the_database_cannot_be_deleted(home, capsys, monkeypatch):
+    stopped_in_the_middle(home / "monitor.db")
+    real = Path.unlink
+
+    def unlink(path, *args, **kwargs):
+        if path.name == "monitor.db":
+            raise PermissionError(13, "in use")
+        real(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    receipt = run(capsys, code=1)
+    assert outcomes(receipt, "Delete ")[home / "monitor.db"][0] == "fail"
+    assert count(home / "monitor.db") == 3
+
+
+def test_other_databases_stay_and_the_reason_is_shown(home, capsys):
+    for path in (home / "mine.db", home / "companion" / "mine.sqlite3"):
+        path.write_bytes(b"mine")
+    planned = outcomes(run(capsys, dry_run=True), "Keep ")
+    assert planned == outcomes(run(capsys), "Keep ")
+    assert planned == {
+        home / "mine.db": ("skip", "TokenPak did not make this database"),
+        home / "companion" / "mine.sqlite3": ("skip", "TokenPak did not make this database"),
+    }
+    assert (home / "mine.db").read_bytes() == b"mine"
+
+
+@pytest.mark.parametrize(
+    "name", ["cache", "companion", "companion/run", "companion/titles", "monitor.db", "pro"]
+)
+def test_a_link_stays_with_what_it_points_at(home, capsys, tmp_path, name):
+    shutil.rmtree(home / "companion") if name == "companion" else None
+    link(home / name, tmp_path / "elsewhere")
+    (tmp_path / "elsewhere" / "pre-send-pending").mkdir()
+    (tmp_path / "elsewhere" / "pre-send-pending" / "line.json").write_text("{}")
+    kept = outcomes(run(capsys), "Keep ")
+    assert kept == {home / name: ("skip", "it is a link, which uninstall does not follow")}
+    assert storage.is_link(home / name)
+    assert (home / name / "mine.txt").read_text() == "mine"
+
+
+def test_a_link_inside_a_folder_is_not_followed(home, capsys, tmp_path):
+    (home / "cache").mkdir()
+    link(home / "cache" / "big", tmp_path / "elsewhere")
+    run(capsys)
+    assert not (home / "cache").exists()
+    assert (tmp_path / "elsewhere" / "mine.txt").read_text() == "mine"
+
+
+def test_a_link_that_appears_after_the_plan_stays(home, tmp_path):
+    link(home / "cache", tmp_path / "elsewhere")
+    assert uninstall._remove_path(home / "cache")[0] == uninstall._OUTCOME_FAIL
+    assert (home / "cache" / "mine.txt").exists()
+
+
+def test_the_copies_of_the_configuration_go_too(home, capsys):
+    gone = ["config.yaml", "config.yaml.bak", "config.yaml.bak2", "config.json.migrated"]
+    gone += ["config.json.migrated12", ".config.yaml.lock"]
+    stay = ["config.yaml.backup-of-mine", "config.yaml.bak.txt", "my-config.yaml.bak"]
+    for name in gone + stay:
+        (home / name).write_text("a: 1")
+    run(capsys)
+    assert sorted(os.listdir(home)) == sorted(["companion", *stay])
+
+
+def test_lines_that_wait_for_the_journal_stay(home, capsys):
+    waiting = home / "companion" / "run" / "pre-send-pending"
+    waiting.mkdir(parents=True)
+    (waiting / "line.json").write_text("{}")
+    (home / "companion" / "run" / "launch-1").mkdir()
+    receipt = run(capsys)
+    assert str(waiting) in receipt["retained"]
+    assert os.listdir(home / "companion" / "run") == ["pre-send-pending"]
+    assert (waiting / "line.json").exists()
+
+    # A line that comes after the plan was made.
+    outcome, detail = uninstall._remove_path(home / "companion" / "run")
+    assert (outcome, "wait in it" in detail) == ("skip", True)
+    (waiting / "line.json").unlink()
+    run(capsys)
+    assert not (home / "companion" / "run").exists()
+
+
+def test_a_folder_that_cannot_be_read_stays(home, capsys, monkeypatch):
+    real = Path.iterdir
+
+    def iterdir(path):
+        if path.name == "companion":
+            raise PermissionError(13, "Permission denied")
+        return real(path)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    kept = outcomes(run(capsys), "Keep ")
+    assert kept == {home / "companion": ("skip", "it cannot be read: Permission denied")}
+
+
+class _Answer(BaseHTTPRequestHandler):
+    health: dict = {}
+
+    def do_GET(self):
+        body = json.dumps(self.health).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        pass
+
+
+@pytest.fixture
+def program(monkeypatch):
+    """A program on the port of the proxy, that no PID file names."""
+    with HTTPServer(("127.0.0.1", 0), _Answer) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        monkeypatch.setenv("TOKENPAK_PORT", str(server.server_port))
+        yield server.server_port
+        server.shutdown()
+
+
+@pytest.mark.parametrize("record", [None, "", "not a number"])
+def test_a_proxy_without_a_record_stops_the_delete(home, capsys, monkeypatch, program, record):
+    monkeypatch.setattr(_Answer, "health", {"status": "ok", "version": "1.0.0", "pid": 4321})
+    (home / "monitor.db").write_bytes(b"rows")
+    if record is not None:
+        (home / "proxy.pid").write_text(record)
+    receipt = run(capsys, code=1)
+    (check,) = (line for line in receipt["operations"] if line["phase"] == "check")
+    assert check["outcome"] == "fail"
+    assert f"PID 4321) still runs on port {program}" in check["detail"]
+    assert outcomes(receipt, "Delete ")[home / "monitor.db"][0] == "skip"
+    assert (home / "monitor.db").read_bytes() == b"rows"
+
+
+def test_another_program_on_the_port_stops_nothing(home, capsys, monkeypatch, program):
+    monkeypatch.setattr(_Answer, "health", {"status": "ok"})
+    (home / "monitor.db").write_bytes(b"rows")
+    run(capsys)
+    assert not (home / "monitor.db").exists()
+
+
+def test_a_chosen_home_leaves_the_usual_proxy_alone(home, tmp_path, monkeypatch):
+    legacy = tmp_path / ".tokenpak"
+    legacy.mkdir()
+    (legacy / "proxy.pid").write_text("77")
+    asked = []
+    monkeypatch.setattr(
+        lifecycle, "stop_proxy", lambda pid, _record: asked.append(pid) or "stopped"
+    )
+    assert uninstall._stop_proxy()[0] == "noop"
+    assert asked == []
+    # Without a chosen home, each record counts: the first one does not end the search.
+    monkeypatch.delenv("TOKENPAK_HOME")
+    (tmp_path / ".tpk" / "proxy.pid").write_text("not a number")
+    assert uninstall._stop_proxy()[0] == "done"
+    assert asked == [77]
+
+
+@pytest.mark.parametrize("mode", ["soft", "hard"])
+def test_the_command_removes_the_gemini_companion(home, capsys, tmp_path, monkeypatch, mode):
+    from tokenpak.companion.gemini import hooks, mcp_config
+
+    for client in ("gemini", "antigravity"):
+        mcp_config.register_mcp(client)
+        hooks.install_hooks(client)
+    before = [path for path in tmp_path.rglob("*.json") if "tokenpak" in path.read_text()]
+    assert before
+    args = argparse.Namespace(soft=mode == "soft", hard=mode == "hard", yes=True, json=True)
+    capsys.readouterr()
+    assert _cli_core.cmd_uninstall(args) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    (line,) = (line for line in receipt["operations"] if "Gemini" in line["op"])
+    assert line["outcome"] == "done"
+    assert [path for path in before if path.exists() and "tokenpak" in path.read_text()] == []
+
+
+@pytest.mark.parametrize("result", [1, OSError("denied")])
+def test_a_companion_that_stays_is_an_error(home, capsys, result):
+    def remove():
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    receipt = run(capsys, code=1, teardowns=[("Other", remove)])
+    (line,) = (line for line in receipt["operations"] if "Other" in line["op"])
+    assert line["outcome"] == "fail"
+
+
+@pytest.mark.parametrize(
+    ("name", "database"),
+    [
+        ("a.db", "a.db"),
+        ("a.db-wal", "a.db"),
+        ("a.db.nonempty", "a.db"),
+        ("a.b.sqlite3-shm", "a.b.sqlite3"),
+        ("a.db.bak.db", "a.db"),
+        ("a.dbx", None),
+        ("a.json", None),
+        (".db", None),
+        ("db", None),
+    ],
+)
+def test_the_database_of_a_file(name, database):
+    assert storage.database_of(name) == database
