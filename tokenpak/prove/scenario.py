@@ -87,7 +87,7 @@ class Scenario:
     @classmethod
     def from_file(cls, path: Path) -> "Scenario":
         """Parse a scenario .md file."""
-        text = path.read_text()
+        text = path.read_text("utf-8")
 
         # Split frontmatter from body
         fm, body = _split_frontmatter(text)
