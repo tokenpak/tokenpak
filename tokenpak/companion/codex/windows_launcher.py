@@ -19,9 +19,10 @@ from tokenpak import _paths
 from tokenpak._python_spawn import python_module_command
 from tokenpak.companion import _proxy_endpoint as _endpoint
 from tokenpak.companion import _titles
-from tokenpak.companion.codex import _mcp_env
+from tokenpak.companion.codex import _mcp_env, _native_footer
 from tokenpak.companion.codex import hooks as _hooks
 from tokenpak.companion.codex.mcp_config import SERVER_NAME
+from tokenpak.companion.codex.session_home import canonical_codex_home
 from tokenpak.companion.statusline import launch as _statusline_launch
 from tokenpak.status.binding import ENV, create_launch_dir
 
@@ -33,6 +34,7 @@ MODEL_PROVIDER = "tokenpak_local"
 # Seconds one proxy health probe may take, unless
 # TOKENPAK_PROXY_PROBE_TIMEOUT_SECONDS sets another value at launch.
 _DEFAULT_PROBE_TIMEOUT_S = 3.0
+_OFF = ("0", "false", "no", "off")
 
 
 def _has_terminal_title_override(args: list[str]) -> bool:
@@ -129,12 +131,32 @@ def _has_mcp_server(binary: str, overrides: list[str], env: Mapping[str, str]) -
     return found.returncode != 1
 
 
+def _codex_draws_footer(
+    args: list[str], surface: str, binary: str, env: Mapping[str, str], *, registered: bool
+) -> bool:
+    """Whether this Codex can show the footer itself. Windows has no other one for it."""
+    if surface == "off" or env.get("TOKENPAK_COMPANION_ENABLED", "1").strip().lower() in _OFF:
+        return False
+    asked = surface == "native"
+    if surface == "tmux":
+        problem = "a tmux panel needs Linux or macOS"
+    elif not registered:
+        problem = "the MCP server of TokenPak is not registered in Codex"
+    else:
+        home = Path(env.get("CODEX_HOME") or canonical_codex_home())
+        problem = _native_footer.problem(args, binary=binary, home=home, environ=env, asked=asked)
+    if problem and (asked or surface == "tmux"):
+        print(f"tokenpak: no footer in Codex: {problem}", file=sys.stderr)
+    return not problem
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     try:
         # Resolve the profile before discovery so a profile-only
         # TOKENPAK_CODEX_BINARY can locate a custom installation.
         env = launch_environment()
+        args, surface = _statusline_launch.options(args, "codex", env)
         binary = codex_binary(env)
         if args in (["--version"], ["-V"], ["--help"], ["-h"]):
             return subprocess.call([binary, *args])
@@ -183,7 +205,12 @@ def main(argv: list[str] | None = None) -> int:
         for key, value in settings.items():
             route.extend(["-c", f"{key}={json.dumps(value)}"])
         env["TOKENPAK_FORECAST_ROUTING"] = "proxy"
-        if _has_mcp_server(binary, overrides, env):
+        interactive = _statusline_launch.interactive(args, "codex")
+        registered = _has_mcp_server(binary, overrides, env)
+        if interactive and _codex_draws_footer(args, surface, binary, env, registered=registered):
+            route += _native_footer.options()
+            env[_native_footer.SWITCH] = "1"
+        if registered:
             route += _mcp_env.options(
                 args,
                 env if home_chosen else {**env, "TOKENPAK_HOME": ""},
@@ -193,7 +220,7 @@ def main(argv: list[str] | None = None) -> int:
                 budget=env.get("TOKENPAK_COMPANION_BUDGET", ""),
             )
         if (
-            _statusline_launch.interactive(forwarded)
+            interactive
             and _titles.title_enabled(env)
             and not _has_terminal_title_override(overrides)
         ):

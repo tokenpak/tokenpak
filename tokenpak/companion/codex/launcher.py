@@ -40,7 +40,7 @@ from tokenpak import _paths
 from .. import _proxy_endpoint as _endpoint
 from .. import _titles
 from ..config import CompanionConfig
-from . import _mcp_env
+from . import _mcp_env, _native_footer
 from .accounting import (
     build_receipt,
     empty_usage,
@@ -675,6 +675,25 @@ def _write_accounting_receipt(
     print(f"tokenpak: accounting receipt written ({receipt_out})", file=sys.stderr)
 
 
+def _codex_draws_footer(args: list[str], surface: str) -> bool:
+    """Whether this Codex can show the footer itself. Nothing on the disk changes."""
+    from . import session_home
+
+    try:
+        paths = session_home.select_paths(workspace_dir=Path.cwd())
+    except (session_home.InvalidSessionMode, ValueError):
+        return False  # The launch stops at the same problem, with a message.
+    # A new home gets a copy of the user's settings later.
+    home = paths.home if paths.config.exists() else paths.source_home
+    asked = surface == "native"
+    problem = _native_footer.problem(
+        args, binary="codex", home=home, environ=os.environ, asked=asked
+    )
+    if problem and asked:
+        print(f"tokenpak: no footer in Codex: {problem}", file=sys.stderr)
+    return not problem
+
+
 def main(
     args: list[str] | None = None,
     *,
@@ -695,8 +714,13 @@ def main(
         print(f"tokenpak: {exc}", file=sys.stderr)
         return 2
     show_display = (
-        display.interactive(args) and surface != "off" and CompanionConfig.from_env().enabled
+        display.interactive(args, "codex")
+        and surface != "off"
+        and CompanionConfig.from_env().enabled
     )
+    native = show_display and surface != "tmux" and _codex_draws_footer(args, surface)
+    if native or surface == "native":
+        show_display = False
     if show_display and surface in {"on", "tmux"} and not os.environ.get("TMUX"):
         if surface == "on" and shutil.which("tmux") is None:
             print(
@@ -1067,6 +1091,10 @@ def main(
         setup["traffic_routing"] = "tokenpak_local_proxy" if proxy_routed else "client_default"
         env["TOKENPAK_FORECAST_PROXY"] = _tokenpak_openai_base_url()
         env["TOKENPAK_FORECAST_ROUTING"] = "proxy" if proxy_routed else "unknown"
+        native = native and mcp_registered
+        if native:
+            env[_native_footer.SWITCH] = "1"
+            forwarded = [*_native_footer.options(), *forwarded]
         if mcp_registered:
             # These settings must count, whatever the first setup stored for the server.
             forwarded = [
@@ -1095,7 +1123,7 @@ def main(
         if banner:
             print(banner, file=sys.stderr)
         if (
-            display.interactive(forwarded)
+            display.interactive(forwarded, "codex")
             and config.enabled
             and _titles.title_enabled(env)
             and not _has_terminal_title_override(forwarded)
@@ -1109,13 +1137,13 @@ def main(
         writer = None
         panel = None
         try:
-            if show_display and config.enabled:
+            if (native or show_display) and config.enabled:
                 try:
                     writer = display.start_writer(env)
-                    panel = display.start_panel(env)
+                    panel = None if native else display.start_panel(env)
                 except OSError:
                     pass
-                if panel is None:
+                if panel is None and not native:
                     print(
                         "tokenpak: forecast panel unavailable; use tokenpak status --line --session ID",
                         file=sys.stderr,

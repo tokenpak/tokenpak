@@ -24,6 +24,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 from tokenpak._python_spawn import python_module_command
@@ -33,9 +34,11 @@ from tokenpak.status.binding import ENV
 SCRIPTS = Path(__file__).parent
 
 
-def options(args: list[str], client: str) -> tuple[list[str], str]:
+def options(
+    args: list[str], client: str, environ: Mapping[str, str] | None = None
+) -> tuple[list[str], str]:
     forwarded = []
-    surface = os.environ.get("TOKENPAK_STATUS_SURFACE", "on")
+    surface = (os.environ if environ is None else environ).get("TOKENPAK_STATUS_SURFACE", "on")
     index = 0
     while index < len(args):
         arg = args[index]
@@ -54,12 +57,40 @@ def options(args: list[str], client: str) -> tuple[list[str], str]:
         index += 1
     if surface not in {"on", "auto", "native", "tmux", "off"}:
         raise ValueError("--status-surface supports on, auto, native, tmux or off")
-    if client == "codex" and surface == "native":
-        raise ValueError("Codex has no custom native footer; use --status-surface=tmux")
     return forwarded, surface
 
 
-def interactive(args: list[str]) -> bool:
+# Commands and options of Codex that Claude Code does not have. ``-p`` names a profile there.
+_CODEX_COMMANDS = {
+    "app",
+    "archive",
+    "delete",
+    "doctor",
+    "exec-server",
+    "help",
+    "migrate-nfs-db",
+    "migrate-rollouts",
+    "plugin",
+    "queue",
+    "remote-control",
+    "unarchive",
+    "update",
+}
+_CODEX_VALUES = {
+    "-p",
+    "-i",
+    "--image",
+    "--add-dir",
+    "--enable",
+    "--disable",
+    "--env",
+    "--local-provider",
+    "--remote",
+    "--remote-auth-token-env",
+}
+
+
+def interactive(args: list[str], client: str = "claude") -> bool:
     # Native noninteractive/administrative commands keep exact stream semantics.
     commands = {
         "exec",
@@ -109,6 +140,10 @@ def interactive(args: list[str]) -> bool:
         "--sandbox",
         "-s",
     }
+    if client == "codex":
+        excluded |= _CODEX_COMMANDS
+        flags = (flags - {"-p"}) | {"-V"}
+        values |= _CODEX_VALUES
     skip_value = False
     positional_seen = False
     for arg in args:
