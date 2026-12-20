@@ -56,6 +56,12 @@ The connection pool has two time limits:
 The read limit starts again with each part of a stream. It does not limit the
 time of the whole request.
 
+A client that stops in the middle of its request gets status 408 after 30
+seconds. Set `TOKENPAK_CLIENT_READ_TIMEOUT` to change this limit (seconds; `0`
+is no limit). The time grows with the data: a large body needs an average speed
+of only 1,000 bytes per second. The limit does not apply to answers, so it never
+cuts a slow stream.
+
 ## Load Test Suite
 
 ```bash
