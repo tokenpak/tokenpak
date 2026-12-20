@@ -17,10 +17,21 @@ from __future__ import annotations
 __all__: list[str] = []
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from tokenpak.core._ledger_rows import answered_only
+from tokenpak.core._usage_facts import ORIGINS, origin_sql
+
+
+def _without_auto(detail: Dict[str, int]) -> Dict[str, int]:
+    """The three names that older readers know. Automatic caching is no work of the proxy."""
+    return {
+        "client": detail["client"],
+        "proxy": detail["proxy"],
+        "unknown": detail["unknown"] + detail["provider_auto"],
+    }
 
 
 def _get_cache_stats_by_window(hours: int = 24, db_path: Optional[str] = None) -> Dict[str, Any]:
@@ -36,7 +47,9 @@ def _get_cache_stats_by_window(hours: int = 24, db_path: Optional[str] = None) -
     Returns:
         Dict with keys: total_requests, cache_hits, hit_rate,
         tokenpak_cache_hits, tokenpak_hit_rate, cache_read_tokens,
-        cache_creation_tokens, cache_read_by_origin, per_provider (dict).
+        cache_creation_tokens, cache_read_by_origin (client, proxy, unknown),
+        cache_read_by_origin_detail (also provider_auto), per_provider (dict).
+        Each of the two splits adds up to cache_read_tokens.
         On error, includes an "error" key.
 
         ``hit_rate`` is the *provider* cache hit rate: the fraction of
@@ -55,56 +68,45 @@ def _get_cache_stats_by_window(hours: int = 24, db_path: Optional[str] = None) -
 
         cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
 
-        conn = sqlite3.connect(str(db_path))
-        cur = conn.cursor()
+        with closing(sqlite3.connect(str(db_path))) as conn:
+            # A row of an old database, without an origin, counts as 'unknown'.
+            columns = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(requests)")}
+            by_origin = ", ".join(
+                f"COALESCE(SUM(CASE WHEN origin = '{origin}' THEN cache_read_tokens ELSE 0 END), 0)"
+                for origin in ORIGINS
+            )
+            # Every cache read is observed. Only a marker of the proxy makes it a hit
+            # of TokenPak.
+            total, hits, own_hits, read, created, *reads = conn.execute(
+                f"""
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(cache_read_tokens > 0), 0),
+                    COALESCE(SUM(origin = 'proxy' AND cache_read_tokens > 0), 0),
+                    COALESCE(SUM(cache_read_tokens), 0),
+                    COALESCE(SUM(cache_creation_tokens), 0),
+                    {by_origin}
+                FROM (
+                    SELECT cache_read_tokens, cache_creation_tokens,
+                           {origin_sql(columns)} AS origin
+                    FROM requests
+                    WHERE timestamp >= ? AND {answered_only(conn)}
+                )
+                """,
+                (cutoff,),
+            ).fetchone()
 
-        # Detect whether cache_origin column exists (added by monitor._init_db).
-        # Pre-migration rows (legacy) lack origin signal → treated as 'unknown'.
-        col_names = {r[1] for r in cur.execute("PRAGMA table_info(requests)").fetchall()}
-        has_origin = "cache_origin" in col_names
-        origin_expr = "COALESCE(cache_origin, 'unknown')" if has_origin else "'unknown'"
-
-        # Overall stats: cache reads are observed regardless of origin; savings
-        # are attributed only to proxy-owned cache markers.  unknown → no
-        # tokenpak credit (conservative).
-        cur.execute(
-            f"""
-            SELECT
-                COUNT(*) as total_requests,
-                SUM(CASE WHEN cache_read_tokens > 0 THEN 1 ELSE 0 END) as cache_hits,
-                SUM(CASE WHEN {origin_expr} = 'proxy' AND cache_read_tokens > 0 THEN 1 ELSE 0 END) as tokenpak_cache_hits,
-                COALESCE(SUM(cache_read_tokens), 0) as total_cache_read,
-                COALESCE(SUM(cache_creation_tokens), 0) as total_cache_creation,
-                COALESCE(SUM(CASE WHEN {origin_expr} = 'client'  THEN cache_read_tokens ELSE 0 END), 0) as cache_read_client,
-                COALESCE(SUM(CASE WHEN {origin_expr} = 'proxy'   THEN cache_read_tokens ELSE 0 END), 0) as cache_read_proxy,
-                COALESCE(SUM(CASE WHEN {origin_expr} = 'unknown' THEN cache_read_tokens ELSE 0 END), 0) as cache_read_unknown
-            FROM requests
-            WHERE timestamp >= ? AND {answered_only(conn)}
-        """,
-            (cutoff,),
-        )
-        overall = cur.fetchone()
-        conn.close()
-
-        total_requests = overall[0] or 0
-        cache_hits = overall[1] or 0
-        tokenpak_cache_hits = overall[2] or 0
-        hit_rate = (cache_hits / total_requests) if total_requests > 0 else 0.0
-        tokenpak_hit_rate = (tokenpak_cache_hits / total_requests) if total_requests > 0 else 0.0
-
+        detail = dict(zip(ORIGINS, reads))
         return {
-            "total_requests": total_requests,
-            "cache_hits": cache_hits,
-            "hit_rate": round(hit_rate, 4),
-            "tokenpak_cache_hits": tokenpak_cache_hits,
-            "tokenpak_hit_rate": round(tokenpak_hit_rate, 4),
-            "cache_read_tokens": overall[3] or 0,
-            "cache_creation_tokens": overall[4] or 0,
-            "cache_read_by_origin": {
-                "client": overall[5] or 0,
-                "proxy": overall[6] or 0,
-                "unknown": overall[7] or 0,
-            },
+            "total_requests": total,
+            "cache_hits": hits,
+            "hit_rate": round(hits / total if total else 0.0, 4),
+            "tokenpak_cache_hits": own_hits,
+            "tokenpak_hit_rate": round(own_hits / total if total else 0.0, 4),
+            "cache_read_tokens": read,
+            "cache_creation_tokens": created,
+            "cache_read_by_origin": _without_auto(detail),
+            "cache_read_by_origin_detail": detail,
             "per_provider": {},
         }
     except Exception as e:
@@ -117,7 +119,8 @@ def _get_cache_stats_by_window(hours: int = 24, db_path: Optional[str] = None) -
             "tokenpak_hit_rate": 0.0,
             "cache_read_tokens": 0,
             "cache_creation_tokens": 0,
-            "cache_read_by_origin": {"client": 0, "proxy": 0, "unknown": 0},
+            "cache_read_by_origin": _without_auto(dict.fromkeys(ORIGINS, 0)),
+            "cache_read_by_origin_detail": dict.fromkeys(ORIGINS, 0),
             "per_provider": {},
             "error": str(e),
         }

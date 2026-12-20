@@ -136,8 +136,8 @@ class MetricsRoute:
         Live proxy server instance for session + circuit-breaker data.
         If None, metrics are collected from available global registries only.
     db_path : str or Path, optional
-        Path to TelemetryDB for per-provider/model breakdowns.
-        Defaults to the project-level ``telemetry.db`` when not set.
+        Path to the request ledger for per-provider/model breakdowns.
+        Defaults to that of the proxy server, then to the usual ``monitor.db``.
     """
 
     def __init__(

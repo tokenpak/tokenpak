@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Mapping
+from typing import Container, Mapping
 
 #: Whether the input count of a provider has the cached tokens in it. A usage parser in
 #: ``tokenpak.services.providers`` declares this when it registers, here too.
@@ -41,6 +41,49 @@ LIFETIME_COLUMNS = (
     "cache_creation_ephemeral_5m_tokens",
     "cache_creation_ephemeral_1h_tokens",
 )
+
+
+#: Who caused the cache reads of a request. ``proxy``: a cache marker that TokenPak
+#: set. ``client``: a marker of the client. ``provider_auto``: the provider caches on
+#: its own. Only ``proxy`` is a saving of TokenPak.
+ORIGINS = ("proxy", "client", "provider_auto", "unknown")
+
+#: With these origins the body was changed by TokenPak, so ``compressed_tokens`` is what
+#: compression removed. In another row it is only the difference of two estimates.
+COMPRESSION_ORIGINS = ("proxy", "provider_auto")
+
+
+def origin_sql(columns: Container[str]) -> str:
+    """SQL for one of :data:`ORIGINS`. *columns* are those of the table, in lower case."""
+    if "cache_origin" not in columns:
+        return "'unknown'"
+    known = ", ".join(f"'{name}'" for name in ORIGINS)
+    return f"CASE WHEN cache_origin IN ({known}) THEN cache_origin ELSE 'unknown' END"
+
+
+def removed_sql(columns: Container[str]) -> str:
+    """SQL for the input tokens that compression by TokenPak removed, never NULL.
+
+    ``proxy_compressed_tokens`` says it. Rows of older versions do not have this
+    count, so for them the origin decides whether ``compressed_tokens`` is one. Before
+    the origin was recorded, each row was one that TokenPak changed.
+    """
+    parts = []
+    if "proxy_compressed_tokens" in columns:
+        parts.append(
+            "WHEN typeof(proxy_compressed_tokens) = 'integer' AND proxy_compressed_tokens >= 0"
+            " THEN proxy_compressed_tokens"
+        )
+    if "compressed_tokens" in columns:
+        changed = ""
+        if "cache_origin" in columns:
+            names = ", ".join(f"'{name}'" for name in COMPRESSION_ORIGINS)
+            changed = f" AND cache_origin IN ({names})"
+        parts.append(
+            "WHEN typeof(compressed_tokens) = 'integer' AND compressed_tokens > 0"
+            f"{changed} THEN compressed_tokens"
+        )
+    return f"(CASE {' '.join(parts)} ELSE 0 END)" if parts else "0"
 
 
 def count(value: object) -> int | None:

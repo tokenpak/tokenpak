@@ -47,6 +47,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence, cast
 from uuid import uuid4
 
 from tokenpak import _json_output
+from tokenpak.core._usage_facts import COMPRESSION_ORIGINS
 
 SCHEMA_VERSION = "receipt.v1"
 
@@ -263,10 +264,10 @@ def _conservative_savings_field(record: Mapping[str, Any]) -> ProofField:
     (``max(0, input_tokens - sent_input_tokens)``). The byte-preserved
     (client-cached) path skips compression, so by construction a *positive*
     ``would_have_saved`` implies the proxy compressed the body and the row is
-    attributed ``cache_origin == 'proxy'``. The canonical savings aggregate
-    (``status`` / ``cache_stats``) credits a saving only when
-    ``cache_origin == 'proxy'`` — everything else (``'client'`` / ``'unknown'`` /
-    absent) is not credited. This builder gates the *surfaced* per-request saving
+    attributed ``cache_origin == 'proxy'``, or ``'provider_auto'`` when the
+    provider caches on its own. The canonical savings aggregate (``status``)
+    credits compression only for these two — everything else (``'client'`` /
+    ``'unknown'`` / absent) is not credited. This builder gates the *surfaced* per-request saving
     the same way so the receipt never publishes a saving the aggregate would not:
 
       * an absent saving stays explicit-unavailable (``savings_not_recorded``);
@@ -274,7 +275,7 @@ def _conservative_savings_field(record: Mapping[str, Any]) -> ProofField:
         "no saving", not an over-claim;
       * a *positive* saving is proven only when proxy-attributable — ``cache_origin``
         absent (the conservative-by-construction invariant holds on real rows) or
-        explicitly ``'proxy'``;
+        explicitly ``'proxy'`` or ``'provider_auto'``;
       * a *positive* saving on a row explicitly attributed to a non-proxy origin
         (e.g. ``'client'`` / ``'unknown'``) is marked **unavailable**
         (``savings_not_proxy_attributed``) — never the raw value, never a
@@ -309,7 +310,7 @@ def _conservative_savings_field(record: Mapping[str, Any]) -> ProofField:
     if not positive:
         return field  # 0 / negative carries no saving claim — proven, not over-claim
     origin = record.get("cache_origin")
-    if origin is not None and origin != "proxy":
+    if origin is not None and origin not in COMPRESSION_ORIGINS:
         return ProofField.unavailable("savings_not_proxy_attributed")
     return field
 

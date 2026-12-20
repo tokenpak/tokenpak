@@ -17,7 +17,8 @@ Rules, in one place:
   links with the same target.
 * Nothing is copied byte-for-byte onto a live database. A missing database is
   created from a snapshot through the SQLite backup API; an existing one gets
-  rows merged in a transaction.
+  rows merged in a transaction. Two request ledgers of different versions get the
+  schema of this version first, the legacy one in its snapshot only.
 * Every target file is backed up under ``<canonical>/backups/home-migrate-<utc>/``
   immediately before it is first modified.
 * The default is a dry run. ``--apply`` writes, and only while TokenPak is idle.
@@ -33,6 +34,7 @@ from __future__ import annotations
 import errno
 import filecmp
 import hashlib
+import io
 import json
 import os
 import re
@@ -44,7 +46,7 @@ import tempfile
 import time
 import uuid
 from codecs import BOM_UTF8
-from contextlib import suppress
+from contextlib import closing, redirect_stdout, suppress
 from dataclasses import dataclass, field
 from os import fstat
 from pathlib import Path
@@ -66,6 +68,7 @@ _SQLITE_MAGIC = b"SQLite format 3\x00"
 _SQLITE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
 _BATCH = 5000
 _LICENSE = "license.json"
+_LEDGER = "monitor.db"
 _LEGACY_SUFFIX = ".legacy"
 
 #: ``outcome`` in the JSON report. Only ``complete`` is a finished migration.
@@ -288,6 +291,69 @@ def _row_key(cols: list[str], row: tuple[Any, ...]) -> tuple[Any, ...]:
     return ("row", hashlib.blake2b(repr(row).encode(), digest_size=16).digest())
 
 
+def _schema_difference(
+    theirs: dict[str, dict[str, Any]], ours: dict[str, dict[str, Any]]
+) -> Optional[str]:
+    if set(theirs) != set(ours):
+        return "table set differs"
+    for name, meta in theirs.items():
+        # A column that was added later is at the end, so the order depends on the
+        # history of the database. Every statement of a merge names its columns.
+        if (
+            sorted(meta["cols"]) != sorted(ours[name]["cols"])
+            or meta["without_rowid"] != ours[name]["without_rowid"]
+        ):
+            return f"schema differs in table {name}"
+    return None
+
+
+def _files_differ(one: Path, other: Path) -> bool:
+    with closing(sqlite3.connect(str(one))) as a, closing(sqlite3.connect(str(other))) as b:
+        return _schema_difference(_tables(a), _tables(b)) is not None
+
+
+def _mergeable(path: Path) -> bool:
+    """False, or an error of SQLite, if a merge of *path* cannot work with any columns."""
+    with closing(sqlite3.connect(str(path))) as conn:
+        tables = _tables(conn)
+        if any(meta["virtual"] for meta in tables.values()):
+            return False
+        if conn.execute("PRAGMA quick_check(1)").fetchall() != [("ok",)]:
+            return False
+        for name in tables:  # The check does not see a damaged text.
+            for _row in conn.execute(f"SELECT * FROM {_quote(name)}"):
+                pass
+        return True
+
+
+def _upgrade_ledger(path: Path) -> None:
+    """Add what this version has and the ledger *path* lacks, as a start of the proxy does."""
+    from tokenpak.proxy.monitor import Monitor
+
+    with redirect_stdout(io.StringIO()):  # ``--json`` owns stdout.
+        Monitor(str(path))
+
+
+def _same_version(legacy: Path, target: Path, ctx: _Ctx) -> None:
+    """Give two ledgers of different versions the schema of this version.
+
+    A copy of *target* goes first: if the two still differ then, or if one is
+    damaged, they are not merged and *target* stays as it is. *legacy* is a snapshot.
+    """
+    if not _files_differ(legacy, target):
+        return
+    trial = _snapshot(target, ctx)
+    try:
+        if not (_mergeable(legacy) and _mergeable(trial)):
+            return
+        _upgrade_ledger(legacy)
+        _upgrade_ledger(trial)
+    except sqlite3.Error:
+        return  # Damaged, or no ledger of TokenPak. The comparison says what differs.
+    if not _files_differ(legacy, trial):
+        _upgrade_ledger(target)
+
+
 def _merge_db(snapshot: Path, dest: sqlite3.Connection) -> tuple[Optional[str], int]:
     """Merge *snapshot* rows into the open *dest*. Returns ``(conflict, new_rows)``.
 
@@ -299,14 +365,8 @@ def _merge_db(snapshot: Path, dest: sqlite3.Connection) -> tuple[Optional[str], 
         ours = _tables(dest)
         if any(m["virtual"] for m in theirs.values()):
             return _VIRTUAL, 0
-        if set(theirs) != set(ours):
-            return "table set differs", 0
-        for name, meta in theirs.items():
-            if (
-                meta["cols"] != ours[name]["cols"]
-                or meta["without_rowid"] != ours[name]["without_rowid"]
-            ):
-                return f"schema differs in table {name}", 0
+        if difference := _schema_difference(theirs, ours):
+            return difference, 0
         dest.execute("ATTACH DATABASE ? AS _legacy", (str(snapshot),))
         try:
             dest.execute("BEGIN IMMEDIATE")
@@ -623,9 +683,15 @@ def _process_sqlite(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
     if ctx.apply:
         _check_unlocked(dest)
         _backup(dest, ctx)
-        conn = sqlite3.connect(str(dest), timeout=1.0, isolation_level=None)
-    else:
-        conn = sqlite3.connect(str(_snapshot(dest, ctx)), isolation_level=None)
+    target = dest if ctx.apply else _snapshot(dest, ctx)
+    try:
+        if dest.name == _LEDGER:
+            _same_version(snap, target, ctx)
+    except sqlite3.OperationalError as error:
+        if ctx.apply and _sqlite_lock_error(error):
+            raise _Busy(f"{dest.name} is locked ({error})") from error
+        raise
+    conn = sqlite3.connect(str(target), timeout=1.0, isolation_level=None)
     try:
         try:
             reason, added = _merge_db(snap, conn)

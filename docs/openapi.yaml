@@ -512,7 +512,10 @@ paths:
     get:
       operationId: getPrometheusMetrics
       summary: Prometheus metrics
-      description: Returns counters and gauges in Prometheus text format (text/plain).
+      description: >-
+        Returns counters, gauges and a latency histogram in Prometheus text format
+        (text/plain). Requests, saved tokens and latency come from the request ledger,
+        so they continue after a restart. A cache read is not a saved token.
       tags: [metrics]
       responses:
         "200":
@@ -524,7 +527,7 @@ paths:
               example: |
                 # HELP tokenpak_requests_total Total requests processed
                 # TYPE tokenpak_requests_total counter
-                tokenpak_requests_total 42
+                tokenpak_requests_total{provider="anthropic",model="claude-sonnet-4-6"} 42
 
   /metrics/dashboard:
     get:
