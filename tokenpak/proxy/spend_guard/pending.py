@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from tokenpak import _json_output, _paths
+from tokenpak.proxy.proxy_auth import _OWN_KEY_HEADERS
 
 from . import _sqlite
 from .contracts import PendingRequest
@@ -49,6 +50,7 @@ _SENSITIVE_HEADERS = frozenset(
         "x-goog-api-key",
         "cookie",
         "set-cookie",
+        *_OWN_KEY_HEADERS,
     }
 )
 
@@ -124,21 +126,25 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE pending_requests ADD COLUMN {name} {kind}")
     # One-time migration: redact credential headers from any rows written by
     # an older build that persisted raw headers (raw credential-on-disk
-    # exposure). Gated by PRAGMA user_version so it runs exactly once per db;
+    # exposure). Gated by PRAGMA user_version so it runs exactly once per db
+    # (version 2: the keys of TokenPak itself, such as X-TokenPak-Auth);
     # no rows are deleted, so held requests stay replayable.
-    if conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 2:
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
         _redact_existing_rows(conn)
-        conn.execute("PRAGMA user_version = 1")
         conn.commit()
-        # The shared writer stays open, so SQLite would leave the redacted
-        # pages in the WAL and the old bytes in the main file until a later
-        # automatic checkpoint. Copy them into the main file now.
+        # Pages that a changed or deleted row does not need any more keep their old
+        # bytes. So write the file again, and empty the WAL, which the shared writer
+        # would leave as it is until a later automatic checkpoint.
         try:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            conn.execute("VACUUM")
+            (busy, *_) = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if not busy:
+                conn.execute("PRAGMA user_version = 2")
         except sqlite3.Error:
             pass
+        # With a full disk, or a reader that holds the old pages, the next start tries again.
     conn.commit()
 
 
@@ -146,21 +152,22 @@ def _redact_existing_rows(conn: sqlite3.Connection) -> None:
     """Rewrite ``raw_request_headers`` in place, dropping credential headers.
 
     No rows are deleted — held requests stay replayable (replay uses the live
-    approving request's auth, not the persisted copy).
+    approving request's auth, not the persisted copy). Headers that cannot be
+    read can hold a credential too, so nothing of them stays.
     """
-    rows = conn.execute("SELECT pending_id, raw_request_headers FROM pending_requests").fetchall()
-    for row in rows:
+    rows = conn.execute(
+        "SELECT rowid, CAST(raw_request_headers AS BLOB) FROM pending_requests"
+    ).fetchall()
+    for number, stored in rows:
         try:
-            hdrs = json.loads(row["raw_request_headers"] or "{}")
-        except (ValueError, TypeError):
-            hdrs = {}
-        if not isinstance(hdrs, dict):
-            hdrs = {}
-        redacted = redact_headers(hdrs)
-        if redacted != hdrs:
+            headers = json.loads(stored or b"{}")
+        except (ValueError, RecursionError):
+            headers = None
+        kept = redact_headers(headers) if isinstance(headers, dict) else {}
+        if kept != headers:
             conn.execute(
-                "UPDATE pending_requests SET raw_request_headers = ? WHERE pending_id = ?",
-                (_json_output.dumps(redacted, default=str), row["pending_id"]),
+                "UPDATE pending_requests SET raw_request_headers = ? WHERE rowid = ?",
+                (_json_output.dumps(kept, default=str), number),
             )
 
 
