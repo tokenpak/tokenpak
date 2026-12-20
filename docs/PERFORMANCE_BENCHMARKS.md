@@ -92,7 +92,6 @@ Note: Latency includes upstream API time. TokenPak overhead is <50ms.
 |----------|--------------|
 | Single worker | 2-3 |
 | 4 workers | 8-10 |
-| With Redis cache | 15-20 |
 
 ## Edge Cases Tested
 
@@ -101,7 +100,6 @@ Note: Latency includes upstream API time. TokenPak overhead is <50ms.
 ✅ Unicode/emoji — preserved correctly
 ✅ Malformed JSON — graceful error
 ✅ Network timeouts — retry with backoff
-✅ Rate limiting — automatic failover
 ✅ Concurrent requests — thread-safe
 
 ## Benchmark Methodology
@@ -120,9 +118,8 @@ Note: Latency includes upstream API time. TokenPak overhead is <50ms.
 ## Recommendations
 
 1. Use `hybrid` mode for general workloads
-2. Enable Redis for multi-worker deployments
-3. Set `TOKENPAK_LOG_LEVEL=WARNING` in production
-4. Monitor `/health` endpoint for drift detection
+2. Set `TOKENPAK_LOG_LEVEL=WARNING` in production
+3. Monitor `/health` endpoint for drift detection
 
 ---
 

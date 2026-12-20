@@ -337,9 +337,9 @@ class TestGenerateDefaultYaml:
         result = _cl.generate_default_yaml()
         assert "port: 8766" in result
 
-    def test_contains_compression_section(self):
+    def test_contains_the_validation_mode(self):
         result = _cl.generate_default_yaml()
-        assert "compression:" in result
+        assert "validation:\n  mode: warn" in result
 
     def test_contains_features_section(self):
         result = _cl.generate_default_yaml()

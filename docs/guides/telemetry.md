@@ -213,15 +213,16 @@ A trace shows:
 
 ## Database
 
-All telemetry is stored in a local SQLite database (default: `~/.tokenpak/monitor.db`).
+All telemetry is stored in a local SQLite database (default: `~/.tpk/monitor.db`).
 
 ```bash
-# Custom location
-tokenpak serve --db ~/my-stats.db
-
-# Or for all commands of this shell
-TOKENPAK_DB=~/my-stats.db tokenpak serve
+# Another folder for this database and all other data of TokenPak
+export TOKENPAK_HOME=~/my-tokenpak
+tokenpak serve
 ```
+
+`TOKENPAK_DB` names a ledger that already exists. If there is no ledger at that
+path, TokenPak uses the default.
 
 ### Pruning Old Data
 

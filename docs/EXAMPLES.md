@@ -268,97 +268,33 @@ if __name__ == "__main__":
 
 ---
 
-## Example 5: Real-Time Streaming via WebSocket
+## Example 5: Real-Time Streaming
 
-**Problem:** You want real-time streaming responses for a chat interface without HTTP polling overhead.
+**Problem:** You want real-time streaming responses for a chat interface.
 
-**Solution:** Connect to the `/ws` WebSocket endpoint (runs on PROXY_PORT+1 by default).
+**Solution:** Use the streaming of your SDK. The proxy passes each event on when it arrives.
 
 ```python
-import asyncio
-import gzip
-import json
-import websockets
+import anthropic
 
+client = anthropic.Anthropic(
+ api_key="sk-ant-...",
+ base_url="http://localhost:8766",
+)
 
-async def stream_chat(
- prompt: str,
- model: str = "claude-sonnet-4-5",
- ws_url: str = "ws://localhost:8767/ws",
- api_key: str = None,
-):
- """Stream a chat response via WebSocket with gzip compression."""
- async with websockets.connect(ws_url) as ws:
- # Send request
- await ws.send(json.dumps({
- "model": model,
- "messages": [{"role": "user", "content": prompt}],
- "max_tokens": 1024,
- "stream": True,
- "api_key": api_key or "sk-ant-...",
- }))
+with client.messages.stream(
+ model="claude-sonnet-4-5",
+ max_tokens=1024,
+ messages=[{"role": "user", "content": "Tell me a joke"}],
+) as stream:
+ for text in stream.text_stream:
+  print(text, end="", flush=True)
+ usage = stream.get_final_message().usage
 
- full_text = ""
- print("Assistant: ", end="", flush=True)
-
- async for message in ws:
- # Messages are gzip-compressed binary frames
- if isinstance(message, bytes):
- decompressed = gzip.decompress(message).decode("utf-8")
- event = json.loads(decompressed)
- else:
- event = json.loads(message)
-
- event_type = event.get("type")
-
- if event_type == "content_block_delta":
- delta = event.get("delta", {})
- if delta.get("type") == "text_delta":
- text = delta.get("text", "")
- print(text, end="", flush=True)
- full_text += text
-
- elif event_type == "message_stop":
- print() # newline after streaming
- break
-
- elif event_type == "stats":
- usage = event.get("usage", {})
- print(f"\n[tokens: in={usage.get('input_tokens',0)}, "
- f"out={usage.get('output_tokens',0)}]")
-
- elif "error" in event:
- print(f"\n[error: {event['error']['message']}]")
- break
-
- return full_text
-
-
-async def main():
- # Multiple concurrent streams
- tasks = [
- stream_chat("Tell me a joke"),
- stream_chat("What is 2+2?"),
- ]
- results = await asyncio.gather(*tasks)
- return results
-
-
-if __name__ == "__main__":
- asyncio.run(main())
+print(f"\n[tokens: in={usage.input_tokens}, out={usage.output_tokens}]")
 ```
 
-### Verify WebSocket Is Running
-
-```bash
-# Check proxy health (includes WS status)
-curl http://localhost:8766/health | python3 -m json.tool
-
-# Test WebSocket with websocat (CLI tool)
-# pip install websocat (or brew install websocat)
-echo '{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}],"max_tokens":50,"api_key":"sk-ant-..."}' \
- | websocat ws://localhost:8767/ws
-```
+The proxy has no WebSocket address.
 
 ---
 
@@ -373,7 +309,6 @@ echo '{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}],"m
 | Rebuild vault index | `tokenpak index --reindex-all` |
 | Hybrid mode | `TOKENPAK_MODE=hybrid tokenpak serve` |
 | Aggressive mode | `TOKENPAK_MODE=aggressive tokenpak serve` |
-| WebSocket port | `TOKENPAK_WS_PORT=8767 tokenpak serve` (default: PROXY_PORT+1) |
 | Disable compression | `TOKENPAK_MODE=strict tokenpak serve` |
 
 ## Environment Variables
@@ -381,8 +316,7 @@ echo '{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}],"m
 ```bash
 TOKENPAK_PORT=8766 # HTTP proxy port (default: 8766)
 TOKENPAK_MODE=hybrid # Compression mode: strict|hybrid|aggressive
-TOKENPAK_WS_PORT=8767 # WebSocket port (default: PROXY_PORT+1)
-TOKENPAK_REQUEST_TIMEOUT=30 # Per-request upstream timeout (seconds, 0=disabled)
+TOKENPAK_POOL_READ_TIMEOUT=300 # Longest time without data from the provider (seconds)
 VAULT_INDEX_PATH=~/.tokenpak # Path to vault index directory
 TOKENPAK_INJECT_BUDGET=2200 # Max tokens injected per request
 TOKENPAK_INJECT_MIN_SCORE=0.6 # Minimum similarity score for vault injection

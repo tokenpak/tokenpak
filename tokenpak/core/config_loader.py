@@ -764,6 +764,19 @@ def default_settings() -> ConfigDict:
     return _all_settings(lambda key, default, env_var=None, cast=None: default)
 
 
+def setting_variables() -> dict[str, str]:
+    """The variable of each setting of :func:`get_all` that has one."""
+    names: dict[str, str] = {}
+
+    def note(key: str, default: object, env_var: str | None = None, cast: object = None) -> object:
+        if env_var:
+            names[key] = env_var
+        return default
+
+    _all_settings(note)
+    return names
+
+
 def _all_settings(get: Callable[..., Any]) -> ConfigDict:
     result: ConfigDict = {}
 
@@ -926,7 +939,8 @@ def generate_default_yaml() -> str:
     """Generate a default config.yaml with all settings documented.
 
     The file changes nothing: each value is the built-in one. A setting that a
-    profile supplies, or that is off, is only in a comment.
+    profile supplies, or that is off, is only in a comment. A setting that this
+    version does not use is not in the file.
     """
     return """# TokenPak Configuration
 # =====================
@@ -941,99 +955,33 @@ port: 8766
 # profile: balanced  # minimal|safe|balanced|aggressive|agentic|transparent
 # mode: hybrid  # strict|safe|hybrid|aggressive|transparent
 
-compression:
-  enabled: true
-  max_chars: 120
-  # threshold_tokens: 1500
-  cache_size: 2000
-
 features:
-  # skeleton: true
-  # shadow_reader: true
-  # router: true
   # capsule_builder: false
-  # budget_controller: true
-  # trace: true
-  validation_gate: true
-  validation_gate_soft: true
+  # capsule_min_chars: 400
+  # capsule_hot_window: 12
   term_resolver: true
-  chat_footer: false
-  semantic_cache: false
-  prefix_registry: false
-  compression_dict: false
-  strict_mode: false
-  # Tier 2 modules
-  error_normalizer: false
-  request_logger: false
-  salience_router: false
-  cache_registry: false
-  retrieval_watchdog: false
-  failure_memory: false
-  fidelity_tiers: false
-  session_capsules: false
-  precondition_gates: false
-  query_rewriter: false
-  stability_scorer: false
-
-budget:
-  total_tokens: 12000
-  validation_gate_cap: 120000
-
-capsule:
-  min_chars: 400
-  hot_window: 2
+  term_resolver_top_k: 3
+  term_resolver_max_bytes: 512
+  query_expansion: true
 
 vault:
   index_path: ~/vault/.tokenpak
   inject_budget: 4000
   inject_top_k: 5
   inject_min_score: 2.0
-  inject_skip_models: haiku
-  inject_min_prompt: 1000
   retrieval_backend: json_blocks  # json_blocks|sqlite
 
-term_resolver:
-  top_k: 3
-  max_bytes: 200
-
 upstream:
-  timeout: 90
   ollama: http://localhost:11434
-  ollama_timeout: 20
-
-rate_limit_rpm: 60
 
 logging:
   enabled: true
   level: info  # debug|info|warn
   destination: file  # file|stdout|syslog
   retention_days: 30
-  include_request_body: false
-  include_response_body: false
 
 validation:
   mode: warn  # off|warn|strict
-  strict: false
-
-plugins:
-  enabled: []  # List of CompressorPlugin class paths to load
-  registry_path: null  # Optional custom plugin registry path
-
-failover:
-  enabled: false
-  chain:
-    - provider: anthropic
-      credential_env: ANTHROPIC_API_KEY
-    - provider: openai
-      model_map:
-        claude-opus-4-5: gpt-4o
-        claude-sonnet-4-5: gpt-4o-mini
-      credential_env: OPENAI_API_KEY
-    - provider: google
-      model_map:
-        claude-opus-4-5: gemini-1.5-pro
-        claude-sonnet-4-5: gemini-1.5-pro
-      credential_env: GOOGLE_API_KEY
 
 # TIP Spend Guard (proxy-side pre-send circuit breaker, available v1.5.1+)
 # docs/spend-guard.md is the user guide.

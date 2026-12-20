@@ -105,7 +105,7 @@ Then point your LLM client at `http://localhost:8766` (OpenAI-compatible clients
 | [TIP Spend Guard](spend-guard.md) | Pre-send circuit breaker & rolling session caps |
 | [CLI Reference](cli-reference.md) | All commands and flags |
 | [REST API Reference](REST_API.md) | REST endpoints |
-| [Embedding API Reference](embedding-api-reference.md) | Embedding proxy: providers, failover, env vars |
+| [Embedding Requests](embedding-api-reference.md) | Where the proxy sends embedding requests |
 | [Python SDK Reference](API_REFERENCE.md) | Python API for programmatic use |
 | [Runnable Examples](https://github.com/tokenpak/tokenpak/blob/main/examples/README.md) | Clone/download path for examples used with a package install |
 | [FAQ](faq.md) | Common questions and troubleshooting |

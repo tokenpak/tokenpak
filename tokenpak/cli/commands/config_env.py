@@ -111,28 +111,11 @@ _NON_PREFIXED_KNOWN = {
 
 
 def known_env_keys() -> set[str]:
-    """Discover the set of documented env-var names from the runtime surface.
+    """The names of the variables that TokenPak reads, and the provider keys."""
+    from tokenpak.config.check import variables_in_the_code
 
-    Dynamic discovery (no hardcoded master enum): collect the ``TOKENPAK_*`` env
-    var names the config loader maps, plus the well-known provider keys. Unknown
-    ``TOKENPAK_*`` names present in the environment are still honored at
-    resolution time (open set) — this function only powers the "is this a
-    documented name?" advisory in ``config doctor`` (D4/D8).
-    """
-    keys: set[str] = set(_NON_PREFIXED_KNOWN)
-    # Path/home control vars owned by the resolver (documented infra, not typos).
-    keys.add(_paths.ENV_VAR)  # TOKENPAK_HOME
-    keys.add("TOKENPAK_CONFIG")
-    keys.add("TOKENPAK_DB")
-    try:
-        # The config command's own var table is the closest in-repo manifest.
-        from tokenpak.cli.commands.config import TOKENPAK_VARS
-
-        keys.update(name for name, _label in TOKENPAK_VARS)
-    except Exception:
-        pass
-    # Provider-key env names referenced by the failover chain in the default
-    # config (credential_env entries) — discovered, not hardcoded here.
+    keys: set[str] = {*_NON_PREFIXED_KNOWN, *variables_in_the_code()}
+    # The provider keys that the failover chain names (credential_env entries).
     try:
         from tokenpak.core import config_loader
 
@@ -266,6 +249,8 @@ def run_doctor(environ: Optional[Mapping[str, str]] = None) -> tuple[list[Check]
     checks.append(Check("D3", "precedence", "info", "resolution order (highest wins)", rows))
 
     # D4 — env vars set (validate names against discovered known set).
+    from tokenpak.config.check import check_variables
+
     known = known_env_keys()
     present = environ_tokenpak_keys(env)
     # The installer records ownership in Claude Code's inherited environment.
@@ -283,16 +268,14 @@ def run_doctor(environ: Optional[Mapping[str, str]] = None) -> tuple[list[Check]
         )
     else:
         checks.append(Check("D4", "env_vars", "info", "no TokenPak/provider env vars set"))
-    for name in unknown:
-        checks.append(
-            Check(
-                "D4",
-                "env_var_unknown",
-                "warn",
-                f"unknown TOKENPAK_* name: {name}",
-                "possible typo — honored at runtime but undocumented",
-            )
-        )
+    for problem in check_variables(env):
+        if problem.error:
+            checks.append(Check("D4", "env_var_wrong", "fail", str(problem)))
+        elif problem.name:
+            text = f"unknown TOKENPAK_* name: {problem.name}"
+            checks.append(Check("D4", "env_var_unknown", "warn", text, problem.text))
+        else:
+            checks.append(Check("D4", "env_var_unused", "warn", problem.text))
 
     # D5 — ANTHROPIC_BASE_URL attach state (read-only).
     base_url = env.get("ANTHROPIC_BASE_URL", "").strip()

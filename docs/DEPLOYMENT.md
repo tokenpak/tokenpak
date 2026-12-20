@@ -66,7 +66,7 @@ cd tokenpak
 pip install -e .
 
 # With extras
-pip install -e ".[tiktoken,ml]"
+pip install -e ".[full]"
 ```
 
 ### Option 3: Docker
@@ -179,13 +179,14 @@ All env vars override config file values. **Env vars take priority.**
 | `OPENAI_API_KEY` | — | OpenAI API key |
 | `GOOGLE_API_KEY` | — | Google Gemini API key |
 | `TOKENPAK_PORT` | `8766` | Proxy listen port |
-| `TOKENPAK_HOST` | `127.0.0.1` | Bind address (`0.0.0.0` for all interfaces) |
+| `TOKENPAK_BIND_ADDRESS` | `127.0.0.1` | Bind address (`0.0.0.0` for all interfaces) |
 | `TOKENPAK_ALLOWED_HOSTS` | — | Extra `Host` names that clients may use, such as the DNS name of a load balancer |
 | `TOKENPAK_MODE` | `hybrid` | Policy mode for eligible request stages and explicit compaction callers: `strict`, `hybrid`, `aggressive` |
 | `TOKENPAK_PROFILE` | saved profile, or `balanced` | Workflow profile: `minimal` (the same as `safe`), `safe`, `balanced`, `aggressive`, `agentic`, `transparent` |
 | `TOKENPAK_COMPACT` | `1` | Legacy compatibility value; no default-HTTP effect |
 | `TOKENPAK_COMPACT_THRESHOLD_TOKENS` | `1500` in `balanced` | Threshold for explicit `compact_request_body` callers only |
-| `TOKENPAK_DB` | `~/.tokenpak/monitor.db` | SQLite telemetry database path |
+| `TOKENPAK_HOME` | `~/.tpk` | Folder of the ledger, the configuration file and all other data |
+| `TOKENPAK_DB` | `monitor.db` in that folder | Path of a ledger that already exists. With any other path, TokenPak uses the default |
 | `TOKENPAK_STATS_FOOTER` | `0` | Print per-request savings receipt to proxy stderr |
 | `TOKENPAK_DEBUG` | `0` | Enable debug logging |
 | `TOKENPAK_METRICS_ENABLED` | `0` | Opt-in anonymous usage metrics |
@@ -269,6 +270,11 @@ EnvironmentFile=/etc/tokenpak/secrets.env
 Environment=TOKENPAK_MODE=hybrid
 Environment=PYTHONUNBUFFERED=1
 
+# The ledger and all other data. ProtectHome hides the home folders.
+# StateDirectory makes /var/lib/tokenpak and gives it to the user above.
+Environment=TOKENPAK_HOME=/var/lib/tokenpak
+StateDirectory=tokenpak
+
 ExecStart=/usr/local/bin/tokenpak serve --port 8766
 ExecReload=/bin/kill -HUP $MAINPID
 
@@ -287,7 +293,6 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/tokenpak
 
 [Install]
 WantedBy=multi-user.target
@@ -448,44 +453,15 @@ This configuration passes on the client's `Host`. Set
 `TOKENPAK_ALLOWED_HOSTS=tokenpak.example` on each TokenPak instance, or it
 answers HTTP 403 `host_not_allowed`.
 
-### Database Scaling
+### More Than One Instance
 
-| Setup | Database | When to use |
-|---|---|---|
-| Single machine | SQLite (default) | Solo dev, small team |
-| Multi-instance / shared telemetry | PostgreSQL | Team > 5, load-balanced |
-| Read-heavy dashboards | PostgreSQL + read replica | Enterprise |
+Each instance keeps its own ledger in a local SQLite file (in `TOKENPAK_HOME`), its
+own limits and its own dashboard. TokenPak has no shared database and no shared
+cache, so it has no setting for a PostgreSQL or Redis address. Do not put the
+SQLite file on a network drive.
 
-Switch to PostgreSQL:
-
-```bash
-pip install tokenpak[postgres]
-
-# Set connection string
-export TOKENPAK_DB=postgresql://tokenpak:password@db-host:5432/tokenpak
-```
-
-Run migrations:
-
-```bash
-tokenpak db migrate
-```
-
-### Cache Scaling
-
-| Setup | Cache | When to use |
-|---|---|---|
-| Single instance | In-memory (default) | Dev / small teams |
-| Multi-instance | Redis | Load-balanced deployments |
-
-Enable Redis cache:
-
-```bash
-pip install tokenpak[redis]
-export TOKENPAK_CACHE_URL=redis://redis-host:6379/0
-```
-
-Redis gives multi-instance cache sharing so duplicate requests (same prompt, same model) are served from cache across all nodes.
+The cache of the provider works across instances: it depends on the request, not
+on the proxy.
 
 ---
 
@@ -605,8 +581,7 @@ Best for: Team use, high availability.
 ```
 Internet → ALB (HTTPS:443) → EC2 Auto Scaling Group (tokenpak:8766)
  ↓
- RDS PostgreSQL (telemetry)
- ElastiCache Redis (cache)
+ Local disk (SQLite ledger of each instance)
 ```
 
 **Step-by-step:**
@@ -618,7 +593,7 @@ Internet → ALB (HTTPS:443) → EC2 Auto Scaling Group (tokenpak:8766)
 2. **Install TokenPak:**
  ```bash
  sudo apt update && sudo apt install -y python3.11 python3.11-pip
- pip3 install tokenpak[tiktoken,postgres,redis]
+ pip3 install tokenpak
  ```
 
 3. **Store secrets in AWS Secrets Manager:**
@@ -638,23 +613,16 @@ Internet → ALB (HTTPS:443) → EC2 Auto Scaling Group (tokenpak:8766)
  chmod 600 /etc/tokenpak/secrets.env
  ```
 
-4. **Configure for PostgreSQL + Redis:**
- ```bash
- export TOKENPAK_DB=postgresql://tokenpak:pass@rds-endpoint:5432/tokenpak
- export TOKENPAK_CACHE_URL=redis://elasticache-endpoint:6379/0
- tokenpak db migrate
- ```
+4. **Set up systemd service** (see Running as a Service section above)
 
-5. **Set up systemd service** (see Running as a Service section above)
-
-6. **Create ALB:**
+5. **Create ALB:**
  - Target group: HTTP, port 8766, health check path `/health`
  - Listener: HTTPS:443 → target group
  - SSL cert via AWS ACM
 
-7. **Auto Scaling Group** with the EC2 as launch template; scale on CPU > 60%.
+6. **Auto Scaling Group** with the EC2 as launch template; scale on CPU > 60%.
 
-**Estimated cost:** ~$30–60/month (t3.small × 2 + RDS db.t3.micro + ElastiCache cache.t3.micro).
+**Estimated cost:** ~$30–60/month (t3.small × 2 + one ALB).
 
 ---
 
@@ -666,7 +634,7 @@ Best for: Serverless, pay-per-request, zero ops.
 ```
 Clients → Cloud Run (tokenpak, auto-scales 0→N)
  ↓
- Cloud SQL PostgreSQL + Memorystore Redis
+ Provider APIs
 ```
 
 **Step-by-step:**
@@ -693,7 +661,7 @@ Clients → Cloud Run (tokenpak, auto-scales 0→N)
  --port 8766 \
  --no-allow-unauthenticated \
  --set-secrets "ANTHROPIC_API_KEY=anthropic-api-key:latest,OPENAI_API_KEY=openai-api-key:latest" \
- --set-env-vars "TOKENPAK_MODE=hybrid,TOKENPAK_HOST=0.0.0.0" \
+ --set-env-vars "TOKENPAK_MODE=hybrid,TOKENPAK_BIND_ADDRESS=0.0.0.0" \
  --min-instances 1 \
  --max-instances 10 \
  --memory 512Mi \
@@ -722,7 +690,7 @@ Best for: Teams already on Azure, enterprise compliance requirements.
 ```
 Clients → Azure Container Apps (tokenpak, auto-scale)
  ↓
- Azure Database for PostgreSQL + Azure Cache for Redis
+ Provider APIs
 ```
 
 **Step-by-step:**
@@ -759,7 +727,7 @@ Clients → Azure Container Apps (tokenpak, auto-scale)
  "ANTHROPIC_API_KEY=secretref:anthropic-key" \
  "OPENAI_API_KEY=secretref:openai-key" \
  "TOKENPAK_MODE=hybrid" \
- "TOKENPAK_HOST=0.0.0.0"
+ "TOKENPAK_BIND_ADDRESS=0.0.0.0"
  ```
 
 4. Restrict ingress to your VNet or specific IP ranges.
