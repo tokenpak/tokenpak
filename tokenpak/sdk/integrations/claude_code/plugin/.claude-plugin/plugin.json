@@ -35,7 +35,7 @@
     },
     "license_key": {
       "type": "string",
-      "description": "tokenpak Pro license key. Activates Pro-tier skills, hooks, and subagents at install time. Stored in the system keychain — never written to settings.json in plaintext.",
+      "description": "tokenpak Pro license key. A key alone does not unlock Pro: run `tokenpak activate <file>` with your license file. Stored in the system keychain — never written to settings.json in plaintext.",
       "required": false,
       "sensitive": true,
       "default": ""

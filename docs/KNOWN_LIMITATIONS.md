@@ -2,13 +2,13 @@
 
 An honest list of what isn't yet at production quality in the open-source release, and where TokenPak is *not* the right fit today. Current as of **v1.31.1**. Each entry names a **retirement condition** — the concrete signal that removes it.
 
-## Activation does not unlock Pro features yet
+## A license key alone does not unlock Pro features
 
 - **What this affects:** `tokenpak activate <key>` and any Pro-gated feature.
 - **Intentional vs. bug:** intentional fail-safe.
-- **Current behavior:** `activate` validates the *shape* of a license key and stores it with status `pending_validation`; cryptographic signature verification ships with the separate Pro package, so until that runs with a production key, Pro features stay locked and entitlements remain Free. The CLI never claims Pro access on a key it cannot verify.
-- **Workaround:** none needed for open-source use — every OSS feature works without activation.
-- **Retirement condition:** the Pro signature verifier ships with a production key and `activate` reports a verified entitlement.
+- **Current behavior:** `tokenpak activate <file>` checks the signature of a license file and activates it. Without the running Pro service, `activate` can check only the *shape* of a key. It stores the key with the status `pending_validation`, and Pro features stay locked. The Pro features themselves are in the separate Pro package.
+- **Workaround:** use the license file. For open-source use you need neither: every open-source feature works without activation.
+- **Retirement condition:** `activate` can check a key without the Pro service and reports a verified entitlement.
 
 ## Spend Guard stops a request and waits for you; Pro automation is not shipped
 

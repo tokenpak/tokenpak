@@ -95,7 +95,7 @@ directives:
  ratio: 0.6 # keep top 60% by importance score
 ```
 
-Built-in recipes live in `recipes/oss/`. Pro recipes add more aggressive options.
+Built-in recipes live in `recipes/oss/`.
 
 ---
 
@@ -142,7 +142,7 @@ Rule-based compression. Runs in <5ms, zero ML dependencies. Handles:
 - Boilerplate removal (common patterns: `# type: ignore`, `pylint: disable=...`)
 - Markdown flattening
 
-### LLMLingua engine (optional, Pro/advanced)
+### LLMLingua engine (optional)
 
 ML-powered token-level compression using the [LLMLingua-2](https://github.com/microsoft/LLMLingua) model. Achieves 2–20x compression with <5% quality loss (per Microsoft benchmarks).
 

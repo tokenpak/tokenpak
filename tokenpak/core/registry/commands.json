@@ -190,10 +190,10 @@
       "command": "activate",
       "tier": "oss",
       "category": "Control",
-      "description": "Activate a Pro license key",
+      "description": "Activate a Pro license file, or store a license key",
       "aliases": [],
-      "usage": "/tokenpak activate <key>",
-      "detail": "Validates and stores a license key. Enables features for your tier immediately.",
+      "usage": "/tokenpak activate <file or key>",
+      "detail": "Checks and installs a signed license file. Without the running Pro service, a license key is only stored and does not unlock Pro.",
       "related": [
         "deactivate",
         "plan",
