@@ -98,10 +98,9 @@ def mock_trace():
 class TestFeatureFlag:
     """Test capsule builder feature flag behavior."""
 
-    def test_disabled_by_default(self):
-        with patch.dict(os.environ, {}, clear=True):
-            # Remove any env var
-            os.environ.pop("TOKENPAK_CAPSULE_BUILDER", None)
+    def test_disabled_by_default(self, tmp_path):
+        home = dict.fromkeys(("HOME", "USERPROFILE", "TOKENPAK_HOME"), str(tmp_path))
+        with patch.dict(os.environ, home, clear=True):
             clear_cache()
             assert not _is_capsule_enabled()
 
@@ -358,6 +357,34 @@ class TestTokenEstimation:
         body = b"invalid"
         tokens = _estimate_tokens(body)
         assert tokens >= 0  # Should not raise
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# What may be shortened
+# ─────────────────────────────────────────────────────────────────────────────
+
+_LONG = "This is a verbose narrative paragraph. " * 50
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"type": "reasoning", "content": [{"type": "reasoning_text", "text": _LONG}]},
+        {"type": "custom_tool_call_output", "content": [{"type": "input_text", "text": _LONG}]},
+        {"type": "message", "content": _LONG},
+        {"type": None, "content": _LONG},
+        {"role": "assistant", "content": _LONG},
+    ],
+)
+def test_items_of_a_turn_are_never_shortened(item):
+    from tokenpak.companion.capsules.builder import CapsuleBuilder
+
+    last = [{"role": "user", "content": "a"}, {"role": "user", "content": "b"}]
+    body = json.dumps({"model": "m", "input": [item, *last]}).encode()
+    assert CapsuleBuilder(enabled=True).process(body)[0] is body
+    # The same text without a role and a type is shortened.
+    body = json.dumps({"model": "m", "input": [{"content": _LONG}, *last]}).encode()
+    assert len(CapsuleBuilder(enabled=True).process(body)[0]) < len(body)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

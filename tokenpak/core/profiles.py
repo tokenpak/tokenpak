@@ -1,6 +1,7 @@
-"""TokenPak compression profiles.
+"""The profiles that ``tokenpak setup`` offers.
 
-Predefined configurations for different use cases.
+The proxy takes its settings for a profile from ``_PROFILE_PRESETS`` in
+``tokenpak.proxy.config``. It does not read the feature tables of this module.
 """
 
 __all__ = (
@@ -32,7 +33,7 @@ class Profile(TypedDict):
 PROFILES: dict[str, Profile] = {
     "minimal": {
         "name": "minimal",
-        "description": "Compression only — the most conservative option",
+        "description": "The most careful option: no compression",
         "features": {
             "compression": {"enabled": True},
             "semantic_cache": {"enabled": False},
@@ -54,7 +55,7 @@ PROFILES: dict[str, Profile] = {
     },
     "balanced": {
         "name": "balanced",
-        "description": "Compression + smart caching + routing (recommended default)",
+        "description": "The recommended default",
         "features": {
             "compression": {"enabled": True},
             "semantic_cache": {"enabled": True},
@@ -76,7 +77,7 @@ PROFILES: dict[str, Profile] = {
     },
     "aggressive": {
         "name": "aggressive",
-        "description": "All optimizations enabled — most aggressive rewriting",
+        "description": "Also shortens long text outside conversation turns",
         "features": {
             "compression": {"enabled": True},
             "semantic_cache": {"enabled": True},
