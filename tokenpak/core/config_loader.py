@@ -68,7 +68,7 @@ try:
         """What is wrong. Not ``str(exc)``: it shows a part of the file, which can be a key."""
         problem = str(exc.problem or "This is not YAML")
         if isinstance(exc, (_yaml.constructor.ConstructorError, _yaml.composer.ComposerError)):
-            return problem.partition("'")[0].strip()
+            return re.split("['\"]", problem, maxsplit=1)[0].strip()
         return re.sub(
             r"'([^']*)'",
             lambda quoted: (
@@ -117,33 +117,47 @@ def read_file(path: Path) -> ConfigDict:
 GUARD_SECTIONS = ("spend_guard", "tip_spend_guard")
 
 
+#: What the guard reads in `rolling_caps`, with `per_agent_` for a name in `per_agent`.
+_ROLLING_LIMITS = (
+    "enabled",
+    "window_seconds",
+    "per_agent_max_cost_usd",
+    "per_agent_max_tokens_total",
+    "per_agent_max_cache_read_tokens",
+    "per_fleet_max_cost_usd",
+    "per_fleet_max_tokens_total",
+    "per_fleet_max_cache_read_tokens",
+)
+
+
+def _one_spelling(section: Mapping[str, object]) -> Iterator[tuple[str, object]]:
+    """``rolling_caps.per_fleet.max_cost_usd`` as ``rolling_caps_per_fleet_max_cost_usd``.
+
+    The nested names come last, because they win. The guard ignores other
+    names and empty values in ``rolling_caps``, and so does this.
+    """
+    yield from ((name, value) for name, value in section.items() if name != "rolling_caps")
+    limits = section.get("rolling_caps")
+    for name, value in limits.items() if isinstance(limits, dict) else ():
+        inner = value.items() if isinstance(value, dict) else ()
+        for flat, content in [(name, value), *((f"{name}_{key}", v) for key, v in inner)]:
+            if flat in _ROLLING_LIMITS and content is not None:
+                yield f"rolling_caps_{flat}", content
+
+
 def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
     """The guard settings of several configurations as one section; a later one wins.
 
-    Each setting has its flat name here, ``rolling_caps_per_fleet_max_cost_usd``
-    and not ``rolling_caps.per_fleet.max_cost_usd``. So one spelling cannot hide
-    a limit in another one. A name without a value replaces nothing.
+    Each setting has its flat name here. So one spelling cannot hide a limit in
+    another one. A name without a value replaces nothing.
     """
     merged: ConfigDict = {}
-
-    def add(values: Mapping[str, object], at: str = "") -> None:
-        for name, value in values.items():
-            if isinstance(value, dict) and f"{at}{name}" in (
-                "rolling_caps",
-                "rolling_caps_per_agent",
-                "rolling_caps_per_fleet",
-            ):
-                add(value, f"{at}{name}_")
-            elif value is not None or f"{at}{name}" not in merged:
-                merged[f"{at}{name}"] = value
-
     for source in sources:
         for alias in GUARD_SECTIONS:
             section = source.get(alias)
-            if isinstance(section, dict):
-                # The nested names last, because they win in one section.
-                add({k: v for k, v in section.items() if k != "rolling_caps"})
-                add({k: v for k, v in section.items() if k == "rolling_caps"})
+            for name, value in _one_spelling(section) if isinstance(section, dict) else ():
+                if value is not None or name not in merged:
+                    merged[name] = value
     return merged
 
 
@@ -422,7 +436,7 @@ def _one_writer() -> Iterator[None]:
         except (FileExistsError, PermissionError) as exc:
             # On Windows also "permission denied", while the last owner removes it.
             if isinstance(exc, PermissionError) and (os.name != "nt" or attempt < 2900):
-                raise
+                raise ConfigFileError(f"No file can be written in {path.parent}.") from None
             if not attempt:
                 raise ConfigFileError(f"Another command holds {lock}.") from None
         with suppress(OSError):
@@ -533,11 +547,18 @@ def _replace_file(text: str) -> tuple[Path, Path | None]:
 
 def write_default_config(*, force: bool = False) -> tuple[Path, bool]:
     """Write the documented default file. Return the file in effect and whether it is new."""
-    with _one_writer():
-        for old in (config_read_path(), edit_path()):
-            if old.exists() and may_write(old) and not force:
-                return old, False
-        return _replace_file(generate_default_yaml())[0], True
+
+    def present() -> Path | None:
+        files = () if force else (config_read_path(), edit_path())
+        return next((file for file in files if file.exists() and may_write(file)), None)
+
+    old = present()
+    if old is None:
+        with _one_writer():
+            old = present()  # Another command can be faster.
+            if old is None:
+                return _replace_file(generate_default_yaml())[0], True
+    return old, False
 
 
 def _dump(data: object) -> str:
