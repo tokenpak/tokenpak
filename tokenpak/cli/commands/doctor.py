@@ -1822,7 +1822,7 @@ def run_doctor(
                     "disk_usage",
                     "warn",
                     f"Disk usage          at least {size_mb:.1f} MB — bounded after "
-                    f"{usage.entries} entries ({usage.reason}); run: tokenpak maintenance",
+                    f"{usage.entries} entries ({usage.reason}); run: tokenpak cleanup",
                     detail=(
                         f"bytes_partial={usage.total_bytes} files_partial={usage.files} "
                         f"entries={usage.entries} reason={usage.reason}"
@@ -1834,8 +1834,7 @@ def run_doctor(
                 _record(
                     "disk_usage",
                     "warn",
-                    f"Disk usage          {size_mb:.1f} MB — consider cleanup "
-                    "(tokenpak maintenance)",
+                    f"Disk usage          {size_mb:.1f} MB — consider cleanup (tokenpak cleanup)",
                 )
         else:
             _record("disk_usage", "warn", f"Disk usage          {tokenpak_dir} not found")
