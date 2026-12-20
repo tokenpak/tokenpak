@@ -431,6 +431,16 @@ def test_main_generates_all_config_files(tmp_path):
     assert (launch_dirs[0] / "companion-prompt.md").exists()
 
 
+def test_main_does_not_start_claude_for_a_compliance_provider(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    with patch("subprocess.call") as call, patch("os.execvpe") as replace:
+        for value in ("bedrock", " Azure-US "):
+            monkeypatch.setenv("TOKENPAK_COMPLIANCE_PROVIDER", value)
+            assert launcher.main(["-p", "test prompt"]) == 2
+            assert "no route through a compliance provider" in capsys.readouterr().err
+    assert not call.called and not replace.called
+
+
 def test_main_passes_through_extra_args(tmp_path):
     """launcher.main(args) appends extra args to the claude command."""
     run_dir = tmp_path / "run"

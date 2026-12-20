@@ -739,22 +739,21 @@ def htmx_settings_compliance(
     request: Request,
     compliance_provider: str = Form(""),
 ):
-    """HTMX: update compliance routing provider."""
-    updates: dict[str, str] = {}
+    """HTMX: remove an earlier compliance provider. There is no such route."""
     if compliance_provider:
-        updates["TOKENPAK_COMPLIANCE_PROVIDER"] = compliance_provider
-
-    if not updates:
-        return HTMLResponse('<span class="settings-ok">No changes.</span>')
-
-    ok, write_errors = write_settings(updates, skip_validation=True)
+        return HTMLResponse(
+            '<p class="settings-error">Not saved. TokenPak has no route through a '
+            "compliance provider.</p>",
+            status_code=422,
+        )
+    ok, write_errors = write_settings({"TOKENPAK_COMPLIANCE_PROVIDER": ""}, skip_validation=True)
     if not ok:
         return HTMLResponse(
             f'<p class="settings-error">{"; ".join(write_errors)}</p>', status_code=422
         )
     return HTMLResponse(
-        f'<span class="settings-ok">Compliance provider set to <strong>{compliance_provider}</strong>. '
-        f"Restart proxy for this change to take effect.</span>"
+        '<span class="settings-ok">Compliance provider removed. '
+        "Restart proxy for this change to take effect.</span>"
     )
 
 

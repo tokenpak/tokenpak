@@ -103,7 +103,20 @@ class TestSettingsPageRenders:
 
     def test_compliance_section(self, client):
         r = client.get("/settings/claude-code")
-        assert "Compliance Routing" in r.text
+        assert "Compliance Routing" in r.text and "Not available." in r.text
+
+    def test_a_compliance_provider_can_only_be_removed(self, client, tmp_env_file, monkeypatch):
+        monkeypatch.setattr("tokenpak.dashboard.settings_persistence.ENV_FILE_PATH", tmp_env_file)
+        monkeypatch.delenv("TOKENPAK_COMPLIANCE_PROVIDER", raising=False)
+        url = "/settings/claude-code/htmx/compliance"
+        assert url not in client.get("/settings/claude-code").text
+        r = client.post(url, data={"compliance_provider": "<b>bedrock"})
+        assert r.status_code == 422 and "<b>" not in r.text and not tmp_env_file.exists()
+        tmp_env_file.write_text("TOKENPAK_COMPLIANCE_PROVIDER=bedrock\n")
+        page = client.get("/settings/claude-code").text
+        assert "bedrock</span>" in page and url in page
+        assert client.post(url, data={"compliance_provider": ""}).status_code == 200
+        assert not read_env_file(tmp_env_file)["TOKENPAK_COMPLIANCE_PROVIDER"]
 
     def test_safety_warning_present(self, client):
         r = client.get("/settings/claude-code")
