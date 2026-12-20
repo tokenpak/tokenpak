@@ -11,7 +11,11 @@ every remote request.
 
 - A second machine (e.g. another developer laptop, a CI runner, a phone) needs
   to hit your local proxy.
-- You are running TokenPak behind a reverse proxy on a non-loopback interface.
+- You are running TokenPak behind a reverse proxy on another computer or in another
+  container. **A reverse proxy on the same computer is different:** its requests come from
+  ``127.0.0.1``, so TokenPak does not check the token, for no client. The reverse proxy must
+  then check the clients itself
+  ([example for nginx](../guides/enterprise/deployment.md#2-put-tls-in-front-of-it)).
 - You are pre-staging for future multi-user RBAC work — the same env var
   is the v1 entry point.
 
@@ -51,6 +55,12 @@ request:
    client to the proxy.
 2. ``x-api-key: <provider-key>`` — the upstream provider's own API key (or
    server-side credential injection via the creds router).
+
+A client that sends its provider key in ``Authorization`` cannot do this, because a request
+has only one such header. These are the OpenAI clients, and Claude clients that use a sign-in
+and no API key. If TokenPak runs without a container, let them use an SSH tunnel, or a reverse
+proxy on the computer of TokenPak that checks another header
+([example for nginx](../guides/enterprise/deployment.md#2-put-tls-in-front-of-it)).
 
 If clients use a DNS name, set ``TOKENPAK_ALLOWED_HOSTS`` to that name on the
 proxy. Otherwise it answers HTTP 403 ``host_not_allowed``.
