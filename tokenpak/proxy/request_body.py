@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Read the body of a client request: chunked bodies and compressed bodies, with a size limit."""
+"""Read a client request: chunked bodies and compressed bodies, with limits for size and time."""
 
 from __future__ import annotations
 
@@ -7,9 +7,12 @@ __all__: list[str] = []
 
 import gzip
 import io
+import math
 import os
 import re
-from typing import BinaryIO
+import socket
+import time
+from typing import BinaryIO, Optional
 
 LIMIT_ENV = "TOKENPAK_MAX_DECOMPRESSED_REQUEST_BYTES"
 _DEFAULT_LIMIT = 64 * 1024 * 1024
@@ -33,6 +36,67 @@ def body_limit() -> int:
         return max(1, int(os.environ.get(LIMIT_ENV, _DEFAULT_LIMIT)))
     except ValueError:
         return _DEFAULT_LIMIT
+
+
+READ_TIMEOUT_ENV = "TOKENPAK_CLIENT_READ_TIMEOUT"
+_DEFAULT_READ_TIMEOUT = 30.0
+_LONGEST_READ_TIMEOUT = 86_400.0
+#: Bytes for each second. A slower client uses up its time.
+_SLOWEST_CLIENT = 1_000
+
+
+class ClientStalled(TimeoutError):
+    """The client did not send the rest of its request in time."""
+
+
+def read_timeout() -> Optional[float]:
+    """Seconds that a client may stop in the middle of a request. None: no limit."""
+    try:
+        seconds = float(os.environ.get(READ_TIMEOUT_ENV, _DEFAULT_READ_TIMEOUT))
+    except ValueError:
+        return _DEFAULT_READ_TIMEOUT
+    if not math.isfinite(seconds) or seconds < 0:
+        return _DEFAULT_READ_TIMEOUT
+    return min(seconds, _LONGEST_READ_TIMEOUT) or None
+
+
+class ClientReader(io.RawIOBase):
+    """Read from a client that must not stop in the middle of its request.
+
+    The socket has the time limit only while this reader waits. So the limit never cuts
+    an answer, however slow the provider or the client is. The time that is left grows
+    with the data, up to the limit: a large body on a slow line gets through, and a client
+    that sends one byte now and then does not hold the connection.
+    """
+
+    def __init__(self, connection: socket.socket, timeout: Optional[float]) -> None:
+        self._connection = connection
+        self._timeout = self._left = timeout
+        self.stalled = False
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: bytearray) -> Optional[int]:  # type: ignore[override]
+        before = self._connection.gettimeout()
+        limits = [seconds for seconds in (before, self._left) if seconds is not None]
+        start = time.perf_counter()
+        try:
+            if limits and before != 0:  # A tunnel does not wait.
+                # Without time left, only what has arrived already counts.
+                self._connection.settimeout(max(min(limits), 0))
+            count = self._connection.recv_into(buffer)
+        except (BlockingIOError, TimeoutError) as exc:
+            if before == 0:
+                return None
+            self.stalled = True
+            raise ClientStalled("The client stopped in the middle of its request.") from exc
+        finally:
+            self._connection.settimeout(before)
+        if self._timeout is not None and self._left is not None:
+            waited = time.perf_counter() - start
+            self._left = min(self._timeout, self._left - waited + count / _SLOWEST_CLIENT)
+        return count
 
 
 def read_chunked(source: BinaryIO, limit: int) -> bytes:
