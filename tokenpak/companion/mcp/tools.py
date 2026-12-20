@@ -425,6 +425,20 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
         return json.dumps({"error": "session_ids supports at most 10 sessions"})
 
     sections: list[str] = []
+    free = _MAX_BATCH_BYTES
+
+    def add(kind: str, target: str, text: str, tool: str) -> None:
+        nonlocal free
+        section = f"[{kind}: {target}]\n{text}"
+        size = len(section.encode("utf-8", "replace"))
+        if size > free:
+            detail = f"{size} bytes. Ask for it alone: {tool} with session_id."
+            error = {"error": "batch_too_long", "detail": detail}
+            section = f"[{kind}: {target}]\n{json.dumps(error)}"
+            size = len(section)
+        sections.append(section)
+        free -= size
+
     if include_journal:
         for target in requested_ids:
             status, body = _proxy_get(
@@ -433,10 +447,8 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
             )
             if status == 0:
                 body = _proxy_transport_error(body)
-            sections.append(
-                f"[Journal: {target}]\n"
-                + json.dumps(body, ensure_ascii=False, separators=(",", ":"))
-            )
+            text = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+            add("Journal", target, text, "journal_read")
 
     caller_params = {"caller_session_id": state.session_id} if state.session_id else {}
     for target in requested_ids:
@@ -447,7 +459,7 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
         if status == 0:
             handoff = _load_local_reroute_handoff(target)
             if handoff is not None:
-                sections.append(f"[Pak: {target}]\n{handoff}")
+                add("Pak", target, handoff, "load_pak")
                 continue
             body = _proxy_transport_error(body)
         if status < 400 and isinstance(body, dict) and "content" in body:
@@ -458,7 +470,7 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
                 content = handoff
             else:
                 content = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
-        sections.append(f"[Pak: {target}]\n{content}")
+        add("Pak", target, content, "load_pak")
     return "\n\n".join(sections)
 
 
@@ -596,6 +608,7 @@ def _handle_session_info(state: CompanionState, args: dict[str, Any]) -> str:
 # Per 2026-04-17 architecture: proxy owns the state, companion calls it.
 # ---------------------------------------------------------------------------
 
+import http.client as _http_client
 import math as _math
 import os as _os
 import socket as _socket
@@ -609,14 +622,17 @@ _MAX_CACHE_AUDIT_TIMEOUT_S = 300.0
 _CACHE_AUDIT_TIMEOUT_ENV = "TOKENPAK_CACHE_AUDIT_TIMEOUT_SECONDS"
 
 
-def _proxy_base_url() -> str:
-    url = _os.environ.get("TOKENPAK_PROXY_URL")
-    if url is not None:
-        return url
-    from tokenpak.core.runtime._proxy_port import selected_port
+# The longest answer of the proxy that a tool takes. A tool result is for the
+# context of a model, so a longer one has no use and only fills the memory.
+_MAX_PROXY_ANSWER_BYTES = 8 * 1024 * 1024
+# All parts of one `load_pak` answer together, about 64,000 tokens.
+_MAX_BATCH_BYTES = 256 * 1024
 
-    # The port that `tokenpak start` selects, saved port included.
-    return f"http://127.0.0.1:{selected_port(strict=False)}"
+
+def _proxy_base_url() -> str:
+    from tokenpak._proxy_url import proxy_base_url
+
+    return proxy_base_url()
 
 
 def _cache_audit_timeout() -> float:
@@ -653,6 +669,23 @@ def _proxy_transport_error(
     return {"error": error_code, "detail": detail}
 
 
+def _read_answer(response: Any) -> Any:
+    """The JSON of an answer. Raises ValueError when it is too long or not JSON."""
+    raw = response.read(_MAX_PROXY_ANSWER_BYTES + 1)
+    if len(raw) > _MAX_PROXY_ANSWER_BYTES:
+        raise _AnswerTooLongError(
+            f"the answer is longer than {_MAX_PROXY_ANSWER_BYTES} bytes, ask for less"
+        )
+    missing = getattr(response, "length", None)
+    if isinstance(missing, int) and missing > 0:  # `read` with a limit tells nothing of a cut.
+        raise _http_client.IncompleteRead(raw, missing)
+    return json.loads(raw.decode("utf-8"))
+
+
+class _AnswerTooLongError(ValueError):
+    pass
+
+
 def _proxy_request(
     method: str,
     path: str,
@@ -681,14 +714,15 @@ def _proxy_request(
         req.add_header("X-TPK-Key", key)
     try:
         with _url_req.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
             try:
-                return resp.status, json.loads(raw.decode("utf-8"))
-            except Exception as exc:
+                return resp.status, _read_answer(resp)
+            except _AnswerTooLongError as exc:
+                return 0, {"error": "answer_too_long", "detail": str(exc)}
+            except (ValueError, RecursionError) as exc:
                 return resp.status, {"error": "invalid_json", "detail": str(exc)}
     except _url_err.HTTPError as exc:
         try:
-            parsed = json.loads(exc.read().decode("utf-8"))
+            parsed = _read_answer(exc)
         except Exception:
             parsed = {"error": f"http_{exc.code}", "detail": str(exc)}
         return exc.code, parsed
