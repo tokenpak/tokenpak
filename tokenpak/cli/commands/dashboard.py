@@ -32,6 +32,8 @@ from tokenpak import _paths
 from tokenpak._proxy_url import proxy_base_url
 from tokenpak.platform.capabilities import _detect_dashboard_capabilities
 
+from ._ssh_target import ssh_target
+
 PROXY_PORT = 8766  # The default port.
 
 SCHEMA_VERSION = "dashboard.v2.0"
@@ -813,10 +815,8 @@ def collect_fleet_data() -> List[Dict[str, Any]]:
 
     def _fetch_remote(agent: dict[str, str]) -> Dict[str, Any]:
         name = agent.get("name", "?")
-        host = agent.get("host", "")
-        user = agent.get("user", "")
-        target = f"{user}@{host}" if user else host
         try:
+            target = ssh_target(agent.get("host"), agent.get("user"))
             result = subprocess.run(
                 [
                     "ssh",
@@ -824,6 +824,7 @@ def collect_fleet_data() -> List[Dict[str, Any]]:
                     "ConnectTimeout=5",
                     "-o",
                     "BatchMode=yes",
+                    "--",
                     target,
                     "tokenpak dashboard --json",
                 ],

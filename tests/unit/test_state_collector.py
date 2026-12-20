@@ -206,3 +206,17 @@ def test_run_handles_missing_command():
     rc, out, err = _run(["this_command_does_not_exist_12345"])
     assert rc != 0
     assert "not found" in err or err != ""
+
+
+# ── Open ports ────────────────────────────────────────────────────────────────
+
+
+def test_open_ports_compare_the_whole_port(monkeypatch):
+    """3000 is not open because 30001 is."""
+    listing = (
+        "LISTEN 0 128 127.0.0.1:30001 0.0.0.0:*\n"
+        "LISTEN 0 128 *:8080\n"
+        "LISTEN 0 128 [::]:5432 [::]:* users:((x,pid=6379,fd=3))\n"
+    )
+    monkeypatch.setattr("tokenpak.agentic.state_collector._run", lambda *_a, **_k: (0, listing, ""))
+    assert StateCollector().collect_service_state().open_ports == [8080, 5432]

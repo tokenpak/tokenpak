@@ -37,8 +37,10 @@ from typing import Any, Optional, TypedDict, cast
 
 from tokenpak.cli.cli_doctor import _vault_index_block_count
 from tokenpak.core._ledger_rows import answered_only
+from tokenpak.core.runtime._proxy_port import SavedPortError, checked_port, saved_port
 
 from ._loopback_url import same_endpoint
+from ._ssh_target import ssh_target
 
 
 def _color_enabled() -> bool:
@@ -1689,16 +1691,18 @@ def run_doctor(
         )
 
     # === Check 10: Env var conflicts ============================================
-    conflict_pairs = [
-        ("ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"),
-        ("TOKENPAK_PORT", None),  # single: check if overriding default
-    ]
     env_issues: list[str] = []
 
-    # Check for both proxy port env vs default
-    port_env = os.environ.get("TOKENPAK_PORT", "")
-    if port_env and port_env != "8766":
-        env_issues.append(f"TOKENPAK_PORT={port_env} (non-default; expected 8766)")
+    # Each port is correct, but the variable wins over the saved port.
+    port_env = os.environ.get("TOKENPAK_PORT", "").strip()
+    if port_env:
+        try:
+            port, saved = checked_port(port_env, "TOKENPAK_PORT"), saved_port()
+        except SavedPortError:
+            env_issues.append(f"TOKENPAK_PORT={port_env} is not a port from 1 to 65535")
+        else:
+            if saved not in (None, port):
+                env_issues.append(f"TOKENPAK_PORT={port_env} is used, not the saved port {saved}")
 
     # Check known conflict combos
     anth_key = os.environ.get("ANTHROPIC_API_KEY", "")
@@ -2539,22 +2543,14 @@ def _run_remote_doctor(
     """SSH into an agent and run tokenpak doctor. Returns result dict."""
     name = agent.get("name", "?")
     host = agent.get("host", "")
-    user = agent.get("user", "")
-
-    cmd_parts = ["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes"]
-    if user:
-        cmd_parts += [f"{user}@{host}"]
-    else:
-        cmd_parts += [host]
-
     remote_cmd = "tokenpak doctor"
     if fix:
         remote_cmd += " --fix"
-    cmd_parts.append(remote_cmd)
 
     try:
+        target = ssh_target(host, agent.get("user"))
         result = subprocess.run(
-            cmd_parts,
+            ["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "--", target, remote_cmd],
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -2605,28 +2601,20 @@ def _deploy_doctor(agent: FleetAgent, timeout: int = 30) -> DeployDoctorResult:
     """SCP the latest doctor.py to an agent's tokenpak installation."""
     name = agent.get("name", "?")
     host = agent.get("host", "")
-    user = agent.get("user", "")
-
     local_doctor = Path(__file__)
-    remote_target = (
-        f"{user}@{host}:~/.local/lib/python3/dist-packages/tokenpak/agent/cli/commands/doctor.py"
-    )
-    if not user:
-        remote_target = (
-            f"{host}:~/.local/lib/python3/dist-packages/tokenpak/agent/cli/commands/doctor.py"
-        )
-
-    cmd = [
-        "scp",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "BatchMode=yes",
-        str(local_doctor),
-        remote_target,
-    ]
+    remote_path = "~/.local/lib/python3/dist-packages/tokenpak/agent/cli/commands/doctor.py"
 
     try:
+        cmd = [
+            "scp",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "BatchMode=yes",
+            "--",
+            str(local_doctor),
+            f"{ssh_target(host, agent.get('user'))}:{remote_path}",
+        ]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         return {
             "name": name,
