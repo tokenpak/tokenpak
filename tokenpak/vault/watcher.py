@@ -13,8 +13,10 @@ Usage::
 
 from __future__ import annotations
 
+import ctypes
 import fnmatch
 import logging
+import os
 import signal
 import sys
 import threading
@@ -24,13 +26,34 @@ from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Protocol, cast
 
+from tokenpak.vault.config import _IGNORE_FILES, _registered_vault_paths
+from tokenpak.vault.walker import (
+    _IndexFilter,
+    _never_indexed,
+    _not_for_index,
+    _remove_rows,
+)
+
 if TYPE_CHECKING:
     # Forward-ref only — actual import is delayed inside the start() path
     # behind a watchdog-availability guard (see line ~99).
     from watchdog.events import FileSystemEvent
     from watchdog.observers.api import BaseObserver
 
+    from tokenpak.core.registry import BlockRegistry
+
 logger = logging.getLogger(__name__)
+
+
+def _long_path(path: str) -> str:
+    """*path* without the short names of Windows, such as ``CREDEN~1.INI``."""
+    windll = getattr(ctypes, "windll", None)
+    if "~" not in path or windll is None:
+        return path
+    buffer = ctypes.create_unicode_buffer(32768)
+    # 0 for a path that does not exist any more.
+    size = windll.kernel32.GetLongPathNameW(path, buffer, len(buffer))
+    return buffer.value if 0 < size < len(buffer) else path
 
 
 class _TextProcessor(Protocol):
@@ -103,8 +126,9 @@ class VaultWatcher:
         self._debounce_lock = threading.Lock()
         self._debounce_thread: Optional[threading.Thread] = None
         self._observer: BaseObserver | None = None
-        self._gitignore_patterns: List[str] = []
-        self._tokenpakignore_patterns: List[str] = []
+        self._filters: List[_IndexFilter] = []
+        self._checks: List[_IndexFilter] = []
+        self._index_checked = False
         self._load_ignore_files()
 
     def start(self, blocking: bool = False) -> None:
@@ -122,11 +146,17 @@ class VaultWatcher:
 
         class _Handler(FileSystemEventHandler):
             def on_any_event(self, event: FileSystemEvent) -> None:
-                if event.is_directory:
+                # The watcher itself opens and reads the files.
+                if event.event_type in ("opened", "closed_no_write"):
                     return
-                src = getattr(event, "src_path", None)
-                if src and not watcher_ref._should_ignore(src):
-                    watcher_ref._on_fs_event(src)
+                # A folder that is moved away can give one event for all its files.
+                if event.is_directory and event.event_type != "deleted":
+                    return
+                # A moved file has a second path: the one that it has now.
+                for name in ("src_path", "dest_path"):
+                    path = getattr(event, name, None)
+                    if path and not watcher_ref._should_ignore(path):
+                        watcher_ref._on_fs_event(path)
 
         observer: BaseObserver = Observer()
         for watch_dir in watched:
@@ -185,70 +215,55 @@ class VaultWatcher:
                 ) from exc
         return watched
 
-    def _load_patterns_from_file(self, filepath: str) -> List[str]:
-        """Read patterns from a .gitignore-style file, skipping comments/blanks."""
-        patterns = []
-        try:
-            with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    line = line.rstrip("\n")
-                    stripped = line.strip()
-                    if not stripped or stripped.startswith("#"):
-                        continue
-                    # Negation patterns (!) are not yet supported — skip
-                    if stripped.startswith("!"):
-                        continue
-                    patterns.append(stripped)
-        except OSError:
-            pass
-        return patterns
-
     def _load_ignore_files(self) -> None:
-        """Scan watch paths for .gitignore and .tokenpakignore files."""
-        self._gitignore_patterns = []
-        self._tokenpakignore_patterns = []
-        for resolved_path in self._resolve_watch_paths():
-            watch_dir = Path(resolved_path)
-            if self.config.use_gitignore:
-                gi_path = watch_dir / ".gitignore"
-                self._gitignore_patterns.extend(self._load_patterns_from_file(str(gi_path)))
-            if self.config.use_tokenpakignore:
-                tpi_path = watch_dir / ".tokenpakignore"
-                self._tokenpakignore_patterns.extend(self._load_patterns_from_file(str(tpi_path)))
-        if self._gitignore_patterns:
-            logger.info("Loaded %d pattern(s) from .gitignore", len(self._gitignore_patterns))
-        if self._tokenpakignore_patterns:
-            logger.info(
-                "Loaded %d pattern(s) from .tokenpakignore", len(self._tokenpakignore_patterns)
-            )
+        """Take the rules of the .gitignore and .tokenpakignore files as they are now."""
+        wanted = (self.config.use_gitignore, self.config.use_tokenpakignore)
+        names = [name for name, use in zip(_IGNORE_FILES, wanted) if use]
+        self._resolve_watch_paths()  # The check that they exist
+        # The folder as the user named it: so `tokenpak index` writes the paths.
+        paths = [os.path.expanduser(path) for path in self.config.watch_paths]
+        self._filters = [_IndexFilter(path, names) for path in paths]
+        self._checks = [_IndexFilter(path, names, None) for path in paths]
+
+    def _path_in_index(self, path: str) -> str:
+        """The path of an event as it is in the index.
+
+        An event can have the target of a watched link, and on Windows a short
+        name such as ``CREDEN~1.INI``.
+        """
+        path = _long_path(path)
+        for each in self._filters:
+            below = each.parts(path)
+            if below is not None:
+                return os.path.join(each.root, *below)
+        return path
 
     def _should_ignore(self, path: str) -> bool:
-        """Return True if path matches any ignore pattern (config, .gitignore, .tokenpakignore)."""
-        p = Path(path)
-        parts = p.parts
+        """Whether an event of this path is of no interest.
 
-        all_patterns = list(self.config.ignore_patterns or [])
-        all_patterns.extend(self._gitignore_patterns)
-        all_patterns.extend(self._tokenpakignore_patterns)
-
-        for pattern in all_patterns:
+        True for the ignore patterns of the configuration, the names in the
+        ignore files, and files that no index holds, such as ``.env``.
+        """
+        if _never_indexed(path):
+            return True
+        parts = Path(path).parts
+        for pattern in self.config.ignore_patterns or []:
             # Directory pattern (trailing slash) — match against path parts
             if pattern.endswith("/"):
                 dir_pattern = pattern.rstrip("/")
-                for part in parts:
-                    if fnmatch.fnmatch(part, dir_pattern):
-                        return True
+                if any(fnmatch.fnmatch(part, dir_pattern) for part in parts):
+                    return True
             # Pattern with slash = relative path match
             elif "/" in pattern:
                 # Match against the full path string
-                if fnmatch.fnmatch(str(p), f"*{pattern}") or fnmatch.fnmatch(str(p), pattern):
+                if fnmatch.fnmatch(path, f"*{pattern}") or fnmatch.fnmatch(path, pattern):
                     return True
-            else:
-                # Simple name/extension pattern — match against each path component
-                for part in parts:
-                    if fnmatch.fnmatch(part, pattern):
-                        return True
-        return False
+            # Simple name/extension pattern — match against each path component
+            elif any(fnmatch.fnmatch(part, pattern) for part in parts):
+                return True
+        below = [(each, each.parts(path)) for each in self._filters]
+        ignored = [each.below_ignored(parts) for each, parts in below if parts is not None]
+        return bool(ignored) and all(ignored)
 
     def _on_fs_event(self, path: str) -> None:
         self._stats.events_received += 1
@@ -270,6 +285,20 @@ class VaultWatcher:
             if ready:
                 self._reindex(ready)
 
+    def _check_index(self, registry: BlockRegistry) -> None:
+        """The first time, take out all files that may not be in the index."""
+        if not self._index_checked:
+            others = [_IndexFilter(path) for path in _registered_vault_paths()]
+            _remove_rows(registry, _not_for_index(self._checks, others))
+            self._index_checked = True
+
+    @staticmethod
+    def _gone(path: str) -> bool:
+        """Whether the index must not have this file, or the files of this folder, any more."""
+        # SQLite makes and deletes such files each time the index is opened.
+        sqlite_file = path.endswith(("-wal", "-shm", "-journal"))
+        return _never_indexed(path) or not (sqlite_file or os.path.exists(path))
+
     def _reindex(self, changed_paths: list[str]) -> None:
         self._stats.reindexes_triggered += 1
         reindexed = 0
@@ -282,11 +311,25 @@ class VaultWatcher:
             from tokenpak.core.tokens import count_tokens
             from tokenpak.vault.walker import FILE_TYPES
 
-            db = self.config.db_path
+            db = self.config.db_path or None
+            self._load_ignore_files()
+            changed_paths = list(dict.fromkeys(map(self._path_in_index, changed_paths)))
+            new_rules = any(Path(path).name in _IGNORE_FILES for path in changed_paths)
+            self._index_checked &= not new_rules
+            gone = {path for path in changed_paths if self._gone(path)}
+            if gone or new_rules:
+                registry = BlockRegistry(db)
+                self._check_index(registry)
+                folders = tuple(path + os.sep for path in gone)
+                _remove_rows(
+                    registry, lambda row: row in gone or row.startswith(folders), clean=False
+                )
 
             for path in changed_paths:
                 p = Path(path)
-                if not p.exists():
+                if path in gone:
+                    continue
+                if not any(each.path(path) for each in self._filters):
                     continue
                 ext = p.suffix.lower()
                 file_type = FILE_TYPES.get(ext)
@@ -301,7 +344,8 @@ class VaultWatcher:
                 # index's own -wal and -shm files, which may sit inside a watched
                 # directory; those events alone must not reopen it.
                 if registry is None:
-                    registry = BlockRegistry(db) if db else BlockRegistry()
+                    registry = BlockRegistry(db)
+                    self._check_index(registry)
                 if not registry.has_changed(str(p), content):
                     continue
 

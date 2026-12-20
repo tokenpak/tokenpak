@@ -57,21 +57,32 @@ Each record contains:
 
 | Field | Description |
 |---|---|
-| `path` | Relative file path |
+| `path` | Full path of the file |
 | `content_hash` | SHA-256 of file content |
 | `file_type` | Detected type (code, markdown, json, etc.) |
-| `tokens` | Estimated token count |
-| `symbols` | Extracted identifiers (functions, classes, etc.) |
-| `last_indexed` | Timestamp |
+| `raw_tokens`, `compressed_tokens` | Token count of the file and of its shortened text |
+| `compressed_content` | The shortened text of the file |
+| `processed_at` | Timestamp |
 
-**No file content is stored in the registry.** Only metadata and extracted symbols.
+**The registry holds text of your files.** It stays on your computer, but keep it as private as the files.
+
+### What the index leaves out
+
+These files are in no index. An index of an older version can still have them: `tokenpak index` takes them out of the registry, and `tokenpak vault repair` out of the index in `~/vault`.
+
+- Files with secrets, by their name: `.env*`, `*.env`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, SSH keys (`id_rsa*`, `id_ed25519*`), `*.secret*`, `.netrc`, `.npmrc` and `.pypirc`, and data files with the word "secret", "credential" or "service account" in their name, such as `prod-secret.yaml`, `credentials.json` or `clientSecret.json`. A `.txt` file only with the word at its end, such as `db-secret.txt`. Source code and guides such as `secrets.py` or `credentials.md` stay in the index, but not names such as `id_rsa.py`, `app.secrets.ts` or `secrets.sh`.
+- Images (besides SVG), and folders with a dot at the start or with output, such as `.git`, `node_modules` and `build`.
+- Files that a `.gitignore` in the folder or below it names. Use `.tokenpakignore` with the same format for files that only TokenPak has to leave out, or write `!name` there to take a file in again. A file with secrets stays out also then.
+- Links to a place outside the folder, or into a folder that the index skips.
+
+TokenPak looks at the name of a file, not at its text. A password in `notes.md` is in the index.
 
 ### Change detection
 
 On re-index, TokenPak computes the SHA-256 of each file and compares it to the stored hash. Only modified or new files are re-processed. Unchanged files are skipped.
 
 ```bash
-tokenpak index ~/vault
+tokenpak index ~/notes
 # Indexing 572 files...
 # 541 unchanged (skipped), 31 updated, 2 new → 3.2s
 ```
@@ -82,10 +93,10 @@ Without content hashing, re-indexing a 572-file vault takes ~180s. With it: **~3
 
 ```bash
 # Auto-tune worker count for your hardware
-tokenpak calibrate ~/vault
+tokenpak calibrate ~/notes
 
 # Manual override
-tokenpak index ~/vault --workers 8
+tokenpak index ~/notes --workers 8
 ```
 
 Calibration runs a bounded benchmark (min 1 worker, max `--max-workers`, default 8) and saves the optimal value to `~/.tokenpak/calibration.json`. Subsequent index runs use it automatically.

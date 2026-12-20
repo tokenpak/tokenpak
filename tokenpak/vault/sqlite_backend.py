@@ -89,6 +89,7 @@ class SQLiteRetrievalBackend:
         self.tokenpak_dir = Path(tokenpak_dir)
         self.db_path = self.tokenpak_dir / "retrieval.db"
         self._lock = threading.Lock()
+        self._reload_lock = threading.RLock()  # Only one thread builds the database.
         self._last_checked = 0.0
         self._block_count = 0
         self._token_count = 0
@@ -113,6 +114,10 @@ class SQLiteRetrievalBackend:
 
     def maybe_reload(self) -> None:
         """Check if the vault index has changed and rebuild if necessary."""
+        with self._reload_lock:
+            self._reload()
+
+    def _reload(self) -> None:
         now = time.time()
         if now - self._last_checked < self._check_interval:
             return
@@ -144,6 +149,19 @@ class SQLiteRetrievalBackend:
         query_terms = list(set(_bm25_tokenize(query)))
         if not query_terms:
             return []
+
+        with self._reload_lock:
+            try:
+                gone = self.db_path.stat().st_size == 0
+            except OSError:
+                gone = True
+            if gone:  # `vault repair` deletes the file, so that no removed text stays in it.
+                self._last_checked = 0.0
+                try:
+                    self._reload()
+                except sqlite3.Error as e:  # Another process builds it at the same time.
+                    print(f"  ⚠️ SQLite retrieval search error: {e}")
+                    return []
 
         with self._lock:
             try:
@@ -219,6 +237,8 @@ class SQLiteRetrievalBackend:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA cache_size=-16000")  # 16 MB page cache
+        # The text of a block must not stay in the database after its row.
+        conn.execute("PRAGMA secure_delete=ON").fetchall()
         return conn
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
@@ -305,9 +325,8 @@ class SQLiteRetrievalBackend:
                 self._ensure_schema(conn)
 
                 # Existing block_ids in DB
-                existing_ids = {
-                    r[0] for r in conn.execute("SELECT block_id FROM blocks").fetchall()
-                }
+                existing = dict(conn.execute("SELECT block_id, source_path FROM blocks"))
+                existing_ids = set(existing)
                 # A block id that leaves blocks/ (``..``, an absolute path, a
                 # symlink out) is skipped, not read, and counts as removed so
                 # that a row stored for it earlier is deleted.
@@ -315,11 +334,14 @@ class SQLiteRetrievalBackend:
                     _blocks_root,
                     _contained_block_file,
                 )
+                from tokenpak.vault.walker import _never_indexed, _secret_entry
 
                 blocks_root = _blocks_root(blocks_dir)
                 content_files: Dict[str, Path] = {}
                 if blocks_root is not None:
-                    for block_id in typed_blocks:
+                    for block_id, entry in typed_blocks.items():
+                        if isinstance(entry, dict) and _secret_entry(str(block_id), entry):
+                            continue
                         contained = _contained_block_file(
                             blocks_dir, str(block_id), root=blocks_root
                         )
@@ -416,6 +438,10 @@ class SQLiteRetrievalBackend:
                     f"({added} upserted, {len(deleted)} removed), "
                     f"{self._token_count:,} tokens"
                 )
+                if any(_never_indexed(str(existing[block_id])) for block_id in deleted):
+                    # From an older version. Their text can still be in the file.
+                    conn.execute("VACUUM")
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
             except sqlite3.Error as e:
                 print(f"  ⚠️ SQLite backend rebuild error: {e}")
                 conn.rollback()

@@ -14,7 +14,7 @@ import json
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Optional
 
 from tokenpak.vault._atomic import _atomic_write, _read_published_text
 
@@ -105,6 +105,12 @@ class BlockStore:
                 self.flush()
             return True
         return False
+
+    def _delete_all(self, block_ids: Iterable[str]) -> None:
+        """Delete many blocks, and write the file once."""
+        if any([self._blocks.pop(block_id, None) for block_id in block_ids]):
+            if self._path != ":memory:":
+                self.flush()
 
     def all(self) -> list[BlockRecord]:
         return list(self._blocks.values())
@@ -236,7 +242,10 @@ class SliceStore:
 
     def delete_by_parent(self, parent_block_id: str) -> int:
         """Remove all slices for a parent block. Returns count removed."""
-        ids = list(self._parent_index.pop(parent_block_id, []))
+        return self._delete_by_parents([parent_block_id])
+
+    def _delete_by_parents(self, parent_block_ids: Iterable[str]) -> int:
+        ids = [sid for parent in parent_block_ids for sid in self._parent_index.pop(parent, [])]
         for sid in ids:
             self._slices.pop(sid, None)
         if ids and self._path != ":memory:":

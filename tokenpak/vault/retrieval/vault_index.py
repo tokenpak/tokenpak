@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple, TypedDict, cast
 
 from tokenpak.vault._atomic import _atomic_write, _read_published_text
+from tokenpak.vault.walker import _secret_entry
 
 
 def _blocks_root(blocks_dir: Path | str) -> str | None:
@@ -223,6 +224,9 @@ class VaultIndex:
             cached = cast(dict[str, object], json.loads(_read_published_text(cache_path)))
             if cached.get("mtime") != mtime:
                 return False  # stale — index changed
+            cached_blocks = cast(Dict[str, Dict[str, object]], cached["blocks"])
+            if any(_secret_entry(bid, entry) for bid, entry in cached_blocks.items()):
+                return False  # From an older version.
             # Restore block metadata (no content stored)
             self.blocks = cast(Dict[str, VaultBlock], cached["blocks"])
             self._df = cast(Dict[str, int], cached["df"])
@@ -436,7 +440,7 @@ class VaultIndex:
                 return None
             bid = str(raw_bid)
             bdata = cast(dict[str, object], raw_bdata)
-            if blocks_root is None:
+            if blocks_root is None or _secret_entry(bid, bdata):
                 return None
             cf = _contained_block_file(blocks_dir, bid, root=blocks_root)
             if cf is None:
