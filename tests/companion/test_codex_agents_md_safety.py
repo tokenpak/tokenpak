@@ -58,13 +58,25 @@ def test_an_old_text_is_replaced_and_removed(path, old, end):
     assert path.read_bytes() == (before + "\n" + after).replace("\n", end).encode()
 
 
-def test_a_dash_in_the_code_page_of_windows(path):
+WINDOWS_CODE_PAGES = [874, 932, 936, 949, 950, *range(1250, 1259)]
+
+
+@pytest.mark.parametrize("page", WINDOWS_CODE_PAGES)
+def test_a_dash_in_the_code_page_of_windows(path, page):
     """Python wrote files in that code page, so old versions did not write UTF-8 there."""
     old = [text for text in SHIPPED if "\u2014" in text]
     assert old
     for text in old:
-        path.write_bytes("caf\xe9\r\n\r\n".encode("cp1252") + text.encode("cp1252") + b"\xe9")
-        assert install(path) == b"caf\xe9\r\n\r\n" + NOW.encode() + b"\xe9"
+        try:
+            written = text.replace("\n", "\r\n").encode(f"cp{page}")
+        except UnicodeEncodeError:
+            assert page in (932, 949)  # Without a dash, the old versions wrote nothing.
+            continue
+        path.write_bytes(b"caf\xe9\r\n\r\n" + written + b"\xe9")
+        assert install(path) == b"caf\xe9\r\n\r\n" + NOW.replace("\n", "\r\n").encode() + b"\xe9"
+        path.write_bytes(b"caf\xe9\r\n\r\n" + written)
+        assert clean_agents_md(path)[0] is True
+        assert path.read_bytes() == b"caf\xe9\r\n"
 
 
 USER_TEXTS = {
@@ -75,6 +87,9 @@ USER_TEXTS = {
     "windows": "# A\r\n\r\nB \u6771\r\n",
     "windows, no line end": "# A\r\nB",
     "mixed": "# A\r\nB\nC\r\n",
+    "a lone return at the end": "# A\nB\r",
+    "windows, a lone return at the end": "# A\r\nB\r",
+    "only returns": "# A\rB\r",
     "mark": "\ufeff# A\nB\n",
     "mark, windows": "\ufeff# A\r\nB",
     "another heading": "# TokenPak Companion notes\n\nMine.\n",
@@ -93,7 +108,7 @@ def test_install_and_uninstall_give_the_file_back(path, name, style):
     assert installed.startswith(text)
     assert install(path, style) == installed
     windows = b"\r\n" in text if b"\n" in text else os.linesep == "\r\n"
-    assert (b"\r\n" in installed) == windows
+    assert (f"{HEADING}\r\n".encode() in installed) == windows
     plain = installed.decode("utf-8-sig").replace("\r\n", "\n")
     assert agents_md.generate_agents_md(style).rstrip("\n") in plain
     assert clean_agents_md(path) == (True, f"removed tokenpak section from {path}")
@@ -108,13 +123,30 @@ def test_bytes_that_are_not_text_stay(path):
     assert path.read_bytes() == b"a\xff\xfe\x80\n"
 
 
-def test_utf_16_stays_as_it_is(path):
+@pytest.mark.parametrize("text", ["# Mine\r\n", "\u6771"])
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be", "mark, utf-16-be"])
+def test_utf_16_stays_as_it_is(path, monkeypatch, text, encoding):
     """UTF-8 after it would make the file useless. `>` in old PowerShell writes UTF-16."""
-    text = "# Mine\r\n".encode("utf-16")
-    path.write_bytes(text)
-    assert install(path) == text
+    mark = "\ufeff" if "mark" in encoding else ""
+    was = (mark + text).encode(encoding.removeprefix("mark, "))
+    if b"\0" not in was and was[:2] not in (b"\xff\xfe", b"\xfe\xff"):
+        pytest.skip("nobody can see that these two bytes are UTF-16")
+    path.write_bytes(was)
+    assert install(path) == was
     assert clean_agents_md(path)[0] is False
-    assert path.read_bytes() == text
+    assert path.read_bytes() == was
+    monkeypatch.setenv("CODEX_HOME", str(path.parent))
+    assert doctor.check_agents_md() == (
+        False,
+        "TokenPak section missing from AGENTS.md: it is not a UTF-8 text",
+    )
+
+
+def test_a_section_in_a_file_with_old_line_ends(path):
+    """Classic Mac files have only returns. There is never a second section."""
+    was = ("# Mine\n\n" + NOW).replace("\n", "\r").encode()
+    path.write_bytes(was)
+    assert install(path) == was
 
 
 @pytest.mark.parametrize(

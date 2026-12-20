@@ -24,6 +24,10 @@ from . import _files
 _HEADING = "# TokenPak Companion"
 _STYLE_HEADING = "## Output style"
 
+# Up to 1.36.1, Windows wrote the dash of the text in its code page: Western and others,
+# simplified Chinese, traditional Chinese. The other code pages have no such dash.
+_OLD_DASHES = ("\udc97", "\udca1\udcaa", "\udca1X")
+
 # Each text that a version of TokenPak wrote: the number of its lines and their SHA-256.
 # Only these lines can be replaced or removed, because everything else is the user's.
 # When the text or the output style changes, add the new text and keep the old ones.
@@ -128,6 +132,16 @@ def _install_agents_md(target: str = "global", *, codex_home: Path | None = None
     return agents_path
 
 
+def _problem(path: Path) -> str:
+    """Why TokenPak's section cannot be in this file, or an empty text."""
+    return "" if not path.exists() or _is_text(_read(path)) else "it is not a UTF-8 text"
+
+
+def _is_text(content: str) -> bool:
+    """False for UTF-16. Its two marks are no UTF-8, and most of its text has zero bytes."""
+    return "\0" not in content and not content.startswith(("\udcff\udcfe", "\udcfe\udcff"))
+
+
 def _read(path: Path) -> str:
     """The text with its line ends. Bytes that are not UTF-8 stay as they are in `_write`."""
     return _files.read_bytes(path).decode("utf-8", "surrogateescape")
@@ -155,8 +169,8 @@ def _merge_agents(existing: str, tokenpak_section: str) -> str:
             section[-1] + last
         ]
         return mark + "\n".join(lines)
-    if _has_section(lines) or "\0" in existing:
-        return existing  # The user changed it, or this is UTF-16 and not a text for Codex.
+    if _has_section(lines) or not _is_text(existing):
+        return existing  # The user changed it, or nobody could read our text in this file.
 
     end = "\r\n" if "\r\n" in existing else "\n" if "\n" in existing else os.linesep
     text = end.join(section)
@@ -185,7 +199,8 @@ def _line_end(line: str) -> str:
 
 
 def _has_section(lines: list[str]) -> bool:
-    return any(line.strip() == _HEADING for line in lines)
+    # A file can have old line ends: only ``\r``.
+    return any(part.strip() == _HEADING for line in lines for part in line.split("\r"))
 
 
 def _blocks(lines: list[str]) -> list[tuple[int, int]]:
@@ -198,9 +213,11 @@ def _shipped_lines(lines: list[str], start: int) -> int:
     if lines[start].rstrip() != _HEADING:
         return 0
     for count, digest in _SHIPPED:  # The longest first: some texts begin like others.
-        # Old versions wrote a dash in the code page of Windows.
-        part = [line.rstrip().replace("\udc97", "\u2014") for line in lines[start : start + count]]
-        text = "\n".join(part).encode("utf-8", "surrogateescape")
+        part = [line.rstrip() for line in lines[start : start + count]]
+        joined = "\n".join(part)
+        for dash in _OLD_DASHES:
+            joined = joined.replace(dash, "\u2014")
+        text = joined.encode("utf-8", "surrogateescape")
         if _hashlib.sha256(text).hexdigest() != digest:
             continue
         after = next((line.strip() for line in lines[start + count :] if line.strip()), "")
@@ -211,10 +228,10 @@ def _shipped_lines(lines: list[str], start: int) -> int:
 
 def _cut(lines: list[str], start: int, count: int) -> None:
     """Remove a block, and the blank line that separated it from the text before."""
-    at_end = start + count == len(lines)
+    at_end, end = start + count == len(lines), _line_end(lines[start])
     del lines[start : start + count]
     blank_after = start >= len(lines) or not lines[start].strip()
     if start and blank_after and not lines[start - 1].strip():
         del lines[start - 1]
     if at_end and lines:
-        lines[-1] = lines[-1].removesuffix("\r")
+        lines[-1] = lines[-1].removesuffix(end)  # Our line end, and not a ``\r`` of the user.
