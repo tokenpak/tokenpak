@@ -52,10 +52,9 @@ def _config_path() -> Path:
     Was bound to the legacy home at import, so TOKENPAK_HOME could never
     take effect and a canonical install read a file it never writes.
     """
-    from tokenpak import _paths
+    from tokenpak.core.config_loader import config_read_path
 
-    found = _paths.resolve_existing("config.yaml")
-    return found if found is not None else _paths.write_home() / "config.yaml"
+    return config_read_path()
 
 
 # ---------------------------------------------------------------------------
@@ -107,7 +106,6 @@ def load_failover_config(path: Optional[Path] = None) -> FailoverConfig:
 
     Falls back gracefully if:
     - File does not exist (returns disabled config)
-    - PyYAML not installed (returns disabled config with warning)
     - File is malformed (returns disabled config with warning)
 
     Args:
@@ -121,18 +119,11 @@ def load_failover_config(path: Optional[Path] = None) -> FailoverConfig:
     if not cfg_path.exists():
         return FailoverConfig(enabled=False)
 
-    try:
-        import yaml
-    except ImportError:
-        logger.warning(
-            "PyYAML not installed — failover config unavailable. Install with: pip install pyyaml"
-        )
-        return FailoverConfig(enabled=False)
+    from tokenpak.core.config_loader import read_file
 
     try:
-        with cfg_path.open() as f:
-            raw = yaml.safe_load(f) or {}
-    except Exception as exc:
+        raw = read_file(cfg_path)
+    except (OSError, ValueError) as exc:
         logger.warning("Failed to parse %s: %s — failover disabled", cfg_path, exc)
         return FailoverConfig(enabled=False)
 

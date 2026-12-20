@@ -137,7 +137,8 @@ tokenpak doctor
 If compression is adding too much latency on small requests:
 
 ```bash
-tokenpak config set compression.mode strict
+tokenpak config set mode strict
+tokenpak restart
 # Strict mode disables compression.
 ```
 
@@ -203,17 +204,16 @@ normalizer.
 
 ### The cost numbers look wrong
 
-Check the model pricing config:
+Check which price TokenPak uses for the model:
 
 ```bash
-tokenpak config get pricing
+tokenpak models
 ```
 
-Prices are periodically updated in the recipe definitions. If a model is missing:
+The prices are part of TokenPak, so a new version can have newer ones:
 
 ```bash
-tokenpak config set pricing.my-model.input_per_1k 0.003
-tokenpak config set pricing.my-model.output_per_1k 0.015
+tokenpak update
 ```
 
 ### How do I reset cost history?
@@ -228,7 +228,7 @@ rm ~/.tokenpak/stats.db # nuclear option
 
 | Data | Location |
 |------|----------|
-| Configuration | `~/.tokenpak/config.json` |
+| Configuration | `~/.tpk/config.yaml` (`tokenpak config path` shows the file in effect) |
 | Session database | `~/.tokenpak/monitor.db` (or `TOKENPAK_DB` env var) |
 | Vault index | `.tokenpak/registry.db` |
 | Calibration profile | `~/.tokenpak/calibration.json` |

@@ -216,18 +216,14 @@ This triggers a warning at 80% of your monthly budget ($40 in this example). By 
 
 ### Configure a Slack Alert
 
-To send alerts to Slack, add your webhook URL to `~/.tokenpak/config.json`:
+To send alerts to Slack, add your webhook URL to the configuration file
+(`tokenpak config path` shows which one):
 
-```json
-{
- "budget": {
- "monthly_usd": 50,
- "alert_at_pct": 80,
- "alerts": {
- "slack_webhook": "https://hooks.slack.com/services/YOUR/WEBHOOK/URL"
- }
- }
-}
+```yaml
+alerts:
+  channels:
+    - type: slack
+      webhook: https://hooks.slack.com/services/YOUR/WEBHOOK/URL
 ```
 
 Then restart the proxy:
@@ -255,7 +251,7 @@ tokenpak budget set --monthly 50
 
 - [ ] `tokenpak budget set --monthly 50` ran without error
 - [ ] `tokenpak budget alert --at 80%` is configured
-- [ ] `~/.tokenpak/config.json` shows the correct `monthly_usd` value
+- [ ] `tokenpak budget` shows the correct monthly limit
 - [ ] Alert triggered successfully with the low test budget
 - [ ] Budget restored to working value
 

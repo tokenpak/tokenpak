@@ -108,7 +108,7 @@ from tokenpak import (
 from tokenpak.cache.telemetry import CacheMetrics
 from tokenpak.cache.telemetry import get_collector as _get_cache_collector
 from tokenpak.core import shared_json
-from tokenpak.core.config import get_stats_footer_enabled
+from tokenpak.core.config import debug_log, get_stats_footer_enabled
 from tokenpak.core.reasoning import REASONING_EFFORTS
 from tokenpak.dashboard.export_api import ExportAPI
 from tokenpak.dashboard.session_filter import (
@@ -4609,6 +4609,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         else 0.0,
                     }
 
+                debug_log(
+                    "request",
+                    model=model,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    tokens_saved=saved,
+                    latency_ms=int(latency_ms),
+                )
+
                 # ── Stats footer ──────────────────────────────────────────
                 if get_stats_footer_enabled():
                     req_stats = RequestStats(
@@ -7118,7 +7127,7 @@ def main() -> None:
         "--config",
         default=None,
         metavar="PATH",
-        help="Path to config YAML (env: TOKENPAK_CONFIG, default: <TOKENPAK_HOME>/config.yaml, i.e. ~/.tokenpak/config.yaml)",
+        help="Path to config YAML (env: TOKENPAK_CONFIG, default: the file that `tokenpak config path` prints)",
     )
     parser.add_argument(
         "--log-level",
@@ -7146,7 +7155,6 @@ def main() -> None:
     if args.config is not None:
         os.environ["TOKENPAK_CONFIG"] = args.config
 
-    # Before the default path below, which hides the file that `tokenpak start` reads.
     from tokenpak.core.runtime._proxy_port import selected_port
 
     try:
@@ -7155,12 +7163,6 @@ def main() -> None:
         port = 0 if free else selected_port(strict=True)
     except ValueError as exc:
         parser.error(str(exc))
-    if not os.environ.get("TOKENPAK_CONFIG"):
-        # Default config path honors TOKENPAK_HOME so a scoped-home proxy resolves
-        # its own config; unchanged (~/.tokenpak/config.yaml) when TOKENPAK_HOME is
-        # unset. NOTE: config.py's import-time loader may resolve the config file
-        # independently of this — full config scoping is a config.py residual.
-        os.environ["TOKENPAK_CONFIG"] = str(_paths.under("config.yaml"))
 
     _log_level = (args.log_level or os.environ.get("TOKENPAK_LOG_LEVEL", "warning")).upper()
     logging.basicConfig(level=_log_level, format="%(levelname)s %(name)s: %(message)s")

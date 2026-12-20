@@ -186,7 +186,9 @@ def _evaluate(
     is converted to a fail-closed 402 by the public ``evaluate`` wrapper
     in ``__init__.py``. Estimator failures also block before provider send.
     """
-    cfg = config or load_config()
+    # Without *config* no reservation store checks this request. The file can
+    # have changed since the proxy read it, so the fleet caps are checked here.
+    cfg = config or replace(load_config(), reservations_enabled=False)
 
     # Disabled → forward unchanged. This is the soft-launch path.
     if not cfg.enabled:

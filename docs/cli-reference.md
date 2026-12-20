@@ -244,6 +244,9 @@ View and edit config
 - `init`
   - `--force` — Overwrite existing config
   - `--with-env-stub` — Also drop a placeholders-only .env.example under the TokenPak home
+- `set`
+  - `KEY` — Name of the setting, as `tokenpak config show` prints it
+  - `VALUE` — New value
 - `doctor`
   - `--json` — Output as JSON
   - `--quiet` — Print only the worst finding
@@ -725,7 +728,7 @@ Inspect, validate, and migrate the TokenPak home directory. All paths resolve th
 - `path`
   - `--json`
 - `init`
-  - `--force` — Overwrite an existing config.json
+  - `--force` — Overwrite an existing config.yaml; the old file stays as config.yaml.bak
 - `validate`
   - `--json`
 - `explain`

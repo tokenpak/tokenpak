@@ -300,7 +300,7 @@ def _build_recommendations(
                     f"+{compression['additional_savings_pct']:.0f}% token savings "
                     f"(current: {compression['current_pct']:.0f}% → target: {compression['optimal_pct']:.0f}%)"
                 ),
-                "apply_cmd": f"tokenpak config set compression {compression['optimal_mode']}",
+                "apply_cmd": f"tokenpak config set mode {compression['optimal_mode']}",
             }
         )
         n += 1

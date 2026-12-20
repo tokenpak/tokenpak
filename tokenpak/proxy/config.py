@@ -431,6 +431,20 @@ def env_or_profile(env_var: str, default: str) -> str:
     return _PROFILE_PRESETS.get(ACTIVE_PROFILE, {}).get(env_var, default)
 
 
+def profile_settings() -> dict[str, object]:
+    """The active profile and each setting that it can supply, by the name in the file."""
+    found: dict[str, object] = {"profile": ACTIVE_PROFILE}
+    for env_var, (key, *_) in _SAVED_PROFILE_SETTINGS.items():
+        value = env_or_profile(env_var, "")
+        if not value:
+            continue
+        if key.startswith("features."):
+            found[key] = value.lower() in ("1", "true", "yes", "on")
+        else:
+            found[key] = int(value) if value.isdecimal() else value
+    return found
+
+
 def setting_origin(env_var: str) -> str:
     """Where *env_var*'s effective value comes from: env, config, profile, or default.
 
@@ -782,8 +796,8 @@ VALIDATION_GATE_SOFT: bool = _cfg(
 )
 
 # Vault / Retrieval
-VAULT_INDEX_PATH = _cfg(
-    "vault.index_path", str(Path.home() / "vault" / ".tokenpak"), "TOKENPAK_VAULT_INDEX", str
+VAULT_INDEX_PATH = os.path.expanduser(
+    _cfg("vault.index_path", str(Path.home() / "vault" / ".tokenpak"), "TOKENPAK_VAULT_INDEX", str)
 )
 #: Master switch for vault context injection. **Default OFF.**
 #:
@@ -860,8 +874,7 @@ ADAPTER_REGISTRY = build_default_registry()
 def _load_tokenpak_upstream_overrides() -> Dict[str, str]:
     """
     Auto-discover upstream routes from tokenpak-* provider mirrors.
-    Checks config.json first (pre-migration), then falls back to
-    the loaded config.yaml (post-migration).
+    Reads an older config.json first, and config.yaml if that has none.
     Supports current shape at `models.providers` and legacy root `providers`.
     """
     # Compatibility read: config.json is a read-only legacy format and may
@@ -869,14 +882,14 @@ def _load_tokenpak_upstream_overrides() -> Dict[str, str]:
     # install is not silently read from ~/.tokenpak.
     from tokenpak import _paths
 
+    cfg: Dict[str, object] = {}
     cfg_path = _paths.resolve_existing("config.json")
     if cfg_path is not None:
         try:
             cfg = json.loads(cfg_path.read_text())
         except Exception:
             return {}
-    else:
-        # Post-migration: provider mirrors live in config.yaml now
+    if not isinstance(cfg, dict) or not (cfg.get("models") or cfg.get("providers")):
         try:
             from tokenpak.core.config_loader import load_config
 

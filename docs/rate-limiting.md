@@ -103,7 +103,7 @@ rate_limiting:
  backoff_duration_seconds: 300
 ```
 
-The `RetryEngine` also reads `~/.tokenpak/config.json` for `retry.wait_seconds`, `retry.downgrade_chain`, and `retry.per_error` keys, which take precedence over defaults but are overridden by caller-supplied parameters.
+The `RetryEngine` also reads the [configuration file](DEPLOYMENT.md#config-file) for `retry.wait_seconds`, `retry.downgrade_chain`, and `retry.per_error` keys, which take precedence over defaults but are overridden by caller-supplied parameters.
 
 ---
 

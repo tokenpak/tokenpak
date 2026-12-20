@@ -42,9 +42,8 @@ pip install tokenpak
 # network controls you place in front of it — see Security below.
 TOKENPAK_BIND_ADDRESS=0.0.0.0 tokenpak serve --port 8766
 
-# Enable admin dashboard
-tokenpak config set dashboard.enabled true
-tokenpak config set dashboard.admin_token "your-admin-secret"
+# Ask for the dashboard token also on the server itself
+tokenpak config set dashboard.require_token true
 ```
 
 ### Option 2: Docker
@@ -114,32 +113,18 @@ spec:
 
 ## Team Configuration
 
-`~/.tokenpak/config.json` on the server:
+`~/.tpk/config.yaml` on the server (`tokenpak config path` shows the file in effect):
 
-```json
-{
-  "proxy": {
-    "port": 8766,
-    "host": "0.0.0.0",
-    "mode": "hybrid",
-    "team_mode": true
-  },
-  "team": {
-    "admin_token": "your-admin-secret",
-    "allow_agent_registration": true,
-    "budget": {
-      "monthly_usd": 500,
-      "alert_at_pct": 80,
-      "per_agent_monthly_usd": 100
-    }
-  },
-  "dashboard": {
-    "enabled": true,
-    "port": 8767,
-    "require_auth": true
-  }
-}
+```yaml
+port: 8766
+listen_address: 0.0.0.0
+mode: hybrid
+dashboard:
+  require_token: true
 ```
+
+`tokenpak config set <name> <value>` writes one setting, and `tokenpak config show`
+shows all of them.
 
 ---
 
