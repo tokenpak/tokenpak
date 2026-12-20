@@ -38,7 +38,7 @@ import sqlite3
 import time
 from typing import TYPE_CHECKING, Any
 
-from tokenpak.companion import _sqlite
+from tokenpak.companion import _active_refs, _sqlite
 from tokenpak.companion.budget import gate
 from tokenpak.companion.codex import journal_hook
 from tokenpak.companion.config import journal_write_dir
@@ -114,10 +114,15 @@ def _session_start(payload: dict[str, Any]) -> int:
     if _setting("TOKENPAK_COMPANION_SHOW_BANNER", "1") not in _OFF:
         model = _text(payload, "model")
         _say(f"tokenpak: session {session_id[:8]} ({source})" + (f" - {model}" if model else ""))
+    # After a compaction, the model gets what the session can load again. Codex reads one
+    # JSON document, so the hint for the user is in the same one.
+    answer = _active_refs.hook_answer({**payload, "hook_event_name": "SessionStart"}) or {}
     capsule = _last_capsule(_text(payload, "cwd"))
     if capsule:
         message = f"tokenpak: prior capsule available at {capsule}"
-        print(json.dumps({"systemMessage": message, "continue": True}))
+        answer.update({"systemMessage": message, "continue": True})
+    if answer:
+        print(json.dumps(answer))
     return 0
 
 

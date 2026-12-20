@@ -290,8 +290,8 @@ def test_native_settings_replace_shell_hooks_and_preserve_custom_hooks():
     assert {"type": "command", "command": "custom-policy"} in hooks
     assert not any(h["command"].startswith("bash ") for h in hooks)
     native = [h for h in hooks if "args" in h]
-    # Two for the start of a session, and one each for a prompt and a stop.
-    assert len(native) == 5
+    # Three for the start of a session, and one each for a prompt, a stop and the end.
+    assert len(native) == 6
     assert "EncodedCommand" in data["statusLine"]["command"]
 
 
@@ -302,6 +302,7 @@ def test_native_settings_merge_is_idempotent():
     starts = twice["hooks"]["SessionStart"]
     assert sum(1 for e in starts for h in e["hooks"] if h["args"][-1] == "bind") == 1
     assert sum(1 for e in starts for h in e["hooks"] if h["args"][-1] == "title") == 1
+    assert sum(1 for e in starts for h in e["hooks"] if h["args"][-1] == "compact") == 1
     assert len(twice["hooks"]["UserPromptSubmit"]) == 1
 
 
@@ -309,7 +310,7 @@ def test_native_settings_keep_custom_clear_title_and_respect_disabled_hooks():
     custom = {"matcher": "clear", "hooks": [{"type": "command", "command": "my-title"}]}
     data = _native_settings({"hooks": {"SessionStart": [custom]}})
     titles = [h for e in data["hooks"]["SessionStart"] for h in e["hooks"] if "args" in h]
-    assert [h["args"][-1] for h in titles] == ["bind"]
+    assert [h["args"][-1] for h in titles] == ["bind", "compact"]
     assert custom in data["hooks"]["SessionStart"]
     disabled = _native_settings({"hooks": {}}, hooks_enabled=False)
     assert disabled["hooks"] == {}
