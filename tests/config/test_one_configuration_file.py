@@ -522,6 +522,7 @@ SECRET = "sk-" + "synthetic-only"
         f"api_keys:\n  x: *{SECRET}\n",
         f"api_keys:\n  x: !{SECRET} 1\n",
         f"api_keys:\n  x: !a'{SECRET}' 1\n",
+        f"api_keys:\n  x: !{SECRET}'y\n",
         f"api_keys:\n  x: !!int {SECRET}\n",
         f"api_keys:\n  x: !!bool {SECRET}\n",
         f"api_keys:\n  x: !!timestamp {SECRET}\n",
@@ -774,6 +775,32 @@ def test_comments_in_a_list_that_changes_stay_in_a_copy(home, capsys):
 
 NAME = "per_fleet_max_tokens_total"
 FLAT, NESTED = f"rolling_caps_{NAME}", "rolling_caps.per_fleet.max_tokens_total"
+
+
+@pytest.mark.parametrize(
+    "text", ["null", "5", "[1]", "{per_fleet: null}", "{per_fleet: 5, nope: 1}"]
+)
+def test_a_wrong_nested_limit_stays_without_effect(home, text):
+    """As before: an update must not refuse all requests for it."""
+    _put(home / "config.yaml", f"spend_guard: {{rolling_caps: {text}, {FLAT}: 5}}\n")
+    _put(home / "config.json", '{"spend_guard": {"warn_tokens": 7}}')
+    limits = guard_config()
+    assert (getattr(limits, FLAT), limits.warn_tokens) == (5, 7)
+
+
+def test_init_without_a_place_for_the_file_gives_a_message(home, monkeypatch, capsys):
+    def refuse(*_):
+        raise PermissionError("no")
+
+    home.mkdir()
+    with monkeypatch.context() as patched:
+        patched.setattr(loader.os, "open", refuse)
+        patched.setattr(loader.time, "sleep", lambda _: None)
+        assert _run(patched, "config", "init") == 1
+        assert "No file can be written" in capsys.readouterr().err
+        _put(home / "config.yaml", "port: 1\n")
+        assert _run(patched, "config", "init") == 0
+        assert "already exists" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
