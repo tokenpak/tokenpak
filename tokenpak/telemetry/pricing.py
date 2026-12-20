@@ -210,7 +210,7 @@ class ModelPricing:
         """The prices per token for one prompt of this size, cached tokens included."""
         return _cache_pricing.request_rates(
             self.rate_bands,
-            _pricing.PricingContext(max(0, prompt_tokens)),
+            _pricing.PricingContext(max(0, int(prompt_tokens))),
             provider=self.provider,
             input_rate=self.input_per_token,
             output_rate=self.output_per_token,
@@ -581,8 +581,8 @@ def compute_baseline_cost(model: str, raw_input_tokens: int) -> float:
     """Compute the hypothetical (no-compression) input cost for a model.
 
     This is the **"what would naive RAG have cost?"** number — the raw
-    input-token count priced at the model's standard input rate with no
-    cache or compression discounts applied.
+    input-token count of one prompt, priced at the model's input rate for a
+    prompt of this size, with no cache or compression discounts applied.
 
     Parameters
     ----------
