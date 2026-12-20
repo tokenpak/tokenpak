@@ -5,6 +5,7 @@ Covers:
   - --tier writes the per-client mapping additively (backup first,
     unrelated keys untouched)
   - non-interactive --apply with no --tier defaults to the standard tier
+  - --tier auto prints a warning and requires explicit opt-in
   - --tier fleet prints a warning, requires explicit opt-in (--yes when
     non-interactive), sets launcher state, and never persists bypass
     values into client config
@@ -96,11 +97,35 @@ def test_apply_tier_standard_claude(tmp_home, capsys):
 
 def test_apply_tier_auto_claude(tmp_home):
     p = _seed_claude(tmp_home)
-    rc = run_integrate(_args(tier="auto"))
+    rc = run_integrate(_args(tier="auto", yes=True))
     assert rc == 0
     data = json.loads(p.read_text())
     assert data["permissions"]["defaultMode"] == "bypassPermissions"
     assert data["permissions"]["allow"] == ["mcp__example__*"]
+
+
+@pytest.mark.parametrize("client", ["claude-code", "codex"])
+def test_the_tier_auto_needs_a_yes(tmp_home, capsys, client):
+    """Without it, not even the settings that ``--apply`` writes for each tier are written."""
+    files = {path: path.read_bytes() for path in (_seed_claude(tmp_home), _seed_codex(tmp_home))}
+    assert run_integrate(_args(client=client, tier="auto")) == 1
+    captured = capsys.readouterr()
+    assert "integrate: the tier auto needs --yes" in captured.err
+    assert f"[{client} / auto]" in captured.err and "✅" not in captured.out
+    assert {path: path.read_bytes() for path in tmp_home.rglob("*") if path.is_file()} == files
+
+
+@pytest.mark.parametrize("answer", ["\n", "", "n\n", "auto\n"])
+def test_auto_from_the_list_is_also_a_question(tmp_home, monkeypatch, capsys, answer):
+    files = {path: path.read_bytes() for path in (_seed_claude(tmp_home),)}
+    answers = iter(["3\n", answer])
+    monkeypatch.setattr("tokenpak.cli.commands.integrate._is_interactive", lambda: True)
+    for name in ("CI", "TOKENPAK_NONINTERACTIVE", "TERM"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("sys.stdin.readline", lambda: next(answers))
+    assert run_integrate(_args(tier=None)) == 1
+    assert "nothing was changed" in capsys.readouterr().out
+    assert {path: path.read_bytes() for path in tmp_home.rglob("*") if path.is_file()} == files
 
 
 def test_apply_no_tier_non_tty_defaults_standard(tmp_home):
@@ -135,7 +160,7 @@ def test_legacy_namespace_without_tier_attr_writes_no_tier(tmp_home):
 
 def test_apply_tier_auto_codex(tmp_home, capsys):
     p = _seed_codex(tmp_home)
-    rc = run_integrate(_args(client="codex", tier="auto"))
+    rc = run_integrate(_args(client="codex", tier="auto", yes=True))
     assert rc == 0
     try:
         import tomllib
@@ -249,7 +274,7 @@ def test_integrate_tier_preserves_allow_deny_ask(tmp_home):
             }
         )
     )
-    rc = run_integrate(_args(tier="auto"))
+    rc = run_integrate(_args(tier="auto", yes=True))
     assert rc == 0
     data = json.loads(p.read_text())
     assert data["permissions"]["allow"] == ["a", "b"]

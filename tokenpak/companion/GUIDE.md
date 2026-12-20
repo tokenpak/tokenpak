@@ -174,7 +174,7 @@ Launcher defaults form a separate matrix:
 ```bash
 tokenpak permissions show                       # tiers + launcher defaults
 tokenpak permissions show --json                # one machine-readable object
-tokenpak permissions set auto                   # both clients
+tokenpak permissions set auto --yes             # both clients
 tokenpak permissions set strict --client codex  # one client
 tokenpak permissions launcher approval-bypass --client codex
 tokenpak permissions launcher sandbox-bypass --client codex
@@ -182,7 +182,7 @@ tokenpak permissions launcher full-bypass --client both --yes
 tokenpak permissions launcher inherit --client codex
 tokenpak permissions set fleet                  # legacy: full-bypass for both
 tokenpak permissions reset                      # reset tiers + all launcher defaults
-tokenpak integrate claude-code --apply --tier auto   # tier at integrate time
+tokenpak integrate claude-code --apply --tier auto --yes   # tier at integrate time
 ```
 
 Notes:
@@ -197,8 +197,8 @@ Notes:
   keys and resets launcher defaults to `inherit`. It never restores from a
   `.bak` (which could clobber later user edits). `permissions launcher inherit`
   changes only the selected launcher default and leaves persistent tiers alone.
-- Every non-inherit write requires a default-no confirmation; non-interactive
-  callers must pass `--yes`. `--yes` never suppresses the warning. Every
+- The tier `auto` and every non-inherit launcher mode require a default-no
+  confirmation; non-interactive callers must pass `--yes`. `--yes` never suppresses the warning. Every
   affected launch prints the resolved mode, exact arguments, risk boundary,
   managed-policy caveat, and reset command to stderr.
 - Explicit permission arguments supplied for one invocation, including Codex
