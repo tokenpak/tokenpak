@@ -119,10 +119,12 @@ class _Ctx:
     items: list[Item] = field(default_factory=list)
     backed_up: set[Path] = field(default_factory=set)
     counter: int = 0
+    archive: Optional[Path] = None
+    archive_roots: set[Path] = field(default_factory=set)
 
     @property
     def backup_root(self) -> Path:
-        return self.canonical / "backups" / f"home-migrate-{self.stamp}"
+        return self.archive or self.canonical / "backups" / f"home-migrate-{self.stamp}"
 
     def tmp(self, suffix: str = "") -> Path:
         self.counter += 1
@@ -150,6 +152,20 @@ def _write_stat(path: Path) -> Optional[os.stat_result]:
         if os.path.lexists(path):
             raise FileNotFoundError(errno.ENOENT, f"destination is a dangling link: {path}")
         return None
+
+
+def _is_special(path: Path) -> bool:
+    """Follow working links so their targets get the same type check."""
+    try:
+        mode = path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return not (stat.S_ISREG(mode) or stat.S_ISDIR(mode))
+
+
+def _reject_special(path: Path) -> None:
+    if _is_special(path):
+        raise OSError(errno.EINVAL, "unsupported migration destination", str(path))
 
 
 def _mkdirs(path: Path) -> None:
@@ -211,16 +227,38 @@ def _sizes(src: Path) -> tuple[int, int]:
 # --------------------------------------------------------------------------
 
 
+def _new_archive(root: Path) -> Path:
+    """Reserve a fresh sibling even when two applies share a timestamp."""
+    path = Path(tempfile.mkdtemp(prefix=f"{root.name}-", dir=root.parent))
+    os.chmod(path, 0o700)
+    return path
+
+
 def _backup(dest: Path, ctx: _Ctx) -> None:
     """Back up *dest* (once) before it is modified. Apply mode only."""
     if not ctx.apply or dest in ctx.backed_up or _write_stat(dest) is None:
         return
     rel = dest.relative_to(ctx.canonical)
-    target = ctx.backup_root / rel
-    _mkdirs(target.parent)
+    root = ctx.backup_root
+    _mkdirs(root)
+    if ctx.archive is None:
+        # Claim the timestamped directory once, including a directory with
+        # operator-provided links. Subsequent applies always get a fresh root.
+        try:
+            (root / ".claimed").mkdir(mode=0o700)
+        except FileExistsError:
+            root = _new_archive(root)
+        ctx.archive = root
+    target = root / rel
     existing = _write_stat(target)
-    if existing is not None and not stat.S_ISREG(existing.st_mode):
-        raise OSError(errno.EINVAL, "backup destination must be a regular file", str(target))
+    if existing is not None:
+        if not stat.S_ISREG(existing.st_mode):
+            raise OSError(errno.EINVAL, "backup destination must be a regular file", str(target))
+        if not target.is_symlink():
+            # Archives written by older versions have no claim directory.
+            root = ctx.archive = _new_archive(root)
+            target = root / rel
+    _mkdirs(target.parent)
     if _is_sqlite(dest):
         src = sqlite3.connect(str(dest), timeout=1.0)
         try:
@@ -235,6 +273,7 @@ def _backup(dest: Path, ctx: _Ctx) -> None:
         shutil.copy2(dest, target)
     os.chmod(target, _private_mode(dest) or 0o600)
     ctx.backed_up.add(dest)
+    ctx.archive_roots.add(root)
 
 
 # --------------------------------------------------------------------------
@@ -404,6 +443,7 @@ def _virtual_table_db(snap: Path, dest: Path, rel: str, ctx: _Ctx, same: bool) -
         return Item(rel, SKIP_IDENTICAL, "same content")
     side = dest.with_name(dest.name + _LEGACY_SUFFIX)
     detail = f"{_VIRTUAL}; canonical kept, legacy copy beside it as {side.name}"
+    _reject_special(side)
     if side.exists() and _is_sqlite_content(side) and _digest_path(side) == _digest_path(snap):
         return Item(rel, CONFLICT, detail, side=side.name)
     if ctx.apply:
@@ -704,6 +744,7 @@ def _process_file(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
     name = src.name
     if name.endswith(".log"):
         return Item(rel, SKIP_LOG, "logs are not carried over")
+    _reject_special(dest)
     if _is_dangling(src):
         return Item(rel, CONFLICT, "legacy entry is a dangling junction or link")
     if _is_dangling(dest):
@@ -744,6 +785,7 @@ def _keep_beside(
     """
     side = dest.with_name(dest.name + _LEGACY_SUFFIX)
     detail = f"{kept}; legacy copy beside it as {side.name}"
+    _reject_special(side)
     if side.exists() and filecmp.cmp(src, side, shallow=False):
         return Item(rel, CONFLICT, detail, side=side.name)
     if ctx.apply:
@@ -1052,9 +1094,11 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
         side = dest.with_name(dest.name + _LEGACY_SUFFIX)
         side_name = side.name
         detail += f"; canonical kept for {_preview(differ)}, legacy copy beside it as {side.name}"
-        if ctx.apply and not (side.exists() and filecmp.cmp(src, side, shallow=False)):
-            _backup(side, ctx)
-            _copy_file(src, side, ctx)
+        if ctx.apply:
+            _reject_special(side)
+            if not (side.exists() and filecmp.cmp(src, side, shallow=False)):
+                _backup(side, ctx)
+                _copy_file(src, side, ctx)
     if ctx.apply:
         _backup(dest, ctx)
         tmp = dest.with_name(f".{dest.name}.migrate-tmp")
@@ -1252,6 +1296,62 @@ def _is_sidecar(name: str, state: frozenset[str]) -> bool:
     return False
 
 
+def _special_destination(legacy: Path, canonical: Path) -> Optional[Path]:
+    """Find a special file before apply removes receipts or migrates any entry."""
+    from tokenpak import _paths
+
+    def special(path: Path) -> bool:
+        try:
+            return _is_special(path)
+        except OSError:
+            # The normal entry handlers report access errors.
+            return False
+
+    def visit(src: Path, dest: Path) -> Optional[Path]:
+        name = src.name
+        if _paths.is_runtime_entry(name):
+            return None
+        if src.is_symlink():
+            return dest if special(dest) else None
+        if src.is_dir():
+            if special(dest):
+                return dest
+            if not dest.exists() or dest.is_dir():
+                try:
+                    children = sorted(src.iterdir())
+                except OSError:
+                    return None  # handled by the normal migration
+                for child in children:
+                    blocked = visit(child, dest / child.name)
+                    if blocked is not None:
+                        return blocked
+            return None
+        if name.endswith((_LEGACY_SUFFIX, ".log")):
+            return None
+        side = dest.with_name(dest.name + _LEGACY_SUFFIX)
+        for path in (
+            dest,
+            side,
+            dest.with_name(f".{dest.name}.migrate-tmp"),
+            side.with_name(f".{side.name}.migrate-tmp"),
+        ):
+            if special(path):
+                return path
+        return None
+
+    receipt = _paths.migration_receipt_path()
+    for path in (canonical, receipt, receipt.with_name(f".{receipt.name}.tmp")):
+        if special(path):
+            return path
+    state = _paths.product_state_names()
+    for src in sorted(legacy.iterdir()):
+        if src.name in state:
+            blocked = visit(src, canonical / src.name)
+            if blocked is not None:
+                return blocked
+    return None
+
+
 def build(legacy: Path, canonical: Path, *, apply: bool) -> tuple[list[Item], Optional[Path]]:
     """Compute (and with ``apply``, execute) the migration.
 
@@ -1273,7 +1373,9 @@ def build(legacy: Path, canonical: Path, *, apply: bool) -> tuple[list[Item], Op
                 continue
             else:
                 ctx.items.append(Item(entry.name, KEEP_LEGACY, "not TokenPak state; left in place"))
-        built = ctx.backup_root if ctx.backed_up else None
+        built = next(iter(ctx.archive_roots), None)
+        if len(ctx.archive_roots) > 1:
+            built = canonical / "backups"
         return ctx.items, built
 
 
@@ -1406,6 +1508,19 @@ def run(args: Any) -> int:
         items = [Item(".", CONFLICT, "canonical home is a dangling link or junction")]
         backup_dir = None
     elif apply:
+        destination_error = None
+        try:
+            blocked = _special_destination(legacy, canonical)
+        except OSError as error:
+            destination_error = error
+        else:
+            if blocked is not None:
+                print(
+                    f"✗ tokenpak home migrate - unsupported migration destination: {blocked}. "
+                    "Nothing was changed.",
+                    file=sys.stderr,
+                )
+                return EXIT_FAILURE
         try:
             reasons = busy_reasons(legacy, canonical)
         except _IdleProbeError as error:
@@ -1426,6 +1541,12 @@ def run(args: Any) -> int:
                 file=sys.stderr,
             )
             return EXIT_BUSY
+        if destination_error is not None:
+            print(
+                f"✗ tokenpak home migrate - {destination_error}. Nothing was changed.",
+                file=sys.stderr,
+            )
+            return EXIT_FAILURE
         stale = _invalidate_receipt()
         if stale:
             _emit(
