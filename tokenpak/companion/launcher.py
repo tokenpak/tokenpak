@@ -822,6 +822,7 @@ def _write_settings(
     # Start the module, not its file: when the package is gone, Python ends with
     # 1 for a module but with 2 for a file, and 2 stops each prompt.
     hook_cmd = shlex.join(python_module_command("tokenpak.companion.hooks.pre_send"))
+    compact_cmd = shlex.join(python_module_command("tokenpak.companion.hooks._compact"))
 
     # SessionStart hook that re-emits the session label after /clear.
     # Skipped when the bundled script is missing on this host. The payload path
@@ -903,6 +904,8 @@ def _write_settings(
     if config.hooks_enabled and run_dir is not None:
         bind_hook = hooks_dir / "session_bind.sh"
         _merge_command_hook(settings, "SessionStart", shlex.join(["bash", str(bind_hook)]))
+        # After the title hook, which looks whether the user has a SessionStart hook.
+        _merge_command_hook(settings, "SessionStart", compact_cmd, matcher="compact")
     if status_line:
         native_script = Path(__file__).parent / "statusline" / "native.sh"
         settings["statusLine"] = {
@@ -921,6 +924,7 @@ def _write_settings(
             status_line=status_line,
             replaced_commands={
                 hook_cmd,
+                compact_cmd,
                 session_name_cmd,
                 shlex.join(["bash", str(hooks_dir / "session_bind.sh")]),
             },

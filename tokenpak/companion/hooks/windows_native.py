@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Native Claude session binding/title hooks and a content-free Windows footer."""
+"""Native Claude session binding/title/compaction hooks and a content-free Windows footer."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import os
 import sys
 from pathlib import Path
 
-from tokenpak.companion import _footer
+from tokenpak.companion import _active_refs, _footer
 from tokenpak.status.binding import ENV, valid_session, write_session
 
 __all__: list[str] = []
@@ -30,6 +30,10 @@ def handle(payload: dict, action: str) -> int:
             if path.is_file():
                 data = json.loads(path.read_text(encoding="utf-8"))
                 print(json.dumps(data))
+    elif action == "compact":
+        answer = _active_refs.hook_answer(payload)
+        if answer:
+            print(json.dumps(answer))
     elif action == "status":
         # Shared footer engine: host metrics + local cache clock + optional
         # hook budget snapshot. Zero network, database scan, or jq on redraw.
