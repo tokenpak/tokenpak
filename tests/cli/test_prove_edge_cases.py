@@ -456,3 +456,12 @@ class TestGracefulTimeoutAndErrorHandling:
         # ArmResult.error mirrors the first turn error
         assert result.error
         assert "Turn 1" in result.error
+
+
+def test_a_scenario_is_utf_8_on_each_system(tmp_path):
+    from tokenpak.prove.scenario import Scenario
+
+    path = tmp_path / "s.md"
+    path.write_text("---\nname: Café\n---\n## Turn 1\nAdd “東” — now\n", encoding="utf-8")
+    scenario = Scenario.from_file(path)
+    assert (scenario.name, scenario.turns[0].prompt) == ("Café", "Add “東” — now")

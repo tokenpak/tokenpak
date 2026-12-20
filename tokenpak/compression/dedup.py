@@ -47,7 +47,8 @@ def _ngrams(text: str, n: int = 4) -> set[str]:
 def _jaccard(a: str, b: str, n: int = 4) -> float:
     sa, sb = _ngrams(a, n), _ngrams(b, n)
     if not sa and not sb:
-        return 1.0
+        # Shorter than one n-gram: "yes" and "no" have nothing to compare.
+        return float(a == b)
     if not sa or not sb:
         return 0.0
     return len(sa & sb) / len(sa | sb)

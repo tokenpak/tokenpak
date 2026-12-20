@@ -185,6 +185,16 @@ def test_built_wheel_contains_and_imports_metadata(built_distributions, tmp_path
 
 
 @_build_timeout
+def test_built_wheel_contains_the_scenarios_of_prove(built_distributions):
+    wheel, _ = built_distributions
+    with zipfile.ZipFile(wheel) as archive:
+        packed = {name for name in archive.namelist() if "/prove/scenarios/" in name}
+    folder = ROOT / "tokenpak/prove/scenarios"
+    assert packed == {f"tokenpak/prove/scenarios/{path.name}" for path in folder.iterdir()}
+    assert "tokenpak/prove/scenarios/default.md" in packed
+
+
+@_build_timeout
 def test_built_sdist_contains_and_source_imports_metadata(built_distributions, tmp_path):
     _wheel, sdist = built_distributions
     with tarfile.open(sdist, "r:gz") as archive:
