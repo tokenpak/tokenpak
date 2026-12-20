@@ -143,6 +143,48 @@ def test_two_writers_at_the_same_time_lose_no_setting(home):
     assert _names(home) == ["config.yaml"]
 
 
+_WRITER = """
+import sys, time
+from tokenpak.core.config_loader import save_setting
+print("ready", flush=True)
+sys.stdin.readline()
+for number in range(15):
+    save_setting(f"{sys.argv[1]}.n{number}", number)
+"""
+
+
+def test_commands_at_the_same_time_lose_no_setting(home):
+    env = {**os.environ, "PYTHONPATH": str(ROOT)}
+    path = _put(home / "config.yaml", "# mine\nport: 1\n")
+    command = [sys.executable, "-c", _WRITER]
+    pipes = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+    writers = [subprocess.Popen([*command, name], env=env, text=True, **pipes) for name in "abc"]
+    try:
+        for writer in writers:
+            assert writer.stdout.readline() == "ready\n"
+        for writer in writers:
+            writer.stdin.write("\n")
+            writer.stdin.flush()
+        while any(writer.poll() is None for writer in writers):
+            assert loader.read_file(path)["port"] == 1
+        assert [writer.communicate(timeout=60)[1] for writer in writers] == ["", "", ""]
+    finally:
+        for writer in writers:
+            writer.kill()
+    numbers = {f"n{number}": number for number in range(15)}
+    expected = {"port": 1, **dict.fromkeys("abc", numbers)}
+    assert yaml.safe_load(path.read_text()) == expected
+    assert sorted(entry.name for entry in home.iterdir()) == ["config.yaml"]
+
+
+def test_the_lock_of_a_stopped_command_does_not_stay(home):
+    path = _put(home / "config.yaml", "a: 1\n")
+    lock = _put(home / ".config.yaml.lock", "")
+    os.utime(lock, (1, 1))
+    loader.save_setting("a", 2)
+    assert path.read_text() == "a: 2\n" and not lock.exists()
+
+
 def test_a_reader_of_the_file_does_not_stop_a_write(home):
     import threading
 
@@ -430,6 +472,12 @@ SECRET = "sk-" + "synthetic-only"
         f"api_keys: {{x: {SECRET}\n",
         f"api_keys:\n  x: *{SECRET}\n",
         f"api_keys:\n  x: !{SECRET} 1\n",
+        f"api_keys:\n  x: !a'{SECRET}' 1\n",
+        f"api_keys:\n  x: !!int {SECRET}\n",
+        f"api_keys:\n  x: !!bool {SECRET}\n",
+        f"api_keys:\n  x: !!timestamp {SECRET}\n",
+        f"api_keys:\n  x: !{SECRET}!y 1\n",
+        "x: 2026-13-45\n",
         f"api_keys:\n  x: {SECRET}: 1\n",
         f"x: {SECRET}\n y: 1\n",
         f"\t{SECRET}: 1\n",
@@ -452,7 +500,8 @@ def test_no_message_shows_a_part_of_a_damaged_file(home, monkeypatch, capsys, te
         captured = capsys.readouterr()
         assert SECRET not in captured.out + captured.err, words
         if words[0] in ("config", "start") and words[1:] != ("migrate",):
-            assert code != 0 and "line" in captured.err, (words, captured)
+            assert code != 0 and "Traceback" not in captured.err, (words, captured)
+            assert "line" in captured.err or "does not fit its type" in captured.err
 
 
 @pytest.mark.parametrize(
@@ -661,6 +710,35 @@ def test_the_limits_of_an_older_file_stay(home, monkeypatch, alias):
     monkeypatch.setattr(loader, "_config", None)
     with pytest.raises(ValueError):
         guard_config()
+
+
+NAME = "per_fleet_max_tokens_total"
+FLAT, NESTED = f"rolling_caps_{NAME}", "rolling_caps.per_fleet.max_tokens_total"
+
+
+@pytest.mark.parametrize(
+    "older, newer",
+    [
+        ("spend_guard: {rolling_caps: {per_fleet: {max_tokens_total: 5}}}", ""),
+        ("", "spend_guard: {rolling_caps: {per_fleet: {max_tokens_total: 5}}}"),
+        ("", f"tip_spend_guard: {{{FLAT}: 5}}\nspend_guard: {{{FLAT}: 6}}"),
+        ("", f"spend_guard: {{{FLAT}: 5}}"),
+        (f"tip_spend_guard: {{{FLAT}: 5}}", "spend_guard: {warn_tokens: 1}"),
+    ],
+)
+@pytest.mark.parametrize("key", [f"spend_guard.{FLAT}", f"tip_spend_guard.{NESTED}"])
+def test_a_limit_that_set_writes_is_in_effect(home, monkeypatch, older, newer, key):
+    """Also when the file has the same setting in another spelling."""
+    from tokenpak.proxy.guard_snapshot_endpoint import _effective_config
+
+    if older:
+        _put(home / "config.json", json.dumps({**yaml.safe_load(older), "port": 2}))
+    _put(home / "config.yaml", f"port: 1\n{newer}\n")
+    for value in (7, 100):
+        assert _run(monkeypatch, "config", "set", key, str(value)) == 0
+        monkeypatch.setattr(loader, "_config", None)
+        assert getattr(guard_config(), FLAT) == value
+        assert getattr(_effective_config(), FLAT) == value
 
 
 def test_migrate_adds_only_what_is_missing(home, monkeypatch, capsys):

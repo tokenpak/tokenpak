@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, TypeVar, cast, overload
 
@@ -26,6 +26,16 @@ from tokenpak.core.validation_gate import _configured_validation_gate_cap
 ConfigDict = dict[str, object]
 ValueCaster = Callable[..., object]
 _T = TypeVar("_T")
+
+
+def _content(path: Path) -> bytes:
+    """The bytes of the file. On Windows it can be locked for a moment while it is replaced."""
+    for _ in range(5 if os.name == "nt" else 0):
+        try:
+            return path.read_bytes()
+        except PermissionError:
+            time.sleep(0.01)
+    return path.read_bytes()
 
 
 def _decoded(raw: bytes) -> str:
@@ -43,19 +53,29 @@ try:
         try:
             return cast(object, _yaml.safe_load(text))
         except _yaml.MarkedYAMLError as exc:
-            # Not str(exc): it shows a part of the file, which can be a key.
-            problem = re.sub(
-                r"'([^']*)'",
-                lambda quoted: (
-                    quoted[0] if len(quoted[1]) < 4 or quoted[1][0] == "<" else "(not shown)"
-                ),
-                exc.problem or "This is not YAML",
-            )
             mark = exc.problem_mark or exc.context_mark
             place = f" (line {mark.line + 1}, column {mark.column + 1})" if mark else ""
-            raise ConfigFileError(f"{problem}{place}") from None
+            raise ConfigFileError(f"{_problem(exc)}{place}") from None
         except _yaml.YAMLError as exc:
             raise ConfigFileError(str(exc)) from None
+        except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError):
+            # From the parser of one value, with the value in the text.
+            raise ConfigFileError(
+                "A value does not fit its type, for example a date that does not exist."
+            ) from None
+
+    def _problem(exc: Any) -> str:
+        """What is wrong. Not ``str(exc)``: it shows a part of the file, which can be a key."""
+        problem = str(exc.problem or "This is not YAML")
+        if isinstance(exc, (_yaml.constructor.ConstructorError, _yaml.composer.ComposerError)):
+            return problem.partition("'")[0].strip()
+        return re.sub(
+            r"'([^']*)'",
+            lambda quoted: (
+                quoted[0] if len(quoted[1]) < 4 or quoted[1][0] == "<" else "(not shown)"
+            ),
+            problem,
+        )
 
 except ImportError:
 
@@ -90,7 +110,50 @@ def read_file(path: Path) -> ConfigDict:
     Raises ``OSError`` for a file that cannot be opened and ``ConfigFileError``
     for a file that holds no settings. An empty file is no error.
     """
-    return _settings(path, _decoded(path.read_bytes()))
+    return _settings(path, _decoded(_content(path)))
+
+
+#: The section of the Spend Guard, and its other name, which wins.
+GUARD_SECTIONS = ("spend_guard", "tip_spend_guard")
+
+
+def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
+    """The guard settings of several configurations as one section; a later one wins.
+
+    Each setting has its flat name here, ``rolling_caps_per_fleet_max_cost_usd``
+    and not ``rolling_caps.per_fleet.max_cost_usd``. So one spelling cannot hide
+    a limit in another one. A name without a value replaces nothing.
+    """
+    merged: ConfigDict = {}
+
+    def add(values: Mapping[str, object], at: str = "") -> None:
+        for name, value in values.items():
+            if isinstance(value, dict) and f"{at}{name}" in (
+                "rolling_caps",
+                "rolling_caps_per_agent",
+                "rolling_caps_per_fleet",
+            ):
+                add(value, f"{at}{name}_")
+            elif value is not None or f"{at}{name}" not in merged:
+                merged[f"{at}{name}"] = value
+
+    for source in sources:
+        for alias in GUARD_SECTIONS:
+            section = source.get(alias)
+            if isinstance(section, dict):
+                # The nested names last, because they win in one section.
+                add({k: v for k, v in section.items() if k != "rolling_caps"})
+                add({k: v for k, v in section.items() if k == "rolling_caps"})
+    return merged
+
+
+def with_guard_settings(data: ConfigDict, *older: Mapping[str, object]) -> ConfigDict:
+    """*data* with the guard settings that only *older* configurations have."""
+    if any(not isinstance(data.get(name) or {}, dict) for name in GUARD_SECTIONS):
+        return data  # The guard refuses this section.
+    merged = guard_settings(*older, data)
+    rest = {name: value for name, value in data.items() if name not in GUARD_SECTIONS}
+    return {**rest, GUARD_SECTIONS[0]: merged} if merged else rest
 
 
 def read_current() -> ConfigDict:
@@ -101,18 +164,11 @@ def read_current() -> ConfigDict:
     """
     from tokenpak.core.config import _config_json_path, _read
 
-    data = read_file(config_read_path())
-    own = data.get("spend_guard") or {}
-    if not isinstance(own, dict):
-        return data  # The guard refuses this section.
-    older = _read(_config_json_path())
-    limits: ConfigDict = {}
-    for name in ("spend_guard", "tip_spend_guard"):
-        section = older.get(name)
-        if isinstance(section, dict):
-            limits.update(section)
-    limits.update(own)
-    return {**data, "spend_guard": limits} if limits else data
+    try:
+        data = read_file(config_read_path())
+    except FileNotFoundError:
+        data = {}
+    return with_guard_settings(data, _read(_config_json_path()))
 
 
 def config_read_path() -> Path:
@@ -207,13 +263,12 @@ def load_config(path: str | None = None) -> ConfigDict:
 
     config_path = Path(path) if path else config_read_path()
     _load_error = None
-    if config_path.exists():
-        try:
-            _config = read_file(config_path) if path else read_current()
-        except Exception as exc:
-            _load_error = (config_path, str(exc))
-            _config = {}
-    else:
+    try:
+        _config = read_file(config_path) if path else read_current()
+    except FileNotFoundError:
+        _config = {}
+    except Exception as exc:
+        _load_error = (config_path, str(exc))
         _config = {}
 
     return _config
@@ -348,6 +403,38 @@ def edit_path() -> Path:
     return path
 
 
+@contextmanager
+def _one_writer() -> Iterator[None]:
+    """Let only one command at a time change the configuration file."""
+    from tokenpak import _paths
+
+    path = edit_path()
+    if not may_write(path):
+        raise ConfigFileError(f"{path} is not in TOKENPAK_HOME.")
+    if not os.environ.get(_paths.CONFIG_FILE_ENV, "").strip():
+        _paths.ensure_home()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_name(f".{path.name}.lock")
+    for attempt in range(3000, -1, -1):
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            break
+        except (FileExistsError, PermissionError) as exc:
+            # On Windows also "permission denied", while the last owner removes it.
+            if isinstance(exc, PermissionError) and (os.name != "nt" or attempt < 2900):
+                raise
+            if not attempt:
+                raise ConfigFileError(f"Another command holds {lock}.") from None
+        with suppress(OSError):
+            if time.time() - lock.stat().st_mtime > 10:
+                lock.unlink()  # Its command was stopped. A write needs about a second.
+        time.sleep(0.01)
+    try:
+        yield
+    finally:
+        lock.unlink(missing_ok=True)
+
+
 def _write(path: Path, text: str, unchanged: Callable[[], bool] = lambda: True) -> bool:
     """Replace the file in one step, so that no reader sees a part of it.
 
@@ -356,10 +443,6 @@ def _write(path: Path, text: str, unchanged: Callable[[], bool] = lambda: True) 
     global _config
     from tokenpak import _paths
 
-    if not may_write(path):
-        raise ConfigFileError(f"{path} is not in TOKENPAK_HOME.")
-    if not os.environ.get(_paths.CONFIG_FILE_ENV, "").strip():
-        _paths.ensure_home()
     target = path.resolve()  # A linked file stays a link.
     target.parent.mkdir(parents=True, exist_ok=True)
     handle, name = tempfile.mkstemp(prefix=".config-", dir=target.parent)
@@ -418,6 +501,11 @@ def replace_file(text: str) -> tuple[Path, Path | None]:
 
     Returns its path and the path of the copy of the file that was in effect.
     """
+    with _one_writer():
+        return _replace_file(text)
+
+
+def _replace_file(text: str) -> tuple[Path, Path | None]:
     old, path = config_read_path(), edit_path()
     copy: Path | None = None
     for file in dict.fromkeys((path, old)):
@@ -431,10 +519,11 @@ def replace_file(text: str) -> tuple[Path, Path | None]:
 
 def write_default_config(*, force: bool = False) -> tuple[Path, bool]:
     """Write the documented default file. Return the file in effect and whether it is new."""
-    for old in (config_read_path(), edit_path()):
-        if old.exists() and may_write(old) and not force:
-            return old, False
-    return replace_file(generate_default_yaml())[0], True
+    with _one_writer():
+        for old in (config_read_path(), edit_path()):
+            if old.exists() and may_write(old) and not force:
+                return old, False
+        return _replace_file(generate_default_yaml())[0], True
 
 
 def _dump(data: object) -> str:
@@ -523,10 +612,11 @@ def save_settings(
 
     An older ``config.yml`` or ``config.json`` moves to ``config.yaml``.
     """
-    for _ in range(100):
-        path = _save_settings(changes, check)
-        if path is not None:
-            return path
+    with _one_writer():
+        for _ in range(100):  # An editor has no lock.
+            path = _save_settings(changes, check)
+            if path is not None:
+                return path
     raise ConfigFileError("Another program writes to the configuration file all the time.")
 
 
@@ -538,7 +628,7 @@ def _save_settings(
 
     def content() -> bytes | None:
         try:
-            return old.read_bytes()
+            return _content(old)
         except FileNotFoundError:
             return None
 

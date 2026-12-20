@@ -47,10 +47,35 @@ def _guard_settings() -> Iterator[tuple[str, object]]:
         for name in _KNOWN_SPEND_GUARD_KEYS & defaults.keys():
             yield f"{section}.{name}", defaults[name]
             if name.startswith("rolling_caps_"):
-                inner = name.removeprefix("rolling_caps_")
-                for scope in ("per_agent_", "per_fleet_"):
-                    inner = inner.replace(scope, f"{scope[:-1]}.")
-                yield f"{section}.rolling_caps.{inner}", defaults[name]
+                yield f"{section}.{_nested(name)}", defaults[name]
+
+
+def _nested(name: str) -> str:
+    """The other spelling of a flat rolling limit, ``rolling_caps.per_agent.…``."""
+    name = name.replace("rolling_caps_", "rolling_caps.", 1)
+    return name.replace(".per_agent_", ".per_agent.").replace(".per_fleet_", ".per_fleet.")
+
+
+def _key_in_file(key: str) -> str:
+    """The spelling of this guard setting that the file has, or *key*.
+
+    The file can have more than one. The first one here is the one in effect.
+    """
+    from tokenpak.core.config_loader import GUARD_SECTIONS, _deep_get, config_read_path, read_file
+
+    section, _, name = key.partition(".")
+    if section not in GUARD_SECTIONS:
+        return key
+    flat = name.replace(".", "_")
+    try:
+        data = read_file(config_read_path())
+    except (OSError, ValueError):
+        return key
+    for alias in reversed(GUARD_SECTIONS):
+        for spelling in (_nested(flat), flat):
+            if _deep_get(data, f"{alias}.{spelling}") is not None:
+                return f"{alias}.{spelling}"
+    return key
 
 
 def known_settings() -> dict[str, object]:
@@ -78,7 +103,7 @@ def known_settings() -> dict[str, object]:
 
 def _value(key: str, raw: str, default: object) -> object:
     """*raw* with the type of *default*."""
-    import yaml
+    from tokenpak.core.config_loader import _parse
 
     if isinstance(default, bool):
         if raw.lower() in ("1", "true", "on", "yes"):
@@ -103,8 +128,8 @@ def _value(key: str, raw: str, default: object) -> object:
         kind = "a number" if isinstance(default, float) else "a whole number"
         raise ValueError(f"{key} must be {kind}.")
     try:
-        value: object = yaml.safe_load(raw)
-    except yaml.YAMLError:
+        value = _parse(raw)
+    except ValueError:
         value = None
     if not isinstance(value, list):
         raise ValueError(f"{key} must be a list: [a, b].")
@@ -158,6 +183,7 @@ def run_set(key: str, value: str) -> int:
         print(f"✖ No setting has the name '{key}'.{hint}", file=sys.stderr)
         print("  All settings: tokenpak config show", file=sys.stderr)
         return EXIT_USAGE
+    key = _key_in_file(key)
     try:
         parsed = _value(key, value, known[key])
         if key == "port":
