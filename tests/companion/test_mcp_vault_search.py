@@ -76,3 +76,36 @@ def test_vault_search_proxy_error_passes_through(monkeypatch) -> None:
     body = json.loads(tools._handle_vault_search(None, {"query": "cache policy"}))
 
     assert body == {"error": "vault_unavailable", "detail": "index not loaded"}
+
+
+def _proxy(rows: list[dict[str, Any]], status: int = 200):
+    """The search gives *rows*. A block has its ID as its content."""
+
+    def fake_get(path: str, params: dict[str, Any] | None = None):
+        if path == "/tpk/v1/vault/search":
+            assert params is not None and params["limit"] == 20
+            return status, {"results": rows} if status == 200 else {"error": "vault_unavailable"}
+        return 200, {"content": path.rpartition("/")[2]}
+
+    return fake_get
+
+
+def test_vault_retrieve_by_path_never_gives_another_file(monkeypatch) -> None:
+    rows = [
+        {"block_id": "other", "path": "docs/other.md"},
+        {"block_id": "long", "path": "docs/old/Cache.md"},
+        {"block_id": "short", "path": "docs\\cache.md"},
+    ]
+    monkeypatch.setattr(tools, "_proxy_get", _proxy(rows))
+    for hint in ("cache.md", "docs/CACHE.md", "docs\\cache.md"):
+        body = json.loads(tools._handle_vault_retrieve(None, {"path": hint}))
+        assert body == {"content": "short"}, hint
+    body = json.loads(tools._handle_vault_retrieve(None, {"path": "missing.md"}))
+    assert body["error"] == "block_not_found"
+    assert body["similar"] == ["docs/other.md", "docs/old/Cache.md", "docs\\cache.md"]
+
+
+def test_vault_retrieve_by_path_says_that_there_is_no_index(monkeypatch) -> None:
+    monkeypatch.setattr(tools, "_proxy_get", _proxy([], 503))
+    body = json.loads(tools._handle_vault_retrieve(None, {"path": "a.md"}))
+    assert body == {"error": "vault_unavailable"}

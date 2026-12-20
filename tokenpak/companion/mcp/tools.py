@@ -794,13 +794,21 @@ def _handle_vault_retrieve(state: CompanionState, args: dict[str, Any]) -> str:
 
     # If only a path hint is given, resolve via search first to get an exact id.
     if not block_id and path_hint:
-        status, body = _proxy_get("/tpk/v1/vault/search", {"q": path_hint, "limit": 1})
+        status, body = _proxy_get("/tpk/v1/vault/search", {"q": path_hint, "limit": 20})
         if status == 0:
             return json.dumps(_proxy_transport_error(body))
-        results = body.get("results") or []
-        if not results:
-            return json.dumps({"error": "block_not_found", "path": path_hint})
-        block_id = results[0].get("block_id") or ""
+        if status >= 400:
+            return json.dumps(body)
+        # The search looks into the text, so a result can be another file.
+        paths = {
+            str(row.get("block_id")): str(row.get("path")) for row in body.get("results") or []
+        }
+        part = path_hint.replace("\\", "/").lower()
+        found = [key for key, path in paths.items() if part in path.replace("\\", "/").lower()]
+        if not found:
+            error = {"error": "block_not_found", "path": path_hint}
+            return json.dumps({**error, "similar": list(paths.values())[:5]})
+        block_id = min(found, key=lambda key: len(paths[key]))
 
     status, body = _proxy_get(f"/tpk/v1/vault/block/{_url_parse.quote(block_id, safe='')}")
     if status == 0:
@@ -1158,7 +1166,7 @@ TOOLS: list[ToolDef] = [
         description=(
             "Fetch the full content of a specific vault block by block_id "
             "(exact match, from vault_search results) or by path substring "
-            "(first match). Returns content + metadata."
+            "(shortest path that matches). Returns content + metadata."
         ),
         input_schema={
             "type": "object",

@@ -589,6 +589,12 @@ class VaultIndex:
         content = raw_content.decode("utf-8", errors="replace")
         actual_hash = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()
         metadata_hash_stale = expected_hash is not None and expected_hash != actual_hash
+        if metadata_hash_stale and "\r\n" in content:
+            # Older versions wrote the line ends of Windows, but the index has the hash of
+            # the text before that. Only this comparison uses it: a later read must find
+            # the same bytes as now, so ``content_hash`` stays the hash of these.
+            original = content.replace("\r\n", "\n").encode("utf-8", errors="replace")
+            metadata_hash_stale = expected_hash != hashlib.sha256(original).hexdigest()
         tf, document_length = _bm25_count_document(content)
         record = _ContentRecord(
             path=str(content_file),
@@ -621,7 +627,7 @@ class VaultIndex:
 
         try:
             data = json.loads(index_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError) as e:
+        except (ValueError, OSError) as e:
             _record_vault_index_load_failure("index_read_or_parse_error", e, cold_start=cold_start)
             return
 
@@ -1118,7 +1124,7 @@ class VaultIndex:
             ((doc_idx, score) for doc_idx, score in scores.items() if score >= min_score),
             key=lambda x: (
                 -x[1],
-                blocks[block_ids[x[0]]].get("source_path", ""),
+                str(blocks[block_ids[x[0]]].get("source_path", "")),
                 block_ids[x[0]],
             ),
         )[:top_k]
