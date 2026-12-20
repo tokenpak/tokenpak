@@ -48,8 +48,10 @@ def _limits_from_start() -> Iterator[tuple[str, Any]]:
         if name == "audit_db_path":
             if isinstance(value, str) and value:
                 yield name, value
-        elif config_loader.is_number(value) and float(value) > 0:
-            yield name, value
+        elif config_loader.is_number(name, value) and float(value) > 0:
+            # A window that is shorter than the built-in one makes a limit weaker.
+            if name != "rolling_caps_window_seconds" or float(value) >= 3600:
+                yield name, value
 
 
 def _raw_config() -> dict[str, Any]:

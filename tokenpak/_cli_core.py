@@ -7236,6 +7236,11 @@ def cmd_config_migrate(args: CommandArgs) -> int:
         print(_display_text(f"✗ Could not read the configuration: {exc}"))
         return EXIT_CORRUPT_STATE
 
+    for name in GUARD_SECTIONS:
+        if not isinstance(old.get(name) or {}, dict):
+            print(_display_text(f"✗ {json_path}: {name} holds no settings. Correct or remove it."))
+            return EXIT_CORRUPT_STATE
+
     # Two settings had another place in config.json.
     if isinstance(old.get("plugins"), list):
         old = {**old, "plugins": {"enabled": old["plugins"]}}

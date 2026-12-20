@@ -8,6 +8,7 @@ import json
 import pytest
 
 from tokenpak.core import config_loader
+from tokenpak.proxy.guard_snapshot_endpoint import _effective_config
 
 LIMIT = "rolling_caps_per_fleet_max_tokens_total: 1"
 BODY = json.dumps(
@@ -120,6 +121,16 @@ def test_a_file_that_is_right_again_works(recording_proxy, home, wrong, right):
     assert _ask(recording_proxy).status == 200
 
 
+@pytest.mark.parametrize(("seconds", "later"), [(1, 3600), (3600, 3600), (7200, 7200)])
+def test_a_removed_window_makes_no_limit_weaker(home, seconds, later):
+    path = home / "config.yaml"
+    path.write_text(f"spend_guard: {{{LIMIT}, rolling_caps_window_seconds: {seconds}}}")
+    config_loader.load_config()
+    assert _effective_config().rolling_caps_window_seconds == seconds
+    path.write_text(f"spend_guard: {{{LIMIT}}}")
+    assert _effective_config().rolling_caps_window_seconds == later
+
+
 @pytest.mark.parametrize("switch", ["enabled", "rolling_caps_enabled"])
 def test_a_removed_switch_does_not_keep_the_guard_off(recording_proxy, home, switch):
     path = home / "config.yaml"
@@ -146,9 +157,10 @@ NESTED = "rolling_caps: {per_fleet: {max_tokens_total: %s}}"
         f"spend_guard: {{{CAP}: {MORE}, {NESTED % 1}}}\n",
         f"spend_guard: {{{NESTED % MORE}}}\ntip_spend_guard: {{{NESTED % 1}}}\n",
         f"spend_guard: {{{CAP}: {MORE}}}\ntip_spend_guard: {{{CAP}: 1}}\n",
+        f"spend_guard: {{rolling_caps: {{enabled: false}}}}\ntip_spend_guard: {{{NESTED % 1}}}\n",
         *(
             f"spend_guard: {{{CAP}: 1, {NESTED % wrong}}}\n"
-            for wrong in ("abc", "[]", "true", "''")
+            for wrong in ("abc", "[]", "true", "''", "1e6", "'1.5'")
         ),
     ],
 )
@@ -211,9 +223,10 @@ def test_the_limit_stays_when_another_file_takes_over(recording_proxy, home, whe
         "port: 1\n",
         "spend_guard: {rolling_caps: {per_agent: {max_tokens_total: 9}}}\n",
         "tip_spend_guard: {warn_tokens: 5, rolling_caps_per_fleet_max_tokens_total: null}\n",
+        "spend_guard: {rolling_caps_per_fleet_max_tokens_total: 1e6}\n",  # A text in YAML.
         None,
     ],
-    ids=["no guard", "nested", "other name", "named file is missing"],
+    ids=["no guard", "nested", "other name", "no number", "named file is missing"],
 )
 def test_the_limit_of_an_older_file_stays(recording_proxy, home, monkeypatch, text, store, nested):
     """A ``config.json`` beside a ``config.yaml`` that does not set the limit."""

@@ -58,9 +58,11 @@ def _nested(name: str) -> str:
 
 
 def _key_in_file(key: str) -> str:
-    """The spelling of this guard setting that the file has, or *key*.
+    """Where to write this guard setting: the place that is in effect.
 
-    The file can have more than one. The first one here is the one in effect.
+    The file can have more than one spelling, and it can have both sections. A
+    second block ``rolling_caps`` would take the place of the first one, so a new
+    setting goes to the section that the file has.
     """
     from tokenpak.core.config_loader import GUARD_SECTIONS, _deep_get, config_read_path, read_file
 
@@ -72,11 +74,18 @@ def _key_in_file(key: str) -> str:
         data = read_file(config_read_path())
     except (OSError, ValueError):
         return key
+    present = [alias for alias in reversed(GUARD_SECTIONS) if data.get(alias)]
+    blocks = [alias for alias in present if _deep_get(data, f"{alias}.rolling_caps")]
     for spelling in (_nested(flat), flat):
-        for alias in reversed(GUARD_SECTIONS):
-            if _deep_get(data, f"{alias}.{spelling}") is not None:
+        for alias in present:
+            if _deep_get(data, f"{alias}.{spelling}") is None:
+                continue
+            # The switch and the window count only in the last block.
+            if spelling == flat or alias == blocks[0] or ".per_" in spelling:
                 return f"{alias}.{spelling}"
-    return key
+    if name.startswith("rolling_caps.") and blocks:
+        return f"{blocks[0]}.{name}"
+    return key if section in present or not present else f"{present[0]}.{name}"
 
 
 def known_settings() -> dict[str, object]:

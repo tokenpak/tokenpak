@@ -118,9 +118,11 @@ def read_file(path: Path) -> ConfigDict:
 GUARD_SECTIONS = ("spend_guard", "tip_spend_guard")
 
 
-def is_number(value: object) -> bool:
+def is_number(name: str, value: object) -> bool:
+    """Whether the guard can read *value* for this limit: dollars or a whole number."""
+    number = float if name.endswith("_usd") else int
     try:
-        return value is not True and math.isfinite(float(cast(Any, value)))
+        return value is not True and math.isfinite(number(cast(Any, value)))
     except (OverflowError, TypeError, ValueError):
         return False
 
@@ -151,7 +153,7 @@ def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
 
     def add(name: str, value: object) -> None:
         limit = name.startswith(("rolling_caps_per_agent_", "rolling_caps_per_fleet_"))
-        if name not in merged or (value is not None and (not limit or is_number(value))):
+        if name not in merged or (value is not None and (not limit or is_number(name, value))):
             merged[name] = value
 
     for source in sources:
@@ -161,10 +163,14 @@ def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
             for name, value in section.items():
                 if name != "rolling_caps":
                     add(name, value)
-        for section in sections:
-            nested = section.get("rolling_caps")
-            for name, value in _rolling_caps(nested) if isinstance(nested, dict) else ():
-                add(name, value)
+        blocks = [section.get("rolling_caps") for section in sections]
+        blocks = [block for block in blocks if block and isinstance(block, dict)]
+        for block in blocks:
+            for name, value in _rolling_caps(cast(ConfigDict, block)):
+                # The guard would use the last block alone. The limits of the first
+                # one stay, but not its switch and its window.
+                if block is blocks[-1] or name.startswith("rolling_caps_per_"):
+                    add(name, value)
     return merged
 
 
