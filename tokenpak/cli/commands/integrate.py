@@ -662,12 +662,17 @@ def _target_from_backup(bak: Path) -> Path:
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    """Write UTF-8 *text* atomically to *path* via temp file + ``os.replace``."""
+    """Write UTF-8 *text* atomically to *path* via temp file + ``os.replace``.
+
+    Writes encoded bytes directly so CRLF vs LF line endings are preserved
+    identically on both POSIX and Windows without newline translation.
+    """
     from tokenpak.cli.commands.install import _atomic_replacement
 
+    encoded = text.encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
     with _atomic_replacement(path) as tmp:
-        tmp.write_text(text, encoding="utf-8")
+        tmp.write_bytes(encoded)
 
 
 def _load_json_dict(path: Path) -> dict[str, Any]:
@@ -787,7 +792,7 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
     try:
         existing = ""
         if conf.exists():
-            existing = conf.read_text(encoding="utf-8")
+            existing = conf.read_bytes().decode("utf-8")
 
         newline = "\r\n" if "\r\n" in existing else "\n"
         # Simple key-rewrite over the YAML text. Aider's config is flat, so we
@@ -1225,8 +1230,8 @@ def _surgical_revert_continue(target: Path, bak: Path) -> ApplyResult:
 
 def _surgical_revert_aider(target: Path, bak: Path) -> ApplyResult:
     """Restore only TokenPak-managed Aider base-URL keys, preserving user lines."""
-    current_text = target.read_text(encoding="utf-8")
-    orig_text = bak.read_text(encoding="utf-8")
+    current_text = target.read_bytes().decode("utf-8")
+    orig_text = bak.read_bytes().decode("utf-8")
     newline = "\r\n" if "\r\n" in current_text else "\n"
 
     orig_lines: dict[str, str] = {}

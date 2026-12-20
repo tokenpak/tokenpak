@@ -247,6 +247,7 @@ def test_aider_revert_preserves_intervening_edits_and_crlf(tmp_home: Path) -> No
 
     raw = conf.read_bytes()
     assert b"\r\n" in raw
+    assert b"\r\r\n" not in raw
     lines = raw.decode("utf-8").splitlines()
     assert "# keep me" in lines
     assert "model: claude-opus-4-7" in lines
