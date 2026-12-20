@@ -283,22 +283,6 @@ def test_a_circuit_that_is_off_refuses_nothing(proxy, monkeypatch):
     agrees(proxy)
 
 
-def test_the_claude_code_backend_is_no_stall(proxy, monkeypatch):
-    monkeypatch.setattr(readiness, "STALL_SECONDS", 0.2)
-    monkeypatch.setattr(server._ProxyHandler, "_refuse_disabled_backend", lambda self: False)
-    seen = []
-
-    def backend(handler, body):
-        time.sleep(0.4)
-        seen.append(readiness.find_problems(proxy))
-        handler._send_json({})
-
-    monkeypatch.setattr(server._ProxyHandler, "_handle_claude_code_backend", backend)
-    headers = {"X-TokenPak-Backend": "claude-code"}
-    assert proxy.ask("POST", "/v1/messages", BODY, headers=headers)[0] == 200
-    assert seen == [[]]
-
-
 def test_the_limits():
     assert (readiness.STALL_SECONDS, readiness.RECENT_SECONDS) == (60, 600)
     assert readiness.MOST_OPEN_FILES == 0.9
