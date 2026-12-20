@@ -125,7 +125,9 @@ def main() -> None:
             continue
         try:
             req = json.loads(line)
-        except json.JSONDecodeError:
+            if not isinstance(req, dict):
+                raise ValueError("not an object")
+        except (ValueError, RecursionError):  # Also a number with too many digits.
             # Request text and parser exception details may contain private content.
             print("tokenpak-companion-mcp JSON parse error", file=sys.stderr, flush=True)
             continue
