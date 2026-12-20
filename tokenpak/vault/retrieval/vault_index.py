@@ -330,6 +330,8 @@ class VaultIndex:
         sqlite_blocks_root = _blocks_root(sqlite_blocks_dir)
         for block_id, content in rows:
             block_id = str(block_id)
+            if _secret_entry(block_id, {}):
+                continue
             content = str(content) if content is not None else ""
             new_blocks[block_id] = {
                 "block_id": block_id,
