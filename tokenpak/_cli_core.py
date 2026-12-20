@@ -1438,11 +1438,7 @@ def _start_proxy(args: CommandArgs, *, restart: bool) -> int:
             except FileNotFoundError:
                 pass  # TOKENPAK_CONFIG names a file that does not exist.
     except Exception as _e:
-        from tokenpak.core.config_loader import config_read_path
-
-        print(
-            f"Could not validate proxy configuration ({config_read_path()}): {_e}", file=sys.stderr
-        )
+        print(f"Could not validate proxy configuration: {_e}", file=sys.stderr)
         return EXIT_NOT_CONFIGURED
 
     if restart:
