@@ -65,6 +65,7 @@ import yaml
 from tokenpak import _paths
 from tokenpak._proxy_url import proxy_base_url
 from tokenpak.models import get_registry as _get_registry
+from tokenpak.prove.scenario import read_text
 
 # ── Data classes ────────────────────────────────────────────────────────
 
@@ -233,7 +234,7 @@ def _load_user_providers() -> dict[str, _ProviderConfig]:
     _user_providers = {}
     if _USER_CONFIG_PATH.exists():
         try:
-            data = cast(dict[str, object], yaml.safe_load(_USER_CONFIG_PATH.read_text()) or {})
+            data = cast(dict[str, object], yaml.safe_load(read_text(_USER_CONFIG_PATH)) or {})
             _user_providers = cast(dict[str, _ProviderConfig], data.get("providers", {}))
         except Exception:
             pass
@@ -605,7 +606,7 @@ def _resolve_api_key(provider: str, api_key_env: str) -> str:
         try:
             creds_path = Path.home() / ".claude" / ".credentials.json"
             if creds_path.exists():
-                data = json.loads(creds_path.read_text())
+                data = json.loads(creds_path.read_text("utf-8"))
                 token = data.get("claudeAiOauth", {}).get("accessToken", "")
                 if token:
                     return cast(str, token)
@@ -617,7 +618,7 @@ def _resolve_api_key(provider: str, api_key_env: str) -> str:
         try:
             auth_path = Path.home() / ".codex" / "auth.json"
             if auth_path.exists():
-                data = json.loads(auth_path.read_text())
+                data = json.loads(auth_path.read_text("utf-8"))
                 token = data.get("tokens", {}).get("access_token", "")
                 if token:
                     return cast(str, token)
@@ -838,7 +839,7 @@ def run_arm(
     log_file = None
     if log_path:
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_file = open(log_path, "w")
+        log_file = open(log_path, "w", encoding="utf-8")
 
     try:
         if log_file:

@@ -5,6 +5,8 @@ Covers exact-duplicate removal, near-duplicate detection via Jaccard similarity,
 threshold tuning, and edge cases.
 """
 
+import pytest
+
 from tokenpak.compression.dedup import (
     _content_to_str,
     _jaccard,
@@ -145,6 +147,12 @@ class TestJaccard:
         """Two empty strings should be identical."""
         assert _jaccard("", "") == 1.0
 
+    @pytest.mark.parametrize(("a", "b"), [("yes", "no"), ("ok", "42"), ("", "no"), ("y", "Y")])
+    def test_short_strings_are_equal_or_different(self, a, b):
+        """A string with less than four characters has no 4-grams."""
+        assert _jaccard(a, b) == 0.0
+        assert _jaccard(a, a) == _jaccard(b, b) == 1.0
+
     def test_one_empty_string(self):
         """One empty, one non-empty should be 0.0."""
         assert _jaccard("", "hello") == 0.0
@@ -164,6 +172,17 @@ class TestJaccard:
 
 class TestDedupMessagesExactDuplicates:
     """Test exact-duplicate removal."""
+
+    @pytest.mark.parametrize("keep", ["first", "last"])
+    def test_different_short_messages_stay(self, keep):
+        """A short answer is not a copy of another short answer."""
+        messages = [
+            {"role": "user", "content": "yes"},
+            {"role": "user", "content": "no"},
+            {"role": "user", "content": [{"type": "text", "text": "42"}]},
+        ]
+        assert dedup_messages(messages, keep=keep) == messages
+        assert count_duplicates(messages)["near_duplicates"] == 0
 
     def test_no_duplicates(self):
         """Messages with no duplicates should remain unchanged."""

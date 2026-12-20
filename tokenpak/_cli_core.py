@@ -3676,7 +3676,7 @@ def _prove_create_scenario(args: CommandArgs) -> None:
         lines.append("Describe your third prompt here.")
         lines.append("")
 
-    path.write_text("\n".join(lines))
+    path.write_text("\n".join(lines), encoding="utf-8")
     print(f"Created scenario: {path}")
     print("Edit the file to customize your test prompts, then run:")
     print(f"  tokenpak prove run {name}")
