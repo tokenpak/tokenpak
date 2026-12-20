@@ -74,10 +74,10 @@ tokenpak home init
 Expected output:
 
 ```
-✅ Wrote starter config → ~/.tpk/config.json
+✅ Wrote starter config → ~/.tpk/config.yaml
 
 Next steps:
-  • tokenpak home explain  — see every config key
+  • tokenpak home explain  — see the main settings
   • tokenpak doctor        — verify the install
 ```
 
@@ -87,8 +87,9 @@ Inspect what got written:
 tokenpak home explain
 ```
 
-You'll see every config key, its current value, and where the value
-came from (file vs default vs env override).
+You'll see the main settings, their current values, and where each value
+came from (file, default or environment). `tokenpak config show` shows all
+settings.
 
 ---
 

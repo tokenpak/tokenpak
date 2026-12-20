@@ -148,9 +148,8 @@ def test_config_values_display_only(tmp_path, command, value):
     home = tmp_path / "home"
     home.mkdir()
     config = home / ".tpk" / "config.json"
-    data = {"vault_path": value, "meta": {"configVersion": value}}
-    _write_json(config, data)
-    _write_json(config.with_suffix(".yaml"), {"db": value})
+    _write_json(config, {"meta": {"configVersion": value}})
+    _write_json(config.with_suffix(".yaml"), {"db": value, "vault": {"index_path": value}})
     original = config.read_bytes()
     result = _run(home, command)
     _assert_clean(result)

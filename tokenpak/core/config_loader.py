@@ -1,17 +1,20 @@
 """
 TokenPak Config Loader
 
-Single source of truth: ~/.tokenpak/config.yaml
+Single source of truth: ``config.yaml`` in the TokenPak home.
 Env vars override config file values.
 
-Auto-migration: if ~/.tokenpak/config.json exists but config.yaml does not,
-the JSON is converted to YAML and the original renamed to config.json.migrated.
+A ``config.yml`` or ``config.json`` of an older version is in effect while there
+is no ``config.yaml``. To read never changes a file. The first command that
+writes a setting moves the older file to ``config.yaml``.
 """
 
 import json as _json
+import locale
 import os
 import sys
-from collections.abc import Callable, Mapping
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TypeVar, cast, overload
 
@@ -22,35 +25,67 @@ ValueCaster = Callable[..., object]
 _T = TypeVar("_T")
 
 
-def _as_config_dict(value: object) -> ConfigDict:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        return {}
-    return cast(ConfigDict, value)
+def _read_text(path: str | Path) -> str:
+    """The text of a configuration file: UTF-8, or the older encoding of this computer."""
+    raw = Path(path).read_bytes()
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode(locale.getpreferredencoding(False))
 
 
 try:
     import yaml as _yaml
 
-    _HAS_YAML = True
-
-    def _load_yaml(path: str) -> ConfigDict:
-        with open(path, "r") as f:
-            return _as_config_dict(_yaml.safe_load(f) or {})
+    def _parse(text: str) -> object:
+        try:
+            return cast(object, _yaml.safe_load(text))
+        except _yaml.YAMLError as exc:
+            raise ConfigFileError(str(exc)) from None
 
 except ImportError:
-    _HAS_YAML = False
 
-    def _load_yaml(path: str) -> ConfigDict:
-        with open(path, "r") as f:
-            return _as_config_dict(_json.load(f))
+    def _parse(text: str) -> object:
+        return cast(object, _json.loads(text))
+
+
+class ConfigFileError(ValueError):
+    """The configuration file is damaged, or it cannot take a change."""
+
+
+def _settings(path: Path, text: str) -> ConfigDict:
+    data: object = None
+    try:
+        try:
+            # JSON with tabs is not YAML.
+            data = _json.loads(text) if path.suffix == ".json" else _parse(text)
+        except _json.JSONDecodeError:
+            data = _parse(text)
+    except RecursionError:
+        raise ConfigFileError("The settings are nested too deep.") from None
+    if data is not None and not (
+        isinstance(data, dict) and all(isinstance(key, str) for key in data)
+    ):
+        raise ConfigFileError("The file holds no settings (`name: value`).")
+    return cast(ConfigDict, data or {})
+
+
+def read_file(path: Path) -> ConfigDict:
+    """The settings in a configuration file of any supported name.
+
+    Raises ``OSError`` for a file that cannot be opened and ``ConfigFileError``
+    for a file that holds no settings. An empty file is no error.
+    """
+    return _settings(path, _read_text(path))
 
 
 def config_read_path() -> Path:
-    """Resolve the config to READ, honouring both homes.
+    """The configuration file in effect, or where a new one would be.
 
     ``TOKENPAK_CONFIG`` wins outright. Otherwise the canonical home is
     preferred and the legacy home is accepted, so an install that predates
-    the canonical home keeps working.
+    the canonical home keeps working. A home without a ``config.yaml`` can
+    have the ``config.yml`` or ``config.json`` of an older version.
 
     This was a module-level constant bound to ``~/.tokenpak/config.yaml`` at
     import. ``setup`` writes ``~/.tpk/config.yaml``, so after a successful
@@ -58,37 +93,16 @@ def config_read_path() -> Path:
     the profile the user chose was never loaded, and ``TOKENPAK_HOME`` had no
     effect on the proxy at all.
     """
-    override = os.environ.get("TOKENPAK_CONFIG", "").strip()
-    if override:
-        return Path(override).expanduser()
     from tokenpak import _paths
 
-    candidates = [base / "config.yaml" for base in _paths.read_candidates()]
-    present = [c for c in candidates if c.exists()]
-    if not present:
-        return _paths.write_home() / "config.yaml"
-
-    # Prefer the first candidate that actually has content. An empty or
-    # whitespace-only file in the preferred home would otherwise shadow a
-    # populated one in a later home, and the user would silently run on
-    # defaults with their real configuration sitting on disk untouched.
-    for candidate in present:
-        try:
-            if candidate.read_text(encoding="utf-8", errors="replace").strip():
-                return candidate
-        except OSError:
-            continue
-    return present[0]
+    return _paths.config_read_path() or _paths.config_write_path()
 
 
 def config_write_path() -> Path:
     """Resolve the config to WRITE. Never the legacy home."""
-    override = os.environ.get("TOKENPAK_CONFIG", "").strip()
-    if override:
-        return Path(override).expanduser()
     from tokenpak import _paths
 
-    return _paths.write_home() / "config.yaml"
+    return _paths.config_write_path()
 
 
 def __getattr__(name: str) -> object:
@@ -102,56 +116,6 @@ def __getattr__(name: str) -> object:
     if name == "CONFIG_PATH":
         return config_read_path()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def _maybe_migrate_json_to_yaml() -> None:
-    """Auto-migrate ~/.tokenpak/config.json -> config.yaml (one-shot).
-
-    Runs only when config.yaml does NOT exist and config.json DOES.
-    After writing config.yaml the original is renamed to config.json.migrated
-    so it is preserved but no longer picked up by any loader.
-    """
-    # Migration writes, so it targets the canonical home — but it must find
-    # a legacy config.json to migrate, hence the separate read resolution.
-    yaml_path = config_write_path()
-    from tokenpak import _paths
-
-    json_path = _paths.resolve_existing("config.json") or (yaml_path.parent / "config.json")
-    migrated_path = json_path.with_name("config.json.migrated")
-
-    if yaml_path.exists() or not json_path.exists():
-        return  # nothing to do
-
-    try:
-        data = _json.loads(json_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        print(f"tokenpak: failed to read config.json for migration: {exc}", file=sys.stderr)
-        return
-
-    try:
-        if _HAS_YAML:
-            yaml_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(yaml_path, "w", encoding="utf-8") as f:
-                _yaml.dump(data, f, default_flow_style=False, sort_keys=False, allow_unicode=True)
-        else:
-            # Fallback: write JSON with a .yaml extension (still valid for our loader)
-            yaml_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(yaml_path, "w", encoding="utf-8") as f:
-                _json.dump(data, f, indent=2, ensure_ascii=False)
-    except Exception as exc:
-        print(f"tokenpak: failed to write config.yaml during migration: {exc}", file=sys.stderr)
-        return
-
-    try:
-        json_path.rename(migrated_path)
-    except Exception as exc:
-        print(
-            f"tokenpak: migrated config.yaml written but failed to rename config.json: {exc}",
-            file=sys.stderr,
-        )
-        return
-
-    print("tokenpak: migrated config.json \u2192 config.yaml")
 
 
 # Cached config
@@ -196,10 +160,7 @@ def config_load_error() -> tuple[Path, str] | None:
 
 
 def load_config(path: str | None = None) -> ConfigDict:
-    """Load config from YAML file. Returns empty dict if file missing.
-
-    On first call (no custom *path*), runs automatic JSON-to-YAML migration
-    so users never need to run ``tokenpak config migrate`` manually.
+    """Load the configuration file. Returns empty dict if file missing.
 
     An empty return is ambiguous by design (callers rely on it); consult
     ``config_load_error()`` to distinguish absent from unreadable.
@@ -208,15 +169,11 @@ def load_config(path: str | None = None) -> ConfigDict:
     if _config is not None and path is None:
         return _config
 
-    # Auto-migrate legacy config.json -> config.yaml (only for default path)
-    if path is None:
-        _maybe_migrate_json_to_yaml()
-
     config_path = Path(path) if path else config_read_path()
     _load_error = None
     if config_path.exists():
         try:
-            _config = _load_yaml(str(config_path))
+            _config = read_file(config_path)
         except Exception as exc:
             _load_error = (config_path, str(exc))
             _config = {}
@@ -224,6 +181,14 @@ def load_config(path: str | None = None) -> ConfigDict:
         _config = {}
 
     return _config
+
+
+def _converted(name: str, value: object, cast: ValueCaster) -> object:
+    """*value* as the type of the setting; the error names the setting."""
+    try:
+        return cast(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} has a wrong value: {exc}") from None
 
 
 @overload
@@ -267,7 +232,7 @@ def get(
         if env_val is not None and (env_val.strip() or cast not in (int, float)):
             if cast is bool:
                 return _bool_env(env_val)
-            return cast(env_val) if cast else env_val
+            return _converted(env_var, env_val, cast) if cast else env_val
 
     # Check config file
     file_val = _deep_get(cfg, key)
@@ -279,7 +244,7 @@ def get(
         if cast is bool and isinstance(file_val, str):
             return _bool_env(file_val)
         if cast is not None and isinstance(cast, type) and not isinstance(file_val, cast):
-            return cast(file_val)
+            return _converted(key, file_val, cast)
         return file_val
 
     return default
@@ -316,6 +281,198 @@ def _nested_proxy_port(cfg: ConfigDict) -> int | None:
     return None
 
 
+def may_write(path: Path) -> bool:
+    """Whether a command may change the file.
+
+    ``TOKENPAK_HOME`` is a sandbox. The readers also find the configuration of
+    the real home from there, but no command may write to it.
+    """
+    from tokenpak import _paths
+
+    if (
+        os.environ.get(_paths.CONFIG_FILE_ENV, "").strip()
+        or not os.environ.get(_paths.ENV_VAR, "").strip()
+    ):
+        return True
+    try:
+        return path.resolve().is_relative_to(_paths.write_home().resolve())
+    except (OSError, RuntimeError):  # A loop of links.
+        return False
+
+
+def edit_path() -> Path:
+    """The configuration file that a command writes."""
+    from tokenpak import _paths
+
+    path = _paths.config_read_path()
+    if path is None or not may_write(path):
+        return config_write_path()
+    if path.name in _paths.CONFIG_COMPAT and not os.environ.get(_paths.CONFIG_FILE_ENV, "").strip():
+        return path.with_name(_paths.CONFIG_CANONICAL)
+    return path
+
+
+def _write(path: Path, text: str) -> None:
+    """Replace the file in one step, so that no reader sees a part of it."""
+    global _config
+    from tokenpak import _paths
+
+    if not may_write(path):
+        raise ConfigFileError(f"{path} is not in TOKENPAK_HOME.")
+    if not os.environ.get(_paths.CONFIG_FILE_ENV, "").strip():
+        _paths.ensure_home()
+    target = path.resolve()  # A linked file stays a link.
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle, name = tempfile.mkstemp(prefix=".config-", dir=target.parent)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(text.encode("utf-8"))
+        _paths.secure_file(Path(name))
+        os.replace(name, target)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+    _config = None
+
+
+def kept_name(path: Path, ending: str) -> Path:
+    """A name for the old file that no earlier copy has."""
+    name = path.with_name(f"{path.name}.{ending}")
+    number = 2
+    while name.exists():
+        name = path.with_name(f"{path.name}.{ending}{number}")
+        number += 1
+    return name
+
+
+def replace_file(text: str) -> tuple[Path, Path | None]:
+    """Write *text* as the whole configuration.
+
+    Returns its path and the path of the copy of the file that was in effect.
+    """
+    from tokenpak import _paths
+
+    old, path = config_read_path(), edit_path()
+    copy: Path | None = None
+    if old.exists() and may_write(old):
+        copy = kept_name(old, "bak")
+        copy.write_bytes(old.read_bytes())
+        _paths.secure_file(copy)
+    _write(path, text)
+    if copy is not None and old != path:
+        old.unlink()
+    return path, copy
+
+
+def write_default_config(*, force: bool = False) -> tuple[Path, bool]:
+    """Write the documented default file. Return the file in effect and whether it is new."""
+    old = config_read_path()
+    if old.exists() and may_write(old) and not force:
+        return old, False
+    return replace_file(generate_default_yaml())[0], True
+
+
+def _dump(data: object) -> str:
+    return cast(str, _yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+
+
+def _with_value(data: ConfigDict, parts: Sequence[str], value: object) -> ConfigDict:
+    """*data* with *value* at the path *parts*. Does not change *data*."""
+    head, *rest = parts
+    if not rest:
+        return {**data, head: value}
+    inner = data.get(head)
+    if inner is None:
+        inner = {}
+    if not isinstance(inner, dict):
+        raise ConfigFileError(f"`{head}` in the configuration file holds no settings.")
+    return {**data, head: _with_value(cast(ConfigDict, inner), rest, value)}
+
+
+def _text_with_value(text: str, parts: Sequence[str], value: object) -> str:
+    """*text* with the value at *parts* replaced or added. All other bytes stay."""
+    newline = "\r\n" if "\r\n" in text else "\n"
+    node = _yaml.compose(text, Loader=_yaml.SafeLoader)
+    for depth, part in enumerate(parts):
+        entries = node.value if isinstance(node, _yaml.MappingNode) else []
+        found = next((item for key, item in entries if key.value == part), None)
+        if found is None:
+            break
+        node = found
+        if depth == len(parts) - 1:
+            flow = _yaml.safe_dump(
+                [value], allow_unicode=True, default_flow_style=True, width=float("inf")
+            )
+            gap = "" if text[: node.start_mark.index].endswith((" ", "\t")) else " "
+            new = gap + flow.strip()[1:-1]
+            return f"{text[: node.start_mark.index]}{new}{text[node.end_mark.index :]}"
+
+    content: object = value
+    for part in reversed(parts[depth:]):
+        content = {part: content}
+    if depth and entries:
+        # Before the first entry of the block that exists, with the same indentation.
+        first = entries[0][0].start_mark
+        line = first.index - first.column
+        indent = text[line : first.index]
+        block = "".join(indent + row + newline for row in _dump(content).splitlines())
+        return text[:line] + block + text[line:]
+    block = _dump(content).replace("\n", newline)
+    return text + ("" if not text or text.endswith("\n") else newline) + block
+
+
+def save_settings(
+    changes: Sequence[tuple[Sequence[str], object]],
+    check: Callable[[ConfigDict], object] | None = None,
+) -> Path:
+    """Write some settings to the configuration file and return its path.
+
+    Comments and layout stay. The new text must parse to the old settings plus
+    the new ones; if an edit of the text does not give this, for example in a
+    file with ``{...}`` blocks, the whole file is written again without comments.
+    *check* gets the new settings before the write and can refuse them.
+
+    An older ``config.yml`` or ``config.json`` moves to ``config.yaml``.
+    """
+    old, path = config_read_path(), edit_path()
+    try:
+        text = _read_text(old) if old.exists() else ""
+        data = _settings(old, text)
+    except (OSError, ValueError) as exc:
+        raise ConfigFileError(f"{old} cannot be read: {exc}") from None
+    if old.suffix == ".json" and path.suffix != ".json":
+        text = _dump(data) if data else ""
+    for parts, value in changes:
+        data = _with_value(data, parts, value)
+        if path.suffix == ".json":
+            text = _json.dumps(data, indent=2, ensure_ascii=False, default=str) + "\n"
+            continue
+        try:
+            new = _text_with_value(text, parts, value)
+            kept = _yaml.safe_load(new) == data
+        except _yaml.YAMLError:
+            kept = False
+        text = new if kept else _dump(data)
+    if check is not None:
+        check(data)
+    _write(path, text)
+    if old != path and old.exists() and may_write(old):
+        os.replace(old, kept_name(old, "migrated"))
+    return path
+
+
+def save_setting(
+    key: str, value: object, check: Callable[[ConfigDict], object] | None = None
+) -> Path:
+    """Write one setting, for example ``compression.enabled``."""
+    try:
+        known = read_file(config_read_path())
+    except (OSError, ValueError):
+        known = {}
+    # `config.json` had names with a dot in them at the top level.
+    return save_settings([([key] if key in known else key.split("."), value)], check)
+
+
 def get_all() -> ConfigDict:
     """Get full merged config (file + env overrides) as flat dict."""
     cfg = load_config()
@@ -327,6 +484,10 @@ def get_all() -> ConfigDict:
     result["port"] = get("port", 8766, "TOKENPAK_PORT", int)
     result["mode"] = get("mode", "hybrid", "TOKENPAK_MODE", str)
     result["db"] = get("db", None, "TOKENPAK_DB", str)
+    result["listen_address"] = get("listen_address", "127.0.0.1", "TOKENPAK_BIND_ADDRESS", str)
+    result["dashboard.require_token"] = get(
+        "dashboard.require_token", False, "TOKENPAK_DASHBOARD_AUTH", bool
+    )
 
     # Compression
     result["compression.enabled"] = get("compression.enabled", True, "TOKENPAK_COMPACT", bool)
@@ -339,6 +500,12 @@ def get_all() -> ConfigDict:
     result["compression.cache_size"] = get(
         "compression.cache_size", 2000, "TOKENPAK_COMPACT_CACHE_SIZE", int
     )
+    result["compression.max_tokens"] = get(
+        "compression.max_tokens", 50000, "TOKENPAK_COMPACT_MAX_TOKENS", int
+    )
+    result["compression.max_time_ms"] = get(
+        "compression.max_time_ms", 5000, "MAX_COMPRESSION_TIME_MS", int
+    )
 
     # Features
     for feat, env_suffix, default in [
@@ -348,12 +515,12 @@ def get_all() -> ConfigDict:
         ("validation_gate", "VALIDATION_GATE", True),
         ("validation_gate_soft", "VALIDATION_GATE_SOFT", True),
         ("capsule_builder", "CAPSULE_BUILDER", False),
-        ("term_resolver", "TERM_RESOLVER_ENABLED", False),
+        ("term_resolver", "TERM_RESOLVER_ENABLED", True),
         ("chat_footer", "CHAT_FOOTER", False),
         ("semantic_cache", "SEMANTIC_CACHE", False),
         ("prefix_registry", "PREFIX_REGISTRY", False),
         ("compression_dict", "COMPRESSION_DICT", False),
-        ("trace", "TRACE", False),
+        ("trace", "TRACE", True),
         ("strict_mode", "STRICT_MODE", False),
         ("error_normalizer", "ERROR_NORMALIZER", False),
         ("budget_controller", "BUDGET_CONTROLLER", True),
@@ -367,6 +534,10 @@ def get_all() -> ConfigDict:
         ("precondition_gates", "PRECONDITION_GATES", False),
         ("query_rewriter", "QUERY_REWRITER", False),
         ("stability_scorer", "STABILITY_SCORER", False),
+        ("stable_cache_control_auto", "STABLE_CACHE_CONTROL_AUTO", False),
+        ("query_expansion", "QUERY_EXPANSION_ENABLED", True),
+        ("vault_injection", "VAULT_INJECTION", False),
+        ("http100_keepalive", "HTTP100_KEEPALIVE", False),
     ]:
         result[f"features.{feat}"] = get(
             f"features.{feat}", default, f"TOKENPAK_{env_suffix}", bool
@@ -400,6 +571,19 @@ def get_all() -> ConfigDict:
     result["vault.retrieval_backend"] = get(
         "vault.retrieval_backend", "json_blocks", "TOKENPAK_RETRIEVAL_BACKEND", str
     )
+    result["vault.source_root"] = get("vault.source_root", "", "TOKENPAK_VAULT_SOURCE_ROOT", str)
+    result["vault.auto_reindex_interval"] = get(
+        "vault.auto_reindex_interval", 3600, "TOKENPAK_VAULT_AUTO_REINDEX", int
+    )
+    result["vault.retrieval_timeout_ms"] = get(
+        "vault.retrieval_timeout_ms", 2000, "TOKENPAK_RETRIEVAL_TIMEOUT_MS", int
+    )
+    result["vault.cache_max_bytes"] = get(
+        "vault.cache_max_bytes", 268435456, "TOKENPAK_VAULT_MEMORY_MAX", int
+    )
+    result["vault.cache_preload"] = get(
+        "vault.cache_preload", 200, "TOKENPAK_VAULT_CACHE_PRELOAD", int
+    )
 
     # Term resolver
     result["term_resolver.top_k"] = get(
@@ -410,7 +594,7 @@ def get_all() -> ConfigDict:
     )
 
     # Upstream
-    result["upstream.timeout"] = get("upstream.timeout", 300, "TOKENPAK_UPSTREAM_TIMEOUT", int)
+    result["upstream.timeout"] = get("upstream.timeout", 90, "TOKENPAK_UPSTREAM_TIMEOUT", int)
     result["upstream.ollama"] = get(
         "upstream.ollama", "http://localhost:11434", "TOKENPAK_OLLAMA_UPSTREAM", str
     )
@@ -451,42 +635,47 @@ def get_all() -> ConfigDict:
 
 
 def generate_default_yaml() -> str:
-    """Generate a default config.yaml with all settings documented."""
+    """Generate a default config.yaml with all settings documented.
+
+    The file changes nothing: each value is the built-in one. A setting that a
+    profile supplies, or that is off, is only in a comment.
+    """
     return """# TokenPak Configuration
 # =====================
-# Edit this file to configure proxy behavior.
+# Edit this file, or use: tokenpak config set <name> <value>
 # Env vars override these values (TOKENPAK_<SETTING>).
 # Restart proxy after changes: tokenpak restart
 
 port: 8766
-# A profile is a set of values for `mode` and `features`. The lines of this file
-# go before the profile that is named here. `tokenpak explain` shows each profile.
+
+# A profile is a set of values for `mode` and some `features`. A value that you
+# write in this file goes before the profile. `tokenpak explain` shows each profile.
 # profile: balanced  # minimal|safe|balanced|aggressive|agentic|transparent
-mode: hybrid  # strict|hybrid|aggressive
+# mode: hybrid  # strict|safe|hybrid|aggressive|transparent
 
 compression:
   enabled: true
   max_chars: 120
-  threshold_tokens: 1500  # lowered from 4500 for default savings
+  # threshold_tokens: 1500
   cache_size: 2000
 
 features:
-  skeleton: true
-  shadow_reader: true
-  router: true
+  # skeleton: true
+  # shadow_reader: true
+  # router: true
+  # capsule_builder: false
+  # budget_controller: true
+  # trace: true
   validation_gate: true
   validation_gate_soft: true
-  capsule_builder: false
-  term_resolver: false
+  term_resolver: true
   chat_footer: false
   semantic_cache: false
   prefix_registry: false
   compression_dict: false
-  trace: false
   strict_mode: false
   # Tier 2 modules
   error_normalizer: false
-  budget_controller: true  # enabled by default for budget enforcement
   request_logger: false
   salience_router: false
   cache_registry: false
@@ -520,7 +709,7 @@ term_resolver:
   max_bytes: 200
 
 upstream:
-  timeout: 300
+  timeout: 90
   ollama: http://localhost:11434
   ollama_timeout: 20
 
@@ -563,16 +752,14 @@ failover:
 # Every key has a TOKENPAK_SPEND_GUARD_* env-var counterpart.
 spend_guard:
   enabled: true                       # global on/off
-  warn_tokens: 100000                 # advisory band — no UX surface yet
-  warn_cost_usd: 2.0
-  block_tokens: 500000                # holds request, prompts user
-  block_cost_usd: 10.0
-  hard_block_tokens: 1000000          # immutable ceiling
-  hard_block_cost_usd: 50.0
-  session_block_cost_usd: 10.0        # death-by-1000-cuts defense
+  # default_context_window_percent: 90      # holds a request above this part of the window
+  # hard_stop_context_window_percent: 100   # refuses it
+  # Limits in dollars are off (0.0). Examples:
+  # block_cost_usd: 10.0              # holds a request, prompts user
+  # hard_block_cost_usd: 50.0         # refuses it
+  # session_block_cost_usd: 10.0      # for all requests of a session in the window
   session_window_seconds: 3600        # 1h sliding window
   pending_ttl_seconds: 600            # held requests expire after 10 min
-  audit_db_path: ~/.tokenpak/spend_guard.db
 
 # PakRecall — local-first cross-platform AI context continuity.
 # Phase 1 OSS surface: Vault Pak adapter, companion Pak-aware journal,

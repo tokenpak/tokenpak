@@ -69,7 +69,7 @@ class InputWatch:
             directory / "settings.json",
             directory / "session_title.json",
             home / "config.json",
-            home / "config.yaml",
+            _paths.config_read_path() or _paths.config_write_path(),
             marker_path(),
         ) + tuple(
             path for database in databases for path in (database, Path(str(database) + "-wal"))

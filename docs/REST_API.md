@@ -258,7 +258,7 @@ turned on:
 ```
 
 Enable it with the `TOKENPAK_TIME_FORECAST_BANDS` environment variable, or
-the `time_forecast_bands.enabled` key in `config.json` (env var takes
+the `time_forecast_bands.enabled` key in `config.yaml` (env var takes
 precedence when both are set — the same resolution order as other
 default-off TokenPak flags):
 

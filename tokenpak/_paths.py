@@ -44,6 +44,7 @@ Callsites that need a directory must call ``ensure_home()`` (creates
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import stat
@@ -706,25 +707,62 @@ CONFIG_CANONICAL = "config.yaml"
 CONFIG_COMPAT = ("config.yml", "config.json")
 
 
+#: Env override naming the configuration file itself. It wins over every home.
+CONFIG_FILE_ENV = "TOKENPAK_CONFIG"
+
+
+def _config_override() -> Optional[Path]:
+    raw = os.environ.get(CONFIG_FILE_ENV, "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
 def config_write_path() -> Path:
     """Where a new user config MUST be written: ``<write_home>/config.yaml``."""
-    return write_home() / CONFIG_CANONICAL
+    return _config_override() or write_home() / CONFIG_CANONICAL
+
+
+#: What older versions wrote to a ``config.json`` that is no configuration.
+_SWITCHES = frozenset({"debug", "stats_footer", "metrics.enabled", "capsule_builder.enabled"})
+
+
+def _holds_configuration(path: Path) -> bool:
+    """Whether the file can hide the configuration of a later home.
+
+    A file that is empty or has only comments would otherwise shadow a populated
+    one, and the user would silently run on defaults, without the limits in the
+    real configuration on disk. The same holds for a ``config.json`` that is
+    damaged, or that has only the switches of an older ``tokenpak debug on``.
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if path.suffix != ".json":
+            lines = (line.strip() for line in text.lstrip("\ufeff").splitlines())
+            return any(line and line[0] != "#" and line not in ("---", "{}") for line in lines)
+        data = json.loads(text)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(data, dict) and not data.keys() <= _SWITCHES
 
 
 def config_read_path() -> Optional[Path]:
     """The user config in effect, or ``None`` if there is none.
 
-    Searches every read home for the canonical name first, then the
-    compatibility names. This is the single resolver for "is TokenPak
-    configured?" — ``doctor`` previously answered that question by looking for
+    ``TOKENPAK_CONFIG`` wins. Otherwise the first read home with a
+    configuration, and in it the canonical name before the names of older
+    versions. This is the single resolver: ``doctor`` previously looked for
     ``config.json`` alone while ``setup`` wrote ``config.yaml``, so completing
     setup left doctor reporting "no config → Run: tokenpak setup".
     """
-    for name in (CONFIG_CANONICAL, *CONFIG_COMPAT):
-        found = resolve_existing(name)
-        if found is not None:
-            return found
-    return None
+    override = _config_override()
+    if override is not None:
+        return override if override.exists() else None
+    present = [
+        path
+        for base in read_candidates()
+        for name in (CONFIG_CANONICAL, *CONFIG_COMPAT)
+        if (path := base / name).exists()
+    ]
+    return next(filter(_holds_configuration, present), present[0] if present else None)
 
 
 def is_configured() -> bool:

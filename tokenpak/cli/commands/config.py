@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import difflib
 import os
 import sys
+from collections.abc import Iterator
 from typing import Any, Optional
 
 from tokenpak import _paths
@@ -23,28 +25,64 @@ TOKENPAK_VARS = [
     ("TOKENPAK_STATS_FOOTER", "Stats footer after each request (0|1)"),
 ]
 
-# Keys settable via `tokenpak config set <key> <value>`
-# Maps friendly key → env var name and config.json key
-_SETTABLE_KEYS: dict[str, tuple[str, str]] = {
-    "stats_footer": ("TOKENPAK_STATS_FOOTER", "stats_footer"),
-    "metrics.enabled": ("TOKENPAK_METRICS_ENABLED", "metrics.enabled"),
-}
+#: Settings that a running proxy reads again for each use.
+_SWITCHES = (
+    "stats_footer",
+    "debug",
+    "metrics.enabled",
+    "capsule_builder.enabled",
+    "session_forecast_injection.enabled",
+)
 
-_TRUTHY = {"1", "true", "on", "yes"}
-_FALSY = {"0", "false", "off", "no"}
+
+def known_settings() -> dict[str, object]:
+    """Each setting that TokenPak reads, with its default value."""
+    import yaml
+
+    from tokenpak.core.config_loader import generate_default_yaml, get_all
+
+    def leaves(data: dict[str, Any], at: str = "") -> Iterator[tuple[str, object]]:
+        for key, value in data.items():
+            if isinstance(value, dict):
+                yield from leaves(value, f"{at}{key}.")
+            else:
+                yield f"{at}{key}", value
+
+    known: dict[str, object] = dict.fromkeys(_SWITCHES, False)
+    known.update(get_all())
+    known.update(leaves(yaml.safe_load(generate_default_yaml())))
+    known.update({"profile": "balanced", "reroute.mode": "advise", "reroute.enabled": True})
+    return known
 
 
-def _parse_bool(raw: str) -> bool:
-    if raw.lower() in _TRUTHY:
-        return True
-    if raw.lower() in _FALSY:
-        return False
-    raise ValueError(f"Cannot parse '{raw}' as bool. Use true/false.")
+def _value(key: str, raw: str, default: object) -> object:
+    """*raw* with the type of *default*."""
+    import yaml
+
+    if isinstance(default, bool):
+        if raw.lower() in ("1", "true", "on", "yes"):
+            return True
+        if raw.lower() in ("0", "false", "off", "no"):
+            return False
+        raise ValueError(f"{key} must be true or false.")
+    if isinstance(default, str) or default is None:
+        return raw
+    try:
+        value: object = yaml.safe_load(raw)
+    except yaml.YAMLError:
+        value = None
+    if isinstance(default, float) and type(value) is int:
+        return value
+    if type(value) is not type(default):
+        kind = {int: "a whole number", float: "a number", list: "a list: [a, b]"}
+        raise ValueError(f"{key} must be {kind.get(type(default), type(default).__name__)}.")
+    return value
 
 
 def run(verbose: bool = False) -> None:
     """Print TOKENPAK_* environment configuration."""
     from tokenpak.core.config import get_config
+    from tokenpak.core.config_loader import config_read_path
 
     SEP = "────────────────────────"
     print(f"TOKENPAK  |  Configuration\n{SEP}\n")
@@ -56,7 +94,7 @@ def run(verbose: bool = False) -> None:
         print(f"  {label:<40}  {var}={val}")
 
     print(f"\n{SEP}")
-    print("  Persistent config (~/.tokenpak/config.json):")
+    print(f"  Persistent config ({config_read_path()}):")
     if cfg:
         for k, v in cfg.items():
             print(f"    {k} = {v}")
@@ -64,36 +102,46 @@ def run(verbose: bool = False) -> None:
         print("    (empty)")
 
 
-def run_set(key: str, value: str) -> None:
-    """Set a persistent config value by friendly key name."""
-    from tokenpak.core.config import set_config
+def run_set(key: str, value: str) -> int:
+    """Write one setting to the configuration file. Returns the exit code."""
+    from tokenpak.cli.exit_codes import EXIT_FAILURE, EXIT_OK, EXIT_USAGE
+    from tokenpak.core.config_loader import save_setting
+    from tokenpak.core.runtime._proxy_port import checked_port
+    from tokenpak.proxy.config import _PROFILE_PRESETS
+    from tokenpak.proxy.spend_guard.policy import load_config as guard_config
 
-    if key not in _SETTABLE_KEYS:
-        known = ", ".join(_SETTABLE_KEYS.keys())
-        print(f"✖ Unknown config key '{key}'. Known keys: {known}", file=sys.stderr)
-        sys.exit(1)
-
-    _, json_key = _SETTABLE_KEYS[key]
-
-    # Coerce value type
+    known = known_settings()
+    guard = key.split(".")[0] in ("spend_guard", "tip_spend_guard")
+    if key not in known and not (guard and "." in key):
+        close = difflib.get_close_matches(key, known, 3)
+        hint = f" Similar: {', '.join(close)}." if close else ""
+        print(f"✖ No setting has the name '{key}'.{hint}", file=sys.stderr)
+        print("  All settings: tokenpak config show", file=sys.stderr)
+        return EXIT_USAGE
     try:
-        parsed: bool | str | int = _parse_bool(value)
-    except ValueError:
-        # Fall back to storing as-is if not a bool token
-        parsed = value
+        if key not in known:
+            import yaml
 
-    set_config(json_key, parsed)
-
-    flag = "enabled" if parsed else "disabled"
-    print(f"✔ {key} → {flag}  (saved to ~/.tokenpak/config.json)")
-    if key == "metrics.enabled":
-        if parsed:
-            print("  Anonymous metrics: token counts, model, compression ratio, latency only.")
-            print("  No prompt/response content is ever collected.")
+            parsed = yaml.safe_load(value)
         else:
-            print("  Anonymous metrics reporting disabled.")
-    else:
-        print("  Note: restart proxy for changes to take effect if it is already running.")
+            parsed = _value(key, value, known[key])
+        if key == "port":
+            checked_port(parsed, key)
+        if key == "profile" and parsed not in _PROFILE_PRESETS:
+            raise ValueError(f"profile must be one of: {', '.join(_PROFILE_PRESETS)}.")
+        # The guard refuses all requests when its settings are wrong.
+        path = save_setting(key, parsed, check=guard_config)
+    except (OSError, TypeError, ValueError) as exc:
+        print(f"✖ Not changed. {exc}", file=sys.stderr)
+        return EXIT_FAILURE
+
+    print(f"✔ {key} = {parsed}  (saved to {path})")
+    if key == "metrics.enabled" and parsed:
+        print("  Anonymous metrics: token counts, model, compression ratio, latency only.")
+        print("  No prompt/response content is ever collected.")
+    if key not in _SWITCHES:
+        print("  Restart the proxy to use it: tokenpak restart")
+    return EXIT_OK
 
 
 try:
@@ -115,7 +163,7 @@ try:
     @click.argument("value")
     def config_set_cmd(key: str, value: str) -> None:
         """Set a persistent config value. Example: tokenpak config set stats_footer true"""
-        run_set(key, value)
+        sys.exit(run_set(key, value))
 
     @config_cmd.command("validate")
     @click.argument("config_file", required=False, default=None)

@@ -153,7 +153,7 @@ def _reject_unknown_keys(section: object, alias: str) -> None:
     is safer than a warning an operator could miss.
     """
     if not isinstance(section, dict):
-        return
+        raise ValueError(f"{alias} must hold settings (`name: value`).")
     for key in section:
         if key not in _KNOWN_SPEND_GUARD_KEYS:
             raise ValueError(
