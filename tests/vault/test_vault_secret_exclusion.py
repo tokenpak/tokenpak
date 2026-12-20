@@ -903,10 +903,10 @@ def search_in_the_block_database(folder: Path, words: str) -> list[str]:
         for block_id, entry in entries.items():
             if entry["source_type"] == "filesystem":
                 text = (folder / "blocks" / f"{block_id}.txt").read_text(encoding="utf-8")
-                row = (entry["source_path"], text)
+                row = (f"{entry['source_path']}#1a2b3c4d", text)
                 connection.execute("INSERT OR REPLACE INTO blocks VALUES (?, ?)", row)
     with patch.dict(os.environ, TOKENPAK_USE_SQLITE_BLOCKS="1"):
-        return search_in_vault_index(folder, words)
+        return [path.split("#")[0] for path in search_in_vault_index(folder, words)]
 
 
 READERS = [
