@@ -150,8 +150,6 @@ def touch_cache_clock(
 class ClockReading(NamedTuple):
     cache_touched_at: float | None
     turn_cost_usd: float | None
-    #: True when this redraw saw new activity.
-    changed: bool
 
 
 def update_clock(
@@ -213,7 +211,7 @@ def update_clock(
                 "last_turn_cost_usd": round(turn_cost, 6) if turn_cost is not None else None,
             },
         )
-    return ClockReading(touched, turn_cost, changed)
+    return ClockReading(touched, turn_cost)
 
 
 # -- The snapshot of the status writer ----------------------------------------
@@ -238,6 +236,16 @@ def _read_proxy_snapshot(
     return snap
 
 
+def _epoch(value: object) -> float | None:
+    """The seconds of a time such as ``2026-12-20T10:00:00Z``."""
+    try:
+        text = value if isinstance(value, str) else ""
+        moment = datetime.datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+        return moment.timestamp() if moment.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def _extract_proxy_hints(
     snapshot: dict[str, Any] | None,
     now_epoch: float,
@@ -249,6 +257,7 @@ def _extract_proxy_hints(
     if not isinstance(econ, dict):
         return hints
 
+    as_of = _epoch(econ.get("as_of"))
     state = econ.get("state")
     if isinstance(state, dict):
         ttl_obj = state.get("cache_ttl_seconds")
@@ -260,19 +269,9 @@ def _extract_proxy_hints(
         if isinstance(idle_obj, dict) and idle_obj.get("state") == "observed":
             idle_val = _finite_number(idle_obj.get("value"))
             if idle_val is not None and idle_val >= 0.0:
-                as_of_raw = econ.get("as_of")
-                anchor_base = now_epoch
-                if isinstance(as_of_raw, str) and as_of_raw.strip():
-                    with contextlib.suppress(ValueError):
-                        parsed = datetime.datetime.fromisoformat(
-                            as_of_raw.strip().replace("Z", "+00:00")
-                        )
-                        if parsed.tzinfo is not None:
-                            anchor_base = parsed.timestamp()
-                hints["proxy_cache_touch"] = anchor_base - idle_val
-        cstate = state.get("cache_state")
-        if isinstance(cstate, str) and cstate in ("warm", "expired"):
-            hints["proxy_cache_state"] = cstate
+                hints["proxy_cache_touch"] = (now_epoch if as_of is None else as_of) - idle_val
+        if state.get("cache_state") == "expired" and as_of is not None:
+            hints["expired_at"] = as_of
 
     runway = econ.get("runway")
     if isinstance(runway, dict):
@@ -335,8 +334,8 @@ def git_branch(folder: str) -> str:
             head = _read_small(found / "HEAD", _MAX_GIT_FILE)
             if head is not None:
                 return _branch_name(head.strip())
-            if pointer is not None:
-                return ""
+            if pointer is not None or found.is_file() or (found / "HEAD").exists():
+                return ""  # A repository that this cannot read. Do not name the one around it.
     except (OSError, ValueError):  # ValueError: a path with a null character.
         return ""
     return ""

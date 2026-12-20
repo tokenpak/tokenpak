@@ -613,9 +613,14 @@ _WIDGETS = (
     FooterWidget(
         "proxy-status", "if the client goes through the proxy", 2, _proxy_status, ALERT, True
     ),
-    FooterWidget("recall", "if notes of earlier sessions exist", 6, _recall),
+    FooterWidget("recall", "if the journal has entries", 6, _recall),
     FooterWidget(
-        "update-pending", "an installed update that waits", 6, _update_pending, ALERT, True
+        "update-pending",
+        "an update that is ready for the next start",
+        6,
+        _update_pending,
+        ALERT,
+        True,
     ),
 )
 

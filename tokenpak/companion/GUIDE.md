@@ -168,8 +168,9 @@ the folder in `TOKENPAK_HOME`). The next redraw uses the change.
 
 For one session, set `TOKENPAK_FOOTER_ITEMS` (names with commas, or `none`) or
 `TOKENPAK_FOOTER_PRESET`. They count before the file. A field without a value
-shows nothing, and a narrow terminal drops whole fields. TokenPak ignores what it
-cannot read in `footer.json` and does not change the file.
+shows nothing. If a line of your choice is too long for the terminal, TokenPak
+leaves out whole fields. It ignores what it cannot read in `footer.json` and does not
+change the file.
 
 | Field | What it shows |
 |---|---|
@@ -196,14 +197,16 @@ cannot read in `footer.json` and does not change the file.
 | `rate-other` | other limits of the plan (only as a warning) |
 | `request-health` | requests that failed in this session (only as a warning) |
 | `proxy-status` | if the client goes through the proxy (only as a warning) |
-| `recall` | if notes of earlier sessions exist |
-| `update-pending` | an installed update that waits (only as a warning) |
+| `recall` | if the journal has entries |
+| `update-pending` | an update that is ready for the next start (only as a warning) |
 
 `rate-limits` stands for the three fields that start with `rate-`.
 
 `proxy-cost`, `burn-rate`, `runway`, `forecast`, `guard`, `advisory` and
 `request-health` read the status that TokenPak records for a session. No part of
-TokenPak records it yet for these two footers, so these fields stay empty.
+TokenPak records it yet for these two footers, so these fields stay empty. For now
+`proxy-status` names only a client that does not use the proxy. `cache-saved` needs a
+model with a price for cache writes in the price list, and no Gemini model has one.
 
 ## Permission tiers and launcher defaults
 

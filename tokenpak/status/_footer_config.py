@@ -112,16 +112,16 @@ def config_path() -> Path | None:
 # -- Reading ------------------------------------------------------------------
 
 
-def _parse(path: Path) -> dict[str, Any]:
+def _load(path: Path) -> bytes:
+    # Opening a pipe would wait for its other end.
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise FooterConfigError(f"{FILE_NAME} is not a regular file")
+    with path.open("rb") as handle:
+        return handle.read(_MAX_BYTES + 1)
+
+
+def _parse(raw: bytes) -> dict[str, Any]:
     """The document, or an error that says what is wrong with it."""
-    try:
-        # Opening a pipe would wait for its other end.
-        if not stat.S_ISREG(path.stat().st_mode):
-            raise FooterConfigError(f"{FILE_NAME} is not a regular file")
-        with path.open("rb") as handle:
-            raw = handle.read(_MAX_BYTES + 1)
-    except OSError as exc:
-        raise FooterConfigError(f"{FILE_NAME} cannot be read ({type(exc).__name__})") from None
     if len(raw) > _MAX_BYTES:
         raise FooterConfigError(f"{FILE_NAME} is larger than {_MAX_BYTES // 1024} KiB")
     try:
@@ -153,7 +153,9 @@ def read_config() -> dict[str, Any]:
     if _cache is not None and _cache[0] == key:
         return _cache[1]
     try:
-        data = _parse(path)
+        data = _parse(_load(path))
+    except OSError:
+        return {}  # Perhaps only now. The next redraw tries again.
     except FooterConfigError:
         data = {}
     _cache = (key, data)
@@ -273,6 +275,7 @@ def replace_text(path: Path, text: str, *, wait: float = 0.0, sync: bool = False
                 time.sleep(0.02)
     finally:
         with contextlib.suppress(OSError):
+            os.chmod(temp, 0o600)  # Windows does not delete a read-only file.
             temp.unlink()
 
 
@@ -316,6 +319,8 @@ def _check(data: Mapping[str, Any]) -> None:
     clients = data.get("clients", {})
     if not isinstance(clients, Mapping):
         fail("clients", "must be an object")
+    if any(name != name.strip().lower() for name in clients):
+        fail("clients", "must have names in lower case")
     tables = {"": data, **{f"clients.{name}.": table for name, table in clients.items()}}
     for where, table in tables.items():
         if not isinstance(table, Mapping):
@@ -351,13 +356,18 @@ def edit_config(change: Callable[[dict[str, Any]], None]) -> Path:
         home = _paths.ensure_home()
         with _locked(home):
             found = config_path()
-            data = _parse(found) if found is not None else {}
+            data = _parse(_load(found)) if found is not None else {}
             data.setdefault("schema_version", SCHEMA_VERSION)
             change(data)
             _check(data)
+            text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+            _parse(text.encode("utf-8", "surrogatepass"))
+            # A redraw takes the file of the first home, so an old one there must not stay.
+            homes = {home, found.parent} if found is not None else {home}
+            folder = next(folder for folder in _paths.read_candidates() if folder in homes)
             # A link, for example into a folder with the user's settings, stays a link.
-            target = (_paths.write_home() / FILE_NAME).resolve()
-            replace_text(target, json.dumps(data, indent=2) + "\n", wait=1.0, sync=True)
+            target = (folder / FILE_NAME).resolve()
+            replace_text(target, text, wait=1.0, sync=True)
             _cache = None
             return target
     except (OSError, RuntimeError) as exc:
