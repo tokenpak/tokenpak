@@ -21,6 +21,7 @@ from pydantic import FiniteFloat as _FiniteFloat
 from pydantic import TypeAdapter as _TypeAdapter
 from pydantic import model_validator as _model_validator
 
+from tokenpak.core._local_http_guard import _LocalHttpGuard
 from tokenpak.vault import _entries
 
 # Preserve explicit path injection while following runtime profile changes.
@@ -198,6 +199,7 @@ def create_ingest_app(prefix: str = "") -> Any:
         version="5.0.0",
         description="Phase 5A+5B: Agent usage data ingest and query",
     )
+    app.add_middleware(_LocalHttpGuard)
     app.include_router(router, prefix=prefix)
 
     # Mount Phase 5B query router if available

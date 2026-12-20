@@ -260,7 +260,7 @@ function createExternalTooltip(context) {
   }
 
   if (chart.canvas.dataset.traceLink) {
-    html += `<a class="tooltip-action" href="${chart.canvas.dataset.traceLink}">View traces →</a>`;
+    html += `<a class="tooltip-action" href="${escapeHtml(chart.canvas.dataset.traceLink)}">View traces →</a>`;
   }
 
   tooltipEl.innerHTML = html;
@@ -323,7 +323,7 @@ function createChartContainer({ id, title='', subtitle='', source=null, actions=
     ${badgeHtml}
     <div class="chart-canvas-wrapper" style="position:relative;height:${height};">
       <canvas id="${id}"
-        ${traceLink ? `data-trace-link="${traceLink}"` : ''}
+        ${traceLink ? `data-trace-link="${escapeHtml(traceLink)}"` : ''}
         ${source ? `data-source="${source}"` : ''}></canvas>
       <div class="chart-empty" style="display:none;flex-direction:column;align-items:center;justify-content:center;height:100%;gap:8px;">
         <p>No data for selected filters</p>

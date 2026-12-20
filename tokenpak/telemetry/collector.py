@@ -15,6 +15,8 @@ from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 from watchdog.observers.api import BaseObserver
 
+from tokenpak.core._local_http_guard import _client_headers
+
 # Re-export RequestStats for tests that import from this module
 from tokenpak.telemetry.proxy_collector import RequestStats as RequestStats  # noqa: F401
 
@@ -140,7 +142,12 @@ class TelemetryCollector:
             return
         events = self.pending_events[: self.config.batch_size]
         try:
-            response = requests.post(self.config.ingest_url, json={"events": events}, timeout=30)
+            response = requests.post(
+                self.config.ingest_url,
+                json={"events": events},
+                headers=_client_headers(self.config.ingest_url),
+                timeout=30,
+            )
             response.raise_for_status()
             for event in events:
                 source = event.get("_source_file")

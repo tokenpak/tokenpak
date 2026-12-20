@@ -166,7 +166,7 @@ if (window.CompressionExplainer) {
       {% set final_tokens = row.avg_final_tokens or 0 %}
       {% set avg_cost = (row_cost / row_requests) if row_requests > 0 else 0 %}
       {% set compression_pct = ((raw_tokens - final_tokens) / raw_tokens * 100) if raw_tokens > 0 else 0 %}
-      <tr onclick="applyFilter('agent_id','{{ row.agent_id or '' }}')" style="cursor:pointer" title="Click to filter by this agent">
+      <tr data-click="filter" data-key="agent" data-value="{{ row.agent_id or '' }}" style="cursor:pointer" title="Click to filter by this agent">
         <td class="col-str"><span class="dim-pill">{{ row.agent_id or 'unknown' }}</span></td>
         <td class="col-num" data-val="{{ row_requests }}">{{ "{:,}".format(row_requests|int) }}</td>
         <td class="col-num" data-val="{{ row_cost }}">${{ "%.4f"|format(row_cost) }}</td>
@@ -231,8 +231,9 @@ if (window.CompressionExplainer) {
       {% set savings_pct = (savings_tok / (raw_tok + 0.0001) * 100) if raw_tok > 0 else 0 %}
       <tr class="trace-row"
           data-trace-id="{{ t.trace_id }}"
+          data-provider="{{ t.provider or '' }}"
+          data-click="audit"
           style="cursor:pointer"
-          onclick="window.location.href='/dashboard/audit?provider={{ t.provider or '' }}&amp;search={{ t.trace_id }}';"
           title="Click to view trace {{ t.trace_id }} in Audit view">
         <td class="col-str" title="{{ t.model }}">{{ (t.model or '—')[:28] }}{% if t.model and t.model|length > 28 %}…{% endif %}</td>
         <td class="col-str" style="color:var(--text-muted)">—</td>

@@ -230,7 +230,7 @@
         {% set savings_pct = (row_savings / baseline * 100) if baseline > 0 else 0 %}
         {% set raw_tokens = row.avg_raw_tokens or 0 %}
         {% set final_tokens = row.avg_final_tokens or 0 %}
-        <tr onclick="applyFilter('provider','{{ row.provider or '' }}')" style="cursor:pointer" title="Click to filter by this provider">
+        <tr data-click="filter" data-key="provider" data-value="{{ row.provider or '' }}" style="cursor:pointer" title="Click to filter by this provider">
           <td class="col-str"><span class="dim-pill">{{ row.provider or 'unknown' }}</span></td>
           <td class="col-num" data-val="{{ row_requests }}">{{ "{:,}".format(row_requests|int) }}</td>
           <td class="col-num" data-val="{{ baseline }}">${{ "%.4f"|format(baseline) }}</td>
@@ -299,7 +299,7 @@
         {% set final_tokens = row.avg_final_tokens or 0 %}
         {% set compression_pct = ((raw_tokens - final_tokens) / raw_tokens * 100) if raw_tokens > 0 else 0 %}
         {% set pct_of_total = (row_cost / total_cost_sum * 100) if total_cost_sum > 0 else 0 %}
-        <tr onclick="applyFilter('model','{{ row.model or '' }}')" style="cursor:pointer" title="Click to filter by this model">
+        <tr data-click="filter" data-key="model" data-value="{{ row.model or '' }}" style="cursor:pointer" title="Click to filter by this model">
           <td class="col-str"><span class="dim-pill">{{ row.model or 'unknown' }}</span></td>
           <td class="col-str">{{ row.provider or '—' }}</td>
           <td class="col-num" data-val="{{ row_requests }}">{{ "{:,}".format(row_requests|int) }}</td>
@@ -372,7 +372,7 @@
         {% set avg_cost = (row_cost / row_requests) if row_requests > 0 else 0 %}
         {% set avg_req_size = final_tokens %}
         {% set compression_pct = ((raw_tokens - final_tokens) / raw_tokens * 100) if raw_tokens > 0 else 0 %}
-        <tr onclick="applyFilter('agent_id','{{ row.agent_id or '' }}')" style="cursor:pointer" title="Click to filter by this agent">
+        <tr data-click="filter" data-key="agent" data-value="{{ row.agent_id or '' }}" style="cursor:pointer" title="Click to filter by this agent">
           <td class="col-str"><span class="dim-pill">{{ row.agent_id or 'unknown' }}</span></td>
           <td class="col-num" data-val="{{ row_requests }}">{{ "{:,}".format(row_requests|int) }}</td>
           <td class="col-num" data-val="{{ row_cost }}">${{ "%.4f"|format(row_cost) }}</td>
@@ -530,18 +530,6 @@
     rows.forEach(r => tbody.appendChild(r));
   };
 
-  // Click-to-filter
-  window.applyFilter = function(dimension, value) {
-    if (!value) return;
-    const url = new URL(window.location.href);
-    if (url.searchParams.get(dimension) === value) {
-      url.searchParams.delete(dimension); // toggle off
-    } else {
-      url.searchParams.set(dimension, value);
-    }
-    window.location.href = url.toString();
-  };
-
   // CSV export
   window.exportTableCSV = function(tableId, filename) {
     const tbl = document.getElementById(tableId);
@@ -633,7 +621,7 @@ document.addEventListener('DOMContentLoaded', function() {
           <div class="milestone-label">{{ milestone.label }}</div>
         </div>
       </div>
-      <button class="milestone-dismiss" onclick="TokenPakMilestones.dismissMilestone({{ milestone.id }}, this)" aria-label="Dismiss">✕</button>
+      <button class="milestone-dismiss" data-click="milestone" data-value="{{ milestone.id }}" aria-label="Dismiss">✕</button>
     </div>
     {% endfor %}
   </div>

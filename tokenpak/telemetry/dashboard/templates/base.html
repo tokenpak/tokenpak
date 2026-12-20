@@ -16,6 +16,8 @@
   <script src="/dashboard/static/js/chart.umd.min.js" defer></script>
   <script src="/dashboard/static/js/motion.js" defer></script>
   <script src="/dashboard/static/js/filters.js" defer></script>
+  <script src="/dashboard/static/js/click-actions.js" defer></script>
+  <script src="/dashboard/static/js/drawer.js" defer></script>
   <script src="/dashboard/static/js/motion-integration.js" defer></script>
   <script src="/dashboard/static/js/charts/chart-factory.js" defer></script>
   <script src="/dashboard/static/js/charts/finops-charts.js" defer></script>
@@ -168,7 +170,7 @@
     <div class="content" id="main-content" data-affected-by-filter
          data-base-path="/dashboard/{% block htmx_target %}finops{% endblock %}"
          data-filter-section="/dashboard/{% block htmx_target2 %}finops{% endblock %}"
-         hx-get="/dashboard/{% block htmx_target3 %}finops{% endblock %}?days={{ days|default(7) }}&provider={{ filter_provider|default('') }}&model={{ filter_model|default('') }}&agent={{ filter_agent|default('') }}&status={{ filter_status|default('all') }}&compression={{ filter_compression|default('all') }}&partial=1"
+         hx-get="/dashboard/{% block htmx_target3 %}finops{% endblock %}?days={{ days|default(7) }}&provider={{ filter_provider|default('')|urlencode }}&model={{ filter_model|default('')|urlencode }}&agent={{ filter_agent|default('')|urlencode }}&status={{ filter_status|default('all')|urlencode }}&compression={{ filter_compression|default('all')|urlencode }}&partial=1"
          hx-trigger="filter-changed from:body"
          hx-swap="innerHTML"
          hx-indicator="#global-spinner">
@@ -188,5 +190,16 @@
   </div>
 
 </div>
+
+<!-- Trace details, opened by a row of the audit table (drawer.js) -->
+<div class="drawer-overlay"></div>
+<aside class="context-drawer" role="dialog" aria-labelledby="drawer-title" tabindex="-1" inert>
+  <div class="drawer-header">
+    <h2 class="drawer-title" id="drawer-title">Trace Details</h2>
+    <button class="drawer-close" data-drawer-close aria-label="Close">×</button>
+  </div>
+  <div class="drawer-body"></div>
+  <div class="drawer-footer"></div>
+</aside>
 </body>
 </html>

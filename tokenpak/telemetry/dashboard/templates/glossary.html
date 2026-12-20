@@ -16,7 +16,7 @@
   <section class="gloss-page-cat" id="gloss-cat-{{ cat_key }}" data-cat="{{ cat_key }}">
     <h2 class="gloss-page-cat-header">{{ cat.icon }} {{ cat.label }}</h2>
     <div class="gloss-page-grid">
-      {% for term_key in cat.keys %}
+      {% for term_key in cat["keys"] %}
       {% set card = glossary.get(term_key) %}
       {% if card %}
       <div class="gloss-page-card"

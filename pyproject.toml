@@ -271,6 +271,7 @@ tokenpak = [
     "dashboard/templates/**/*",
     "telemetry/dashboard/static/**/*",
     "telemetry/dashboard/templates/**/*",
+    "telemetry/monitoring/*.html",
     "orchestration/dispatch/registry/*.yaml",
     "orchestration/dispatch/registry/routes/*.yaml",
     "orchestration/dispatch/registry/overlays/*.yaml",
