@@ -379,16 +379,22 @@ docker logs <container_id>
 docker inspect <container_id> | grep -A5 Mounts
 ```
 
-### Cause A: Missing environment variables
+### Cause A: The container runs, but it does not answer
+
+For the proxy in the container, your computer is another computer. So it needs the address
+and a token.
 
 **Fix:**
 ```bash
+export TOKENPAK_PROXY_AUTH_TOKEN="$(openssl rand -hex 32)"
 docker run -d \
- -e ANTHROPIC_API_KEY="sk-ant-..." \
- -e TOKENPAK_PORT=8766 \
- -p 8766:8766 \
+ -e TOKENPAK_BIND_ADDRESS=0.0.0.0 \
+ -e TOKENPAK_PROXY_AUTH_TOKEN \
+ -p 127.0.0.1:8766:8766 \
  tokenpak:latest
 ```
+
+Use these two variables in the commands below too.
 
 ### Cause B: Port conflict inside container
 
@@ -956,7 +962,7 @@ gcloud run services logs read tokenpak --region us-central1 --limit 200
 ```
 
 **Fix:**
-1. Ensure the app binds to `0.0.0.0:$PORT`.
+1. Set `TOKENPAK_BIND_ADDRESS=0.0.0.0`, `TOKENPAK_PROXY_AUTH_TOKEN` and `--port 8766`.
 2. Increase CPU allocation for startup-heavy workloads.
 3. Set `min-instances > 0` to reduce cold starts.
 

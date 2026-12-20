@@ -13,27 +13,26 @@ docker build -t tokenpak .
 ### Run a Single Container
 
 ```bash
-# Basic (uses defaults)
-docker run -p 8766:8766 tokenpak
+# For the proxy in the container, your computer is another computer. So it must listen on all
+# addresses of the container, and each client must send the token.
+export TOKENPAK_PROXY_AUTH_TOKEN="$(openssl rand -hex 32)"
 
-# With a custom config (optional — built-in defaults are used if omitted)
-docker run -p 8766:8766 \
- -e TOKENPAK_CONFIG=/app/config/config.yaml \
- -v $(pwd)/config/config.yaml:/app/config/config.yaml:ro \
- -v tokenpak-logs:/logs \
- tokenpak
-
-# With environment variables
-docker run -p 8766:8766 \
- -e TOKENPAK_LOG_LEVEL=debug \
+docker run -p 127.0.0.1:8766:8766 \
+ -e TOKENPAK_BIND_ADDRESS=0.0.0.0 \
+ -e TOKENPAK_PROXY_AUTH_TOKEN \
  tokenpak
 ```
+
+[Proxy authentication](configuration/proxy-auth.md) shows how a client sends the token.
+Add more options to this command, such as `-e TOKENPAK_LOG_LEVEL=debug` or the
+configuration file (see [Config Volume](#config-volume)). Keep the address and the token.
 
 ### Docker Compose (Recommended)
 
 ```bash
-# Copy environment file
+# Copy environment file, and put a token into it
 cp .env.example .env
+echo "TOKENPAK_PROXY_AUTH_TOKEN=$(openssl rand -hex 32)" >> .env
 
 # (Optional) Provide a custom config at config/config.yaml — Compose mounts it
 # to /app/config/config.yaml. Omit it to run with built-in defaults.
@@ -79,13 +78,14 @@ docker images tokenpak
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `TOKENPAK_PORT` | 8766 | Port to listen on |
+| `TOKENPAK_BIND_ADDRESS` | 127.0.0.1 | Set it to `0.0.0.0` in a container. The Compose file does this |
+| `TOKENPAK_PROXY_AUTH_TOKEN` | (none) | The token that clients send. Without it, the proxy in a container refuses them |
+| `TOKENPAK_PORT` | 8766 | Port to listen on. With Docker Compose: the port on your computer |
 | `TOKENPAK_LOG_LEVEL` | info | Log level: debug, info, warn, error |
 | `TOKENPAK_ALLOWED_HOSTS` | (none) | Extra names that clients may use to reach the proxy, such as `tokenpak,host.docker.internal` |
 
-With Docker Compose, also add
-`TOKENPAK_ALLOWED_HOSTS: "${TOKENPAK_ALLOWED_HOSTS:-}"` under `environment:` in
-`docker-compose.yml`. The file passes on only the variables that it lists.
+Docker Compose passes on only the variables that `docker-compose.yml` lists. To use another
+one, add it there under `environment:`.
 
 ### Config Volume
 
@@ -93,7 +93,9 @@ Mount configuration at container startup:
 
 ```bash
 # Using docker run
-docker run -e TOKENPAK_CONFIG=/app/config/config.yaml \
+docker run -p 127.0.0.1:8766:8766 \
+ -e TOKENPAK_BIND_ADDRESS=0.0.0.0 -e TOKENPAK_PROXY_AUTH_TOKEN \
+ -e TOKENPAK_CONFIG=/app/config/config.yaml \
  -v $(pwd)/config/config.yaml:/app/config/config.yaml:ro tokenpak
 
 # Using docker-compose (automatic)
@@ -104,6 +106,7 @@ docker-compose up
 
 ```bash
 # .env
+TOKENPAK_PROXY_AUTH_TOKEN=<a long random value>
 TOKENPAK_PORT=8766
 TOKENPAK_LOG_LEVEL=info
 ```
@@ -138,7 +141,9 @@ volumes:
 For live config updates during development:
 
 ```bash
-docker run -e TOKENPAK_CONFIG=/app/config/config.yaml \
+docker run -p 127.0.0.1:8766:8766 \
+ -e TOKENPAK_BIND_ADDRESS=0.0.0.0 -e TOKENPAK_PROXY_AUTH_TOKEN \
+ -e TOKENPAK_CONFIG=/app/config/config.yaml \
  -v $(pwd)/config:/app/config:ro tokenpak
 ```
 
@@ -149,6 +154,13 @@ docker run -e TOKENPAK_CONFIG=/app/config/config.yaml \
 TokenPak answers HTTP 403 `host_not_allowed` when the `Host` is a name that it
 does not know. This configuration passes on the client's `Host`, so start
 TokenPak with `TOKENPAK_ALLOWED_HOSTS=api.example.com`.
+
+For TokenPak in the container, nginx on your computer is another computer. So TokenPak checks
+the token: each client sends `Authorization: Bearer <token>`, and nginx passes it on.
+
+If TokenPak runs without a container on the computer of nginx, it checks **no** token. Then
+nginx must do it: [this example](guides/enterprise/deployment.md#2-put-tls-in-front-of-it)
+shows how.
 
 ```nginx
 upstream tokenpak {
@@ -174,7 +186,12 @@ server {
 }
 ```
 
+Use TLS (`listen 443 ssl`) if clients are on other computers. Without it, everybody in the
+network can read the token.
+
 ### Docker Compose with Nginx
+
+Here nginx is in another container. TokenPak checks the token in the same way.
 
 ```yaml
 services:
@@ -332,9 +349,13 @@ gcloud run deploy tokenpak \
  --image gcr.io/PROJECT_ID/tokenpak \
  --port 8766 \
  --memory 512Mi \
- --timeout 30 \
- --allow-unauthenticated
+ --timeout 600 \
+ --no-allow-unauthenticated \
+ --set-secrets "TOKENPAK_PROXY_AUTH_TOKEN=tokenpak-token:latest" \
+ --set-env-vars "TOKENPAK_BIND_ADDRESS=0.0.0.0"
 ```
+
+[Deployment](DEPLOYMENT.md#gcp-cloud-run) has the other steps.
 
 ### AWS ECS
 
@@ -362,7 +383,9 @@ az container create \
  --name tokenpak \
  --image myregistry.azurecr.io/tokenpak:latest \
  --ports 8766 \
- --memory 0.5
+ --memory 0.5 \
+ --environment-variables TOKENPAK_BIND_ADDRESS=0.0.0.0 \
+ --secure-environment-variables TOKENPAK_PROXY_AUTH_TOKEN="$TOKENPAK_PROXY_AUTH_TOKEN"
 ```
 
 ## Production Checklist
@@ -374,6 +397,7 @@ az container create \
 - [ ] Logs volume mounted (persistent)
 - [ ] Non-root user running (tokenpak:tokenpak)
 - [ ] Resource limits set (CPU, memory)
+- [ ] `TOKENPAK_PROXY_AUTH_TOKEN` set, and a request without it gets HTTP 401
 - [ ] Reverse proxy configured (Nginx/HAProxy)
 - [ ] TLS/SSL enabled (for production)
 - [ ] Log aggregation configured (e.g., ELK, Datadog)
@@ -408,7 +432,8 @@ logging:
 ### Connection Pool
 
 ```bash
-docker run \
+docker run -p 127.0.0.1:8766:8766 \
+ -e TOKENPAK_BIND_ADDRESS=0.0.0.0 -e TOKENPAK_PROXY_AUTH_TOKEN \
  -e TOKENPAK_POOL_MAX_CONNECTIONS=40 \
  -e TOKENPAK_POOL_MAX_KEEPALIVE=20 \
  tokenpak
@@ -423,7 +448,7 @@ docker run \
 - ✅ Resource limits enforced
 - ✅ Health checks enabled
 - ✅ Logging enabled for audit trail
-- ✅ TLS in front (Nginx proxy)
+- ⚠️ TLS and the check of the token in a reverse proxy are your own steps (see above)
 
 ## Monitoring
 

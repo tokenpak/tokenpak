@@ -35,7 +35,7 @@ RAM is low because TokenPak is a lightweight async proxy. The main consumer is t
 # Allow proxy port only from trusted IPs/networks
 sudo ufw allow from 10.0.0.0/8 to any port 8766 proto tcp
 
-# Deny public access to the proxy (it holds your API keys)
+# Deny public access to the proxy
 sudo ufw deny 8766
 
 # Outbound HTTPS must be allowed
@@ -72,10 +72,7 @@ pip install -e ".[full]"
 ### Option 3: Docker
 
 ```bash
-# Pull from registry
-docker pull tokenpak/tokenpak:latest
-
-# Or build from source
+# Build from source. There is no ready image of TokenPak in a public registry.
 git clone https://github.com/tokenpak/tokenpak
 cd tokenpak
 docker build -t tokenpak:local .
@@ -88,14 +85,16 @@ docker run -d \
  --name tokenpak \
  --restart unless-stopped \
  -p 127.0.0.1:8766:8766 \
- -e ANTHROPIC_API_KEY="sk-ant-..." \
- -e OPENAI_API_KEY="sk-..." \
+ -e TOKENPAK_BIND_ADDRESS=0.0.0.0 \
+ -e TOKENPAK_PROXY_AUTH_TOKEN="$(openssl rand -hex 32)" \
  -e TOKENPAK_HOME=/app/.tokenpak \
  -v tokenpak-data:/app/.tokenpak \
- tokenpak/tokenpak:latest
+ tokenpak:local
 ```
 
-> Binding to `127.0.0.1:8766` keeps the port local-only. Use a reverse proxy (nginx, Caddy) for external access.
+For the proxy in the container, your computer is another computer. So it must listen on all addresses of the container, and each client must [send the token](configuration/proxy-auth.md). `docker exec tokenpak printenv TOKENPAK_PROXY_AUTH_TOKEN` shows it. Your client sends its own provider key.
+
+> Binding to `127.0.0.1:8766` keeps the port local-only. Use a reverse proxy (nginx, Caddy) for external access, and [let it check the token](guides/enterprise/deployment.md#2-put-tls-in-front-of-it) if it runs on the same computer without a container.
 
 ### Verify Install
 
@@ -175,9 +174,7 @@ All env vars override config file values. **Env vars take priority.**
 
 | Variable | Default | Description |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | — | Anthropic API key (forwarded to provider) |
-| `OPENAI_API_KEY` | — | OpenAI API key |
-| `GOOGLE_API_KEY` | — | Google Gemini API key |
+| `TOKENPAK_PROXY_AUTH_TOKEN` | — | The token that clients on other computers send. Without it, the proxy refuses them |
 | `TOKENPAK_PORT` | `8766` | Proxy listen port |
 | `TOKENPAK_BIND_ADDRESS` | `127.0.0.1` | Bind address (`0.0.0.0` for all interfaces) |
 | `TOKENPAK_ALLOWED_HOSTS` | — | Extra `Host` names that clients may use, such as the DNS name of a load balancer |
@@ -191,9 +188,14 @@ All env vars override config file values. **Env vars take priority.**
 | `TOKENPAK_DEBUG` | `0` | Enable debug logging |
 | `TOKENPAK_METRICS_ENABLED` | `0` | Opt-in anonymous usage metrics |
 
+By default, the proxy does not use `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GOOGLE_API_KEY`.
+Your client uses them and sends its key with each request. A provider that you add yourself can
+have its key in a variable of the proxy. With `TOKENPAK_CREDS_ROUTER_ENABLED=1`, each client that
+can use the proxy can also use the keys in its environment.
+
 ### Security Best Practices for Secrets
 
-**Never hardcode API keys in config files or code.** Use one of these approaches:
+The secret of the proxy is `TOKENPAK_PROXY_AUTH_TOKEN`. **Do not write it into a configuration file or into code.** Use one of these ways:
 
 #### Option A: Environment file (recommended for systemd)
 
@@ -204,38 +206,19 @@ sudo touch /etc/tokenpak/secrets.env
 sudo chmod 600 /etc/tokenpak/secrets.env
 sudo chown tokenpak:tokenpak /etc/tokenpak/secrets.env
 
-# Add secrets
-echo "ANTHROPIC_API_KEY=sk-ant-..." | sudo tee -a /etc/tokenpak/secrets.env
-echo "OPENAI_API_KEY=sk-..." | sudo tee -a /etc/tokenpak/secrets.env
+# Add the token
+echo "TOKENPAK_PROXY_AUTH_TOKEN=$(openssl rand -hex 32)" | sudo tee -a /etc/tokenpak/secrets.env > /dev/null
 ```
 
 Reference in systemd: `EnvironmentFile=/etc/tokenpak/secrets.env`
 
-#### Option B: System keyring (desktop/dev machines)
-
-```bash
-pip install keyring
-keyring set tokenpak ANTHROPIC_API_KEY
-```
-
-#### Option C: Cloud secrets manager (production)
+#### Option B: Cloud secrets manager (production)
 
 - **AWS:** Secrets Manager or Parameter Store
 - **GCP:** Secret Manager
 - **Azure:** Key Vault
 
 Inject at runtime via your deployment tooling (e.g., `aws secretsmanager get-secret-value | jq -r ...`).
-
-#### Option D: Docker secrets
-
-```bash
-echo "sk-ant-..." | docker secret create anthropic_api_key -
-
-docker service create \
- --secret anthropic_api_key \
- --env ANTHROPIC_API_KEY_FILE=/run/secrets/anthropic_api_key \
- tokenpak
-```
 
 ---
 
@@ -319,7 +302,8 @@ version: "3.9"
 
 services:
  tokenpak:
- image: tokenpak/tokenpak:latest
+ build: ./tokenpak # the source code
+ image: tokenpak:local
  container_name: tokenpak
  restart: unless-stopped
  ports:
@@ -328,8 +312,9 @@ services:
  - TOKENPAK_MODE=hybrid
  - TOKENPAK_PORT=8766
  - TOKENPAK_HOME=/app/.tokenpak
+ - TOKENPAK_BIND_ADDRESS=0.0.0.0
  env_file:
- - .env.secrets # ANTHROPIC_API_KEY, OPENAI_API_KEY, etc.
+ - .env.secrets # TOKENPAK_PROXY_AUTH_TOKEN
  volumes:
  - tokenpak-data:/app/.tokenpak
  healthcheck:
@@ -358,9 +343,7 @@ volumes:
 `.env.secrets` (chmod 600, never commit):
 
 ```
-ANTHROPIC_API_KEY=sk-ant-...
-OPENAI_API_KEY=sk-...
-GOOGLE_API_KEY=...
+TOKENPAK_PROXY_AUTH_TOKEN=...
 ```
 
 Start:
@@ -399,15 +382,7 @@ tokenpak savings
 
 ### Single Instance (default)
 
-TokenPak is async (uvicorn + starlette) and handles concurrent requests well on a single machine. For most teams (<50 developers, <10K req/day), a single instance is sufficient.
-
-Tune uvicorn workers:
-
-```bash
-tokenpak serve --port 8766 --workers 4
-```
-
-Rule of thumb: `workers = (2 × CPU cores) + 1`.
+The proxy is one process that answers requests at the same time. For most teams (<50 developers, <10K req/day), a single instance is sufficient. `tokenpak serve --workers` is only for the ingest service, not for the proxy.
 
 ### Multi-Instance (load-balanced)
 
@@ -448,6 +423,10 @@ server {
  }
 }
 ```
+
+The instances are other computers than nginx, so they check the token of each request. If
+one of them runs on the computer of nginx, see
+[TokenPak on a server](guides/enterprise/deployment.md#2-put-tls-in-front-of-it).
 
 This configuration passes on the client's `Host`. Set
 `TOKENPAK_ALLOWED_HOSTS=tokenpak.example` on each TokenPak instance, or it
@@ -493,9 +472,8 @@ Use `tokenpak compress` for explicit, local compaction. Integrations that call
 ### API key errors
 
 ```bash
-# Verify keys are set
-echo $ANTHROPIC_API_KEY | head -c 20
-echo $OPENAI_API_KEY | head -c 20
+# Does the client have its key? The proxy does not add one.
+test -n "$ANTHROPIC_API_KEY" && echo "set"
 
 # Test provider connectivity directly
 curl https://api.anthropic.com/v1/models \
@@ -548,7 +526,7 @@ Best for: Solo developer, personal use, testing.
 # Install
 pip install tokenpak tiktoken
 
-# Set API keys in shell profile
+# Set the API keys for your client
 echo 'export ANTHROPIC_API_KEY="sk-ant-..."' >> ~/.bashrc
 echo 'export OPENAI_API_KEY="sk-..."' >> ~/.bashrc
 source ~/.bashrc
@@ -599,24 +577,24 @@ Internet → ALB (HTTPS:443) → EC2 Auto Scaling Group (tokenpak:8766)
 3. **Store secrets in AWS Secrets Manager:**
  ```bash
  aws secretsmanager create-secret \
- --name tokenpak/api-keys \
- --secret-string '{"ANTHROPIC_API_KEY":"sk-ant-...","OPENAI_API_KEY":"sk-..."}'
+ --name tokenpak/proxy \
+ --secret-string "{\"TOKENPAK_PROXY_AUTH_TOKEN\":\"$(openssl rand -hex 32)\"}"
  ```
 
  Retrieve at startup (in `/etc/tokenpak/secrets.env`):
  ```bash
  aws secretsmanager get-secret-value \
- --secret-id tokenpak/api-keys \
+ --secret-id tokenpak/proxy \
  --query SecretString --output text \
  | jq -r 'to_entries[] | "\(.key)=\(.value)"' \
  > /etc/tokenpak/secrets.env
  chmod 600 /etc/tokenpak/secrets.env
  ```
 
-4. **Set up systemd service** (see Running as a Service section above)
+4. **Set up systemd service** (see Running as a Service section above) with `TOKENPAK_BIND_ADDRESS=0.0.0.0` and `TOKENPAK_ALLOWED_HOSTS=<the name that clients use>`. In version 1.36.1 and older, `tokenpak serve` ignores the address: there, use `/usr/bin/python3 -m tokenpak.proxy.server` in `ExecStart`, with the Python that has TokenPak
 
 5. **Create ALB:**
- - Target group: HTTP, port 8766, health check path `/health`
+ - Target group: HTTP, port 8766, health check path `/health`, success codes `200,401` (the health check cannot send the token)
  - Listener: HTTPS:443 → target group
  - SSL cert via AWS ACM
 
@@ -648,8 +626,7 @@ Clients → Cloud Run (tokenpak, auto-scales 0→N)
 
 2. **Store secrets in Secret Manager:**
  ```bash
- echo -n "sk-ant-..." | gcloud secrets create anthropic-api-key --data-file=-
- echo -n "sk-..." | gcloud secrets create openai-api-key --data-file=-
+ openssl rand -hex 32 | tr -d '\n' | gcloud secrets create tokenpak-token --data-file=-
  ```
 
 3. **Deploy to Cloud Run:**
@@ -660,7 +637,7 @@ Clients → Cloud Run (tokenpak, auto-scales 0→N)
  --region us-central1 \
  --port 8766 \
  --no-allow-unauthenticated \
- --set-secrets "ANTHROPIC_API_KEY=anthropic-api-key:latest,OPENAI_API_KEY=openai-api-key:latest" \
+ --set-secrets "TOKENPAK_PROXY_AUTH_TOKEN=tokenpak-token:latest" \
  --set-env-vars "TOKENPAK_MODE=hybrid,TOKENPAK_BIND_ADDRESS=0.0.0.0" \
  --min-instances 1 \
  --max-instances 10 \
@@ -676,7 +653,9 @@ Clients → Cloud Run (tokenpak, auto-scales 0→N)
  --role="roles/run.invoker"
  ```
 
-5. Point clients at the Cloud Run URL with `Authorization: Bearer $(gcloud auth print-identity-token)`.
+5. Set `TOKENPAK_ALLOWED_HOSTS` to the host name of the Cloud Run URL.
+
+6. Point clients at the Cloud Run URL. They send two sign-ins: `X-Serverless-Authorization: Bearer $(gcloud auth print-identity-token)` for Cloud Run, and `Authorization: Bearer <TOKENPAK_PROXY_AUTH_TOKEN>` for TokenPak.
 
 **Estimated cost:** ~$5–20/month at moderate usage (Cloud Run is billed per-request).
 
@@ -695,10 +674,15 @@ Clients → Azure Container Apps (tokenpak, auto-scale)
 
 **Step-by-step:**
 
+0. **Build the image and put it into your own registry:**
+ ```bash
+ git clone https://github.com/tokenpak/tokenpak
+ az acr build --registry YOUR_REGISTRY --image tokenpak:local tokenpak
+ ```
+
 1. **Store secrets in Key Vault:**
  ```bash
- az keyvault secret set --vault-name mykeyvault --name anthropic-api-key --value "sk-ant-..."
- az keyvault secret set --vault-name mykeyvault --name openai-api-key --value "sk-..."
+ az keyvault secret set --vault-name mykeyvault --name tokenpak-token --value "$(openssl rand -hex 32)"
  ```
 
 2. **Create Container Apps environment:**
@@ -715,22 +699,20 @@ Clients → Azure Container Apps (tokenpak, auto-scale)
  --name tokenpak \
  --resource-group myRG \
  --environment tokenpak-env \
- --image tokenpak/tokenpak:latest \
+ --image YOUR_REGISTRY.azurecr.io/tokenpak:local \
  --target-port 8766 \
  --ingress internal \
  --min-replicas 1 \
  --max-replicas 10 \
  --secrets \
- "anthropic-key=keyvaultref:https://mykeyvault.vault.azure.net/secrets/anthropic-api-key,identityref:system" \
- "openai-key=keyvaultref:https://mykeyvault.vault.azure.net/secrets/openai-api-key,identityref:system" \
+ "tokenpak-token=keyvaultref:https://mykeyvault.vault.azure.net/secrets/tokenpak-token,identityref:system" \
  --env-vars \
- "ANTHROPIC_API_KEY=secretref:anthropic-key" \
- "OPENAI_API_KEY=secretref:openai-key" \
+ "TOKENPAK_PROXY_AUTH_TOKEN=secretref:tokenpak-token" \
  "TOKENPAK_MODE=hybrid" \
  "TOKENPAK_BIND_ADDRESS=0.0.0.0"
  ```
 
-4. Restrict ingress to your VNet or specific IP ranges.
+4. Restrict ingress to your VNet or specific IP ranges. Set `TOKENPAK_ALLOWED_HOSTS` to the host name of the app.
 
 **Estimated cost:** ~$15–40/month (Container Apps consumption plan scales to zero when idle).
 

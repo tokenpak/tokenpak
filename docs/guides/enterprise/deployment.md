@@ -1,314 +1,66 @@
-# TokenPak Production Deployment Guide
+# TokenPak on a Server
 
-This guide covers deploying TokenPak in production environments: **bare metal**, **Docker**, and **Kubernetes**.
+[Deployment](../../DEPLOYMENT.md) has the steps for a service, a container and cloud platforms. This page has only what is different if clients on other computers use the proxy.
 
----
-
-## Prerequisites
-
-- Python 3.10+
-- SQLite 3.35+ (WAL mode, built-in on macOS/Linux)
-- Network access to LLM provider endpoints (unless air-gapped)
+There is no ready container image and no Helm chart of TokenPak. Build the image from the source code. Do not use an image with the name TokenPak from a public registry: it is not from this project.
 
 ---
 
-## Bare Metal
-
-### 1. Install
+## 1. Open the proxy for other computers
 
 ```bash
 pip install tokenpak
-# Verify
-tokenpak doctor
+
+export TOKENPAK_PROXY_AUTH_TOKEN="$(openssl rand -hex 32)"
+export TOKENPAK_BIND_ADDRESS=0.0.0.0
+export TOKENPAK_ALLOWED_HOSTS=tokenpak.example.com
+python -m tokenpak.proxy.server
 ```
 
-### 2. Configure
+`tokenpak serve` uses the address only in versions after 1.36.1.
 
-Create `~/.tokenpak/config.yaml`:
 
-```yaml
-proxy:
-  host: 0.0.0.0
-  port: 8766
-  tls: true
-  tls_cert: /etc/tokenpak/tls/cert.pem
-  tls_key:  /etc/tokenpak/tls/key.pem
+- Without the token, the proxy refuses each request from another computer.
+- The configuration file does not set the address. It has no setting for TLS either.
+- [Proxy authentication](../../configuration/proxy-auth.md) shows what a client sends.
 
-audit:
-  enabled: true
-  db: /var/lib/tokenpak/audit.db
-  retention_days: 90
+## 2. Put TLS in front of it
 
-providers:
-  - name: openai
-    api_key_env: OPENAI_API_KEY
-  - name: anthropic
-    api_key_env: ANTHROPIC_API_KEY
+The proxy speaks HTTP without encryption. Let a reverse proxy such as nginx or Caddy do TLS, and block port 8766 for all other computers.
+
+**If the reverse proxy runs on the same computer as TokenPak, it must check the token.** TokenPak sees each of its requests as a request from this computer, and these need no token. Without this check, everybody who can reach the reverse proxy can use TokenPak and see the dashboard. For nginx:
+
+```nginx
+location / {
+    if ($http_x_tokenpak_auth != "YOUR_TOKEN") { return 401; }
+    proxy_set_header X-TokenPak-Auth "";   # the token stays here
+    proxy_set_header Host $host;
+    proxy_pass http://127.0.0.1:8766;
+    proxy_buffering off;
+    proxy_read_timeout 600s;
+}
 ```
 
-### 3. Run as a systemd service
+Each client sends the header `X-TokenPak-Auth: YOUR_TOKEN`. For Claude Code, set `ANTHROPIC_CUSTOM_HEADERS="X-TokenPak-Auth: YOUR_TOKEN"`. Then TokenPak can stay on `127.0.0.1`, without `TOKENPAK_BIND_ADDRESS`.
 
-```ini
-# /etc/systemd/system/tokenpak.service
-[Unit]
-Description=TokenPak Proxy
-After=network.target
+## 3. Keep the data
 
-[Service]
-User=tokenpak
-ExecStart=/usr/local/bin/tokenpak serve --port 8766
-Restart=on-failure
-RestartSec=5s
-Environment=TOKENPAK_HOME=/var/lib/tokenpak
-EnvironmentFile=/etc/tokenpak/env
+Set `TOKENPAK_HOME` to a folder that stays, such as a volume. It has the records, the decisions of Spend Guard and your settings.
 
-[Install]
-WantedBy=multi-user.target
-```
+Use one proxy for one folder. Two containers with the same folder write to the same databases, and a network file system is not safe for SQLite.
+
+## 4. Check it
 
 ```bash
-sudo systemctl enable --now tokenpak
-sudo systemctl status tokenpak
+curl http://localhost:8766/health   # the proxy answers
+tokenpak status                     # requests and cost
+tokenpak doctor                     # the installation
 ```
 
-### 4. TLS (production)
-
-Use Let's Encrypt or your CA:
+## 5. Back it up
 
 ```bash
-certbot certonly --standalone -d tokenpak.example.com
-# Then point tls_cert / tls_key in config.yaml
+sqlite3 "$TOKENPAK_HOME/monitor.db" ".backup /backup/monitor-$(date +%Y%m%d).db"
 ```
 
----
-
-## Docker
-
-### Quick Start
-
-```bash
-docker pull tokenpak/tokenpak:latest
-
-docker run -d \
-  --name tokenpak \
-  -p 8766:8766 \
-  -v tokenpak_data:/var/lib/tokenpak \
-  -e OPENAI_API_KEY=sk-... \
-  -e ANTHROPIC_API_KEY=sk-ant-... \
-  tokenpak/tokenpak:latest
-```
-
-### Docker Compose
-
-```yaml
-# docker-compose.yml
-version: "3.9"
-
-services:
-  tokenpak:
-    image: tokenpak/tokenpak:latest
-    ports:
-      - "8766:8766"
-    volumes:
-      - tokenpak_data:/var/lib/tokenpak
-      - ./config.yaml:/etc/tokenpak/config.yaml:ro
-    environment:
-      - OPENAI_API_KEY
-      - ANTHROPIC_API_KEY
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8766/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-
-volumes:
-  tokenpak_data:
-```
-
-```bash
-docker compose up -d
-docker compose logs -f tokenpak
-```
-
-### Building a custom image
-
-```dockerfile
-FROM python:3.12-slim
-RUN pip install tokenpak==<version>
-ENV TOKENPAK_HOME=/var/lib/tokenpak
-VOLUME /var/lib/tokenpak
-EXPOSE 8766
-ENTRYPOINT ["tokenpak"]
-CMD ["serve", "--port", "8766"]
-```
-
----
-
-## Kubernetes (Helm)
-
-### Add the Helm repo
-
-```bash
-helm repo add tokenpak https://charts.tokenpak.ai
-helm repo update
-```
-
-### Install
-
-```bash
-helm install tokenpak tokenpak/tokenpak \
-  --namespace tokenpak \
-  --create-namespace \
-  --set secrets.openaiApiKey="sk-..." \
-  --set secrets.anthropicApiKey="sk-ant-..." \
-  --set audit.enabled=true \
-  --set audit.retentionDays=90 \
-  --set replicaCount=2
-```
-
-### values.yaml (full example)
-
-```yaml
-replicaCount: 2
-
-image:
-  repository: tokenpak/tokenpak
-  tag: latest
-  pullPolicy: IfNotPresent
-
-service:
-  type: ClusterIP
-  port: 8766
-
-ingress:
-  enabled: true
-  className: nginx
-  hosts:
-    - host: tokenpak.example.com
-      paths:
-        - path: /
-          pathType: Prefix
-  tls:
-    - secretName: tokenpak-tls
-      hosts:
-        - tokenpak.example.com
-
-audit:
-  enabled: true
-  retentionDays: 90
-  storageClass: standard
-  storageSize: 10Gi
-
-secrets:
-  openaiApiKey: ""
-  anthropicApiKey: ""
-
-resources:
-  requests:
-    memory: "256Mi"
-    cpu: "100m"
-  limits:
-    memory: "512Mi"
-    cpu: "500m"
-
-autoscaling:
-  enabled: false
-  minReplicas: 1
-  maxReplicas: 5
-  targetCPUUtilizationPercentage: 80
-```
-
-### Network Topology
-
-```
-┌─────────────────────────────────────────────────┐
-│  Kubernetes Cluster                             │
-│                                                 │
-│  ┌────────────┐    ┌──────────────────────┐    │
-│  │  Ingress   │───▶│  TokenPak (2x pods)  │    │
-│  │  (nginx)   │    │  port 8766           │    │
-│  └────────────┘    └──────┬───────────────┘    │
-│       ▲                   │                     │
-│  ┌────┴─────┐     ┌───────▼──────────────┐    │
-│  │  Agent   │     │  PersistentVolume    │    │
-│  │  Clients │     │  (audit.db, data)    │    │
-│  └──────────┘     └──────────────────────┘    │
-└────────────────────────┬────────────────────────┘
-                         │ HTTPS (external)
-                    ┌────▼─────┐
-                    │  LLM APIs │
-                    │ (OpenAI,  │
-                    │ Anthropic)│
-                    └──────────┘
-```
-
-### Air-Gapped Topology
-
-```
-┌─────────────────────────────────────────────────┐
-│  Air-Gapped Network                             │
-│                                                 │
-│  ┌───────────┐    ┌──────────────────────┐    │
-│  │  Agents   │───▶│  TokenPak Proxy      │    │
-│  └───────────┘    │  (offline mode)      │    │
-│                   └──────┬───────────────┘    │
-│                          │                     │
-│                   ┌──────▼───────────────┐    │
-│                   │  Local Intelligence  │    │
-│                   │  Server + Audit DB   │    │
-│                   └──────────────────────┘    │
-│                                                 │
-│  ✗ No outbound internet connections            │
-│  ✓ Recipes via offline bundle                  │
-│  ✓ License: offline RSA validation             │
-└────────────────────────────────────────────────┘
-```
-
----
-
-## Post-Deploy Verification
-
-```bash
-# Check proxy health
-curl http://localhost:8766/health
-
-# Verify audit log
-tokenpak audit summary
-
-# Run compliance report
-tokenpak compliance report --standard soc2
-
-# Run doctor checks
-tokenpak doctor
-```
-
----
-
-## Upgrading
-
-```bash
-# Bare metal
-pip install --upgrade tokenpak
-
-# Docker
-docker compose pull && docker compose up -d
-
-# Kubernetes
-helm upgrade tokenpak tokenpak/tokenpak --reuse-values
-```
-
----
-
-## Backup & Recovery
-
-```bash
-# Backup audit DB
-sqlite3 /var/lib/tokenpak/audit.db ".backup /backup/audit-$(date +%Y%m%d).db"
-
-# Restore
-cp /backup/audit-20260101.db /var/lib/tokenpak/audit.db
-
-# Verify after restore
-tokenpak audit verify
-```
+This saves the records of the requests. Save `config.yaml` too, and the other databases in the folder if you need them. A backup can hold keys (`credentials.toml`) and the text of requests (`spend_guard.db`).
