@@ -803,6 +803,39 @@ def test_set_in_the_other_section_keeps_each_limit(home, monkeypatch, capsys, ha
 
 
 @pytest.mark.parametrize(
+    ("key", "place"),
+    [
+        ("spend_guard.rolling_caps.window_seconds", "tip_spend_guard.rolling_caps"),
+        ("spend_guard.rolling_caps_window_seconds", "spend_guard"),
+        ("tip_spend_guard.rolling_caps.enabled", "tip_spend_guard.rolling_caps"),
+        ("spend_guard.warn_cost_usd", "spend_guard"),
+    ],
+)
+def test_set_writes_to_the_block_in_effect(home, monkeypatch, capsys, key, place):
+    """The guard uses the switch and the window of the last block only."""
+    _put(
+        home / "config.yaml",
+        "spend_guard: {rolling_caps: {enabled: false, window_seconds: 1}}\n"
+        "tip_spend_guard: {rolling_caps: {per_fleet: {max_tokens_total: 5}}}\n",
+    )
+    limits = guard_config()
+    assert (limits.rolling_caps_enabled, limits.rolling_caps_window_seconds) == (True, 3600)
+    value = "false" if key.endswith("enabled") else "7200"
+    assert _run(monkeypatch, "config", "set", key, value) == 0
+    shown = capsys.readouterr()
+    assert f"✔ {place}." in shown.out and "In effect" not in shown.err
+    assert getattr(guard_config(), FLAT) == 5
+
+
+def test_migrate_stops_for_a_guard_section_without_settings(home, monkeypatch, capsys):
+    _put(home / "config.yaml", "port: 1025\n")
+    _put(home / "config.json", '{"spend_guard": [1]}')
+    assert _run(monkeypatch, "config", "migrate") == 8
+    assert "spend_guard holds no settings" in capsys.readouterr().out
+    assert (home / "config.json").exists()
+
+
+@pytest.mark.parametrize(
     ("yaml_text", "json_text"),
     [
         (
