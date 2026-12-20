@@ -237,13 +237,20 @@ def test_migrate_is_complete_when_the_older_file_cannot_move(home, monkeypatch, 
         ("TOKENPAK_SPEND_GUARD_BLOCK_COST_USD", "tip_spend_guard.block_cost_usd", "4"),
     ],
 )
-def test_set_tells_when_a_variable_wins(home, monkeypatch, capsys, variable, key, value):
+def test_set_tells_when_another_value_is_in_effect(home, monkeypatch, capsys, variable, key, value):
     monkeypatch.delenv(variable, raising=False)
     assert _run(monkeypatch, "config", "set", key, value) == 0
-    assert "wins" not in capsys.readouterr().err
+    assert "In effect" not in capsys.readouterr().err
     monkeypatch.setenv(variable, "19312")
     assert _run(monkeypatch, "config", "set", key, value) == 0
-    assert f"{key} = 19312" in capsys.readouterr().err
+    assert f"In effect is {key} = 19312" in capsys.readouterr().err
+
+
+def test_set_tells_when_another_limit_changes_the_value(home, monkeypatch, capsys):
+    """The guard raises a hard limit to the limit for a question."""
+    _put(home / "config.yaml", "spend_guard: {block_cost_usd: 10}\n")
+    assert _run(monkeypatch, "config", "set", "spend_guard.hard_block_cost_usd", "5") == 0
+    assert "In effect is spend_guard.hard_block_cost_usd = 10.0" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("command", [("debug", "on"), ("config", "init", "--force")])
