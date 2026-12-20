@@ -39,7 +39,11 @@ Example:
 
 ### `tokenpak stop`
 
-Stop the proxy
+Stop the proxy that `tokenpak start` or `tokenpak setup` started. It finishes its running requests first (TOKENPAK_SHUTDOWN_TIMEOUT, default 30 seconds), and the command waits for it. Exit code 1: the proxy has not ended yet.
+
+**Flags:**
+
+- `--force` — End the proxy at once: cut its running requests and lose its last ledger rows
 
 ### `tokenpak restart`
 

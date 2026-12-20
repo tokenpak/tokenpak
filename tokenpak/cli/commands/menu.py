@@ -183,7 +183,7 @@ def _return_prompt(*, return_only: bool = False) -> bool:
     return True
 
 
-def _render_receipt(cmd: str) -> None:
+def _render_receipt(cmd: str, code: int = 0) -> None:
     """Render an honest receipt card (spec I) from the live cached snapshot.
 
     Sourced from ``menu_status.snapshot()`` so values are truthful (never a
@@ -194,7 +194,12 @@ def _render_receipt(cmd: str) -> None:
     s = menu_status.snapshot()
     port = menu_status._port()
 
-    if base in ("start", "restart"):
+    if code and base in ("start", "restart", "stop"):
+        title = {"stop": "Proxy not stopped"}.get(base, f"Proxy not {base}ed")
+        still = s.state == "running"
+        rows = [("Status", paint("Still running" if still else "Unknown", Color.WARNING, c))]
+        nxt = ["Proxy status", "Open doctor"]
+    elif base in ("start", "restart"):
         if s.state == "running":
             title, status_val = "Proxy started", paint("Running", Color.SUCCESS, c)
             nxt = ["Launch Companion", "View savings", "Stop proxy"]
@@ -252,8 +257,8 @@ def _dispatch(cmd: str, args: str = "") -> None:
     # to 0 on return; spec C4 no-haunting).
     if sess:
         sess.suspend()
-    _exec(cmd, args, clear=False)
-    _render_receipt(cmd)
+    code = _exec(cmd, args, clear=False)
+    _render_receipt(cmd, code)
     _return_prompt(return_only=True)
     if sess:
         sess.resume()

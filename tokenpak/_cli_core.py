@@ -1025,7 +1025,7 @@ def cmd_setup(args: CommandArgs) -> int:
     import yaml
 
     from tokenpak import _paths as _tp_paths
-    from tokenpak.cli.exit_codes import EXIT_FAILURE
+    from tokenpak.cli.exit_codes import EXIT_BUSY, EXIT_FAILURE
 
     from .core.profiles import get_profile
 
@@ -1265,6 +1265,7 @@ def cmd_setup(args: CommandArgs) -> int:
     launch_cmd = python_module_command("tokenpak.proxy")
 
     from tokenpak.core.runtime import lifecycle as _lifecycle
+    from tokenpak.platform.process import start_background
 
     # Precheck: a listener already on our port means we cannot verify that any
     # health response is ours. Report the conflict instead of spawning a child
@@ -1275,6 +1276,10 @@ def cmd_setup(args: CommandArgs) -> int:
             existing.health_payload.get("status")
         )
         print(f"⚠️  Port {port} is already in use.")
+        if existing.running and existing.health_payload.get("is_shutting_down"):
+            print("   The proxy there is stopping: it finishes its running requests first.")
+            print(f"   Config saved to {config_file}. Run `tokenpak start` when it has ended.")
+            return EXIT_BUSY
         if existing.running:
             print("   A TokenPak proxy that this install started is already running there.")
             print(f"   Config saved to {config_file}. Nothing further to do —")
@@ -1302,13 +1307,7 @@ def cmd_setup(args: CommandArgs) -> int:
         log_handle: Any = open(startup_log, "w")
     except OSError:
         log_handle = subprocess.DEVNULL
-    proc = subprocess.Popen(
-        launch_cmd,
-        env=env,
-        start_new_session=True,
-        stdout=log_handle,
-        stderr=subprocess.STDOUT,
-    )
+    proc = start_background(launch_cmd, env=env, stdout=log_handle, stderr=subprocess.STDOUT)
 
     # Verify the child before recording it. The PID file is written only for a
     # process we have confirmed is alive and serving, so a stale PID cannot be
@@ -1331,15 +1330,11 @@ def cmd_setup(args: CommandArgs) -> int:
         print(f"\n   Config was saved to {config_file}.")
         print("   Diagnose with: tokenpak doctor")
         print("   Retry with:    tokenpak start   (or TOKENPAK_PORT=<port> tokenpak start)")
-        _lifecycle.clear_pid()
+        _lifecycle.clear_stale_pid()
         return 1
 
     server_pid = snap.health_payload.get("pid")
-    runtime_pid = (
-        server_pid
-        if os.name == "nt" and isinstance(server_pid, int) and server_pid > 0
-        else proc.pid
-    )
+    runtime_pid = server_pid if isinstance(server_pid, int) and server_pid > 0 else proc.pid
     _lifecycle.write_pid(runtime_pid)
     stats_data = _proxy_get("/stats", port=port) or {}
     mode = stats_data.get("compilation_mode")
@@ -1376,15 +1371,16 @@ def cmd_start(args: CommandArgs) -> int:
     path, including the ones where the proxy did not start, so a script that
     ran `tokenpak start && tokenpak status` saw success after a failed boot.
     """
-    import subprocess
 
     from tokenpak.cli.exit_codes import (
+        EXIT_BUSY,
         EXIT_CORRUPT_STATE,
         EXIT_NOT_CONFIGURED,
         EXIT_OK,
         EXIT_RUNTIME_UNAVAILABLE,
     )
     from tokenpak.core.runtime import lifecycle as _lifecycle
+    from tokenpak.platform.process import start_background
 
     # --port is declared on this command and was being ignored: the port came
     # from the environment only, so `tokenpak start --port 8799` ran its
@@ -1447,6 +1443,12 @@ def cmd_start(args: CommandArgs) -> int:
     # `tokenpak stop` after `tokenpak setup` reported no proxy was running.
     snap = _lifecycle.snapshot(port)
 
+    if snap.running and snap.health_payload.get("is_shutting_down"):
+        print(f"The proxy on port {port} is stopping: it finishes its running requests first.")
+        print("   Run `tokenpak start` again when it has ended, or end it now:")
+        print("   tokenpak stop --force")
+        return EXIT_BUSY
+
     if snap.running:
         stats = _proxy_get("/stats", port=port) or {}
         mode = stats.get("compilation_mode")
@@ -1477,9 +1479,7 @@ def cmd_start(args: CommandArgs) -> int:
 
     # A PID on file that is not alive is stale — clear it rather than leaving
     # a record that later reads as a running proxy.
-    recorded_pid, _ = _lifecycle.read_pid()
-    if recorded_pid is not None and not _lifecycle.pid_alive(recorded_pid):
-        _lifecycle.clear_pid()
+    _lifecycle.clear_stale_pid()
 
     env = os.environ.copy()
     env["TOKENPAK_PORT"] = str(port)
@@ -1496,22 +1496,11 @@ def cmd_start(args: CommandArgs) -> int:
             serve_args = argparse.Namespace(port=port, telemetry=False, ingest=False, workers=1)
             cmd_serve(serve_args)
             return EXIT_OK
-        proc = subprocess.Popen(
-            [sys.executable, str(proxy_path)],
-            env=env,
-            cwd=str(proxy_path.parent),
-            start_new_session=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+        proc = start_background(
+            [sys.executable, str(proxy_path)], env=env, cwd=str(proxy_path.parent)
         )
     else:
-        proc = subprocess.Popen(
-            python_module_command("tokenpak.proxy.server"),
-            env=env,
-            start_new_session=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        proc = start_background(python_module_command("tokenpak.proxy.server"), env=env)
 
     # Verify the child before recording it: a PID file written ahead of the
     # check is a claim we have not earned, and it is what let a dead child be
@@ -1522,15 +1511,11 @@ def cmd_start(args: CommandArgs) -> int:
         for reason in started.reasons:
             print(f"   • {reason}")
         print("   Diagnose with: tokenpak doctor")
-        _lifecycle.clear_pid()
+        _lifecycle.clear_stale_pid()
         return EXIT_RUNTIME_UNAVAILABLE
 
     server_pid = started.health_payload.get("pid")
-    runtime_pid = (
-        server_pid
-        if os.name == "nt" and isinstance(server_pid, int) and server_pid > 0
-        else proc.pid
-    )
+    runtime_pid = server_pid if isinstance(server_pid, int) and server_pid > 0 else proc.pid
     _lifecycle.write_pid(runtime_pid)
     stats = _proxy_get("/stats", port=port) or {}
     mode = stats.get("compilation_mode")
@@ -1551,10 +1536,8 @@ def cmd_start(args: CommandArgs) -> int:
     return EXIT_OK
 
 
-def cmd_stop(args: CommandArgs) -> None:
-    """Stop the proxy this install started."""
-    import signal as _signal
-
+def cmd_stop(args: CommandArgs) -> int:
+    """Stop the proxy this install started, and wait until it has ended."""
     from tokenpak.core.runtime import lifecycle as _lifecycle
 
     port = int(os.environ.get("TOKENPAK_PORT", "8766"))
@@ -1570,32 +1553,40 @@ def cmd_stop(args: CommandArgs) -> None:
             print("   so it will not be stopped. Run `tokenpak status` to inspect it.")
         else:
             print("   Tip: run `tokenpak status` to check.")
-        return
+        return 0
 
-    if not _lifecycle.pid_alive(pid):
-        _lifecycle.clear_pid()
-        print(f"Proxy was not running (stale PID {pid} from {source} removed).")
-        return
+    def waiting(seconds: float) -> None:
+        limit = f" (at most {seconds:.0f} seconds)" if seconds < float("inf") else ""
+        print(f"The proxy finishes its running requests{limit}...")
 
     try:
-        os.kill(pid, _signal.SIGTERM)
-    except ProcessLookupError:
-        _lifecycle.clear_pid()
-        print(f"Proxy was not running (stale PID {pid} removed).")
-        return
-    except Exception as e:
+        outcome = _lifecycle.stop_proxy(
+            pid, Path(source), force=bool(getattr(args, "force", False)), waiting=waiting
+        )
+    except OSError as e:
         print(f"Error stopping proxy (PID {pid}): {e}")
-        return
+        return 1
+    except KeyboardInterrupt:
+        print(f"\nNo longer waiting. The proxy (PID {pid}) still ends after its running requests.")
+        return 130
 
-    _lifecycle.clear_pid()
-    print(f"Proxy stopped (PID {pid}).")
+    if outcome == "still_running":
+        print(f"The proxy (PID {pid}) has not ended yet. To end it now: tokenpak stop --force")
+        return 1
+    _lifecycle.clear_stale_pid(pid)
+    if outcome == "not_running":
+        print(f"Proxy was not running (stale PID {pid} from {source} removed).")
+    elif outcome == "not_ours":
+        print(f"PID {pid} from {source} is now another program, not the proxy.")
+        print("   It was not stopped, and the record was removed.")
+    else:
+        print(f"Proxy stopped (PID {pid}).")
+    return 0
 
 
-def cmd_restart(args: CommandArgs) -> None:
+def cmd_restart(args: CommandArgs) -> int:
     """Restart the proxy (stop + start)."""
-    cmd_stop(args)
-    time.sleep(1)
-    cmd_start(args)
+    return cmd_stop(args) or cmd_start(args)
 
 
 def cmd_logs(args: CommandArgs) -> None:
@@ -4407,7 +4398,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_start.set_defaults(func=cmd_start)
 
-    p_stop = sub.add_parser("stop", help="Stop the running proxy")
+    p_stop = sub.add_parser(
+        "stop",
+        help="Stop the running proxy",
+        description=(
+            "Stop the proxy that `tokenpak start` or `tokenpak setup` started. It finishes its "
+            "running requests first (TOKENPAK_SHUTDOWN_TIMEOUT, default 30 seconds), and the "
+            "command waits for it. Exit code 1: the proxy has not ended yet."
+        ),
+    )
+    p_stop.add_argument(
+        "--force",
+        action="store_true",
+        help="End the proxy at once: cut its running requests and lose its last ledger rows",
+    )
     p_stop.set_defaults(func=cmd_stop)
 
     p_restart = sub.add_parser("restart", help="Restart the proxy")
