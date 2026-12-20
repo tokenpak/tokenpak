@@ -1,136 +1,64 @@
 # TokenPak Security Architecture
 
-## Overview
-
-TokenPak acts as a **secure proxy** between AI agents and LLM providers.
-Every request flows through a controlled pipeline with authentication,
-authorisation, auditing, and budget enforcement at each layer.
+TokenPak is a proxy on your own computer, between your client and the provider. This page names its controls and its limits.
 
 ```
-Agent → [Auth] → [RBAC] → [Budget] → [Router] → [Proxy] → [LLM Provider]
-                                                      ↓
-                                               [Audit Log]
+Client → [Is this client allowed?] → [Spend Guard] → [Secret scan] → Provider
+                                          ↓
+                              Records on your computer
 ```
 
 ---
 
-## Authentication
+## Who can use the proxy
 
-| Layer | Mechanism | Details |
-|-------|-----------|---------|
-| Agent → Proxy | API key (Bearer token) | Per-agent keys, rotatable |
-| Proxy → Provider | Provider API keys | Stored in env vars, never logged |
-| Team Server | Invite token + API key | Scoped to team |
-| SSO (optional) | SAML 2.0 / OIDC | Configured per deployment |
+- The proxy listens on `127.0.0.1`. Only `TOKENPAK_BIND_ADDRESS` changes the address.
+- Programs on the same computer need no token. **This is also true for a reverse proxy on the same computer, and so for each client that uses it.** Such a reverse proxy must check the clients itself: see [TokenPak on a server](deployment.md#2-put-tls-in-front-of-it).
+- Other computers need `TOKENPAK_PROXY_AUTH_TOKEN`. Without it, the proxy refuses them. All clients use the same token: there are no accounts, no roles and no single sign-on. See [proxy authentication](../../configuration/proxy-auth.md).
+- The proxy refuses requests for a host name that it does not know (`TOKENPAK_ALLOWED_HOSTS`).
 
-API keys are **never** stored in plaintext in the audit log or telemetry.
+## Keys
 
----
+- Your client sends its provider key with each request, and the proxy passes it on. By default, the proxy does not use `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` from its own environment.
+- TokenPak can use the sign-in of Codex. With `TOKENPAK_CREDS_ROUTER_ENABLED=1` it can also use the sign-in of Claude Code and the keys in its environment, and each client that can use the proxy can then ask for them with the header `X-Tokenpak-Credential`. A provider in your configuration file can have a key in a variable.
+- The proxy does not write the key to its records. Held requests and failed requests are stored without their key. `tokenpak creds add` is different: it saves the key that you give it as normal text in `credentials.toml`.
+- If the proxy checks the token of a client, it removes the token before the request goes out. It does not check clients on the same computer, so do not send the token from there: it can reach the provider.
 
-## Authorisation (RBAC)
+## Content of requests
 
-| Role | Capabilities |
-|------|-------------|
-| Admin | Full access: user management, config, audit export |
-| FinOps | Cost data, budget management, compliance reports |
-| Engineer | Model routing, recipes, proxy config |
-| Auditor | Read-only: audit log, compliance reports |
-| ReadOnly | View-only: telemetry, usage stats |
+- The secret scan looks for keys, tokens, US social security numbers and some forms of US phone numbers. By default it only writes a warning to the log. `TOKENPAK_DLP_MODE=redact` replaces them before the request goes out, and `block` refuses the request. The mode `redact` also replaces e-mail addresses; in the other modes this needs `TOKENPAK_DLP_PII_EMAIL=1`. The scan does not find everything, and it does not look into connections that a client opens with `CONNECT`.
+- Spend Guard runs before the secret scan. So a request that Spend Guard holds is stored with its secrets, also in the mode `redact`.
+- TokenPak stores the text of some requests: held ones, failed ones, and parts of the sessions that you start with `tokenpak`. [The compliance page](compliance-mapping.md) has the list.
 
-Role enforcement is applied on all API endpoints before any business logic executes.
+## Records
 
----
+- `monitor.db` and `spend_guard.db` are SQLite files in the TokenPak home. On Linux and macOS, TokenPak makes this folder readable only for your user account.
+- They are records for you and no proof for others: each person who can write to the files can change them.
+- They are not encrypted. Use the encryption of your disk.
 
-## Audit Logging
+## Connections
 
-The audit log provides **immutable, tamper-evident** records:
-
-- **Who**: `user_id`, `agent_id`, `source_ip`
-- **What**: `action` (proxy_request, auth_failure, config_change, ...)
-- **When**: `ts` (Unix epoch), `ts_iso` (UTC ISO-8601)
-- **Which model**: `model`, `provider`
-- **Which data class**: `data_class` (public / internal / confidential / restricted)
-
-### Tamper Detection
-
-Each row carries:
-- `entry_hash` — SHA-256 of the row's key fields
-- `prev_hash` — hash of the previous row (chain link)
-
-To verify: `tokenpak audit verify`
-
-### Storage
-
-- SQLite with `PRAGMA journal_mode=WAL` and `PRAGMA synchronous=FULL`
-- WAL mode ensures durability without blocking reads
-- No UPDATE or DELETE except retention pruning
-
----
-
-## Data in Transit
-
-- All external endpoints served over **TLS 1.2+**
-- Proxy-to-provider connections use HTTPS (enforced)
-- Internal-only deployments can use HTTP within a trusted network segment
-
----
-
-## Data at Rest
-
-| Data | Storage | Encryption |
-|------|---------|------------|
-| Audit log | SQLite (WAL) | Filesystem-level encryption recommended |
-| Telemetry | SQLite (WAL) | Filesystem-level encryption recommended |
-| Provider API keys | Environment variables | Never persisted to disk by TokenPak |
-| Recipes/config | YAML files | Filesystem permissions |
-
-For regulated environments, use filesystem encryption (LUKS, dm-crypt, or cloud-native disk encryption).
-
----
-
-## Network Security
-
-### Recommended Firewall Rules
+- To the provider: HTTPS.
+- From the client to the proxy: HTTP without encryption. If clients are on other computers, put a reverse proxy with TLS in front of it.
 
 ```
 # Inbound
-ALLOW  TCP 8766  from agent_subnet   # TokenPak proxy port
-DENY   TCP 8766  from 0.0.0.0/0     # Block public access (put behind ingress/LB)
+ALLOW  TCP 443   from your clients      # the reverse proxy
+DENY   TCP 8766  from other computers   # the proxy itself
 
-# Outbound (standard deployment)
-ALLOW  TCP 443   to 0.0.0.0/0       # LLM provider HTTPS
-DENY   ALL                            # Deny everything else
-
-# Air-gapped deployment
-DENY   ALL outbound                  # No internet
+# Outbound
+ALLOW  TCP 443   to your providers
 ```
 
-### Secrets Management
-
-- Use environment variables or a secrets manager (Vault, AWS Secrets Manager, Kubernetes Secrets)
-- Never commit API keys to git
-- Rotate keys on a schedule: `tokenpak doctor` will warn if keys are stale
-
 ---
 
-## Incident Response
+## If a key leaks
 
-1. **Detect** — Monitor audit log for auth_failure spikes, anomalous model usage
-2. **Contain** — Revoke the compromised API key: remove from env, restart proxy
-3. **Investigate** — `tokenpak audit list --since <date> --user <compromised_id>`
-4. **Report** — `tokenpak compliance report --standard gdpr` for breach assessment
-5. **Recover** — Rotate all keys, verify chain integrity, resume operations
+1. Make the key invalid at the provider. A change only in TokenPak does not help.
+2. If the proxy token leaks, set a new `TOKENPAK_PROXY_AUTH_TOKEN` and restart the proxy.
+3. Look at `tokenpak last --limit 100` and at the usage page of your provider for requests that are not yours.
+4. Set the new key in your client.
 
----
+## Weaknesses in TokenPak
 
-## Vulnerability Management
-
-- Run `tokenpak doctor --fix` for automated security checks
-- Monitor upstream advisories for Python dependencies
-- CI pipeline runs `safety check` and `bandit` on every commit
-
----
-
-## Compliance Mapping
-
-See [compliance-mapping.md](compliance-mapping.md) for a full control-to-feature mapping.
+`SECURITY.md` in the repository says how to report a weakness. `tokenpak update` installs the latest version.

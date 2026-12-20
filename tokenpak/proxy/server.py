@@ -126,6 +126,8 @@ from tokenpak.telemetry.monitoring.request_logger import new_request_id as _new_
 
 from . import _compliance_route
 from ._cache_attribution import cache_markers, cache_origin, price_request, whole_prompt
+from ._dashboard_access import is_from_web_page as _is_from_web_page
+from ._dashboard_access import refusal as _dashboard_refusal
 from .capsule_integration import RequestHook
 from .circuit_breaker import (
     get_circuit_breaker_registry,
@@ -181,7 +183,17 @@ from .proxy_auth import (
     strip_proxy_auth_for_upstream as _strip_proxy_auth_for_upstream,
 )
 from .readiness import LocalWork, find_problems, ready_answer
-from .request_body import MOST_DECLARED, BodyTooLarge, body_limit, decode_body, read_chunked
+from .request_body import (
+    MOST_DECLARED,
+    BodyTooLarge,
+    body_limit,
+    decode_body,
+    read_chunked,
+)
+from .request_body import READ_TIMEOUT_ENV as _READ_TIMEOUT_ENV
+from .request_body import ClientReader as _ClientReader
+from .request_body import ClientStalled as _ClientStalled
+from .request_body import read_timeout as _read_timeout
 from .route_policy import get_policy
 from .router import (
     GOOGLE_PATHS,
@@ -219,6 +231,8 @@ from .url_credentials import (
 
 logger = logging.getLogger(__name__)
 
+_LEDGER_RETRY_S = 5
+
 if TYPE_CHECKING:
     from tokenpak.proxy.admission import AgentConcurrencyGate
     from tokenpak.proxy.custom_providers import CustomProvider
@@ -250,22 +264,6 @@ def _has_upstream_credential(headers: Mapping[str, str], target_url: str) -> boo
         )
     except (TypeError, ValueError):
         return False
-
-
-def _is_from_web_page(headers: Mapping[str, str]) -> bool:
-    """Whether a browser sent the request for a web page.
-
-    A browser adds ``Origin`` or ``Sec-Fetch-Site``, and other clients do not. It
-    can leave both out for a simple GET, so its ``User-Agent`` decides too.
-    PowerShell uses the same form, with its own name in it.
-    """
-    for name, value in headers.items():
-        name, value = str(name).lower(), str(value).lower()
-        if name in ("origin", "sec-fetch-site"):
-            return True
-        if name == "user-agent" and value.startswith("mozilla/") and "powershell/" not in value:
-            return True
-    return False
 
 
 def _set_upstream_credential_header(
@@ -1473,12 +1471,28 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     # Response correlation header (X-TokenPak-Request-ID)
     # ------------------------------------------------------------------
 
+    def setup(self) -> None:
+        super().setup()
+        self.rfile.close()
+        self._client = _ClientReader(self.connection, _read_timeout())
+        self.rfile = io.BufferedReader(self._client)
+
     def handle_one_request(self) -> None:
         # Reset the correlation id at request ingress so every request on a
         # keep-alive connection gets its own value (the handler instance is
         # reused across requests on the same connection).
         self._tokenpak_request_id: str | None = None
+        self._answered = False
         super().handle_one_request()
+        # The call above ends quietly after a timeout. A client that sent nothing needs no
+        # answer. With this status, the usual clients send their request again.
+        if self._client.stalled and not self._answered and getattr(self, "command", None):
+            self._send_policy_refusal(
+                408,
+                "request_timeout",
+                "The rest of the request did not arrive in time. Set "
+                f"{_READ_TIMEOUT_ENV} to change the limit (seconds).",
+            )
 
     def _response_request_id(self) -> str:
         """Return the correlation id stamped on this request's response.
@@ -1499,6 +1513,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         accounting = getattr(self, "_guard_accounting", None)
         if accounting is not None:
             accounting.release_unsent_ticket()
+        self._answered = True
         super().send_response(code, message)
 
     def end_headers(self) -> None:
@@ -1553,12 +1568,20 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.headers["Content-Length"] = str(len(body))
 
     def _admit_request(self) -> bool:
-        """Run the proxy auth gate, the request-target policy (TPK-001), then check the body size."""
+        """Run the proxy auth gate, the request-target policy (TPK-001), then check the
+        token of the dashboard and the body size."""
         return (
             self._enforce_proxy_auth()
             and self._enforce_request_target()
+            and self._allow_dashboard_data()
             and self._accept_body_framing()
         )
+
+    def _allow_dashboard_data(self) -> bool:
+        refused = _dashboard_refusal(self.path, self.headers)
+        if refused is not None:
+            self._send_policy_refusal(*refused)
+        return refused is None
 
     def _accept_body_framing(self) -> bool:
         """Make sure that ``Content-Length`` gives the size of the body.
@@ -2049,27 +2072,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 }
             )
             return
+        if path.split("?")[0] == "/v1/dashboard/summary":
+            self._send_json({"status": ps.status(), **self._dashboard_summary()})
+            return
         if path == "/v1/spend-guard/summary" or path.startswith("/v1/spend-guard/summary?"):
             import sqlite3 as _sq_sg
             from contextlib import closing as _closing_sg
-            from datetime import datetime as _dt_sg
-            from datetime import timedelta as _td_sg
-            from urllib.parse import parse_qs as _pqs_sg
-            from urllib.parse import urlparse as _up_sg
 
-            from tokenpak.proxy.config import MONITOR_DB as _SG_MON_DB
             from tokenpak.proxy.spend_guard.policy import load_config as _sg_load_cfg
 
-            qs = _pqs_sg(_up_sg(path).query)
-            hours_raw = qs.get("hours", ["24"])[0]
-            try:
-                hours_sg = (
-                    None
-                    if str(hours_raw).lower() in ("all", "none", "0")
-                    else max(1, int(hours_raw))
-                )
-            except (ValueError, TypeError):
-                hours_sg = 24
+            summary = self._dashboard_summary()
+            hours_sg = cast("int | None", summary["window_hours"])
 
             try:
                 sg_cfg = _sg_load_cfg()
@@ -2142,54 +2155,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
 
-            # Window spend & burn rate from monitor.db (read-only, single query).
-            win_reqs = 0
-            win_spend = 0.0
-            win_errors = 0
-            mon_target = Path(
-                str(ps.monitor.db_path) if ps.monitor is not None else str(_SG_MON_DB)
-            )
-            if mon_target.is_file():
-                try:
-                    with _closing_sg(_sq_sg.connect(str(mon_target), timeout=2.0)) as mconn:
-                        mconn.execute("PRAGMA query_only = ON")
-                        if hours_sg:
-                            cutoff_local = (_dt_sg.now() - _td_sg(hours=hours_sg)).strftime(
-                                "%Y-%m-%d %H:%M:%S"
-                            )
-                            row = mconn.execute(
-                                "SELECT COUNT(*), COALESCE(SUM(estimated_cost), 0.0), "
-                                "SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) "
-                                "FROM requests WHERE REPLACE(SUBSTR(timestamp, 1, 19), 'T', ' ') >= ?",
-                                (cutoff_local,),
-                            ).fetchone()
-                        else:
-                            row = mconn.execute(
-                                "SELECT COUNT(*), COALESCE(SUM(estimated_cost), 0.0), "
-                                "SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) FROM requests"
-                            ).fetchone()
-                        if row:
-                            win_reqs = int(row[0] or 0)
-                            win_spend = float(row[1] or 0.0)
-                            win_errors = int(row[2] or 0)
-                except Exception:
-                    pass
-
-            eff_hours = (
-                float(hours_sg)
-                if hours_sg
-                else max(1.0, (time.time() - getattr(ps, "start_time", time.time())) / 3600.0)
-            )
             self._send_json(
                 {
                     "config": cfg_out,
                     "window_hours": hours_sg,
-                    "window": {
-                        "requests": win_reqs,
-                        "spend_usd": round(win_spend, 4),
-                        "burn_usd_per_hr": round(win_spend / max(1.0, eff_hours), 4),
-                        "errors": win_errors,
-                    },
+                    "window": summary["window"],
                     "counts": counts,
                     "recent_events": recent_events,
                 }
@@ -2325,6 +2295,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
             if _tp_try_post(self):
                 return
+        except _ClientStalled:
+            raise
         except Exception as _exc:
             import sys as _sys
 
@@ -5505,6 +5477,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    def _dashboard_summary(self) -> dict[str, object]:
+        from tokenpak.proxy._dashboard_summary import window_hours, window_totals
+        from tokenpak.proxy.config import MONITOR_DB
+
+        ps = self._ps
+        db_path = str(MONITOR_DB if ps.monitor is None else ps.monitor.db_path)
+        return window_totals(db_path, window_hours(self.path), ps.session["start_time"])
+
     def _handle_metrics_dashboard(self) -> None:
         """GET /metrics/dashboard — dashboard JSON with top-20 sessions panel.
 
@@ -6315,12 +6295,16 @@ class ProxyServer:
         # SQLite request ledger — resolved via _paths.monitor_db(mode="write").
         # Powers `tokenpak status`, `savings`, dashboards. Async write queue keeps
         # per-request cost <0.1ms. Fail-open: any DB error never breaks the proxy.
-        try:
-            from tokenpak.proxy.config import MONITOR_DB
-
-            self.monitor: _DbMonitor | None = _DbMonitor(MONITOR_DB)
-        except Exception:
-            self.monitor = None
+        self.monitor: _DbMonitor | None = None
+        self._ledger_wait_ended = threading.Event()
+        problem = self._open_ledger()
+        if problem:
+            logger.warning(
+                "The request ledger cannot be opened (%s). TokenPak does not record "
+                "requests until this works. It tries again every %d seconds.",
+                problem,
+                _LEDGER_RETRY_S,
+            )
 
         # Native-OAuth token refresh + cooldown auto-clear. Mirrors the two
         # background tasks server_async.py's ASGI lifespan starts on its own
@@ -6468,6 +6452,12 @@ class ProxyServer:
             # so a failure here changes no live behavior — it only closes the
             # gap for when native OAuth login ships. Never let it block or
             # roll back an already-bound listener.
+            if self.monitor is None:
+                self._ledger_wait_ended.clear()
+                threading.Thread(
+                    target=self._wait_for_ledger, name="tokenpak-ledger-retry", daemon=True
+                ).start()
+
             try:
                 self._oauth_refresher_thread.start()
             except Exception as exc:
@@ -6595,6 +6585,7 @@ class ProxyServer:
         # It is idempotent (a no-op if never started) and touches none of the
         # request-path state the branches below reason about, so it is safe
         # to retire here regardless of which shutdown branch runs next.
+        self._ledger_wait_ended.set()
         try:
             self._oauth_refresher_thread.stop()
         except Exception as exc:
@@ -6748,6 +6739,26 @@ class ProxyServer:
             self._lifecycle_state = "stop_failed"
             raise guard_error
         self._lifecycle_state = "stopped"
+
+    def _open_ledger(self) -> str:
+        """Open the request ledger. Return the problem, or an empty text."""
+        try:
+            from tokenpak.proxy.config import MONITOR_DB
+
+            self.monitor = _DbMonitor(MONITOR_DB)
+        except Exception as exc:
+            return str(exc) or type(exc).__name__
+        return ""
+
+    def _wait_for_ledger(self) -> None:
+        """``tokenpak cleanup`` can hold the ledger for some time while it rewrites it."""
+        while not self._ledger_wait_ended.wait(_LEDGER_RETRY_S):
+            if not self._open_ledger():
+                if self._ledger_wait_ended.is_set():
+                    self.monitor = None  # The proxy has stopped in the meantime.
+                    return
+                logger.warning("The request ledger is open. TokenPak records requests again.")
+                return
 
     def _flush_telemetry(self) -> None:
         """
@@ -7225,7 +7236,7 @@ def main() -> None:
     _log_level = (args.log_level or os.environ.get("TOKENPAK_LOG_LEVEL", "warning")).upper()
     logging.basicConfig(level=_log_level, format="%(levelname)s %(name)s: %(message)s")
 
-    host = os.environ.get("TOKENPAK_BIND_ADDRESS", "127.0.0.1")
+    host = os.environ.get("TOKENPAK_BIND_ADDRESS") or "127.0.0.1"  # "" would be all addresses.
     mode = _proxy_config.env_or_profile("TOKENPAK_MODE", "hybrid")
     profile = _proxy_config.ACTIVE_PROFILE
 

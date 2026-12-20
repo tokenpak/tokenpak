@@ -328,6 +328,17 @@ Run diagnostics
 - `--conformance` — Run TIP self-conformance checks (alias for `tokenpak tip conformance`)
 - `--lifecycle` — Show only the compact lifecycle summary (installed/setup/routed/proxy/update)
 
+### `tokenpak cleanup`
+
+Shows what can go from the TokenPak home. Nothing changes without --apply. What a running program uses, or what TokenPak cannot check, stays.
+
+**Flags:**
+
+- `--apply` — Do it, after a question
+- `--yes` — Answer the question of --apply with yes
+- `--older-than` — Also delete requests from the ledger that are older, for example 90d, with the notes about them. What a budget or a spend limit still counts stays
+- `--json` — Emit a machine-readable receipt
+
 ### `tokenpak dashboard`
 
 Live dashboard
@@ -564,9 +575,11 @@ Start proxy server
 
 ### `tokenpak compress`
 
-Compress a piece of text, JSON, or code using TokenPak's compression.
+Make JSON smaller without loss. Text, code and all other content stay as they are.
 Shows estimated token savings. Use --raw to pipe just the UTF-8 result.
-JSON requests retain all fields. Simple message arrays can lose exact duplicates.
+--lossy shortens other content: it removes lines and says how many. Of exact copies
+in a plain array of messages, only the last one stays. Other JSON, and text that
+starts like JSON (with [ or {), never loses anything.
 
 The default HTTP proxy does not invoke this body-compaction path.
 Use this command explicitly to compress arbitrary content.
@@ -579,6 +592,8 @@ Example:
 
 - `--file`, `-f` — Input file path (reads from stdin if omitted)
 - `--verbose`, `-v` — Preview compressed content
+- `--lossy` — Shorten content that is not JSON. Lines get lost
+- `--target-tokens` — With --lossy: also cut the result at about N tokens
 - `--json` — Output as machine-readable JSON
 - `--raw` — Write only compressed UTF-8 content to stdout
 

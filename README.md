@@ -75,8 +75,8 @@ tokenpak cache-audit --hours 24
 **Seeing zero tokens saved can be correct.** The default passthrough path
 preserves the conversation. A provider can reuse most of a prompt even when
 TokenPak removes nothing. To test explicit compression, run
-`tokenpak compress --file prompt.txt` on a local example and review the
-result separately.
+`tokenpak compress --file request.json` on a local example and review the
+result separately. Text that is not JSON stays as it is, unless you add `--lossy`.
 
 If there is no receipt, check `tokenpak status` and the client launch message.
 For example, Codex can continue on its usual upstream when the proxy is

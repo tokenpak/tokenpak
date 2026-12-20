@@ -130,67 +130,44 @@ Recipes are the heart of TokenPak's compression. Each recipe is a YAML file that
 ls tokenpak/recipes_oss/
 ```
 
-You'll see files like `code.yaml`, `markdown.yaml`, `json.yaml`. These ship with TokenPak and work out of the box.
+You'll see files like `gen-whitespace-normalization.yaml` and `cp-log-output-compression.yaml`. These ship with TokenPak.
 
-### Read a Recipe
+### Write a Recipe
 
-Open `tokenpak/recipes_oss/markdown.yaml`. The structure looks like this:
-
-```yaml
-name: markdown
-version: "1.0"
-description: Compress markdown documents by removing redundant whitespace and collapsing list items
-targets:
- - type: knowledge
- - type: docs
-directives:
- - strip_trailing_whitespace: true
- - collapse_blank_lines: max=1
- - remove_html_comments: true
- - abbreviate_code_blocks:
- max_lines: 30
- placeholder: "# ... {n} lines omitted ..."
-```
-
-Each directive maps to a compressor in `tokenpak/agent/compression/`. The `targets` field tells the pipeline which block types this recipe applies to.
-
-### Modify the Recipe
-
-Say you want to keep more code lines visible. Change `max_lines: 30` to `max_lines: 50`:
+A recipe has a name, a category, a description, a pattern (which files it is for) and an action (what it changes). Save this as `my-recipe.yaml`:
 
 ```yaml
- - abbreviate_code_blocks:
- max_lines: 50
- placeholder: "# ... {n} lines omitted ..."
+name: no-horizontal-rules
+category: general
+description: Remove the horizontal rules from Markdown.
+pattern:
+  match: extension
+  extensions: [.md]
+action:
+  operations:
+    - type: regex_replace
+      pattern: '\n-{3,}\n'
+      replacement: "\n"
 ```
 
-Save the file.
-
-### Test the Change
+### Test It
 
 ```bash
-tokenpak compress docs/onboarding.md
+tokenpak recipe test my-recipe.yaml --input-file docs/onboarding.md
 ```
 
-This does a dry-run — it shows you the before/after token count and the compressed output without sending anything to your LLM. Use it to verify your recipe change has the effect you expect.
-
-```bash
-tokenpak compress docs/onboarding.md --verbose
-```
-
-The `--verbose` flag shows which directives fired and how many tokens each removed.
+This works offline. It shows the result of the recipe and sends nothing to your LLM. (`tokenpak compress` uses no recipes.)
 
 ### Create a Custom Recipe
 
-You can create new recipes in `tokenpak/recipes_oss/` or in `~/.tokenpak/recipes/` (user-local, not overwritten on upgrade).
+You can create new recipes in `tokenpak/recipes_oss/` or in the folder `recipes` of your TokenPak home (`~/.tpk`, or the older `~/.tokenpak`). An upgrade does not change that folder.
 
 See [Recipe Development](guides/recipes.md) for the full YAML reference and [Recipe SDK](recipe-sdk.md) for building recipes programmatically.
 
 ### Day 7 Checklist
 
 - [ ] You've read at least one built-in recipe YAML
-- [ ] You've modified a directive and tested it with `tokenpak compress`
-- [ ] `tokenpak compress` shows a before/after token count
+- [ ] You've written a recipe and tested it with `tokenpak recipe test`
 
 ---
 
@@ -293,23 +270,7 @@ sudo systemctl status tokenpak
 
 ### Option B: Docker
 
-```bash
-docker pull tokenpak/tokenpak:latest
-docker run -d \
- --name tokenpak \
- --restart unless-stopped \
- -p 8766:8766 \
- -v ~/.tokenpak:/root/.tokenpak \
- tokenpak/tokenpak:latest
-```
-
-Or use Docker Compose:
-
-```bash
-cp config/tokenpak.config.json.example config/tokenpak.config.json
-# Edit config/tokenpak.config.json with your settings
-docker compose up -d
-```
+There is no ready image of TokenPak in a public registry. Build it from the source code. [Deployment](DEPLOYMENT.md) and the [Docker guide](DOCKER.md) have the steps.
 
 ### Monitoring
 

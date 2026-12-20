@@ -16,4 +16,4 @@ Built around TokenPak's **TIP Control Plane** for coding agents rather than lega
 
 - Self-contained `tokenpak/dashboard/index.html` with zero external CDN or third-party script requests.
 - Non-blocking per-panel fetches with independent timeouts so one slow endpoint never blanks the dashboard.
-- Auto-refreshes every 5 seconds while visible and pauses when the tab is backgrounded.
+- While visible, refreshes the totals and the newest requests every 10 seconds and the other panels every 30 seconds. It pauses when the tab is backgrounded.

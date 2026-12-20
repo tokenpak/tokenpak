@@ -51,6 +51,7 @@ from typing import Any, TextIO
 
 from tokenpak._python_spawn import python_module_command
 from tokenpak._python_spawn import python_spawn_prefix as python_spawn_prefix  # a public name
+from tokenpak.core.runtime import _launch_lease
 
 from .._formatting.colors import Color
 from . import _proxy_endpoint as _endpoint
@@ -388,6 +389,7 @@ def main(args: list[str] | None = None) -> int:
     config.journal_dir.mkdir(parents=True, exist_ok=True)
     config.run_dir.mkdir(parents=True, exist_ok=True)
     launch_dir = Path(tempfile.mkdtemp(prefix="launch-", dir=config.run_dir))
+    _launch_lease.hold(launch_dir)
 
     mcp_config_path = _write_mcp_config(config, run_dir=launch_dir)
     settings_path = _write_settings(config, run_dir=launch_dir, status_line=show_display)
