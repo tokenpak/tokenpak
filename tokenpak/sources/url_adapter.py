@@ -7,16 +7,17 @@ Respects robots.txt before fetching. No third-party deps (stdlib only).
 from __future__ import annotations
 
 import html
-import ipaddress
 import re
-import socket
+import urllib.error
 import urllib.parse
 import urllib.request
 import urllib.robotparser
-from http.client import HTTPMessage
-from types import TracebackType
-from typing import IO, Protocol, cast
 
+from ._checked_http import _BlockedURLError as _BlockedURLError
+from ._checked_http import _is_blocked_address as _is_blocked_address
+from ._checked_http import _SafeRedirectHandler as _SafeRedirectHandler
+from ._checked_http import _urlopen_checked as _urlopen_checked
+from ._checked_http import _validate_url_safe as _validate_url_safe
 from .base_source import Provenance, SourceAdapter, SourceFetchError
 
 # Timeout for HTTP requests (seconds)
@@ -31,24 +32,7 @@ _STRIP_TAGS_WITH_CONTENT = re.compile(
 _STRIP_TAGS = re.compile(r"<[^>]+>")
 # Collapse whitespace
 _COLLAPSE_WS = re.compile(r"\s{2,}")
-_METADATA_IPS = {ipaddress.ip_address("169.254.169.254")}
-
-
-class _URLResponse(Protocol):
-    headers: HTTPMessage
-
-    def read(self) -> bytes: ...
-
-    def getcode(self) -> int: ...
-
-    def __enter__(self) -> _URLResponse: ...
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None: ...
+_USER_AGENT = "TokenPak/1.0"
 
 
 def _strip_html(raw_html: str) -> str:
@@ -75,81 +59,27 @@ def _extract_title(raw_html: str) -> str:
 def _check_robots(url: str) -> bool:
     """
     Return True if the URL is allowed by robots.txt.
-    Returns True on error (fail-open — don't block fetch on robots.txt issues).
+
+    A robots.txt that is not there or cannot be read allows the URL, as before.
+    One that leads to an address that is not public refuses it.
     """
-    try:
-        parsed = urllib.parse.urlparse(url)
-        robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
-        rp = urllib.robotparser.RobotFileParser()
-        rp.set_url(robots_url)
-        rp.read()
-        return rp.can_fetch("TokenPak/1.0", url)
-    except Exception:
-        return True  # Fail-open
-
-
-def _is_blocked_address(address: str) -> bool:
-    """Return True for local/private addresses that must never be fetched."""
-    try:
-        ip = ipaddress.ip_address(address)
-    except ValueError:
-        return False
-    return (
-        ip in _METADATA_IPS
-        or ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
-
-
-def _validate_url_safe(url: str) -> None:
-    """Fail closed for schemes and address ranges that can SSRF local services."""
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in {"http", "https"}:
-        raise SourceFetchError(f"Unsupported URL scheme: {parsed.scheme or '<missing>'}")
-    if not parsed.hostname:
-        raise SourceFetchError("URL host is required")
+    robots = urllib.robotparser.RobotFileParser()
+    request = urllib.request.Request(
+        f"{parsed.scheme}://{parsed.netloc}/robots.txt", headers={"User-Agent": _USER_AGENT}
+    )
     try:
-        port = parsed.port
-    except ValueError as exc:
-        raise SourceFetchError("Invalid URL port") from exc
-
-    host = parsed.hostname
-    if host.lower() == "localhost" or _is_blocked_address(host):
-        raise SourceFetchError(f"Blocked local or private URL host: {host}")
-
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
-        return
-    for info in infos:
-        resolved = str(info[4][0])
-        if _is_blocked_address(resolved):
-            raise SourceFetchError(f"Blocked local or private URL host: {host}")
-
-
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Validate redirect targets before urllib follows them."""
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: IO[bytes],
-        code: int,
-        msg: str,
-        headers: HTTPMessage,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        _validate_url_safe(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def _urlopen_checked(req: urllib.request.Request, timeout: int) -> _URLResponse:
-    opener = urllib.request.build_opener(_SafeRedirectHandler)
-    return cast(_URLResponse, opener.open(req, timeout=timeout))
+        with _urlopen_checked(request, timeout=_HTTP_TIMEOUT) as answer:
+            lines = answer.read().decode("utf-8-sig", errors="replace").splitlines()
+        robots.parse(lines)  # A strange rule, such as `Disallow: //[`, is a ValueError.
+        return robots.can_fetch(_USER_AGENT, url)
+    except _BlockedURLError:
+        raise
+    except urllib.error.HTTPError as exc:
+        # The same as RobotFileParser.read(): also a broken server (5xx) refuses.
+        return 400 <= exc.code < 500 and exc.code not in (401, 403)
+    except Exception:
+        return True
 
 
 class URLAdapter(SourceAdapter):
@@ -192,7 +122,7 @@ class URLAdapter(SourceAdapter):
             encoding = content_type.split("charset=")[-1].split(";")[0].strip()
         try:
             raw_text = raw_bytes.decode(encoding, errors="replace")
-        except (LookupError, UnicodeDecodeError):
+        except (LookupError, ValueError):
             raw_text = raw_bytes.decode("utf-8", errors="replace")
 
         # Convert HTML → text
