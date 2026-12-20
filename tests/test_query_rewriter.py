@@ -28,6 +28,11 @@ def rewriter() -> QueryRewriter:
     return QueryRewriter()
 
 
+def test_different_short_sentences_stay(rewriter):
+    """A sentence with less than four characters has no 4-grams to compare."""
+    assert rewriter.rewrite("Go. No. Go. Run the tests.").rewritten == "Go. No. Run the tests."
+
+
 # ---------------------------------------------------------------------------
 # 1. Greeting / opener stripping
 # ---------------------------------------------------------------------------

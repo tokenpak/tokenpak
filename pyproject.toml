@@ -275,6 +275,7 @@ tokenpak = [
     "orchestration/dispatch/registry/routes/*.yaml",
     "orchestration/dispatch/registry/overlays/*.yaml",
     "orchestration/dispatch/schemas/*.json",
+    "prove/scenarios/*",
     "companion/GUIDE.md",
     "companion/hooks/*.sh",
     "companion/statusline/*.sh",
