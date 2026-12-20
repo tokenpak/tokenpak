@@ -447,7 +447,7 @@ def test_ensure_hooks_feature_enabled_uses_current_flag(monkeypatch):
     monkeypatch.setattr(codex_hooks, "_suppress_unstable_warning", lambda: None)
 
     assert codex_hooks.ensure_hooks_feature_enabled() is True
-    assert captured_cmd[:4] == ["codex", "features", "enable", "hooks"]
+    assert captured_cmd == [codex_hooks._resolve_codex_cli(), "features", "enable", "hooks"]
     assert "codex_hooks" not in captured_cmd
 
 

@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 
 from .. import _style
+from . import _files
 
 _AGENTS_CONTENT = """\
 # TokenPak Companion
@@ -99,12 +100,12 @@ def _install_agents_md(target: str = "global", *, codex_home: Path | None = None
     new_content = generate_agents_md().rstrip() + "\n"
 
     if agents_path.exists():
-        existing = agents_path.read_text()
+        existing = _files.read_text(agents_path)
         merged = _merge_agents(existing, new_content)
     else:
         merged = new_content
 
-    agents_path.write_text(merged)
+    _files.write_text(agents_path, merged)
     return agents_path
 
 

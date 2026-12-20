@@ -19,7 +19,9 @@ from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Callable as _Callable
 from typing import cast as _cast
 
-from .hooks import TOKENPAK_HOOK_MARKER
+from . import _files
+from . import hooks as _hooks
+from .hooks import TOKENPAK_HOOK_MARKER as TOKENPAK_HOOK_MARKER
 from .mcp_config import SERVER_NAME
 from .mcp_config import _unregister as mcp_unregister
 from .rates_snapshot import default_snapshot_path
@@ -45,7 +47,7 @@ def _remove_mcp(codex_home: Path | None = None) -> bool:
 
 
 def clean_hooks_json(path: Path | None = None) -> "tuple[bool, str]":
-    """Strip tokenpak entries from hooks.json, preserving anything else.
+    """Strip tokenpak entries from hooks.json. All other hooks stay at their place.
 
     Returns (changed, detail).
     """
@@ -53,8 +55,9 @@ def clean_hooks_json(path: Path | None = None) -> "tuple[bool, str]":
     if not path.exists():
         return False, "hooks.json absent"
     try:
-        loaded: object = json.loads(path.read_text())
-    except json.JSONDecodeError as exc:
+        text = _hooks._decode(_files.read_bytes(path))
+        loaded: object = json.loads(text.removeprefix("\ufeff"))
+    except ValueError as exc:
         return False, f"invalid JSON, leaving alone: {exc}"
     if not isinstance(loaded, dict):
         return False, "hooks.json root is not an object"
@@ -64,41 +67,15 @@ def clean_hooks_json(path: Path | None = None) -> "tuple[bool, str]":
     if not isinstance(hooks, dict):
         return False, "no dict-shaped hooks to clean"
 
-    cleaned: dict[str, list[dict[str, object]]] = {}
-    changed = False
-    typed_hooks = _cast(dict[str, object], hooks)
-    for event, groups in typed_hooks.items():
-        if not isinstance(groups, list):
-            continue
-        kept_groups: list[dict[str, object]] = []
-        for group in groups:
-            if not isinstance(group, dict):
-                continue
-            typed_group = _cast(dict[str, object], group)
-            commands = typed_group.get("hooks", [])
-            if not isinstance(commands, list):
-                continue
-            non_tokenpak: list[dict[str, object]] = []
-            for command_entry in commands:
-                if not isinstance(command_entry, dict):
-                    continue
-                typed_entry = _cast(dict[str, object], command_entry)
-                command = typed_entry.get("command")
-                if not isinstance(command, str) or TOKENPAK_HOOK_MARKER not in command:
-                    non_tokenpak.append(typed_entry)
-            if len(non_tokenpak) != len(commands):
-                changed = True
-            if non_tokenpak:
-                kept_groups.append({**typed_group, "hooks": non_tokenpak})
-        if kept_groups:
-            cleaned[event] = kept_groups
-
+    changed = any(True for _ in _hooks._own_commands(data))
+    merged = _hooks._merge_hooks(data, {"hooks": {}})
+    cleaned = merged["hooks"]
     if not cleaned:
         path.unlink()
         return True, f"deleted {path} (no other hooks remained)"
 
     if changed:
-        path.write_text(json.dumps({"hooks": cleaned}, indent=2) + "\n")
+        _files.write_text(path, json.dumps(merged, indent=2) + "\n", keep_mark=False)
         return True, f"stripped tokenpak entries from {path}"
     return False, "no tokenpak entries to remove"
 
@@ -114,7 +91,7 @@ def clean_agents_md(path: Path | None = None) -> "tuple[bool, str]":
         return False, "AGENTS.md absent"
 
     marker = "# TokenPak Companion"
-    existing = path.read_text()
+    existing = _files.read_text(path)
     if marker not in existing:
         return False, "no TokenPak section to remove"
 
@@ -138,7 +115,7 @@ def clean_agents_md(path: Path | None = None) -> "tuple[bool, str]":
         path.unlink()
         return True, f"deleted {path} (only tokenpak section inside)"
 
-    path.write_text(remaining + "\n")
+    _files.write_text(path, remaining + "\n")
     return True, f"removed tokenpak section from {path}"
 
 
