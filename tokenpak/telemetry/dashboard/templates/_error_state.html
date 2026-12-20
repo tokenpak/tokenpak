@@ -1,6 +1,6 @@
 {# Error state component #}
 
-{% macro error_state(title="Something went wrong", message="", retry_action="", tech_details="") %}
+{% macro error_state(title="Something went wrong", message="", retry=False, tech_details="") %}
 <div class="error-state" role="alert">
   <div class="error-icon">⚠</div>
   <div class="error-title">{{ title }}</div>
@@ -8,8 +8,8 @@
   <div class="error-message">{{ message }}</div>
   {% endif %}
   <div class="error-actions">
-    {% if retry_action %}
-    <button class="btn btn-primary" onclick="{{ retry_action }}">Try Again</button>
+    {% if retry %}
+    <button class="btn btn-primary" data-click="reload">Try Again</button>
     {% endif %}
     <a href="/dashboard" class="btn btn-secondary">Return to Dashboard</a>
   </div>

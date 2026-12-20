@@ -203,9 +203,9 @@
     empty.style.display = 'flex';
     empty.innerHTML = `
       <div class="empty-icon">📊</div>
-      <div class="empty-title">${opts.title || 'Insufficient data'}</div>
-      <div class="empty-desc">${opts.desc || 'Not enough data points for this time range.'}</div>
-      ${opts.action ? `<a class="empty-action" href="${opts.action.href}">${opts.action.label}</a>` : ''}`;
+      <div class="empty-title">${escHtml(opts.title || 'Insufficient data')}</div>
+      <div class="empty-desc">${escHtml(opts.desc || 'Not enough data points for this time range.')}</div>
+      ${opts.action ? `<a class="empty-action" href="${escHtml(opts.action.href)}">${escHtml(opts.action.label)}</a>` : ''}`;
   }
 
   function hideInsufficientData(containerId) {

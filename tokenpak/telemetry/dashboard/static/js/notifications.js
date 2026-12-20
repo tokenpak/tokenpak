@@ -36,7 +36,7 @@
     list.innerHTML = notifications.map(function (n) {
       var icon = TYPE_ICON[n.type] || 'ℹ️';
       var readStyle = n.read ? 'opacity:.55;' : 'background:#f0f7ff;';
-      return '<div class="tp-notif-item" data-id="' + n.id + '" role="menuitem" tabindex="0"' +
+      return '<div class="tp-notif-item" data-id="' + escHtml(n.id) + '" role="menuitem" tabindex="0"' +
         ' style="' + readStyle + 'padding:10px 14px;cursor:pointer;border-bottom:1px solid #f0f0f0">' +
         '<div style="display:flex;gap:8px;align-items:flex-start">' +
         '<span style="font-size:1.1em;flex-shrink:0">' + icon + '</span>' +
@@ -59,7 +59,7 @@
   }
 
   function escHtml(s) {
-    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
 
   function updateBadge(unread) {
@@ -88,7 +88,7 @@
   }
 
   function markRead(id) {
-    fetch(API_BASE + '/' + id + '/read', { method: 'POST' })
+    fetch(API_BASE + '/' + encodeURIComponent(id) + '/read', { method: 'POST' })
       .then(function () { return fetchNotifications(); })
       .catch(function () {});
   }

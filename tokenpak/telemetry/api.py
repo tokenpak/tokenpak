@@ -185,6 +185,9 @@ def create_app():
         raise ImportError("FastAPI required")
     from fastapi import FastAPI
 
+    from tokenpak.core._local_http_guard import _LocalHttpGuard
+
     app = FastAPI(title="TokenPak Telemetry API", version="0.1.0")
+    app.add_middleware(_LocalHttpGuard)
     app.include_router(router, prefix="/api/v1/telemetry")
     return app

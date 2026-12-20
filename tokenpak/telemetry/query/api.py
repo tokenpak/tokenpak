@@ -41,6 +41,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 
+from tokenpak.core._local_http_guard import _file_name_part, _LocalHttpGuard
 from tokenpak.vault import _entries
 
 logger = logging.getLogger(__name__)
@@ -513,7 +514,7 @@ def query_export(body: ExportRequest) -> StreamingResponse:
     for entry in entries:
         writer.writerow({k: entry.get(k, "") for k in fieldnames})
     output.seek(0)
-    filename = f"tokenpak-export-{body.start_date}-to-{body.end_date}.csv"
+    filename = _file_name_part(f"tokenpak-export-{body.start_date}-to-{body.end_date}") + ".csv"
     return StreamingResponse(
         iter([output.getvalue()]),
         media_type="text/csv",
@@ -535,6 +536,7 @@ def create_query_app(prefix: str = "") -> Any:
         version="5.0.0",
         description="Phase 5B: Agent usage data query and analysis",
     )
+    app.add_middleware(_LocalHttpGuard)
     app.include_router(router, prefix=prefix)
 
     @app.get("/health")
