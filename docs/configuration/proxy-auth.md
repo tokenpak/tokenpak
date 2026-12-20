@@ -37,7 +37,7 @@ proxy holds no token state on disk.
 
 ## Decision tree
 
-| Client IP        | `TOKENPAK_PROXY_AUTH_TOKEN` | `Authorization: Bearer …` | Result |
+| Client IP        | `TOKENPAK_PROXY_AUTH_TOKEN` | Token in one of its two headers | Result |
 |------------------|-----------------------------|---------------------------|--------|
 | `127.0.0.1`/`::1` | (any)                      | (any)                     | allow  |
 | non-localhost     | unset                      | (any)                     | 403 forbidden |
@@ -76,15 +76,31 @@ curl https://your-proxy-host:8766/v1/messages \
   -d '{"model":"claude-sonnet-4-6","max_tokens":1024,"messages":[…]}'
 ```
 
+If the provider needs ``Authorization`` for its own key, as OpenAI does, send the proxy
+token in ``X-TokenPak-Auth`` (without the word ``Bearer``). ``Authorization`` then goes
+to the provider as it is. One correct header is enough. ``wrap_openai`` and
+``wrap_anthropic`` of the Python SDK send this header for their argument ``auth_token``.
+
+```sh
+curl https://your-proxy-host:8766/v1/chat/completions \
+  -H "X-TokenPak-Auth: $TOKENPAK_PROXY_AUTH_TOKEN" \
+  -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{"model":"gpt-5.5","messages":[…]}'
+```
+
 ## Security guarantees
 
+- **``X-TokenPak-Auth`` stays here** — no header that starts with ``X-TokenPak-`` goes to
+  a provider, and TokenPak stores no such token: not with a request that the guard
+  holds and not in the record of a failed request.
 - **I5 header-allowlist** — the ``Authorization`` header carrying the proxy
   auth token is stripped before the request is forwarded upstream. The
   upstream provider only ever sees its own credential
   (``x-api-key``/server-injected). This is asserted in
   ``tests/proxy/test_proxy_auth.py::test_path4_…`` against an in-process
   mock upstream.
-- **Telemetry identity** — on a successful Bearer match, the request emits
+- **Telemetry identity** — on a correct token, the request emits
   ``user_id`` = SHA-256 hex of the token into:
     1. the SQLite ``requests`` table (``~/.tokenpak/monitor.db``) via
        ``Monitor.log`` — this is the canonical telemetry-row identity that
