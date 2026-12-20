@@ -305,14 +305,14 @@ def _setup_openclaw_if_present(proxy_url: str) -> None:
             continue
         added = cfg.get("providers_added", [])
         updated = cfg.get("providers_updated", [])
-        claude_code = cfg.get("claude_code_backend", False)
+        removed = cfg.get("providers_removed", [])
         bits = []
         if added:
             bits.append(f"+{len(added)} ({', '.join(added)})")
         if updated:
             bits.append(f"~{len(updated)} ({', '.join(updated)})")
-        if claude_code:
-            bits.append("claude-code backend")
+        if removed:
+            bits.append(f"-{len(removed)} ({', '.join(removed)}: choose another model)")
         summary = "; ".join(bits) or "up to date"
         print(f"  {path}: {summary}")
 

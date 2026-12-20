@@ -435,29 +435,6 @@ def test_actual_forwarding_commits_workload_prices_and_eligible_money(
     assert status == "settled" and actual == cost
 
 
-def test_alternate_backend_is_covered_before_delegation(domain, monkeypatch):
-    called = []
-
-    def alternate(handler, body):
-        called.append(body)
-        handler.send_response(200)
-        handler.send_header("Content-Length", "0")
-        handler.end_headers()
-
-    monkeypatch.setattr(server_module._ProxyHandler, "_handle_claude_code_backend", alternate)
-    # The backend is off by default (TPK-003); it runs only when opted in
-    # and the request carries the proxy auth token.
-    monkeypatch.setenv("TOKENPAK_CLAUDE_CODE_BACKEND", "1")
-    monkeypatch.setenv("TOKENPAK_PROXY_AUTH_TOKEN", "backend-test-token")
-    headers = {
-        "X-TokenPak-Backend": "claude-code",
-        "Authorization": "Bearer backend-test-token",
-    }
-    assert _send(domain, headers=headers)[0] == 200
-    assert called and not domain[3]
-    assert "forward_usage_unresolved" in _settled_snapshot(domain)[1]["reason_codes"]
-
-
 def test_retries_cannot_be_mistaken_for_one_fully_measured_send(domain, monkeypatch):
     monkeypatch.setenv("TOKENPAK_UPSTREAM_RETRIES", "2")
     monkeypatch.setenv("TOKENPAK_UPSTREAM_RETRY_BASE_WAIT", "0")
