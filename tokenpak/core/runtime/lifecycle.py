@@ -46,6 +46,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
+from urllib.parse import urlsplit
 
 #: The proxy's PID file, relative to the TokenPak home.
 PID_FILENAME = "proxy.pid"
@@ -222,10 +223,8 @@ def snapshot(port: Optional[int] = None, *, probe: bool = True) -> LifecycleSnap
 
 def _client_routed(port: int) -> bool:
     """Best-effort check that a supported client points at our proxy."""
-    # `integrate` and `install` spell the loopback address differently.
-    bases = (f"http://localhost:{port}", f"http://127.0.0.1:{port}")
     for env_var in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "ANTHROPIC_API_URL"):
-        if str(os.environ.get(env_var, "")).rstrip("/").endswith(f":{port}"):
+        if _names_port(os.environ.get(env_var, ""), port):
             return True
     try:
         settings = Path.home() / ".claude" / "settings.json"
@@ -233,12 +232,25 @@ def _client_routed(port: int) -> bool:
             data = json.loads(settings.read_text())
             env = data.get("env") if isinstance(data, dict) else None
             if isinstance(env, dict):
-                for value in env.values():
-                    if isinstance(value, str) and any(base in value for base in bases):
-                        return True
+                # `integrate` and `install` spell the loopback address differently.
+                hosts = ("localhost", "127.0.0.1")
+                return any(_names_port(value, port, hosts) for value in env.values())
     except Exception:
         pass
     return False
+
+
+def _names_port(value: object, port: int, hosts: tuple[str, ...] = ()) -> bool:
+    """Whether *value* is an HTTP address with this port, on one of *hosts* if given."""
+    if not isinstance(value, str):
+        return False
+    try:
+        address = urlsplit(value.strip())
+        found = address.port
+    except ValueError:
+        return False
+    named = address.scheme in ("http", "https") and found == port
+    return named and (not hosts or address.hostname in hosts)
 
 
 def write_pid(pid: int) -> Path:

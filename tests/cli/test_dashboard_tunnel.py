@@ -65,6 +65,7 @@ def test_ssh_command_construction(tmp_path: Path):
         "ExitOnForwardFailure=yes",
         "-L",
         "8766:127.0.0.1:8766",
+        "--",
         "user@dashboard.example.internal",
     ]
 

@@ -3753,7 +3753,7 @@ def test_doctor_writes_every_line_on_a_strict_utf8_stream(tmp_path, byte_names):
     assert config.read_text(encoding="utf-8") == generate_default_yaml()
 
     output = _strict_doctor(home, tmp_path, "--verbose", TOKENPAK_PORT="1\udcff")
-    assert "→ TOKENPAK_PORT=1\\xff (non-default; expected 8766)" in output
+    assert "→ TOKENPAK_PORT=1\\xff is not a port from 1 to 65535" in output
 
     url = "http://127.0.0.1:1/\udcff"
     output = _strict_doctor(home, tmp_path, "--claude-code", "--verbose", ANTHROPIC_BASE_URL=url)
@@ -3769,8 +3769,8 @@ def test_doctor_writes_every_line_on_a_strict_utf8_stream(tmp_path, byte_names):
     [
         (None, 8766, None),
         ("", 8766, None),
-        ("8767", 8767, "8767"),
-        (" 8766 ", 8766, " 8766 "),
+        ("8767", 8767, None),
+        (" 8766 ", 8766, None),
         ("abc", 8766, "abc"),
         ("1.5", 8766, "1.5"),
         ("-1", 8766, "-1"),
@@ -3785,7 +3785,7 @@ def test_doctor_reads_every_proxy_port_setting(
 ):
     # A TOKENPAK_PORT that is not a port stops neither Doctor nor its proxy
     # probe: the probe uses 8766, as the migration idle check does, and the env
-    # check reports the setting.
+    # check reports the setting. A correct port is no conflict.
     from tokenpak.cli.commands import doctor
 
     if value is None:
@@ -3818,4 +3818,4 @@ def test_doctor_reads_every_proxy_port_setting(
     if shown is None:
         assert "TOKENPAK_PORT=" not in env_text
     else:
-        assert f"TOKENPAK_PORT={shown} (non-default" in env_text
+        assert f"TOKENPAK_PORT={shown} is not a port" in env_text
