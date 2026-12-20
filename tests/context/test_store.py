@@ -3,7 +3,13 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -69,13 +75,486 @@ def test_context_store_detects_corrupted_bytes(tmp_path: Path) -> None:
     db_path = tmp_path / "ctx.db"
     store = ContextStore(db_path)
     entry = store.put(b"original-bytes", writer="w1", recipients=["r1"], ttl_s=600, now=100.0)
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute(
-            "UPDATE ctx_objects SET body=? WHERE sha256=?", (b"tampered-bytes", entry.sha256)
-        )
+    sql(store, "UPDATE ctx_objects SET body=? WHERE sha256=?", b"tampered-bytes", entry.sha256)
     with pytest.raises(HandoffCodecError) as exc:
         store.resolve_chunk(entry.sha256, recipient="r1", now=105.0)
     assert exc.value.code == "hash_mismatch"
+
+
+NOW = 1_900_000_000.0
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> ContextStore:
+    return ContextStore(tmp_path / "ctx.db")
+
+
+def sql(store: ContextStore, text: str, *values) -> list:
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        return conn.execute(text, values).fetchall()
+
+
+def code(call, *args, **options) -> str:
+    with pytest.raises(HandoffCodecError) as error:
+        call(*args, **options)
+    return error.value.code
+
+
+def readers(store: ContextStore, digest: str, now: float, *names: str) -> list[str]:
+    """Who of *names* can read the object. The manifest and the bytes always agree."""
+    found = []
+    for name in names:
+        listed = bool(store.manifest([digest], recipient=name, now=now))
+        try:
+            store.resolve_chunk(digest, recipient=name, now=now)
+        except HandoffCodecError as error:
+            assert error.code == "not_resolvable" and not listed
+        else:
+            assert listed
+            found.append(name)
+    return found
+
+
+def test_each_writer_has_a_grant_of_its_own(store: ContextStore) -> None:
+    a = store.put(
+        b"body", writer="A", recipients=["ra"], kind="ka", summary="A", ttl_s=100, now=NOW
+    )
+    b = store.put(
+        b"body", writer="B", recipients=["rb"], kind="kb", summary="B", ttl_s=900, now=NOW
+    )
+    c = store.put(b"body", writer="C", recipients=["*"], kind="kc", summary="C", ttl_s=10, now=NOW)
+    assert a.sha256 == b.sha256 == c.sha256
+    digest = a.sha256
+    for name, want in (("ra", a), ("rb", b), ("other", c)):
+        assert store.manifest([digest], recipient=name, now=NOW + 1) == [want]
+    assert readers(store, digest, NOW + 9, "ra", "rb", "x") == ["ra", "rb", "x"]
+    assert readers(store, digest, NOW + 10, "ra", "rb", "x") == ["ra", "rb"]
+    assert readers(store, digest, NOW + 100, "ra", "rb", "x") == ["rb"]
+    store.revoke(digest, writer="B", now=NOW + 20)
+    assert readers(store, digest, NOW + 21, "ra", "rb", "x") == ["ra"]
+    # A second grant of B does not bring back its old recipients.
+    store.put(b"body", writer="B", recipients=["new"], ttl_s=50, now=NOW + 22)
+    assert readers(store, digest, NOW + 23, "ra", "rb", "new") == ["ra", "new"]
+    assert code(store.revoke, digest, writer="D", now=NOW + 24) == "revoke_not_writer"
+    for writer in "ABC":
+        store.revoke(digest, writer=writer, now=NOW + 25)
+    assert readers(store, digest, NOW + 26, "ra", "rb", "new", "x") == []
+    assert store.verify_audit_chain()
+
+
+def test_a_writer_adds_to_its_own_grant(store: ContextStore) -> None:
+    store.put(b"body", writer="A", recipients=["r1"], kind="log", summary="old", ttl_s=100, now=NOW)
+    again = store.put(b"body", writer="A", recipients=["r2"], kind="test", ttl_s=5, now=NOW + 50)
+    assert readers(store, again.sha256, NOW + 99, "r1", "r2") == ["r1", "r2"]
+    assert readers(store, again.sha256, NOW + 100, "r1", "r2") == []
+    assert store.manifest([again.sha256], recipient="r1", now=NOW + 60) == [again]
+    # After the end, the old recipients do not come back.
+    store.put(b"body", writer="A", recipients=["r3"], ttl_s=100, now=NOW + 200)
+    assert readers(store, again.sha256, NOW + 201, "r1", "r2", "r3") == ["r3"]
+
+
+def test_the_bytes_go_with_the_last_grant(tmp_path: Path) -> None:
+    store = ContextStore(tmp_path / "ctx.db")
+    secret = b"SECRET-" * 9000
+    now = time.time()
+
+    def kept() -> bool:
+        return any(b"SECRET-SECRET" in file.read_bytes() for file in tmp_path.iterdir())
+
+    digest = store.put(secret, writer="A", recipients=["r"], now=now).sha256
+    store.put(secret, writer="B", recipients=["r"], now=now)
+    store.revoke(digest, writer="A")
+    assert kept() and store.resolve_chunk(digest, recipient="r", max_bytes=10**6) == secret
+    store.revoke(digest, writer="B")
+    assert not kept()
+    assert code(store.resolve_chunk, digest, recipient="r") == "not_resolvable"
+    store.revoke(digest, writer="B")  # Again, without an error.
+
+    # A new grant brings them back. The next change after its end removes them.
+    store.put(secret, writer="C", recipients=["r"], ttl_s=0.2)
+    assert kept()
+    time.sleep(0.25)
+    store.put(b"other", writer="D", recipients=["r"])
+    assert not kept()
+    assert sql(store, "SELECT COUNT(*), SUM(LENGTH(body)) FROM ctx_objects") == [(2, 5)]
+
+
+def test_a_new_grant_repairs_damaged_bytes(store: ContextStore) -> None:
+    digest = store.put(b"body", writer="A", recipients=["r"]).sha256
+    for change in ("body=x'00'", "body='body'", "bytes_len=7"):
+        sql(store, f"UPDATE ctx_objects SET {change}")
+        store.put(b"body", writer="B", recipients=["x"])
+        assert store.resolve_chunk(digest, recipient="r") == b"body", change
+
+
+def test_a_question_about_a_later_time_removes_nothing(store: ContextStore) -> None:
+    digest = store.put(b"body", writer="A", recipients=["r"], ttl_s=60).sha256
+    store.put(b"body", writer="B", recipients=["r"], ttl_s=60)
+    later = time.time() + 3600
+    assert code(store.resolve_chunk, digest, recipient="r", now=later) == "not_resolvable"
+    store.revoke(digest, writer="B", now=later)
+    assert store.resolve_chunk(digest, recipient="r") == b"body"
+
+
+def test_a_refusal_is_in_the_audit(store: ContextStore) -> None:
+    digest = store.put(b"body", writer="A", recipients=["r"], ttl_s=100, now=NOW).sha256
+    missing = "0" * 64
+    for _ in range(3):
+        assert code(store.resolve_chunk, missing, recipient="r", now=NOW) == "not_resolvable"
+        assert code(store.resolve_chunk, digest, recipient="x", now=NOW) == "not_resolvable"
+        assert code(store.resolve_chunk, digest, recipient="r", max_bytes=3, now=NOW) == (
+            "exceeds_max_bytes"
+        )
+        assert code(store.revoke, digest, writer="x", now=NOW) == "revoke_not_writer"
+        assert code(store.revoke, missing, writer="x", now=NOW) == "not_resolvable"
+    sql(store, "UPDATE ctx_objects SET body=x'00'")
+    assert code(store.resolve_chunk, digest, recipient="r", now=NOW) == "hash_mismatch"
+    assert code(store.resolve_chunk, digest, recipient="x", now=NOW + 3600) == "not_resolvable"
+    assert sql(store, "SELECT action, actor, sha256, outcome FROM ctx_audit ORDER BY seq") == [
+        ("put", "A", digest, "ok"),
+        ("resolve", "r", missing, "not_resolvable"),
+        ("resolve", "x", digest, "not_resolvable"),
+        ("resolve", "r", digest, "exceeds_max_bytes"),
+        ("revoke", "x", digest, "revoke_not_writer"),
+        ("revoke", "x", missing, "not_resolvable"),
+        ("resolve", "r", digest, "hash_mismatch"),
+        ("resolve", "x", digest, "not_resolvable"),
+    ]
+    assert store.verify_audit_chain()
+    for change in ("outcome='ok'", "at='x'", "at=9e999", "prev_sha256=''"):
+        sql(store, "CREATE TABLE IF NOT EXISTS keep AS SELECT * FROM ctx_audit")
+        sql(store, f"UPDATE ctx_audit SET {change} WHERE seq=3")
+        assert not store.verify_audit_chain(), change
+        sql(store, "DELETE FROM ctx_audit")
+        sql(store, "INSERT INTO ctx_audit SELECT * FROM keep")
+        assert store.verify_audit_chain()
+
+
+ODD_NUMBERS = [True, False, None, "5", float("nan"), float("inf"), -float("inf"), -1, 10**400]
+ODD_NUMBERS += [-(10**400), Decimal(5), [], 1j]
+
+
+@pytest.mark.parametrize("value", ODD_NUMBERS, ids=lambda value: str(value)[:9])
+def test_odd_numbers_are_refused(store: ContextStore, value) -> None:
+    digest = store.put(b"", writer="A", recipients=["*"]).sha256
+    put = {"writer": "A", "recipients": ["r"]}
+    assert code(store.put, b"new", **put, ttl_s=value) == "invalid_ttl"
+    assert code(store.put, b"new", **put, max_object_bytes=value) == "invalid_limit"
+    assert code(store.resolve_chunk, digest, recipient="r", max_bytes=value) == "invalid_limit"
+    assert code(store.resolve_range, digest, recipient="r", offset=value) == "invalid_range"
+    assert code(store.resolve_range, digest, recipient="r", length=value) == "invalid_range"
+    if value is not None:  # The present time.
+        assert code(store.put, b"new", **put, now=value) == "invalid_time"
+        assert code(store.revoke, digest, writer="A", now=value) == "invalid_time"
+        assert code(store.manifest, [digest], recipient="r", now=value) == "invalid_time"
+        assert code(store.resolve_chunk, digest, recipient="r", now=value) == "invalid_time"
+        assert code(store.resolve_range, digest, recipient="r", now=value) == "invalid_time"
+    assert sql(store, "SELECT COUNT(*) FROM ctx_objects") == [(1,)]
+    assert sql(store, "SELECT COUNT(*) FROM ctx_audit") == [(1,)]
+
+
+@pytest.mark.parametrize("ttl", [0.5, 7, Fraction(1, 2), 1e300, 10**15])
+def test_each_positive_lifetime_works(store: ContextStore, ttl) -> None:
+    digest = store.put(b"body", writer="A", recipients=["r"], ttl_s=ttl, now=NOW).sha256
+    assert readers(store, digest, NOW + 0.4, "r") == ["r"]
+    ((end,),) = sql(store, "SELECT expires_at FROM ctx_objects")
+    assert readers(store, digest, end, "r") == []
+
+
+def test_odd_names_are_refused(store: ContextStore) -> None:
+    def put(**options) -> str:
+        return code(store.put, b"x", **{"writer": "A", "recipients": ["r"], **options})
+
+    for names in ("abc", b"abc", {"a": 1}, 5, None, ["a", " "], ["a", 5], [None], ["\ud800"]):
+        assert put(recipients=names) == "invalid_recipients", names
+    for names in ([], (), set(), iter(())):
+        assert put(recipients=names) == "missing_recipients"
+    for name in ("", " ", None, 5, "\ud800", b"a"):
+        assert put(writer=name) == "invalid_writer"
+        assert code(store.manifest, [], recipient=name) == "invalid_recipient"
+        assert code(store.resolve_chunk, "0" * 64, recipient=name) == "invalid_recipient"
+    for option in ("kind", "summary"):
+        for text in ("\ud800", None, 5):
+            assert put(**{option: text}) == "invalid_text"
+    assert sql(store, "SELECT COUNT(*) FROM ctx_objects") == [(0,)]
+    digest = store.put(b"x", writer="é", recipients=(n for n in (" r ", "*", "r")), kind="").sha256
+    assert sql(store, "SELECT writer, recipients_json FROM ctx_objects") == [("é", '["*", "r"]')]
+    for odd in ("", digest.upper(), digest + "\n", "\ud800", 5, None, [], digest[:-1]):
+        assert store.manifest([odd], recipient="r") == []
+        assert code(store.resolve_chunk, odd, recipient="r") == "not_resolvable"
+        assert code(store.revoke, odd, writer="é") == "not_resolvable"
+    assert sql(store, "SELECT COUNT(*) FROM ctx_audit") == [(1,)]
+
+
+def legacy_row(store: ContextStore, body: bytes, recipients_json, **columns) -> str:
+    import hashlib
+
+    digest = hashlib.sha256(body).hexdigest()
+    row = {"writer": "A", "kind": "k", "summary": "s", "created_at": NOW, "expires_at": NOW + 100}
+    row |= {"recipients_json": recipients_json, "bytes_len": len(body), "body": body, **columns}
+    names, marks = ", ".join(row), ", ".join("?" * len(row))
+    sql(
+        store,
+        f"INSERT INTO ctx_objects (sha256, {names}) VALUES (?, {marks})",
+        digest,
+        *row.values(),
+    )
+    return digest
+
+
+def test_rows_of_an_older_version(store: ContextStore) -> None:
+    digest = legacy_row(store, b"old", '["r1", "r2"]')
+    gone = legacy_row(store, b"gone", '["r1"]', revoked_at=NOW)
+    assert readers(store, digest, NOW + 1, "r1", "r2", "x") == ["r1", "r2"]
+    assert readers(store, gone, NOW + 1, "r1") == []
+    store.put(b"old", writer="B", recipients=["rb"], ttl_s=10, now=NOW)
+    # An older version reads the columns and the names, and it refuses the others.
+    ((writer, names, end),) = sql(
+        store, "SELECT writer, recipients_json, expires_at FROM ctx_objects WHERE sha256=?", digest
+    )
+    assert (writer, end) == ("A", NOW + 100)
+    assert json.loads(names)[:2] == ["r1", "r2"] and "rb" not in json.loads(names)
+    store.put(b"gone", writer="A", recipients=["r2"], ttl_s=10, now=NOW)
+    assert readers(store, gone, NOW + 1, "r1", "r2") == ["r2"]
+
+
+@pytest.mark.parametrize(
+    "grants",
+    ["", "{", "null", "5", '"r"', '{"r": 1}', "[" * 100_000, '[5, null, ["r"]]', b"\xff", 5]
+    + [json.dumps([{"writer": "B", "recipients": "r", "expires_at": NOW + 9}])]
+    + [
+        json.dumps([{**json.loads(GRANT), key: value}])
+        for GRANT in ['{"writer":"B","recipients":["r"],"kind":"","summary":"","created_at":0,']
+        for GRANT in [GRANT + f'"expires_at":{NOW + 99},"revoked_at":null}}']
+        for key, value in (
+            ("recipients", "r"),
+            ("recipients", [["r"]]),
+            ("expires_at", "9"),
+            ("expires_at", float("inf")),
+            ("expires_at", True),
+            ("revoked_at", "no"),
+            ("writer", None),
+            ("more", 1),
+        )
+    ],
+    ids=lambda value: str(value)[:40].replace("\x00", ""),
+)
+def test_a_damaged_list_gives_nobody_access(store: ContextStore, grants) -> None:
+    digest = legacy_row(store, b"old", grants)
+    assert readers(store, digest, NOW + 1, "r", "5", '"', "[") == []
+    store.put(b"old", writer="B", recipients=["new"], now=NOW)
+    assert readers(store, digest, NOW + 1, "r", "new") == ["new"]
+
+
+def test_old_grants_do_not_pile_up(store: ContextStore) -> None:
+    past = 1_700_000_000.0
+    for number in range(60):
+        digest = store.put(
+            b"body", writer=f"w{number}", recipients=["r"], ttl_s=1, now=past + number * 2
+        ).sha256
+    ((names,),) = sql(store, "SELECT recipients_json FROM ctx_objects")
+    assert len(json.loads(names)) < 20
+    assert readers(store, digest, past + 118.5, "r") == ["r"]
+    store.revoke(digest, writer="w55", now=past + 119)
+    assert code(store.revoke, digest, writer="w1", now=past + 119) == "revoke_not_writer"
+
+
+def test_a_put_with_a_later_time_drops_no_valid_grant(store: ContextStore) -> None:
+    now = time.time()
+    for number in range(30):
+        store.put(b"body", writer=f"w{number}", recipients=[f"r{number}"], ttl_s=600, now=now)
+    digest = store.put(b"body", writer="late", recipients=["late"], now=now + 3600).sha256
+    names = [f"r{number}" for number in range(30)]
+    assert readers(store, digest, now + 1, *names) == names
+
+
+def test_expired_bytes_and_an_older_version(store: ContextStore) -> None:
+    """``put`` of an older version renews an expired object, but does not store its bytes.
+
+    It refuses an object with ``revoked_at``, so it cannot say "ok" for lost bytes.
+    """
+    now = time.time()
+    old = store.put(b"old", writer="A", recipients=["r"], ttl_s=1, now=now - 10).sha256
+    store.put(b"other", writer="A", recipients=["r"])
+    ((body, revoked),) = sql(store, "SELECT body, revoked_at FROM ctx_objects WHERE sha256=?", old)
+    assert body == b"" and revoked == pytest.approx(now - 9)
+    assert readers(store, old, now - 9.5, "r") == []  # Also if the clock goes back.
+    assert store.manifest([old], recipient="r", now=now - 9.5) == []
+    store.put(b"old", writer="A", recipients=["new"])
+    assert readers(store, old, time.time(), "r", "new") == ["new"]
+
+
+def test_an_older_version_revoked_an_object(store: ContextStore) -> None:
+    """It kept the bytes. The next call here removes them."""
+    now = time.time()
+    digest = legacy_row(store, b"old", '["r"]', expires_at=now + 9e6, revoked_at=now - 1)
+    shared = legacy_row(store, b"shared", '["r"]', expires_at=now + 9e6)
+    store.put(b"shared", writer="B", recipients=["rb"])
+    sql(store, "UPDATE ctx_objects SET revoked_at=? WHERE sha256=?", now, shared)
+    store.put(b"next", writer="A", recipients=["r"])
+    assert sql(store, "SELECT body FROM ctx_objects WHERE sha256=?", digest) == [(b"",)]
+    assert readers(store, shared, time.time(), "r", "rb") == ["rb"]
+
+
+def test_an_older_version_permitted_no_end(store: ContextStore) -> None:
+    digest = legacy_row(store, b"old", '["r"]', expires_at=float("inf"))
+    assert readers(store, digest, NOW + 1e9, "r") == ["r"]
+    store.put(b"old", writer="B", recipients=["rb"], now=NOW)
+    assert readers(store, digest, NOW + 1, "r", "rb") == ["r", "rb"]
+    store.revoke(digest, writer="A", now=NOW + 2)
+    assert readers(store, digest, NOW + 3, "r", "rb") == ["rb"]
+
+
+def test_a_call_removes_only_a_few_expired_objects(store: ContextStore, monkeypatch) -> None:
+    """The first call on an old store must not take long or fill the disk."""
+    for number in range(70):
+        legacy_row(store, b"old %d" % number, '["r"]', expires_at=NOW - 1e9)
+    digest = store.put(b"new", writer="A", recipients=["r"]).sha256
+    left = "SELECT COUNT(*) FROM ctx_objects WHERE LENGTH(body) > 0"
+    assert sql(store, left) == [(39,)]
+    with monkeypatch.context() as patch:  # A fault there does not stop the call.
+
+        def full(*_):
+            raise sqlite3.OperationalError("database or disk is full")
+
+        patch.setattr(store, "_remove", full)
+        assert store.resolve_chunk(digest, recipient="r") == b"new"
+        assert sql(store, left) == [(39,)]
+    store.resolve_chunk(digest, recipient="r")
+    assert sql(store, left) == [(7,)]
+    store.put(b"more", writer="A", recipients=["r"])
+    store.revoke(digest, writer="A")
+    assert sql(store, left) == [(1,)]
+
+
+def test_a_store_of_an_older_version_that_nobody_can_change(store: ContextStore) -> None:
+    digest = store.put(b"body", writer="A", recipients=["r"]).sha256
+    sql(store, "DROP INDEX ctx_objects_stored")
+    with closing(sqlite3.connect(store.db_path, isolation_level=None)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        start = time.monotonic()
+        assert ContextStore(store.db_path).manifest([digest], recipient="r")
+        assert time.monotonic() - start < 10
+    store.db_path.chmod(0o444)
+    try:
+        again = ContextStore(store.db_path)
+        assert again.manifest([digest], recipient="r") and again.verify_audit_chain()
+    finally:
+        # On Linux, SQLite gave its own files beside the store the same mode and left them.
+        for path in store.db_path.parent.glob(f"{store.db_path.name}*"):
+            path.chmod(0o644)
+    assert store.resolve_chunk(digest, recipient="r") == b"body"
+
+
+def test_a_locked_store_with_expired_bytes_waits_only_once(store: ContextStore, monkeypatch):
+    digest = store.put(b"body", writer="A", recipients=["r"]).sha256
+    legacy_row(store, b"old", '["r"]', expires_at=NOW - 1e9)
+    original = sqlite3.connect
+    with closing(original(store.db_path, isolation_level=None)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        monkeypatch.setattr(
+            "tokenpak.context.store.sqlite3.connect",
+            lambda *args, **options: original(*args, **{**options, "timeout": 2}),
+        )
+        start = time.monotonic()
+        assert code(store.resolve_chunk, digest, recipient="r") == "store_unavailable"
+        assert 1.5 < time.monotonic() - start < 3.5
+        conn.execute("ROLLBACK")
+    assert store.resolve_chunk(digest, recipient="r") == b"body"
+    assert sql(store, "SELECT COUNT(*) FROM ctx_objects WHERE LENGTH(body) > 0") == [(1,)]
+
+
+def test_bytes_go_at_the_end_of_the_last_valid_grant(store: ContextStore) -> None:
+    """Also after a revocation with a time that is still to come."""
+    now = time.time()
+    digest = store.put(b"body", writer="A", recipients=["r"], now=now).sha256
+    store.put(b"body", writer="B", recipients=["rb"], ttl_s=0.5, now=now)
+    store.revoke(digest, writer="A", now=now + 60)
+    time.sleep(0.6)
+    store.put(b"next", writer="A", recipients=["r"])
+    assert sql(store, "SELECT body FROM ctx_objects WHERE sha256=?", digest) == [(b"",)]
+
+
+def test_an_older_version_revoked_an_object_for_a_name_with_a_brace(store: ContextStore) -> None:
+    now = time.time()
+    names = json.dumps(["t{1}", '{"writer"', "x{", "writer"])
+    digest = legacy_row(store, b"old", names, expires_at=now + 9e6, revoked_at=now)
+    store.put(b"next", writer="A", recipients=["r"])
+    assert sql(store, "SELECT body FROM ctx_objects WHERE sha256=?", digest) == [(b"",)]
+
+
+def test_revoked_bytes_leave_a_file_that_is_open(store: ContextStore) -> None:
+    digest = store.put(b"SECRET-" * 9000, writer="A", recipients=["r"]).sha256
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        assert conn.execute("SELECT COUNT(body) FROM ctx_objects").fetchone() == (1,)
+        assert b"SECRET-SECRET" in store.db_path.read_bytes()
+        store.revoke(digest, writer="A")
+        for path in store.db_path.parent.iterdir():
+            assert b"SECRET-SECRET" not in path.read_bytes(), path.name
+
+
+def test_the_audit_with_a_negative_zero(store: ContextStore) -> None:
+    store.put(b"body", writer="A", recipients=["r"], now=-0.0)
+    assert store.verify_audit_chain()
+
+
+def test_a_folder_that_is_a_file(tmp_path: Path) -> None:
+    (tmp_path / "file").write_text("")
+    assert code(ContextStore, tmp_path / "file" / "ctx.db") == "store_unavailable"
+
+
+def test_a_damaged_size(store: ContextStore) -> None:
+    digest = legacy_row(store, b"old", '["r"]', bytes_len="abc")
+    assert code(store.resolve_chunk, digest, recipient="r", now=NOW) == "hash_mismatch"
+    assert code(store.resolve_chunk, digest, recipient="r", now=NOW, max_bytes=1) == (
+        "exceeds_max_bytes"
+    )
+    assert [entry.bytes_len for entry in store.manifest([digest], recipient="r", now=NOW)] == [0]
+
+
+def test_a_grant_that_ends_while_the_call_waits(store: ContextStore) -> None:
+    digest = store.put(b"body", writer="A", recipients=["r"], ttl_s=0.6).sha256
+    with closing(sqlite3.connect(store.db_path, isolation_level=None)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        with ThreadPoolExecutor(1) as pool:
+            answer = pool.submit(code, store.resolve_chunk, digest, recipient="r")
+            time.sleep(1)
+            conn.execute("ROLLBACK")
+            assert answer.result(timeout=30) == "not_resolvable"
+
+
+def test_a_store_that_is_locked_or_damaged(tmp_path: Path, monkeypatch) -> None:
+    original = sqlite3.connect
+    monkeypatch.setattr(
+        "tokenpak.context.store.sqlite3.connect",
+        lambda *args, **options: original(*args, **{**options, "timeout": 0.05}),
+    )
+    store = ContextStore(tmp_path / "ctx.db")
+    digest = store.put(b"body", writer="A", recipients=["r"]).sha256
+    with closing(original(store.db_path, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        assert code(store.put, b"new", writer="A", recipients=["r"]) == "store_unavailable"
+        assert code(store.resolve_chunk, digest, recipient="r") == "store_unavailable"
+        assert code(store.resolve_chunk, digest, recipient="x") == "store_unavailable"
+        assert code(store.revoke, digest, writer="A") == "store_unavailable"
+        assert len(store.manifest([digest], recipient="r")) == 1  # A reader does not wait.
+    assert store.resolve_chunk(digest, recipient="r") == b"body"
+    store.close()
+    with closing(original(store.db_path)) as other, other:  # The entry cannot be written.
+        other.execute(
+            "CREATE TRIGGER t BEFORE INSERT ON ctx_audit BEGIN SELECT RAISE(ABORT, 'no'); END"
+        )
+    assert code(store.put, b"new", writer="A", recipients=["r"]) == "store_unavailable"
+    assert code(store.revoke, digest, writer="A") == "store_unavailable"
+    assert code(store.resolve_chunk, digest, recipient="r") == "store_unavailable"
+    assert sql(store, "SELECT COUNT(*), MAX(revoked_at) FROM ctx_objects") == [(1, None)]
+    # No connection is open, so Windows can remove the file after each error.
+    store.db_path.unlink()
+    assert list(tmp_path.iterdir()) == []
+    store.db_path.write_bytes(b"not a database at all" * 100)
+    assert code(ContextStore, store.db_path) == "store_unavailable"
+    assert code(store.resolve_chunk, digest, recipient="r") == "store_unavailable"
+    store.db_path.unlink()
 
 
 def test_cache_stable_prompt_preserves_identical_prefix() -> None:
