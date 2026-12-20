@@ -458,10 +458,45 @@ class TestGracefulTimeoutAndErrorHandling:
         assert "Turn 1" in result.error
 
 
-def test_a_scenario_is_utf_8_on_each_system(tmp_path):
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_a_scenario_is_utf_8_on_each_system(tmp_path, encoding):
     from tokenpak.prove.scenario import Scenario
 
     path = tmp_path / "s.md"
-    path.write_text("---\nname: Café\n---\n## Turn 1\nAdd “東” — now\n", encoding="utf-8")
+    path.write_text("---\nname: Café\n---\n## Turn 1\nAdd “東” — now\n", encoding=encoding)
     scenario = Scenario.from_file(path)
     assert (scenario.name, scenario.turns[0].prompt) == ("Café", "Add “東” — now")
+
+
+def test_files_in_the_encoding_of_the_system_still_work(tmp_path, monkeypatch):
+    """Up to 1.36.1 `prove create` wrote them so on Windows."""
+    from tokenpak.prove import scenario
+
+    normal = Path.read_text
+
+    def read_text(path, encoding="cp1252"):
+        return normal(path, encoding)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    path = tmp_path / "s.md"
+    path.write_text("---\nname: café\n---\n## Turn 1\n5 € – now\n", encoding="cp1252")
+    assert scenario.Scenario.from_file(path).turns[0].prompt == "5 € – now"
+    path.write_text("providers: [{name: café}]\n", encoding="cp1252")
+    assert scenario.read_text(path) == "providers: [{name: café}]\n"
+
+
+def test_create_writes_what_the_other_commands_read(tmp_path, monkeypatch, capsys):
+    from argparse import Namespace
+
+    from tokenpak import _cli_core
+    from tokenpak.prove import scenario
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    monkeypatch.setattr(scenario, "_USER_DIR", tmp_path / "prove" / "scenarios")
+    prompt = "Write a menu for a café – with prices in € for 東京"
+    _cli_core._prove_create_scenario(Namespace(name="cafe", prompts=[prompt], model=None))
+    file = tmp_path / "prove" / "scenarios" / "cafe.md"
+    assert prompt in file.read_text("utf-8")
+    assert scenario.resolve_scenario("cafe").turns[0].prompt == prompt
+    (entry,) = [s for s in scenario.list_scenarios() if "cafe" in str(s)]
+    assert "error" not in str(entry)
