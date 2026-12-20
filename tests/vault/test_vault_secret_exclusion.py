@@ -1001,6 +1001,19 @@ def test_the_search_database_keeps_no_text_of_a_dropped_file(tmp_path):
     assert SECRET.encode() not in stored(health.tokenpak_dir / "retrieval.db")
 
 
+def test_the_block_database_with_odd_ids(tmp_path):
+    secret = [".env", "a#b.env", "c#/.env", "work/C#/secrets.json", "#1/id_rsa", "a/b.env#x"]
+    plain = ["#", "#x", "c#/note.md", "code.py", "notes#1.md"]
+    secret, plain = ([*names, *(f"{name}#1a2b3c4d" for name in names)] for names in (secret, plain))
+    (tmp_path / "index.json").write_text('{"blocks": {}}', encoding="utf-8")
+    with closing(sqlite3.connect(tmp_path / "blocks.db")) as connection, connection:
+        connection.execute("CREATE TABLE blocks(id PRIMARY KEY, content)")
+        rows = [(name, "zebra") for name in (*secret, *plain)]
+        connection.executemany("INSERT INTO blocks VALUES (?, ?)", rows)
+    with patch.dict(os.environ, TOKENPAK_USE_SQLITE_BLOCKS="1"):
+        assert sorted(search_in_vault_index(tmp_path, "zebra")) == sorted(plain)
+
+
 def test_a_wrong_entry_does_not_stop_the_retriever(tmp_path):
     health = old_vault_index(tmp_path, **{"note.md": "note.md"})
     index = json.loads(health.index_path.read_text(encoding="utf-8"))
