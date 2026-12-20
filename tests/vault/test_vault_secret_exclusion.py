@@ -895,7 +895,27 @@ def search_with_the_retriever(folder: Path, words: str) -> list[str]:
     return [result.metadata["source_path"] for result in found]
 
 
-READERS = [search_in_vault_index, search_in_sqlite, search_in_the_proxy, search_with_the_retriever]
+def search_in_the_block_database(folder: Path, words: str) -> list[str]:
+    """The reader that ``TOKENPAK_USE_SQLITE_BLOCKS`` selects."""
+    entries = json.loads((folder / "index.json").read_text(encoding="utf-8"))["blocks"]
+    with closing(sqlite3.connect(folder / "blocks.db")) as connection, connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS blocks(id PRIMARY KEY, content)")
+        for block_id, entry in entries.items():
+            if entry["source_type"] == "filesystem":
+                text = (folder / "blocks" / f"{block_id}.txt").read_text(encoding="utf-8")
+                row = (entry["source_path"], text)
+                connection.execute("INSERT OR REPLACE INTO blocks VALUES (?, ?)", row)
+    with patch.dict(os.environ, TOKENPAK_USE_SQLITE_BLOCKS="1"):
+        return search_in_vault_index(folder, words)
+
+
+READERS = [
+    search_in_the_block_database,
+    search_in_vault_index,
+    search_in_sqlite,
+    search_in_the_proxy,
+    search_with_the_retriever,
+]
 
 
 @pytest.mark.parametrize("search", READERS)
@@ -979,6 +999,16 @@ def test_the_search_database_keeps_no_text_of_a_dropped_file(tmp_path):
     os.utime(health.index_path, (time.time() + 9, time.time() + 9))
     search_in_sqlite(health.tokenpak_dir, "ordinary")
     assert SECRET.encode() not in stored(health.tokenpak_dir / "retrieval.db")
+
+
+def test_a_wrong_entry_does_not_stop_the_retriever(tmp_path):
+    health = old_vault_index(tmp_path, **{"note.md": "note.md"})
+    index = json.loads(health.index_path.read_text(encoding="utf-8"))
+    index["blocks"] = {"a": None, "b": "text", "c": [1], **index["blocks"]}
+    (health.blocks_dir / "a.txt").write_text(SECRET, encoding="utf-8")
+    health.index_path.write_text(json.dumps(index), encoding="utf-8")
+    words = SECRET.replace("-", " ")
+    assert search_with_the_retriever(health.tokenpak_dir, words) == ["note.md"]
 
 
 def test_the_proxy_never_reads_the_secrets_of_an_old_index(tmp_path, monkeypatch, capsys):

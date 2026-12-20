@@ -811,7 +811,7 @@ class VaultIndex:
         if secret_blocks:
             print(
                 f"  ⚠️ Vault index left out {secret_blocks} block(s) of files that can hold "
-                "secrets. `tokenpak vault repair` removes them"
+                "secrets. `tokenpak vault repair` removes them from the index in ~/vault"
             )
         if oversized_blocks:
             print(
