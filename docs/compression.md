@@ -208,24 +208,29 @@ See [Recipe Development](guides/recipes.md) for the full directive schema refere
 
 ---
 
-## Dry Run
+## Try It on a File
 
-Preview what compression would do without actually sending the request:
+`tokenpak compress` works offline. It makes JSON smaller without loss:
 
 ```bash
-tokenpak compress myfile.txt
+tokenpak compress --file request.json          # show the numbers
+tokenpak compress --file request.json --raw    # write only the result
 ```
 
-Output:
+Code, YAML, diffs, logs and prose stay as they are, byte for byte. To shorten such
+content, use `--lossy`. It removes lines and cuts long sentences, and it says how many
+lines are gone or shorter. Do not use the result as code or as complete instructions.
+In a plain array of messages, `--lossy` also keeps only the last one of exact copies.
+Other JSON stays complete, and so does text that starts like JSON, such as a log with
+`[` at its beginning. The command then says that nothing changed.
 
+```bash
+tokenpak compress --file notes.md --lossy --verbose
+tokenpak compress --file notes.md --lossy --target-tokens 500 --raw
 ```
-Input: 12,840 tokens
-Output: 6,918 tokens
-Saved: 5,922 tokens (46.1%)
-Time: 8.4ms
 
-Stages: dedup (0 removed) → segmentize (14 blocks) → directives (applied)
-```
+The numbers of tokens are estimates (four characters for one token). Recipes have no
+effect on this command.
 
 ---
 
