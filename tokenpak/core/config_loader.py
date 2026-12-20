@@ -275,7 +275,7 @@ def _deep_get(d: Mapping[str, object], keys: str, default: object = None) -> obj
 
 def _bool_env(val: str) -> bool:
     """Parse env var as boolean."""
-    return val.lower() in ("1", "true", "yes", "on")
+    return val.strip().lower() in ("1", "true", "yes", "on")
 
 
 #: Why the last load produced an empty config, when the reason was not
