@@ -330,6 +330,17 @@ def main(args: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"tokenpak: {exc}", file=sys.stderr)
         return 2
+    if os.environ.get("TOKENPAK_COMPLIANCE_PROVIDER", "").strip():
+        from tokenpak.proxy import _compliance_route
+
+        if _compliance_route.refusal(None) is not None:
+            print(
+                "tokenpak: Claude Code was not started. TOKENPAK_COMPLIANCE_PROVIDER is set, but "
+                "TokenPak has no route through a compliance provider such as Amazon Bedrock. "
+                "Remove the variable, or start Claude Code directly with CLAUDE_CODE_USE_BEDROCK=1.",
+                file=sys.stderr,
+            )
+            return 2
     config = CompanionConfig.from_env()
     config.profile_overrides()
     show_display = (

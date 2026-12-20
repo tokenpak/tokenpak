@@ -1042,9 +1042,10 @@ def test_the_asgi_server_refuses_a_compliance_route_too(monkeypatch):
             assert answer.json()["error"]["type"] == "compliance_route_unavailable"
             monkeypatch.setenv("TOKENPAK_COMPLIANCE_PROVIDER", "bedrock")
             assert (await user.post("/v1/messages", json={})).status_code == 400
-        writer = Writer()
-        await server_async._handle_connect_tunnel("api.anthropic.com", 443, None, writer)
-        assert writer.data.startswith(b"HTTP/1.1 400 ") and sent == []
+        for host in ("api.anthropic.com", "API.OpenAI.com", "generativelanguage.googleapis.com"):
+            writer = Writer()
+            await server_async._handle_connect_tunnel(host, 443, None, writer)
+            assert writer.data.startswith(b"HTTP/1.1 400 ") and sent == []
         await server_async._handle_connect_tunnel("example.test", 443, None, writer)
         assert sent == [("example.test", 443)]
 
