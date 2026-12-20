@@ -14,6 +14,8 @@ that object.** Code that changes it uses ``json.loads``. Outside :func:`shared`,
 
 from __future__ import annotations
 
+__all__: list[str] = []
+
 import json
 import threading
 from collections.abc import Iterator

@@ -24,6 +24,21 @@ A "started successfully" claim requires the conjunction, not any one signal.
 
 from __future__ import annotations
 
+__all__ = (
+    "DEFAULT_START_TIMEOUT_S",
+    "LifecycleSnapshot",
+    "PID_FILENAME",
+    "await_start",
+    "clear_pid",
+    "pid_alive",
+    "pid_path",
+    "port_in_use",
+    "probe_health",
+    "read_pid",
+    "snapshot",
+    "write_pid",
+)
+
 import json
 import os
 import signal

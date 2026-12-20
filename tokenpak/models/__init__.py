@@ -38,7 +38,6 @@ __all__ = [
     "get_tier",
     "get_model_costs",
     "get_pricing",
-    "estimate_cost",
     "translate_model",
     "detect_provider",
     "get_cheaper_alternative",

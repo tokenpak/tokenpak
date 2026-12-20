@@ -7,6 +7,14 @@ recommendations.
 
 from __future__ import annotations
 
+__all__ = (
+    "COMPRESSION_MODES",
+    "PROXY_BASE",
+    "SEP",
+    "readonly_uri",
+    "run_optimize",
+)
+
 import json
 import os
 import sqlite3

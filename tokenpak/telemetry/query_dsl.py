@@ -11,6 +11,26 @@ these functions read a permanently empty store regardless of real traffic.
 
 from __future__ import annotations
 
+__all__ = (
+    "CostSummary",
+    "DailyTrend",
+    "ModelCompressionBreakdown",
+    "ModelUsage",
+    "QueryFilter",
+    "SavingsReport",
+    "TelemetryUnavailable",
+    "build_sql_where",
+    "detect_provider",
+    "get_cost_summary",
+    "get_daily_trend",
+    "get_model_compression_breakdown",
+    "get_model_usage",
+    "get_rates",
+    "get_recent_events",
+    "get_savings_report",
+    "parse_filter",
+)
+
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
