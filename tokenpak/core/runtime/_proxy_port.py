@@ -15,7 +15,6 @@ configuration that ``tokenpak start`` loads, then 8766.
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Mapping
 
@@ -40,33 +39,11 @@ def checked_port(value: object, source: str) -> int:
 
 
 def _saved_settings() -> Mapping[str, object] | None:
-    """The settings ``load_config()`` would read now, without writing anything.
-
-    ``load_config()`` first moves a legacy ``config.json`` into a missing
-    ``config.yaml`` and then reads the first non-empty ``config.yaml`` in
-    ``TOKENPAK_CONFIG``, ``TOKENPAK_HOME``, ``~/.tpk`` and the legacy home.
-    This reads the same file with the loader's own parser, never migrates,
-    and never touches the loader's cache.
-    """
-    from tokenpak import _paths
+    """The settings ``load_config()`` would read now, without its cache."""
     from tokenpak.core import config_loader
 
-    target = config_loader.config_write_path()
-    if not target.exists():
-        legacy = _paths.resolve_existing("config.json") or (target.parent / "config.json")
-        if legacy.exists():
-            try:
-                data = json.loads(legacy.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                # The migration keeps an unreadable file in place and the
-                # loader reads config.yaml as usual.
-                pass
-            else:
-                return config_loader._as_config_dict(data)
     path = config_loader.config_read_path()
-    if not path.exists():
-        return None
-    return config_loader._load_yaml(str(path))
+    return config_loader.read_file(path) if path.exists() else None
 
 
 def saved_port(*, strict: bool = False) -> int | None:

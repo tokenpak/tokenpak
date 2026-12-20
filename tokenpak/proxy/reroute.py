@@ -248,34 +248,15 @@ def _parse_bool(val: Any, default: bool) -> bool:
 
 def load_reroute_config(config_path: Optional[Union[str, Path]] = None) -> RerouteConfig:
     """Load RerouteConfig from ``config.yaml`` / ``config.json`` (``reroute:``) + env overrides."""
+    from tokenpak.core.config_loader import config_read_path, read_file
+
     raw: dict[str, Any] = {}
-    cfg_candidates: list[Path] = []
-    if config_path:
-        cfg_candidates.append(Path(config_path))
-    else:
-        yaml_cfg = _paths.resolve_existing("config.yaml")
-        if yaml_cfg is not None:
-            cfg_candidates.append(yaml_cfg)
-        read_cfg = _paths.config_read_path()
-        if read_cfg is not None and read_cfg not in cfg_candidates:
-            cfg_candidates.append(read_cfg)
-
-    for cfg_file in cfg_candidates:
-        if not cfg_file.is_file():
-            continue
-        try:
-            text = cfg_file.read_text(encoding="utf-8")
-            if cfg_file.suffix.lower() == ".json":
-                loaded = json.loads(text)
-            else:
-                import yaml
-
-                loaded = yaml.safe_load(text)
-            if isinstance(loaded, dict) and isinstance(loaded.get("reroute"), dict):
-                raw = dict(loaded["reroute"])
-                break
-        except Exception:
-            continue
+    try:
+        section = read_file(Path(config_path) if config_path else config_read_path()).get("reroute")
+    except (OSError, ValueError):
+        section = None
+    if isinstance(section, dict):
+        raw = dict(section)
 
     enabled = _parse_bool(
         os.environ.get("TOKENPAK_REROUTE_ENABLED", raw.get("enabled", True)),

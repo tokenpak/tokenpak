@@ -818,8 +818,8 @@ def _parse_mapping(text: str) -> Optional[dict[Any, Any]]:
             data = loader.get_single_data()
         finally:
             loader.dispose()
-    except (ValueError, yaml.YAMLError):
-        return None
+    except (ValueError, yaml.YAMLError, AttributeError, LookupError, TypeError):
+        return None  # The last three come from a value that does not fit its tag.
     if data is None:
         return {}
     return data if isinstance(data, dict) else None

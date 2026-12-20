@@ -9,11 +9,11 @@ Subcommands:
     path                 Print the resolved TokenPak home + which rule
                          decided it (env/canonical/legacy).
     init                 Create the home directory + a starter
-                         config.json (no overwrites unless --force).
+                         config.yaml (no overwrites unless --force).
     validate             Parse the config file and report any obvious
-                         shape problems (missing keys, bad types).
-    explain              Show every config key the install knows about
-                         + its current value + where it came from.
+                         problems (not readable, not a valid port).
+    explain              Show the main settings, their current value and
+                         where it came from.
     migrate              Merge ``~/.tokenpak/`` into ``~/.tpk/``: dry run by
                          default, ``--apply`` to write, backup-first, never
                          modifies or removes the legacy home.
@@ -51,7 +51,7 @@ def build_home_parser(sub: Any) -> None:
     p_init.add_argument(
         "--force",
         action="store_true",
-        help="Overwrite an existing config.json",
+        help="Overwrite an existing config.yaml; the old file stays as config.yaml.bak",
     )
     p_init.set_defaults(func=cmd_home_init)
 
@@ -154,48 +154,43 @@ def cmd_home_init(args: Any) -> int:
     from tokenpak import _paths
 
     try:
-        home = _paths.ensure_home()
+        _paths.ensure_home()
     except FileExistsError as exc:
         canonical = _paths.canonical_home()
         if exc.filename != str(canonical) or not _is_dangling_link(canonical):
             raise
         print(f"Cannot initialize TokenPak home at {canonical}: dangling link.", file=sys.stderr)
         return 1
-    cfg_path = home / "config.json"
-    if cfg_path.exists() and not getattr(args, "force", False):
+    from tokenpak.core.config_loader import write_default_config
+
+    cfg_path, created = write_default_config(force=getattr(args, "force", False))
+    if not created:
         print(f"ℹ️  Config already exists at {cfg_path} (use --force to overwrite)")
         return 0
-    cfg_path.write_text(json.dumps(_starter_config(), indent=2))
     print(f"✅ Wrote starter config → {cfg_path}")
     print()
     print("Next steps:")
-    print("  • tokenpak home explain  — see every config key")
+    print("  • tokenpak home explain  — see the main settings")
     print("  • tokenpak doctor          — verify the install")
     return 0
 
 
 def cmd_home_validate(args: Any) -> int:
-    from tokenpak import _paths
+    from tokenpak.core.config_loader import config_read_path, read_file
+    from tokenpak.core.runtime._proxy_port import SavedPortError, saved_port
 
-    cfg_path = _paths.under("config.json")
+    cfg_path = config_read_path()
     issues: list[str] = []
-    parsed: Any = None
     if not cfg_path.exists():
         issues.append(f"missing config: {cfg_path}")
     else:
         try:
-            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            read_file(cfg_path)
+            saved_port(strict=True)
+        except (OSError, SavedPortError) as exc:
+            issues.append(str(exc))
+        except ValueError as exc:
             issues.append(f"cannot parse config: {exc}")
-        if isinstance(parsed, dict):
-            for k in ("schema_version",):
-                if k not in parsed:
-                    issues.append(f"missing recommended key: {k}")
-            for k, expected_type in (("port", int), ("vault_path", str)):
-                if k in parsed and not isinstance(parsed[k], expected_type):
-                    issues.append(f"{k} should be {expected_type.__name__}")
-        elif parsed is not None:
-            issues.append("config root is not a JSON object")
 
     payload = {
         "config_path": str(cfg_path),
@@ -215,36 +210,36 @@ def cmd_home_validate(args: Any) -> int:
 
 
 def cmd_home_explain(args: Any) -> int:
-    """Show every config key + value + provenance.
+    """Show where the main settings come from: environment, file or default."""
+    import os
 
-    Reads the merged config from the loader so env-var overrides and
-    defaults appear alongside file values.
-    """
     from tokenpak import _paths
+    from tokenpak.core.config_loader import _deep_get, config_read_path, read_file
+    from tokenpak.core.runtime._proxy_port import selected_port
 
-    file_cfg: dict[str, Any] = {}
-    cfg_path = _paths.under("config.json")
-    if cfg_path.exists():
-        try:
-            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                file_cfg = raw
-        except Exception:
-            pass
+    cfg_path = config_read_path()
+    try:
+        file_cfg = read_file(cfg_path)
+    except (OSError, ValueError):
+        file_cfg = {}
 
-    keys = {
+    def setting(name: str, env: str, default: str) -> tuple[Any, str]:
+        if os.environ.get(env, "").strip():
+            return os.environ[env], env
+        value = _deep_get(file_cfg, name)
+        return (default, "default") if value is None else (value, cfg_path.name)
+
+    proxy_port = setting("proxy.port", "TOKENPAK_PORT", "")
+    port_source = setting("port", "TOKENPAK_PORT", "")[1]
+    keys: dict[str, tuple[Any, str]] = {
         "home": (str(_paths.home()), "tokenpak._paths.home()"),
-        "schema_version": (
-            file_cfg.get("schema_version", "unset"),
-            "config.json" if "schema_version" in file_cfg else "default",
-        ),
         "port": (
-            file_cfg.get("port", 8766),
-            "config.json" if "port" in file_cfg else "default",
+            selected_port(strict=False),
+            proxy_port[1] if port_source == "default" else port_source,
         ),
-        "vault_path": (
-            file_cfg.get("vault_path", str(Path.home() / "vault")),
-            "config.json" if "vault_path" in file_cfg else "default",
+        "profile": setting("profile", "TOKENPAK_PROFILE", "balanced"),
+        "vault.index_path": setting(
+            "vault.index_path", "TOKENPAK_VAULT_INDEX", str(Path.home() / "vault" / ".tokenpak")
         ),
     }
 
@@ -262,6 +257,7 @@ def cmd_home_explain(args: Any) -> int:
     print("─" * 60)
     for k, (v, s) in keys.items():
         print(_display_text(f"  {k:18s} = {v!r:30s}   ({s})"))
+    print("\nAll settings: tokenpak config show")
     return 0
 
 
@@ -275,17 +271,6 @@ def cmd_home_migrate(args: Any) -> int:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _starter_config() -> dict[str, Any]:
-    return {
-        "schema_version": 1,
-        "port": 8766,
-        "vault_path": str(Path.home() / "vault"),
-        "_comment": (
-            "Created by `tokenpak home init`. See `tokenpak home explain` for what each key does."
-        ),
-    }
 
 
 __all__ = [

@@ -13,9 +13,9 @@ import hmac
 import json
 import math
 import os
+from collections.abc import Iterator
 from dataclasses import asdict
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -35,33 +35,38 @@ _ROLLING_FIELDS = (
 )
 
 
-def _raw_config():
-    """Read the selected configuration without migration, caching or writes."""
-    from tokenpak import _paths
+def _limits_from_start() -> Iterator[tuple[str, Any]]:
+    """The rolling limits, their window and their database from the start of the proxy.
+
+    Only values that work: the file can be repaired since then.
+    """
     from tokenpak.core import config_loader
 
-    override = os.environ.get("TOKENPAK_CONFIG", "").strip()
-    path = Path(override).expanduser() if override else _paths.config_read_path()
-    raw: dict[str, Any] = {}
-    if path is not None:
-        yaml_parser = getattr(config_loader, "_yaml", None)
-        parser = (
-            getattr(yaml_parser, "safe_load", None)
-            if yaml_parser is not None
-            else getattr(getattr(config_loader, "_json", None), "load", None)
-        )
-        if not callable(parser):
-            raise ValueError("config parser unavailable")
-        try:
-            with path.open(encoding="utf-8") as handle:
-                raw = parser(handle)
-        except UnicodeDecodeError as exc:
-            raise ValueError(f"{path}: {exc}") from None
-        # An empty file too: the proxy can still have limits from before, or
-        # from the file of another home, and this reader must not drop them.
-        if not isinstance(raw, dict) or not all(isinstance(k, str) for k in raw):
-            raise ValueError(f"{path}: config must be an object")
-    return raw
+    start = config_loader.guard_settings(config_loader.load_config())
+    for name in (*_ROLLING_FIELDS[1:], "audit_db_path"):
+        value: Any = start.get(name)
+        if name == "audit_db_path":
+            if isinstance(value, str) and value:
+                yield name, value
+        elif config_loader.is_number(name, value) and float(value) > 0:
+            # A window that is shorter than the built-in one makes a limit weaker.
+            if name != "rolling_caps_window_seconds" or float(value) >= 3600:
+                yield name, value
+
+
+def _raw_config() -> dict[str, Any]:
+    """Read the selected configuration without its cache.
+
+    A rolling limit from the start of the proxy stays until the file sets
+    another value: an empty file or a removed line switches no limit off.
+    """
+    from tokenpak.core import config_loader
+
+    path = config_loader.config_read_path()
+    if os.environ.get("TOKENPAK_CONFIG", "").strip() and not path.exists():
+        raise FileNotFoundError(f"TOKENPAK_CONFIG names a missing file: {path}")
+    start = {"spend_guard": dict(_limits_from_start())}
+    return config_loader.with_guard_settings(config_loader.read_current(), start)
 
 
 def _effective_config() -> SpendGuardConfig:

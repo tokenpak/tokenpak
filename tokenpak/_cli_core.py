@@ -16,7 +16,7 @@ import os
 import socket
 import sys
 import time
-from collections.abc import Iterator, Sized
+from collections.abc import Iterator, Mapping, Sized
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from importlib.metadata import EntryPoint
@@ -26,7 +26,6 @@ from typing import (
     Any,
     Callable,
     Literal,
-    Mapping,
     NoReturn,
     Optional,
     Sequence,
@@ -875,6 +874,7 @@ def cmd_init(args: CommandArgs) -> int:
 
     from tokenpak import _paths as _p
     from tokenpak.cli.exit_codes import EXIT_OK, EXIT_USAGE
+    from tokenpak.core.config_loader import replace_file
 
     config_dir = _p.write_home()
     # Canonical writes go to config.yaml. This wrote config.json, which the
@@ -995,9 +995,7 @@ def cmd_init(args: CommandArgs) -> int:
 
     _p.ensure_home()
     config_dir.mkdir(parents=True, exist_ok=True)
-    with open(config_file, "w") as f:
-        _yaml.dump(config, f, default_flow_style=False, sort_keys=False)
-    _p.secure_file(config_file)
+    config_file, _ = replace_file(_yaml.safe_dump(config, allow_unicode=True, sort_keys=False))
 
     # ── Done ─────────────────────────────────────────────────────────────────
     click.echo("\n" + "\u2500" * 50)
@@ -1026,6 +1024,7 @@ def cmd_setup(args: CommandArgs) -> int:
 
     from tokenpak import _paths as _tp_paths
     from tokenpak.cli.exit_codes import EXIT_BUSY, EXIT_FAILURE
+    from tokenpak.core.config_loader import edit_path, replace_file
     from tokenpak.core.runtime._proxy_port import saved_port
 
     from .core.profiles import get_profile
@@ -1069,8 +1068,8 @@ def cmd_setup(args: CommandArgs) -> int:
 
     # Check for existing config
     if existing_config is not None:
-        config_file = existing_config
-        print(f"Configuration already exists at {config_file}")
+        config_file = edit_path()
+        print(f"Configuration already exists at {existing_config}")
         if assume_yes:
             print("Reconfiguring (--yes).")
         elif not is_tty:
@@ -1215,11 +1214,13 @@ def cmd_setup(args: CommandArgs) -> int:
     # carry provider settings, so it must not be group/world readable.
     _tp_paths.ensure_home()
     config_dir.mkdir(parents=True, exist_ok=True)
-    with open(config_file, "w") as f:
-        yaml.dump(config, f, default_flow_style=False, sort_keys=False)
-    _tp_paths.secure_file(config_file)
+    config_file, old_copy = replace_file(
+        yaml.safe_dump(config, allow_unicode=True, sort_keys=False)
+    )
 
     print(f"\n✅ Configuration saved to {config_file}")
+    if old_copy is not None:
+        print(f"   The old file is now {old_copy}")
     print(f"   Profile: {profile_name} — {profile['description']}")
     if reroute_mode in ("off", "advise", "enforce"):
         print(f"   Session Reroute: {reroute_mode}")
@@ -5987,29 +5988,45 @@ def _build_debug_parser(sub: Subparsers) -> None:
     p_debug.set_defaults(func=lambda a: p_debug.print_help())
 
 
-def cmd_debug_on(args: CommandArgs) -> None:
+def _save_debug(enabled: bool) -> int:
+    from tokenpak.cli.exit_codes import EXIT_FAILURE, EXIT_OK
+    from tokenpak.core.config import get_debug_enabled, set_debug_enabled
+
+    try:
+        set_debug_enabled(enabled)
+    except (OSError, ValueError) as exc:
+        print(_display_text(f"✗ {exc}"), file=sys.stderr)
+        return EXIT_FAILURE
+    if get_debug_enabled() is not enabled:
+        print("The setting is saved, but TOKENPAK_DEBUG is set and goes first.")
+    return EXIT_OK
+
+
+def cmd_debug_on(args: CommandArgs) -> int:
     """Enable debug mode."""
-    from tokenpak.core.config import set_debug_enabled
+    code = _save_debug(True)
+    if not code:
+        print("✅ Debug mode enabled")
+        print("   The proxy prints one line for each request. `tokenpak start` keeps no")
+        print("   output: run the proxy with `tokenpak serve` to see the lines.")
+        print("   Disable with: tokenpak debug off")
+    return code
 
-    set_debug_enabled(True)
-    print("✅ Debug mode enabled")
-    print("   Debug logs will appear on stderr during proxy requests.")
-    print("   Disable with: tokenpak debug off")
 
-
-def cmd_debug_off(args: CommandArgs) -> None:
+def cmd_debug_off(args: CommandArgs) -> int:
     """Disable debug mode."""
-    from tokenpak.core.config import set_debug_enabled
-
-    set_debug_enabled(False)
-    print("✅ Debug mode disabled")
+    code = _save_debug(False)
+    if not code:
+        print("✅ Debug mode disabled")
+    return code
 
 
 def cmd_debug_status(args: CommandArgs) -> None:
     """Show debug mode state."""
     import os
 
-    from tokenpak.core.config import CONFIG_PATH, get_debug_enabled
+    from tokenpak.core.config import get_debug_enabled
+    from tokenpak.core.config_loader import edit_path
 
     enabled = get_debug_enabled()
     env_override = os.environ.get("TOKENPAK_DEBUG")
@@ -6020,7 +6037,7 @@ def cmd_debug_status(args: CommandArgs) -> None:
     if env_override is not None:
         print(f"  Source: TOKENPAK_DEBUG env var = {env_override}")
     else:
-        print(f"  Source: {CONFIG_PATH}")
+        print(f"  Source: {edit_path()}")
 
 
 def cmd_debug_list(args: CommandArgs) -> None:
@@ -6258,14 +6275,46 @@ def _maybe_write_env_stub(*, force: bool) -> None:
 
 
 def cmd_config(args: CommandArgs) -> None:
-    """Config management: show, init, edit."""
-    from tokenpak.core.config_loader import config_read_path, generate_default_yaml, get_all
+    """Config management: show, init, path."""
+    from tokenpak.cli.exit_codes import EXIT_CORRUPT_STATE, EXIT_NOT_CONFIGURED
+    from tokenpak.core.config_loader import (
+        config_load_error,
+        config_read_path,
+        get_all,
+        write_default_config,
+    )
 
     subcmd = getattr(args, "config_cmd", "show")
     config_path = config_read_path()
 
     if subcmd == "show":
-        cfg = get_all()
+        from dataclasses import asdict
+
+        try:
+            from tokenpak.proxy.config import profile_settings
+            from tokenpak.proxy.spend_guard.policy import _KNOWN_SPEND_GUARD_KEYS
+            from tokenpak.proxy.spend_guard.policy import load_config as guard_config
+
+            cfg = {**get_all(), **profile_settings()}
+        except ValueError as exc:
+            print(_display_text(f"✗ {exc}"), file=sys.stderr)
+            raise SystemExit(EXIT_NOT_CONFIGURED) from None
+        damage = config_load_error()
+        if damage is not None:
+            print(_display_text(f"✗ {damage[0]} cannot be read: {damage[1]}"), file=sys.stderr)
+            raise SystemExit(EXIT_CORRUPT_STATE)
+        try:
+            guard = asdict(guard_config())
+        except (TypeError, ValueError) as exc:
+            print(_display_text(f"✗ spend_guard: {exc}"), file=sys.stderr)
+        else:
+            cfg.update(
+                {
+                    f"spend_guard.{name}": guard[name]
+                    for name in _KNOWN_SPEND_GUARD_KEYS
+                    if name in guard
+                }
+            )
         if args.json:
             print(json.dumps(cfg, indent=2))
         else:
@@ -6289,20 +6338,24 @@ def cmd_config(args: CommandArgs) -> None:
                 print()
 
     elif subcmd == "init":
-        if config_path.exists() and not getattr(args, "force", False):
+        config_path, created = write_default_config(force=getattr(args, "force", False))
+        if created:
+            print(_display_text(f"Created: {config_path}"))
+        else:
             print(_display_text(f"Config already exists: {config_path}"))
-            print("Use --force to overwrite.")
-            if getattr(args, "with_env_stub", False):
-                _maybe_write_env_stub(force=getattr(args, "force", False))
-            return
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(generate_default_yaml(), encoding="utf-8")
-        print(_display_text(f"Created: {config_path}"))
+            print("Use --force to overwrite. The old file stays as a copy.")
         if getattr(args, "with_env_stub", False):
             _maybe_write_env_stub(force=getattr(args, "force", False))
 
     elif subcmd == "path":
         print(_display_text(str(config_path)))
+
+
+def cmd_config_set(args: CommandArgs) -> int:
+    """Write one setting to the configuration file."""
+    from tokenpak.cli.commands.config import run_set
+
+    return run_set(args.key, args.value)
 
 
 def cmd_version(args: CommandArgs) -> None:
@@ -6327,6 +6380,12 @@ def cmd_version(args: CommandArgs) -> None:
         )
         print(_display_text(f"Proxy config hash: {proxy_info.get('configHash', '?')}"))
 
+    from tokenpak.core.config_loader import config_read_path
+
+    config_path = config_read_path()
+    found = "" if config_path.exists() else "  (not found: the default values apply)"
+    print(_display_text(f"Config file      : {config_path}{found}"))
+
     # config.json meta
     try:
         cfg = _json_object(json.loads(_TOKENPAK_CFG.read_text()))
@@ -6334,6 +6393,8 @@ def cmd_version(args: CommandArgs) -> None:
         print(_display_text(f"Config version   : {meta.get('configVersion', 'unknown')}"))
         print(_display_text(f"Config hash      : {meta.get('configHash', 'unknown')}"))
         print(_display_text(f"Last updated     : {meta.get('lastUpdated', 'unknown')}"))
+    except FileNotFoundError:
+        pass  # Only older versions wrote this file.
     except Exception as e:
         print(_display_text(f"Config           : ✗ could not read ({e})"))
 
@@ -7133,126 +7194,130 @@ def cmd_config_pull(args: CommandArgs) -> None:
     cmd_config_sync(args)
 
 
-def cmd_config_migrate(args: CommandArgs) -> None:
-    """Merge legacy config.json settings into config.yaml.
+def cmd_config_migrate(args: CommandArgs) -> int:
+    """Move the settings of an older config.json to config.yaml.
 
-    Reads ~/.tokenpak/config.json (or --config-json path), merges any
-    recognised sections (logging, validation, plugins) into config.yaml
-    under the canonical keys, then renames config.json to config.json.bak.
+    A setting that config.yaml already has stays. The old file stays under
+    another name.
     """
-    import json as _json
-
-    try:
-        import yaml as _yaml
-
-        _has_yaml = True
-    except ImportError:
-        _has_yaml = False
-
-    from tokenpak.core.config_loader import config_read_path
-
-    config_path = config_read_path()
-
-    # config.json is a read-compatibility format and may sit in either home;
-    # resolve it rather than assuming the legacy one.
-    _pm = _paths_mod()
-    _explicit = getattr(args, "config_json", None)
-    json_path = Path(
-        _explicit
-        if _explicit
-        else (_pm.resolve_existing("config.json") or (_pm.write_home() / "config.json"))
+    from tokenpak.cli.exit_codes import EXIT_CORRUPT_STATE, EXIT_OK
+    from tokenpak.core.config_loader import (
+        GUARD_SECTIONS,
+        ConfigDict,
+        config_read_path,
+        edit_path,
+        guard_settings,
+        kept_name,
+        may_write,
+        read_file,
+        save_settings,
     )
-    dry_run = getattr(args, "dry_run", False)
+
+    _pm = _paths_mod()
+    explicit = getattr(args, "config_json", None)
+    json_path = Path(explicit) if explicit else _pm.resolve_existing("config.json")
+    json_path = json_path or _pm.write_home() / "config.json"
+    target = edit_path()
 
     print("TokenPak Config Migration")
-    print(f"  Source : {json_path}")
-    print(f"  Target : {config_path}")
+    print(_display_text(f"  Source : {json_path}"))
+    print(_display_text(f"  Target : {target}"))
     print()
 
     if not json_path.exists():
-        print(f"✗ Legacy config not found: {json_path}")
+        print(_display_text(f"✗ Legacy config not found: {json_path}"))
         print("  Nothing to migrate.")
-        return
-
-    # Load legacy JSON
+        return EXIT_OK
+    active = config_read_path()
     try:
-        legacy = _json.loads(json_path.read_text())
-    except Exception as e:
-        print(f"✗ Could not read {json_path}: {e}")
-        return
+        old = read_file(json_path)
+        present = read_file(active) if active.exists() and active != json_path else {}
+    except (OSError, ValueError) as exc:
+        print(_display_text(f"✗ Could not read the configuration: {exc}"))
+        return EXIT_CORRUPT_STATE
 
-    if not legacy:
-        print("✓ Legacy config.json is empty — nothing to migrate.")
-        return
+    for name in GUARD_SECTIONS:
+        if not isinstance(old.get(name) or {}, dict):
+            print(_display_text(f"✗ {json_path}: {name} holds no settings. Correct or remove it."))
+            return EXIT_CORRUPT_STATE
 
-    # Build migration mapping: legacy JSON key → config.yaml dot-path
-    MIGRATION_MAP = {
-        "logging": None,  # nested dict — merged under "logging" key
-        "request_validation": "validation.mode",
-        "plugins": "plugins.enabled",
-    }
+    # Two settings had another place in config.json.
+    if isinstance(old.get("plugins"), list):
+        old = {**old, "plugins": {"enabled": old["plugins"]}}
 
-    # Load existing config.yaml
-    if config_path.exists() and _has_yaml:
-        try:
-            with open(config_path) as f:
-                yaml_cfg = _yaml.safe_load(f) or {}
-        except Exception:
-            yaml_cfg = {}
+    def joined(new: object, known: object) -> object:
+        if not isinstance(new, dict) or not isinstance(known, dict):
+            return new
+        return {**known, **{name: joined(new[name], known.get(name)) for name in new}}
+
+    old = dict(old)
+    for name in [name for name in old if "." in name]:
+        # One name, `a.b`, in config.json. The later value wins there.
+        value: object = old.pop(name)
+        head, *inner_names = name.split(".")
+        for part in reversed(inner_names):
+            value = {part: value}
+        old[head] = joined(value, old.get(head))
+    if "request_validation" in old:
+        mode = old.pop("request_validation")
+        section = old.get("validation", {})
+        if isinstance(section, dict):
+            old["validation"] = {"mode": mode, **section}
+
+    def missing(
+        new: Mapping[str, object], known: Mapping[str, object], at: tuple[str, ...] = ()
+    ) -> Iterator[tuple[tuple[str, ...], object]]:
+        for key, value in new.items():
+            inner = known.get(key)
+            if inner is None:
+                yield (*at, key), value
+            elif isinstance(inner, dict) and isinstance(value, dict):
+                yield from missing(value, inner, (*at, key))
+
+    limits: ConfigDict = {}
+    if present:
+        # One limit has more than one spelling: what is in effect now must stay.
+        limits, known_limits = guard_settings(old, present), guard_settings(present)
+        limits = {k: v for k, v in limits.items() if v is not None and known_limits.get(k) != v}
+        old = {name: old[name] for name in old if name not in GUARD_SECTIONS}
+    changes = [
+        *missing(old, present),
+        *missing({GUARD_SECTIONS[0]: limits}, {GUARD_SECTIONS[0]: {}}),
+    ]
+    if changes:
+        print("Settings to add to config.yaml:")
+        # Names only: a value can be a secret.
+        for parts, _ in changes:
+            print(_display_text(f"  {'.'.join(parts)}"))
     else:
-        yaml_cfg = {}
-
-    changes = []
-
-    # Merge logging section
-    if "logging" in legacy:
-        yaml_cfg.setdefault("logging", {}).update(legacy["logging"])
-        changes.append(f"  logging: {legacy['logging']}")
-
-    # Merge request_validation → validation.mode
-    if "request_validation" in legacy:
-        yaml_cfg.setdefault("validation", {})["mode"] = legacy["request_validation"]
-        changes.append(f"  validation.mode: {legacy['request_validation']}")
-
-    # Merge plugins → plugins.enabled
-    if "plugins" in legacy and isinstance(legacy["plugins"], list):
-        yaml_cfg.setdefault("plugins", {})["enabled"] = legacy["plugins"]
-        changes.append(f"  plugins.enabled: {legacy['plugins']}")
-
-    if not changes:
-        print("✓ No migratable sections found in config.json (logging/validation/plugins).")
-        print("  config.json may contain agent-specific settings — those remain in place.")
-        return
-
-    print("Changes to apply to config.yaml:")
-    for c in changes:
-        print(c)
+        print("✓ config.yaml already has all settings of config.json.")
     print()
-
-    if dry_run:
+    if getattr(args, "dry_run", False):
         print("(dry-run) — no changes written")
-        return
+        return EXIT_OK
 
-    # Write updated config.yaml
-    if _has_yaml:
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(config_path, "w") as f:
-            _yaml.dump(yaml_cfg, f, default_flow_style=False, allow_unicode=True)
-        print("✓ config.yaml updated")
-    else:
-        print("✗ PyYAML not installed — cannot write config.yaml (pip install pyyaml)")
-        return
-
-    # Rename legacy config.json → config.json.bak
-    bak_path = json_path.with_suffix(".json.bak")
+    backup = kept_name(json_path, "migrated")
     try:
-        json_path.rename(bak_path)
-        print(f"✓ {json_path.name} → {bak_path.name} (backup kept)")
-    except Exception as e:
-        print(f"⚠  Could not rename config.json: {e}")
-
+        if changes or active == json_path:
+            save_settings(changes)
+            print(_display_text(f"✓ {target.name} updated"))
+    except (OSError, ValueError) as exc:
+        print(_display_text(f"✗ Could not write the configuration: {exc}"))
+        return EXIT_CORRUPT_STATE
+    if json_path.exists() and may_write(json_path):
+        try:
+            os.replace(json_path, backup)
+        except OSError:
+            pass  # The message below tells it.
+    if json_path.exists():
+        print(
+            _display_text(f"⚠ {json_path} stays. Another program uses it, or you cannot move it.")
+        )
+    else:
+        print(_display_text(f"✓ {json_path.name} → {backup.name} (backup kept)"))
     print()
     print("✓ Migration complete. Run 'tokenpak config show' to verify.")
+    return EXIT_OK
 
 
 # ── Parser builders for new commands ─────────────────────────────────────────
@@ -7394,6 +7459,12 @@ def _build_config_mgmt_parser(sub: Subparsers) -> None:
         help="Also drop a placeholders-only .env.example under the TokenPak home",
     )
     p_init.set_defaults(func=cmd_config)
+
+    # set — one setting
+    p_set = csub.add_parser("set", help="Write one setting to the configuration file")
+    p_set.add_argument("key", help="Name of the setting, as `tokenpak config show` prints it")
+    p_set.add_argument("value", help="New value")
+    p_set.set_defaults(func=cmd_config_set)
 
     # doctor — read-only config-subsystem diagnostics
     p_doctor = csub.add_parser(
@@ -7570,7 +7641,15 @@ def main() -> None:
 
     # Also for the menu, the help texts and the errors before a command runs.
     with console_output(machine=False):
-        _main()
+        try:
+            _main()
+        except ValueError as exc:
+            from tokenpak.core.config_loader import ConfigFileError
+
+            if not isinstance(exc, ConfigFileError):
+                raise
+            print(_display_text(f"✖ {exc}"), file=sys.stderr)
+            sys.exit(1)
 
 
 def _main() -> None:

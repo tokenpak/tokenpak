@@ -1725,18 +1725,13 @@ def run_doctor(
     # config.json here is what made doctor say "no config" right after a
     # successful setup.
     from tokenpak import _paths as _tp_paths
+    from tokenpak.core.config_loader import read_file
 
     config_path = _tp_paths.config_read_path()
     if config_path is not None:
         parse_error: str | None = None
         try:
-            text = config_path.read_text()
-            if config_path.suffix == ".json":
-                json.loads(text)
-            else:
-                import yaml as _yaml
-
-                _yaml.safe_load(text)
+            read_file(config_path)
         except Exception as exc:
             parse_error = f"{type(exc).__name__}: {exc}"
         if parse_error is None:
@@ -1869,14 +1864,11 @@ def run_doctor(
         pass
 
     # Failover config
-    failover_cfg_path = tokenpak_dir / "config.yaml"
-    if failover_cfg_path.exists():
+    failover_cfg_path = config_path
+    if failover_cfg_path is not None:
         try:
-            import yaml
-
-            with open(failover_cfg_path) as _f:
-                _fc = yaml.safe_load(_f) or {}
-            fo = _fc.get("failover", {})
+            failover = read_file(failover_cfg_path).get("failover")
+            fo = cast(dict[str, Any], failover) if isinstance(failover, dict) else {}
             if fo.get("enabled") and fo.get("chain"):
                 _record(
                     "failover_config",
@@ -1899,7 +1891,7 @@ def run_doctor(
             _record(
                 "failover_config",
                 "warn",
-                f"Failover config     could not parse config.yaml: {_e}",
+                f"Failover config     could not parse {failover_cfg_path}: {_e}",
             )
     else:
         _record("failover_config", "pass", "Failover config     not configured (optional)")

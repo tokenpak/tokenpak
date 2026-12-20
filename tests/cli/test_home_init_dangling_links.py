@@ -1,5 +1,4 @@
 import errno
-import json
 import os
 import stat
 import subprocess
@@ -8,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from tokenpak import _paths
 from tokenpak.cli.commands.home_cmd import cmd_home_init
@@ -94,11 +94,11 @@ def test_provisions_canonical_home(tmp_path, run_home_init, linked):
 
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
-    config = canonical / "config.json"
-    assert isinstance(json.loads(config.read_bytes()), dict)
+    config = canonical / "config.yaml"
+    assert isinstance(yaml.safe_load(config.read_bytes()), dict)
     if linked:
         assert _link_info(canonical) == before
-        assert config.samefile(target / "config.json")
+        assert config.samefile(target / "config.yaml")
     else:
         assert config.parent.is_dir()
         assert not config.parent.is_symlink()
@@ -122,7 +122,9 @@ def test_provisions_selected_noncanonical_home(tmp_path, run_home_init, use_over
 
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
-    assert (destination / "config.json").is_file()
+    config = (destination / "config.yaml").read_text(encoding="utf-8")
+    assert "port:" in config if use_override else config == "{}"
+    assert not (destination / "config.json").exists()
     assert _link_info(canonical) == before
     assert not target.exists()
 

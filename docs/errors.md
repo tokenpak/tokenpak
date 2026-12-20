@@ -38,7 +38,7 @@ A required config field is missing.
 2. Use the suggested value or check documentation
 
 #### TP-E004: Invalid Config File
-Config file is invalid JSON or doesn't exist.
+Config file is not valid YAML or doesn't exist.
 
 **Common Causes:**
 - Config file has syntax errors
@@ -46,8 +46,8 @@ Config file is invalid JSON or doesn't exist.
 - File was deleted
 
 **Fix:**
-1. Check file exists: `ls /path/to/config.json`
-2. Validate JSON: `python -m json.tool /path/to/config.json`
+1. Show the file in effect: `tokenpak config path`
+2. Check it: `tokenpak home validate`
 3. Fix syntax errors or update file path
 
 ---

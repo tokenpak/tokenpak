@@ -303,50 +303,42 @@ TokenPak exits on startup with config-related errors, or loads with unexpected d
 ### Diagnose
 
 ```bash
-# Check if a config file exists
-ls -la ~/.tokenpak/config.json 2>/dev/null || echo "No config file found"
+# Show the file in effect
+tokenpak config path
 
-# Validate JSON syntax
-python3 -m json.tool ~/.tokenpak/config.json
+# Check that it can be read
+tokenpak home validate
 
 # Check environment variable overrides
 printenv | grep TOKENPAK_
 ```
 
-### Cause A: JSON syntax errors
+### Cause A: YAML syntax errors
 
-**Fix:**
-```bash
-# Find the error
-python3 -m json.tool ~/.tokenpak/config.json
-# Python will report the line and column of the syntax error
+`tokenpak home validate` reports the line and column of the error. Common issues:
 
-# Common issues:
-# - Trailing comma on last item in object/array
-# - Missing quotes on keys
-# - Single quotes instead of double quotes
-```
+- A missing space after the colon: `port:8766` → should be `port: 8766`
+- A tab in the indentation → use spaces
+- A `:` or `#` in a text without quotes
 
 ### Cause B: Wrong data types
 
 For example, `port` must be an integer, not a string.
 
 **Fix:**
-```json
-{
- "port": 8766,
- "mode": "hybrid",
- "compression": {
- "enabled": true,
- "threshold_tokens": 1500
- }
-}
+```yaml
+port: 8766
+mode: hybrid
+compression:
+  enabled: true
+  threshold_tokens: 1500
 ```
 
-Common type mistakes:
-- `"port": "8766"` → should be `"port": 8766`
-- `"enabled": "true"` → should be `"enabled": true`
-- `"threshold_tokens": "1500"` → should be `"threshold_tokens": 1500`
+`tokenpak config set <name> <value>` checks the type before it writes:
+
+```bash
+tokenpak config set port 8766
+```
 
 The compression fields remain type-checked for compatibility. `enabled` does
 not control body compaction in the default HTTP path; `threshold_tokens` is
@@ -354,23 +346,16 @@ used only by explicit `compact_request_body` callers.
 
 ### Cause C: Config file not found
 
-TokenPak looks for config in this order:
-1. Path specified via `--config` flag
-2. `TOKENPAK_CONFIG` environment variable
-3. `~/.tokenpak/config.json`
-4. Environment variables (`TOKENPAK_PORT`, `TOKENPAK_MODE`, etc.)
-5. Built-in defaults
+TokenPak looks for a setting in this order:
+1. Environment variables (`TOKENPAK_PORT`, `TOKENPAK_MODE`, etc.)
+2. The configuration file: the one that `TOKENPAK_CONFIG` names, or `config.yaml`
+   in `TOKENPAK_HOME`, `~/.tpk` or `~/.tokenpak`
+3. Built-in defaults
 
 **Fix:**
 ```bash
-# Create a minimal config
-mkdir -p ~/.tokenpak
-cat > ~/.tokenpak/config.json << 'EOF'
-{
- "port": 8766,
- "mode": "hybrid"
-}
-EOF
+# Create the file with the default values
+tokenpak config init
 
 # Or use env vars (no config file needed)
 export TOKENPAK_PORT=8766
@@ -433,8 +418,8 @@ docker run -d \
 ```bash
 # Mount your config file
 docker run -d \
- -v ~/.tokenpak/config.json:/app/config.json \
- -e TOKENPAK_CONFIG=/app/config.json \
+ -v ~/.tpk/config.yaml:/app/config.yaml \
+ -e TOKENPAK_CONFIG=/app/config.yaml \
  -p 8766:8766 \
  tokenpak:latest
 ```

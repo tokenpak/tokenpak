@@ -157,7 +157,7 @@ class TestBuildRecommendations(unittest.TestCase):
             self._make_redundancy(dup=0, stale=0, total=0, tokens=0),
         )
         comp_rec = recs[0]
-        self.assertIn("tokenpak config set compression", comp_rec["apply_cmd"])
+        self.assertIn("tokenpak config set mode", comp_rec["apply_cmd"])
 
     def test_redundancy_rec_has_prune_cmd(self):
         model_data = self._make_model(alt=None)
@@ -202,7 +202,7 @@ def test_optimize_json_without_license_or_database(session, capsys):
     assert data["redundancy"]["total_redundant_blocks"] == 0
     assert data["redundancy"]["redundant_tokens"] == 0
     assert len(data["recommendations"]) == 1
-    assert data["recommendations"][0]["apply_cmd"] == "tokenpak config set compression aggressive"
+    assert data["recommendations"][0]["apply_cmd"] == "tokenpak config set mode aggressive"
 
 
 _OPTIMIZE_CHILD = """

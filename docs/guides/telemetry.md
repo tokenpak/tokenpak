@@ -219,8 +219,8 @@ All telemetry is stored in a local SQLite database (default: `~/.tokenpak/monito
 # Custom location
 tokenpak serve --db ~/my-stats.db
 
-# Or in config
-tokenpak config set db.path ~/.tokenpak/stats.db
+# Or for all commands of this shell
+TOKENPAK_DB=~/my-stats.db tokenpak serve
 ```
 
 ### Pruning Old Data

@@ -228,29 +228,28 @@ def run_doctor(environ: Optional[Mapping[str, str]] = None) -> tuple[list[Check]
         checks.append(Check("D1", "home_resolution", "ok", f"home = {home} (rule: {rule})"))
 
     # D2 — config file presence + parse.
-    config_path = home / "config.yaml"
-    if config_path.is_file():
-        parse_ok = True
-        try:
-            import yaml  # noqa: PLC0415
+    from tokenpak.core.config_loader import config_read_path, read_file
 
-            with open(config_path, "r", encoding="utf-8") as fh:
-                yaml.safe_load(fh)
-        except ImportError:
-            parse_ok = True  # cannot parse without yaml; treat as present
-        except Exception:
-            parse_ok = False
-        if parse_ok:
+    config_path = config_read_path()
+    if config_path.is_file():
+        try:
+            read_file(config_path)
+        except (OSError, ValueError):
             checks.append(
-                Check("D2", "config_file", "ok", f"config.yaml present + parses ({config_path})")
+                Check(
+                    "D2",
+                    "config_file",
+                    "fail",
+                    f"{config_path.name} present but unparseable ({config_path})",
+                )
             )
         else:
             checks.append(
                 Check(
                     "D2",
                     "config_file",
-                    "fail",
-                    f"config.yaml present but unparseable ({config_path})",
+                    "ok",
+                    f"{config_path.name} present + parses ({config_path})",
                 )
             )
     else:
