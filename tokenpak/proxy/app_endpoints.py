@@ -531,15 +531,13 @@ def _handle_vault_search(handler: Any, qs: dict[str, list[str]]) -> None:
     for block, score in results:
         block_id = block.get("block_id") or block.get("id") or ""
         source = str(block.get("source_type") or "vault")
-        token_value = block.get("tokens") or block.get("raw_tokens") or 0
-        tokens = int(token_value) if isinstance(token_value, (int, float, str)) else 0
         preview_value = block.get("title") or block.get("summary") or ""
         preview = str(preview_value)[:200]
         row: dict[str, object] = {
             "block_id": block_id,
-            "path": block.get("path") or block.get("source_path", ""),
+            "path": _block_path(block),
             "score": round(float(score), 3),
-            "tokens": tokens,
+            "tokens": _block_tokens(block),
             "preview": preview,
             "source": source,
         }
@@ -557,6 +555,15 @@ def _handle_vault_search(handler: Any, qs: dict[str, list[str]]) -> None:
                 }
         out.append(row)
     _send_json(handler, 200, {"query": query, "count": len(out), "results": out})
+
+
+def _block_path(block: Mapping[str, Any]) -> Any:
+    return block.get("path") or block.get("source_path", "")
+
+
+def _block_tokens(block: Mapping[str, Any]) -> int:
+    value = block.get("tokens") or block.get("raw_tokens") or 0
+    return int(value) if isinstance(value, (int, float, str)) else 0
 
 
 def _handle_vault_block(handler: Any, block_id: str) -> None:
@@ -602,8 +609,8 @@ def _handle_vault_block(handler: Any, block_id: str) -> None:
         200,
         {
             "block_id": block_id,
-            "path": meta.get("path", ""),
-            "tokens": int(meta.get("tokens", 0) or 0),
+            "path": _block_path(meta),
+            "tokens": _block_tokens(meta),
             "content": content,
         },
     )
@@ -647,7 +654,7 @@ def _get_journal_store() -> Any:
 def _read_journal(read: Callable[[Any], list[Any]]) -> list[Any]:
     """What *read* finds in the journal.
 
-    A GET request makes no database, and it does not wait for a program that writes.
+    A GET request makes no database. A program that writes does not stop it.
     """
     from tokenpak.companion.journal.store import JournalStore
 
@@ -657,8 +664,10 @@ def _read_journal(read: Callable[[Any], list[Any]]) -> list[Any]:
         return []
     try:
         return read(store)
-    except sqlite3.Error:
-        return read(_get_journal_store())  # It brings the tables of an older version up to date.
+    except sqlite3.Error as exc:
+        if "locked" in str(exc):
+            raise
+        return read(_get_journal_store())  # It makes the tables or columns that are missing.
 
 
 # ---------------------------------------------------------------------------

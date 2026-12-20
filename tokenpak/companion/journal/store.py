@@ -53,11 +53,15 @@ class SessionRecord:
     capsule_path: Optional[str] = None
 
 
+_READER_WAIT_MS = 500
+
+
 class JournalStore:
     """Persistent session journal backed by SQLite.
 
-    With *read_only* it makes no file and no table. Only the waiting lines of the
-    prompt hook go in first, because they are a part of the journal.
+    With *read_only* it makes no journal and no table. Only the waiting lines of the
+    prompt hook go in first, because they are a part of the journal. While another
+    program writes, they can wait until the next time.
     """
 
     def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
@@ -68,7 +72,7 @@ class JournalStore:
         if not read_only:
             self._init_db()
         elif db_path.name == "journal.db":
-            _db.flush_pre_send_events(db_path.parent)
+            _db.flush_pre_send_events(db_path.parent, wait_ms=_READER_WAIT_MS)
 
     def _init_db(self) -> None:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)

@@ -741,7 +741,7 @@ def answering(monkeypatch):
             server.paths.append(self.path)
             self.send_response(server.status)
             if server.length:
-                self.send_header("Content-Length", str(len(server.body)))
+                self.send_header("Content-Length", str(len(server.body) + server.missing))
             self.end_headers()
             try:
                 self.wfile.write(server.body)
@@ -755,6 +755,7 @@ def answering(monkeypatch):
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
     server.status, server.body, server.length, server.paths = 200, b"{}", True, []
+    server.missing = 0  # bytes that the header promises and the server does not send
     monkeypatch.setattr(mcp_tools, "_MAX_PROXY_ANSWER_BYTES", 1000)
     monkeypatch.setenv("TOKENPAK_PROXY_URL", f"http://127.0.0.1:{server.server_port}")
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -798,6 +799,15 @@ def test_an_answer_that_is_not_json(answering, body):
     answering.body = body
     status, given = mcp_tools._proxy_request("GET", "/x")
     assert (status, given["error"]) == (200, "invalid_json")
+
+
+def test_an_answer_that_stops_early_is_no_answer(answering):
+    answering.body, answering.missing = b'{"ok": true}', 5
+    status, given = mcp_tools._proxy_request("GET", "/x")
+    assert (status, given["error"]) == (0, "proxy_unreachable")
+    answering.status = 500
+    status, given = mcp_tools._proxy_request("GET", "/x")
+    assert (status, given["error"]) == (500, "http_500")
 
 
 def test_a_tool_tells_that_the_answer_was_too_long(answering, monkeypatch, tmp_path):

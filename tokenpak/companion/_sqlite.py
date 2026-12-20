@@ -745,7 +745,7 @@ def _quarantine_invalid_pre_send_events(
             pass
 
 
-def flush_pre_send_events(base_dir: Path | str) -> int:
+def flush_pre_send_events(base_dir: Path | str, *, wait_ms: int = BUSY_TIMEOUT_MS) -> int:
     """Materialise queued hook intents into both SQLite stores.
 
     Events remain pending unless the journal transaction *and* the cost
@@ -753,6 +753,7 @@ def flush_pre_send_events(base_dir: Path | str) -> int:
     canonical content hash and estimate upserts reject timestamp regression.
     Multiple flush workers may overlap without losing or double-counting data.
     Returns the number of event files removed after successful materialisation.
+    ``wait_ms`` is the longest wait for another writer of each store.
     """
     base_dir = Path(base_dir)
     events, invalid = _read_pre_send_events(base_dir)
@@ -764,7 +765,7 @@ def flush_pre_send_events(base_dir: Path | str) -> int:
     journal_path = base_dir / "journal.db"
     try:
         journal_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = connect(journal_path)
+        conn = connect(journal_path, wait_ms=wait_ms)
         try:
             with _write_transaction(conn):
                 ensure_journal_schema(conn)
@@ -803,7 +804,7 @@ def flush_pre_send_events(base_dir: Path | str) -> int:
     if cost_events:
         budget_path = base_dir / "budget.db"
         try:
-            conn = connect(budget_path)
+            conn = connect(budget_path, wait_ms=wait_ms)
             try:
                 with _write_transaction(conn):
                     ensure_costs_schema(conn)

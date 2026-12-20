@@ -608,6 +608,7 @@ def _handle_session_info(state: CompanionState, args: dict[str, Any]) -> str:
 # Per 2026-04-17 architecture: proxy owns the state, companion calls it.
 # ---------------------------------------------------------------------------
 
+import http.client as _http_client
 import math as _math
 import os as _os
 import socket as _socket
@@ -672,7 +673,12 @@ def _read_answer(response: Any) -> Any:
     """The JSON of an answer. Raises ValueError when it is too long or not JSON."""
     raw = response.read(_MAX_PROXY_ANSWER_BYTES + 1)
     if len(raw) > _MAX_PROXY_ANSWER_BYTES:
-        raise _AnswerTooLongError(f"the answer is longer than {_MAX_PROXY_ANSWER_BYTES} bytes")
+        raise _AnswerTooLongError(
+            f"the answer is longer than {_MAX_PROXY_ANSWER_BYTES} bytes, ask for less"
+        )
+    missing = getattr(response, "length", None)
+    if isinstance(missing, int) and missing > 0:  # `read` with a limit tells nothing of a cut.
+        raise _http_client.IncompleteRead(raw, missing)
     return json.loads(raw.decode("utf-8"))
 
 

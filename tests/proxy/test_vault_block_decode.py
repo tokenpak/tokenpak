@@ -4,6 +4,7 @@
 import json
 import os
 import sqlite3
+import time
 from contextlib import closing
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -11,6 +12,7 @@ from urllib.parse import quote
 import pytest
 
 from tests.proxy.test_app_endpoint_dispatch import _fake_handler
+from tokenpak.companion import _sqlite
 from tokenpak.companion.journal.store import JournalStore
 from tokenpak.companion.mcp import tools as mcp_tools
 from tokenpak.proxy import app_endpoints, server, vault_bridge
@@ -58,6 +60,12 @@ def test_an_encoded_id_gives_its_block(index, block_id):
     assert (status, body["block_id"]) == (200, block_id)
     if "?" not in block_id or os.name != "nt":
         assert body["content"] == TEXTS[block_id]
+
+
+def test_a_block_of_a_real_index_has_its_path_and_size(index):
+    index.blocks["guide.md#1a2b"] = {"source_path": "guide.md", "raw_tokens": 7}
+    status, body = get(ROUTE + "guide.md%231a2b")
+    assert (status, body["path"], body["tokens"]) == (200, "guide.md", 7)
 
 
 def test_the_tool_reads_a_block_through_a_real_proxy(recording_proxy, index, monkeypatch):
@@ -153,6 +161,30 @@ def test_a_get_works_while_another_program_writes(journal, path):
         status, body = get(path)
         writer.execute("ROLLBACK")
     assert status == 200 and len(rows(body)) == (path == ROUTES[1])
+
+
+def test_a_waiting_line_does_not_stop_a_get(journal):
+    """The line of the prompt hook goes in when no other program writes."""
+    JournalStore(journal).add_entry("session-1", "user", "before")
+    _sqlite.queue_pre_send_event(
+        journal.parent,
+        session_id="session-1",
+        timestamp=time.time(),
+        date="2026-01-01",
+        entry_type="auto",
+        content="waiting",
+        metadata_json="{}",
+        tokens_est=1,
+        cost_est=0.0,
+    )
+    with closing(sqlite3.connect(journal, isolation_level=None)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        status, body = get(ROUTES[1])
+        assert time.monotonic() - started < 4  # A tool waits 5 seconds for the answer.
+        writer.execute("ROLLBACK")
+    assert (status, [row["content"] for row in rows(body)]) == (200, ["before"])
+    assert {row["content"] for row in rows(get(ROUTES[1])[1])} == {"before", "waiting"}
 
 
 @pytest.mark.parametrize("path", ROUTES)
