@@ -63,6 +63,7 @@ import httpx
 import yaml
 
 from tokenpak import _paths
+from tokenpak._proxy_url import proxy_base_url
 from tokenpak.models import get_registry as _get_registry
 
 # ── Data classes ────────────────────────────────────────────────────────
@@ -125,7 +126,7 @@ class ArmConfig:
             self.format = reg.get("format", self.provider)
         if not self.base_url:
             if self.platform == "proxy":
-                self.base_url = os.environ.get("TOKENPAK_PROXY_URL", "http://localhost:8766")
+                self.base_url = proxy_base_url()
             else:
                 self.base_url = reg.get("base_url", "")
         if not self.api_key_env:

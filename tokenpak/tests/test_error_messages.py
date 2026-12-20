@@ -19,18 +19,6 @@ from tokenpak.sdk.integrations.litellm.middleware import TokenPakMiddleware
 class TestConfigErrors:
     """Test config validation error messages."""
 
-    def test_missing_required_field(self):
-        """Missing 'api_keys' should suggest adding it."""
-        validator = ConfigValidator()
-        config = {"port": 8766}  # Missing api_keys
-        errors = validator.validate(config)
-
-        assert len(errors) == 1
-        assert errors[0].field == "api_keys"
-        assert "required" in errors[0].message.lower()
-        assert "add" in errors[0].suggestion.lower()
-        assert "api_keys" in errors[0].suggestion
-
     def test_invalid_port_type(self):
         """Port as string should say it needs to be int."""
         validator = ConfigValidator()

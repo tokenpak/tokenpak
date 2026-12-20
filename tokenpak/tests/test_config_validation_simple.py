@@ -9,11 +9,9 @@ from tokenpak.core.config_validator import ConfigValidator
 class TestBasicConfigValidation:
     """Test: Basic configuration validation."""
 
-    def test_empty_config_fails(self):
-        """Empty config fails (missing api_keys)."""
-        validator = ConfigValidator()
-        errors = validator.validate({})
-        assert len(errors) > 0
+    def test_empty_config_passes(self):
+        """Every setting has a default."""
+        assert ConfigValidator().validate({}) == []
 
     def test_valid_config_passes(self):
         """Config with api_keys passes."""

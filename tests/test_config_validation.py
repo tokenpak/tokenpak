@@ -76,24 +76,10 @@ class TestConfigValidatorRequired:
         errors = validator.validate(config)
         assert len(errors) == 0
 
-    def test_missing_api_keys(self):
-        """Missing api_keys produces error."""
-        config = {}
-        validator = ConfigValidator()
-        errors = validator.validate(config)
-        assert len(errors) == 1
-        assert errors[0].field == "api_keys"
-        assert "missing" in errors[0].actual.lower()
-
-    def test_error_has_suggestion(self):
-        """Each error includes a fix suggestion."""
-        config = {}
-        validator = ConfigValidator()
-        errors = validator.validate(config)
-        assert len(errors) > 0
-        for err in errors:
-            assert err.suggestion
-            assert len(err.suggestion) > 0
+    def test_no_provider_key_is_needed(self):
+        """The client has its own key or sign-in."""
+        for config in ({}, {"api_keys": {}}, {"api_keys": None}, {"port": 8766}):
+            assert ConfigValidator().validate(config) == []
 
 
 class TestConfigValidatorTypes:
@@ -344,7 +330,6 @@ class TestConfigValidatorMultipleErrors:
         """All validation categories produce errors."""
         with tempfile.TemporaryDirectory() as tmpdir:
             config = {
-                # api_keys is missing (required)
                 "port": 100,  # out of range
                 "cache_ttl": -1,  # out of range
                 "log_dir": "/nonexistent/path",  # path missing
@@ -356,7 +341,6 @@ class TestConfigValidatorMultipleErrors:
             errors = validator.validate(config)
             assert len(errors) >= 4
             fields = [e.field for e in errors]
-            assert "api_keys" in fields
             assert "port" in fields
             assert "cache_ttl" in fields
             assert "log_dir" in fields

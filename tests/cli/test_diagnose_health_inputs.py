@@ -81,7 +81,7 @@ def test_reachable_health_preserves_uptime_contract(diagnose, value, seconds, su
     wire = json.dumps(health).encode()
     proxy, tcp = diagnose(wire)
     tcp.assert_not_called()
-    message = f"Proxy: Listening on 0.0.0.0:8766 (status=degraded, 0 requests{suffix})"
+    message = f"Proxy: Listening on 127.0.0.1:8766 (status=degraded, 0 requests{suffix})"
     assert proxy["severity"] == "ok"
     assert proxy["message"] == message
     assert {

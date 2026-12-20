@@ -178,10 +178,9 @@ def snapshot(port: Optional[int] = None, *, probe: bool = True) -> LifecycleSnap
     from tokenpak import _paths
 
     if port is None:
-        try:
-            port = int(os.environ.get("TOKENPAK_PORT", "8766"))
-        except ValueError:
-            port = 8766
+        from tokenpak.core.runtime._proxy_port import selected_port
+
+        port = selected_port(strict=False)
 
     pid, source = read_pid()
     snap = LifecycleSnapshot(port=port, pid=pid, pid_source=source)
@@ -208,7 +207,8 @@ def snapshot(port: Optional[int] = None, *, probe: bool = True) -> LifecycleSnap
 
 def _client_routed(port: int) -> bool:
     """Best-effort check that a supported client points at our proxy."""
-    base = f"http://localhost:{port}"
+    # `integrate` and `install` spell the loopback address differently.
+    bases = (f"http://localhost:{port}", f"http://127.0.0.1:{port}")
     for env_var in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "ANTHROPIC_API_URL"):
         if str(os.environ.get(env_var, "")).rstrip("/").endswith(f":{port}"):
             return True
@@ -219,7 +219,7 @@ def _client_routed(port: int) -> bool:
             env = data.get("env") if isinstance(data, dict) else None
             if isinstance(env, dict):
                 for value in env.values():
-                    if isinstance(value, str) and base in value:
+                    if isinstance(value, str) and any(base in value for base in bases):
                         return True
     except Exception:
         pass

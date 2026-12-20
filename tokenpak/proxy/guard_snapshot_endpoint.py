@@ -16,8 +16,11 @@ import os
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
+
+if TYPE_CHECKING:
+    from .spend_guard.policy import SpendGuardConfig
 
 _MAX_BODY = 4096
 _ROLLING_FIELDS = (
@@ -49,14 +52,19 @@ def _raw_config():
         )
         if not callable(parser):
             raise ValueError("config parser unavailable")
-        with path.open(encoding="utf-8") as handle:
-            raw = parser(handle)
+        try:
+            with path.open(encoding="utf-8") as handle:
+                raw = parser(handle)
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{path}: {exc}") from None
+        # An empty file too: the proxy can still have limits from before, or
+        # from the file of another home, and this reader must not drop them.
         if not isinstance(raw, dict) or not all(isinstance(k, str) for k in raw):
-            raise ValueError("config must be an object")
+            raise ValueError(f"{path}: config must be an object")
     return raw
 
 
-def _effective_config():
+def _effective_config() -> SpendGuardConfig:
     """Use the effective policy parser without config migration or writes."""
     from tokenpak.proxy.spend_guard.policy import load_config
 
