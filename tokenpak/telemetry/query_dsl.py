@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from tokenpak.core._ledger_rows import ANSWERED
+from tokenpak.core._usage_facts import removed_sql
 from tokenpak.models import detect_provider
 from tokenpak.telemetry.pricing_rates import get_rates
 from tokenpak.telemetry.query_models import (
@@ -391,10 +392,10 @@ def _savings_totals(conn: sqlite3.Connection, window: tuple[str, str]) -> _Savin
     The cache read of a request is the provider's count when the provider
     reported usage, else the monitor's count. Each request with a known
     cache read contributes to the hit rate. Only rows with a priced cost
-    basis contribute dollars, and only proxy-managed rows contribute
-    savings. A column that older stores lack takes the value its rows had
-    before the column existed. Group once so a concurrent commit cannot move
-    the denominator between queries.
+    basis contribute dollars. Cache reads are savings only in proxy-managed
+    rows, compression where ``removed_sql`` says so. A column that older
+    stores lack takes the value its rows had before the column existed. Group
+    once so a concurrent commit cannot move the denominator between queries.
     """
     columns = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(requests)")}
     if {"provider_usage_source", "provider_cache_read_tokens"} <= columns:
@@ -431,15 +432,12 @@ def _savings_totals(conn: sqlite3.Connection, window: tuple[str, str]) -> _Savin
                           AND read_tokens > 0 THEN 1 END) AS hits,
                     SUM(CASE WHEN proxy AND typeof(read_tokens) = 'integer' AND read_tokens > 0
                           THEN read_tokens ELSE 0 END) AS cache_read,
-                    SUM(CASE WHEN proxy AND typeof(compressed_tokens) = 'integer'
-                          AND compressed_tokens > 0 THEN compressed_tokens ELSE 0 END) AS compressed,
+                    SUM(removed) AS compressed,
                     SUM(CASE WHEN priced AND proxy AND typeof(read_tokens) = 'integer'
                           AND read_tokens > 0 THEN read_tokens ELSE 0 END) AS priced_cache_read,
-                    SUM(CASE WHEN priced AND proxy AND typeof(compressed_tokens) = 'integer'
-                          AND compressed_tokens > 0 THEN compressed_tokens ELSE 0 END)
-                          AS priced_compressed
+                    SUM(CASE WHEN priced THEN removed ELSE 0 END) AS priced_compressed
              FROM (SELECT model, estimated_cost, input_tokens, {output} AS output_tokens,
-                          {read} AS read_tokens, compressed_tokens,
+                          {read} AS read_tokens, {removed_sql(columns)} AS removed,
                           {priced} AS priced, {proxy} AS proxy
                    FROM requests WHERE timestamp >= ? AND timestamp < ?
                    AND status_code BETWEEN 200 AND 299)
@@ -471,8 +469,9 @@ def get_savings_report(db_path: str | Path | None = None, days: int = 30) -> Sav
     """Query token/cost savings from the monitor DB.
 
     Only proxy-caused savings are counted in ``savings_amount``: a row's
-    compression and cache-read tokens are credited only when its
-    ``cache_origin`` is ``'proxy'``. Client-caused caching
+    cache-read tokens are credited only when its ``cache_origin`` is
+    ``'proxy'``, and its compression when TokenPak did it, whoever caused the
+    cache reads. Client-caused caching
     (``cache_origin='client'``, e.g. an agent's own prompt caching) and rows
     of unknown origin are excluded from the dollar/percentage totals — the
     same exclusion the live proxy's own savings accounting applies
@@ -607,9 +606,7 @@ def get_model_compression_breakdown(
                 "SELECT model, COUNT(*) as req_count, "
                 "COALESCE(AVG(input_tokens + compressed_tokens),0) as avg_raw, "
                 "COALESCE(AVG(input_tokens),0) as avg_final, "
-                "COALESCE(SUM(compressed_tokens),0) as tokens_saved, "
-                "COALESCE(SUM(CASE WHEN cache_origin='proxy' THEN compressed_tokens "
-                "ELSE 0 END),0) as comp_proxy "
+                f"COALESCE(SUM({removed_sql(columns)}),0) as tokens_saved "
                 f"FROM requests WHERE timestamp >= ? AND timestamp < ? AND {ANSWERED} "
                 "AND model IS NOT NULL AND model != '' "
                 "GROUP BY model ORDER BY tokens_saved DESC",
@@ -617,23 +614,9 @@ def get_model_compression_breakdown(
             )
             rows = cur.fetchall()
         except sqlite3.OperationalError as exc:
-            if "no such column" in str(exc) and "cache_origin" in str(exc):
-                cur.execute(
-                    "SELECT model, COUNT(*) as req_count, "
-                    "COALESCE(AVG(input_tokens + compressed_tokens),0) as avg_raw, "
-                    "COALESCE(AVG(input_tokens),0) as avg_final, "
-                    "COALESCE(SUM(compressed_tokens),0) as tokens_saved, "
-                    "COALESCE(SUM(compressed_tokens),0) as comp_proxy "
-                    f"FROM requests WHERE timestamp >= ? AND timestamp < ? AND {ANSWERED} "
-                    "AND model IS NOT NULL AND model != '' "
-                    "GROUP BY model ORDER BY tokens_saved DESC",
-                    window,
-                )
-                rows = cur.fetchall()
-            elif "no such table" in str(exc):
+            if "no such table" in str(exc):
                 return []
-            else:
-                raise
+            raise
 
         results = []
         for r in rows:
@@ -642,13 +625,13 @@ def get_model_compression_breakdown(
             # Compression ratio: final / raw (< 1.0 means compressed; 1.0 if no data)
             ratio = (avg_final / avg_raw) if avg_raw > 0 else 1.0
             model = r["model"] or "unknown"
-            savings_amount = (r["comp_proxy"] or 0) / 1_000_000 * get_rates(model).get("input", 0.0)
+            savings_amount = r["tokens_saved"] / 1_000_000 * get_rates(model).get("input", 0.0)
             results.append(
                 ModelCompressionBreakdown(
                     model=model,
                     request_count=r["req_count"],
                     avg_compression_ratio=round(ratio, 4),
-                    tokens_saved=max(int(r["tokens_saved"] or 0), 0),
+                    tokens_saved=r["tokens_saved"],
                     avg_raw_tokens=round(avg_raw, 1),
                     avg_final_tokens=round(avg_final, 1),
                     savings_amount=round(savings_amount, 6),

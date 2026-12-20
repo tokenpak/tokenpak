@@ -345,9 +345,9 @@ class TestProxyMetricsCollector(unittest.TestCase):
         output = "\n".join(lines)
         self.assertIn("tokenpak_cache_hit_ratio 0.2", output)
 
-    def test_query_telemetry_db_nonexistent_returns_empty(self):
+    def test_query_ledger_nonexistent_returns_empty(self):
         collector = self._make_collector()
-        rows = collector._query_telemetry_db()
+        rows = collector._query_ledger()
         self.assertEqual(rows, [])
 
 
