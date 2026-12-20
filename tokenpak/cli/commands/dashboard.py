@@ -5,7 +5,7 @@ Phase 3 Deliverable 5.
 
 Shows:
   - Proxy status (running/stopped, uptime)
-  - Request stats for the last hour
+  - Request stats since the proxy started
   - Compression stats
   - Auth profile status
   - Recent errors
@@ -30,6 +30,7 @@ from urllib.parse import urlsplit
 
 from tokenpak import _paths
 from tokenpak._proxy_url import proxy_base_url
+from tokenpak.core._usage_facts import measurement as _measurement
 from tokenpak.platform.capabilities import _detect_dashboard_capabilities
 
 from ._ssh_target import ssh_target
@@ -331,6 +332,22 @@ def _read_only_commands(layout: str) -> list[Dict[str, Any]]:
     ]
 
 
+#: The names of a counter in ``/stats``, in ``/stats/session`` and in older versions.
+_REQUESTS = ("requests", "session_requests", "total_requests")
+_ERRORS = ("errors", "total_errors")
+_TOKENS_IN = ("tokens_in", "prompt_tokens", "input_tokens", "tokens_raw")
+_TOKENS_OUT = ("tokens_out", "completion_tokens", "output_tokens")
+_TOKENS_SAVED = ("saved_tokens", "tokens_saved")
+_COST = ("cost_usd", "estimated_cost", "total_cost_usd", "cost", "total_cost")
+_COST_SAVED = (
+    "saved_dollars",
+    "cost_saved_usd",
+    "saved_usd",
+    "cost_saved",
+    "session_total_saved",
+)
+
+
 def _field_measure(
     data: Dict[str, Any] | None,
     keys: tuple[str, ...],
@@ -339,19 +356,41 @@ def _field_measure(
     unit: str | None = None,
     missing_state: str = "not_measured",
 ) -> Dict[str, Any]:
-    if not data:
-        return _measure(None, state=missing_state, source=source, unit=unit)
+    """The first of *keys* with a value. One with a unit must be a number."""
     for key in keys:
-        if key in data and data[key] is not None:
-            return _measure(data[key], state="measured", source=source, unit=unit)
+        value = (data or {}).get(key)
+        # A counter of the proxy is a finite number of 0 or more.
+        if (_measurement(value) if unit else value) is not None:
+            return _measure(value, state="measured", source=source, unit=unit)
     return _measure(None, state=missing_state, source=source, unit=unit)
+
+
+def _proxy_counters(
+    stats: Dict[str, Any] | None, session: Dict[str, Any] | None
+) -> Dict[str, Any] | None:
+    """The counters of the proxy since its start, in one flat object.
+
+    ``/stats`` has them below ``session``. ``/stats/session`` is flat, with other names.
+    """
+    counters = (stats or {}).get("session")
+    if isinstance(counters, dict):
+        return {**(stats or {}), **counters}
+    return stats or session
 
 
 def _compression_percent(data: Dict[str, Any] | None) -> Dict[str, Any]:
     if not data:
         return _measure(None, state="not_measured", source="proxy_stats", unit="percent")
-    ratio = data.get("avg_compression_ratio", data.get("compression_ratio"))
-    if not isinstance(ratio, (int, float)) or ratio <= 0:
+    ratio = _measurement(data.get("avg_compression_ratio", data.get("compression_ratio")))
+    total, saved = (
+        _field_measure(data, keys, source="proxy_stats", unit="tokens")["value"]
+        for keys in (_TOKENS_IN, _TOKENS_SAVED)
+    )
+    if not ratio and total and saved is not None:
+        ratio = saved / total
+        if ratio == 0:
+            return _measure(0.0, state="measured", source="proxy_stats", unit="percent")
+    if not ratio:
         return _measure(None, state="not_measured", source="proxy_stats", unit="percent")
     if ratio > 1.0:
         value = (1.0 - 1.0 / ratio) * 100
@@ -573,7 +612,7 @@ def collect_dashboard_snapshot(layout: str = "home") -> Dict[str, Any]:
     stats = _http_get("/stats", port=port)
     stats_session = _http_get("/stats/session", port=port)
     degradation = _http_get("/degradation", port=port)
-    req_data = stats or stats_session
+    req_data = _proxy_counters(stats, stats_session)
 
     auth_profiles_path = _auth_profiles_file()
     fleet_config_path = _fleet_config_file()
@@ -667,21 +706,15 @@ def collect_dashboard_snapshot(layout: str = "home") -> Dict[str, Any]:
                 "source": "proxy_health",
                 "port": port,
             },
-            "requests": _field_measure(
-                req_data, ("requests", "total_requests"), source="proxy_stats", unit="count"
-            ),
-            "errors": _field_measure(
-                req_data, ("errors", "total_errors"), source="proxy_stats", unit="count"
-            ),
+            "requests": _field_measure(req_data, _REQUESTS, source="proxy_stats", unit="count"),
+            "errors": _field_measure(req_data, _ERRORS, source="proxy_stats", unit="count"),
             "avg_latency_ms": _field_measure(
                 req_data, ("avg_latency_ms", "latency_avg_ms"), source="proxy_stats", unit="ms"
             ),
-            "tokens_in": _field_measure(
-                req_data, ("tokens_in", "prompt_tokens"), source="proxy_stats", unit="tokens"
-            ),
+            "tokens_in": _field_measure(req_data, _TOKENS_IN, source="proxy_stats", unit="tokens"),
             "tokens_out": _field_measure(
                 req_data,
-                ("tokens_out", "completion_tokens"),
+                _TOKENS_OUT,
                 source="proxy_stats",
                 unit="tokens",
             ),
@@ -717,22 +750,25 @@ def collect_dashboard_snapshot(layout: str = "home") -> Dict[str, Any]:
         "spend": {
             "cost_usd": _field_measure(
                 req_data,
-                ("cost_usd", "estimated_cost", "total_cost_usd"),
+                _COST,
                 source="proxy_stats",
                 unit="usd",
             ),
             "saved_tokens": _field_measure(
-                req_data, ("saved_tokens",), source="proxy_stats", unit="tokens"
+                req_data, _TOKENS_SAVED, source="proxy_stats", unit="tokens"
             ),
             "saved_usd": _field_measure(
                 req_data,
-                ("saved_dollars", "cost_saved_usd", "saved_usd"),
+                _COST_SAVED,
                 source="proxy_stats",
                 unit="usd",
             ),
             "compression_percent": _compression_percent(req_data),
             "compression_mode": _field_measure(
-                req_data, ("compression_mode",), source="proxy_stats", missing_state="unknown"
+                req_data,
+                ("compression_mode", "compilation_mode"),
+                source="proxy_stats",
+                missing_state="unknown",
             ),
         },
         "session_economics": session_economics,
@@ -757,12 +793,11 @@ def _legacy_view_from_snapshot(snapshot: Dict[str, Any]) -> Dict[str, Any]:
     spend = snapshot["spend"]
     requests = _legacy_value(summary["requests"], None)
     errors = _legacy_value(summary["errors"], None)
-    if isinstance(requests, (int, float)) and isinstance(errors, (int, float)) and requests > 0:
-        error_rate_pct: Any = (errors / requests) * 100
-    elif isinstance(requests, (int, float)) and isinstance(errors, (int, float)):
-        error_rate_pct = 0.0
-    else:
-        error_rate_pct = None
+    error_rate_pct: Any = None
+    if isinstance(requests, (int, float)) and isinstance(errors, (int, float)):
+        # The proxy counts a request that fails only as an error, not as a request too.
+        tried = requests + errors
+        error_rate_pct = errors / tried * 100 if tried > 0 else 0.0
     compression_pct = _legacy_value(spend["compression_percent"], None)
     return {
         "proxy_running": summary["proxy"]["state"] == "running",
@@ -916,7 +951,7 @@ def _render_dashboard(data: Dict[str, Any]) -> None:
     console.print()
 
     # Stats table
-    stats_table = Table(box=box.ROUNDED, expand=True, title="Last Hour")
+    stats_table = Table(box=box.ROUNDED, expand=True, title="Since the proxy started")
     stats_table.add_column("Metric", style="bold")
     stats_table.add_column("Value", justify="right")
 

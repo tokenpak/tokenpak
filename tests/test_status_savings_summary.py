@@ -5,6 +5,7 @@ distinguish TokenPak-created savings from provider/client cache observations so
 the CLI never credits TokenPak for cache work it did not perform.
 """
 
+import re
 from contextlib import redirect_stdout
 from io import StringIO
 from unittest.mock import patch
@@ -53,7 +54,12 @@ def _stats(
 
 def _historical(*, requests: int = 0) -> dict:
     return {
-        "totals": {"requests": requests, "with_cost": 0.0},
+        "totals": {
+            "requests": requests,
+            "with_cost": 0.0,
+            "cache_savings": 0.0,
+            "compression_savings": 0.0,
+        },
         "models": [],
     }
 
@@ -218,14 +224,20 @@ def test_proxy_unreachable_without_database_fails_gracefully():
 
 def test_proxy_unreachable_can_render_historical_database_data():
     historical = {
-        "totals": {"requests": 2, "with_cost": 0.25},
+        "totals": {
+            "requests": 2,
+            "with_cost": 0.25,
+            "cache_savings": 0.5,
+            "compression_savings": 0.75,
+        },
         "models": [
             {
                 "model": "claude-sonnet-4-6",
                 "requests": 2,
                 "input_tokens": 1_000,
                 "output_tokens": 100,
-                "cache_read_tokens": 0,
+                "cache_read_tokens": 400,
+                "proxy_managed_cache_read": 300,
                 "compressed_tokens": 250,
             }
         ],
@@ -234,6 +246,11 @@ def test_proxy_unreachable_can_render_historical_database_data():
     assert "Measured savings (all time)" in out
     assert "Requests                      2" in out
     assert "Proxy unreachable" in out
+    # The ledger has the dollars. The cached tokens are a part of the 1,000 tokens.
+    assert re.search(r"Compression +\$0\.75 +20\.0% token reduction", out)
+    assert re.search(r"Proxy cache +\$0\.50 +300 tokens", out)
+    assert re.search(r"Token cache rate +40% +400 of 1,000 input tokens", out)
+    assert re.search(r"client: 100 +proxy: 300", out)
 
 
 def test_missing_live_stats_uses_historical_database_data():

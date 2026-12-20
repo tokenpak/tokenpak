@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Optional, cast
 
 from tokenpak._proxy_url import proxy_base_url
+from tokenpak.core._usage_facts import measurement
 
 AlertPayload = dict[str, object]
 
@@ -87,6 +88,12 @@ def _get_default_rules() -> list[AlertRule]:
             name="error_spike",
             condition="error_rate > 0.05",
             message="🔴 Error rate at {value:.1f}% — check proxy health",
+            cooldown_minutes=15,
+        ),
+        AlertRule(
+            name="provider_down",
+            condition="provider_unavailable",
+            message="🔴 A provider failed again and again — the proxy now refuses requests to it",
             cooldown_minutes=15,
         ),
         AlertRule(
@@ -184,6 +191,31 @@ def _get_proxy_health() -> AlertPayload:
         return {}
 
 
+#: A rate of fewer requests than this says nothing, such as after a start of the proxy.
+_MIN_REQUESTS = 20
+
+
+def _counter(stats: AlertPayload, name: str) -> float:
+    """A counter of the proxy, or 0 if it is missing or not a number."""
+    return measurement(stats.get(name)) or 0.0
+
+
+def _tried_and_failed(stats: AlertPayload) -> tuple[float, float]:
+    """The requests since the start of the proxy, and how many of them failed.
+
+    ``/stats`` has the counters below ``session``. There a request counts in
+    ``requests`` when the provider answered, also with a refusal such as 429, and in
+    ``errors`` when there was no answer to pass on. No request is in both.
+    An older, flat payload has the failed requests in ``requests`` too.
+    """
+    session = stats.get("session")
+    if isinstance(session, dict):
+        errors = _counter(session, "errors")
+        return _counter(session, "requests") + errors, errors
+    errors = _counter(stats, "errors")
+    return max(_counter(stats, "requests"), errors), errors
+
+
 def evaluate_rule(
     rule: AlertRule,
     stats: AlertPayload,
@@ -204,10 +236,11 @@ def evaluate_rule(
     # Parse simple conditions
     if "cache_hit_rate" in cond:
         cache_stats = _get_proxy_cache_stats() or {}
-        hits = cast(float, cache_stats.get("cache_hits", 0))
-        misses = cast(float, cache_stats.get("cache_misses", 0))
-        total = hits + misses
+        hits = _counter(cache_stats, "cache_hits")
+        total = hits + _counter(cache_stats, "cache_misses")
         value = (hits / total * 100) if total > 0 else 0.0
+        if total < _MIN_REQUESTS:
+            return (False, value)
 
         if "< " in cond:
             threshold = float(cond.split("< ")[1]) * 100  # Convert to percent
@@ -217,9 +250,10 @@ def evaluate_rule(
             return (value <= threshold, value)
 
     elif "error_rate" in cond:
-        requests = cast(float, stats.get("requests", 0))
-        errors = cast(float, stats.get("errors", 0))
-        value = (errors / requests * 100) if requests > 0 else 0.0
+        tried, errors = _tried_and_failed(stats)
+        value = (errors / tried * 100) if tried > 0 else 0.0
+        if tried < _MIN_REQUESTS:
+            return (False, value)
 
         if "> " in cond:
             threshold = float(cond.split("> ")[1]) * 100  # Convert to percent
@@ -227,6 +261,19 @@ def evaluate_rule(
         elif ">=" in cond:
             threshold = float(cond.split(">= ")[1]) * 100
             return (value >= threshold, value)
+
+    elif cond == "provider_unavailable":
+        # Requests that an open circuit breaker refuses are in no counter. A breaker
+        # without requests stays open, but its time until the next try ends.
+        breakers = health.get("circuit_breakers")
+        if not isinstance(breakers, dict) or breakers.get("enabled") is False:
+            return (False, None)
+        providers = breakers.get("providers")
+        found = providers.values() if isinstance(providers, dict) else ()
+        waits = [
+            p for p in found if isinstance(p, dict) and _counter(p, "time_until_probe_seconds")
+        ]
+        return (bool(waits), None)
 
     elif cond == "proxy_unreachable":
         # Plain empty dicts retain the failed-read sentinel used by callers.

@@ -13,15 +13,18 @@ import tokenpak.services.providers._registry  # noqa: F401  # registers each usa
 from tokenpak.core._ledger_rows import ANSWERED, is_answered
 from tokenpak.core._usage_facts import (
     LIFETIME_COLUMNS,
+    REMOVED_COLUMNS,
     USAGE_COLUMNS,
     Usage,
     count,
     measurement,
     recorded_usage,
+    removed_tokens,
 )
 
 __all__ = [
     "LIFETIME_COLUMNS",
+    "REMOVED_COLUMNS",
     "USAGE_COLUMNS",
     "InputMix",
     "Usage",
@@ -33,6 +36,7 @@ __all__ = [
     "measurement",
     "metadata_rows",
     "recorded_usage",
+    "removed_tokens",
 ]
 
 
@@ -109,12 +113,11 @@ def metadata_rows(
                 "latency_ms",
                 "ttfb_ms",
                 "stream_duration_ms",
-                "compressed_tokens",
                 "guard_reservation_id",
                 "estimated_cost",
                 "cost_basis",
                 "proxy_overhead_ms",
-                "proxy_compressed_tokens",
+                *REMOVED_COLUMNS,
                 *USAGE_COLUMNS,
                 *LIFETIME_COLUMNS,
             ),

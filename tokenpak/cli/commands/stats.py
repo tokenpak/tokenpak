@@ -19,7 +19,14 @@ from tokenpak._proxy_url import proxy_base_url
 from tokenpak.cli._ui import console_text
 from tokenpak.cli.exit_codes import EXIT_FAILURE, EXIT_OK
 from tokenpak.core.contracts import measured, no_data
-from tokenpak.proxy._monitor_usage import count, history_db, measurement, metadata_rows
+from tokenpak.proxy._monitor_usage import (
+    REMOVED_COLUMNS,
+    count,
+    history_db,
+    measurement,
+    metadata_rows,
+    removed_tokens,
+)
 from tokenpak.telemetry._sqlite_uri import readonly_uri
 
 __all__ = ["run_stats"]
@@ -30,9 +37,9 @@ _COLUMNS = (
     "model",
     "status_code",
     "input_tokens",
-    "compressed_tokens",
     "latency_ms",
     "guard_reservation_id",
+    *REMOVED_COLUMNS,
 )
 
 
@@ -82,7 +89,7 @@ def _local(path: Path | None) -> _Stats:
             # number removed. A spend-guard reservation can replace input
             # with billable usage, which isn't a compression denominator.
             original = count(row.get("input_tokens"))
-            removed = count(row.get("compressed_tokens"))
+            removed = removed_tokens(row)
             if (
                 original
                 and removed is not None

@@ -80,7 +80,7 @@ def screen(monitor):
     with no_proxy, contextlib.redirect_stdout(io.StringIO()) as out:
         status.run(no_meme=True, db_path=str(monitor.db_path))
     lines = out.getvalue().splitlines()
-    assert any("3500ms (db)" in line for line in lines)
+    assert any("3500ms (last hour)" in line for line in lines)
     return [line for line in lines if "Refused by provider" not in line]
 
 
@@ -106,9 +106,7 @@ REPORTS = {
     "status on the screen": screen,
     "status lanes": lambda m: status._query_tip_cache_attribution(str(m.db_path)),
     "status lanes of a day": lambda m: status._query_tip_cache_attribution(str(m.db_path), days=1),
-    "status by source": lambda m: [
-        tuple(row) for row in status._query_breakdown(str(m.db_path), status._SOURCE_CASE)
-    ],
+    "status by source": lambda m: status._query_breakdown(str(m.db_path), status._SOURCE_CASE),
     "cache": lambda m: _get_cache_stats_by_window(24, str(m.db_path)),
     "proxy stats": lambda m: m.get_stats(24),
     "proxy models": lambda m: m.get_by_model(),
