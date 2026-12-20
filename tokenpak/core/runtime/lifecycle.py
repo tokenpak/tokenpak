@@ -39,9 +39,11 @@ __all__ = (
     "write_pid",
 )
 
+import ipaddress
 import json
 import os
 import signal
+import socket
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -232,25 +234,40 @@ def _client_routed(port: int) -> bool:
             data = json.loads(settings.read_text())
             env = data.get("env") if isinstance(data, dict) else None
             if isinstance(env, dict):
-                # `integrate` and `install` spell the loopback address differently.
-                hosts = ("localhost", "127.0.0.1")
-                return any(_names_port(value, port, hosts) for value in env.values())
+                return any(_names_port(value, port) for value in env.values())
     except Exception:
         pass
     return False
 
 
-def _names_port(value: object, port: int, hosts: tuple[str, ...] = ()) -> bool:
-    """Whether *value* is an HTTP address with this port, on one of *hosts* if given."""
+def _names_port(value: object, port: int) -> bool:
+    """Whether *value* is an ``http`` address of this computer with this port."""
     if not isinstance(value, str):
         return False
     try:
         address = urlsplit(value.strip())
-        found = address.port
+        # The proxy speaks no TLS, so an ``https`` address is another program.
+        named = address.scheme == "http" and address.port == port
     except ValueError:
         return False
-    named = address.scheme in ("http", "https") and found == port
-    return named and (not hosts or address.hostname in hosts)
+    return named and _is_here(address.hostname or "")
+
+
+def _is_here(host: str) -> bool:
+    """Whether *host* is this computer. Nothing is sent, and no name is looked up."""
+    if host in ("localhost", socket.gethostname().lower()):
+        return True
+    try:
+        version = ipaddress.ip_address(host).version
+    except ValueError:
+        return False
+    try:
+        family = socket.AF_INET6 if version == 6 else socket.AF_INET
+        with socket.socket(family, socket.SOCK_STREAM) as probe:
+            probe.bind((host, 0))  # Works only for an address of this computer.
+    except OSError:
+        return False
+    return True
 
 
 def write_pid(pid: int) -> Path:
