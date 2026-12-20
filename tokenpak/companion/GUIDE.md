@@ -216,8 +216,11 @@ status line provider**, then **TokenPak status line**. To go back, choose **Defa
 status line** there. You need a Codex version that has this menu (tested with 0.179.0).
 
 - Codex asks for the footer again each second, so a change of `footer.json` shows at
-  once. `TOKENPAK_FOOTER_ITEMS` and `TOKENPAK_FOOTER_PRESET` count only if the MCP
-  server gets them from Codex.
+  once. `TOKENPAK_HOME`, `TOKENPAK_FOOTER_ITEMS` and `TOKENPAK_FOOTER_PRESET` count only
+  if the MCP server gets them from Codex.
+- A row that is too long for the terminal goes on in the next line. No field is left out.
+- If a thread worked while another one was on the screen, the footer shows no cache time
+  for it when you come back. The time is there again after the next answer.
 - Codex names no lifetime for its prompt cache. The footer takes the usual one of the
   model and marks the time with `~`.
 - `session-cost` shows dollars or credits if Codex reports them. `cache-saved` stays

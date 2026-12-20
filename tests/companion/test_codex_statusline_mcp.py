@@ -263,13 +263,13 @@ def test_the_recorded_session():
     footer = CodexFooter()
     items = "model,cwd,context,cache-hit,cache-ttl,rate-5h"
     lines = [
-        draw(footer, recorded(usage), now=T0 + 60 * turn, items=items, TOKENPAK_CACHE_TTL="")
+        draw(footer, recorded(usage), now=T0 + 5 * turn, items=items, TOKENPAK_CACHE_TTL="")
         for turn, usage in enumerate(RECORDED_USAGE)
     ]
     start = ["GPT-6-Sol", "C:\\work 東"]
     assert lines[0] == [*start, "5h 105% (42m03s)"]
-    assert lines[1] == [*start, "context 0%", "5h 105% (41m03s)"]
-    assert lines[2][2:] == ["context 7%", "Cache 60.0%", "Hot ~30m00s", "5h 105% (40m03s)"]
+    assert lines[1] == [*start, "context 0%", "5h 105% (41m58s)"]
+    assert lines[2][2:] == ["context 7%", "Cache 60.0%", "Hot ~30m00s", "5h 105% (41m53s)"]
     # The counters grow also through ``/compact``, where the context becomes small.
     assert lines[3][2:5] == ["context 0%", "Cache 67.5%", "Hot ~30m00s"]
     assert lines[4][2:5] == ["context 16%", "Cache 72.0%", "Hot ~30m00s"]
@@ -318,7 +318,7 @@ def test_a_request_without_cache():
     # No share of 0%, and the old entry runs on.
     assert draw(footer, recorded(used(3_000, 500)), now=T0 + 100) == ["Cache Hot ~3m20s"]
     # A write alone starts the time, and has no share.
-    assert draw(footer, recorded(used(4_000, 500, 1_000)), now=T0 + 200) == ["Cache Hot ~5m00s"]
+    assert draw(footer, recorded(used(4_000, 500, 1_000)), now=T0 + 101) == ["Cache Hot ~5m00s"]
 
 
 @pytest.mark.parametrize("back", [used(900, 500), used(2_000, 400), used(2_000, 500, 0, 9)])
@@ -343,12 +343,27 @@ def test_each_thread_has_its_own_counters():
     ]
 
 
-def test_it_forgets_the_oldest_threads():
+def test_after_a_break_nobody_knows_the_age_of_the_cache():
+    """Codex reads only the thread on the screen. Its last request can be long ago."""
+    footer = CodexFooter()
+    draw(footer, recorded(used(0), thread="A"))
+    warm = used(10_000, 9_000)
+    assert draw(footer, recorded(warm, thread="A"), now=T0 + 10)[1] == "Hot ~5m00s"
+    draw(footer, recorded(used(0), thread="B"), now=T0 + 11)
+    back = recorded(used(20_000, 17_000), thread="A")
+    assert draw(footer, back, now=T0 + 2_700) == ["Cache 80.0%"]
+    assert draw(footer, back, now=T0 + 2_701) == ["Cache 80.0%"]
+    following = recorded(used(30_000, 26_000), thread="A")
+    assert draw(footer, following, now=T0 + 2_702) == ["Cache 90.0%", "Hot ~5m00s"]
+
+
+def test_it_forgets_the_threads_that_were_not_read_for_the_longest_time():
     footer = CodexFooter()
     for number in range(40):
+        draw(footer, recorded(used(0), thread="main"))
         draw(footer, recorded(used(0), thread=f"t{number}"))
     assert len(footer._threads) == _statusline._MAX_THREADS
-    assert "t39" in footer._threads and "t0" not in footer._threads
+    assert {"main", "t39", "t9"} <= footer._threads.keys() and "t8" not in footer._threads
 
 
 @pytest.mark.parametrize(
@@ -358,6 +373,8 @@ def test_it_forgets_the_oldest_threads():
         {"total_input_tokens": True},
         {"total_input_tokens": 5_000.5},
         {"total_input_tokens": "5000"},
+        {"total_input_tokens": 2**63},
+        {"total_input_tokens": 10**400},
         {"output_tokens": -1},
         {"output_tokens": True},
         {"cache_write_input_tokens": 99_999},
@@ -424,6 +441,7 @@ def test_what_the_proxy_knows_of_the_thread(tmp_path):
     document["session_economics"]["state"]["cache_state"] = "expired"
     (tmp_path / "status" / "A.json").write_text(json.dumps(document), encoding="utf-8")
     assert draw(footer, state, items="cache-ttl", **folder) == ["Cache Expired"]
+    assert draw(footer, state, now=T0 + 30, items="cache-ttl", **folder) == ["Cache Expired"]
     # A request after that status has warmed the cache again.
     later = recorded(used(2_000, 1_500), thread="A")
     assert draw(footer, later, now=T0 + 31, items="cache-ttl", **folder) == ["Cache Hot 1h00m"]
@@ -891,6 +909,21 @@ def test_a_slow_tool_does_not_hold_the_footer(monkeypatch):
         "True",
     ]
     assert ran == [{"n": "a"}, {"n": "b"}, {}]
+
+
+def test_a_tool_that_is_interrupted_does_not_stop_the_next_one(monkeypatch):
+    def stop_once(_state, args):
+        if args:
+            raise KeyboardInterrupt
+        return "fine"
+
+    tool(monkeypatch, stop_once)
+    connection, sent = connect(monkeypatch)
+    ask(connection, "tools/call", 1, name="slow", arguments={"a": 1})
+    ask(connection, "tools/call", 2, name="slow")
+    connection.close()
+    assert sent[0]["error"]["code"] == -32603
+    assert sent[1]["result"]["content"][0]["text"] == "fine"
 
 
 @pytest.mark.parametrize("end", [SystemExit(3), ValueError("wrong"), RecursionError()])
