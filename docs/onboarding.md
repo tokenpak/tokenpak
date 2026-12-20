@@ -251,7 +251,7 @@ tokenpak budget set --monthly 50
 
 - [ ] `tokenpak budget set --monthly 50` ran without error
 - [ ] `tokenpak budget alert --at 80%` is configured
-- [ ] `tokenpak budget` shows the correct monthly limit
+- [ ] `tokenpak budget status` shows the correct monthly limit
 - [ ] Alert triggered successfully with the low test budget
 - [ ] Budget restored to working value
 

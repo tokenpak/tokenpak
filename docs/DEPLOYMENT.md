@@ -144,7 +144,6 @@ tokenpak config show                 # shows the values in effect
 
 ```yaml
 port: 8766
-listen_address: 127.0.0.1
 mode: hybrid
 compression:
   enabled: true
@@ -154,6 +153,9 @@ vault:
 stats_footer: false
 debug: false
 ```
+
+The proxy listens on 127.0.0.1. Only the variable `TOKENPAK_BIND_ADDRESS` changes the
+address; the file does not.
 
 A `config.json` of an older version stays in effect until a command writes a
 setting. The settings then move to `config.yaml`, and the old file stays as

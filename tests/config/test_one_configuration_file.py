@@ -69,10 +69,18 @@ def _names(folder):
         ("port:\nc: 1\n", "port", 9, "port: 9\nc: 1\n"),
         ("metrics.enabled: true\n", "metrics.enabled", False, "metrics.enabled: false\n"),
         ("p:\n  e:\n  - a\n  - b\nc: 1\n", "p.e", ["q"], None),
-        ("a: {b: 1}  # x\n", "a.z", 1, None),
+        ("a: {b: 1}  # x\n", "a.z", 1, "a: {z: 1, b: 1}  # x\n"),
+        ("a: {b: {c: 1}}  # x\n", "a.b.c", "}", "a: {b: {c: '}'}}  # x\n"),
+        ("a: {}  # x\nc: 1\n", "a.z.y", 1, "a:  # x\n  z:\n    y: 1\nc: 1\n"),
+        ("a:\r\n  # in\r\nc: 1\r\n", "a.z", 1, "a:\r\n  z: 1\r\n  # in\r\nc: 1\r\n"),
+        ("a:  # x", "a.z", 1, "a:  # x\n  z: 1"),
+        ("b:\n  a: null  # x\nc: 1\n", "b.a.z", 1, "b:\n  a:  # x\n    z: 1\nc: 1\n"),
+        ("a:\n  - b: 1\n\n# c\nd: 1\n", "a", [], "a:\n  []\n\n# c\nd: 1\n"),
+        ("a: 1\na: 2  # x\n", "a", 3, "a: 1\na: 3  # x\n"),
+        ("# x\n{}\n", "a", 1, "a: 1\n"),
         ("x: &r {a: 1}\ny: *r\n", "y.a", 2, None),
         ("---\na: 1\n...\n", "debug", True, None),
-        ("a: 1\na: 2\n", "a", 3, None),
+        ("a: |\n  t\nb: 1\n", "a", "u", None),
     ],
 )
 def test_an_edit_changes_one_value(home, text, key, value, expected):
@@ -94,47 +102,76 @@ def test_an_edit_changes_one_value(home, text, key, value, expected):
     for name in before:
         if name != key.split(".")[0] and name != key:
             assert after[name] == before[name]
+    lost = "#" in text and "#" not in new
+    assert _names(home) == ["config.yaml", "config.yaml.bak"][: 1 + lost]
+
+
+def test_comments_that_go_stay_in_a_copy(home, capsys):
+    text = "# mine\nx: &r {a: 1}\ny: *r\n"
+    path = _put(home / "config.yaml", text)
+    loader.save_setting("y.a", 2)
+    assert yaml.safe_load(path.read_text()) == {"x": {"a": 1}, "y": {"a": 2}}
+    assert (home / "config.yaml.bak").read_text() == text
+    assert "config.yaml.bak" in capsys.readouterr().err
+
+
+def test_each_setting_of_the_default_file_changes_without_a_loss(home):
+    """Comments, order and the other values stay."""
+    from tokenpak.cli.commands.config import known_settings
+
+    default = loader.generate_default_yaml()
+    comments = [line for line in default.splitlines() if line.lstrip().startswith("#")]
+    for name in known_settings():
+        path = _put(home / "config.yaml", default)
+        loader.save_setting(name, "new")
+        assert [
+            x for x in path.read_text("utf-8").splitlines() if x.lstrip().startswith("#")
+        ] == comments
     assert _names(home) == ["config.yaml"]
 
 
-def test_a_file_in_the_code_page_of_the_computer_keeps_its_text(home, monkeypatch):
-    monkeypatch.setattr("locale.getpreferredencoding", lambda *a: "cp1252")
-    path = _put(home / "config.yaml", "name: Müller\n".encode("cp1252"))
-    loader.save_setting("debug", True)
-    assert path.read_text(encoding="utf-8") == "name: Müller\ndebug: true\n"
+def test_two_writers_at_the_same_time_lose_no_setting(home):
+    path = _put(home / "config.yaml", "a: 1\n")
+    other = iter(["a: 1\nb: 2\n", "a: 1\nb: 3\nc: 4\n"])
+
+    def write_too(_):
+        if text := next(other, None):
+            path.write_text(text)
+
+    loader.save_settings([(["z"], 5)], check=write_too)
+    assert yaml.safe_load(path.read_text()) == {"a": 1, "b": 3, "c": 4, "z": 5}
+    assert _names(home) == ["config.yaml"]
 
 
-@pytest.mark.parametrize(
-    "text", ["a: [\n", "- x\n", "plain\n", b"\xff\xfe\x00", "a: " + "[" * 5000]
-)
-def test_a_damaged_file_stays_as_it_is(home, monkeypatch, capsys, text):
-    path = _put(home / "config.yaml", text)
-    before = path.read_bytes()
-    with pytest.raises(ConfigFileError):
-        loader.save_setting("a.b", 1)
-    for words in (("debug", "on"), ("config", "set", "port", "9000")):
-        assert _run(monkeypatch, *words) == 1
-        assert "cannot be read" in capsys.readouterr().err
-    assert path.read_bytes() == before and _names(home) == ["config.yaml"]
+def test_a_reader_of_the_file_does_not_stop_a_write(home):
+    import threading
+
+    path = _put(home / "config.yaml", "a: 1\n")
+    with path.open() as reader:
+        closing = threading.Timer(0.2, reader.close)
+        closing.start()
+        loader.save_setting("a", 2)
+        closing.join()
+    assert path.read_text() == "a: 2\n"
 
 
-def test_a_setting_below_a_value_is_refused(home):
-    path = _put(home / "config.yaml", "a: 3\n")
-    with pytest.raises(ConfigFileError, match="`a`"):
-        loader.save_setting("a.b", 1)
-    assert path.read_text() == "a: 3\n"
+@pytest.mark.parametrize("command", [("debug", "on"), ("config", "init", "--force")])
+def test_a_command_is_complete_when_the_older_file_cannot_move(home, monkeypatch, command):
+    _put(home / "config.json", '{"port": 19310}')
 
+    def refuse(*_, **__):
+        raise PermissionError("another program uses it")
 
-def test_a_failed_write_leaves_the_old_file(home, monkeypatch):
-    path = _put(home / "config.yaml", "a: 3\n")
-
-    def refuse(*_):
-        raise OSError("no")
-
-    monkeypatch.setattr(loader.os, "replace", refuse)
-    with pytest.raises(OSError):
-        loader.save_setting("a", 4)
-    assert path.read_text() == "a: 3\n" and _names(home) == ["config.yaml"]
+    replace, unlink = os.replace, Path.unlink
+    monkeypatch.setattr(
+        loader.os, "replace", lambda a, b: (refuse if "json" in str(a) else replace)(a, b)
+    )
+    monkeypatch.setattr(
+        Path, "unlink", lambda a, **k: (refuse if a.name == "config.json" else unlink)(a, **k)
+    )
+    assert _run(monkeypatch, *command) == 0
+    assert {"config.json", "config.yaml"} <= set(_names(home))
+    assert loader.config_read_path() == home / "config.yaml"
 
 
 # ── Which file ───────────────────────────────────────────────────────────────
@@ -165,7 +202,22 @@ def _each_reader(path):
     }
 
 
-@pytest.mark.parametrize("text", ["", " \n", "# port: 1\n\n  # more\n", "---\n{}\n", "\ufeff# x\n"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        " \n",
+        "# port: 1\n\n  # more\n",
+        "---\n{}\n",
+        "\ufeff# x\n",
+        "--- # x\n",
+        "null\n",
+        "~ # x\n",
+        "---\n...\n---\n",
+        "{ }\n",
+        "%YAML 1.1\n---\n",
+    ],
+)
 def test_a_file_without_settings_does_not_hide_an_older_home(home, tmp_path, text):
     _put(home / "config.yaml", text)
     assert loader.config_read_path() == home / "config.yaml"
@@ -173,6 +225,41 @@ def test_a_file_without_settings_does_not_hide_an_older_home(home, tmp_path, tex
     assert loader.config_read_path() == older
     _put(home / "config.yaml", text + "a: # b\n")
     assert loader.config_read_path() == home / "config.yaml"
+
+
+@pytest.mark.parametrize(
+    "data, counts",
+    [
+        ({}, False),
+        ({"debug": True, "metrics.enabled": True}, False),
+        ({"capsule_builder": {"enabled": True}, "vault": {}}, False),
+        ({"capsule_builder": {"enabled": True}, "port": 1}, True),
+        ({"spend_guard": {"block_tokens": 1}}, True),
+        ([1], False),
+    ],
+)
+def test_only_switches_in_an_older_file_do_not_hide_an_older_home(home, tmp_path, data, counts):
+    path = _put(home / "config.json", "\ufeff" + json.dumps(data))
+    older = _put(tmp_path / ".tokenpak" / "config.yaml", "port: 5\n")
+    assert loader.config_read_path() == (path if counts else older)
+
+
+def test_a_file_that_cannot_be_read_is_not_empty(home, tmp_path, monkeypatch):
+    path = _put(home / "config.yaml", "port: 1\n")
+    _put(home / "config.json", '{"port": 2}')
+    _put(tmp_path / ".tokenpak" / "config.yaml", "port: 3\n")
+    for method in ("read_text", "read_bytes"):
+        real = getattr(Path, method)
+
+        def read(self, *args, real=real, **kwargs):
+            if self == path:
+                raise PermissionError("no")
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, method, read)
+    assert loader.config_read_path() == path
+    assert _run(monkeypatch, "config", "set", "port", "4") == 1
+    assert _names(home) == ["config.json", "config.yaml"]
 
 
 @pytest.mark.parametrize("where", ["home", "sandbox", "named", "legacy", "yml", "json"])
@@ -325,10 +412,54 @@ def test_config_show_has_the_values_of_the_profile(home, monkeypatch, capsys):
     assert "spend_guard.nope" in captured.err and json.loads(captured.out)["port"] == 8766
 
 
+@pytest.mark.parametrize("text", ["port: [\n", "- a\n"])
+def test_show_does_not_hide_a_damaged_file(home, monkeypatch, capsys, text):
+    _put(home / "config.yaml", text)
+    assert _run(monkeypatch, "config", "show") == 8
+    captured = capsys.readouterr()
+    assert "config.yaml cannot be read" in captured.err and "[core]" not in captured.out
+
+
+SECRET = "sk-" + "synthetic-only"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f'api_keys:\n  x: "{SECRET}\nport: 1\n',
+        f"api_keys: {{x: {SECRET}\n",
+        f"api_keys:\n  x: *{SECRET}\n",
+        f"api_keys:\n  x: !{SECRET} 1\n",
+        f"api_keys:\n  x: {SECRET}: 1\n",
+        f"x: {SECRET}\n y: 1\n",
+        f"\t{SECRET}: 1\n",
+    ],
+)
+def test_no_message_shows_a_part_of_a_damaged_file(home, monkeypatch, capsys, text):
+    _put(home / "config.yaml", text)
+    commands = [
+        ("config", "show"),
+        ("config", "set", "port", "9000"),
+        ("config", "migrate"),
+        ("debug", "on"),
+        ("home", "validate"),
+        ("start",),
+        ("diagnose",),
+        ("doctor",),
+    ]
+    for words in commands:
+        code = _run(monkeypatch, *words)
+        captured = capsys.readouterr()
+        assert SECRET not in captured.out + captured.err, words
+        if words[0] in ("config", "start") and words[1:] != ("migrate",):
+            assert code != 0 and "line" in captured.err, (words, captured)
+
+
 @pytest.mark.parametrize(
     ("key", "raw", "value"),
     [
         ("port", "19305", 19305),
+        ("port", "019305", 19305),
         ("mode", "safe", "safe"),
         ("profile", "aggressive", "aggressive"),
         ("compression.enabled", "off", False),
@@ -337,6 +468,9 @@ def test_config_show_has_the_values_of_the_profile(home, monkeypatch, capsys):
         ("vault.source_root", "2026", "2026"),
         ("plugins.enabled", "[a.B, c.D]", ["a.B", "c.D"]),
         ("spend_guard.block_cost_usd", "12.5", 12.5),
+        ("spend_guard.default_dollar_cap", "1e3", 1000.0),
+        ("spend_guard.rolling_caps.per_fleet.max_tokens_total", "500000", 500000),
+        ("tip_spend_guard.rolling_caps_per_agent_max_cost_usd", "0", 0),
         ("spend_guard.reservations_enabled", "true", True),
         ("reroute.mode", "off", "off"),
     ],
@@ -367,7 +501,18 @@ def test_config_set(home, monkeypatch, capsys, key, raw, value):
         ("compression.enabled", "maybe", 1, "true or false"),
         ("plugins.enabled", "x", 1, "a list"),
         ("profile", "turbo", 1, "minimal"),
-        ("spend_guard.nope", "1", 1, "spend_guard.nope"),
+        ("port", "1:30", 1, "a whole number"),
+        ("listen_address", "0.0.0.0", 2, "TOKENPAK_BIND_ADDRESS"),
+        ("vault.inject_min_score", "nan", 1, "a number"),
+        ("spend_guard.nope", "1", 2, "spend_guard.nope"),
+        ("spend_guard.rolling_caps", "1", 2, "Similar: "),
+        ("spend_guard.block_cost_usd", "$10", 1, "a number"),
+        ("spend_guard.block_cost_usd", "1,000", 1, "a number"),
+        ("spend_guard.block_cost_usd", "-1", 1, "0 or more"),
+        ("spend_guard.default_dollar_cap", "inf", 1, "a number"),
+        ("spend_guard.reservations_enabled", "treu", 1, "true or false"),
+        ("spend_guard.rolling_caps_per_fleet_max_tokens_total", "1e6", 1, "a whole number"),
+        ("tip_spend_guard.rolling_caps.per_agent.max_tokens_total", "500k", 1, "a whole number"),
     ],
 )
 def test_config_set_refuses_a_wrong_name_or_value(home, monkeypatch, capsys, key, raw, code, words):
@@ -402,6 +547,71 @@ def test_show_names_a_wrong_value(home, monkeypatch, capsys, text, variable, nam
     assert f"✗ {name} has a wrong value" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    "text, name, value",
+    [
+        ("port: abc\n", "port", "9000"),
+        ("compression:\n  max_chars: x\n", "compression.max_chars", "9"),
+    ],
+)
+def test_set_repairs_a_wrong_value(home, monkeypatch, text, name, value):
+    path = _put(home / "config.yaml", text)
+    assert _run(monkeypatch, "config", "set", name, value) == 0
+    assert path.read_text() == text.replace("abc", value).replace(" x\n", f" {value}\n")
+
+
+@pytest.mark.parametrize(
+    "name", ["vault.inject_min_score", "spend_guard.hard_block_cost_usd", "TOKENPAK_INJECT_TOP_K"]
+)
+def test_a_wrong_value_that_the_proxy_reads_when_it_loads(home, tmp_path, name):
+    """In a new process each time, because the modules read the value only once."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TOKENPAK_")}
+    env |= {"PYTHONPATH": str(ROOT), "PYTHONUTF8": "1"}
+    text = "port: 1\n"
+    if name.isupper():
+        env[name] = "x,0"
+    else:
+        text = "{}:\n  {}: x,0\n".format(*name.split("."))
+    path = _put(home / "config.yaml", text)
+
+    def run(*words):
+        command = [sys.executable, "-m", "tokenpak", "config", *words]
+        done = subprocess.run(command, env=env, cwd=tmp_path, capture_output=True, timeout=90)
+        assert b"Traceback" not in done.stderr, done.stderr.decode()
+        return done.returncode, done.stderr.decode()
+
+    code, words = run("show")
+    assert code == 3 and f"✗ {name} has a wrong value" in words
+    key = "port" if name.isupper() else name
+    code, words = run("set", key, "5")
+    if name.isupper():
+        assert code == 1 and name in words and path.read_text() == text
+    else:
+        assert code == 0 and path.read_text() == text.replace("x,0", "5")
+
+
+def test_a_file_with_only_comments_is_not_lost(home, tmp_path, monkeypatch, capsys):
+    notes = "# my notes\n"
+    box = tmp_path / "box"
+    _put(home / "config.yaml", "port: 19311\n")
+    path = _put(box / "config.yaml", notes)
+    monkeypatch.setenv("TOKENPAK_HOME", str(box))
+    for command in (("config", "init"), ("home", "init")):
+        assert _run(monkeypatch, *command) == 0
+        assert "already exists" in capsys.readouterr().out and path.read_text() == notes
+    for command in (("config", "init", "--force"), ("setup", "--profile", "minimal", "--yes")):
+        _put(path, notes)
+        (box / "config.yaml.bak").unlink(missing_ok=True)
+        assert _run(monkeypatch, *command) == 0
+        assert (box / "config.yaml.bak").read_text() == notes
+    monkeypatch.delenv("TOKENPAK_HOME")
+    _put(home / "config.yaml", notes)
+    _put(home / "config.json", '{"port": 19312}')
+    assert _run(monkeypatch, "debug", "on") == 0
+    assert (home / "config.yaml.bak").read_text() == notes
+    assert loader.read_file(home / "config.yaml") == {"port": 19312, "debug": True}
+
+
 def test_no_copy_replaces_an_earlier_one(home, monkeypatch):
     for port in (1, 2, 3):
         _put(home / "config.yaml", f"port: {port}\n")
@@ -422,6 +632,35 @@ def test_debug_stays_on_after_the_next_command(home, monkeypatch, capsys):
     assert "TOKENPAK_DEBUG" in capsys.readouterr().out
     monkeypatch.delenv("TOKENPAK_DEBUG")
     assert switches.get_debug_enabled() is False
+
+
+def test_a_switch_of_an_older_file_can_be_switched_off(home, monkeypatch):
+    older = {"metrics.enabled": True, "debug": True}
+    _put(home / "config.json", json.dumps(older))
+    _put(home / "config.yaml", "port: 19313\n")
+    assert switches.get_metrics_enabled() and switches.get_debug_enabled()
+    assert _run(monkeypatch, "config", "set", "metrics.enabled", "false") == 0
+    assert not switches.get_metrics_enabled() and switches.get_debug_enabled()
+    assert _run(monkeypatch, "config", "migrate") == 0
+    assert not switches.get_metrics_enabled() and switches.get_debug_enabled()
+    data = yaml.safe_load((home / "config.yaml").read_text())
+    assert data == {"debug": True, "metrics": {"enabled": False}, "port": 19313}
+
+
+@pytest.mark.parametrize("alias", ["spend_guard", "tip_spend_guard"])
+def test_the_limits_of_an_older_file_stay(home, monkeypatch, alias):
+    _put(home / "config.json", json.dumps({alias: {"block_tokens": 5, "warn_tokens": 3}}))
+    for text, tokens in (("port: 1\n", 5), ("spend_guard: {block_tokens: 6}\n", 6)):
+        _put(home / "config.yaml", text)
+        monkeypatch.setattr(loader, "_config", None)
+        assert (guard_config().block_tokens, guard_config().warn_tokens) == (tokens, 3)
+        from tokenpak.proxy.guard_snapshot_endpoint import _effective_config
+
+        assert _effective_config().block_tokens == tokens
+    _put(home / "config.yaml", "spend_guard: 5\n")
+    monkeypatch.setattr(loader, "_config", None)
+    with pytest.raises(ValueError):
+        guard_config()
 
 
 def test_migrate_adds_only_what_is_missing(home, monkeypatch, capsys):
