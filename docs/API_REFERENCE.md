@@ -2724,7 +2724,7 @@ def grace_expires_at(self) -> datetime
 Persist and retrieve cached license data.
 
 Default storage: ~/.config/tokenpak/license_cache.json
-Override via TOKENPAK_CONFIG_DIR env var or store_dir argument.
+Override via the store_dir argument.
 
 #### `__init__`
 

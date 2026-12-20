@@ -2190,19 +2190,23 @@ def _resolve_serve_port(flag_port: int | None) -> int:
 
 
 def _print_config_problems() -> None:
-    """Name each setting that the proxy will not use as it is in the file."""
-    from tokenpak.config.check import check_file
+    """Name each setting and variable that the proxy will not use as it is."""
+    from tokenpak.config.check import check_file, check_variables
     from tokenpak.core.config_loader import config_read_path
 
     path = config_read_path()
-    try:
-        problems = check_file(path)
-    except Exception:  # The start itself names a file that it cannot use.
-        return
-    if problems:
-        print(_display_text(f"⚠ {path}:"), file=sys.stderr)
-    for problem in problems:
-        print(_display_text(f"  ⚠ {problem}"), file=sys.stderr)
+    for title, check in (
+        (str(path), lambda: check_file(path)),
+        ("Variables", lambda: check_variables(os.environ, names=False)),
+    ):
+        try:
+            problems = check()
+        except Exception:  # The start itself names a file that it cannot use.
+            continue
+        if problems:
+            print(_display_text(f"⚠ {title}:"), file=sys.stderr)
+        for problem in problems:
+            print(_display_text(f"  ⚠ {problem}"), file=sys.stderr)
 
 
 def cmd_serve(args: CommandArgs) -> int | None:

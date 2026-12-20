@@ -115,7 +115,6 @@ services:
     environment:
       - OPENAI_API_KEY
       - ANTHROPIC_API_KEY
-      - TOKENPAK_ORG=Acme Corp
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8766/health"]

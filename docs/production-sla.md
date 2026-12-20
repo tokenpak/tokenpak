@@ -45,15 +45,16 @@ Circuit breaker per provider (`tokenpak/agent/proxy/circuit_breaker.py`):
 - HALF_OPEN probe after 60s recovery timeout
 - Fail-fast 503 when open (no timeout wasted)
 
-### Request Timeout Enforcement
-Set `TOKENPAK_REQUEST_TIMEOUT=<seconds>` to enforce per-request upstream timeout.
-Default: `0` (disabled — rely on pool defaults).
+### Request Timeouts
+The connection pool has two time limits:
 
-```bash
-export TOKENPAK_REQUEST_TIMEOUT=30 # 30s hard timeout per request
-```
+| Variable | Default | Limit |
+|----------|---------|-------|
+| `TOKENPAK_POOL_CONNECT_TIMEOUT` | `10` | Seconds to connect to the provider |
+| `TOKENPAK_POOL_READ_TIMEOUT` | `300` | Seconds without data from the provider |
 
-Timeout is passed directly to the connection pool's `stream()` and `request()` calls.
+The read limit starts again with each part of a stream. It does not limit the
+time of the whole request.
 
 ## Load Test Suite
 

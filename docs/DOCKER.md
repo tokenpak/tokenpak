@@ -26,7 +26,6 @@ docker run -p 8766:8766 \
 # With environment variables
 docker run -p 8766:8766 \
  -e TOKENPAK_LOG_LEVEL=debug \
- -e TOKENPAK_ENABLE_METRICS=true \
  tokenpak
 ```
 
@@ -82,7 +81,6 @@ docker images tokenpak
 |----------|---------|-------------|
 | `TOKENPAK_PORT` | 8766 | Port to listen on |
 | `TOKENPAK_LOG_LEVEL` | info | Log level: debug, info, warn, error |
-| `TOKENPAK_ENABLE_METRICS` | true | Enable metrics collection |
 | `TOKENPAK_ALLOWED_HOSTS` | (none) | Extra names that clients may use to reach the proxy, such as `tokenpak,host.docker.internal` |
 
 With Docker Compose, also add
@@ -108,7 +106,6 @@ docker-compose up
 # .env
 TOKENPAK_PORT=8766
 TOKENPAK_LOG_LEVEL=info
-TOKENPAK_ENABLE_METRICS=true
 ```
 
 ## Volume Management
@@ -255,35 +252,13 @@ readinessProbe:
   failureThreshold: 2
 ```
 
-## Multi-Container Setup (With Redis)
+## Redis for Your Own Programs
 
-### Enable Redis Cache
-
-```bash
-# Option 1: .env file
-COMPOSE_PROFILES=with-cache
-
-# Option 2: Command line
-docker-compose --profile with-cache up
-```
-
-### Docker Compose (with Redis)
-
-Redis service is optional but recommended for production:
+TokenPak does not use Redis: it has no setting for a Redis address. The Compose
+file can start a Redis service for your own programs:
 
 ```bash
-# Start TokenPak + Redis
-docker-compose --profile with-cache up -d
-
-# View both services
-docker-compose ps
-# tokenpak Up (healthy)
-# redis Up
-
-# Connect TokenPak to Redis
-# Requires: TOKENPAK_CACHE_TYPE=redis
-# TOKENPAK_REDIS_HOST=redis
-# TOKENPAK_REDIS_PORT=6379
+docker compose --profile with-cache up -d
 ```
 
 ## Troubleshooting
@@ -395,7 +370,6 @@ az container create \
 - [ ] Dockerfile built successfully (<500MB)
 - [ ] Health check responding (curl /health)
 - [ ] Logging enabled (`TOKENPAK_LOG_LEVEL=info`)
-- [ ] Metrics enabled (`TOKENPAK_ENABLE_METRICS=true`)
 - [ ] Config volume mounted (read-only)
 - [ ] Logs volume mounted (persistent)
 - [ ] Non-root user running (tokenpak:tokenpak)
@@ -435,8 +409,8 @@ logging:
 
 ```bash
 docker run \
- -e TOKENPAK_CACHE_POOL_SIZE=10 \
- -e TOKENPAK_DB_POOL_SIZE=5 \
+ -e TOKENPAK_POOL_MAX_CONNECTIONS=40 \
+ -e TOKENPAK_POOL_MAX_KEEPALIVE=20 \
  tokenpak
 ```
 

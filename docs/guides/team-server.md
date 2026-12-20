@@ -40,10 +40,10 @@ pip install tokenpak
 # address comes from TOKENPAK_BIND_ADDRESS, and it defaults to 127.0.0.1.
 # Exposing it beyond loopback puts your provider credentials behind whatever
 # network controls you place in front of it — see Security below.
+# Other computers need the token for each request, also for the dashboard.
+# Without it the proxy refuses them (see configuration/proxy-auth.md).
+export TOKENPAK_PROXY_AUTH_TOKEN="$(openssl rand -hex 32)"
 TOKENPAK_BIND_ADDRESS=0.0.0.0 tokenpak serve --port 8766
-
-# Ask for the dashboard token also on the server itself
-tokenpak config set dashboard.require_token true
 ```
 
 ### Option 2: Docker
@@ -118,8 +118,6 @@ spec:
 ```yaml
 port: 8766
 mode: hybrid
-dashboard:
-  require_token: true
 ```
 
 The file does not change the address: set `TOKENPAK_BIND_ADDRESS=0.0.0.0`, as above.

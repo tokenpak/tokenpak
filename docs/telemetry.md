@@ -225,12 +225,15 @@ You can automate pruning with a cron job or systemd timer:
 
 ---
 
-## Disable Telemetry Entirely
+## Keep No Records
 
-If you don't want any local storage:
+No setting turns the ledger off. To keep no records, use a temporary folder and
+delete it after the work:
 
 ```bash
-TOKENPAK_DB=/dev/null tokenpak serve
+export TOKENPAK_HOME="$(mktemp -d)"
+tokenpak serve   # Ctrl+C when you are done
+rm -r "$TOKENPAK_HOME"
 ```
 
-This routes the SQLite DB to `/dev/null` — no disk writes. Cost reports and trace inspection won't work, but compression and proxy functions normally.
+`TOKENPAK_DB=/dev/null` does not do this. The proxy then writes to the usual ledger.
