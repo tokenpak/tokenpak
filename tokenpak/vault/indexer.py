@@ -41,7 +41,13 @@ from tokenpak.compression.processors import get_processor
 from tokenpak.core.tokens import count_tokens
 from tokenpak.vault._atomic import _atomic_write
 from tokenpak.vault.ingest.schema_converter import convert_document
-from tokenpak.vault.walker import detect_file_type, walk_directory
+from tokenpak.vault.walker import (
+    _IndexFilter,
+    _never_indexed,
+    _not_for_index,
+    detect_file_type,
+    walk_directory,
+)
 
 from .blocks import BlockRecord, BlockStore, SliceStore, get_block_store
 from .slicer import SliceRecord, should_slice, slice_content
@@ -84,7 +90,12 @@ class VaultIndexer:
         self.extractor = EntityExtractor()
 
     def index_file(self, path: str, content: Optional[str] = None) -> Optional[BlockRecord]:
-        """Index a single file. Reads from disk if content not provided."""
+        """Index a single file. Reads from disk if content not provided.
+
+        Returns None for a file that no index holds, such as ``.env``.
+        """
+        if _never_indexed(path):
+            return None
         file_path = Path(path)
         if not file_path.exists() and content is None:
             return None
@@ -171,6 +182,12 @@ class VaultIndexer:
         """
         start = time.time()
         files = walk_directory(root)
+
+        # A changed file has a block for each earlier text, so go by path.
+        must_go = _not_for_index([_IndexFilter(root, skip_dirs=None)])
+        old = [block.block_id for block in self.blocks.all() if must_go(block.path)]
+        self.blocks._delete_all(old)
+        self.slices._delete_by_parents(old)
 
         indexed = skipped = raw_total = compressed_total = 0
 

@@ -42,6 +42,9 @@ from typing import Iterable, Optional, cast
 
 SCHEMA_VERSION = 1
 
+# Files whose lines name what no index holds, with the rules of `.gitignore`.
+_IGNORE_FILES = (".gitignore", ".tokenpakignore")
+
 
 # ---------------------------------------------------------------------------
 # Path resolution
@@ -299,3 +302,11 @@ def _opt_int(v: object) -> Optional[int]:
 def iter_registered_paths(cfg: VaultConfig) -> Iterable[VaultPathEntry]:
     """Yield each registered VaultPathEntry. Trivial helper for callers."""
     return iter(cfg.paths)
+
+
+def _registered_vault_paths() -> list[str]:
+    """The folders in ``vault.yaml``."""
+    try:
+        return [entry.path for entry in load().paths]
+    except Exception:  # The file is damaged: `tokenpak index --reindex-all` names the problem.
+        return []

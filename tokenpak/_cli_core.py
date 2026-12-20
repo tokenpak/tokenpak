@@ -1650,7 +1650,8 @@ from .orchestration.calibration import calibrate_workers, get_recommended_worker
 from .telemetry.budget_allocator import BudgetBlock, quadratic_allocate
 from .telemetry.miss_detector import DEFAULT_GAPS_PATH, should_expand_retrieval
 from .telemetry.tokens import cache_info, count_tokens, truncate_to_tokens
-from .vault.walker import walk_directory
+from .vault.config import _registered_vault_paths
+from .vault.walker import _IndexFilter, _not_for_index, _remove_rows, walk_directory
 
 # Batch size for SQLite transactions
 BATCH_SIZE = 100
@@ -1950,6 +1951,11 @@ def _do_index(args: CommandArgs) -> None:
 
 def _index_files(args: CommandArgs, registry: BlockRegistry) -> None:
     files = list(walk_directory(args.directory))
+    must_go = _not_for_index(
+        [_IndexFilter(args.directory, skip_dirs=None)],
+        [_IndexFilter(path) for path in _registered_vault_paths()],
+    )
+    removed = _remove_rows(registry, must_go)
 
     start_time = time.perf_counter()
     processed = 0
@@ -2067,6 +2073,8 @@ def _index_files(args: CommandArgs, registry: BlockRegistry) -> None:
         f"Indexed: {processed} files in {elapsed:.2f}s ({processed / max(elapsed, 0.001):.1f} files/sec)"
     )
     print(f"Skipped: {skipped} | Unchanged: {unchanged}")
+    if removed:
+        print(f"Removed from the index: {removed} (deleted, ignored or with secrets)")
     typed_cache_info = cast(Callable[[], object], cache_info)
     print(f"Token cache: {typed_cache_info()}")
     print(json.dumps(stats, indent=2))
@@ -11136,17 +11144,18 @@ def cmd_vault_health(args: CommandArgs) -> None:
             print(f"Index: {health.index_path}")
             print(f"Status: {status}\n")
 
-            # Check if stale
             is_stale = health.check_index_staleness()
-
-            if not is_stale:
+            if not is_stale and not health._holds_unwanted_files():
                 print("✅ Index is current (no rebuild needed)")
                 print("Exit code: 0\n")
                 sys.exit(0)
 
             # Rebuild needed
-            block_count = len(list(health.blocks_dir.iterdir()))
-            print(f"Index is stale: {block_count} blocks found, index mismatch detected\n")
+            if is_stale:
+                block_count = len(list(health.blocks_dir.iterdir()))
+                print(f"Index is stale: {block_count} blocks found, index mismatch detected\n")
+            else:
+                print("The index holds files that it may not hold, for example .env files\n")
             print("Rebuilding index from blocks...")
 
             metrics = health.rebuild_index()
