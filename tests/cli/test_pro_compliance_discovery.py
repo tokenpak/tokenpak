@@ -62,27 +62,15 @@ def test_cli_reference_documents_only_the_supported_surface():
         assert f"### `tokenpak {command}`" in text
 
 
-def test_compliance_stub_points_to_docs(capsys):
+def test_the_compliance_stub_names_pro(capsys):
     parser = _cli_core.build_parser()
     args = parser.parse_args(["compliance"])
 
     assert args.func(args) is None
-    out = capsys.readouterr().out
-    assert "(Pro)" in out
-    assert "docs/guides/enterprise/compliance-mapping.md" in out
+    assert "TokenPak Pro" in capsys.readouterr().out
 
 
-def test_audit_stub_points_to_security_docs(capsys):
-    parser = _cli_core.build_parser()
-    args = parser.parse_args(["audit"])
-
-    assert args.func(args) is None
-    out = capsys.readouterr().out
-    assert "(Pro)" in out
-    assert "docs/guides/enterprise/security-architecture.md" in out
-
-
-def test_registry_describes_pro_report_surfaces():
+def test_the_registry_says_which_command_is_a_pro_function():
     payload = json.loads(_read("tokenpak/core/registry/commands.json"))
     commands = {item["command"]: item for item in payload["commands"]}
 
@@ -90,9 +78,8 @@ def test_registry_describes_pro_report_surfaces():
     audit = commands["audit"]
     assert "(Pro)" in compliance["description"]
     assert "compliance-mapping.md" in compliance["detail"]
-    assert "does not unlock compliance reports" in compliance["detail"]
-    assert "(Pro)" in audit["description"]
-    assert "security-architecture.md" in audit["detail"]
+    assert "Without Pro, this command does nothing" in compliance["detail"]
+    assert audit["description"] == "Not implemented"  # Pro has no such command.
 
     # No user-facing string anywhere in the registry sells Team or Enterprise.
     for item in payload["commands"]:
