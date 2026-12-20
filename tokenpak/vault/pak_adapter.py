@@ -35,6 +35,7 @@ from tokenpak.tip.pak import (
     PakSubtype,
     default_retention_for,
 )
+from tokenpak.vault._search_policy import explicit_search as _explicit_search
 
 # Platform identifier on every Vault-Pak ``source.platform`` field.
 # Constant rather than parameter — Vault Paks always come from the local
@@ -230,14 +231,16 @@ def search_as_paks(
     query: str,
     *,
     top_k: int = 5,
-    min_score: float = 2.0,
+    min_score: Optional[float] = None,
     vault_index: _VaultSearch | None = None,
 ) -> list[Pak]:
     """Search the vault and return results as Vault Paks.
 
     Returned list is in the same order as :meth:`VaultIndex.search` —
     descending BM25 score, deterministic on ties. Empty list when no
-    blocks meet ``min_score`` or no vault index is available.
+    blocks meet ``min_score`` or no vault index is available. Without
+    ``min_score``, a larger vault uses 2.0. One of up to 20 blocks returns each match, after
+    the files whose path has the query in it.
 
     Pass ``vault_index`` explicitly. When no index is available, the function
     returns an empty result rather than importing upward into the proxy layer.
@@ -250,7 +253,7 @@ def search_as_paks(
         return []
 
     try:
-        results = vault_index.search(query, top_k=top_k, min_score=min_score)
+        results = _explicit_search(vault_index, query, top_k=top_k, min_score=min_score)
     except Exception:
         return []
 

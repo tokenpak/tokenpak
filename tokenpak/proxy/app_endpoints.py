@@ -522,7 +522,9 @@ def _handle_vault_search(handler: Any, qs: dict[str, list[str]]) -> None:
         return
 
     try:
-        results = vi.search(query, top_k=limit)
+        from tokenpak.vault._search_policy import explicit_search
+
+        results = explicit_search(vi, query, top_k=limit)
     except Exception as exc:
         _send_error(handler, 500, "search_failed", str(exc))
         return

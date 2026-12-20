@@ -25,7 +25,7 @@ try:
     import yaml as _yaml
 
     def _load_yaml(path: str) -> dict[object, object]:
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             raw = cast(object, _yaml.safe_load(f))
         if not isinstance(raw, dict):
             raise SemanticMapError("semantic_map.yaml must be a YAML mapping at root level")
@@ -35,7 +35,7 @@ except ImportError:  # pragma: no cover
     import json
 
     def _load_yaml(path: str) -> dict[object, object]:
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             raw = cast(object, json.load(f))
         if not isinstance(raw, dict):
             raise SemanticMapError("semantic_map.yaml must be a JSON mapping at root level")
