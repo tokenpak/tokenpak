@@ -60,7 +60,7 @@
     "check-alerts": "Companion to 'alerts'; same reason.",
     "compare": "Comparison reporting depends on multiple populated datasets a new install does not have.",
     "compliance": "Governance surface for regulated deployments.",
-    "config-check": "Superseded by 'doctor' and 'validate' on the beta path; kept for compatibility.",
+    "config-check": "Superseded by 'config validate'; kept for compatibility.",
     "creds": "Credential management is exercised through 'setup' during beta; the standalone verb is not.",
     "debug": "Developer diagnostic. Output is implementation-facing, not user-facing.",
     "diagnose": "Superseded by 'doctor'; retained for compatibility.",
@@ -94,7 +94,7 @@
     "trigger": "Automation surface not exercised end-to-end.",
     "upgrade": "Hidden compatibility shim. Public Pro enrollment is unavailable, so there is nothing to advertise.",
     "usage": "Overlaps 'cost' and 'stats' without adding a verified view.",
-    "validate-config": "Superseded by 'validate'; retained for compatibility.",
+    "validate-config": "Superseded by 'config validate'; retained for compatibility.",
     "vault-health": "Diagnostic detail folded into 'doctor' for the beta path.",
     "watch": "Not implemented \u2014 its own help says to use `tokenpak dashboard` instead. Advertised as a live savings dashboard, which it is not."
   }

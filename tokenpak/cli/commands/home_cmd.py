@@ -176,18 +176,19 @@ def cmd_home_init(args: Any) -> int:
 
 
 def cmd_home_validate(args: Any) -> int:
-    from tokenpak.core.config_loader import config_read_path, read_file
-    from tokenpak.core.runtime._proxy_port import SavedPortError, saved_port
+    from tokenpak.config.check import check_file
+    from tokenpak.core.config_loader import config_read_path
 
     cfg_path = config_read_path()
     issues: list[str] = []
+    warnings: list[str] = []
     if not cfg_path.exists():
         issues.append(f"missing config: {cfg_path}")
     else:
         try:
-            read_file(cfg_path)
-            saved_port(strict=True)
-        except (OSError, SavedPortError) as exc:
+            for problem in check_file(cfg_path):
+                (issues if problem.error else warnings).append(str(problem))
+        except OSError as exc:
             issues.append(str(exc))
         except ValueError as exc:
             issues.append(f"cannot parse config: {exc}")
@@ -196,10 +197,13 @@ def cmd_home_validate(args: Any) -> int:
         "config_path": str(cfg_path),
         "ok": not issues,
         "issues": issues,
+        "warnings": warnings,
     }
     if getattr(args, "as_json", False):
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0 if not issues else 1
+    for warning in warnings:
+        print(f"⚠ {warning}", file=sys.stderr)
     if not issues:
         print(f"✅ {cfg_path} OK")
         return 0

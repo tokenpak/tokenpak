@@ -1725,17 +1725,27 @@ def run_doctor(
     # config.json here is what made doctor say "no config" right after a
     # successful setup.
     from tokenpak import _paths as _tp_paths
+    from tokenpak.config.check import check_file, count
     from tokenpak.core.config_loader import read_file
 
     config_path = _tp_paths.config_read_path()
     if config_path is not None:
         parse_error: str | None = None
         try:
-            read_file(config_path)
+            problems = check_file(config_path)
         except Exception as exc:
             parse_error = f"{type(exc).__name__}: {exc}"
         if parse_error is None:
-            _record("config_file", "pass", f"Config file         {config_path} — valid")
+            wrong = any(problem.error for problem in problems)
+            _record(
+                "config_file",
+                "fail" if wrong else "warn" if problems else "pass",
+                f"Config file         {config_path} — {count(problems) or 'valid'}",
+                detail="; ".join(map(str, problems)),
+            )
+            if not output_json:
+                for problem in problems:
+                    _print(f"      {_shown(str(problem))}")
         else:
             _record(
                 "config_file",

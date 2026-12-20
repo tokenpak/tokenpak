@@ -583,6 +583,8 @@ def get_validation_mode() -> str:
         .lower()
         .strip()
     )
+    if file_val == "false":
+        return "off"  # YAML reads `mode: off` as false.
     if file_val in VALIDATION_MODES:
         return file_val
 

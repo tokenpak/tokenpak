@@ -14,7 +14,7 @@ import pytest
 import yaml
 
 from tokenpak import _cli_core as cli
-from tokenpak.cli.commands.config import known_settings
+from tokenpak.config.check import known_settings
 from tokenpak.core import config as switches
 from tokenpak.core import config_loader as loader
 from tokenpak.core.config_loader import ConfigFileError
@@ -117,8 +117,6 @@ def test_comments_that_go_stay_in_a_copy(home, capsys):
 
 def test_each_setting_of_the_default_file_changes_without_a_loss(home):
     """Comments, order and the other values stay."""
-    from tokenpak.cli.commands.config import known_settings
-
     default = loader.generate_default_yaml()
     comments = [line for line in default.splitlines() if line.lstrip().startswith("#")]
     for name in known_settings():
@@ -830,9 +828,8 @@ def test_set_writes_to_the_block_in_effect(home, monkeypatch, capsys, key, place
 @pytest.mark.parametrize("wrong", ["5", "[1]", "off", "''"])
 def test_set_beside_a_guard_section_without_settings(home, monkeypatch, capsys, wrong):
     _put(home / "config.yaml", f"tip_spend_guard: {wrong}\n")
-    code = _run(monkeypatch, "config", "set", f"spend_guard.{FLAT}", "6")
-    # An empty text and `off` are an empty section for the guard.
-    assert code == (0 if wrong in ("off", "''") else 1), capsys.readouterr()
+    assert _run(monkeypatch, "config", "set", f"spend_guard.{FLAT}", "6") == 1
+    assert "tip_spend_guard: must hold settings" in capsys.readouterr().err
 
 
 def test_migrate_stops_for_a_guard_section_without_settings(home, monkeypatch, capsys):

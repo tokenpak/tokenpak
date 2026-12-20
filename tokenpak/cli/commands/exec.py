@@ -30,7 +30,8 @@ def _op_reindex(params: dict[str, Any], dry_run: bool) -> int:
 
 
 def _op_validate_config(params: dict[str, Any], dry_run: bool) -> int:
-    from tokenpak.core.config_loader import config_read_path, read_file
+    from tokenpak.config.check import check_file
+    from tokenpak.core.config_loader import config_read_path
 
     cfg_path = Path(os.path.expanduser(str(params.get("path", config_read_path()))))
 
@@ -43,11 +44,15 @@ def _op_validate_config(params: dict[str, Any], dry_run: bool) -> int:
         return 1
 
     try:
-        read_file(cfg_path)
+        problems = check_file(cfg_path)
     except (OSError, ValueError) as e:
         click.echo(f"✖ Cannot read {cfg_path}: {e}")
         return 1
 
+    for problem in problems:
+        click.echo(f"{'✖' if problem.error else '⚠'} {problem}")
+    if any(problem.error for problem in problems):
+        return 1
     click.echo(f"✓ Config valid: {cfg_path}")
     return 0
 

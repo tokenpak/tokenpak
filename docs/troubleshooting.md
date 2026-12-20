@@ -306,8 +306,8 @@ TokenPak exits on startup with config-related errors, or loads with unexpected d
 # Show the file in effect
 tokenpak config path
 
-# Check that it can be read
-tokenpak home validate
+# Check it: damaged lines, wrong values and names that TokenPak does not know
+tokenpak config validate
 
 # Check environment variable overrides
 printenv | grep TOKENPAK_
@@ -315,7 +315,7 @@ printenv | grep TOKENPAK_
 
 ### Cause A: YAML syntax errors
 
-`tokenpak home validate` reports the line and column of the error. Common issues:
+`tokenpak config validate` reports the line and column of the error. Common issues:
 
 - A missing space after the colon: `port:8766` → should be `port: 8766`
 - A tab in the indentation → use spaces
@@ -323,7 +323,18 @@ printenv | grep TOKENPAK_
 
 ### Cause B: Wrong data types
 
-For example, `port` must be an integer, not a string.
+For example, `port` must be an integer, not a string. `tokenpak config validate`
+names each wrong value. It also names each setting that TokenPak does not read, for
+example after a typing error, because that setting has no effect.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | No wrong value. There can be warnings. |
+| 1 | At least one wrong value |
+| 3 | No configuration file |
+| 8 | The file cannot be read |
+
+`tokenpak config validate --config FILE` checks another file.
 
 **Fix:**
 ```yaml
