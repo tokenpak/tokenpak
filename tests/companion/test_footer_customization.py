@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import datetime
 import io
 import json
 import os
@@ -236,6 +237,43 @@ def test_a_redraw_survives_a_broken_file_and_leaves_it_alone(home, name):
     assert path.read_bytes() == BROKEN[name]
 
 
+def test_a_short_read_error_does_not_last(home, monkeypatch):
+    save(home, items=["context"])
+
+    def busy(_path):
+        raise PermissionError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(config, "_load", busy)
+        assert draw().startswith("TokenPak")
+    assert draw() == "context 50%"
+
+
+def test_a_change_of_the_same_size_counts(home):
+    save(home, items=["model"])
+    assert draw() == "Sonnet"
+    before = (home / "footer.json").stat()
+    save(home, items=["brand"])
+    later = before.st_mtime_ns + 1_000_000_000
+    os.utime(home / "footer.json", ns=(later, later))
+    assert (home / "footer.json").stat().st_size == before.st_size
+    assert draw() == "TokenPak"
+
+
+def test_the_small_presets():
+    assert config.PRESETS["minimal"] == (
+        "context",
+        "cache-ttl",
+        "session-cost",
+        "guard",
+        "proxy-status",
+    )
+    assert " ".join(config.PRESETS["economics"]) == (
+        "brand session-cost proxy-cost burn-rate runway forecast cache-hit cache-ttl cache-saved"
+        " guard daily-budget advisory rate-5h rate-7d rate-other request-health proxy-status"
+    )
+
+
 def test_a_folder_in_place_of_the_file(home):
     (home / "footer.json").mkdir()
     assert draw().startswith("TokenPak | sess-123 | context 50%")
@@ -296,6 +334,10 @@ def test_an_edit_starts_a_home(home, monkeypatch):
         {"clients": []},
         {"clients": {"claude": []}},
         {"clients": {"claude": {"items": ["x"]}}},
+        {"clients": {"Claude": {"items": ["context"]}}},
+        {"schema_version": 2},
+        {"note": "x" * 66_000},
+        {"note": "\ud800"},  # Half a character. No file can have it.
     ],
 )
 def test_an_edit_refuses_what_a_redraw_would_ignore(home, change):
@@ -304,6 +346,32 @@ def test_an_edit_refuses_what_a_redraw_would_ignore(home, change):
     with pytest.raises(config.FooterConfigError):
         config.edit_config(lambda data: data.update(change))
     assert (home / "footer.json").read_bytes() == before
+
+
+def test_an_edit_keeps_readable_text(home):
+    # As escapes, it would have twice the size and be too large.
+    (home / "footer.json").write_text(f'{{"note": "{"東" * 20_000}"}}', encoding="utf-8")
+    config.edit_config(lambda data: data.update(items=["context"]))
+    assert "東".encode() in (home / "footer.json").read_bytes()
+    assert draw() == "context 50%"
+
+
+@pytest.mark.parametrize("state_in,file_in", [(".tokenpak", ".tpk"), (".tpk", ".tokenpak")])
+def test_an_edit_counts_with_two_homes(tmp_path, monkeypatch, state_in, file_in):
+    """A redraw takes the file in ``.tpk`` first, also when the older home has the state."""
+    monkeypatch.delenv("TOKENPAK_HOME")
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path / "user"))
+    for name in (".tpk", ".tokenpak"):
+        (tmp_path / "user" / name).mkdir(parents=True)
+    (tmp_path / "user" / state_in / "config.json").write_text("{}")
+    save(tmp_path / "user" / file_in, note="mine", preset="all")
+    config.edit_config(lambda data: data.update(preset="minimal"))
+    config.edit_config(lambda data: data.update(items=["context"]))
+    kept = {"note": "mine", "preset": "minimal", "items": ["context"], "schema_version": 1}
+    assert config.read_config() == kept
+    assert json.loads((tmp_path / "user" / ".tpk" / "footer.json").read_text()) == kept
+    assert draw() == "context 50%"
 
 
 def test_edits_at_the_same_time_all_count(home):
@@ -352,6 +420,17 @@ def test_a_linked_file_stays_a_link(home, tmp_path):
     config.edit_config(lambda data: data.update(items=["context"]))
     assert (home / "footer.json").is_symlink()
     assert json.loads(real.read_text())["items"] == ["context"]
+
+
+def test_a_file_that_nobody_can_replace_leaves_no_others(home, tmp_path):
+    """On Windows, a read-only file stays as it is."""
+    draw(session_dir=tmp_path)
+    (clock,) = tmp_path.glob("footer_clock_*")
+    clock.chmod(0o444)
+    for cost in (1, 2, 3):
+        assert draw(claude(cost={"total_cost_usd": cost}), session_dir=tmp_path)
+    assert not list(tmp_path.glob("*.tmp"))
+    clock.chmod(0o600)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no such rights")
@@ -420,6 +499,10 @@ def test_antigravity_gives_its_own_width(home):
     assert len(draw(payload, "antigravity")) > 30  # As before, without a choice of the user.
     short = draw(payload, "antigravity", environ={config.PRESET_ENV: "balanced"})
     assert 0 < len(short) <= 30
+    for choice in ({"modes": {"guard": "always"}}, {"rows": [["context"], ["@default"]]}):
+        save(home, **choice)
+        assert all(len(line) <= 30 for line in draw(payload, "antigravity").splitlines())
+    (home / "footer.json").unlink()
     for wrong in (0, -5, True, "30", None, 1.5):
         payload["terminal_width"] = wrong
         shown = draw(payload, "antigravity", environ={config.PRESET_ENV: "balanced"})
@@ -857,7 +940,61 @@ def test_the_cache_clock_runs_while_no_widget_shows_it(home, tmp_path):
     assert at(260, shown, tokens=10_001) == "Cache Hot 4m50s"
 
 
+def test_a_session_that_goes_back_starts_a_new_turn(home, tmp_path):
+    lines = [
+        draw(
+            claude(cost={"total_cost_usd": cost}),
+            session_dir=tmp_path,
+            environ={config.ITEMS_ENV: "session-cost"},
+        )
+        for cost in (1.0, 1.5, 0.5, 0.7)
+    ]
+    assert lines == [
+        "session $1.0000",
+        "session $1.5000 (+$0.50)",
+        "session $0.5000",
+        "session $0.7000 (+$0.20)",
+    ]
+
+
 # ── The snapshot of the status writer ───────────────────────────────────────
+
+
+def test_a_new_answer_counts_more_than_an_old_status(home, tmp_path):
+    """The proxy said that the cache is cold. The next answer warms it again."""
+
+    def at(seconds, tokens):
+        payload = claude()
+        payload["context_window"]["current_usage"]["input_tokens"] = tokens
+        environ = {config.ITEMS_ENV: "cache-ttl"}
+        return _footer.format_footer(
+            payload, environ=environ, session_dir=tmp_path, now_epoch=T0 + seconds, max_columns=80
+        )
+
+    def cold(seconds, word="expired"):
+        moment = datetime.datetime.fromtimestamp(T0 + seconds, datetime.timezone.utc)
+        data = economics(state={"cache_state": word, "idle_seconds": NO_VALUE})
+        write_snapshot(tmp_path, {**data, "as_of": moment.isoformat()}, written=T0 + seconds)
+
+    assert at(0, 1) == "Cache Hot 5m00s"
+    cold(10)
+    assert at(11, 1) == "Cache Expired"
+    assert [at(seconds, 2) for seconds in (12, 13)] == ["Cache Hot 5m00s", "Cache Hot 4m59s"]
+    cold(20, "warm")
+    assert at(21, 2) == "Cache Hot 4m51s"
+    cold(20)
+    assert at(21, 2) == "Cache Expired"
+
+
+def test_the_lifetime_that_the_proxy_saw(home, tmp_path):
+    seen = {"cache_ttl_seconds": {"state": "observed", "value": 3600, "source": "test"}}
+    write_snapshot(tmp_path, {"state": seen})
+    choice = {config.ITEMS_ENV: "cache-ttl"}
+    assert draw(session_dir=tmp_path, environ=choice).startswith("Cache Hot 1h00m")
+    # Antigravity says "about" only for a lifetime that nobody saw.
+    known = draw(session_dir=tmp_path, client="antigravity", environ=choice)
+    assert known.startswith("Cache exp ") and "~" not in known
+    assert "exp ~" in draw(client="antigravity", session_dir=tmp_path / "x", environ=choice)
 
 
 def write_snapshot(folder, data, written=T0):
@@ -999,8 +1136,12 @@ def test_the_route_that_the_launcher_chose(home, environ, text):
         # Nobody says how long the written part lives, so the dearer price counts.
         ("claude-sonnet-4-6", 50_000, {}, "$0.09"),
         ("claude-sonnet-4-6", 100_000, {"ttl": "1h"}, None),  # It cost more than it saved.
+        ("claude-sonnet-4-6[1m]", 0, {}, "$0.24"),
         ("my-own-model", 0, {}, None),
         ("", 0, {}, None),
+        # Not in the price list, which has models with almost the same name.
+        ("claude-opus-5-6", 0, {}, None),
+        ("claude-opus-4-7-fast", 0, {}, None),
     ],
 )
 def test_the_savings_of_the_cache_have_known_prices(model, written, cache, saved):
@@ -1008,6 +1149,14 @@ def test_the_savings_of_the_cache_have_known_prices(model, written, cache, saved
     payload["context_window"]["current_usage"]["cache_creation_input_tokens"] = written
     line = draw(payload, environ={config.ITEMS_ENV: "cache-saved"})
     assert line == (f"provider cache saved ~{saved} last call" if saved else "")
+
+
+def test_a_long_prompt_has_its_own_price():
+    """Haiku 5.5 costs five times as much above 100,000 tokens."""
+    payload = claude(model={"id": "claude-haiku-5-5"})
+    payload["context_window"]["current_usage"]["cache_read_input_tokens"] = 190_000
+    line = draw(payload, environ={config.ITEMS_ENV: "cache-saved"})
+    assert line == "provider cache saved ~$0.09 last call"
 
 
 def test_no_cache_read_saves_nothing():
@@ -1056,6 +1205,20 @@ def test_the_branch_of_a_linked_folder(tmp_path):
 )
 def test_a_head_without_a_branch(tmp_path, head):
     assert state.git_branch(str(make_repository(tmp_path / "repo", head))) == ""
+
+
+@pytest.mark.parametrize("head", [b"\xff\xfe", b"ref: refs/heads/" + b"a" * 5_000, None])
+def test_a_repository_inside_another_one(tmp_path, head):
+    """Without an answer for the inner one, the branch of the outer one would be wrong."""
+    inner = make_repository(tmp_path / "repo") / "inner"
+    make_repository(inner)
+    if head is None:
+        (inner / ".git" / "HEAD").unlink()
+        (inner / ".git").rmdir()
+        (inner / ".git").write_bytes(b"gitdir: \xff")
+    else:
+        (inner / ".git" / "HEAD").write_bytes(head)
+    assert state.git_branch(str(inner)) == ""
 
 
 @pytest.mark.parametrize("folder", ["", ".", "repo", "/no/such/folder", "x\0y"])
@@ -1111,6 +1274,16 @@ def test_the_folder_in_the_footer(tmp_path, monkeypatch):
 
 def test_notes_and_updates(home, tmp_path, monkeypatch):
     choice = {config.ITEMS_ENV: "recall,update-pending"}
+    with monkeypatch.context() as patch:
+        patch.setattr(update_pending, "detect", lambda **_: pytest.fail("slow, and no marker"))
+        assert draw(environ=choice) == ""
+
+        def no_home(*_args):
+            raise RuntimeError("Could not determine home directory.")
+
+        patch.setattr(update_pending, "marker_path", no_home)
+        patch.setattr(_footer._paths, "companion_file", no_home)
+        assert draw(environ={config.ITEMS_ENV: "context,recall,update-pending"}) == "context 50%"
     assert draw(environ=choice) == ""
     (home / "companion").mkdir()
     (home / "companion" / "journal.db.nonempty").touch()
@@ -1150,6 +1323,11 @@ def test_a_redraw_uses_no_network_database_or_program(home, tmp_path, monkeypatc
     monkeypatch.setattr(sqlite3, "connect", count("sqlite3"))
     monkeypatch.setattr(subprocess, "Popen", count("Popen"))
     monkeypatch.setattr(os, "system", count("system"))
+    marker = tmp_path / "pending.json"
+    marker.write_text(
+        json.dumps({"schema": update_pending.MARKER_SCHEMA, "release": {"oss": "0.0.1"}})
+    )
+    monkeypatch.setattr(update_pending, "marker_path", lambda: marker)
     save(home, modes=dict.fromkeys(("guard", "rate-limits", "request-health"), "always"))
     root = make_repository(tmp_path / "repo")
     payload = claude(

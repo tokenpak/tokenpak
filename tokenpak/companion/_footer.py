@@ -28,7 +28,6 @@ A redraw uses no network, no database and no other program.
 
 from __future__ import annotations
 
-import datetime
 import os
 import time
 from collections.abc import Collection, Mapping
@@ -112,18 +111,12 @@ def _antigravity_limits(payload: Mapping[str, Any], now: float) -> list[LimitWin
         if left is None or left > 1.0 or bucket.get("disabled") is True:
             continue
         wait = _amount(bucket.get("reset_in_seconds"))
-        resets_at = now + wait if wait is not None else _epoch(bucket.get("reset_time"))
+        resets_at = (
+            now + wait if wait is not None else _footer_state._epoch(bucket.get("reset_time"))
+        )
         kind = "7d" if str(name).endswith("-weekly") else "other"
         found.append(LimitWindow(kind, str(name), (1.0 - left) * 100.0, resets_at))
     return found
-
-
-def _epoch(value: object) -> float | None:
-    try:
-        moment = datetime.datetime.fromisoformat(_text(value).replace("Z", "+00:00"))
-        return moment.timestamp() if moment.tzinfo is not None else None
-    except (ValueError, OverflowError, OSError):
-        return None
 
 
 def _cache_saved(payload: Mapping[str, Any], usage: Mapping[str, Any]) -> float | None:
@@ -139,7 +132,9 @@ def _cache_saved(payload: Mapping[str, Any], usage: Mapping[str, Any]) -> float 
     from tokenpak.models import get_registry
     from tokenpak.models._cache_pricing import model_rates
 
-    model = get_registry().resolve(_text(_table(payload, "model").get("id")))
+    # ``resolve`` would give a new model the prices of the one with the most similar name.
+    name = _text(_table(payload, "model").get("id"))
+    model = get_registry()._resolve(name, require_source_match=True)
     if (
         model.source == "inferred"
         or model.cache_read_per_mtok is None
@@ -161,8 +156,20 @@ def _pending_update() -> str:
     """The version of a staged update. It asks no proxy."""
     from tokenpak.core.runtime import update_pending
 
-    found = update_pending.detect(probe=False)
+    try:
+        if not update_pending.marker_path().is_file():
+            return ""  # The comparison of versions is slow to load.
+        found = update_pending.detect(probe=False)
+    except (OSError, RuntimeError):  # RuntimeError: this user has no home folder.
+        return ""
     return found.target or "" if found.pending else ""
+
+
+def _memory_available() -> bool:
+    try:
+        return _paths.companion_file("journal.db.nonempty") is not None
+    except (OSError, RuntimeError):
+        return False
 
 
 def _footer_input(
@@ -265,7 +272,9 @@ def _footer_input(
         cache_touched_at=clock.cache_touched_at,
         cache_ttl_seconds=ttl,
         cache_ttl_approximate=client == "antigravity" and "ttl_seconds" not in hints,
-        cache_expired=hints.get("proxy_cache_state") == "expired" and not clock.changed,
+        # A later answer of the client has made the cache warm again.
+        cache_expired="expired_at" in hints
+        and hints["expired_at"] >= (clock.cache_touched_at or 0.0),
         clock_only=client == "antigravity",
         cache_saved_usd=_cache_saved(payload, usage) if "cache-saved" in wanted else None,
         cost_usd=cost,
@@ -278,8 +287,7 @@ def _footer_input(
         limits=tuple(limits),
         routing="direct" if offline else routing,
         update_version=_pending_update() if "update-pending" in wanted else "",
-        memory_available="recall" in wanted
-        and _paths.companion_file("journal.db.nonempty") is not None,
+        memory_available="recall" in wanted and _memory_available(),
     )
 
 
@@ -320,7 +328,7 @@ def format_footer(
         raw_columns = (env.get("COLUMNS") or "").strip()
         if raw_columns.isdecimal() and len(raw_columns) < 10:
             max_columns = _columns(int(raw_columns))
-        elif layout.source != "default":
+        elif layout.source != "default" or layout.modes or len(layout.rows) != 1:
             # Antigravity gives its width here. The footer of users who did not choose
             # one stays as it was.
             max_columns = _columns(payload.get("terminal_width"))
