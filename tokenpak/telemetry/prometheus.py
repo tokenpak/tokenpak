@@ -26,6 +26,32 @@ logger = logging.getLogger(__name__)
 # Histogram bucket boundaries in seconds (converted from ms)
 DURATION_BUCKETS = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0]
 
+# Input tokens before and after compression, from a row ``c`` of ``tp_costs``. The
+# pipeline does not write the second count yet, so 0 means that nobody measured it.
+_MEASURED = "typeof(c.actual_input_tokens) = 'integer' AND c.actual_input_tokens > 0"
+_BEFORE = f"CASE WHEN {_MEASURED} THEN c.baseline_input_tokens ELSE 0 END"
+_REMOVED = (
+    f"CASE WHEN {_MEASURED} THEN MAX(c.baseline_input_tokens - c.actual_input_tokens, 0) ELSE 0 END"
+)
+
+# One row for each trace, provider and status. A trace has one usage and one cost, so
+# these belong only to its row with ``turn`` 1: the first one that names a provider. A
+# later event must not move them to another series, because a counter never goes down.
+_TRACES = """
+    SELECT trace_id, provider, status,
+           MAX(MAX(ts)) OVER (PARTITION BY trace_id) AS last,
+           ROW_NUMBER() OVER (
+               PARTITION BY trace_id ORDER BY provider = 'unknown', MIN(ts), provider, status
+           ) AS turn
+    FROM (
+        SELECT trace_id, ts,
+               COALESCE(NULLIF(provider, ''), 'unknown') AS provider,
+               COALESCE(NULLIF(status, ''), 'success')   AS status
+        FROM tp_events
+    )
+    GROUP BY trace_id, provider, status
+"""
+
 
 def _escape_label_value(v: str) -> str:
     """Escape special characters in Prometheus label values."""
@@ -107,21 +133,23 @@ class PrometheusMetricsCollector:
         Returns list of dicts with keys:
           provider, status, requests, input_tokens, output_tokens,
           tokens_saved, cost_total, savings_total
+
+        Saved tokens are those that compression removed; a cache read is none.
         """
         cur = self._storage._conn.cursor()
-        sql = """
+        sql = f"""
             SELECT
-                COALESCE(e.provider, 'unknown')   AS provider,
-                COALESCE(e.status, 'success')     AS status,
-                COUNT(DISTINCT e.trace_id)        AS requests,
+                e.provider                        AS provider,
+                e.status                          AS status,
+                COUNT(*)                          AS requests,
                 COALESCE(SUM(u.input_billed), 0)  AS input_tokens,
                 COALESCE(SUM(u.output_billed), 0) AS output_tokens,
-                COALESCE(SUM(u.cache_read), 0)    AS tokens_saved,
+                COALESCE(SUM({_REMOVED}), 0)      AS tokens_saved,
                 COALESCE(SUM(c.cost_total), 0)    AS cost_total,
                 COALESCE(SUM(c.savings_total), 0) AS savings_total
-            FROM tp_events e
-            LEFT JOIN tp_usage u ON e.trace_id = u.trace_id
-            LEFT JOIN tp_costs c ON e.trace_id = c.trace_id
+            FROM ({_TRACES}) e
+            LEFT JOIN tp_usage u ON e.trace_id = u.trace_id AND e.turn = 1
+            LEFT JOIN tp_costs c ON e.trace_id = c.trace_id AND e.turn = 1
             GROUP BY e.provider, e.status
         """
         cur.execute(sql)
@@ -175,20 +203,20 @@ class PrometheusMetricsCollector:
         """
         Return average compression ratio per provider over the last 24h.
 
-        Compression ratio = tokens_saved / (input_tokens + tokens_saved)
-        A ratio of 0.47 means 47% of tokens were served from cache.
-        Returns None ratio when no cache data exists.
+        Compression ratio = tokens_saved / input tokens before compression.
+        A ratio of 0.47 means that compression removed 47% of the tokens.
+        The ratio is 0 when nothing was recorded.
         """
         cur = self._storage._conn.cursor()
         since = time.time() - 86400  # last 24h
-        sql = """
+        sql = f"""
             SELECT
-                COALESCE(e.provider, 'unknown') AS provider,
-                COALESCE(SUM(u.cache_read), 0)  AS tokens_saved,
-                COALESCE(SUM(u.input_billed + COALESCE(u.cache_read, 0)), 0) AS total_input
-            FROM tp_events e
-            LEFT JOIN tp_usage u ON e.trace_id = u.trace_id
-            WHERE e.ts >= ?
+                e.provider                                AS provider,
+                COALESCE(SUM({_REMOVED}), 0)              AS tokens_saved,
+                COALESCE(SUM({_BEFORE}), 0)               AS total_input
+            FROM ({_TRACES}) e
+            LEFT JOIN tp_costs c ON e.trace_id = c.trace_id
+            WHERE e.turn = 1 AND e.last >= ?
             GROUP BY e.provider
         """
         cur.execute(sql, (since,))

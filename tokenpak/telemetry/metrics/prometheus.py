@@ -21,6 +21,7 @@ import time
 from typing import Any
 
 from tokenpak.core._ledger_rows import ANSWERED, answered_only
+from tokenpak.core._usage_facts import removed_sql
 
 __all__ = ["build_metrics_text", "PrometheusRegistry"]
 
@@ -124,8 +125,11 @@ class PrometheusRegistry:
             return []
 
     def _query_latency_histogram(self) -> tuple[list[tuple[float, int]], int, float]:
-        """Return (bucket_counts, total_count, total_seconds) from DB."""
-        buckets_ms = [b * 1000 for b in self.DURATION_BUCKETS_S if not math.isinf(b)]
+        """Return (bucket_counts, total_count, total_seconds) from DB.
+
+        Each request counts in the first bucket that holds it, because
+        ``_histogram_lines`` adds the buckets up.
+        """
         if self._monitor is None:
             return [(b, 0) for b in self.DURATION_BUCKETS_S], 0, 0.0
         try:
@@ -143,9 +147,11 @@ class PrometheusRegistry:
             return [(b, 0) for b in self.DURATION_BUCKETS_S], 0, 0.0
 
         bucket_counts: list[tuple[float, int]] = []
+        below = 0
         for le in self.DURATION_BUCKETS_S:
             cnt = sum(1 for v in latencies_s if v <= le)
-            bucket_counts.append((le, cnt))
+            bucket_counts.append((le, cnt - below))
+            below = cnt
 
         return bucket_counts, len(latencies_s), sum(latencies_s)
 
@@ -156,15 +162,12 @@ class PrometheusRegistry:
         try:
             db_path = self._monitor.db_path
             conn = sqlite3.connect(db_path)
-            # Only a 'proxy' row holds real savings, the rule of `status`.
-            removed = "compressed_tokens"
-            if "cache_origin" in {r[1] for r in conn.execute("PRAGMA table_info(requests)")}:
-                removed = "CASE WHEN cache_origin = 'proxy' THEN compressed_tokens ELSE 0 END"
+            columns = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(requests)")}
             rows = conn.execute(f"""
                 SELECT model,
                        COALESCE(SUM(input_tokens), 0),
                        COALESCE(SUM(output_tokens), 0),
-                       COALESCE(SUM({removed}), 0)
+                       COALESCE(SUM({removed_sql(columns)}), 0)
                 FROM requests
                 WHERE {answered_only(conn)}
                 GROUP BY model
@@ -240,10 +243,11 @@ class PrometheusRegistry:
         lines.append("")
 
         # ── tokenpak_tokens_saved_total ────────────────────────────────────
+        saved = sum(row[3] for row in token_rows) if token_rows else s.get("saved_tokens", 0)
         lines += [
             "# HELP tokenpak_tokens_saved_total Total input tokens saved by compression",
             "# TYPE tokenpak_tokens_saved_total counter",
-            f"tokenpak_tokens_saved_total {s.get('saved_tokens', 0)}",
+            f"tokenpak_tokens_saved_total {saved}",
             "",
         ]
 

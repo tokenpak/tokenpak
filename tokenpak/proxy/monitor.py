@@ -30,6 +30,7 @@ from queue import Empty, Full, Queue
 from typing import TYPE_CHECKING, TypedDict
 
 from tokenpak.core._ledger_rows import answered_only
+from tokenpak.core._usage_facts import removed_sql
 from tokenpak.proxy.url_credentials import without_credentials
 
 if TYPE_CHECKING:
@@ -186,6 +187,8 @@ _REQUEST_INSERT_COLUMNS = (
     "guard_usage_complete",
     "guard_price_json",
     "guard_token_usage_complete",
+    "proxy_overhead_ms",
+    "proxy_compressed_tokens",
 )
 
 
@@ -487,6 +490,170 @@ def _apply_missing_schema_migrations(
         existing.add(column)
 
 
+#: Each column that a later version added to ``requests``, with its statement.
+_REQUEST_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    (
+        "guard_reservation_id",
+        "ALTER TABLE requests ADD COLUMN guard_reservation_id TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "guard_ledger_key",
+        "ALTER TABLE requests ADD COLUMN guard_ledger_key TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "guard_usage_complete",
+        "ALTER TABLE requests ADD COLUMN guard_usage_complete INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "guard_token_usage_complete",
+        "ALTER TABLE requests ADD COLUMN guard_token_usage_complete INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "guard_price_json",
+        "ALTER TABLE requests ADD COLUMN guard_price_json TEXT",
+    ),
+    (
+        "injected_tokens",
+        "ALTER TABLE requests ADD COLUMN injected_tokens INTEGER DEFAULT 0",
+    ),
+    (
+        "injected_sources",
+        "ALTER TABLE requests ADD COLUMN injected_sources TEXT DEFAULT ''",
+    ),
+    (
+        "cache_read_tokens",
+        "ALTER TABLE requests ADD COLUMN cache_read_tokens INTEGER DEFAULT 0",
+    ),
+    (
+        "cache_creation_tokens",
+        "ALTER TABLE requests ADD COLUMN cache_creation_tokens INTEGER DEFAULT 0",
+    ),
+    (
+        "would_have_saved",
+        "ALTER TABLE requests ADD COLUMN would_have_saved INTEGER DEFAULT 0",
+    ),
+    (
+        "cache_origin",
+        "ALTER TABLE requests ADD COLUMN cache_origin TEXT DEFAULT 'unknown'",
+    ),
+    (
+        "cache_creation_ephemeral_1h_tokens",
+        "ALTER TABLE requests ADD COLUMN cache_creation_ephemeral_1h_tokens INTEGER DEFAULT 0",
+    ),
+    (
+        "cache_creation_ephemeral_5m_tokens",
+        "ALTER TABLE requests ADD COLUMN cache_creation_ephemeral_5m_tokens INTEGER DEFAULT 0",
+    ),
+    (
+        "ttl_attribution",
+        "ALTER TABLE requests ADD COLUMN ttl_attribution TEXT DEFAULT NULL",
+    ),
+    ("user_id", "ALTER TABLE requests ADD COLUMN user_id TEXT DEFAULT ''"),
+    (
+        "reasoning_tokens",
+        "ALTER TABLE requests ADD COLUMN reasoning_tokens INTEGER DEFAULT NULL",
+    ),
+    (
+        "visible_output_tokens",
+        "ALTER TABLE requests ADD COLUMN visible_output_tokens INTEGER DEFAULT NULL",
+    ),
+    (
+        "total_billable_tokens",
+        "ALTER TABLE requests ADD COLUMN total_billable_tokens INTEGER DEFAULT NULL",
+    ),
+    (
+        "reasoning_effort",
+        "ALTER TABLE requests ADD COLUMN reasoning_effort TEXT DEFAULT ''",
+    ),
+    (
+        "reasoning_usage_source",
+        "ALTER TABLE requests ADD COLUMN reasoning_usage_source TEXT DEFAULT ''",
+    ),
+    (
+        "provider_usage_ref",
+        "ALTER TABLE requests ADD COLUMN provider_usage_ref TEXT DEFAULT ''",
+    ),
+    (
+        "provider_usage_provider",
+        "ALTER TABLE requests ADD COLUMN provider_usage_provider TEXT DEFAULT ''",
+    ),
+    (
+        "provider_input_tokens",
+        "ALTER TABLE requests ADD COLUMN provider_input_tokens INTEGER DEFAULT NULL",
+    ),
+    (
+        "provider_output_tokens",
+        "ALTER TABLE requests ADD COLUMN provider_output_tokens INTEGER DEFAULT NULL",
+    ),
+    (
+        "provider_cache_read_tokens",
+        "ALTER TABLE requests ADD COLUMN provider_cache_read_tokens INTEGER DEFAULT NULL",
+    ),
+    (
+        "provider_cache_creation_tokens",
+        "ALTER TABLE requests ADD COLUMN provider_cache_creation_tokens INTEGER DEFAULT NULL",
+    ),
+    (
+        "provider_usage_source",
+        "ALTER TABLE requests ADD COLUMN provider_usage_source TEXT DEFAULT ''",
+    ),
+    (
+        "provider_usage_confidence",
+        "ALTER TABLE requests ADD COLUMN provider_usage_confidence TEXT DEFAULT ''",
+    ),
+    (
+        "reasoning_effort_source",
+        "ALTER TABLE requests ADD COLUMN reasoning_effort_source TEXT DEFAULT ''",
+    ),
+    (
+        "reasoning_effort_raw",
+        "ALTER TABLE requests ADD COLUMN reasoning_effort_raw TEXT DEFAULT ''",
+    ),
+    (
+        "cost_basis",
+        "ALTER TABLE requests ADD COLUMN cost_basis TEXT DEFAULT ''",
+    ),
+    (
+        "pricing_source",
+        "ALTER TABLE requests ADD COLUMN pricing_source TEXT DEFAULT ''",
+    ),
+    ("stream_mode", "ALTER TABLE requests ADD COLUMN stream_mode TEXT DEFAULT ''"),
+    (
+        "event_transform_applied",
+        "ALTER TABLE requests ADD COLUMN event_transform_applied INTEGER DEFAULT 0",
+    ),
+    ("agent_id", "ALTER TABLE requests ADD COLUMN agent_id TEXT DEFAULT ''"),
+    ("cycle_id", "ALTER TABLE requests ADD COLUMN cycle_id TEXT DEFAULT ''"),
+    (
+        "attribution_source",
+        "ALTER TABLE requests ADD COLUMN attribution_source TEXT DEFAULT ''",
+    ),
+    ("stop_reason", "ALTER TABLE requests ADD COLUMN stop_reason TEXT DEFAULT ''"),
+    (
+        "started_at",
+        "ALTER TABLE requests ADD COLUMN started_at TEXT DEFAULT NULL",
+    ),
+    (
+        "ttfb_ms",
+        "ALTER TABLE requests ADD COLUMN ttfb_ms INTEGER DEFAULT NULL",
+    ),
+    (
+        "stream_duration_ms",
+        "ALTER TABLE requests ADD COLUMN stream_duration_ms INTEGER DEFAULT NULL",
+    ),
+    (
+        # Time of the proxy's own work before the request goes to the provider.
+        "proxy_overhead_ms",
+        "ALTER TABLE requests ADD COLUMN proxy_overhead_ms INTEGER DEFAULT NULL",
+    ),
+    (
+        # Input tokens that compression by TokenPak removed. NULL: nobody recorded it.
+        "proxy_compressed_tokens",
+        "ALTER TABLE requests ADD COLUMN proxy_compressed_tokens INTEGER DEFAULT NULL",
+    ),
+)
+
+
 def _estimate_bucket_savings_usd(
     model: str | None, compressed_tokens: int, cache_read_tokens: int
 ) -> float:
@@ -653,161 +820,7 @@ class Monitor:
         # propagate; swallowing it would silently skip the ALTER, leave the
         # schema behind, and make every INSERT fail with 'no such column'
         # until restart.
-        _apply_missing_schema_migrations(
-            conn,
-            "requests",
-            (
-                (
-                    "guard_reservation_id",
-                    "ALTER TABLE requests ADD COLUMN guard_reservation_id TEXT NOT NULL DEFAULT ''",
-                ),
-                (
-                    "guard_ledger_key",
-                    "ALTER TABLE requests ADD COLUMN guard_ledger_key TEXT NOT NULL DEFAULT ''",
-                ),
-                (
-                    "guard_usage_complete",
-                    "ALTER TABLE requests ADD COLUMN guard_usage_complete INTEGER NOT NULL DEFAULT 0",
-                ),
-                (
-                    "guard_token_usage_complete",
-                    "ALTER TABLE requests ADD COLUMN guard_token_usage_complete INTEGER NOT NULL DEFAULT 0",
-                ),
-                (
-                    "guard_price_json",
-                    "ALTER TABLE requests ADD COLUMN guard_price_json TEXT",
-                ),
-                (
-                    "injected_tokens",
-                    "ALTER TABLE requests ADD COLUMN injected_tokens INTEGER DEFAULT 0",
-                ),
-                (
-                    "injected_sources",
-                    "ALTER TABLE requests ADD COLUMN injected_sources TEXT DEFAULT ''",
-                ),
-                (
-                    "cache_read_tokens",
-                    "ALTER TABLE requests ADD COLUMN cache_read_tokens INTEGER DEFAULT 0",
-                ),
-                (
-                    "cache_creation_tokens",
-                    "ALTER TABLE requests ADD COLUMN cache_creation_tokens INTEGER DEFAULT 0",
-                ),
-                (
-                    "would_have_saved",
-                    "ALTER TABLE requests ADD COLUMN would_have_saved INTEGER DEFAULT 0",
-                ),
-                (
-                    "cache_origin",
-                    "ALTER TABLE requests ADD COLUMN cache_origin TEXT DEFAULT 'unknown'",
-                ),
-                (
-                    "cache_creation_ephemeral_1h_tokens",
-                    "ALTER TABLE requests ADD COLUMN cache_creation_ephemeral_1h_tokens INTEGER DEFAULT 0",
-                ),
-                (
-                    "cache_creation_ephemeral_5m_tokens",
-                    "ALTER TABLE requests ADD COLUMN cache_creation_ephemeral_5m_tokens INTEGER DEFAULT 0",
-                ),
-                (
-                    "ttl_attribution",
-                    "ALTER TABLE requests ADD COLUMN ttl_attribution TEXT DEFAULT NULL",
-                ),
-                ("user_id", "ALTER TABLE requests ADD COLUMN user_id TEXT DEFAULT ''"),
-                (
-                    "reasoning_tokens",
-                    "ALTER TABLE requests ADD COLUMN reasoning_tokens INTEGER DEFAULT NULL",
-                ),
-                (
-                    "visible_output_tokens",
-                    "ALTER TABLE requests ADD COLUMN visible_output_tokens INTEGER DEFAULT NULL",
-                ),
-                (
-                    "total_billable_tokens",
-                    "ALTER TABLE requests ADD COLUMN total_billable_tokens INTEGER DEFAULT NULL",
-                ),
-                (
-                    "reasoning_effort",
-                    "ALTER TABLE requests ADD COLUMN reasoning_effort TEXT DEFAULT ''",
-                ),
-                (
-                    "reasoning_usage_source",
-                    "ALTER TABLE requests ADD COLUMN reasoning_usage_source TEXT DEFAULT ''",
-                ),
-                (
-                    "provider_usage_ref",
-                    "ALTER TABLE requests ADD COLUMN provider_usage_ref TEXT DEFAULT ''",
-                ),
-                (
-                    "provider_usage_provider",
-                    "ALTER TABLE requests ADD COLUMN provider_usage_provider TEXT DEFAULT ''",
-                ),
-                (
-                    "provider_input_tokens",
-                    "ALTER TABLE requests ADD COLUMN provider_input_tokens INTEGER DEFAULT NULL",
-                ),
-                (
-                    "provider_output_tokens",
-                    "ALTER TABLE requests ADD COLUMN provider_output_tokens INTEGER DEFAULT NULL",
-                ),
-                (
-                    "provider_cache_read_tokens",
-                    "ALTER TABLE requests ADD COLUMN provider_cache_read_tokens INTEGER DEFAULT NULL",
-                ),
-                (
-                    "provider_cache_creation_tokens",
-                    "ALTER TABLE requests ADD COLUMN provider_cache_creation_tokens INTEGER DEFAULT NULL",
-                ),
-                (
-                    "provider_usage_source",
-                    "ALTER TABLE requests ADD COLUMN provider_usage_source TEXT DEFAULT ''",
-                ),
-                (
-                    "provider_usage_confidence",
-                    "ALTER TABLE requests ADD COLUMN provider_usage_confidence TEXT DEFAULT ''",
-                ),
-                (
-                    "reasoning_effort_source",
-                    "ALTER TABLE requests ADD COLUMN reasoning_effort_source TEXT DEFAULT ''",
-                ),
-                (
-                    "reasoning_effort_raw",
-                    "ALTER TABLE requests ADD COLUMN reasoning_effort_raw TEXT DEFAULT ''",
-                ),
-                (
-                    "cost_basis",
-                    "ALTER TABLE requests ADD COLUMN cost_basis TEXT DEFAULT ''",
-                ),
-                (
-                    "pricing_source",
-                    "ALTER TABLE requests ADD COLUMN pricing_source TEXT DEFAULT ''",
-                ),
-                ("stream_mode", "ALTER TABLE requests ADD COLUMN stream_mode TEXT DEFAULT ''"),
-                (
-                    "event_transform_applied",
-                    "ALTER TABLE requests ADD COLUMN event_transform_applied INTEGER DEFAULT 0",
-                ),
-                ("agent_id", "ALTER TABLE requests ADD COLUMN agent_id TEXT DEFAULT ''"),
-                ("cycle_id", "ALTER TABLE requests ADD COLUMN cycle_id TEXT DEFAULT ''"),
-                (
-                    "attribution_source",
-                    "ALTER TABLE requests ADD COLUMN attribution_source TEXT DEFAULT ''",
-                ),
-                ("stop_reason", "ALTER TABLE requests ADD COLUMN stop_reason TEXT DEFAULT ''"),
-                (
-                    "started_at",
-                    "ALTER TABLE requests ADD COLUMN started_at TEXT DEFAULT NULL",
-                ),
-                (
-                    "ttfb_ms",
-                    "ALTER TABLE requests ADD COLUMN ttfb_ms INTEGER DEFAULT NULL",
-                ),
-                (
-                    "stream_duration_ms",
-                    "ALTER TABLE requests ADD COLUMN stream_duration_ms INTEGER DEFAULT NULL",
-                ),
-            ),
-        )
+        _apply_missing_schema_migrations(conn, "requests", _REQUEST_MIGRATIONS)
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_guard_reservation_row "
             "ON requests(guard_ledger_key, guard_reservation_id) "
@@ -963,6 +976,8 @@ class Monitor:
         guard_usage_complete: bool = False,
         guard_price_json: str | None = None,
         guard_token_usage_complete: bool = False,
+        proxy_overhead_ms: int | None = None,
+        proxy_compressed_tokens: int | None = None,
     ) -> None:
         if type(guard_token_usage_complete) is not bool:
             raise ValueError("guard_token_usage_complete must be a boolean")
@@ -1051,6 +1066,8 @@ class Monitor:
             int(guard_usage_complete),
             guard_price_json,
             int(guard_token_usage_complete),
+            proxy_overhead_ms,
+            proxy_compressed_tokens,
         )
         _queued = False
         try:
@@ -1319,9 +1336,9 @@ class Monitor:
         per-provider cache-read multipliers) rather than hardcoded flat
         rates, so this report and the proxy runtime agree on one formula.
         Cache-read savings are credited ONLY for rows whose ``cache_origin``
-        is ``'proxy'`` (cache markers placed by this product). Client-placed
-        and unknown-origin cache reads are reported separately and never
-        claimed as product savings.
+        is ``'proxy'`` (cache markers placed by this product). Other cache reads
+        are reported separately and never claimed as product savings.
+        Compression counts where ``removed_sql`` says that TokenPak did it.
         """
         conn = self._read_connection()
         try:
@@ -1332,9 +1349,10 @@ class Monitor:
                 where += " AND date(timestamp) >= ?"
                 params = [since]
             _origin = "COALESCE(cache_origin, 'unknown')"
+            columns = {str(row[1]).lower() for row in conn.execute("PRAGMA table_info(requests)")}
             select_sums = (
                 "COUNT(*), "
-                "COALESCE(SUM(compressed_tokens),0), "
+                f"COALESCE(SUM({removed_sql(columns)}),0), "
                 f"COALESCE(SUM(CASE WHEN {_origin} = 'proxy' THEN cache_read_tokens ELSE 0 END),0), "
                 f"COALESCE(SUM(CASE WHEN {_origin} = 'client' THEN cache_read_tokens ELSE 0 END),0), "
                 f"COALESCE(SUM(CASE WHEN {_origin} NOT IN ('proxy', 'client') THEN cache_read_tokens ELSE 0 END),0)"

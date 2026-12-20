@@ -37,6 +37,7 @@ from typing import Any, Optional, TypedDict, cast
 
 from tokenpak.cli.cli_doctor import _vault_index_block_count
 from tokenpak.core._ledger_rows import answered_only
+from tokenpak.core._usage_facts import removed_sql
 from tokenpak.core.runtime._proxy_port import SavedPortError, checked_port, saved_port
 
 from ._loopback_url import same_endpoint
@@ -1629,11 +1630,7 @@ def run_doctor(
         try:
             conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
             cur = conn.cursor()
-            # The monitor records the input tokens that compression removed.
-            # Only a 'proxy' row holds real savings, the rule of `status`.
-            removed = "MAX(compressed_tokens, 0)"
-            if "cache_origin" in {r[1] for r in cur.execute("PRAGMA table_info(requests)")}:
-                removed = f"CASE WHEN cache_origin = 'proxy' THEN {removed} ELSE 0 END"
+            columns = {str(r[1]).lower() for r in cur.execute("PRAGMA table_info(requests)")}
             cur.execute(
                 "SELECT "
                 "  COUNT(*) as total, "
@@ -1642,7 +1639,7 @@ def run_doctor(
                 "  SUM(removed) as tokens_saved, "
                 "  SUM(estimated_cost) as total_cost "
                 "FROM ("
-                f"  SELECT input_tokens, {removed} AS removed, estimated_cost "
+                f"  SELECT input_tokens, {removed_sql(columns)} AS removed, estimated_cost "
                 "  FROM requests "
                 "  WHERE compressed_tokens IS NOT NULL AND input_tokens > 0 "
                 f"  AND {answered_only(conn)} "
