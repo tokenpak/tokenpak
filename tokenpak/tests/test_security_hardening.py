@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import sys
 
 import pytest
@@ -54,6 +55,13 @@ def test_vault_bm25_cache_uses_json_not_pickle(tmp_path):
         "http://127.0.0.1/admin",
         "http://[::1]/admin",
         "http://169.254.169.254/latest/meta-data",
+        "http://100.64.0.1/",
+        "http://localhost/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://user@127.0.0.1/",
+        "ftp://example.com/file",
+        "http:///path",
+        "http://[::1/",
     ],
 )
 def test_url_adapter_rejects_unsafe_url_before_fetch(url, monkeypatch):
@@ -72,6 +80,17 @@ def test_url_adapter_rejects_hostname_resolving_to_private(monkeypatch):
     )
     with pytest.raises(SourceFetchError, match="Blocked local or private"):
         _validate_url_safe("https://example.com/path")
+
+
+@pytest.mark.parametrize("failure", [socket.gaierror(11001, "not found"), UnicodeError("label")])
+def test_url_adapter_rejects_a_host_that_has_no_address(monkeypatch, failure):
+    def fail(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr("socket.getaddrinfo", fail)
+    with pytest.raises(SourceFetchError, match="Cannot resolve"):
+        URLAdapter().ingest("https://example.com/path")
+    assert URLAdapter().has_changed("https://example.com/path", "cached-version") is False
 
 
 def test_url_adapter_rejects_invalid_port():

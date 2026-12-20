@@ -97,27 +97,21 @@ class TestExtractTitle:
 
 
 class TestCheckRobots:
+    def _check(self, url: str, **answer):
+        with patch("tokenpak.sources.url_adapter._urlopen_checked", **answer):
+            return _check_robots(url)
+
     def test_returns_true_on_robots_error(self):
-        """Fail-open: errors in robots.txt checking allow the fetch."""
-        with patch("urllib.robotparser.RobotFileParser.read", side_effect=Exception("timeout")):
-            result = _check_robots("http://example.com/page")
-        assert result is True
+        """Fail-open: a robots.txt that cannot be read allows the fetch."""
+        assert self._check("http://example.com/page", side_effect=Exception("timeout")) is True
 
     def test_returns_true_when_allowed(self):
-        with patch("urllib.robotparser.RobotFileParser") as mock_rp_class:
-            mock_rp = MagicMock()
-            mock_rp.can_fetch.return_value = True
-            mock_rp_class.return_value = mock_rp
-            result = _check_robots("http://example.com/page")
-        assert result is True
+        robots = _make_mock_response(b"User-agent: *\nDisallow: /secret\n")
+        assert self._check("http://example.com/page", return_value=robots) is True
 
     def test_returns_false_when_disallowed(self):
-        with patch("urllib.robotparser.RobotFileParser") as mock_rp_class:
-            mock_rp = MagicMock()
-            mock_rp.can_fetch.return_value = False
-            mock_rp_class.return_value = mock_rp
-            result = _check_robots("http://example.com/secret")
-        assert result is False
+        robots = _make_mock_response(b"\xef\xbb\xbfUser-agent: *\nDisallow: /secret\n")
+        assert self._check("http://example.com/secret", return_value=robots) is False
 
 
 # ---------------------------------------------------------------------------
@@ -138,6 +132,13 @@ def _make_mock_response(body: bytes, etag: str = "", content_type: str = "text/h
     mock_resp.__enter__ = lambda s: s
     mock_resp.__exit__ = MagicMock(return_value=False)
     return mock_resp
+
+
+@pytest.fixture(autouse=True)
+def public_dns(monkeypatch):
+    """Each name has a public address. No test asks a real name server."""
+    answer = [(2, 1, 6, "", ("93.184.216.34", 80))]
+    monkeypatch.setattr("socket.getaddrinfo", lambda *_args, **_kwargs: answer)
 
 
 class TestURLAdapterIngest:
