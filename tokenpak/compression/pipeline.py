@@ -19,7 +19,7 @@ from .alias_compressor import AliasCompressor, AliasResult
 from .dedup import dedup_messages
 from .directives import DirectiveApplier
 from .instruction_table import InstructionTable
-from .segmentizer import Segment, segmentize
+from .segmentizer import Segment, _content_to_str, _sha256, segmentize
 
 
 class _FormatAdapter(Protocol):
@@ -44,6 +44,9 @@ class PipelineResult:
     stages_run: List[str] = field(default_factory=list)
     instruction_replacements: Dict[str, int] = field(default_factory=dict)
     instruction_savings: Dict[str, int] = field(default_factory=dict)
+    #: For each item of ``messages`` the position of the input message that it comes
+    #: from. ``None`` if a hook changed the number of messages, so nobody knows it.
+    sources: Optional[List[int]] = None
 
     @property
     def tokens_saved(self) -> int:
@@ -140,10 +143,14 @@ class CompressionPipeline:
 
         tokens_raw = _estimate_tokens(messages)
         out = list(messages)  # work on a copy
+        sources: Optional[List[int]] = list(range(len(out)))
 
         # Stage 1: dedup
         if self.enable_dedup:
+            # It gives back some of the same objects, and the last one of equal messages.
+            positions = {id(message): number for number, message in enumerate(messages)}
             out = dedup_messages(out)
+            sources = [positions[id(message)] for message in out]
             stages.append("dedup")
 
         # Stage 1b: alias compression
@@ -186,6 +193,12 @@ class CompressionPipeline:
             out = self._directive_applier.apply(out)
             stages.append("directives")
 
+        # The stages after the first one change the text of a message, not the number.
+        if sources is not None and len(sources) != len(out):
+            sources = None
+        if sources is not None:
+            _measure_segments(segments, messages, out, sources)
+
         tokens_after = _estimate_tokens(out)
         duration_ms = (time.time() - t0) * 1000
 
@@ -198,12 +211,31 @@ class CompressionPipeline:
             stages_run=stages,
             instruction_replacements=instruction_replacements,
             instruction_savings=instruction_savings,
+            sources=sources,
         )
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _measure_segments(
+    segments: List[Segment],
+    before: List[Dict[str, Any]],
+    after: List[Dict[str, Any]],
+    sources: List[int],
+) -> None:
+    """Give each segment its size before the first stage and after the last one."""
+    for segment in segments:
+        if segment.order >= len(after):  # The tools. No stage changes them.
+            segment.final_len, segment.final_hash = segment.raw_len, segment.raw_hash
+            continue
+        raw = _content_to_str(before[sources[segment.order]].get("content", ""))
+        final = _content_to_str(after[segment.order].get("content", ""))
+        segment.raw_len, segment.raw_hash = len(raw), _sha256(raw)
+        segment.tokens_raw = len(raw) // 4
+        segment.final_len, segment.final_hash = len(final), _sha256(final)
 
 
 def _estimate_tokens(messages: List[Dict[str, Any]]) -> int:

@@ -7,20 +7,15 @@ import os
 import sqlite3
 import subprocess
 import sys
-import unittest
-from datetime import date
+from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 import tokenpak
-from tokenpak.cli.commands.optimize import (
-    _analyze_compression,
-    _build_recommendations,
-    _model_cost_per_request,
-    run_optimize,
-)
+from tokenpak.cli.commands.optimize import run_optimize
 from tokenpak.models import _registry
 
 
@@ -33,176 +28,191 @@ def isolated_oss_home(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
 
-class TestCompressionAnalysis(unittest.TestCase):
-    """Test _analyze_compression with various session states."""
-
-    def test_no_compression(self):
-        session = {"tokens_raw": 10000, "tokens_saved": 0, "avg_savings_pct": 0.0}
-        result = _analyze_compression(session)
-        self.assertEqual(result["current_pct"], 0.0)
-        self.assertEqual(result["current_mode"], "none")
-        self.assertGreater(result["additional_savings_pct"], 0)
-
-    def test_balanced_compression(self):
-        session = {"tokens_raw": 10000, "tokens_saved": 3500, "avg_savings_pct": 35.0}
-        result = _analyze_compression(session)
-        self.assertEqual(result["current_pct"], 35.0)
-        self.assertEqual(result["current_mode"], "balanced")
-        self.assertGreater(result["optimal_pct"], 35.0)
-
-    def test_already_aggressive(self):
-        session = {"tokens_raw": 10000, "tokens_saved": 5000, "avg_savings_pct": 50.0}
-        result = _analyze_compression(session)
-        self.assertEqual(result["additional_savings_pct"], 0)
-        self.assertEqual(result["current_mode"], "aggressive")
-
-    def test_tokens_preserved(self):
-        session = {"tokens_raw": 8000, "tokens_saved": 2000, "avg_savings_pct": 25.0}
-        result = _analyze_compression(session)
-        self.assertEqual(result["tokens_raw"], 8000)
-        self.assertEqual(result["tokens_saved"], 2000)
+PROXY = "tokenpak.cli.commands.optimize._proxy_get"
+MILLION = 1_000_000
 
 
-class TestModelCostCalc(unittest.TestCase):
-    """Test model cost-per-request calculations."""
-
-    def test_known_model(self):
-        cost = _model_cost_per_request("claude-opus-4-6", avg_input=1000, avg_output=500)
-        # (1000 * 5.00 + 500 * 25.00) / 1_000_000 = 0.0175
-        self.assertAlmostEqual(cost, 0.0175, places=4)
-
-    def test_fallback_model(self):
-        model = "unknown-model-xyz"
-        # Unknown models use $3 per million input tokens and $15 per million output tokens.
-        self.assertAlmostEqual(_model_cost_per_request(model, 1000, 0), 0.003, places=7)
-        self.assertAlmostEqual(_model_cost_per_request(model, 0, 500), 0.0075, places=7)
-        self.assertAlmostEqual(_model_cost_per_request(model, 1000, 500), 0.0105, places=7)
-
-    def test_haiku_cheaper_than_opus(self):
-        opus = _model_cost_per_request("claude-opus-4-6", 1000, 500)
-        haiku = _model_cost_per_request("claude-haiku-4-5", 1000, 500)
-        self.assertLess(haiku, opus)
+def review(capsys, session=None, **options):
+    """What the command says. Only the proxy is replaced."""
+    with patch(PROXY, return_value=session) as proxy:
+        run_optimize(**options)
+    proxy.assert_called_once_with("/stats/session")
+    text = capsys.readouterr().out
+    if options.get("as_json"):
+        return json.loads(text)
+    return [" ".join(line.split()) for line in text.splitlines()]
 
 
-class TestBuildRecommendations(unittest.TestCase):
-    """Test recommendation generation."""
-
-    def _make_compression(
-        self, current=25.0, optimal=39.0, extra=14.0, mode="balanced", opt_mode="aggressive"
-    ):
-        return {
-            "current_pct": current,
-            "current_mode": mode,
-            "optimal_pct": optimal,
-            "optimal_mode": opt_mode,
-            "tokens_raw": 5000,
-            "tokens_saved": 1250,
-            "additional_savings_pct": extra,
-        }
-
-    def _make_model(
-        self, current="claude-opus-4-6", cost=0.05, alt="claude-haiku-4-5", alt_cost=0.003, pct=80
-    ):
-        return {
-            "current_model": current,
-            "cost_per_request": cost,
-            "avg_input_tokens": 1000,
-            "avg_output_tokens": 500,
-            "best_alternative": alt,
-            "alt_cost_per_request": alt_cost,
-            "alt_savings_pct": pct,
-            "alt_reason": "good for simple tasks",
-        }
-
-    def _make_redundancy(self, dup=3, stale=2, total=5, tokens=2100):
-        return {
-            "duplicate_memory_blocks": dup,
-            "expired_telemetry_caches": stale,
-            "total_redundant_blocks": total,
-            "redundant_tokens": tokens,
-        }
-
-    def test_full_recommendations_has_three(self):
-        recs = _build_recommendations(
-            self._make_compression(),
-            self._make_model(),
-            self._make_redundancy(),
+@pytest.fixture
+def ledger(tmp_path, monkeypatch):
+    """Write rows to the request ledger. Each row starts one minute before now."""
+    path = tmp_path / "monitor.db"
+    monkeypatch.setenv("TOKENPAK_DB", str(path))
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE requests (timestamp TEXT, model TEXT, status_code INTEGER,"
+            " input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+            " cache_creation_tokens INTEGER, cache_creation_ephemeral_1h_tokens INTEGER,"
+            " cache_creation_ephemeral_5m_tokens INTEGER, estimated_cost REAL)"
         )
-        self.assertEqual(len(recs), 3)
 
-    def test_recs_are_numbered(self):
-        recs = _build_recommendations(
-            self._make_compression(),
-            self._make_model(),
-            self._make_redundancy(),
-        )
-        for i, r in enumerate(recs, 1):
-            self.assertEqual(r["n"], i)
+    def add(model, *tokens, count=1, age=timedelta(minutes=1), status=200):
+        row = [(datetime.now() - age).isoformat(), model, status, *tokens, *[0] * 6][:9]
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.executemany(
+                "INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 99.0)", [row] * count
+            )
 
-    def test_no_recs_when_optimal(self):
-        compression = self._make_compression(
-            current=50.0, optimal=50.0, extra=0.0, mode="aggressive", opt_mode="aggressive"
-        )
-        model_data = self._make_model(alt=None, pct=0)
-        model_data["best_alternative"] = None
-        redundancy = self._make_redundancy(dup=0, stale=0, total=0, tokens=0)
-        recs = _build_recommendations(compression, model_data, redundancy)
-        self.assertEqual(len(recs), 1)
-        self.assertIn("No significant", recs[0]["label"])
+    return add
 
-    def test_compression_rec_has_apply_cmd(self):
-        recs = _build_recommendations(
-            self._make_compression(),
-            self._make_model(alt=None),
-            self._make_redundancy(dup=0, stale=0, total=0, tokens=0),
-        )
-        comp_rec = recs[0]
-        self.assertIn("tokenpak config set mode", comp_rec["apply_cmd"])
 
-    def test_redundancy_rec_has_prune_cmd(self):
-        model_data = self._make_model(alt=None)
-        model_data["best_alternative"] = None
-        recs = _build_recommendations(
-            self._make_compression(
-                current=50.0, optimal=50.0, extra=0.0, mode="aggressive", opt_mode="aggressive"
-            ),
-            model_data,
-            self._make_redundancy(),
-        )
-        prune_rec = recs[0]
-        self.assertIn("prune", prune_rec["apply_cmd"])
+NOTHING = {
+    "current_model": None,
+    "requests": None,
+    "cost_per_request": None,
+    "avg_input_tokens": None,
+    "avg_cache_read_tokens": None,
+    "avg_cache_creation_tokens": None,
+    "avg_output_tokens": None,
+    "best_alternative": None,
+    "alt_cost_per_request": None,
+    "alt_savings_pct": None,
+    "alt_reason": None,
+}
+
+
+def test_nothing_is_measured_without_a_proxy_and_a_ledger(capsys):
+    assert review(capsys, as_json=True) == {
+        "compression": {"current_pct": None, "tokens_raw": None, "tokens_saved": None},
+        "model": NOTHING,
+        "redundancy": None,
+        "recommendations": [],
+    }
+    lines = review(capsys)
+    assert "Removed by compression: not available (no proxy, or no request yet)" in lines
+    assert "Most used model: not available (no answered request in the ledger)" in lines
+    assert not any("$" in line or "%" in line for line in lines)
 
 
 @pytest.mark.parametrize(
-    "session",
+    ("raw", "saved", "share"),
     [
-        None,
-        {
-            "tokens_raw": 10000,
-            "tokens_saved": 3500,
-            "avg_savings_pct": 35.0,
-            "session_requests": 5,
-            "total_cost": 0.25,
-        },
+        (10_000, 0, 0.0),
+        (10_000, 2_500, 25.0),
+        (10_000, 5_000, 50.0),
+        (0, 0, None),
+        ("10000", 2_500, None),
+        (10_000, None, None),
+        (-1, 5, None),
+        (True, True, None),
     ],
 )
-def test_optimize_json_without_license_or_database(session, capsys):
-    # Only the proxy boundary is substituted; analysis and DB discovery are real.
-    with patch("tokenpak.cli.commands.optimize._proxy_get", return_value=session) as proxy:
-        run_optimize(as_json=True)
-    proxy.assert_called_once_with("/stats/session")
-    data = json.loads(capsys.readouterr().out)
-    assert set(data) == {"compression", "model", "redundancy", "recommendations"}
-    assert data["compression"]["tokens_raw"] == (10000 if session else 0)
-    assert data["compression"]["tokens_saved"] == (3500 if session else 0)
-    assert data["compression"]["current_pct"] == (35.0 if session else 0.0)
-    assert data["model"]["current_model"] is None
-    assert data["model"]["best_alternative"] is None
-    assert data["model"]["cost_per_request"] == (0.05 if session else 0.0)
-    assert data["redundancy"]["total_redundant_blocks"] == 0
-    assert data["redundancy"]["redundant_tokens"] == 0
-    assert len(data["recommendations"]) == 1
-    assert data["recommendations"][0]["apply_cmd"] == "tokenpak config set mode aggressive"
+def test_the_share_that_compression_removed(capsys, raw, saved, share):
+    """Without a guess of how much more it could remove."""
+    session = {"tokens_raw": raw, "tokens_saved": saved}
+    found = review(capsys, session, as_json=True)
+    assert found["compression"]["current_pct"] == share
+    assert set(found["compression"]) == {"current_pct", "tokens_raw", "tokens_saved"}
+    lines = review(capsys, session)
+    expected = (
+        "not available (no proxy, or no request yet)"
+        if share is None
+        else f"{saved:,} of {raw:,} input tokens ({share}%)"
+    )
+    assert f"Removed by compression: {expected}" in lines
+
+
+@pytest.mark.parametrize(
+    ("session", "cost"),
+    [
+        ({"session_requests": 5, "total_cost": 0.25}, 0.05),
+        ({"session_requests": 5, "refused_requests": 4, "total_cost": 0.25}, 0.25),
+        ({"session_requests": 4, "refused_requests": 4, "total_cost": 0.0}, None),
+        ({"session_requests": 5}, None),
+        ({"session_requests": "5", "total_cost": 0.25}, None),
+    ],
+)
+def test_the_cost_of_a_request_without_a_ledger(capsys, session, cost):
+    assert review(capsys, session, as_json=True)["model"] == {**NOTHING, "cost_per_request": cost}
+    said = any("(all models since the proxy started)" in line for line in review(capsys, session))
+    assert said == (cost is not None)
+
+
+def test_the_most_used_model_and_the_same_tokens_with_a_cheaper_one(capsys, ledger):
+    """claude-opus-4-6 costs 5 / 0.5 / 25 USD, claude-sonnet-4-6 3 / 0.3 / 15 USD."""
+    ledger("claude-opus-4-6", 1_000, 500, 100_000, 20_000, 20_000, count=3)
+    ledger("claude-opus-4-6", 3_000, 900)
+    ledger("claude-haiku-4-5", 7, 7, count=3)
+    ledger("claude-haiku-4-5", 7, 7, count=9, status=429)
+    ledger("claude-haiku-4-5", 7, 7, count=9, age=timedelta(days=2))
+    ledger("", 7, 7, count=9)
+    model = review(capsys, as_json=True)["model"]
+    tokens = (1_500, 75_000, 15_000, 600)
+    per_request = sum(n * rate for n, rate in zip(tokens, (5, 0.5, 10, 25))) / MILLION
+    cheaper = model["best_alternative"]
+    assert model == {
+        "current_model": "claude-opus-4-6",
+        "requests": 4,
+        "cost_per_request": pytest.approx(per_request),
+        "avg_input_tokens": tokens[0],
+        "avg_cache_read_tokens": tokens[1],
+        "avg_cache_creation_tokens": tokens[2],
+        "avg_output_tokens": tokens[3],
+        "best_alternative": cheaper,
+        "alt_cost_per_request": model["alt_cost_per_request"],
+        "alt_savings_pct": round((1 - model["alt_cost_per_request"] / per_request) * 100),
+        "alt_reason": "the same tokens at the list price of this model",
+    }
+    assert cheaper.startswith("claude-sonnet-") and model["alt_savings_pct"] > 0
+
+    lines = review(capsys)
+    assert "Last 24 hours, claude-opus-4-6 (the most used model)" in lines
+    assert "Answered requests: 4" in lines
+    assert f"Average cost: ${per_request:.4f} per request" in lines
+    assert any(line.startswith(f"The same tokens with: {cheaper}: $") for line in lines)
+    assert any("Nobody measured the quality" in line for line in lines)
+    assert "Average cache read: 75,000 tokens" in review(capsys, verbose=True)
+
+
+def test_equal_requests_and_old_ones_are_not_a_problem_to_repair(capsys, ledger):
+    """They were reported as "duplicate memory blocks" and "expired telemetry caches"."""
+    ledger("claude-haiku-4-5", 70, 7, count=20)
+    ledger("claude-haiku-4-5", 70, 7, count=300, age=timedelta(days=30))
+    session = {"tokens_raw": 1_000, "tokens_saved": 250, "session_requests": 20, "total_cost": 1.0}
+    data = review(capsys, session, as_json=True)
+    assert (data["redundancy"], data["recommendations"]) == (None, [])
+    text = "\n".join(review(capsys, session, apply=True, verbose=True)).lower()
+    for claim in ("duplicate", "redundan", "expired", "optimal", "optimized", "aggressive", "+14"):
+        assert claim not in text
+    assert "tokenpak config" not in text and "maintenance" not in text
+
+
+def test_a_cheaper_model_must_be_cheaper_for_these_tokens(tmp_path, monkeypatch, capsys, ledger):
+    """The next model costs less for new tokens, but more for tokens from the cache."""
+    prices = {
+        "gpt-source-1": {"tier": 3, "input": 10, "output": 20, "cache_read": 0.1},
+        "gpt-other-1": {"tier": 2, "input": 5, "output": 10, "cache_read": 0.5},
+    }
+    catalog = tmp_path / "catalog.json"
+    rows = {name: {"provider": "openai", **row} for name, row in prices.items()}
+    catalog.write_text(json.dumps({"models": rows}), encoding="utf-8")
+    monkeypatch.setattr(_registry, "_SEED_CATALOG_PATH", catalog)
+    monkeypatch.setattr(_registry, "_instance", _registry.ModelRegistry())
+    ledger("gpt-source-1", 1_000, 100, 1_000_000)
+    model = review(capsys, as_json=True)["model"]
+    assert (model["cost_per_request"], model["best_alternative"]) == (pytest.approx(0.112), None)
+    assert "Cheaper model: none found for these tokens" in review(capsys)
+    ledger("gpt-source-1", 100_000, 100, count=20)
+    model = review(capsys, as_json=True)["model"]
+    assert (model["best_alternative"], model["requests"]) == ("gpt-other-1", 21)
+
+
+def test_a_model_without_a_price(capsys, ledger):
+    ledger("someone-elses-model", 1_000, 500)
+    model = review(capsys, as_json=True)["model"]
+    assert (model["current_model"], model["requests"]) == ("someone-elses-model", 1)
+    assert (model["cost_per_request"], model["best_alternative"]) == (None, None)
+    assert "Average cost: not available (no price for this model)" in review(capsys)
 
 
 _OPTIMIZE_CHILD = """
@@ -242,7 +252,7 @@ def _run_optimize_with_catalog(
             )
             conn.execute(
                 "INSERT INTO requests VALUES (?, ?, ?, ?, ?)",
-                ("gpt-source-1", date.today().isoformat(), input_tokens, 1000, 0.02),
+                ("gpt-source-1", datetime.now().isoformat(), input_tokens, 1000, 0.02),
             )
         conn.close()
 
@@ -339,7 +349,7 @@ def test_optimize_suggests_an_eligible_model(tmp_path, monkeypatch, capsys, case
     assert model["current_model"] == "gpt-source-1"
     if case.startswith("oversized-"):
         assert model["best_alternative"] is None
-        assert model["alt_savings_pct"] == 0
+        assert model["alt_savings_pct"] is None
         return
     assert model["best_alternative"] == "gpt-eligible-1"
     assert model["alt_savings_pct"] == 50
@@ -465,7 +475,7 @@ def test_optimize_source_tier(tmp_path, monkeypatch, capsys, tier):
     if _is_tier(tier, 2, 3, 4):
         assert (model["best_alternative"], model["alt_savings_pct"]) == ("gpt-eligible-1", 50)
     else:
-        assert (model["best_alternative"], model["alt_savings_pct"]) == (None, 0)
+        assert (model["best_alternative"], model["alt_savings_pct"]) == (None, None)
 
 
 @pytest.mark.parametrize("tier", _TIER_SHAPES, ids=_TIER_IDS)
@@ -507,7 +517,3 @@ def test_optimize_suggestion_survives_malformed_catalog_parts(
         models["gpt-tested-1"]["aliases"].append(value)
     model = _run_optimize_with_catalog(tmp_path, monkeypatch, capsys, models)
     assert (model["best_alternative"], model["alt_savings_pct"]) == ("gpt-eligible-1", 50)
-
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)

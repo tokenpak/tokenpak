@@ -23,6 +23,7 @@ from pathlib import Path
 
 from tokenpak import _paths
 
+from ._comparison import turn_summary as _turn_summary
 from .adapter import ArmConfig, ArmResult, TurnResult
 from .adapter import run_arm as adapter_run_arm
 from .display import LiveDisplay
@@ -76,6 +77,9 @@ def run_proof(
 
     Returns:
         (list_of_arm_results, proof_id)
+
+    Raises:
+        OSError: the result could not be saved. The report is already printed.
     """
     proof_id = f"prf_{hashlib.sha1(f'{scenario.name}{time.time()}'.encode()).hexdigest()[:8]}"
 
@@ -117,19 +121,11 @@ def run_proof(
         tp_tag = " + TokenPak" if arm_cfg.via_tokenpak else ""
         print(f"  [{arm_num}/{n_arms}] {arm_cfg.name}{tp_tag}...", file=sys.stderr)
 
-        def on_turn(turn_num: int, tr: TurnResult, _arm: int = arm_num) -> None:
-            if tr.error:
-                print(f"    Turn {turn_num}/{n_turns} ERROR: {tr.error}", file=sys.stderr)
-            else:
-                cache = f" ({tr.cache_read_tokens:,} cached)" if tr.cache_read_tokens else ""
-                print(
-                    f"    Turn {turn_num}/{n_turns} done  "
-                    f"{tr.input_tokens:,} in{cache}"
-                    f" / {tr.output_tokens:,} out"
-                    f" / {tr.latency_s:.1f}s"
-                    f" / ${tr.cost_usd:.4f}",
-                    file=sys.stderr,
-                )
+        def on_turn(turn_num: int, tr: TurnResult, _arm: ArmConfig = arm_cfg) -> None:
+            outcome = (
+                f"ERROR: {tr.error}" if tr.error else f"done  {_turn_summary(_arm.format, tr)}"
+            )
+            print(f"    Turn {turn_num}/{n_turns} {outcome}", file=sys.stderr)
 
         arm_result = adapter_run_arm(
             cfg=arm_cfg,
@@ -153,9 +149,6 @@ def run_proof(
     report = format_matrix_report(results, scenario.name, proof_id)
     print(report, file=sys.stdout)
 
-    result_path = save_result(results, scenario.name, proof_id, output_dir)
-    print(f"  Saved: {result_path}", file=sys.stderr)
-
     log_files = [log_dir / f"{proof_id}_arm_{i + 1}.log" for i in range(n_arms)]
     print(f"  Logs:  {log_files[0]}", file=sys.stderr)
     for lf in log_files[1:]:
@@ -167,5 +160,7 @@ def run_proof(
             file=sys.stderr,
         )
 
-    print("", file=sys.stderr)
+    # The last step, because it can fail.
+    result_path = save_result(results, scenario.name, proof_id, output_dir)
+    print(f"  Saved: {result_path}\n", file=sys.stderr)
     return results, proof_id

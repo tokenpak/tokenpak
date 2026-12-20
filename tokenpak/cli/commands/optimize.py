@@ -1,8 +1,9 @@
-"""optimize command — /tokenpak optimize.
+"""optimize command — /tokenpak optimize, without a prompt to analyze.
 
-Analyzes the current session for cost + token efficiency, suggests better
-routing, identifies redundant context, and optionally auto-applies
-recommendations.
+Shows what the proxy and the request ledger measured: the tokens that compression
+removed, and the tokens and the cost of a request of the most used model. It also
+calculates the cost of the same tokens with the next cheaper model. A number that
+nobody measured is "not available", in JSON ``null``.
 """
 
 from __future__ import annotations
@@ -19,12 +20,17 @@ import json
 import os
 import sqlite3
 import urllib.request
-from datetime import date
+from contextlib import closing
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from tokenpak._proxy_url import proxy_base_url as _proxy_base_url
+from tokenpak.core import _usage_facts
 from tokenpak.core._ledger_rows import answered_only
+from tokenpak.core._ledger_time import requests_since
+from tokenpak.models import get_cheaper_alternative as _get_cheaper_alternative
+from tokenpak.models import get_registry as _get_registry
+from tokenpak.models._cache_pricing import RateTable as _RateTable
 from tokenpak.telemetry._sqlite_uri import readonly_uri
 
 # ---------------------------------------------------------------------------
@@ -66,10 +72,8 @@ def _monitor_db() -> str:
 
 SEP = "────────────────────────────────────────"
 
-from tokenpak.models import get_cheaper_alternative as _get_cheaper_alternative
-from tokenpak.models import get_model_costs as _get_model_costs
-
-# Compression mode thresholds
+# Retained for import compatibility. Nothing here reads it: the share of the removed
+# tokens does not tell which mode is on.
 COMPRESSION_MODES = {
     "none": (0, 10),
     "light": (10, 25),
@@ -101,263 +105,117 @@ def _db_connect() -> Optional[sqlite3.Connection]:
     return conn
 
 
-def _fmt_cost(c: float) -> str:
-    if c < 0.01:
-        return f"${c:.4f}"
-    return f"${c:.2f}"
-
-
-def _model_cost_per_request(model: str, avg_input: float, avg_output: float) -> float:
-    """Estimate average cost per request given token averages."""
-    p = _get_model_costs(model)
-    return (avg_input * p["input"] + avg_output * p["output"]) / 1_000_000
-
-
 # ---------------------------------------------------------------------------
-# Analysis functions
+# Measured values
 # ---------------------------------------------------------------------------
 
 
 def _analyze_compression(session: Dict[str, Any]) -> Dict[str, Any]:
-    """Derive compression metrics from session stats."""
-    tokens_raw = session.get("tokens_raw", 0)
-    tokens_saved = session.get("tokens_saved", 0)
-    avg_savings = session.get("avg_savings_pct", 0.0)
-
-    current_pct = round(avg_savings, 1)
-
-    # Determine current mode bucket
-    current_mode = "unknown"
-    for mode, (lo, hi) in COMPRESSION_MODES.items():
-        if lo <= current_pct < hi:
-            current_mode = mode
-            break
-    if current_pct >= 65:
-        current_mode = "aggressive"
-
-    # Suggest upgrade if room exists
-    if current_pct < 45:
-        optimal_pct = current_pct + 14
-        optimal_mode = "aggressive"
-        compression_savings = optimal_pct - current_pct
-    else:
-        optimal_pct = current_pct
-        optimal_mode = current_mode
-        compression_savings = 0
-
-    return {
-        "current_pct": current_pct,
-        "current_mode": current_mode,
-        "optimal_pct": round(optimal_pct, 1),
-        "optimal_mode": optimal_mode,
-        "tokens_raw": tokens_raw,
-        "tokens_saved": tokens_saved,
-        "additional_savings_pct": round(compression_savings, 1),
-    }
+    """What compression removed since the proxy started."""
+    raw = _usage_facts.count(session.get("tokens_raw"))
+    saved = _usage_facts.count(session.get("tokens_saved"))
+    share = None if not raw or saved is None else round(saved / raw * 100, 1)
+    return {"current_pct": share, "tokens_raw": raw, "tokens_saved": saved}
 
 
 def _analyze_model(session: Dict[str, Any]) -> Dict[str, Any]:
-    """Compare current model cost to cheaper alternatives."""
-    conn = _db_connect()
-    current_model: str | None = None
-    avg_input = 0.0
-    avg_output = 0.0
-    cost_per_req = 0.0
-    total_cost = session.get("total_cost", 0.0)
-    answered = session.get("session_requests", 1) - session.get("refused_requests", 0)
-    requests = answered or 1
-
-    if conn:
-        today = date.today().isoformat()
-        row = conn.execute(
-            f"""
-            SELECT model,
-                   AVG(input_tokens)  AS avg_in,
-                   AVG(output_tokens) AS avg_out,
-                   AVG(estimated_cost) AS avg_cost
-            FROM requests
-            WHERE date(timestamp) = ? AND {answered_only(conn)}
-            GROUP BY model
-            ORDER BY COUNT(*) DESC
-            LIMIT 1
-            """,
-            [today],
-        ).fetchone()
-        conn.close()
-        if row:
-            current_model = row["model"] or None
-            avg_input = float(row["avg_in"] or 0)
-            avg_output = float(row["avg_out"] or 0)
-            cost_per_req = float(row["avg_cost"] or 0)
-
-    if current_model is None:
-        # The canonical health contract does not identify a model.  Cost can
-        # still be reported from the measured session total, but model-specific
-        # recommendations must remain unavailable until attribution data exists.
-        cost_per_req = total_cost / requests if requests else 0.0
-
-    # Find best cheaper alternative from the dynamic model registry
-    best_alt = None
-    best_savings_pct = 0
-    best_alt_cost = 0.0
-
-    alt_result = _get_cheaper_alternative(current_model) if current_model else None
-    if alt_result:
-        alt_name, savings_frac = alt_result
-        savings_pct = int(savings_frac * 100)
-        alt_cost = (
-            _model_cost_per_request(alt_name, avg_input, avg_output)
-            if avg_input > 0
-            else cost_per_req * (1 - savings_frac)
-        )
-        if avg_input == 0 or alt_cost < cost_per_req:
-            best_alt = (alt_name, savings_pct, "dynamic tier step-down")
-            best_alt_cost = alt_cost
-            best_savings_pct = savings_pct
-
-    return {
-        "current_model": current_model,
-        "cost_per_request": round(cost_per_req, 4),
-        "avg_input_tokens": round(avg_input),
-        "avg_output_tokens": round(avg_output),
-        "best_alternative": best_alt[0] if best_alt else None,
-        "alt_cost_per_request": round(best_alt_cost, 4),
-        "alt_savings_pct": best_savings_pct,
-        "alt_reason": best_alt[2] if best_alt else None,
+    """The requests of the most used model, and the same tokens with a cheaper one."""
+    found: Dict[str, Any] = {
+        "current_model": None,
+        "requests": None,
+        "cost_per_request": None,
+        "avg_input_tokens": None,
+        "avg_cache_read_tokens": None,
+        "avg_cache_creation_tokens": None,
+        "avg_output_tokens": None,
+        "best_alternative": None,
+        "alt_cost_per_request": None,
+        "alt_savings_pct": None,
+        "alt_reason": None,
     }
-
-
-def _analyze_redundancy() -> Dict[str, Any]:
-    """Detect redundant/duplicate blocks in the DB."""
     conn = _db_connect()
-    if not conn:
-        return {
-            "duplicate_memory_blocks": 0,
-            "expired_telemetry_caches": 0,
-            "total_redundant_blocks": 0,
-            "redundant_tokens": 0,
-        }
-
-    # Duplicate memory blocks: same (model, input_tokens, output_tokens) in same day
-    answered = answered_only(conn)
-    dup_row = conn.execute(
-        f"""
-        SELECT COUNT(*) AS cnt FROM (
-            SELECT model, input_tokens, output_tokens, COUNT(*) AS n
-            FROM requests
-            WHERE date(timestamp) = date('now', 'localtime') AND {answered}
-            GROUP BY model, input_tokens, output_tokens
-            HAVING n > 1
+    if conn is not None:
+        with closing(conn):
+            _add_ledger(conn, found)
+    if found["current_model"] is None:
+        # The proxy has a total for all models, but no name of a model.
+        cost, requests, refused = (
+            _usage_facts.measurement(session.get(key))
+            for key in ("total_cost", "session_requests", "refused_requests")
         )
-        """
+        answered = (requests or 0) - (refused or 0)
+        if cost is not None and answered > 0:
+            found["cost_per_request"] = round(cost / answered, 4)
+    return found
+
+
+def _add_ledger(conn: sqlite3.Connection, found: Dict[str, Any]) -> None:
+    """Add the answered requests of the last 24 hours."""
+    recent, params = requests_since(24 * 3600)
+    where = f"{answered_only(conn)} AND {recent}"
+    top = conn.execute(
+        f"SELECT model FROM requests WHERE {where} AND model <> ''"
+        " GROUP BY model ORDER BY COUNT(*) DESC LIMIT 1",
+        params,
     ).fetchone()
-    duplicates = int(dup_row["cnt"] or 0)
+    if top is None:
+        return
+    model = str(top[0])
+    cheaper = (_get_cheaper_alternative(model) or ("",))[0]
+    models = [name for name in (model, cheaper) if name and _has_price(name)]
+    prices, costs = _RateTable(), dict.fromkeys(models, 0.0)
+    totals, requests = [0] * 4, 0
 
-    # Expired/stale telemetry: requests older than 7 days still in DB
-    stale_row = conn.execute(
-        """
-        SELECT COUNT(*) AS cnt FROM requests
-        WHERE date(timestamp) < date('now', 'localtime', '-7 days')
-        """
-    ).fetchone()
-    stale = int(stale_row["cnt"] or 0)
-    stale_cache_buckets = min(stale // 50, 5)  # group into cache-bucket estimate
-
-    # Estimate tokens in duplicates
-    tok_row = conn.execute(
-        f"""
-        SELECT COALESCE(SUM(input_tokens + output_tokens), 0) AS tok
-        FROM requests
-        WHERE date(timestamp) = date('now', 'localtime') AND {answered}
-          AND (model, input_tokens, output_tokens) IN (
-              SELECT model, input_tokens, output_tokens
-              FROM requests
-              WHERE date(timestamp) = date('now', 'localtime') AND {answered}
-              GROUP BY model, input_tokens, output_tokens
-              HAVING COUNT(*) > 1
-          )
-        """
-    ).fetchone()
-    redundant_tokens = int(tok_row["tok"] or 0)
-    conn.close()
-
-    total = duplicates + stale_cache_buckets
-    return {
-        "duplicate_memory_blocks": duplicates,
-        "expired_telemetry_caches": stale_cache_buckets,
-        "total_redundant_blocks": total,
-        "redundant_tokens": redundant_tokens,
-    }
-
-
-def _build_recommendations(
-    compression: Dict[str, Any],
-    model: Dict[str, Any],
-    redundancy: Dict[str, Any],
-) -> List[Dict[str, Any]]:
-    recs = []
-    n = 1
-
-    # 1. Compression upgrade
-    if compression["additional_savings_pct"] > 0:
-        recs.append(
-            {
-                "n": n,
-                "label": f"Switch to {compression['optimal_mode']} compression",
-                "detail": (
-                    f"+{compression['additional_savings_pct']:.0f}% token savings "
-                    f"(current: {compression['current_pct']:.0f}% → target: {compression['optimal_pct']:.0f}%)"
-                ),
-                "apply_cmd": f"tokenpak config set mode {compression['optimal_mode']}",
-            }
-        )
-        n += 1
-
-    # 2. Model switch
-    if model.get("best_alternative"):
-        alt_cost = model["alt_cost_per_request"]
-        curr_cost = model["cost_per_request"]
-        savings = curr_cost - alt_cost
-        recs.append(
-            {
-                "n": n,
-                "label": f"Use {model['best_alternative']} for simple queries",
-                "detail": (
-                    f"-${savings:.3f}/req ({model['alt_savings_pct']}% cheaper) "
-                    f"— {model['alt_reason']}"
-                ),
-                "apply_cmd": None,  # routing change, manual
-            }
-        )
-        n += 1
-
-    # 3. Prune redundant blocks
-    if redundancy["total_redundant_blocks"] > 0:
-        recs.append(
-            {
-                "n": n,
-                "label": f"Prune {redundancy['total_redundant_blocks']} redundant block(s)",
-                "detail": (
-                    f"Free ~{redundancy['redundant_tokens']:,} tokens "
-                    f"({redundancy['duplicate_memory_blocks']} duplicate memory block(s), "
-                    f"{redundancy['expired_telemetry_caches']} expired telemetry cache(s))"
-                ),
-                "apply_cmd": "tokenpak prune",
-            }
-        )
-        n += 1
-
-    if not recs:
-        recs.append(
-            {
-                "n": 1,
-                "label": "No significant optimizations found",
-                "detail": "Session is already well-optimized.",
-                "apply_cmd": None,
-            }
+    have = {str(row[1]) for row in conn.execute("PRAGMA table_info(requests)")}
+    names = (*_usage_facts.USAGE_COLUMNS, *_usage_facts.LIFETIME_COLUMNS)
+    columns = ", ".join(name if name in have else f"NULL AS {name}" for name in names)
+    for row in conn.execute(
+        f"SELECT {columns} FROM requests WHERE {where} AND model = ?", [*params, top[0]]
+    ):
+        usage = _usage_facts.recorded_usage(dict(row))
+        tokens = [
+            usage.uncached_input or 0,
+            usage.cache_read_tokens or 0,
+            usage.cache_creation_tokens or 0,
+            usage.output_tokens or 0,
+        ]
+        short, long = (_usage_facts.count(row[key]) or 0 for key in _usage_facts.LIFETIME_COLUMNS)
+        for name in models:
+            rates = prices.rates(name, sum(tokens[:3]))
+            costs[name] += rates.cost(*tokens, written_5m=short, written_1h=long) / 1_000_000
+        totals = [total + count for total, count in zip(totals, tokens)]
+        requests += 1
+    averages = (round(total / requests) for total in totals)
+    found.update(
+        zip(
+            (
+                "avg_input_tokens",
+                "avg_cache_read_tokens",
+                "avg_cache_creation_tokens",
+                "avg_output_tokens",
+            ),
+            averages,
+        ),
+        current_model=model,
+        requests=requests,
+    )
+    if model not in costs:
+        return
+    found["cost_per_request"] = round(costs[model] / requests, 4)
+    if costs.get(cheaper, costs[model]) < costs[model]:
+        found.update(
+            best_alternative=cheaper,
+            alt_cost_per_request=round(costs[cheaper] / requests, 4),
+            alt_savings_pct=round((1 - costs[cheaper] / costs[model]) * 100),
+            alt_reason="the same tokens at the list price of this model",
         )
 
-    return recs
+
+def _has_price(model: str) -> bool:
+    """Not only a guess from the name of the model."""
+    info = _get_registry().resolve(model)
+    prices = (info.input_per_mtok, info.output_per_mtok)
+    return info.source != "inferred" and None not in map(_usage_facts.measurement, prices)
 
 
 # ---------------------------------------------------------------------------
@@ -365,130 +223,68 @@ def _build_recommendations(
 # ---------------------------------------------------------------------------
 
 
-def _render_text(
-    compression: Dict[str, Any],
-    model: Dict[str, Any],
-    redundancy: Dict[str, Any],
-    recs: List[Dict[str, Any]],
-    verbose: bool = False,
-) -> None:
-    print("\nTOKENPAK  |  Optimization Analysis")
+def _line(label: str, value: str) -> None:
+    print(f"  {label + ':':<28}{value}")
+
+
+def _render_text(compression: Dict[str, Any], model: Dict[str, Any], verbose: bool = False) -> None:
+    unknown = "not available"
+    print("\nTOKENPAK  |  Session Review")
     print(SEP)
     print()
-
-    # Compression block
-    curr_pct = compression["current_pct"]
-    opt_pct = compression["optimal_pct"]
-    extra = compression["additional_savings_pct"]
-    print(f"  {'Current Compression:':<28}{curr_pct:.0f}%")
-    if extra > 0:
-        print(
-            f"  {'Optimal Compression:':<28}~{opt_pct:.0f}% (switch to {compression['optimal_mode']})"
-        )
+    print("  Since the proxy started")
+    if compression["current_pct"] is None:
+        _line("Removed by compression", f"{unknown} (no proxy, or no request yet)")
     else:
-        print(f"  {'Optimal Compression:':<28}{opt_pct:.0f}% (already optimal)")
-    print()
-
-    # Model cost block
-    curr_cost = model["cost_per_request"]
-    current_model = model.get("current_model") or "unavailable"
-    print(f"  {'Model Cost:':<28}{_fmt_cost(curr_cost)}/request  [{current_model}]")
-    if model.get("best_alternative"):
-        alt_cost = model["alt_cost_per_request"]
-        savings_pct = model["alt_savings_pct"]
-        print(
-            f"  {'Cheaper Alternative:':<28}{model['best_alternative']} ({_fmt_cost(alt_cost)}/request)"
+        _line(
+            "Removed by compression",
+            f"{compression['tokens_saved']:,} of {compression['tokens_raw']:,} input tokens"
+            f" ({compression['current_pct']:.1f}%)",
         )
-        print(f"  {'Estimated Savings:':<28}▼ {savings_pct}%")
-    else:
-        reason = (
-            "model attribution unavailable"
-            if not model.get("current_model")
-            else "model already optimal"
-        )
-        print(f"  {'Cheaper Alternative:':<28}None ({reason})")
     print()
 
-    # Redundancy block
-    dup = redundancy["duplicate_memory_blocks"]
-    stale = redundancy["expired_telemetry_caches"]
-    total_r = redundancy["total_redundant_blocks"]
-    if total_r > 0:
-        print("  Redundant Context:")
-        if dup:
-            print(f"    • {dup} duplicate memory block{'s' if dup != 1 else ''}")
-        if stale:
-            print(f"    • {stale} expired telemetry cache{'s' if stale != 1 else ''}")
-        if redundancy["redundant_tokens"]:
-            print(f"    • ~{redundancy['redundant_tokens']:,} redundant tokens")
-    else:
-        print("  Redundant Context:          None detected")
-    print()
-
-    # Recommendations
-    print("  Recommendations:")
-    for r in recs:
-        if r["label"] == "No significant optimizations found":
-            print(f"  ✓ {r['detail']}")
-        else:
-            print(f"  {r['n']}. {r['label']}")
-            print(f"     {r['detail']}")
-            if r.get("apply_cmd"):
-                print(f"     → {r['apply_cmd']}")
-    print()
-
-    # Verbose: per-block analysis
-    if verbose:
-        print("  Per-Block Analysis (verbose):")
-        print(SEP)
-        print(f"  Avg Input Tokens:           {model['avg_input_tokens']:,}")
-        print(f"  Avg Output Tokens:          {model['avg_output_tokens']:,}")
-        print(f"  Tokens Raw (session):       {compression['tokens_raw']:,}")
-        print(f"  Tokens Saved (session):     {compression['tokens_saved']:,}")
-        print(f"  Compression Mode:           {compression['current_mode']}")
+    name, cost = model["current_model"], model["cost_per_request"]
+    if name is None:
+        print("  Last 24 hours")
+        _line("Most used model", f"{unknown} (no answered request in the ledger)")
+        if cost is not None:
+            _line("Cost per request", f"${cost:.4f} (all models since the proxy started)")
         print()
+        return
+    print(f"  Last 24 hours, {name} (the most used model)")
+    _line("Answered requests", f"{model['requests']:,}")
+    _line(
+        "Average cost",
+        f"{unknown} (no price for this model)" if cost is None else f"${cost:.4f} per request",
+    )
+    if verbose:
+        _line("Average new input", f"{model['avg_input_tokens']:,} tokens")
+        _line("Average cache read", f"{model['avg_cache_read_tokens']:,} tokens")
+        _line("Average cache write", f"{model['avg_cache_creation_tokens']:,} tokens")
+        _line("Average output", f"{model['avg_output_tokens']:,} tokens")
+    other = model["best_alternative"]
+    if other is None:
+        _line("Cheaper model", "none found for these tokens")
+    else:
+        _line(
+            "The same tokens with",
+            f"{other}: ${model['alt_cost_per_request']:.4f} per request"
+            f" ({model['alt_savings_pct']}% less)",
+        )
+        print("    Calculated from list prices. Nobody measured the quality of its answers,")
+        print("    and it can need more tokens for the same work.")
+    print()
 
 
-def _render_json(
-    compression: Dict[str, Any],
-    model: Dict[str, Any],
-    redundancy: Dict[str, Any],
-    recs: List[Dict[str, Any]],
-) -> None:
-    output = {
+def _render_json(compression: Dict[str, Any], model: Dict[str, Any]) -> None:
+    output: Dict[str, Any] = {
         "compression": compression,
         "model": model,
-        "redundancy": redundancy,
-        "recommendations": recs,
+        # Not measured. The names stay for programs that read them.
+        "redundancy": None,
+        "recommendations": [],
     }
     print(json.dumps(output, indent=2))
-
-
-def _apply_recommendations(recs: List[Dict[str, Any]]) -> None:
-    """Auto-apply any recommendations that have an apply_cmd."""
-    import subprocess
-
-    applied = 0
-    for r in recs:
-        if r.get("apply_cmd"):
-            print(f"  → Applying: {r['apply_cmd']}")
-            try:
-                result = subprocess.run(
-                    r["apply_cmd"].split(),
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                if result.returncode == 0:
-                    print(f"    ✓ Applied: {r['label']}")
-                    applied += 1
-                else:
-                    print(f"    ✖ Failed: {result.stderr.strip() or 'non-zero exit'}")
-            except Exception as e:
-                print(f"    ✖ Error: {e}")
-    if applied == 0:
-        print("  No auto-applicable recommendations (manual action needed).")
-    print()
 
 
 # ---------------------------------------------------------------------------
@@ -497,27 +293,18 @@ def _apply_recommendations(recs: List[Dict[str, Any]]) -> None:
 
 
 def run_optimize(verbose: bool = False, as_json: bool = False, apply: bool = False) -> None:
-    """Run the full optimization analysis."""
-    # Fetch session stats
+    """Show the measured values. *apply* changes nothing: there is nothing to apply."""
     session = _proxy_get("/stats/session") or {}
-
-    # Run analysis
     compression = _analyze_compression(session)
     model = _analyze_model(session)
-    redundancy = _analyze_redundancy()
-    recs = _build_recommendations(compression, model, redundancy)
-
-    # Render
     if as_json:
-        _render_json(compression, model, redundancy, recs)
+        _render_json(compression, model)
     else:
-        _render_text(compression, model, redundancy, recs, verbose=verbose)
-        if apply:
-            print("  Auto-Applying Recommendations:")
-            _apply_recommendations(recs)
+        _render_text(compression, model, verbose=verbose)
 
 
 # ---------------------------------------------------------------------------
+# CLI wiring# ---------------------------------------------------------------------------
 # CLI wiring
 # ---------------------------------------------------------------------------
 
@@ -525,12 +312,11 @@ try:
     import click
 
     @click.command("optimize")
-    @click.option("--verbose", "-v", is_flag=True, help="Per-block analysis")
+    @click.option("--verbose", "-v", is_flag=True, help="Average tokens of a request")
     @click.option("--json", "as_json", is_flag=True, help="Machine-readable JSON output")
-    @click.option("--apply", is_flag=True, help="Auto-apply recommendations")
-    def optimize_cmd(verbose: bool, as_json: bool, apply: bool) -> None:
-        """Analyze session for cost + token efficiency."""
-        run_optimize(verbose=verbose, as_json=as_json, apply=apply)
+    def optimize_cmd(verbose: bool, as_json: bool) -> None:
+        """Show the measured tokens and cost of the session."""
+        run_optimize(verbose=verbose, as_json=as_json)
 
 except ImportError:
     pass
