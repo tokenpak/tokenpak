@@ -175,16 +175,16 @@ class TestFlightRecorderTabs:
 
 
 class TestPerformanceAndIsolation:
-    def test_refresh_interval_is_5s_and_pauses_when_hidden(self, html):
+    def test_refresh_interval_is_10s_and_pauses_when_hidden(self, html):
         match = re.search(r"REFRESH_INTERVAL\s*=\s*(\d+)", html)
         assert match, "REFRESH_INTERVAL not found"
-        assert int(match.group(1)) == 5000
+        assert int(match.group(1)) == 10000
         assert "document.hidden" in html
 
     def test_non_blocking_fetches_with_abort_timeout(self, html):
         assert "AbortController" in html
         # Heavy /metrics/dashboard fetch must stay isolated from KPI/audit/reroute renders
-        assert "pDash.then(" in html
+        assert "withTotals(pDash).then(" in html
         assert "Promise.all([pHealth, pStatus, pStats, pCacheStats, pDash" not in html
 
     def test_no_external_resource_references(self, html):
