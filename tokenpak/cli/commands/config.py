@@ -7,7 +7,8 @@ import math
 import os
 import sys
 from collections.abc import Iterator
-from typing import Any, Optional
+from contextlib import suppress
+from typing import Any, Optional, cast
 
 from tokenpak import _paths
 
@@ -116,13 +117,12 @@ def _value(key: str, raw: str, default: object) -> object:
     if isinstance(default, (int, float)):
         # Not YAML: there 010 is 8, 1:30 is 90 and 1e6 is a text.
         try:
-            return int(raw)
-        except ValueError:
-            pass
-        try:
             number = float(raw)
         except ValueError:
             number = math.nan
+        with suppress(ValueError):
+            if abs(number) < 2**63:
+                return int(raw)
         if isinstance(default, float) and math.isfinite(number):
             return number
         kind = "a number" if isinstance(default, float) else "a whole number"
@@ -159,11 +159,34 @@ def run(verbose: bool = False) -> None:
         print("    (empty)")
 
 
+def _in_effect(key: str) -> object:
+    """The value of this setting for a program from this shell, or ``None``."""
+    from dataclasses import asdict
+
+    from tokenpak.core.config_loader import GUARD_SECTIONS, get_all
+    from tokenpak.proxy.spend_guard.policy import load_config as guard_config
+
+    section, _, name = key.partition(".")
+    if section in GUARD_SECTIONS:
+        return cast(object, asdict(guard_config())[name.replace(".", "_")])
+    return get_all().get(key)
+
+
 def run_set(key: str, value: str) -> int:
     """Write one setting to the configuration file. Returns the exit code."""
     from tokenpak.cli.exit_codes import EXIT_FAILURE, EXIT_OK, EXIT_USAGE
-    from tokenpak.core.config_loader import save_setting, without_file
+    from tokenpak.core.config import _config_json_path, _read
+    from tokenpak.core.config_loader import (
+        ConfigDict,
+        save_setting,
+        with_guard_settings,
+        without_file,
+    )
     from tokenpak.core.runtime._proxy_port import checked_port
+
+    def check(data: ConfigDict) -> None:
+        # The guard refuses all requests when its settings do not fit together.
+        guard_config(with_guard_settings(data, _read(_config_json_path())))
 
     try:
         with without_file():
@@ -192,13 +215,15 @@ def run_set(key: str, value: str) -> int:
             raise ValueError(f"{key} must be 0 or more.")
         if key == "profile" and parsed not in _PROFILE_PRESETS:
             raise ValueError(f"profile must be one of: {', '.join(_PROFILE_PRESETS)}.")
-        # The guard refuses all requests when its settings are wrong.
-        path = save_setting(key, parsed, check=guard_config)
+        path = save_setting(key, parsed, check)
     except (OSError, TypeError, ValueError) as exc:
         print(f"✖ Not changed. {exc}", file=sys.stderr)
         return EXIT_FAILURE
 
     print(f"✔ {key} = {parsed}  (saved to {path})")
+    with suppress(ValueError):  # Another wrong value in the file.
+        if _in_effect(key) not in (None, parsed):
+            print(f"⚠ A variable of this shell wins: {key} = {_in_effect(key)}", file=sys.stderr)
     if key == "metrics.enabled" and parsed:
         print("  Anonymous metrics: token counts, model, compression ratio, latency only.")
         print("  No prompt/response content is ever collected.")
