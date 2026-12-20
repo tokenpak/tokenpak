@@ -472,6 +472,19 @@ The capsule is returned as a Markdown block with sections:
 - **Action items:** — outstanding work
 - **Insights:** — surprising findings, gotchas
 
+### After a compaction
+
+Claude Code and Codex replace the older part of a long conversation with a summary. The
+text of a loaded Pak is gone then. If you started the client with `tokenpak claude` or
+`tokenpak codex`, TokenPak tells the model after each compaction:
+
+- the IDs of up to 8 Paks that this session loaded
+- how many milestones and handoffs it wrote to the journal, and when the last one was
+
+The model can then read them again with `load_pak` and `journal_read`. TokenPak sends only
+IDs, counts and a time, and no stored text. Without such entries, or with
+`TOKENPAK_COMPANION_ENABLED=0`, it sends nothing. Gemini CLI has no event for this.
+
 ### Capsule anatomy
 
 A capsule is built automatically when the session ends (via the transcript
