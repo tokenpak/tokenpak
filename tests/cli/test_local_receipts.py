@@ -458,7 +458,7 @@ def test_model_report_and_audit_agree_using_only_metadata(tmp_path):
             provider_usage_provider TEXT, provider_input_tokens INT, provider_cache_read_tokens INT,
             latency_ms REAL, estimated_cost REAL, cost_basis TEXT, compressed_tokens INT, request_body TEXT)""")
         conn.executemany(
-            """INSERT INTO requests VALUES (?, datetime('now'), ?, 4700, 50, 2, 0, 'provider_usage_object',
+            """INSERT INTO requests VALUES (?, datetime('now', 'localtime'), ?, 4700, 50, 2, 0, 'provider_usage_object',
                ?, ?, ?, ?, 0.008, ?, 0, CAST(x'ff' AS TEXT))""",
             [
                 ("alpha", 200, "openai", 1000, 800, 50, "provider_usage_rate_estimate"),

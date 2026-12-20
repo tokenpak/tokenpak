@@ -49,7 +49,9 @@ class Native:
     ) -> None:
         self.path = path
         self.records = records  # New versions also write a record for each request.
-        self.now = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+        # Noon of the user's day: near midnight the day in UTC is another one.
+        noon = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
+        self.now = noon.astimezone(timezone.utc)
         self.total = dict.fromkeys(
             (
                 "input_tokens",
