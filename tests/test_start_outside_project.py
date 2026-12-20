@@ -17,7 +17,7 @@ import pytest
 import tokenpak
 from tokenpak import _cli_core, _python_spawn
 from tokenpak._python_spawn import python_module_command
-from tokenpak.cli.commands import serve, uninstall
+from tokenpak.cli.commands import serve
 from tokenpak.companion import launcher, windows_claude
 from tokenpak.companion.codex import doctor as codex_doctor
 from tokenpak.companion.codex import mcp_config as codex_mcp
@@ -26,6 +26,7 @@ from tokenpak.companion.gemini import _statusline, _title, hooks, mcp_config
 from tokenpak.companion.gemini import doctor as gemini_doctor
 from tokenpak.companion.statusline import launch
 from tokenpak.core.config_validator import ConfigValidator
+from tokenpak.core.runtime import _installation
 
 PACKAGE = Path(tokenpak.__file__).parent
 SESSION = "019f4d57-8864-7ef2-a5e3-6fb495c9fcb9"
@@ -184,7 +185,11 @@ def test_other_programs_start_in_the_same_way(monkeypatch):
         python_module_command("tokenpak.proxy.server"),
         python_module_command("tokenpak.status.worker"),
     ]
-    assert uninstall._pip_uninstall_cmd()[:-3] == python_module_command("pip")
+    monkeypatch.setattr(_installation, "manager", lambda: "pip")
+    monkeypatch.setattr(_installation, "_is_checkout", lambda: False)
+    pip = python_module_command("pip")
+    for command in (_installation.update_command("9.9"), _installation.removal_command()):
+        assert list(command.command[: len(pip)]) == pip
 
 
 # This folder is not the user's project.

@@ -10,15 +10,28 @@ pip invocation happens (``subprocess.run`` is always mocked).
 
 import subprocess
 
+import pytest
+
 from tokenpak import _cli_core
 from tokenpak._python_spawn import python_module_command
-from tokenpak.core.runtime import update_pending
+from tokenpak.core.runtime import _installation, update_pending
 
 PEP668_STDERR = (
     "error: externally-managed-environment\n\n"
     "× This environment is externally managed\n"
     "╰─> To install Python packages system-wide, try apt install ...\n"
 )
+
+
+@pytest.fixture
+def with_pip(monkeypatch):
+    """An installation of pip. The environment of these tests can be one of uv."""
+    monkeypatch.setattr(_installation, "manager", lambda: "pip")
+    monkeypatch.setattr(_installation, "_is_checkout", lambda: False)
+
+
+def upgrade():
+    return _cli_core._pip_upgrade_tokenpak(_installation.update_command("999.0.0"), verbose=False)
 
 
 class _FakeProc:
@@ -28,7 +41,7 @@ class _FakeProc:
         self.stderr = stderr
 
 
-def test_pep668_retries_with_break_system_packages(monkeypatch):
+def test_pep668_retries_with_break_system_packages(monkeypatch, with_pip):
     calls = []
     monkeypatch.setattr(_cli_core.sys, "prefix", "/usr")
     monkeypatch.setattr(_cli_core.sys, "base_prefix", "/usr")
@@ -41,7 +54,7 @@ def test_pep668_retries_with_break_system_packages(monkeypatch):
         return _FakeProc(1, stderr=PEP668_STDERR)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    ok, method, detail = _cli_core._pip_upgrade_tokenpak(verbose=False)
+    ok, method, detail = upgrade()
 
     assert ok is True
     assert method == "pip-bsp"
@@ -57,7 +70,7 @@ def test_pep668_retries_with_break_system_packages(monkeypatch):
     assert calls[1][-1] == "tokenpak"
 
 
-def test_clean_success_no_retry(monkeypatch):
+def test_clean_success_no_retry(monkeypatch, with_pip):
     calls = []
 
     def fake_run(cmd, **kwargs):
@@ -65,7 +78,7 @@ def test_clean_success_no_retry(monkeypatch):
         return _FakeProc(0)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    ok, method, detail = _cli_core._pip_upgrade_tokenpak(verbose=False)
+    ok, method, detail = upgrade()
 
     assert ok is True
     assert method == "pip"
@@ -74,7 +87,9 @@ def test_clean_success_no_retry(monkeypatch):
 
 
 def test_pipx_install_uses_pipx_instead_of_venv_pip(monkeypatch):
-    monkeypatch.setattr(_cli_core.sys, "prefix", "/home/u/.local/pipx/venvs/tokenpak")
+    monkeypatch.setattr(_installation.sys, "prefix", "/home/u/.local/pipx/venvs/tokenpak")
+    monkeypatch.setattr(_installation.sys, "orig_argv", ["python", "-m", "tokenpak"])
+    monkeypatch.setattr(_installation, "_is_checkout", lambda: False)
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/pipx")
     calls = []
 
@@ -83,7 +98,7 @@ def test_pipx_install_uses_pipx_instead_of_venv_pip(monkeypatch):
         return _FakeProc(0)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    ok, method, detail = _cli_core._pip_upgrade_tokenpak(verbose=False)
+    ok, method, detail = upgrade()
 
     assert ok is True
     assert method == "pipx"
@@ -91,9 +106,11 @@ def test_pipx_install_uses_pipx_instead_of_venv_pip(monkeypatch):
 
 
 def test_pipx_missing_and_failure_are_reported(monkeypatch):
-    monkeypatch.setattr(_cli_core.sys, "prefix", "/home/u/.local/pipx/venvs/tokenpak")
+    monkeypatch.setattr(_installation.sys, "prefix", "/home/u/.local/pipx/venvs/tokenpak")
+    monkeypatch.setattr(_installation.sys, "orig_argv", ["python", "-m", "tokenpak"])
+    monkeypatch.setattr(_installation, "_is_checkout", lambda: False)
     monkeypatch.setattr("shutil.which", lambda name: None)
-    assert _cli_core._pip_upgrade_tokenpak(verbose=False) == (
+    assert upgrade() == (
         False,
         "pipx",
         "pipx executable not found on PATH",
@@ -105,26 +122,26 @@ def test_pipx_missing_and_failure_are_reported(monkeypatch):
         "run",
         lambda *a, **k: _FakeProc(1, stderr="pipx failed"),
     )
-    assert _cli_core._pip_upgrade_tokenpak(verbose=False) == (
+    assert upgrade() == (
         False,
         "pipx",
         "pipx failed",
     )
 
 
-def test_non_pep668_failure_surfaces_detail(monkeypatch):
+def test_non_pep668_failure_surfaces_detail(monkeypatch, with_pip):
     def fake_run(cmd, **kwargs):
         return _FakeProc(1, stderr="ERROR: Could not find a version that satisfies ...")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    ok, method, detail = _cli_core._pip_upgrade_tokenpak(verbose=False)
+    ok, method, detail = upgrade()
 
     assert ok is False
     assert method == "pip"
     assert "Could not find a version" in detail
 
 
-def test_explicit_update_returns_nonzero_on_package_manager_failure(monkeypatch):
+def test_explicit_update_returns_nonzero_on_package_manager_failure(monkeypatch, with_pip):
     # A staged or installed update would short-circuit before the package manager runs.
     monkeypatch.setattr(update_pending, "detect", update_pending.PendingUpdate)
     monkeypatch.setattr(_cli_core, "_fetch_latest_pypi_version", lambda timeout: "999.0.0")
@@ -132,7 +149,7 @@ def test_explicit_update_returns_nonzero_on_package_manager_failure(monkeypatch)
     monkeypatch.setattr(
         _cli_core,
         "_pip_upgrade_tokenpak",
-        lambda: (False, "pip", "install failed"),
+        lambda _upgrade: (False, "pip", "install failed"),
     )
 
     args = type(
