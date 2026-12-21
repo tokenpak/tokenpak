@@ -261,6 +261,8 @@ class FooterInput:
     cache_saved_usd: float | None = None
 
     cost_usd: float | None = None
+    #: Credits of a plan are no dollars, and nobody here knows their price.
+    cost_credits: float | None = None
     turn_cost_usd: float | None = None
     daily_spent_usd: float | None = None
     #: ``0`` means that there is no budget, ``None`` that nobody said.
@@ -424,12 +426,15 @@ def _cache_saved(data: FooterInput, _view: _View) -> _Said | None:
 
 
 def _session_cost(data: FooterInput, _view: _View) -> _Said | None:
-    if data.cost_usd is None:
-        return None
-    text, turn = f"session ${data.cost_usd:.4f}", data.turn_cost_usd
-    if turn is not None and turn >= 0.0001:
-        text += f" (+${turn:.2f})" if turn >= 0.01 else f" (+${turn:.4f})"
-    return _Said(text, "usage")
+    costs, turn = [], data.turn_cost_usd
+    if data.cost_usd is not None:
+        text = f"${data.cost_usd:.4f}"
+        if turn is not None and turn >= 0.0001:
+            text += f" (+${turn:.2f})" if turn >= 0.01 else f" (+${turn:.4f})"
+        costs.append(text)
+    if data.cost_credits is not None:
+        costs.append(f"{data.cost_credits:.2f} credits")
+    return _Said(f"session {', '.join(costs)}", "usage") if costs else None
 
 
 def _guard(data: FooterInput, _view: _View) -> _Said | None:

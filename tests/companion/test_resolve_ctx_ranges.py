@@ -221,16 +221,15 @@ def test_a_lookup_creates_no_store(homes, read, monkeypatch, tmp_path):
     assert not list(tmp_path.rglob("ctx*"))
 
 
-@pytest.mark.parametrize("line", ["1" * 5_000, "[" * 100_000, "[1]", "5", "null", '"x"'])
+@pytest.mark.parametrize("line", ["1" * 5_000, "[" * 100_000, "{", "\udcff"])
 def test_a_wrong_line_does_not_end_the_server(monkeypatch, capsys, line):
     ask = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/list"})
     in_a_call = f'{{"id": 6, "method": "tools/call", "params": {{"arguments": {{"a": {line}}}}}}}'
-    lines = [line, in_a_call, ask] if len(line) > 9 else [line, ask]
-    monkeypatch.setattr(sys, "stdin", lines)
+    monkeypatch.setattr(sys, "stdin", [line, in_a_call, ask])
     server.main()
     out, err = capsys.readouterr()
     assert [json.loads(answer)["id"] for answer in out.splitlines()] == [7]
-    assert err.count("JSON parse error") == len(lines) - 1 and line not in err
+    assert err.count("JSON parse error") == 2 and line not in err
 
 
 def test_the_description_says_how_to_read_a_large_object():

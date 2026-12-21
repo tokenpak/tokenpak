@@ -16,58 +16,106 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import sys
+import threading
+from collections.abc import Mapping
+from typing import TYPE_CHECKING as _TYPE_CHECKING
+from typing import Any
 
 import tokenpak
 
 from .tools import TOOLS, CompanionState, active_tools, current_session_id
 
+if _TYPE_CHECKING:
+    from tokenpak.companion.codex._statusline import CodexFooter
 
-def _send(obj: dict) -> None:
-    """Write a JSON-RPC response to stdout."""
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+_NO_METHOD = -32601
+_BAD_REQUEST = -32600
+_BAD_PARAMS = -32602
+_INTERNAL_ERROR = -32603
+
+_PROTOCOL_VERSIONS = ("2024-11-05", "2025-06-18")
+
+#: The footer for Codex: ``1`` offers it, ``0`` does not. Else the name of the client decides.
+_FOOTER_SWITCH = "TOKENPAK_CODEX_STATUSLINE"
+_CODEX_CLIENT = "codex-mcp-client"
+_FOOTER_STATE = "com.openai/codex-statusline-state"
+_FOOTER_URI = "ui://tokenpak/footer"
+#: Not in ``TOOLS``: no other client can use it, and each tool costs input tokens.
+_FOOTER_TOOL = {
+    "name": "tokenpak_statusline",
+    "title": "TokenPak status line",
+    "description": "Show the TokenPak fields in the Codex footer.",
+    "inputSchema": {"type": "object", "properties": {}},
+    "_meta": {"openai/ui": {"entrypoints": [{"type": "statusline", "resourceUri": _FOOTER_URI}]}},
+}
+
+#: More calls than this wait in the pipe of the client.
+_MAX_WAITING_CALLS = 64
+
+_stdout_lock = threading.Lock()
 
 
-def _handle_initialize(req_id: int | str, state: CompanionState) -> None:
-    _send(
+def _send(obj: dict[str, Any]) -> None:
+    """Write a JSON-RPC response to stdout. Two threads answer, so one line goes out at a time."""
+    line = json.dumps(obj) + "\n"
+    with _stdout_lock:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def _reply(req_id: int | str, result: dict[str, Any]) -> None:
+    _send({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+
+def _refuse(req_id: int | str | None, code: int, message: str) -> None:
+    _send({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
+
+def _footer_offered(client: str) -> bool:
+    """If this client gets the Codex footer. A variable of Codex in the environment is no proof.
+
+    A Claude Code that runs inside Codex inherits each variable, also the switch.
+    """
+    switch = os.environ.get(_FOOTER_SWITCH, "").strip().lower()
+    if switch in ("0", "false", "no", "off"):
+        return False
+    if switch in ("1", "true", "yes", "on"):
+        return not client or "codex" in client.lower()
+    return client == _CODEX_CLIENT
+
+
+def _handle_initialize(req_id: int | str, params: Mapping[str, Any], footer: bool) -> None:
+    wanted = params.get("protocolVersion")
+    _reply(
+        req_id,
         {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
-                "serverInfo": {
-                    "name": "tokenpak-companion",
-                    "version": "0.1.0",
-                },
+            "protocolVersion": wanted if wanted in _PROTOCOL_VERSIONS else _PROTOCOL_VERSIONS[0],
+            "capabilities": {"tools": {}, "resources": {}} if footer else {"tools": {}},
+            "serverInfo": {
+                "name": "tokenpak-companion",
+                "version": "0.1.0",
             },
-        }
+        },
     )
 
 
-def _handle_tools_list(req_id: int | str, state: CompanionState) -> None:
+def _handle_tools_list(req_id: int | str, state: CompanionState, footer: bool = False) -> None:
     # Advertised schemas ride every model request; the lean profile thins
     # the list to core tools. Dispatch stays unfiltered (see ToolDef.core).
-    _send(
+    tools: list[dict[str, Any]] = [
         {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "tools": [
-                    {
-                        "name": t.name,
-                        "description": t.description,
-                        "inputSchema": t.input_schema,
-                    }
-                    for t in active_tools(state.config.profile)
-                ]
-            },
+            "name": t.name,
+            "description": t.description,
+            "inputSchema": t.input_schema,
         }
-    )
+        for t in active_tools(state.config.profile)
+    ]
+    _reply(req_id, {"tools": [*tools, _FOOTER_TOOL] if footer else tools})
 
 
-def _handle_tools_call(req_id: int | str, params: dict, state: CompanionState) -> None:
+def _handle_tools_call(req_id: int | str, params: dict[str, Any], state: CompanionState) -> None:
     tool_name = params.get("name", "")
     args = params.get("arguments", {})
     state.call_count += 1
@@ -91,66 +139,154 @@ def _handle_tools_call(req_id: int | str, params: dict, state: CompanionState) -
             break
 
     if tool is None:
-        _send(
-            {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"},
-            }
-        )
+        _refuse(req_id, _NO_METHOD, f"Unknown tool: {tool_name}")
         return
 
     try:
         result_text = tool.handler(state, args)
-    except Exception as e:
+    except (Exception, SystemExit) as e:  # An exit would end only the thread of the tools.
         result_text = json.dumps({"error": str(e)})
 
-    _send(
-        {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {"content": [{"type": "text", "text": result_text}]},
-        }
-    )
+    _reply(req_id, {"content": [{"type": "text", "text": result_text}]})
+
+
+class _Connection:
+    """The client at the other end of stdin and stdout.
+
+    A tool can take minutes, and Codex gives up a footer that does not answer in five
+    seconds. So one thread runs the tools, in the order of the calls, and the thread that
+    reads stdin answers the rest at once.
+
+    A tool that starts a program must give it its own stdin, for example ``DEVNULL``. On
+    Windows, a program waits if it shares the stdin that this server reads.
+    """
+
+    def __init__(self, state: CompanionState) -> None:
+        self._state = state
+        self._footer_on = _footer_offered("")
+        self._footer: CodexFooter | None = None
+        self._calls: queue.Queue[tuple[int | str, dict[str, Any]] | None] = queue.Queue(
+            _MAX_WAITING_CALLS
+        )
+        self._worker: threading.Thread | None = None
+
+    def receive(self, line: bytes | str) -> None:
+        """Handle one line of stdin. A wrong line never ends the server."""
+        try:
+            request = json.loads(line)
+        except (ValueError, RecursionError):  # Also a number with too many digits.
+            # Request text and parser exception details may contain private content.
+            print("tokenpak-companion-mcp JSON parse error", file=sys.stderr, flush=True)
+            return
+        if not isinstance(request, dict):
+            _refuse(None, _BAD_REQUEST, "Invalid request")
+            return
+        if "id" not in request:
+            return  # A notification. It never gets an answer.
+        req_id, method = request["id"], request.get("method")
+        if type(req_id) not in (int, str):
+            _refuse(None, _BAD_REQUEST, "Invalid request")
+            return
+        if not isinstance(method, str):
+            _refuse(req_id, _BAD_REQUEST, "Invalid request")
+            return
+        params = request.get("params")
+        if params is None:  # Some clients write ``null`` for "no parameters".
+            params = {}
+        if not isinstance(params, dict):
+            _refuse(req_id, _BAD_PARAMS, "Invalid params")
+            return
+        try:
+            self._answer(req_id, method, params)
+        except Exception as error:
+            print(
+                f"tokenpak-companion-mcp internal error: {type(error).__name__}",
+                file=sys.stderr,
+                flush=True,
+            )
+            _refuse(req_id, _INTERNAL_ERROR, "Internal error")
+
+    def close(self) -> None:
+        """Wait for the calls that the client sent before it closed stdin."""
+        if self._worker is not None:
+            self._calls.put(None)
+            self._worker.join()
+
+    def _answer(self, req_id: int | str, method: str, params: dict[str, Any]) -> None:
+        if method == "initialize":
+            client = params.get("clientInfo")
+            name = client.get("name") if isinstance(client, dict) else None
+            self._footer_on = _footer_offered(name if isinstance(name, str) else "")
+            _handle_initialize(req_id, params, self._footer_on)
+        elif method == "ping":
+            _reply(req_id, {})
+        elif method == "tools/list":
+            _handle_tools_list(req_id, self._state, self._footer_on)
+        elif method == "tools/call":
+            self._call(req_id, params)
+        elif self._footer_on and method == "resources/list":
+            resource = {"uri": _FOOTER_URI, "name": "footer", "mimeType": "application/json"}
+            _reply(req_id, {"resources": [resource]})
+        elif self._footer_on and method == "resources/templates/list":
+            _reply(req_id, {"resourceTemplates": []})
+        elif self._footer_on and method == "resources/read":
+            self._read_footer(req_id, params)
+        else:
+            _refuse(req_id, _NO_METHOD, f"Method not found: {method}")
+
+    def _call(self, req_id: int | str, params: dict[str, Any]) -> None:
+        if params.get("arguments") is None:
+            params = {**params, "arguments": {}}
+        if not isinstance(params.get("name"), str) or not isinstance(params["arguments"], dict):
+            _refuse(req_id, _BAD_PARAMS, "Invalid params")
+            return
+        if self._footer_on and params["name"] == _FOOTER_TOOL["name"]:
+            text = f"The status line resource is {_FOOTER_URI}."
+            _reply(req_id, {"content": [{"type": "text", "text": text}]})
+            return
+        if self._worker is None:
+            worker = threading.Thread(target=self._run_calls, name="tokenpak-tools", daemon=True)
+            worker.start()
+            self._worker = worker
+        self._calls.put((req_id, params))
+
+    def _run_calls(self) -> None:
+        while (call := self._calls.get()) is not None:
+            req_id, params = call
+            try:
+                _handle_tools_call(req_id, params, self._state)
+            except BaseException:
+                # The result is no JSON, or the client is gone. The next call must still run.
+                try:
+                    _refuse(req_id, _INTERNAL_ERROR, "Internal error")
+                except (OSError, ValueError):
+                    pass
+
+    def _read_footer(self, req_id: int | str, params: dict[str, Any]) -> None:
+        if params.get("uri") != _FOOTER_URI:
+            _refuse(req_id, _BAD_PARAMS, "Unknown resource")
+            return
+        if self._footer is None:
+            from tokenpak.companion.codex._statusline import CodexFooter
+
+            self._footer = CodexFooter()
+        meta = params.get("_meta")
+        state = meta.get(_FOOTER_STATE) if isinstance(meta, dict) else None
+        tree = self._footer.render(state)
+        content = {"uri": _FOOTER_URI, "mimeType": "application/json", "text": json.dumps(tree)}
+        _reply(req_id, {"contents": [content]})
 
 
 def main() -> None:
     """MCP server main loop — read JSON-RPC from stdin, dispatch, respond."""
-    state = CompanionState()
+    connection = _Connection(CompanionState())
     print(f"tokenpak-companion-mcp v{tokenpak.__version__} ready", file=sys.stderr, flush=True)
 
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-            if not isinstance(req, dict):
-                raise ValueError("not an object")
-        except (ValueError, RecursionError):  # Also a number with too many digits.
-            # Request text and parser exception details may contain private content.
-            print("tokenpak-companion-mcp JSON parse error", file=sys.stderr, flush=True)
-            continue
-
-        req_id = req.get("id")
-        method = req.get("method", "")
-
-        if method == "initialize":
-            _handle_initialize(req_id, state)
-        elif method == "tools/list":
-            _handle_tools_list(req_id, state)
-        elif method == "tools/call":
-            _handle_tools_call(req_id, req.get("params", {}), state)
-        elif req_id is not None:
-            # Unknown method with ID — error
-            _send(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32601, "message": f"Method not found: {method}"},
-                }
-            )
-        # Notifications (no id) are silently ignored
+    # The protocol is UTF-8. The text mode of Windows would read it as cp1252.
+    for line in getattr(sys.stdin, "buffer", sys.stdin):
+        if line.strip():
+            connection.receive(line)
+    connection.close()
 
 
 if __name__ == "__main__":
