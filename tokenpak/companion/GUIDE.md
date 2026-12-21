@@ -164,7 +164,7 @@ the folder in `TOKENPAK_HOME`). The next redraw uses the change.
 - `items` is your own list, in the order of the line. It counts before `preset`.
 - `modes` says for a field that can warn if it shows `always` or only as an `alert`.
 - `rows` makes several lines. `@default` stands for the fields that no row names.
-- `clients` has the same keys for one client: `claude` or `antigravity`.
+- `clients` has the same keys for one client: `claude`, `antigravity` or `codex`.
 
 For one session, set `TOKENPAK_FOOTER_ITEMS` (names with commas, or `none`) or
 `TOKENPAK_FOOTER_PRESET`. They count before the file. A field without a value
@@ -207,6 +207,25 @@ change the file.
 TokenPak records it yet for these two footers, so these fields stay empty. For now
 `proxy-status` names only a client that does not use the proxy. `cache-saved` needs a
 model with a price for cache writes in the price list, and no Gemini model has one.
+
+### The footer of Codex
+
+The MCP server of the companion offers the same fields as a status line of Codex.
+Select it once in a session of `tokenpak codex`: type `/statusline`, choose **Choose a
+status line provider**, then **TokenPak status line**. To go back, choose **Default
+status line** there. You need a Codex version that has this menu (tested with 0.179.0).
+
+- Codex asks for the footer again each second, so a change of `footer.json` shows at
+  once. `TOKENPAK_HOME`, `TOKENPAK_FOOTER_ITEMS` and `TOKENPAK_FOOTER_PRESET` count only
+  if the MCP server gets them from Codex.
+- A row that is too long for the terminal goes on in the next line. No field is left out.
+- If a thread worked while another one was on the screen, the footer shows no cache time
+  for it when you come back. The time is there again after the next answer.
+- Codex names no lifetime for its prompt cache. The footer takes the usual one of the
+  model and marks the time with `~`.
+- `session-cost` shows dollars or credits if Codex reports them. `cache-saved` stays
+  empty, because Codex reports no figures for a single request.
+- With `--no-alt-screen`, Codex shows only one line of the footer.
 
 ## Permission tiers and launcher defaults
 

@@ -177,6 +177,37 @@ def _memory_available() -> bool:
         return False
 
 
+def _local_facts(
+    *,
+    environ: Mapping[str, str],
+    session_dir: Path | None,
+    snapshot: dict[str, Any] | None,
+    hints: Mapping[str, Any],
+    now: float,
+    wanted: Collection[str],
+) -> dict[str, Any]:
+    """The facts that do not come from the client. They are the same for each of them."""
+    offline = (environ.get(PROXY_OFFLINE_ENV_VAR) or "").strip().lower() in ("1", "true", "yes")
+    routing = (environ.get(ROUTING_ENV_VAR) or "").strip().lower()
+    budget = None
+    if raw_budget := (environ.get(BUDGET_ENV_VAR) or "").strip():
+        try:
+            budget = _amount(float(raw_budget))
+        except ValueError:
+            budget = None
+    spent, budget = _footer_state.read_budget(session_dir, budget, now)
+    return {
+        "daily_spent_usd": spent,
+        "daily_budget_usd": budget,
+        "guard_state": _text(hints.get("guard_state")),
+        "advisory": _text(hints.get("advisory")),
+        "economics": _table(snapshot, "session_economics"),
+        "routing": "direct" if offline else routing,
+        "update_version": _pending_update() if "update-pending" in wanted else "",
+        "memory_available": "recall" in wanted and _memory_available(),
+    }
+
+
 def _footer_input(
     payload: Mapping[str, Any],
     *,
@@ -250,15 +281,6 @@ def _footer_input(
             _table(payload, "worktree").get("branch")
         )
 
-    offline = (environ.get(PROXY_OFFLINE_ENV_VAR) or "").strip().lower() in ("1", "true", "yes")
-    routing = (environ.get(ROUTING_ENV_VAR) or "").strip().lower()
-    budget = None
-    if raw_budget := (environ.get(BUDGET_ENV_VAR) or "").strip():
-        try:
-            budget = _amount(float(raw_budget))
-        except ValueError:
-            budget = None
-    spent, budget = _footer_state.read_budget(session_dir, budget, now)
     limits = _claude_limits(payload)
     if client == "antigravity":
         limits += _antigravity_limits(payload, now)
@@ -284,15 +306,15 @@ def _footer_input(
         cache_saved_usd=_cache_saved(payload, usage) if "cache-saved" in wanted else None,
         cost_usd=cost,
         turn_cost_usd=clock.turn_cost_usd,
-        daily_spent_usd=spent,
-        daily_budget_usd=budget,
-        guard_state=_text(hints.get("guard_state")),
-        advisory=_text(hints.get("advisory")),
-        economics=_table(snapshot, "session_economics"),
         limits=tuple(limits),
-        routing="direct" if offline else routing,
-        update_version=_pending_update() if "update-pending" in wanted else "",
-        memory_available="recall" in wanted and _memory_available(),
+        **_local_facts(
+            environ=environ,
+            session_dir=session_dir,
+            snapshot=snapshot,
+            hints=hints,
+            now=now,
+            wanted=wanted,
+        ),
     )
 
 
