@@ -360,7 +360,11 @@ def test_prove_takes_the_cached_tokens_from_the_answer(monkeypatch, read, writte
     }
     events = (
         {"type": "message_start", "message": {"usage": usage}},
-        {"type": "message_delta", "usage": {"output_tokens": 1_000}},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 1_000},
+        },
     )
     stream = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
     client = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=stream)))

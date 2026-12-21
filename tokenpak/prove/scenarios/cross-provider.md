@@ -3,7 +3,7 @@ name: Cross-Provider Matrix Test
 system: |
   You are a senior software engineer. Write clean Python code with type hints.
   Be concise.
-max_tokens: 4096
+max_tokens: 8192
 
 matrix:
   - name: Sonnet Direct

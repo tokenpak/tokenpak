@@ -46,8 +46,11 @@ def opus_cost(catalog):
 @pytest.fixture
 def local_run(monkeypatch, tmp_path):
     def execute(*args):
-        return adapter.TurnResult(input_tokens=1_000_000, output_tokens=1_000_000)
+        return adapter.TurnResult(
+            input_tokens=1_000_000, output_tokens=1_000_000, response_text="hello"
+        )
 
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
     monkeypatch.setitem(adapter._PLATFORM_DISPATCH, "api", execute)
     monkeypatch.setattr(_paths, "write_home", lambda: tmp_path)
     # Keep transcript writes independent of the Windows ANSI code page.

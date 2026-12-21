@@ -325,12 +325,12 @@
       "command": "optimize",
       "tier": "pro",
       "category": "Optimization",
-      "description": "Suggest prompt edits or review session efficiency",
+      "description": "Suggest prompt edits or review the current session",
       "aliases": [
         "auto-optimize"
       ],
       "usage": "/tokenpak optimize [--file PATH] [--strategy conservative|balanced|aggressive] [--show-diff] [--json]",
-      "detail": "Read a prompt from a file or pipe for local suggestions and estimated token counts. Without prompt input in an interactive terminal, review the current session.",
+      "detail": "Read a prompt from a file or pipe for local suggestions and estimated token counts. Without prompt input in an interactive terminal, show the measured tokens and cost of the last 24 hours.",
       "related": [
         "route",
         "benchmark",
@@ -720,7 +720,7 @@
       "description": "A/B value proof: direct API vs TokenPak",
       "aliases": [],
       "usage": "/tokenpak prove [create|run|show|list|providers]",
-      "detail": "Run A/B value proofs comparing direct API calls against TokenPak to quantify savings.",
+      "detail": "Run the same prompts directly and through TokenPak, and compare tokens, cost and time. Sends real requests.",
       "related": [
         "savings",
         "cost"
@@ -816,10 +816,10 @@
       "command": "preview",
       "tier": "oss",
       "category": "Visibility",
-      "description": "Preview compression dry-run (show token savings before sending)",
+      "description": "Preview compression dry-run (estimated token savings, nothing is sent)",
       "aliases": [],
       "usage": "/tokenpak preview [--file PATH] [--json]",
-      "detail": "Runs the real compression pipeline over your input and reports measured token counts. Reports no_data rather than a number when nothing can be measured.",
+      "detail": "Runs the compression pipeline over your input, sends nothing, and reports token counts before and after. The counts are estimates: 4 characters of text count as 1 token. A tool call, an image and an Anthropic tool result count as 0. Reports no_data rather than a number when there is no input.",
       "related": []
     },
     {

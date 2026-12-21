@@ -6,7 +6,8 @@ Runs the same multi-turn prompt scenario through two paths:
   - **Arm B (TokenPak)**: through the tokenpak proxy with all optimizations
 
 Collects per-turn metrics (tokens, cost, latency, cache hits) and produces
-a side-by-side comparison report proving tokenpak's value.
+a side-by-side comparison report. An arm that failed or has a cut answer is
+never the better one.
 
 Quick start::
 

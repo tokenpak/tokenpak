@@ -2,7 +2,7 @@
 """Interactive A/B test command — ``tokenpak test``.
 
 Launches an arrow-key picker that auto-detects available platforms,
-providers, and models, then runs a 5-turn test with live parallel
+providers, and models, then runs a test of several turns with live parallel
 windows and a comparison report in the triggering terminal.
 
 Auto-detection:
@@ -281,16 +281,14 @@ def _get_models(provider: str) -> list[tuple[str, str]]:
 # that build up cached context to demonstrate multi-turn savings.
 #
 # How the comparison works:
-#   Arm 1 (Claude Code):    claude -p → direct to Anthropic
-#   Arm 2 (w/ TokenPak):    tokenpak claude -p → auto-routes through
-#                           tokenpak proxy (compression + caching + dedup)
-#                           + companion MCP tools available
+#   Arm 1 (Claude Code):    claude -p
+#   Arm 2 (w/ TokenPak):    tokenpak claude -p → through the proxy, with the
+#                           hooks and the MCP tools of the companion
 #
 # Design principles:
 #   - Prompts are 200-400 chars each (substantial but not bloated)
-#   - Repeated references to the same code/specs → proxy compression
-#   - Re-stating requirements and context → dedup opportunities
-#   - 10 turns builds growing conversation → cache savings compound
+#   - They name the same code and requirements again, as real sessions do
+#   - 10 turns build a growing conversation
 # ═══════════════════════════════════════════════════════════════════════
 
 _SCENARIOS: dict[str, Scenario] = {
@@ -607,7 +605,12 @@ def _map_platform_to_adapter(platform: str, provider: str, model: str) -> list[A
       - codex: `codex exec` vs `tokenpak codex exec`
       - api/proxy: direct HTTP vs proxy HTTP (raw API key route)
     """
-    from tokenpak.prove.adapter import ArmConfig, _get_provider, _resolve_api_key
+    from tokenpak.prove.adapter import (
+        _PROXY_PROVIDERS,
+        ArmConfig,
+        _get_provider,
+        _resolve_api_key,
+    )
 
     proxy_available = _detect_proxy_running()
 
@@ -670,7 +673,8 @@ def _map_platform_to_adapter(platform: str, provider: str, model: str) -> list[A
                     base_url=reg.get("base_url", ""),
                 )
             )
-        if proxy_available:
+        # For another provider, the proxy has no route and the direct arm runs alone.
+        if proxy_available and provider in _PROXY_PROVIDERS:
             arms.append(
                 ArmConfig(
                     name="w/ TokenPak",
@@ -715,16 +719,22 @@ def run_test(
     provider: str,
     model: str,
     test_id: str,
-) -> None:
-    """Execute the test and display results."""
-    from tokenpak.prove.adapter import TurnResult, run_arm
+) -> bool:
+    """Execute the test and display results. False: an arm failed, or nothing is saved."""
+    from tokenpak.prove._comparison import problems, turn_summary
+    from tokenpak.prove.adapter import CannotRun, TurnResult, check_arms, run_arm
 
     scenario = _SCENARIOS[test_id]
     arms_cfg = _map_platform_to_adapter(platform, provider, model)
 
     if not arms_cfg:
         print("  No valid test configuration. Aborting.", file=sys.stderr)
-        return
+        return False
+    try:
+        check_arms(arms_cfg)
+    except CannotRun as exc:
+        print(f"  {exc}", file=sys.stderr)
+        return False
 
     proof_id = f"prf_{hashlib.sha1(f'{test_id}{time.time()}'.encode()).hexdigest()[:8]}"
 
@@ -776,24 +786,15 @@ def run_test(
 
         print(f"  [{arm_num}/{n_arms}] Running {arm_cfg.name}...")
 
-        def on_turn(turn_num: int, tr: TurnResult) -> None:
-            if tr.error:
-                print(f"    Turn {turn_num}/{n_turns} ERROR: {tr.error}")
-            else:
-                cache = f" ({tr.cache_read_tokens:,} cached)" if tr.cache_read_tokens else ""
-                print(
-                    f"    Turn {turn_num}/{n_turns} done  "
-                    f"{tr.input_tokens:,} in{cache}"
-                    f" / {tr.output_tokens:,} out"
-                    f" / {tr.latency_s:.1f}s"
-                    f" / ${tr.cost_usd:.4f}"
-                )
+        def on_turn(turn_num: int, tr: TurnResult, _arm: ArmConfig = arm_cfg) -> None:
+            outcome = f"ERROR: {tr.error}" if tr.error else f"done  {turn_summary(_arm.format, tr)}"
+            print(f"    Turn {turn_num}/{n_turns} {outcome}")
 
         arm_result = run_arm(
             cfg=arm_cfg,
             turns=turns,
             system=scenario["system"],
-            max_tokens=4096,
+            max_tokens=8192,
             log_path=log_path,
             on_turn_complete=on_turn,
         )
@@ -812,17 +813,21 @@ def run_test(
 
     # ── Save ────────────────────────────────────────────────
     results_dir = _paths.write_home() / "test" / "results"
-    results_dir.mkdir(parents=True, exist_ok=True)
     from tokenpak.prove.reporter import save_result
 
-    result_path = save_result(results, scenario["name"], proof_id, results_dir)
-    print(f"  Saved: {result_path}")
+    saved = True
+    try:
+        result_path = save_result(results, scenario["name"], proof_id, results_dir)
+        print(f"  Saved: {result_path}")
+    except OSError as exc:
+        saved = False
+        print(f"  The result is not saved: {exc}", file=sys.stderr)
 
     # Log file paths
     for i in range(n_arms):
         lf = log_dir / f"{proof_id}_{i + 1}.log"
-        label = arms_cfg[i].name
-        print(f"  Log [{label}]: {lf}")
+        if lf.exists():  # An arm that cannot run has none.
+            print(f"  Log [{arms_cfg[i].name}]: {lf}")
 
     # Clean up live display (tmux pane auto-closes, terminal stays for review)
     if display and display._method == "tmux-split":
@@ -831,6 +836,7 @@ def run_test(
         print("\n  Live view window still open for review.")
 
     print()
+    return saved and not any(problems(results))
 
 
 def _format_report(results: list[ArmResult], scenario_name: str, proof_id: str) -> str:
@@ -915,7 +921,7 @@ def run(args: object | None = None) -> None:
     test_id = _pick(
         "Select test:",
         test_options,
-        "Each test runs 5 turns to measure savings across a full session.",
+        "Each test runs the same turns once for each arm.",
     )
     if test_id is None:
         _clear_exit()
@@ -957,7 +963,7 @@ def run(args: object | None = None) -> None:
     sys.stdout.write(f"    Platform:   {platform}\n")
     sys.stdout.write(f"    Provider:   {provider}\n")
     sys.stdout.write(f"    Model:      {model}\n")
-    sys.stdout.write("    Turns:      5\n")
+    sys.stdout.write(f"    Turns:      {len(scenario['turns'])}\n")
     sys.stdout.write(f"    Proxy:      {proxy_status}\n")
     sys.stdout.write(f"    Arms:       {len(arms)}\n")
     for i, a in enumerate(arms):
@@ -973,7 +979,8 @@ def run(args: object | None = None) -> None:
         return
 
     # ── Step 7: Run ─────────────────────────────────────────
-    run_test(platform, provider, model, test_id)
+    if not run_test(platform, provider, model, test_id):
+        sys.exit(1)
 
 
 def _clear_exit() -> None:

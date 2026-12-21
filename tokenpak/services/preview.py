@@ -44,12 +44,14 @@ class PreviewState(str, Enum):
 
 @dataclass(frozen=True)
 class PreviewBlock:
-    """A real segment identified by the compression pipeline.
+    """A message of the input, and what compression left of it.
 
-    ``block_id`` and ``segment_type`` come from the pipeline's own
-    :class:`~tokenpak.compression.segmentizer.Segment` objects. They are never
-    synthesized: if the pipeline did not identify a segment, no block is
-    reported for it.
+    ``block_id`` and ``segment_type`` come from the
+    :class:`~tokenpak.compression.segmentizer.Segment` objects of the compression
+    package. They are never synthesized. ``final_chars`` can be more than
+    ``raw_chars``: the first message gets the table of the short names that stand
+    for repeated paths. A block that is not ``retained`` is a duplicate of a later
+    message, and nothing is left of it.
     """
 
     block_id: str
@@ -200,7 +202,11 @@ class PreviewResult:
             # outcome. "We kept your input" alongside a block reporting that
             # input reduced to nothing is not a rendering detail — it is two
             # contradictory measurements in one payload.
-            if not self.applied and b.final_chars != b.raw_chars:
+            if not b.retained and b.final_chars:
+                raise PreviewInvariantError(
+                    f"block {b.block_id} is removed but has {b.final_chars} final chars"
+                )
+            if not self.applied and (b.final_chars != b.raw_chars or not b.retained):
                 raise PreviewInvariantError(
                     f"applied=False but block {b.block_id} reports "
                     f"{b.raw_chars} -> {b.final_chars} chars; nothing was applied, "
@@ -302,6 +308,45 @@ def _parse_messages(text: str) -> tuple[List[Dict[str, Any]], str]:
     return [{"role": "user", "content": text}], "single_turn"
 
 
+def _blocks(
+    messages: List[Dict[str, Any]],
+    left: List[Dict[str, Any]],
+    sources: Optional[List[int]],
+    applied: bool,
+) -> List[PreviewBlock]:
+    """One block for each input message, with what is in the messages that are *left*.
+
+    *sources* says which input message each of these comes from. Without it, nobody
+    knows what happened to a message, and there are no blocks.
+
+    The totals and the blocks describe the same outcome: when nothing was applied,
+    nothing was removed and no block became smaller.
+    """
+    from tokenpak.compression.segmentizer import _content_to_str, _outline
+
+    segments, _texts = _outline(messages)
+    if not applied:
+        final = {segment.order: segment.raw_len for segment in segments}
+    elif sources is None:
+        return []
+    else:
+        final = {
+            source: len(_content_to_str(message.get("content", "")))
+            for source, message in zip(sources, left)
+        }
+    return [
+        PreviewBlock(
+            block_id=segment.segment_id,
+            segment_type=segment.segment_type,
+            order=segment.order,
+            raw_chars=segment.raw_len,
+            final_chars=final.get(segment.order, 0),
+            retained=segment.order in final,
+        )
+        for segment in segments
+    ]
+
+
 def run_preview(
     text: str,
     *,
@@ -367,33 +412,7 @@ def run_preview(
     if duration_ms <= 0.0:
         duration_ms = 1e-3
 
-    blocks: List[PreviewBlock] = []
-    for seg in getattr(result, "segments", []) or []:
-        seg_id = str(getattr(seg, "segment_id", "") or "")
-        seg_type = str(getattr(seg, "segment_type", "") or "")
-        if not seg_id or not seg_type:
-            # Invariant 5: an unidentified segment is omitted, not named.
-            continue
-        raw_len = max(0, int(getattr(seg, "raw_len", 0) or 0))
-        final_len = max(0, int(getattr(seg, "final_len", 0) or 0))
-        if not applied:
-            # The totals already say the original was kept. The blocks were
-            # still describing the *attempted* compression, so a result could
-            # report applied=false with saved_tokens=0 while its blocks showed
-            # a 3,321-character segment reduced to 0 and retained=false. Both
-            # halves of one payload, disagreeing about whether the user's
-            # input survived. When nothing was applied, nothing was removed.
-            final_len = raw_len
-        blocks.append(
-            PreviewBlock(
-                block_id=seg_id,
-                segment_type=seg_type,
-                order=int(getattr(seg, "order", 0) or 0),
-                raw_chars=raw_len,
-                final_chars=final_len,
-                retained=final_len > 0,
-            )
-        )
+    blocks = _blocks(messages, result.messages, result.sources, applied)
 
     provenance = PreviewProvenance(
         input_sha256=digest,
