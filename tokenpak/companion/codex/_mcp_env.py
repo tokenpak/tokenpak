@@ -50,7 +50,7 @@ def options(
     if "--ignore-user-config" in takewhile(lambda arg: arg != "--", args):
         return []  # Then Codex does not know the server.
     table = f"mcp_servers.{SERVER_NAME}.env"
-    chosen = tuple(_keys(args))
+    chosen = [key for key, _ in _settings(args)]
     found: list[str] = []
     for name, value in _values(environ, session_dir, journal_dir, profile, budget):
         key = f"{table}.{name}"
@@ -119,8 +119,8 @@ def _has_no_secret(url: str) -> bool:
     return bool(host) and parts.scheme in ("http", "https") and not set("@?#") & set(url)
 
 
-def _keys(args: list[str]) -> Iterator[str]:
-    """The settings that the user passes, in each of the ways that Codex accepts."""
+def _settings(args: list[str]) -> Iterator[tuple[str, str]]:
+    """The keys and values that the user passes, in each of the ways that Codex accepts."""
     rest = iter(args)
     for arg in rest:
         if arg == "--":
@@ -133,5 +133,5 @@ def _keys(args: list[str]) -> Iterator[str]:
             value = arg.removeprefix("-c").removeprefix("=")
         else:
             continue
-        key = value.partition("=")[0]
-        yield ".".join(part.strip(" \t\"'") for part in key.split("."))
+        key, _, value = value.partition("=")
+        yield ".".join(part.strip(" \t\"'") for part in key.split(".")), value.strip()
