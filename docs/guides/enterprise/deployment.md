@@ -45,7 +45,7 @@ Each client sends the header `X-TokenPak-Auth: YOUR_TOKEN`. For Claude Code, set
 
 ## 3. Keep the data
 
-Set `TOKENPAK_HOME` to a folder that stays, such as a volume. It has the records, the decisions of Spend Guard and your settings.
+Set `TOKENPAK_HOME` to a folder that stays, such as a volume. It has the records, the decisions of TokenPakGuard and your settings.
 
 Use one proxy for one folder. Two containers with the same folder write to the same databases, and a network file system is not safe for SQLite.
 

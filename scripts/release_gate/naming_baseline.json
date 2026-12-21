@@ -2,38 +2,17 @@
   "schema_version": 1,
   "note": "Monotonically shrinking baseline for naming_conformance.py. Never raise counts or add new paths; shrink entries as PR-N1/N2/N3 migrate files.",
   "rules": {
-    "flight_recorder": {
-      "tokenpak/dashboard/README.md": 1,
-      "tokenpak/dashboard/index.html": 3
-    },
     "ica_module_or_cli": {
       "tokenpak/cli/commands/context.py": 1
-    },
-    "multipak_brand": {
-      "docs/README.md": 1
     },
     "pakplan_brand": {
       "tokenpak/cli/commands/pakplan.py": 1
     },
     "spend_guard": {
-      "README.md": 3,
-      "docs/BETA_ONBOARDING.md": 1,
-      "docs/KNOWN_LIMITATIONS.md": 6,
-      "docs/REST_API.md": 4,
-      "docs/claude-code-integration.md": 1,
       "docs/cli-reference.md": 1,
-      "docs/guides/enterprise/compliance-mapping.md": 2,
-      "docs/guides/enterprise/deployment.md": 1,
-      "docs/guides/enterprise/security-architecture.md": 3,
-      "docs/index.md": 4,
-      "docs/receipt-v1.md": 1,
       "docs/reroute.md": 1,
-      "docs/roadmap.md": 3,
-      "docs/spend-guard-estimates.md": 2,
-      "docs/telemetry.md": 1,
-      "docs/token-counting-methods.md": 1,
       "tokenpak/__init__.py": 1,
-      "tokenpak/_cli_core.py": 17,
+      "tokenpak/_cli_core.py": 16,
       "tokenpak/cli/_ui.py": 1,
       "tokenpak/cli/commands/budget.py": 1,
       "tokenpak/cli/commands/cache_audit.py": 1,
@@ -44,8 +23,6 @@
       "tokenpak/companion/codex/launcher.py": 1,
       "tokenpak/core/error_handling.py": 3,
       "tokenpak/core/shared_json.py": 1,
-      "tokenpak/dashboard/README.md": 3,
-      "tokenpak/dashboard/index.html": 9,
       "tokenpak/orchestration/dispatch/context/__init__.py": 3,
       "tokenpak/orchestration/dispatch/context/provider.py": 8,
       "tokenpak/orchestration/dispatch/dispatch.py": 1,
@@ -56,24 +33,18 @@
       "tokenpak/sdk/wrappers.py": 1
     },
     "tip_protocol": {
-      "README.md": 1,
-      "docs/BETA_ONBOARDING.md": 5,
-      "docs/KNOWN_LIMITATIONS.md": 2,
       "docs/cli-reference.md": 1,
       "docs/reroute.md": 7,
-      "docs/spend-guard-estimates.md": 7,
       "docs/tip-schemas.md": 1,
-      "docs/tokenpak-guard.md": 13,
+      "docs/tokenpak-guard.md": 1,
       "tokenpak/__init__.py": 3,
-      "tokenpak/_cli_core.py": 3,
+      "tokenpak/_cli_core.py": 2,
       "tokenpak/cli/commands/context.py": 1,
       "tokenpak/cli/commands/pak.py": 5,
       "tokenpak/cli/commands/reroute.py": 3,
       "tokenpak/companion/journal/pak_aware.py": 1,
       "tokenpak/companion/mcp/tools.py": 1,
       "tokenpak/core/error_handling.py": 1,
-      "tokenpak/dashboard/README.md": 2,
-      "tokenpak/dashboard/index.html": 10,
       "tokenpak/proxy/adapters/base.py": 1,
       "tokenpak/proxy/context_advice.py": 1,
       "tokenpak/proxy/reroute.py": 12,

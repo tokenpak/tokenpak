@@ -21,7 +21,7 @@ The proxy sits between your LLM client and your provider. It reads:
 - LLM responses
 - File contents
 
-Other functions store text on your computer: requests that Spend Guard held, the start of requests that failed, the companion's journal and summaries, and the [vault index](cache.md#vault-registry-semantic-index-cache). [This list](guides/enterprise/compliance-mapping.md#what-tokenpak-stores) has the files.
+Other functions store text on your computer: requests that TokenPakGuard held, the start of requests that failed, the companion's journal and summaries, and the [vault index](cache.md#vault-registry-semantic-index-cache). [This list](guides/enterprise/compliance-mapping.md#what-tokenpak-stores) has the files.
 
 ### What leaves your machine
 

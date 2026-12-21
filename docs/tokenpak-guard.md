@@ -16,7 +16,7 @@ When a client sends a request to the TokenPak proxy:
 2. Before forwarding upstream, the **estimator** projects total tokens and cost (using `tokenpak.models.get_rates(model)` as the single source of truth for pricing).
 3. The **policy engine** checks projected input tokens against the model's context window. It also checks any applicable spend and rolling caps.
 4. If the request is in the block band, the proxy returns an HTTP **402 Payment Required** with a structured JSON body. **Zero outbound bytes hit the provider.**
-5. You release the held request by replying `yes` (or `no` to cancel), or by re-sending the request with a leading `[TIP: allow=once max=$X]` directive.
+5. You release the held request by replying `yes` (or `no` to cancel), or by re-sending the request with a leading `[TPK: allow=once max=$X]` directive.
 6. At the hard-stop threshold, the request **cannot** be released or bypassed.
 
 ---
@@ -108,7 +108,7 @@ bands when the window is unavailable.
 }
 ```
 
-HTTP status: **402 Payment Required**. Your client must surface the prompt to the operator (or pre-declare via `[TIP: ...]` if running headless) and **must not auto-retry** the same request body. The proxy enforces anti-loop dedup on the request hash for 30 seconds.
+HTTP status: **402 Payment Required**. Your client must surface the prompt to the operator (or pre-declare via `[TPK: ...]` if running headless; the proxy accepts both `[TPK: ...]` and the legacy prefix shown in the live 402 message above) and **must not auto-retry** the same request body. The proxy enforces anti-loop dedup on the request hash for 30 seconds.
 
 ### Guard state unavailable (operator repair)
 
@@ -130,7 +130,7 @@ HTTP status: **402 Payment Required** with
 `recovery_status: terminally_blocked`. At 200,000 projected input tokens in
 the same 200,000-token window, the reason is
 `projected_exceeds_context_window_hard_stop` and `threshold_hit` starts with
-`hard_stop_context_window_percent>=100`. Even `[TIP: bypass=on]` cannot
+`hard_stop_context_window_percent>=100`. Even `[TPK: bypass=on]` cannot
 release this request.
 
 ---
@@ -152,12 +152,12 @@ Match is **strict whole-string** (case-insensitive, trims trailing punctuation).
 
 On Yes, the proxy replays the **original** held request byte-identically (with the original headers, including auth) — not the word `yes` itself.
 
-### Programmatic (`[TIP: ...]` directive)
+### Programmatic (`[TPK: ...]` directive)
 
-Prefix any provider-bound prompt with `[TIP: ...]` at the very front of the first user-text segment (after optional whitespace). The directive is parsed, applied, and **stripped** before forwarding — the model never sees it.
+Prefix any provider-bound prompt with `[TPK: ...]` at the very front of the first user-text segment (after optional whitespace). The directive is parsed, applied, and **stripped** before forwarding — the model never sees it.
 
 ```text
-[TIP: allow=once max=$15 reason="planned deep refactor"]
+[TPK: allow=once max=$15 reason="planned deep refactor"]
 <your actual prompt>
 ```
 
@@ -171,7 +171,7 @@ Prefix any provider-bound prompt with `[TIP: ...]` at the very front of the firs
 | `reroute` | `skip` | Continue the current session when Session Reroute (`enforce` mode) recommends starting fresh. |
 | `reason` | `"text"` | Annotation written to the audit log. |
 
-Mid-sentence `[TIP: ...]` is **not** a directive — it's content the model sees verbatim. Only the leading position is parsed.
+Mid-sentence `[TPK: ...]` is **not** a directive — it's content the model sees verbatim. Only the leading position is parsed.
 
 Unknown directives are gracefully ignored (warning row in the audit log) so future TIP revisions remain backwards-compatible.
 
@@ -179,18 +179,18 @@ Unknown directives are gracefully ignored (warning row in the audit log) so futu
 
 ```bash
 # Estimate without sending
-[TIP: estimate=on]
+[TPK: estimate=on]
 Refactor the auth flow.
 
 # One-time bypass with cost ceiling
-[TIP: allow=once max=$15 reason="planned auth refactor"]
+[TPK: allow=once max=$15 reason="planned auth refactor"]
 Refactor the auth flow.
 
 # Cancel any held request
-[TIP: cancel]
+[TPK: cancel]
 
 # Token-based ceiling
-[TIP: allow=once max=500k_tokens]
+[TPK: allow=once max=500k_tokens]
 <long prompt>
 ```
 
@@ -202,7 +202,7 @@ Background agents (cron jobs, scheduled cycles, automated pipelines) have no hum
 
 1. **Pre-declare for known-large cycles.** Prepend the first prompt of any cycle expected to exceed $5 with:
  ```text
- [TIP: allow=once max=$8 reason="<cycle name>"]
+ [TPK: allow=once max=$8 reason="<cycle name>"]
  ```
 2. **Or set a tighter session ceiling per-cycle:**
  ```bash

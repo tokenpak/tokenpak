@@ -865,7 +865,7 @@
     {
       "command": "context",
       "tier": "oss",
-      "category": "TIP Spine",
+      "category": "TPK Spine",
       "description": "Handoff codec, lazy ctx:// store, calibrated router, and verified local context views",
       "aliases": [],
       "usage": "/tokenpak context {status,packcheck,store,eval,route-eval,hook,view,recover,verify,advise,forecast} [options]",
@@ -875,11 +875,11 @@
     {
       "command": "reroute",
       "tier": "oss",
-      "category": "TIP Spine",
-      "description": "Continue-vs-cold-start session forecasting, topic-drift detection, and TIP Handoff Paks",
+      "category": "TPK Spine",
+      "description": "Continue-vs-cold-start session forecasting, topic-drift detection, and Handoff Paks",
       "aliases": [],
       "usage": "/tokenpak reroute {status,check,simulate,pack} [options]",
-      "detail": "Calculate whether continuing an active cached or uncached session beats cold-starting a fresh session seeded with a compact TIP Handoff Pak, accounting for cache TTL expiration penalties and off-topic pivots.",
+      "detail": "Calculate whether continuing an active cached or uncached session beats cold-starting a fresh session seeded with a compact Handoff Pak, accounting for cache TTL expiration penalties and off-topic pivots.",
       "related": [
         "cache-audit",
         "cost",

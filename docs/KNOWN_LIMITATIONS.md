@@ -10,17 +10,17 @@ An honest list of what isn't yet at production quality in the open-source releas
 - **Workaround:** use the license file. For open-source use you need neither: every open-source feature works without activation.
 - **Retirement condition:** `activate` can check a key without the Pro service and reports a verified entitlement.
 
-## Spend Guard stops a request and waits for you; Pro automation is not shipped
+## TokenPakGuard stops a request and waits for you; Pro automation is not shipped
 
-- **What this affects:** what happens when a request crosses a Spend Guard limit in the open-source proxy.
+- **What this affects:** what happens when a request crosses a TokenPakGuard limit in the open-source proxy.
 - **Intentional vs. bug:** intentional (tier boundary and roadmap).
-- **Current behavior:** the open-source build enforces Spend Guard limits locally, and the guard is on by default. Before a request leaves your machine, the proxy estimates its size and cost against the selected model.
-    - **Block (held):** by default, a request estimated at 90% or more of the model's context window gets HTTP `402` with `error.type` `tokenpak_spend_guard_blocked` and a `pending_id`. The proxy holds it and sends it to the provider only after you release it with a `yes` reply or a leading `[TIP: allow=once]` directive. A `no` reply cancels it.
+- **Current behavior:** the open-source build enforces TokenPakGuard limits locally, and the guard is on by default. Before a request leaves your machine, the proxy estimates its size and cost against the selected model.
+    - **Block (held):** by default, a request estimated at 90% or more of the model's context window gets HTTP `402` with `error.type` `tokenpak_spend_guard_blocked` and a `pending_id`. The proxy holds it and sends it to the provider only after you release it with a `yes` reply or a leading `[TPK: allow=once]` directive. A `no` reply cancels it.
     - **Hard stop:** a request estimated at 100% or more of the context window gets HTTP `402` with `error.type` `tokenpak_spend_guard_hard_blocked`. No reply or directive releases it.
     - The local proxy answers a blocked request itself and does not forward it. Guard decisions are recorded in the local `spend_guard.db` audit log in your TokenPak home.
     - Limits apply only to requests sent through the TokenPak proxy, and they use pre-send estimates, not your provider's final bill.
     - The open-source build has no automation that acts on a block for you. Pro reroute recommendations are planned and are not part of this release.
-- **Workaround:** release or cancel held requests yourself. For a run you expect to be large, pre-declare it with `[TIP: allow=once max=$N]`. Thresholds, the `402` response shape and audit queries are in the [Spend Guard guide](spend-guard.md).
+- **Workaround:** release or cancel held requests yourself. For a run you expect to be large, pre-declare it with `[TPK: allow=once max=$N]`. Thresholds, the `402` response shape and audit queries are in the [TokenPakGuard guide](spend-guard.md).
 - **Retirement condition:** Pro automation for held requests ships and is documented as available.
 
 ## Some CLI messages still print the legacy path string
@@ -44,8 +44,8 @@ An honest list of what isn't yet at production quality in the open-source releas
 TokenPak earns trust by being honest about non-fit. It is **not** the right choice today when:
 
 - **There is nothing to measure or reuse** — a pure byte-pass path (no repeated context to pack, no eligible savings) won't show savings; TokenPak reports "unknown" rather than a fabricated percentage.
-- **You need a spend limit across all of your provider usage** — Spend Guard blocks only requests sent through the local TokenPak proxy. It does not replace the limits you set in your provider account.
-- **You want TokenPak to act on a spend limit for you** — the open-source Spend Guard blocks the request and waits for your decision. Pro reroute recommendations are planned, not shipped.
+- **You need a spend limit across all of your provider usage** — TokenPakGuard blocks only requests sent through the local TokenPak proxy. It does not replace the limits you set in your provider account.
+- **You want TokenPak to act on a spend limit for you** — the open-source TokenPakGuard blocks the request and waits for your decision. Pro reroute recommendations are planned, not shipped.
 - **You need at-rest encryption of local stores** — the open-source build does not encrypt local cache or telemetry at rest, and plugins run in-process (it is not a sandbox).
 - **You want a managed cloud service** — TokenPak runs locally on your machine, loopback-only; there is no hosted offering in this release.
 

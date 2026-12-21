@@ -1,14 +1,14 @@
 ---
 title: Media estimates and context approvals
 rung: 2
-audience: Developers using Spend Guard in coding agent sessions
+audience: Developers using TokenPakGuard in coding agent sessions
 updated: 2026-12-19
 status: current
 ---
 
 # Media estimates and context approvals
 
-For developers using long coding agent sessions, Spend Guard estimates images
+For developers using long coding agent sessions, TokenPakGuard estimates images
 from their pixel dimensions and uses the previous
 completed request's provider usage as an input floor. This reduces false blocks
 from large image encodings while keeping the context hard stop in place.
@@ -111,9 +111,9 @@ An allowance stands for input whose size the guard cannot see. It is never
 larger than the model's context window, or 1,000,000 tokens when the window is
 unknown. The session cap and rolling caps count it. A request that reaches the
 context hard stop, the token hard stop or `hard_block_cost_usd` only with its
-allowance is held for approval instead of refused. `yes` and `[TIP: allow=once]`
+allowance is held for approval instead of refused. `yes` and `[TPK: allow=once]`
 release it; a persistent grant does not lift a dollar limit. A client that sends
-no session ID cannot answer a hold, so it needs `[TIP: allow=once]` in the
+no session ID cannot answer a hold, so it needs `[TPK: allow=once]` in the
 request itself. Google's own clients send none. Give them the header
 `X-TokenPak-Session` with an ID for each conversation.
 
@@ -225,7 +225,7 @@ merges your message into the held question, the start of your message counts.
 
 - `yes` approves one unexpired held request. The proxy replays its original
   bytes. It does not create a grant for subsequent requests.
-- `[TIP: allow=once]` also replays one unexpired held request. If a different
+- `[TPK: allow=once]` also replays one unexpired held request. If a different
   approval scope cannot release a soft band, the original hold remains;
   another hold is not added.
 - A turn containing only tool results, `<task-notification>` or
@@ -236,14 +236,14 @@ merges your message into the held question, the start of your message counts.
   the model's window. Expired request bytes are never replayed. Larger growth
   creates a new hold explaining that the earlier hold expired. Retrying the
   rejected late reply cannot approve that replacement hold.
-- `[TIP: allow=15m]` grants context-percent approval for 15 minutes, once for its message.
-  `[TIP: allow=session]` grants it for the explicit session ID. These grants
+- `[TPK: allow=15m]` grants context-percent approval for 15 minutes, once for its message.
+  `[TPK: allow=session]` grants it for the explicit session ID. These grants
   persist in the existing guard database and are scoped to session, model,
   deployment and agent. They bypass only the context-percent soft block; hard stops,
   other token bands, dollar limits, session limits and rolling caps still apply.
 - Optional `max=Nk_tokens` or `max=$X` limits constrain a persistent grant. The
   dollar allowance is reduced by estimated cost when the grant is used.
-  `[TIP: cancel]` or a negative response to a hold revokes the scoped grant.
+  `[TPK: cancel]` or a negative response to a hold revokes the scoped grant.
 
 Session grants require a distinct session ID for each new conversation. A
 grant survives a proxy restart and ends when revoked or its limit is exhausted;
@@ -251,6 +251,6 @@ the proxy cannot infer when a client has closed a conversation.
 
 Holds belong to their session, model, deployment and agent scope. A hold in another
 scope does not block the current request. After expiry, new text supersedes
-the hold and receives a fresh evaluation; `no` or `[TIP: cancel]` clears it.
+the hold and receives a fresh evaluation; `no` or `[TPK: cancel]` clears it.
 Late approvals still obey the growth boundary and all current caps. Background
 turns in the same scope continue to re-show the held response.

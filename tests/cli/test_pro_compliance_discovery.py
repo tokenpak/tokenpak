@@ -37,7 +37,7 @@ def test_docs_index_has_trust_and_editions_section():
     text = _read("docs/README.md")
 
     assert "## Trust & Editions" in text
-    assert "MultiPak / Pro boundary" in text
+    assert "PakRecall / Pro boundary" in text
     assert "guides/enterprise/security-architecture.md" in text
     assert "guides/enterprise/compliance-mapping.md" in text
     assert "KNOWN_LIMITATIONS.md" in text

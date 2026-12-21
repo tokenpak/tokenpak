@@ -3,7 +3,7 @@
 TokenPak is a proxy on your own computer, between your client and the provider. This page names its controls and its limits.
 
 ```
-Client → [Is this client allowed?] → [Spend Guard] → [Secret scan] → Provider
+Client → [Is this client allowed?] → [TokenPakGuard] → [Secret scan] → Provider
                                           ↓
                               Records on your computer
 ```
@@ -27,7 +27,7 @@ Client → [Is this client allowed?] → [Spend Guard] → [Secret scan] → Pro
 ## Content of requests
 
 - The secret scan looks for keys, tokens, US social security numbers and some forms of US phone numbers. By default it only writes a warning to the log. `TOKENPAK_DLP_MODE=redact` replaces them before the request goes out, and `block` refuses the request. The mode `redact` also replaces e-mail addresses; in the other modes this needs `TOKENPAK_DLP_PII_EMAIL=1`. The scan does not find everything, and it does not look into connections that a client opens with `CONNECT`.
-- Spend Guard runs before the secret scan. So a request that Spend Guard holds is stored with its secrets, also in the mode `redact`.
+- TokenPakGuard runs before the secret scan. So a request that TokenPakGuard holds is stored with its secrets, also in the mode `redact`.
 - TokenPak stores the text of some requests: held ones, failed ones, and parts of the sessions that you start with `tokenpak`. [The compliance page](compliance-mapping.md) has the list.
 
 ## Records

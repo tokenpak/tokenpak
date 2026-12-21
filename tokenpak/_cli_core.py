@@ -10128,7 +10128,7 @@ def _run_compression_demo() -> None:
 
     emit()
     emit("┌" + "─" * (W - 2) + "┐")
-    _row("TokenPak — TIP Control Plane (Offline Fixture Demo)", "")
+    _row("TokenPak — TPK Control Plane (Offline Fixture Demo)", "")
     emit("├" + "─" * (W - 2) + "┤")
     _row("Data source", "built-in sample fixture")
     _row("Receipt status", "not a savings receipt")
@@ -10140,7 +10140,7 @@ def _run_compression_demo() -> None:
         "  Handoff Pak", f"~{rr_dec.effective_handoff_tokens:,} tok (sheds {rr_dec.tokens_shed:,})"
     )
     emit("├" + "─" * (W - 2) + "┤")
-    _row("Spend Guard", "HTTP 402 pre-send pause + [TIP: allow=once]")
+    _row("TokenPakGuard", "HTTP 402 pre-send pause + [TPK: allow=once]")
     _row("Cache Audit", "tracks hit rate & tools/system busts")
     emit("├" + "─" * (W - 2) + "┤")
     _row("Optional compaction", f"{raw:,} -> {after:,} tokens")
