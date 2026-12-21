@@ -148,6 +148,12 @@ _EXCLUDED_PREFIXES: tuple[str, ...] = (
 # deprecated-shim rule (all other naming rules still apply to these files).
 _COMPAT_SHIM_RULE_ALLOWLIST: Mapping[str, tuple[str, ...]] = {
     "spend_guard": ("tokenpak/proxy/spend_guard/",),
+    "tip_protocol": (
+        "tokenpak/tip/",
+        "tokenpak/cli/commands/tip.py",
+        "tokenpak/proxy/tokenpak_guard/tip_header.py",
+        "tokenpak/proxy/spend_guard/",
+    ),
 }
 _TEXT_SUFFIXES: frozenset[str] = frozenset(
     {

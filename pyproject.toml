@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 name = "tokenpak"
 dynamic = ["version"]
 # version sourced from tokenpak/__init__.py via [tool.setuptools.dynamic]
-description = "Local TIP control plane for coding agents: pre-send Spend Guard, automatic Session Reroute, prompt-cache forensics, calibrated forecasting, and portable Knowledge Paks."
+description = "Local TokenPak Protocol (TPK) control plane for coding agents: pre-send TokenPakGuard, automatic Session Reroute, prompt-cache forensics, calibrated forecasting, and Knowledge Paks."
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [
@@ -262,6 +262,7 @@ tokenpak = [
     "core/registry/*.json",
     "models/data/*.json",
     "telemetry/data/*.json",
+    "protocol/schemas/*.json",
     "tip/schemas/*.json",
     "context/schemas/*.json",
     "context/codebooks/*.json",
