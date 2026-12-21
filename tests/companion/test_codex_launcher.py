@@ -27,8 +27,9 @@ from pathlib import Path
 import pytest
 
 from tokenpak import _cli_core
-from tokenpak.companion.codex import launcher
+from tokenpak.companion.codex import launcher, mcp_config
 from tokenpak.companion.codex import session_home as sh
+from tokenpak.companion.codex.mcp_config import SERVER_NAME
 
 # ── main() session selection, provisioning, and supervision ───────────
 
@@ -731,6 +732,88 @@ def test_launcher_live_child_transfer_temp_is_preserved_during_concurrent_retent
     assert launch_results and launch_results[0][0] == 0
 
 
+def _mcp_settings(argv):
+    """The settings for the companion MCP server, and the other arguments."""
+    table = f"mcp_servers.{SERVER_NAME}.env."
+    settings, rest = {}, []
+    words = iter(argv)
+    for word in words:
+        value = next(words) if word == "-c" else ""
+        if value.startswith(table):
+            key, _, text = value.partition("=")
+            settings[key.removeprefix(table)] = json.loads(text)
+        else:
+            rest += [word, value] if word == "-c" else [word]
+    return settings, rest
+
+
+def _launch(monkeypatch, args):
+    captured = {}
+
+    def _fake_run(argv, env, *, on_start=None):
+        captured.update(argv=list(argv), env=dict(env))
+        on_start(os.getpid())
+        return 0, launcher.empty_usage()
+
+    monkeypatch.setattr(launcher, "_run_codex_process", _fake_run)
+    assert launcher.main(args) == 0
+    return captured["argv"], captured["env"]
+
+
+@pytest.mark.parametrize("healthy", [True, False])
+def test_every_launch_gives_the_server_the_settings_of_today(monkeypatch, tmp_path, healthy):
+    """Also in a home where an older budget is stored for the server."""
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda: healthy)
+    monkeypatch.setenv("TOKENPAK_FOOTER_PRESET", "minimal")
+    monkeypatch.setenv("TOKENPAK_PROXY_URL", "http://127.0.0.1:8123/")
+    monkeypatch.setenv("TOKENPAK_FORECAST_ROUTING", "direct")  # Of an outer session.
+    argv, env = _launch(monkeypatch, ["--foo"])
+    settings, rest = _mcp_settings(argv)
+    assert settings == {
+        "TOKENPAK_COMPANION_SESSION_DIR": env["TOKENPAK_COMPANION_SESSION_DIR"],
+        "TOKENPAK_COMPANION_JOURNAL_DIR": "",
+        "TOKENPAK_COMPANION_PROFILE": "balanced",
+        "TOKENPAK_COMPANION_BUDGET": "0",
+        "TOKENPAK_PROXY_URL": "http://127.0.0.1:8123",
+        "TOKENPAK_HOME": str(tmp_path / "tokenpak-home"),
+        "TOKENPAK_FOOTER_PRESET": "minimal",
+        "TOKENPAK_FORECAST_ROUTING": "proxy" if healthy else "unknown",
+    }
+    assert rest[-1] == "--foo"
+
+
+@pytest.mark.parametrize("journal", ["", "own"])
+def test_the_budget_and_the_profile_of_the_user_reach_the_server(monkeypatch, tmp_path, journal):
+    config = launcher.CompanionConfig.from_env
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(launcher.CompanionConfig, "from_env", config)
+    monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "5")
+    monkeypatch.setenv("TOKENPAK_COMPANION_PROFILE", "lean")
+    chosen = str(tmp_path / journal) if journal else ""
+    monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", chosen)
+    settings, _ = _mcp_settings(_launch(monkeypatch, ["--foo"])[0])
+    assert settings["TOKENPAK_COMPANION_BUDGET"] == "5.0"
+    assert settings["TOKENPAK_COMPANION_PROFILE"] == "lean"
+    assert settings["TOKENPAK_COMPANION_JOURNAL_DIR"] == chosen
+
+
+def test_a_setting_of_the_user_stays(monkeypatch, tmp_path):
+    _stub_setup(monkeypatch, tmp_path)
+    mine = f'mcp_servers.{SERVER_NAME}.env.TOKENPAK_COMPANION_BUDGET="9"'
+    argv, _ = _launch(monkeypatch, ["-c", mine, "--foo"])
+    assert argv[-3:] == ["-c", mine, "--foo"]
+    assert sum("TOKENPAK_COMPANION_BUDGET" in word for word in argv) == 1
+
+
+def test_codex_starts_without_the_server(monkeypatch, tmp_path):
+    """Codex refuses a server that has settings but no command."""
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(mcp_config, "_register", lambda env_vars=None, codex_home=None: False)
+    argv, _ = _launch(monkeypatch, ["--foo"])
+    assert argv == ["codex", "--foo"]
+
+
 def test_main_applies_launcher_default_before_launch(monkeypatch, tmp_path, capsys):
     _stub_setup(monkeypatch, tmp_path)
     monkeypatch.setattr(
@@ -749,15 +832,12 @@ def test_main_applies_launcher_default_before_launch(monkeypatch, tmp_path, caps
 
     monkeypatch.setattr(launcher, "_run_codex_process", _fake_run)
     assert launcher.main(["--foo"]) == 0
-    assert captured["argv"] == [
-        "codex",
-        "--sandbox",
-        "danger-full-access",
-        "-c",
-        "mcp_servers.tokenpak-companion.env.TOKENPAK_COMPANION_SESSION_DIR="
-        + json.dumps(captured["env"]["TOKENPAK_COMPANION_SESSION_DIR"]),
-        "--foo",
-    ]
+    settings, rest = _mcp_settings(captured["argv"])
+    assert (
+        settings["TOKENPAK_COMPANION_SESSION_DIR"]
+        == (captured["env"]["TOKENPAK_COMPANION_SESSION_DIR"])
+    )
+    assert rest == ["codex", "--sandbox", "danger-full-access", "--foo"]
     stderr = capsys.readouterr().err
     assert "codex launcher mode sandbox-bypass active" in stderr
     assert "--sandbox danger-full-access" in stderr
@@ -884,16 +964,12 @@ def test_main_receipt_mode_runs_child_and_writes_no_body_receipt(monkeypatch, tm
     )
 
     assert rc == 0
-    assert captured["argv"] == [
-        "codex",
-        "-c",
-        "mcp_servers.tokenpak-companion.env.TOKENPAK_COMPANION_SESSION_DIR="
-        + json.dumps(captured["env"]["TOKENPAK_COMPANION_SESSION_DIR"]),
-        "exec",
-        "-m",
-        "gpt-5.5",
-        prompt_body,
-    ]
+    settings, rest = _mcp_settings(captured["argv"])
+    assert (
+        settings["TOKENPAK_COMPANION_SESSION_DIR"]
+        == (captured["env"]["TOKENPAK_COMPANION_SESSION_DIR"])
+    )
+    assert rest == ["codex", "exec", "-m", "gpt-5.5", prompt_body]
     assert captured["env"]["TOKENPAK_CODEX_RUN_ID"] == "run_receipt_test"
     assert captured["env"]["TOKENPAK_CODEX_RECEIPT_OUT"] == str(receipt_path)
 
@@ -905,8 +981,7 @@ def test_main_receipt_mode_runs_child_and_writes_no_body_receipt(monkeypatch, tm
     assert receipt["command"]["model"] == "gpt-5.5"
     assert receipt["command"]["argv_redacted"] == [
         "codex",
-        "-c",
-        "<redacted-value>",
+        *["-c", "<redacted-value>"] * len(settings),
         "exec",
         "-m",
         "gpt-5.5",
