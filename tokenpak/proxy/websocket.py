@@ -28,7 +28,12 @@ from tokenpak.proxy.config import (
 )
 from tokenpak.proxy.headers import filter_anthropic_headers
 from tokenpak.proxy.passthrough import _classify_route
+from tokenpak.proxy.proxy_auth import _is_proxy_credential
 from tokenpak.proxy.route_policy import is_byte_exact_request
+from tokenpak.proxy.url_credentials import (
+    credential_vendor_mismatch,
+    has_duplicate_auth_headers,
+)
 
 # ---------------------------------------------------------------------------
 # Active connection tracking
@@ -36,6 +41,36 @@ from tokenpak.proxy.route_policy import is_byte_exact_request
 
 _ws_active_connections: int = 0
 _ws_active_connections_lock = threading.Lock()
+
+
+def _strip_ws_handshake_and_proxy_headers(
+    raw_items: list[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Strip WebSocket handshake, Connection-nominated, and local proxy auth headers."""
+    nominated: set[str] = set()
+    drop_all_auth = False
+    for name, value in raw_items:
+        lower = name.lower()
+        if lower == "connection":
+            for token in value.split(","):
+                tok = token.strip().lower()
+                if tok:
+                    nominated.add(tok)
+        elif lower == "authorization" and _is_proxy_credential(value):
+            drop_all_auth = True
+    cleaned: list[tuple[str, str]] = []
+    for name, value in raw_items:
+        lower = name.lower()
+        if (
+            lower.startswith("sec-websocket-")
+            or lower in ("origin", "upgrade", "connection")
+            or lower in nominated
+        ):
+            continue
+        if lower == "authorization" and drop_all_auth:
+            continue
+        cleaned.append((name, value))
+    return cleaned
 
 
 # ---------------------------------------------------------------------------
@@ -92,12 +127,37 @@ async def _ws_handler(websocket: Any, compact_request_body: CompactRequest) -> N
         upstream_host = parsed_up.netloc or "api.anthropic.com"
         upstream_path = "/v1/messages"
 
-        ws_headers: Dict[str, str] = {}
+        raw_ws_items: list[tuple[str, str]] = []
         try:
-            for hname, hval in websocket.request.headers.items():
-                ws_headers[str(hname)] = str(hval)
+            hdrs = websocket.request.headers
+            pair_iter = hdrs.raw_items() if hasattr(hdrs, "raw_items") else hdrs.items()
+            for hname, hval in pair_iter:
+                raw_ws_items.append((str(hname), str(hval)))
         except Exception:
             pass
+
+        dup_auth = has_duplicate_auth_headers(raw_ws_items)
+        if dup_auth:
+            await websocket.close(1008, f"Duplicate authentication header: {dup_auth}")
+            return
+
+        cleaned_ws_items = _strip_ws_handshake_and_proxy_headers(raw_ws_items)
+        ws_headers: Dict[str, str] = {}
+        for hname, hval in cleaned_ws_items:
+            if hname.lower() == "anthropic-beta" and any(
+                k.lower() == "anthropic-beta" for k in ws_headers
+            ):
+                existing_key = next(k for k in ws_headers if k.lower() == "anthropic-beta")
+                ws_headers[existing_key] = f"{ws_headers[existing_key]},{hval}"
+            else:
+                ws_headers[hname] = hval
+
+        vendor_mismatch = credential_vendor_mismatch(
+            ws_headers, "anthropic", target_url=upstream_base + upstream_path
+        )
+        if vendor_mismatch:
+            await websocket.close(1008, vendor_mismatch[:120])
+            return
 
         ws_route = _classify_route(upstream_path, ws_headers)
         ws_comp_mode = os.environ.get("TOKENPAK_COMPILATION_MODE", COMPILATION_MODE)
@@ -107,6 +167,43 @@ async def _ws_handler(websocket: Any, compact_request_body: CompactRequest) -> N
             target_url=upstream_base + upstream_path,
             compilation_mode=ws_comp_mode,
         )
+
+        # Outbound DLP enforcement (mirrors HTTP proxy fail-closed policy).
+        if os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0" and raw_bytes:
+            dlp_configured_mode = os.environ.get("TOKENPAK_DLP_MODE", "warn").strip().lower()
+            dlp = None
+            try:
+                import logging as _dlp_log
+
+                from tokenpak.security.dlp import DLPScanner, _warn_findings
+
+                dlp = DLPScanner()
+                dlp_text = raw_bytes.decode("utf-8", errors="replace")
+                if dlp.mode == "warn":
+                    _warn_findings(
+                        _dlp_log.getLogger(__name__),
+                        dlp.scan_request_text(dlp_text),
+                    )
+                elif dlp.mode == "block" or (dlp.mode == "redact" and ws_byte_exact):
+                    dlp_findings = dlp.scan_request_text(dlp_text)
+                    if dlp_findings:
+                        _warn_findings(
+                            _dlp_log.getLogger(__name__),
+                            dlp_findings,
+                            action="detected on websocket route; request blocked",
+                        )
+                        await websocket.close(1008, "Blocked by DLP policy")
+                        return
+                elif dlp.mode == "redact":
+                    redacted = dlp._redact_request_text(dlp_text)
+                    if redacted != dlp_text:
+                        raw_bytes = redacted.encode("utf-8")
+                        req_data = json.loads(raw_bytes)
+            except Exception:
+                active_mode = dlp.mode if dlp is not None else dlp_configured_mode
+                if active_mode in ("redact", "block"):
+                    await websocket.close(1008, "DLP scanner error (fail-closed)")
+                    return
 
         if ws_byte_exact:
             # Byte-exact route (Claude Code, Anthropic OAuth, transparent mode):
@@ -129,7 +226,7 @@ async def _ws_handler(websocket: Any, compact_request_body: CompactRequest) -> N
         loop = asyncio.get_event_loop()
 
         # Forward headers: preserve anthropic-* / x-claude-code-* prefixes and auth,
-        # stripping hop-by-hop and TokenPak-internal headers.
+        # stripping hop-by-hop, proxy-auth, WebSocket upgrade, and TokenPak-internal headers.
         client_has_auth = any(k.lower() in ("x-api-key", "authorization") for k in ws_headers)
         filtered = filter_anthropic_headers(
             ws_headers,

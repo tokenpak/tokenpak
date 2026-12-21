@@ -430,7 +430,7 @@ class ProviderRouter:
             provider = self._custom_provider_for_request(
                 path, headers
             ) or self._detect_provider_from_host(parsed.netloc)
-            mismatch = credential_vendor_mismatch(headers, provider)
+            mismatch = credential_vendor_mismatch(headers, provider, target_url=path)
             if mismatch:
                 raise ValueError(mismatch)
             model = self._request_model(path, body)
@@ -452,10 +452,19 @@ class ProviderRouter:
         provider = self._custom_provider_for_request(path, headers) or self._detect_provider(
             path, headers, body
         )
-        mismatch = credential_vendor_mismatch(headers, provider)
+        mismatch = credential_vendor_mismatch(headers, provider, target_url=path)
         if mismatch:
             raise ValueError(mismatch)
-        base_url = self.provider_urls.get(provider, self.provider_urls["anthropic"])
+        route_path = path.split("?", 1)[0]
+        if provider == "openai":
+            if "/v1/responses" in route_path and "openai-responses" in self.provider_urls:
+                base_url = self.provider_urls["openai-responses"]
+            elif "/chat/completions" in route_path and "openai-chat" in self.provider_urls:
+                base_url = self.provider_urls["openai-chat"]
+            else:
+                base_url = self.provider_urls["openai"]
+        else:
+            base_url = self.provider_urls.get(provider, self.provider_urls["anthropic"])
         model = self._request_model(path, body)
         from .oauth import analyze_request as _analyze_oauth
 

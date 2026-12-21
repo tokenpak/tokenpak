@@ -36,6 +36,7 @@ _OWN_ATTRS = frozenset(
         "_target_module",
         "_target",
         "_sync_dict",
+        "_live_dict",
     }
 )
 
@@ -44,26 +45,127 @@ _OBJ_SETATTR = object.__setattr__
 _OBJ_DELATTR = object.__delattr__
 
 
+class _LiveNamespaceDict(dict):
+    """Live dict view bridging ``vars(spend_guard)`` to ``tokenpak_guard.__dict__``.
+
+    Mutations via ``monkeypatch.setitem(vars(spend_guard), ...)`` or
+    ``unittest.mock.patch.dict(spend_guard.__dict__, ...)`` write directly into
+    the canonical module's namespace while keeping shim-specific metadata
+    (``__name__``, ``__path__``, ``__spec__``) isolated on the shim.
+    """
+
+    def __init__(self, own: dict, target_getter) -> None:
+        super().__init__()
+        self._own = own
+        self._target_getter = target_getter
+        self._refresh()
+
+    def _target_dict(self) -> dict:
+        return _OBJ_GETATTR(self._target_getter(), "__dict__")
+
+    def _refresh(self) -> None:
+        target_dict = self._target_dict()
+        super().clear()
+        for key, value in target_dict.items():
+            if key not in _OWN_ATTRS:
+                super().__setitem__(key, value)
+        for key, value in self._own.items():
+            if key in _OWN_ATTRS:
+                super().__setitem__(key, value)
+
+    def __getitem__(self, key):
+        if key in _OWN_ATTRS:
+            return self._own[key]
+        return self._target_dict()[key]
+
+    def get(self, key, default=None):
+        if key in _OWN_ATTRS:
+            return self._own.get(key, default)
+        return self._target_dict().get(key, default)
+
+    def __contains__(self, key) -> bool:
+        if key in _OWN_ATTRS:
+            return key in self._own
+        return key in self._target_dict()
+
+    def __setitem__(self, key, value) -> None:
+        if key in _OWN_ATTRS:
+            self._own[key] = value
+        else:
+            self._target_dict()[key] = value
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key) -> None:
+        if key in _OWN_ATTRS:
+            del self._own[key]
+        else:
+            del self._target_dict()[key]
+        super().pop(key, None)
+
+    def pop(self, key, *args):
+        if key in _OWN_ATTRS:
+            result = self._own.pop(key, *args)
+        else:
+            result = self._target_dict().pop(key, *args)
+        super().pop(key, None)
+        return result
+
+    def setdefault(self, key, default=None):
+        if key in self:
+            return self[key]
+        self[key] = default
+        return default
+
+    def update(self, *args, **kwargs) -> None:
+        for key, value in dict(*args, **kwargs).items():
+            self[key] = value
+
+    def clear(self) -> None:
+        target_dict = self._target_dict()
+        for key in list(target_dict.keys()):
+            if key not in _OWN_ATTRS:
+                target_dict.pop(key, None)
+        self._refresh()
+
+    def keys(self):
+        self._refresh()
+        return super().keys()
+
+    def values(self):
+        self._refresh()
+        return super().values()
+
+    def items(self):
+        self._refresh()
+        return super().items()
+
+    def __iter__(self):
+        self._refresh()
+        return super().__iter__()
+
+    def __len__(self) -> int:
+        self._refresh()
+        return super().__len__()
+
+
 class _SpendGuardProxyModule(_types.ModuleType):
     """Module proxy forwarding attribute access to ``tokenpak.proxy.tokenpak_guard``."""
 
     def _target(self) -> _types.ModuleType:
         return _importlib.import_module("tokenpak.proxy.tokenpak_guard")
 
-    def _sync_dict(self) -> dict:
+    def _live_dict(self) -> dict:
         own = _OBJ_GETATTR(self, "__dict__")
-        target_dict = _OBJ_GETATTR(self._target(), "__dict__")
-        for key in list(own.keys()):
-            if key not in _OWN_ATTRS and key not in target_dict:
-                own.pop(key, None)
-        for key, value in target_dict.items():
-            if key not in _OWN_ATTRS:
-                own[key] = value
-        return own
+        cached = own.get("_live_dict_view")
+        if cached is None:
+            cached = _LiveNamespaceDict(own, lambda: _OBJ_GETATTR(self, "_target")())
+            own["_live_dict_view"] = cached
+        cached._refresh()
+        return cached
 
     def __getattribute__(self, name: str):
         if name == "__dict__":
-            return _OBJ_GETATTR(self, "_sync_dict")()
+            return _OBJ_GETATTR(self, "_live_dict")()
         if name in _OWN_ATTRS:
             return _OBJ_GETATTR(self, name)
         return getattr(_OBJ_GETATTR(self, "_target")(), name)
@@ -73,7 +175,6 @@ class _SpendGuardProxyModule(_types.ModuleType):
             _OBJ_SETATTR(self, name, value)
             return
         setattr(_OBJ_GETATTR(self, "_target")(), name, value)
-        _OBJ_GETATTR(self, "__dict__")[name] = value
 
     def __delattr__(self, name: str) -> None:
         if name in _OWN_ATTRS:
@@ -82,10 +183,9 @@ class _SpendGuardProxyModule(_types.ModuleType):
         target = _OBJ_GETATTR(self, "_target")()
         if hasattr(target, name):
             delattr(target, name)
-        _OBJ_GETATTR(self, "__dict__").pop(name, None)
 
     def __dir__(self) -> list[str]:
-        return sorted(set(_OBJ_GETATTR(self, "_sync_dict")().keys()) | set(dir(self._target())))
+        return sorted(set(_OBJ_GETATTR(self, "_live_dict")().keys()) | set(dir(self._target())))
 
 
 _current = _sys.modules[__name__]

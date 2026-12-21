@@ -3,13 +3,16 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 
-from .policy import _coerce_bool
+from .policy import _coerce_bool_strict, merged_guard_config_section, resolve_guard_env
 
-_BASIS_ENV = "TOKENPAK_SPEND_GUARD_ACCOUNTING_BASIS"
-_SWITCHES = ("TOKENPAK_SPEND_GUARD_ENABLED", "TOKENPAK_SPEND_GUARD_RESERVATIONS_ENABLED")
+_BASIS_CANONICAL_ENV = "TOKENPAK_GUARD_ACCOUNTING_BASIS"
+_BASIS_LEGACY_ENV = "TOKENPAK_SPEND_GUARD_ACCOUNTING_BASIS"
+_SWITCH_PAIRS: tuple[tuple[str, str], ...] = (
+    ("TOKENPAK_GUARD_ENABLED", "TOKENPAK_SPEND_GUARD_ENABLED"),
+    ("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "TOKENPAK_SPEND_GUARD_RESERVATIONS_ENABLED"),
+)
 
 
 def _basis(value):
@@ -19,7 +22,11 @@ def _basis(value):
 
 
 def explicitly_disabled() -> bool:
-    return any(name in os.environ and not _coerce_bool(os.environ[name]) for name in _SWITCHES)
+    for canonical, legacy in _SWITCH_PAIRS:
+        raw_val, matched_key = resolve_guard_env(canonical, legacy)
+        if matched_key is not None and not _coerce_bool_strict(raw_val, name=matched_key):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -32,7 +39,8 @@ class ServingBasis:
 
 def check_environment(intent: ServingBasis | None = None) -> None:
     """No config I/O: disabled switches cannot erase a captured token basis."""
-    explicit = _basis(os.environ[_BASIS_ENV]) if _BASIS_ENV in os.environ else None
+    raw_basis, matched_basis = resolve_guard_env(_BASIS_CANONICAL_ENV, _BASIS_LEGACY_ENV)
+    explicit = _basis(raw_basis) if matched_basis is not None else None
     if intent is not None and explicit is not None and explicit != intent.accounting_basis:
         raise ValueError("accounting basis changed; start a new serving generation")
     selected = intent.accounting_basis if intent is not None else explicit
@@ -57,7 +65,8 @@ def capture_serving_basis() -> ServingBasis:
 
     from .policy import load_config
 
-    explicit = _basis(os.environ[_BASIS_ENV]) if _BASIS_ENV in os.environ else None
+    raw_basis, matched_basis = resolve_guard_env(_BASIS_CANONICAL_ENV, _BASIS_LEGACY_ENV)
+    explicit = _basis(raw_basis) if matched_basis is not None else None
     if explicit is not None:
         check_environment(ServingBasis(explicit))
     yaml_error = getattr(getattr(config_loader, "_yaml", None), "YAMLError", ValueError)
@@ -67,14 +76,7 @@ def capture_serving_basis() -> ServingBasis:
         if explicit == "provider_tokens":
             raise
         raw = {}
-    legacy = raw.get("spend_guard") or {}
-    canonical = raw.get("tip_spend_guard") or {}
-    # Invalid legacy section shapes are not a basis declaration. Preserve
-    # existing legacy startup behavior; enabled requests still validate policy.
-    sections = {
-        **(legacy if isinstance(legacy, dict) else {}),
-        **(canonical if isinstance(canonical, dict) else {}),
-    }
+    sections = merged_guard_config_section(raw)
     selected = _basis(
         explicit if explicit is not None else sections.get("accounting_basis", "priced_usage")
     )

@@ -425,12 +425,61 @@ def _set_rolling_cap(
         cfg.explicit_fleet_caps = tuple(sorted({*cfg.explicit_fleet_caps, attr}))
 
 
+_TRUE_BOOL_STRINGS = frozenset({"1", "true", "yes", "on"})
+_FALSE_BOOL_STRINGS = frozenset({"0", "false", "no", "off"})
+
+
 def _coerce_bool(v: object) -> bool:
     if isinstance(v, bool):
         return v
     if v is None:
         return False
-    return str(v).strip().lower() in ("1", "true", "yes", "on")
+    return str(v).strip().lower() in _TRUE_BOOL_STRINGS
+
+
+def _coerce_bool_strict(v: object, *, name: str = "boolean setting") -> bool:
+    """Coerce explicit boolean spellings only; fail closed on typos like ``'treu'``."""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, int) and v in (0, 1):
+        return bool(v)
+    if isinstance(v, str):
+        norm = v.strip().lower()
+        if norm in _TRUE_BOOL_STRINGS:
+            return True
+        if norm in _FALSE_BOOL_STRINGS:
+            return False
+    raise ValueError(
+        f"Invalid boolean value for {name}: {v!r} (expected true/false, yes/no, on/off, or 1/0)"
+    )
+
+
+def resolve_guard_env(
+    canonical_name: str,
+    legacy_name: str,
+    env: Optional[dict[str, str]] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Resolve canonical ``TOKENPAK_GUARD_*`` over legacy ``TOKENPAK_SPEND_GUARD_*``.
+
+    Returns ``(value, matched_env_name)`` or ``(None, None)`` when unset.
+    """
+    import os
+
+    source = os.environ if env is None else env
+    if canonical_name in source:
+        return source[canonical_name], canonical_name
+    if legacy_name in source:
+        return source[legacy_name], legacy_name
+    return None, None
+
+
+def merged_guard_config_section(raw_config: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """Merge normalized ``spend_guard`` < ``tip_spend_guard`` < ``tokenpak_guard`` dicts."""
+    if not isinstance(raw_config, dict):
+        return {}
+    from tokenpak.core.config_loader import guard_settings
+
+    return dict(guard_settings(raw_config))
 
 
 def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardConfig:
@@ -497,16 +546,24 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
     _reject_unknown_keys(sg_tip_alias, "tip_spend_guard")
     _reject_unknown_keys(sg_canonical, "tokenpak_guard")
 
-    sg = {**sg_legacy, **sg_tip_alias, **sg_canonical}  # canonical wins
+    sg = merged_guard_config_section(
+        {
+            "spend_guard": sg_legacy,
+            "tip_spend_guard": sg_tip_alias,
+            "tokenpak_guard": sg_canonical,
+        }
+    )  # canonical wins across both flat and nested spellings
 
     # Track which legacy dollar fields the operator explicitly set so we can
     # emit a single DeprecationWarning aggregating them at the end.
     legacy_dollar_set_via: dict[str, str] = {}
 
     if "enabled" in sg:
-        cfg.enabled = _coerce_bool(sg["enabled"])
+        cfg.enabled = _coerce_bool_strict(sg["enabled"], name="tokenpak_guard.enabled")
     if "reservations_enabled" in sg:
-        cfg.reservations_enabled = _coerce_bool(sg["reservations_enabled"])
+        cfg.reservations_enabled = _coerce_bool_strict(
+            sg["reservations_enabled"], name="tokenpak_guard.reservations_enabled"
+        )
     if "accounting_basis" in sg:
         cfg.accounting_basis = sg["accounting_basis"]
     if "reservation_ttl_seconds" in sg:
@@ -541,7 +598,10 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
                 f"integer in [0, 100]; got {sg['hard_stop_context_window_percent']!r}"
             )
     if "dollar_cap_enabled_by_default" in sg:
-        cfg.dollar_cap_enabled_by_default = _coerce_bool(sg["dollar_cap_enabled_by_default"])
+        cfg.dollar_cap_enabled_by_default = _coerce_bool_strict(
+            sg["dollar_cap_enabled_by_default"],
+            name="tokenpak_guard.dollar_cap_enabled_by_default",
+        )
     if "default_dollar_cap" in sg:
         legacy_dollar_set_via["default_dollar_cap"] = "config"
         v = sg["default_dollar_cap"]
@@ -581,47 +641,15 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
 
     # Rolling caps — bool + float fields
     if "rolling_caps_enabled" in sg:
-        cfg.rolling_caps_enabled = _coerce_bool(sg["rolling_caps_enabled"])
+        cfg.rolling_caps_enabled = _coerce_bool_strict(
+            sg["rolling_caps_enabled"], name="tokenpak_guard.rolling_caps_enabled"
+        )
     for k in (
         "rolling_caps_per_agent_max_cost_usd",
         "rolling_caps_per_fleet_max_cost_usd",
     ):
         if k in sg:
             _set_rolling_cap(cfg, k, sg[k], float)
-
-    # Rolling-cap nested style: also accept `rolling_caps:` subsection
-    rc_block = sg.get("rolling_caps") or {}
-    if isinstance(rc_block, dict):
-        if "enabled" in rc_block:
-            cfg.rolling_caps_enabled = _coerce_bool(rc_block["enabled"])
-        if "window_seconds" in rc_block:
-            try:
-                cfg.rolling_caps_window_seconds = int(rc_block["window_seconds"])
-            except (TypeError, ValueError):
-                pass
-        for sub, mapping in (
-            (
-                "per_agent",
-                {
-                    "max_cost_usd": ("rolling_caps_per_agent_max_cost_usd", float),
-                    "max_tokens_total": ("rolling_caps_per_agent_max_tokens_total", int),
-                    "max_cache_read_tokens": ("rolling_caps_per_agent_max_cache_read_tokens", int),
-                },
-            ),
-            (
-                "per_fleet",
-                {
-                    "max_cost_usd": ("rolling_caps_per_fleet_max_cost_usd", float),
-                    "max_tokens_total": ("rolling_caps_per_fleet_max_tokens_total", int),
-                    "max_cache_read_tokens": ("rolling_caps_per_fleet_max_cache_read_tokens", int),
-                },
-            ),
-        ):
-            sub_block = rc_block.get(sub) or {}
-            if isinstance(sub_block, dict):
-                for yaml_key, (attr, caster) in mapping.items():
-                    if yaml_key in sub_block:
-                        _set_rolling_cap(cfg, attr, sub_block[yaml_key], caster)
 
     # Legacy dollar bands + warn-cost band
     for k in (
@@ -642,46 +670,36 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
         cfg.audit_db_path = str(sg["audit_db_path"])
 
     # Env overrides (highest priority; canonical TOKENPAK_GUARD_* wins over
-    # legacy TOKENPAK_SPEND_GUARD_* on conflict).
+    # legacy TOKENPAK_SPEND_GUARD_* on conflict). Malformed boolean values
+    # raise ValueError instead of silently disabling the guard.
     env = os.environ
-    if "TOKENPAK_SPEND_GUARD_ENABLED" in env:
-        cfg.enabled = _coerce_bool(env["TOKENPAK_SPEND_GUARD_ENABLED"])
-    if "TOKENPAK_GUARD_ENABLED" in env:
-        cfg.enabled = _coerce_bool(env["TOKENPAK_GUARD_ENABLED"])
-    if "TOKENPAK_SPEND_GUARD_DEFAULT_BASIS" in env:
-        cfg.default_basis = env["TOKENPAK_SPEND_GUARD_DEFAULT_BASIS"].strip()
-    if "TOKENPAK_GUARD_DEFAULT_BASIS" in env:
-        cfg.default_basis = env["TOKENPAK_GUARD_DEFAULT_BASIS"].strip()
-    if "TOKENPAK_SPEND_GUARD_CONTEXT_WINDOW_PERCENT" in env:
+    _enabled_val, _enabled_key = resolve_guard_env(
+        "TOKENPAK_GUARD_ENABLED", "TOKENPAK_SPEND_GUARD_ENABLED", env
+    )
+    if _enabled_key is not None:
+        cfg.enabled = _coerce_bool_strict(_enabled_val, name=_enabled_key)
+    _basis_val, _basis_key = resolve_guard_env(
+        "TOKENPAK_GUARD_DEFAULT_BASIS", "TOKENPAK_SPEND_GUARD_DEFAULT_BASIS", env
+    )
+    if _basis_key is not None and _basis_val is not None:
+        cfg.default_basis = _basis_val.strip()
+    if "TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT" in env:
+        try:
+            cfg.default_context_window_percent = int(env["TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT"])
+        except (TypeError, ValueError):
+            raise ValueError(
+                "TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT must be an integer in [0, 100]; "
+                f"got {env['TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT']!r}"
+            )
+    elif "TOKENPAK_SPEND_GUARD_CONTEXT_WINDOW_PERCENT" in env:
         try:
             cfg.default_context_window_percent = int(
                 env["TOKENPAK_SPEND_GUARD_CONTEXT_WINDOW_PERCENT"]
             )
         except (TypeError, ValueError):
             raise ValueError(
-                "TOKENPAK_SPEND_GUARD_CONTEXT_WINDOW_PERCENT must be an "
-                f"integer in [0, 100]; got "
-                f"{env['TOKENPAK_SPEND_GUARD_CONTEXT_WINDOW_PERCENT']!r}"
-            )
-    if "TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT" in env:
-        try:
-            cfg.default_context_window_percent = int(env["TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT"])
-        except (TypeError, ValueError):
-            raise ValueError(
-                "TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT must be an "
-                f"integer in [0, 100]; got "
-                f"{env['TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT']!r}"
-            )
-    if "TOKENPAK_SPEND_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT" in env:
-        try:
-            cfg.hard_stop_context_window_percent = int(
-                env["TOKENPAK_SPEND_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT"]
-            )
-        except (TypeError, ValueError):
-            raise ValueError(
-                "TOKENPAK_SPEND_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT must be "
-                f"an integer in [0, 100]; got "
-                f"{env['TOKENPAK_SPEND_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT']!r}"
+                "TOKENPAK_SPEND_GUARD_CONTEXT_WINDOW_PERCENT must be an integer in [0, 100]; "
+                f"got {env['TOKENPAK_SPEND_GUARD_CONTEXT_WINDOW_PERCENT']!r}"
             )
     if "TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT" in env:
         try:
@@ -690,23 +708,44 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
             )
         except (TypeError, ValueError):
             raise ValueError(
-                "TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT must be "
-                f"an integer in [0, 100]; got "
-                f"{env['TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT']!r}"
+                "TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT must be an integer in [0, 100]; "
+                f"got {env['TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT']!r}"
             )
-    if "TOKENPAK_SPEND_GUARD_DOLLAR_CAP_ENABLED" in env:
-        cfg.dollar_cap_enabled_by_default = _coerce_bool(
-            env["TOKENPAK_SPEND_GUARD_DOLLAR_CAP_ENABLED"]
-        )
-    if "TOKENPAK_GUARD_DOLLAR_CAP_ENABLED" in env:
-        cfg.dollar_cap_enabled_by_default = _coerce_bool(env["TOKENPAK_GUARD_DOLLAR_CAP_ENABLED"])
+    elif "TOKENPAK_SPEND_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT" in env:
+        try:
+            cfg.hard_stop_context_window_percent = int(
+                env["TOKENPAK_SPEND_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT"]
+            )
+        except (TypeError, ValueError):
+            raise ValueError(
+                "TOKENPAK_SPEND_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT must be an integer in [0, 100]; "
+                f"got {env['TOKENPAK_SPEND_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT']!r}"
+            )
+    _dollar_val, _dollar_key = resolve_guard_env(
+        "TOKENPAK_GUARD_DOLLAR_CAP_ENABLED", "TOKENPAK_SPEND_GUARD_DOLLAR_CAP_ENABLED", env
+    )
+    if _dollar_key is not None:
+        cfg.dollar_cap_enabled_by_default = _coerce_bool_strict(_dollar_val, name=_dollar_key)
+    _res_val, _res_key = resolve_guard_env(
+        "TOKENPAK_GUARD_RESERVATIONS_ENABLED",
+        "TOKENPAK_SPEND_GUARD_RESERVATIONS_ENABLED",
+        env,
+    )
+    if _res_key is not None:
+        cfg.reservations_enabled = _coerce_bool_strict(_res_val, name=_res_key)
+    _rc_en_val, _rc_en_key = resolve_guard_env(
+        "TOKENPAK_GUARD_ROLLING_CAPS_ENABLED",
+        "TOKENPAK_SPEND_GUARD_ROLLING_CAPS_ENABLED",
+        env,
+    )
+    if _rc_en_key is not None:
+        cfg.rolling_caps_enabled = _coerce_bool_strict(_rc_en_val, name=_rc_en_key)
     if env.get("TOKENPAK_SPEND_GUARD_AUDIT_DB"):
         cfg.audit_db_path = env["TOKENPAK_SPEND_GUARD_AUDIT_DB"]
     if env.get("TOKENPAK_GUARD_AUDIT_DB"):
         cfg.audit_db_path = env["TOKENPAK_GUARD_AUDIT_DB"]
 
     legacy_env_overrides: tuple[tuple[str, str, Callable[[Any], Any]], ...] = (
-        ("TOKENPAK_SPEND_GUARD_RESERVATIONS_ENABLED", "reservations_enabled", _coerce_bool),
         ("TOKENPAK_SPEND_GUARD_RESERVATION_TTL", "reservation_ttl_seconds", int),
         ("TOKENPAK_SPEND_GUARD_WARN_TOKENS", "warn_tokens", int),
         ("TOKENPAK_SPEND_GUARD_BLOCK_TOKENS", "block_tokens", int),
@@ -718,7 +757,6 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
         ("TOKENPAK_SPEND_GUARD_SESSION_BLOCK_COST_USD", "session_block_cost_usd", float),
         ("TOKENPAK_SPEND_GUARD_SESSION_WINDOW_SECONDS", "session_window_seconds", int),
         # Rolling caps env overrides (legacy)
-        ("TOKENPAK_SPEND_GUARD_ROLLING_CAPS_ENABLED", "rolling_caps_enabled", _coerce_bool),
         ("TOKENPAK_SPEND_GUARD_ROLLING_WINDOW_SECONDS", "rolling_caps_window_seconds", int),
         (
             "TOKENPAK_SPEND_GUARD_ROLLING_PER_AGENT_COST_USD",
@@ -752,7 +790,6 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
         ),
     )
     canonical_env_overrides: tuple[tuple[str, str, Callable[[Any], Any]], ...] = (
-        ("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "reservations_enabled", _coerce_bool),
         ("TOKENPAK_GUARD_RESERVATION_TTL", "reservation_ttl_seconds", int),
         ("TOKENPAK_GUARD_WARN_TOKENS", "warn_tokens", int),
         ("TOKENPAK_GUARD_BLOCK_TOKENS", "block_tokens", int),
@@ -764,7 +801,6 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
         ("TOKENPAK_GUARD_SESSION_BLOCK_COST_USD", "session_block_cost_usd", float),
         ("TOKENPAK_GUARD_SESSION_WINDOW_SECONDS", "session_window_seconds", int),
         # Rolling caps env overrides (canonical)
-        ("TOKENPAK_GUARD_ROLLING_CAPS_ENABLED", "rolling_caps_enabled", _coerce_bool),
         ("TOKENPAK_GUARD_ROLLING_WINDOW_SECONDS", "rolling_caps_window_seconds", int),
         (
             "TOKENPAK_GUARD_ROLLING_PER_AGENT_COST_USD",

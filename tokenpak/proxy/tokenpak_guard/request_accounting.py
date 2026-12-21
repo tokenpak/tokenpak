@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from dataclasses import asdict, replace
 
 import httpx
@@ -30,7 +29,12 @@ _NOT_REACHED = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 def _request_config(intent=None):
     from tokenpak.proxy.guard_snapshot_endpoint import _effective_config
 
-    from .policy import SpendGuardConfig, _coerce_bool, load_config
+    from .policy import (
+        SpendGuardConfig,
+        _coerce_bool_strict,
+        load_config,
+        resolve_guard_env,
+    )
     from .serving_basis import check_environment, check_policy, explicitly_disabled
 
     # Explicitly disabled accounting must not add config I/O to forwarding.
@@ -42,8 +46,13 @@ def _request_config(intent=None):
         config = _effective_config()
     except FileNotFoundError:
         # Legacy forwarding accepts an absent config. An explicit durable opt-in
-        # must instead refuse a missing configured file, whose limits are unknown.
-        if _coerce_bool(os.environ.get("TOKENPAK_SPEND_GUARD_RESERVATIONS_ENABLED")):
+        # (via either canonical or legacy env var) must instead refuse a missing
+        # configured file, whose limits are unknown.
+        res_val, res_key = resolve_guard_env(
+            "TOKENPAK_GUARD_RESERVATIONS_ENABLED",
+            "TOKENPAK_SPEND_GUARD_RESERVATIONS_ENABLED",
+        )
+        if res_key is not None and _coerce_bool_strict(res_val, name=res_key):
             raise
         config = load_config(raw_config={})
     check_policy(config, intent)
