@@ -6,8 +6,11 @@ provider (compression, caching and deduplication as for other clients).
 
 from __future__ import annotations
 
+import copy
 import json
 import os
+import shutil
+import time
 from pathlib import Path
 from typing import TypedDict, cast
 
@@ -29,6 +32,7 @@ class _ProviderConfig(TypedDict, total=False):
 
 class _SetupResult(TypedDict, total=False):
     path: str
+    backup_path: str
     providers_added: list[str]
     providers_updated: list[str]
     providers_removed: list[str]
@@ -267,6 +271,26 @@ def _remove_claude_code_provider(config: dict[str, object]) -> bool:
     return True
 
 
+def _backup_openclaw_config(config_path: Path) -> Path:
+    """Write an exclusive timestamped backup beside *config_path* before editing."""
+    timestamp = time.time_ns()
+    while True:
+        backup = config_path.with_name(f"{config_path.name}.bak.{timestamp}")
+        try:
+            fd = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            timestamp += 1
+        else:
+            break
+    try:
+        with os.fdopen(fd, "wb") as dst, config_path.open("rb") as src:
+            shutil.copyfileobj(src, dst)
+    except BaseException:
+        backup.unlink(missing_ok=True)
+        raise
+    return backup
+
+
 def _setup_single_openclaw(
     config_path: Path,
     proxy_url: str,
@@ -274,7 +298,9 @@ def _setup_single_openclaw(
     """Configure a single openclaw.json. Returns a result dict.
 
     Factored out of setup_openclaw() so the multi-config orchestrator
-    can iterate every discovered install.
+    can iterate every discovered install. Preserves user-created custom
+    providers, skips no-op writes, and writes an exclusive timestamped
+    backup before replacing an existing file.
     """
     result: _SetupResult = {
         "path": str(config_path),
@@ -287,7 +313,8 @@ def _setup_single_openclaw(
         result["error"] = f"OpenClaw config not found at {config_path}"
         return result
 
-    config = cast(dict[str, object], json.loads(config_path.read_text()))
+    config = cast(dict[str, object], json.loads(config_path.read_text(encoding="utf-8")))
+    original = copy.deepcopy(config)
 
     # Ensure models.providers exists
     if "models" not in config:
@@ -307,6 +334,7 @@ def _setup_single_openclaw(
     # Add/update tokenpak providers. Prefer the proxy's live model list
     # over the static template so newly-released models (opus-4-7, etc.)
     # flow into the OpenClaw selector automatically.
+    live_models = None
     for name, template in _PROVIDER_TEMPLATES.items():
         live_models = None
         family = _PROVIDER_FAMILY.get(name)
@@ -335,13 +363,6 @@ def _setup_single_openclaw(
         "live-proxy-registry" if live_models is not None else "static-template"
     )
 
-    # Also update baseUrl for any tokenpak-* providers NOT in templates
-    # (user-created ones like tokenpak-ollama-redpc)
-    for name in list(providers.keys()):
-        if name.startswith("tokenpak-") and name not in _PROVIDER_TEMPLATES:
-            if providers[name].get("baseUrl", "").startswith("http://localhost"):
-                providers[name]["baseUrl"] = proxy_url
-
     if _remove_claude_code_provider(config):
         result["providers_removed"].append("tokenpak-claude-code")
 
@@ -366,9 +387,14 @@ def _setup_single_openclaw(
         if name not in order:
             order[name] = [profile_key]
 
+    if config == original:
+        return result
+
+    backup = _backup_openclaw_config(config_path)
+    result["backup_path"] = str(backup)
     # Atomic write
     tmp = config_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(config, indent=2))
+    tmp.write_text(json.dumps(config, indent=2), encoding="utf-8")
     os.replace(tmp, config_path)
 
     return result
@@ -381,8 +407,8 @@ def setup_openclaw(
     """Configure OpenClaw to route through tokenpak.
 
     Adds/updates tokenpak-* provider entries in every openclaw.json on
-    the host. Preserves all existing non-tokenpak configuration and is
-    idempotent — safe to run repeatedly.
+    the host. Preserves all existing non-tokenpak and user-created custom
+    configuration and is idempotent — safe to run repeatedly.
 
     Args:
         proxy_url: TokenPak proxy URL (default: http://localhost:8766).
