@@ -381,20 +381,6 @@ def remove_or_empty(target: Path, original: Path) -> str:
     return f"deleted {original}"
 
 
-__all__ = [
-    "ConfigBusyError",
-    "LOCK_TIMEOUT_SECONDS",
-    "SymlinkPolicy",
-    "SymlinkRefusedError",
-    "atomic_write_bytes",
-    "atomic_write_text",
-    "create_owner_backup",
-    "external_state_dir_for",
-    "latest_owner_backup",
-    "locked",
-    "read_json_object",
-    "remove_or_empty",
-    "resolve_write_target",
-    "sidecar_state_dir_for",
-    "write_json_object",
-]
+# Internal plumbing shared across companion and harness implementations;
+# excluded from the frozen public API snapshot until stabilized.
+__all__: list[str] = []
