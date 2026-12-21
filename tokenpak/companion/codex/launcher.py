@@ -955,12 +955,18 @@ def main(
                     file=sys.stderr,
                 )
 
-        from .agents_md import _install_agents_md
+        from . import agents_md
 
         lease.assert_home_binding()
-        agents_path = _install_agents_md(target="global", codex_home=paths.home)
+        agents_path = agents_md._install_agents_md(target="global", codex_home=paths.home)
+        agents_problem = agents_md._problem(agents_path)
         lease.assert_home_binding()
-        print(f"tokenpak: AGENTS.md installed ({agents_path})", file=sys.stderr)
+        print(
+            f"tokenpak: AGENTS.md has no TokenPak section: {agents_problem} ({agents_path})"
+            if agents_problem
+            else f"tokenpak: AGENTS.md installed ({agents_path})",
+            file=sys.stderr,
+        )
 
         from .skills_installer import _configure_skills, install_skills
 
@@ -993,7 +999,7 @@ def main(
             "mcp_registered": bool(mcp_registered),
             "hooks_enabled": bool(config.hooks_enabled),
             "hooks_installed": hooks_installed,
-            "agents_md_installed": True,
+            "agents_md_installed": not agents_problem,
             "skills_installed_count": len(installed),
             "skills_configured_count": len(configured),
         }
