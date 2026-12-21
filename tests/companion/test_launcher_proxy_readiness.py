@@ -408,3 +408,76 @@ def test_a_late_health_answer_is_not_accepted_after_the_probe_budget():
     with patch.object(httpx, "get", side_effect=slow):
         assert launcher._proxy_healthy(PROXY, 0.05) is False
     assert time.monotonic() - started < 0.05 + _SCHEDULING_SLACK_S
+
+
+def _health(body: object) -> httpx.Response:
+    if isinstance(body, bytes):
+        return httpx.Response(200, content=body)
+    return httpx.Response(200, json=body)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"status": "ok"},
+        {"status": "degraded"},
+        {"status": "healthy"},
+        {"status": None},
+        {"status": ["shutting_down"]},
+        {},
+        [],
+        ["shutting_down"],
+        "shutting_down",
+        None,
+        b"",
+        b"ok",
+        b"<html>",
+        b'{"status": "shutting_down"',
+        b"\xff\xfe{",
+        b"[" * 200_000,
+    ],
+    ids=lambda body: str(body)[:30],
+)
+def test_an_answer_that_names_no_fault_is_healthy(body):
+    with patch.object(httpx, "get", return_value=_health(body)):
+        assert launcher._proxy_healthy(PROXY, 5.0) is True
+
+
+@pytest.mark.parametrize(
+    "status", ["shutting_down", "unhealthy", "error", "Shutting_Down", " error\n"]
+)
+def test_a_proxy_that_stops_is_not_healthy(status):
+    with patch.object(httpx, "get", return_value=_health({"status": status})):
+        assert launcher._proxy_healthy(PROXY, 5.0) is False
+    busy = httpx.Response(503, json={"status": "ok"})
+    with patch.object(httpx, "get", return_value=busy):
+        assert launcher._proxy_healthy(PROXY, 5.0) is False
+
+
+def test_claude_does_not_start_on_a_proxy_that_stops(launch_env, capsys):
+    stopping = _health({"status": "shutting_down", "is_shutting_down": True})
+    with patch.object(httpx, "get", return_value=stopping) as get:
+        rc, child_env = _run()
+    assert rc == EXIT_RUNTIME_UNAVAILABLE
+    assert child_env is None and get.call_count > 1
+    assert "proxy not reachable" in capsys.readouterr().err
+
+
+def test_claude_waits_for_the_next_proxy(launch_env, monkeypatch):
+    """`tokenpak restart`: the old proxy says that it stops, then the new one answers."""
+    monkeypatch.setenv("TOKENPAK_PROXY_WAIT_SECONDS", "5")
+    answers = [_health({"status": "shutting_down"}), _health({"status": "shutting_down"})]
+    answers += [_health({"status": "ok"})]
+    with patch.object(httpx, "get", side_effect=answers) as get:
+        assert launcher._resolve_proxy(inherited_base_url=None) == (PROXY, None)
+    assert get.call_count == 3
+
+
+def test_the_real_proxy_says_that_it_stops(monkeypatch):
+    """The word in the answer of the server is one that the launcher knows."""
+    from tokenpak.proxy.server import ProxyServer
+
+    proxy = ProxyServer(port=0)
+    assert proxy.health()["status"] not in launcher._DYING_STATES
+    monkeypatch.setattr(proxy.shutdown, "_shutting_down", True)
+    assert proxy.health()["status"] in launcher._DYING_STATES
