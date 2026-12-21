@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Strict UTF-8 JSON parsing and SHA-256 digest helpers.
 
-Shared pure-stdlib primitives used by both ``tokenpak.tip`` (future
-``tokenpak.protocol``) and ``tokenpak.services.optimization.verified_context``.
+Shared pure-stdlib primitives used by both the TokenPak Protocol modules and
+``tokenpak.services.optimization.verified_context``.
 Kept in ``tokenpak.core`` so protocol contracts never import upward into
 ``tokenpak.services``.
 """
