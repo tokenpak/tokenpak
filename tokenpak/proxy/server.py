@@ -1235,7 +1235,7 @@ class _ThreadedHTTPServer(HTTPServer):
         )
         managed = False
         if not control and path.startswith("/v1/messages"):
-            from tokenpak.proxy.spend_guard.classifier import MANAGED, classify
+            from tokenpak.proxy.tokenpak_guard.classifier import MANAGED, classify
 
             headers = {}
             for line in peeked.split(b"\r\n")[1:]:
@@ -1421,7 +1421,7 @@ def _record_injection_in_session(
 
 
 def _send_retry_after(handler: BaseHTTPRequestHandler, outcome: object) -> None:
-    """Send ``Retry-After`` for a retryable Spend Guard refusal (HTTP 503)."""
+    """Send ``Retry-After`` for a retryable TokenPakGuard refusal (HTTP 503)."""
     seconds = getattr(outcome, "retry_after_seconds", None)
     if type(seconds) is int and seconds >= 0:
         handler.send_header("Retry-After", str(seconds))
@@ -1431,7 +1431,7 @@ def _filter_allowlisted_forward_headers(
     raw_headers: Mapping[str, str], allowlist: Collection[str]
 ) -> dict[str, str]:
     """Return allowlisted upstream headers, excluding the internal namespace."""
-    from tokenpak.proxy.spend_guard.classifier import is_internal_header
+    from tokenpak.proxy.tokenpak_guard.classifier import is_internal_header
 
     return {
         name.lower(): value
@@ -2069,11 +2069,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if path.split("?")[0] == "/v1/dashboard/summary":
             self._send_json({"status": ps.status(), **self._dashboard_summary()})
             return
-        if path == "/v1/spend-guard/summary" or path.startswith("/v1/spend-guard/summary?"):
+        if (
+            path == "/v1/guard/summary"
+            or path.startswith("/v1/guard/summary?")
+            or path == "/v1/spend-guard/summary"
+            or path.startswith("/v1/spend-guard/summary?")
+        ):
             import sqlite3 as _sq_sg
             from contextlib import closing as _closing_sg
 
-            from tokenpak.proxy.spend_guard.policy import load_config as _sg_load_cfg
+            from tokenpak.proxy.tokenpak_guard.policy import load_config as _sg_load_cfg
 
             summary = self._dashboard_summary()
             hours_sg = cast("int | None", summary["window_hours"])
@@ -2102,7 +2107,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 cfg_out = {"enabled": True, "default_basis": "context_window_percent"}
                 audit_path = Path(_paths.write_home() / "spend_guard.db")
 
-            # Read Spend Guard audit rows strictly read-only if DB exists.
+            # Read TokenPakGuard audit rows strictly read-only if DB exists.
             counts = {
                 "blocks": 0,
                 "hard_blocks": 0,
@@ -2447,14 +2452,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 ps.local_work.stop(self)
 
     def _run_accounted_forward(self, forward) -> None:
-        from tokenpak.proxy.spend_guard.request_accounting import RequestAccounting
+        from tokenpak.proxy.tokenpak_guard.request_accounting import RequestAccounting
 
         self._circuit_probe = None
         self._guard_accounting = None
         try:
             self._guard_accounting = RequestAccounting(self._ps, self.headers)
         except Exception as exc:
-            from tokenpak.proxy.spend_guard import _fail_closed_outcome
+            from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
 
             self._write_accounting_block(_fail_closed_outcome(exc))
             return
@@ -2493,6 +2498,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_response(outcome.http_status or 402)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("X-TokenPak-Guard", outcome.kind)
         self.send_header("X-TokenPak-Spend-Guard", outcome.kind)
         _send_retry_after(self, outcome)
         self.end_headers()
@@ -2711,7 +2717,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 target_url[:60],
             )
 
-        # ── TIP Spend Guard: pre-send circuit breaker ─────────────────────────
+        # ── TokenPakGuard: pre-send circuit breaker ─────────────────────────
         # Blocks risky requests BEFORE provider send. Returns structured
         # error.type=tokenpak_spend_guard_blocked (HTTP 402) when the policy
         # engine projects cost or token count above thresholds.
@@ -2730,7 +2736,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if should_log and is_model_request and body:
             try:
                 from tokenpak.proxy.request_pipeline import _resolve_session_id
-                from tokenpak.proxy.spend_guard import evaluate as _sg_evaluate
+                from tokenpak.proxy.tokenpak_guard import evaluate as _sg_evaluate
 
                 # Resolve model cheaply from the request body — full route
                 # resolution happens later for the forward path.
@@ -2786,7 +2792,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         # auth, already on self.headers — so we must not let a
                         # stale/absent stored value clobber it.
                         try:
-                            from tokenpak.proxy.spend_guard.pending import (
+                            from tokenpak.proxy.tokenpak_guard.pending import (
                                 redact_headers as _sg_redact,
                             )
 
@@ -2808,12 +2814,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _sg_status, _sg_type = _sg_outcome.http_status or 402, "application/json"
                     try:
                         if _sg_outcome.kind in ("cancel", "estimate"):
-                            from tokenpak.proxy.spend_guard.provider_answer import render
+                            from tokenpak.proxy.tokenpak_guard.provider_answer import render
 
                             _sg_status, _sg_type, _sg_resp = render(body, target_url, _sg_resp)
                         self.send_response(_sg_status)
                         self.send_header("Content-Type", _sg_type)
                         self.send_header("Content-Length", str(len(_sg_resp)))
+                        self.send_header("X-TokenPak-Guard", _sg_outcome.kind)
                         self.send_header("X-TokenPak-Spend-Guard", _sg_outcome.kind)
                         _send_retry_after(self, _sg_outcome)
                         self.end_headers()
@@ -2831,14 +2838,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     return
             except ImportError as _sg_import_exc:
                 if self._guard_accounting.config.accounting_basis == "provider_tokens":
-                    from tokenpak.proxy.spend_guard import _fail_closed_outcome
+                    from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
 
                     self._write_accounting_block(_fail_closed_outcome(_sg_import_exc))
                     return
                 pass  # spend guard not installed
             except Exception as _sg_exc:
                 if self._guard_accounting.config.accounting_basis == "provider_tokens":
-                    from tokenpak.proxy.spend_guard import _fail_closed_outcome
+                    from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
 
                     self._write_accounting_block(_fail_closed_outcome(_sg_exc))
                     return
@@ -2902,10 +2909,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 pass
                         _rr_body_has_skip = _rr_has_skip(_rr_payload)
                         if _rr_body_has_skip:
-                            # Spend Guard was disabled or did not strip the leading
+                            # TokenPakGuard was disabled or did not strip the leading
                             # [TIP: reroute=skip] directive; strip it before upstream send.
                             try:
-                                from tokenpak.proxy.spend_guard.tip_header import (
+                                from tokenpak.proxy.tokenpak_guard.tip_header import (
                                     parse_and_strip_tip_header as _rr_strip_tip,
                                 )
 
@@ -3594,7 +3601,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             try:
                 _admission_block = self._guard_accounting.admit(body, model, _req_id, self.headers)
             except Exception as exc:
-                from tokenpak.proxy.spend_guard import _fail_closed_outcome
+                from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
 
                 _admission_block = _fail_closed_outcome(exc)
             if _admission_block is not None:
@@ -4176,7 +4183,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if 200 <= _resp_status < 300:
                     try:
                         from .request_pipeline import _resolve_session_id
-                        from .spend_guard.usage_anchor import record_completed, stream_finished
+                        from .tokenpak_guard.usage_anchor import record_completed, stream_finished
 
                         if _guard_response_complete or (
                             is_streaming and stream_finished(sse_observation_buffer)
@@ -4190,7 +4197,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 started_at=t0,
                             )
                     except Exception:
-                        logger.debug("Spend Guard usage anchor unavailable", exc_info=True)
+                        logger.debug("TokenPakGuard usage anchor unavailable", exc_info=True)
                 _cost_observed = _cost_observation(
                     provider=_usage_parser_provider,
                     model=model,
@@ -4515,7 +4522,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass  # telemetry must never break request handling
 
-                # ── Opt-in capture intake (MultiPak Pro capture pipeline) ───
+                # ── Opt-in capture intake (PakRecall Pro capture pipeline) ───
                 # Forward an opt-in-flagged model response to the loopback Pro
                 # daemon for capture. Structurally safe: runs only AFTER the
                 # response was already written to the client (above); guarded to
@@ -4640,7 +4647,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # A local token refusal or metadata failure before any send
                 # says nothing about provider health. Retain the local block
                 # without opening a provider circuit for unsent requests.
-                from tokenpak.proxy.spend_guard import _fail_closed_outcome
+                from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
 
                 self._write_accounting_block(_fail_closed_outcome(exc))
                 return
@@ -5412,15 +5419,15 @@ def _estimate_tokens_from_body(body: bytes) -> int:
 
 
 def _estimate_all_input(body: bytes, model: str, headers: Mapping[str, str]) -> tuple[int, int]:
-    """The input as Spend Guard counts it, and the part that is most likely cached.
+    """The input as TokenPakGuard counts it, and the part that is most likely cached.
 
     For an answer without an input count. :func:`_estimate_tokens_from_body` has
     the text of the messages alone. This has the system text, the tools and their
     results too. The part that the provider counted for an earlier request is cached.
     """
     from .request_pipeline import _resolve_session_id
-    from .spend_guard.estimator import estimate
-    from .spend_guard.usage_anchor import project_or_none
+    from .tokenpak_guard.estimator import estimate
+    from .tokenpak_guard.usage_anchor import project_or_none
 
     known = project_or_none(body, model, _resolve_session_id(headers, ""))
     result = estimate(body, model, projection=known)
@@ -5938,7 +5945,7 @@ class ProxyServer:
         shutdown_timeout: float | None = None,
         intercept_hosts: set[str] | None = None,
     ) -> None:
-        from .spend_guard.serving_basis import capture_serving_basis
+        from .tokenpak_guard.serving_basis import capture_serving_basis
 
         # Capture new accounting-mode intent before a listener, pool or worker
         # can exist. File basis changes require a new serving generation.

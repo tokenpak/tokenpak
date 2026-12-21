@@ -127,10 +127,12 @@ UNUSED: dict[str, str] = {
     "vault.inject_skip_models": "",
 }
 
-#: The variables of the Spend Guard for settings in this list.
+#: The variables of TokenPakGuard for settings in this list.
 _GUARD_VARIABLES = {
     "spend_guard.default_basis": "TOKENPAK_SPEND_GUARD_DEFAULT_BASIS",
     "spend_guard.dollar_cap_enabled_by_default": "TOKENPAK_SPEND_GUARD_DOLLAR_CAP_ENABLED",
+    "tokenpak_guard.default_basis": "TOKENPAK_GUARD_DEFAULT_BASIS",
+    "tokenpak_guard.dollar_cap_enabled_by_default": "TOKENPAK_GUARD_DOLLAR_CAP_ENABLED",
 }
 
 #: Sections with names of their own: providers, channels, keys, rules.
@@ -228,7 +230,7 @@ def _flat(name: str) -> str:
 
 @lru_cache(maxsize=1)
 def _profiles_and_policy() -> tuple[tuple[str, ...], ModuleType]:
-    """The names of the profiles, and the module with the rules of the Spend Guard.
+    """The names of the profiles, and the module with the rules of TokenPakGuard.
 
     The import of ``tokenpak.proxy`` reads the configuration and keeps its
     values, and a wrong value stops it. So these modules come without the file,
@@ -241,7 +243,7 @@ def _profiles_and_policy() -> tuple[tuple[str, ...], ModuleType]:
     try:
         with without_file():
             from tokenpak.proxy.config import _PROFILE_PRESETS
-            from tokenpak.proxy.spend_guard import policy
+            from tokenpak.proxy.tokenpak_guard import policy
 
             return tuple(_PROFILE_PRESETS), policy
     except ValueError as exc:  # A variable. Its value can be a key in the wrong place.
@@ -286,16 +288,18 @@ def _guard_limits() -> Any:
     problems = check_file(path) if path.exists() else check_settings(load_config())
     problems += check_variables(os.environ, names=False)
     for problem in problems:
-        of_the_guard = problem.name.startswith((*GUARD_SECTIONS, "TOKENPAK_SPEND_GUARD_"))
+        of_the_guard = problem.name.startswith(
+            (*GUARD_SECTIONS, "TOKENPAK_GUARD_", "TOKENPAK_SPEND_GUARD_")
+        )
         if problem.error and (of_the_guard or not problem.name):
             raise ValueError(str(problem))
     return limits
 
 
 def _guard_settings() -> Iterator[tuple[str, object]]:
-    """Each setting of the Spend Guard, with its default value."""
+    """Each setting of TokenPakGuard, with its default value."""
     policy = _profiles_and_policy()[1]
-    defaults = asdict(policy.SpendGuardConfig())
+    defaults = asdict(policy.TokenPakGuardConfig())
     defaults["default_dollar_cap"] = 0.0  # None: no limit.
     for section in GUARD_SECTIONS:
         for name in policy._KNOWN_SPEND_GUARD_KEYS & defaults.keys():
@@ -385,7 +389,7 @@ def number_variables() -> dict[str, tuple[type, bool]]:
         for file in (*(root / "proxy").rglob("*.py"), *others):
             for kind, name, rest, other, cast in _NUMBER_VARIABLE.findall(file.read_bytes()):
                 type_ = int if (kind or cast) == b"int" else float
-                # get() and the Spend Guard take an empty variable for a missing one.
+                # get() and TokenPakGuard take an empty variable for a missing one.
                 can_be_empty = bool(other) or b" or " in rest
                 variable = (name or other).decode()
                 found[variable] = (type_, can_be_empty and found.get(variable, (type_, True))[1])
@@ -428,13 +432,15 @@ def check_variables(environ: Mapping[str, str], *, names: bool = True) -> list[P
         known = known_settings()
     except ValueError as exc:
         return problems or [Problem(True, "", f"The variables were not checked. {exc}.")]
-    used = {variable for name, variable in settings.items() if name not in UNUSED}
+    used = {variable for name, variable in settings.items() if _flat(name) not in UNUSED}
     found = {
-        variable: UNUSED[name].replace("use validation.mode: ", "use TOKENPAK_REQUEST_VALIDATION=")
+        variable: UNUSED[_flat(name)].replace(
+            "use validation.mode: ", "use TOKENPAK_REQUEST_VALIDATION="
+        )
         for name, variable in settings.items()
-        if name in UNUSED
+        if _flat(name) in UNUSED
         and variable not in used
-        and not UNUSED[name].startswith(("use features.", "use the variable"))
+        and not UNUSED[_flat(name)].startswith(("use features.", "use the variable"))
         and not _is(environ.get(variable) or known[name], known[name])
     }
     problems += _not_used(found, found)

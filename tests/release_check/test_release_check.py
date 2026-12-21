@@ -217,6 +217,17 @@ def test_tokenpak_literal_ignores_identifiers_attributes_and_comments(tmp_path):
     assert r.ok, r.messages
 
 
+def test_tokenpak_literal_ignores_dotted_module_identifiers(tmp_path):
+    pkg = tmp_path / "tokenpak"
+    pkg.mkdir()
+    (pkg / "shim.py").write_text(
+        'TARGET = "tokenpak.proxy.tokenpak_guard.audit"\n',
+        encoding="utf-8",
+    )
+    r = rc.gate_tokenpak_literal(tmp_path, allowed=set())
+    assert r.ok, r.messages
+
+
 @pytest.mark.parametrize(
     "source",
     [

@@ -245,6 +245,7 @@ def is_fleet_public_path(path: str) -> bool:
         "tokenpak/cli/commands/dashboard.py",
         "tokenpak/cli/fleet.py",
         "tokenpak/proxy/spend_guard/rolling_caps.py",
+        "tokenpak/proxy/tokenpak_guard/rolling_caps.py",
         "tokenpak/tests/test_fleet.py",
     )
 

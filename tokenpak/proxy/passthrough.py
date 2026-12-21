@@ -40,7 +40,7 @@ from typing import Any, Dict, Optional, Set, Tuple
 # import path `from tokenpak.proxy.passthrough import CLAUDE_CODE_HEADER_ALLOWLIST`
 # keeps working unchanged (v1.7.1 compatibility alias).
 from tokenpak.proxy.headers import CLAUDE_CODE_HEADER_ALLOWLIST  # noqa: F401
-from tokenpak.proxy.spend_guard.classifier import is_internal_header
+from tokenpak.proxy.tokenpak_guard.classifier import is_internal_header
 
 # ---------------------------------------------------------------------------
 # Per-route HTTP header forwarding allowlists

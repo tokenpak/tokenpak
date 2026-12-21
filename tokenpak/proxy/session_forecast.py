@@ -20,7 +20,7 @@ Operational definitions are deliberately small and hand-checkable:
 * context growth is ``max(0, C[t] - C[t-1])``;
 * EWMA alpha is 0.5, and burn slope changes only beyond a 5% tolerance;
 * runway is the minimum whole-turn distance to every active measurable
-  Spend Guard/configured constraint.  A known hard stop always wins.
+  TokenPakGuard/configured constraint.  A known hard stop always wins.
 """
 
 from __future__ import annotations
@@ -65,9 +65,9 @@ from tokenpak.core.contracts.session_economics import (
     TimeForecastStreamMode,
     ValueState,
 )
-from tokenpak.proxy.spend_guard._context_window import get_model_max_context
-from tokenpak.proxy.spend_guard.policy import SpendGuardConfig, load_config
-from tokenpak.proxy.spend_guard.session_state import (
+from tokenpak.proxy.tokenpak_guard._context_window import get_model_max_context
+from tokenpak.proxy.tokenpak_guard.policy import SpendGuardConfig, load_config
+from tokenpak.proxy.tokenpak_guard.session_state import (
     _read_completed_session_rows,
     _reasoning_effort_cell,
     _SessionLedgerRead,
@@ -685,7 +685,7 @@ def _resolve_runway(
             turns=None,
             binding_constraint=BindingConstraint.UNKNOWN,
             guard_state=GuardState.UNKNOWN,
-            reason="Spend Guard constraints are disabled",
+            reason="TokenPakGuard constraints are disabled",
         )
 
     candidates: list[_RunwayCandidate] = []
@@ -877,7 +877,7 @@ def _resolve_runway(
         needs_usage = fleet_rolling or (per_agent_rolling and bool(agent_id))
         resolved_usage = rolling_usage
         if needs_usage and rolling_usage is _AUTO_ROLLING_USAGE:
-            from tokenpak.proxy.spend_guard.rolling_caps import compute_rolling_usage
+            from tokenpak.proxy.tokenpak_guard.rolling_caps import compute_rolling_usage
 
             try:
                 resolved_usage = compute_rolling_usage(

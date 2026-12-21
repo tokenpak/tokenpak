@@ -56,7 +56,7 @@ from tokenpak.core.contracts.session_economics import (
     RunwayStatus,
     ValueState,
 )
-from tokenpak.proxy.spend_guard.session_state import _reasoning_effort_cell
+from tokenpak.proxy.tokenpak_guard.session_state import _reasoning_effort_cell
 from tokenpak.services.providers._registry import get_input_tokens_include_cache
 
 logger = logging.getLogger(__name__)

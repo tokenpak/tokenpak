@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
-    from .spend_guard.policy import SpendGuardConfig
+    from .tokenpak_guard.policy import SpendGuardConfig
 
 _MAX_BODY = 4096
 _ROLLING_FIELDS = (
@@ -73,7 +73,7 @@ def _raw_config() -> dict[str, Any]:
 
 def _effective_config() -> SpendGuardConfig:
     """Use the effective policy parser without config migration or writes."""
-    from tokenpak.proxy.spend_guard.policy import load_config
+    from tokenpak.proxy.tokenpak_guard.policy import load_config
 
     return load_config(raw_config=_raw_config())
 
@@ -191,10 +191,10 @@ def handle_post(
         _send(handler, 503, {"error": "snapshot_owner_unavailable"})
         return
     try:
-        from tokenpak.proxy.spend_guard.rolling_caps import _capture_rolling_snapshot
+        from tokenpak.proxy.tokenpak_guard.rolling_caps import _capture_rolling_snapshot
 
         config = _effective_config()
-        from tokenpak.proxy.spend_guard.serving_basis import check_environment, check_policy
+        from tokenpak.proxy.tokenpak_guard.serving_basis import check_environment, check_policy
 
         intent = getattr(owner, "_guard_serving_basis", None)
         check_environment(intent)
@@ -205,7 +205,7 @@ def handle_post(
             if not durable or config.accounting_basis != "provider_tokens":
                 _send(handler, 503, {"error": "token_accounting_unavailable"})
                 return
-            from tokenpak.proxy.spend_guard.reservation import ReservationStore
+            from tokenpak.proxy.tokenpak_guard.reservation import ReservationStore
 
             components = ReservationStore(
                 config.audit_db_path, monitor.db_path, accounting_basis="provider_tokens"
@@ -228,7 +228,7 @@ def handle_post(
             _send(handler, 503, {"error": "workload_accounting_unavailable"})
             return
         if durable:
-            from tokenpak.proxy.spend_guard.reservation import ReservationStore
+            from tokenpak.proxy.tokenpak_guard.reservation import ReservationStore
 
             components = ReservationStore(
                 config.audit_db_path, monitor.db_path, accounting_basis=config.accounting_basis

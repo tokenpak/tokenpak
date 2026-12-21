@@ -44,6 +44,7 @@ _DATA_BELOW = (
     "/v1/cache-audit",
     "/v1/dashboard/",
     "/v1/export/",
+    "/v1/guard/",
     # These three answer from the ledger. No provider gets them.
     "/v1/messages/forecast",
     "/v1/messages/reroute",

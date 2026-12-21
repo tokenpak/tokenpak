@@ -46,7 +46,7 @@ def test_internal_guard_error_blocks_before_provider_send(monkeypatch, caplog):
     assert payload["error"]["recovery_status"] == "operator_action_required"
     assert payload["error"]["recovery_actions"] == [
         "run tokenpak doctor",
-        "repair or restore the local Spend Guard state store",
+        "repair or restore the local TokenPakGuard state store",
         "restart the TokenPak proxy after repair",
     ]
     assert payload["error"]["retryable"] is False

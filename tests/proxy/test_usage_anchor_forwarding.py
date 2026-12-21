@@ -258,7 +258,7 @@ def test_an_answer_of_the_guard_continues_the_conversation(proxy_domain, stream,
         said = events[2]["delta"]["text"]
     else:
         said = json.loads(response)["content"][0]["text"]
-    assert said.startswith("Spend Guard") and "Nothing was sent." in said
+    assert said.startswith("TokenPakGuard") and "Nothing was sent." in said
 
 
 def test_a_merged_approval_passes_the_reservation(proxy_domain):

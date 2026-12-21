@@ -50,8 +50,8 @@ from tokenpak.proxy._request_text import output_limit, request_parts
 
 if _TYPE_CHECKING:
     from tokenpak.core.contracts.session_economics import RateProvenance, SessionEconomics
-    from tokenpak.proxy.spend_guard.policy import SpendGuardConfig
-    from tokenpak.proxy.spend_guard.session_state import _SessionLedgerRead
+    from tokenpak.proxy.tokenpak_guard.policy import SpendGuardConfig
+    from tokenpak.proxy.tokenpak_guard.session_state import _SessionLedgerRead
 
 
 def count_request_tokens(body: dict[str, Any]) -> int:
@@ -744,7 +744,10 @@ def _build_session_economics_response(
     monitor_db_path = None if db_path is None else str(db_path)
     options = {}
     if ledger_read is not None:
-        from tokenpak.proxy.spend_guard.session_state import _SessionLedgerRead, _SessionLedgerRow
+        from tokenpak.proxy.tokenpak_guard.session_state import (
+            _SessionLedgerRead,
+            _SessionLedgerRow,
+        )
 
         if (
             not isinstance(ledger_read, _SessionLedgerRead)

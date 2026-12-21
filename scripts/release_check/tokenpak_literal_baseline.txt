@@ -122,12 +122,7 @@ tokenpak/proxy/proxy_watchdog.py
 tokenpak/proxy/routes.py
 tokenpak/proxy/server.py
 tokenpak/proxy/shadow_reader.py
-tokenpak/proxy/spend_guard/audit.py
 tokenpak/proxy/spend_guard/grants.py
-tokenpak/proxy/spend_guard/pending.py
-tokenpak/proxy/spend_guard/policy.py
-tokenpak/proxy/spend_guard/rolling_caps.py
-tokenpak/proxy/spend_guard/session_state.py
 tokenpak/proxy/ssrm/audit.py
 tokenpak/proxy/ssrm/cli.py
 tokenpak/proxy/ssrm/__init__.py
@@ -135,6 +130,11 @@ tokenpak/proxy/ssrm/policy.py
 tokenpak/proxy/ssrm/signals.py
 tokenpak/proxy/startup.py
 tokenpak/proxy/stats.py
+tokenpak/proxy/tokenpak_guard/audit.py
+tokenpak/proxy/tokenpak_guard/pending.py
+tokenpak/proxy/tokenpak_guard/policy.py
+tokenpak/proxy/tokenpak_guard/rolling_caps.py
+tokenpak/proxy/tokenpak_guard/session_state.py
 tokenpak/proxy/vault_bridge.py
 tokenpak/routing/calibrator.py
 tokenpak/routing/fallback.py
