@@ -23,7 +23,10 @@ from typing import Any, NamedTuple
 __all__: list[str] = []
 
 DEFAULT_CACHE_TTL_SECONDS = 300.0
+_LONGEST_CACHE = 3600.0 + 60.0  # And a minute for the clocks of two programs.
 ALWAYS, ALERT = "always", "alert"
+#: How the client pays the provider. ``unknown``: the client said nothing about it.
+SUBSCRIPTION, API, UNKNOWN = "subscription", "api", "unknown"
 SEPARATOR = " | "
 
 _RATE_LIMIT_WARN_THRESHOLD = 70.0
@@ -202,6 +205,7 @@ def format_cache_segment(
     include_cold_hint: bool = True,
     prefix_cache: bool = False,
     clock_only: bool = False,
+    minimum: bool = False,
 ) -> str:
     """Format the cache warmth/expiry segment consistently across surfaces.
 
@@ -209,15 +213,21 @@ def format_cache_segment(
     timer such as Antigravity ``agy``), emits ``exp ~8:36p`` instead of a
     countdown that would freeze while idle; still reports ``Expired`` if a
     redraw occurs after the TTL has elapsed.
+
+    With *minimum*, the provider keeps the cache at least this long, and perhaps
+    longer: ``Hot ≥27m10s``, and ``maybe cold`` after that time.
     """
     tier = cache_tier(remaining_seconds, ttl_seconds)
     lead = "Cache " if prefix_cache else ""
     if tier == "Expired":
+        if minimum:
+            return f"{lead}maybe cold"
         return f"{lead}Expired (cold start)" if include_cold_hint else f"{lead}Expired"
     clock = _clock(expires_epoch) if clock_only or include_clock else ""
+    mark = "≥" if minimum else "~" if approximate else ""
     if clock_only and clock:
-        return f"{lead}exp {'~' if approximate else ''}{clock}"
-    countdown = format_countdown(remaining_seconds, approximate=approximate)
+        return f"{lead}exp {mark}{clock}"
+    countdown = mark + format_countdown(remaining_seconds)
     until = f" (til {clock})" if include_clock and clock else ""
     return f"{lead}{tier} {countdown}{until}"
 
@@ -233,6 +243,39 @@ class LimitWindow:
     label: str
     used_percent: float
     resets_at: float | None = None
+
+
+@dataclass(frozen=True)
+class PromptCache:
+    """What Claude Code says about the cache of its main conversation.
+
+    ``None`` stands for a field that it did not give.
+    """
+
+    ttl_seconds: float | None = None
+    #: When the cached prefix goes cold. ``None`` after an answer without cache tokens.
+    expires_at: float | None = None
+    warm: bool | None = None
+    #: False: no answer of this session had cache tokens.
+    caching_observed: bool | None = None
+
+
+@dataclass(frozen=True)
+class CacheRule:
+    """How long the provider keeps the cache in this session, as far as anybody knows.
+
+    Without ``window_seconds`` there is no clock, and ``label`` says why, for example
+    ``unknown`` or ``no documented expiry``.
+    """
+
+    window_seconds: float | None = None
+    #: The provider keeps it at least this long, perhaps longer.
+    is_minimum: bool = False
+    #: False: a read does not move the end, only a new write does.
+    refresh_on_hit: bool = True
+    #: A guess from the settings, not a fact of the provider.
+    approximate: bool = False
+    label: str = ""
 
 
 @dataclass(frozen=True)
@@ -276,6 +319,14 @@ class FooterInput:
     limits: tuple[LimitWindow, ...] = ()
     #: ``proxy`` or ``direct``, as the launcher chose it.
     routing: str = ""
+    #: ``subscription``, ``api``, ``unknown`` or empty (no data), and a detail such as
+    #: ``Bedrock`` or ``credits``.
+    connection: str = ""
+    connection_detail: str = ""
+    #: The client's own data about its cache. It counts before ``cache_rule``.
+    prompt_cache: PromptCache | None = None
+    #: Without it, ``cache_ttl_seconds`` and ``cache_ttl_approximate`` count.
+    cache_rule: CacheRule | None = None
     update_version: str = ""
     memory_available: bool = False
 
@@ -321,6 +372,9 @@ class _View(NamedTuple):
 
     compact: bool = False
     after: str = ""  # The widget directly before it in the same row.
+    #: The footer shows the connection, so the cache and money widgets follow the rules
+    #: of that way to pay. Without the badge, they show what they showed before.
+    provider_rules: bool = False
 
 
 class _Said(NamedTuple):
@@ -399,30 +453,75 @@ def _cache_hit(data: FooterInput, _view: _View) -> _Said | None:
 
 def _cache_ttl(data: FooterInput, view: _View) -> _Said | None:
     touched, ttl = data.cache_touched_at, data.cache_ttl_seconds
+    rule, known = (data.cache_rule, data.prompt_cache) if view.provider_rules else (None, None)
+    cold = data.cache_expired
+    if known is not None and known.caching_observed is False:
+        return _Said("no cache seen", "state")
+    end = known.expires_at if known is not None else None
+    if known is not None and known.warm is False:
+        touched, ttl, cold = data.now, known.ttl_seconds or ttl, True
+    elif known is not None and end is not None and end <= data.now + _LONGEST_CACHE:
+        # A cache of Claude Code lasts one hour at most. A later end is no time in seconds.
+        ttl = known.ttl_seconds or max(ttl, end - data.now)
+        # The end that Claude Code gives counts before a guess of the proxy.
+        touched, rule, cold = end - ttl, CacheRule(ttl), False
     if touched is None:
         return None
-    remaining = 0.0 if data.cache_expired else ttl - max(0.0, data.now - touched)
-    tier = cache_tier(max(0.0, remaining), ttl)
+    if rule is not None and rule.window_seconds is None:
+        if cold:
+            rule = CacheRule(ttl)  # Without a clock, but cold all the same.
+        else:
+            label = _clip(_clean_text(rule.label), 32) or "unknown"
+            return _Said(f"Cache {label}", "state")
+    if rule is not None and rule.window_seconds is not None:
+        ttl = rule.window_seconds
+    approximate = rule.approximate if rule is not None else data.cache_ttl_approximate
+    # A known end, such as a change of the model, is no "maybe".
+    minimum = rule is not None and rule.is_minimum and not cold
+    expires = touched + ttl
+    # A touch that a clock of another program puts after now gives no more than the lifetime.
+    remaining = 0.0 if cold else min(ttl, max(0.0, expires - data.now))
+    tier = cache_tier(remaining, ttl)
     text = format_cache_segment(
-        max(0.0, remaining),
+        remaining,
         ttl,
-        expires_epoch=touched + ttl,
-        approximate=data.cache_ttl_approximate,
+        expires_epoch=expires,
+        approximate=approximate,
         include_clock=not view.compact,
         include_cold_hint=not view.compact,
         # "Hot 4m57s" alone does not say what is hot.
         prefix_cache=view.after != "cache-hit",
         clock_only=data.clock_only,
+        minimum=minimum,
     )
-    tone = {"Hot": "ok", "Warm": "warn"}.get(tier, "danger")
+    tone = {"Hot": "ok", "Warm": "warn"}.get(tier, "warn" if minimum else "danger")
     return _Said(text, tone, tier != "Hot")
+
+
+def _connection(data: FooterInput, _view: _View) -> _Said | None:
+    badge = {SUBSCRIPTION: "Sub", API: "API", UNKNOWN: "?"}.get(data.connection)
+    # A question mark alone says nothing. It belongs beside a cost or a cache clock.
+    figures = (data.cost_usd, data.cost_credits, data.cache_touched_at, data.prompt_cache)
+    if badge is None or (badge == "?" and all(figure is None for figure in figures)):
+        return None
+    detail = _clip(_clean_text(data.connection_detail), 16)
+    # An API key shows in another colour than a plan.
+    return _Said(f"{badge}·{detail}" if detail else badge, "accent" if badge == "API" else "state")
+
+
+def _priced(data: FooterInput, view: _View, text: str) -> str:
+    """A plan has no price for one request. Its dollars are what the API would cost."""
+    by_plan = view.provider_rules and data.connection == SUBSCRIPTION
+    return f"API-equiv {text}" if by_plan else text
 
 
 def _cache_saved(data: FooterInput, _view: _View) -> _Said | None:
     saved = data.cache_saved_usd
     if saved is None or saved < 0.0001:
         return None
-    return _Said(f"provider cache saved ~{_usd(saved)} last call", "usage")
+    return _Said(
+        f"provider cache saved {_priced(data, _view, f'~{_usd(saved)}')} last call", "usage"
+    )
 
 
 def _session_cost(data: FooterInput, _view: _View) -> _Said | None:
@@ -431,8 +530,9 @@ def _session_cost(data: FooterInput, _view: _View) -> _Said | None:
         text = f"${data.cost_usd:.4f}"
         if turn is not None and turn >= 0.0001:
             text += f" (+${turn:.2f})" if turn >= 0.01 else f" (+${turn:.4f})"
-        costs.append(text)
+        costs.append(_priced(data, _view, text))
     if data.cost_credits is not None:
+        # Credits are what a plan really uses.
         costs.append(f"{data.cost_credits:.2f} credits")
     return _Said(f"session {', '.join(costs)}", "usage") if costs else None
 
@@ -453,7 +553,8 @@ def _daily_budget(data: FooterInput, _view: _View) -> _Said | None:
         return _Said(f"cap ${budget:.2f}/d", "limit")
     alert = spent / budget >= _BUDGET_WARN_RATIO
     tone = "danger" if spent >= budget else "warn" if alert else "limit"
-    return _Said(f"today ${spent:.2f}/${budget:.2f}{'!' if alert else ''}", tone, alert)
+    figure = _priced(data, _view, f"${spent:.2f}/${budget:.2f}")
+    return _Said(f"today {figure}{'!' if alert else ''}", tone, alert)
 
 
 def _advisory(data: FooterInput, _view: _View) -> _Said | None:
@@ -519,14 +620,14 @@ def _proxy_cost(data: FooterInput, _view: _View) -> _Said | None:
     known = _known(cost)
     if known is None or cost.get("basis") not in ("provider_bill", "rate_card"):
         return None
-    return _Said(f"proxy {known[1]}{_usd(known[0])}", "usage")
+    return _Said(f"proxy {_priced(data, _view, f'{known[1]}{_usd(known[0])}')}", "usage")
 
 
-def _burn_rate(data: FooterInput, _view: _View) -> _Said | None:
+def _burn_rate(data: FooterInput, view: _View) -> _Said | None:
     usd = _known(_part(data, "state", "burn_usd_per_turn"))
     tokens = _known(_part(data, "state", "burn_tokens_per_turn"))
     if usd is not None:
-        text = f"burn {usd[1]}{_usd(usd[0])}/turn"
+        text = f"burn {_priced(data, view, f'{usd[1]}{_usd(usd[0])}')}/turn"
     elif tokens is not None:
         text = f"burn {tokens[1]}{_tokens(tokens[0])} tokens/turn"
     else:
@@ -548,7 +649,7 @@ def _runway(data: FooterInput, _view: _View) -> _Said | None:
     return _Said(f"runway ~{turns} turn{plural} ({limit})", "warn" if alert else "limit", alert)
 
 
-def _forecast(data: FooterInput, _view: _View) -> _Said | None:
+def _forecast(data: FooterInput, view: _View) -> _Said | None:
     forecast = _part(data, "forecast")
     if forecast.get("status") != "available":
         return None
@@ -565,7 +666,9 @@ def _forecast(data: FooterInput, _view: _View) -> _Said | None:
             and high is not None
             and low <= high
         ):
-            return _Said(f"remain est {show(low)}-{show(high)}{unit} (50%)", "usage")
+            text = f"{show(low)}-{show(high)}"
+            text = _priced(data, view, text) if show is _usd else text
+            return _Said(f"remain est {text}{unit} (50%)", "usage")
     return None
 
 
@@ -596,6 +699,7 @@ _WIDGETS = (
     ),
     FooterWidget("cache-hit", "the share of the last prompt from the cache", 2, _cache_hit),
     FooterWidget("cache-ttl", "when the prompt cache expires", 1, _cache_ttl, can_alert=True),
+    FooterWidget("connection", "Sub / API badge: a plan or an API key", 2, _connection),
     FooterWidget(
         "cache-saved", "what the cache saved on the last request, at list prices", 6, _cache_saved
     ),
@@ -648,6 +752,7 @@ def build_footer_model(
     A narrow footer (below 95 columns) uses the short form of the cache expiry.
     """
     compact = max_columns is not None and max_columns < _COMPACT_COLUMNS
+    provider_rules = "connection" in layout.items
     rows: list[tuple[FooterSegment, ...]] = []
     for names in layout.rows:
         row: list[FooterSegment] = []
@@ -655,7 +760,7 @@ def build_footer_model(
             widget = WIDGET_REGISTRY.get(name)
             if widget is None:
                 continue
-            said = widget.build(data, _View(compact, row[-1].id if row else ""))
+            said = widget.build(data, _View(compact, row[-1].id if row else "", provider_rules))
             if said is None or not said.text:
                 continue
             mode = layout.modes.get(name, widget.mode) if widget.can_alert else ALWAYS

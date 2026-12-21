@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from tokenpak.companion._footer import _table
+from tokenpak.status._footer_engine import API, SUBSCRIPTION
 
 from . import _mcp_env
 from .mcp_config import SERVER_NAME
@@ -30,6 +31,8 @@ else:
 __all__: list[str] = []
 
 SWITCH = "TOKENPAK_CODEX_STATUSLINE"
+#: ``subscription`` or ``api``. The footer reads it, and a user can set it.
+CONNECTION = "TOKENPAK_CONNECTION"
 _FEATURE = "tui_extensions_statusline"
 _PROVIDER = {"server": SERVER_NAME, "tool": "tokenpak_statusline"}
 _TABLES = ("tui", "features", "mcp_servers")
@@ -76,6 +79,39 @@ def problem(
         return "the MCP server of TokenPak or its footer is switched off in Codex"
     if _first(layers, "features", _FEATURE) is False or not _supported(args, binary, home, environ):
         return "this Codex has no status lines of MCP servers, or they are switched off"
+    return ""
+
+
+def sign_in(*, binary: str, home: Path, environ: Mapping[str, str]) -> str:
+    """``subscription`` for a ChatGPT sign-in, ``api`` for an API key, else an empty text.
+
+    Codex says it on its error output. An older Codex shows a part of the key there.
+    That output goes to a temporary file, which is deleted when this function ends, and
+    only the kind of sign-in is kept.
+    """
+    env = {name: value for name, value in environ.items() if name != "CODEX_HOME"}
+    if home.is_dir():
+        env["CODEX_HOME"] = str(home)
+    try:
+        with tempfile.TemporaryFile() as output:
+            answer = subprocess.run(
+                [binary, "login", "status"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=output,
+                timeout=_PROBE_SECONDS,
+            )
+            output.seek(0)
+            lines = output.read(8192).decode("utf-8", "replace").splitlines()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    for line in lines if answer.returncode == 0 else ():
+        if line.startswith("Logged in using ChatGPT"):
+            return SUBSCRIPTION
+        # Newer: "API key configured - ***". Older: "Logged in using an API key - sk-…".
+        if line.startswith(("API key configured", "Logged in using an API key")):
+            return API
     return ""
 
 
