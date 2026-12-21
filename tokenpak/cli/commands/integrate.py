@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import os
 import shutil
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -580,6 +582,107 @@ def _cursor_settings_path() -> Optional[Path]:
     return None
 
 
+_CURSOR_MANAGED_KEYS: tuple[str, ...] = (
+    "cursor.general.openaiBaseUrl",
+    "cursor.general.anthropicBaseUrl",
+)
+_AIDER_MANAGED_KEYS: tuple[str, ...] = (
+    "openai-api-base",
+    "anthropic-api-base",
+)
+_CONTINUE_MANAGED_TITLES: tuple[str, ...] = (
+    "tokenpak-sonnet",
+    "tokenpak-opus",
+    "tokenpak-gpt4o",
+)
+_CLAUDE_TIER_DEFAULT_MODES: frozenset[str] = frozenset({"plan", "acceptEdits", "bypassPermissions"})
+
+
+def _latest_file_backup(path: Path) -> Optional[Path]:
+    """Return the newest timestamped ``<name>.bak.<ns>`` backup, or legacy ``<name>.bak``."""
+    if not path.parent.exists():
+        return None
+    legacy = path.with_name(f"{path.name}.bak")
+    prefix = f"{legacy.name}."
+    backups = (
+        candidate
+        for candidate in path.parent.glob(f"{prefix}*")
+        if candidate.name[len(prefix) :].isascii()
+        and candidate.name[len(prefix) :].isdigit()
+        and candidate.is_file()
+    )
+    return max(
+        backups,
+        key=lambda candidate: int(candidate.name[len(prefix) :]),
+        default=legacy if legacy.is_file() else None,
+    )
+
+
+def _create_timestamped_backup(path: Path) -> Optional[Path]:
+    """Create an exclusive owner-only ``<name>.bak.<ns>`` snapshot of *path*."""
+    if not path.is_file():
+        return None
+    latest = _latest_file_backup(path)
+    timestamp = time.time_ns()
+    if latest is not None:
+        prefix = f"{path.name}.bak."
+        if latest.name.startswith(prefix):
+            suffix = latest.name[len(prefix) :]
+            if suffix.isascii() and suffix.isdigit():
+                timestamp = max(timestamp, int(suffix) + 1)
+    while True:
+        bak = path.with_name(f"{path.name}.bak.{timestamp}")
+        try:
+            fd = os.open(bak, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            timestamp += 1
+        else:
+            break
+    try:
+        with os.fdopen(fd, "wb") as backup, path.open("rb") as source:
+            shutil.copyfileobj(source, backup)
+    except BaseException:
+        bak.unlink(missing_ok=True)
+        raise
+    return bak
+
+
+def _target_from_backup(bak: Path) -> Path:
+    """Derive the original target file path from ``<file>.bak.<ns>`` or ``<file>.bak``."""
+    name = bak.name
+    marker = ".bak."
+    idx = name.rfind(marker)
+    if idx > 0:
+        suffix = name[idx + len(marker) :]
+        if suffix.isascii() and suffix.isdigit():
+            return bak.with_name(name[:idx])
+    if name.endswith(".bak") and len(name) > 4:
+        return bak.with_name(name[:-4])
+    return bak.with_name(bak.stem)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write UTF-8 *text* atomically to *path* via temp file + ``os.replace``.
+
+    Writes encoded bytes directly so CRLF vs LF line endings are preserved
+    identically on both POSIX and Windows without newline translation.
+    """
+    from tokenpak.cli.commands.install import _atomic_replacement
+
+    encoded = text.encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _atomic_replacement(path) as tmp:
+        tmp.write_bytes(encoded)
+
+
+def _load_json_dict(path: Path) -> dict[str, Any]:
+    """Parse *path* as a JSON object; raise ``ValueError`` otherwise."""
+    data = json.loads(path.read_bytes())
+    if not isinstance(data, dict):
+        raise ValueError(f"expected a JSON object at the top level, found {type(data).__name__}")
+    return data
+
+
 def _apply_cursor(proxy_url: str) -> ApplyResult:
     """Write cursor.general.openaiBaseUrl + anthropic equivalents into Cursor settings.json.
 
@@ -588,8 +691,6 @@ def _apply_cursor(proxy_url: str) -> ApplyResult:
     ones (`cursor.general.*`). We never touch the user's API key; the user
     must set that themselves through Cursor's UI.
     """
-    import shutil as _shutil
-
     settings_path = _cursor_settings_path()
     if settings_path is None:
         return ApplyResult(
@@ -602,20 +703,13 @@ def _apply_cursor(proxy_url: str) -> ApplyResult:
     try:
         settings_path.parent.mkdir(parents=True, exist_ok=True)
         if settings_path.exists():
-            bak = settings_path.with_suffix(".json.bak")
-            _shutil.copy2(settings_path, bak)
-            import json as _json
-
             try:
-                config = _json.loads(settings_path.read_text(encoding="utf-8"))
-                if not isinstance(config, dict):
-                    config = {}
+                config = _load_json_dict(settings_path)
             except Exception as exc:
                 return ApplyResult(
                     ok=False,
-                    summary="Could not parse existing Cursor settings.json.",
+                    summary="Could not parse existing Cursor settings.json — left unchanged.",
                     error=str(exc),
-                    backup_path=str(bak),
                 )
         else:
             config = {}
@@ -634,17 +728,15 @@ def _apply_cursor(proxy_url: str) -> ApplyResult:
                 changes.append(f"{k}: {prev or '(unset)'} → {v}")
 
         if not changes:
+            existing_bak = _latest_file_backup(settings_path)
             return ApplyResult(
                 ok=True,
                 summary="Cursor already configured — no changes.",
-                backup_path=str(bak) if bak else None,
+                backup_path=str(existing_bak) if existing_bak else None,
             )
 
-        import json as _json2
-
-        tmp = settings_path.with_suffix(".json.tmp")
-        tmp.write_text(_json2.dumps(config, indent=2), encoding="utf-8")
-        os.replace(tmp, settings_path)
+        bak = _create_timestamped_backup(settings_path)
+        _atomic_write_text(settings_path, json.dumps(config, indent=2) + "\n")
 
         rollback = (
             f"cp {bak} {settings_path}"
@@ -660,14 +752,9 @@ def _apply_cursor(proxy_url: str) -> ApplyResult:
             rollback_cmd=rollback,
         )
     except Exception as exc:
-        if bak is not None and settings_path.exists():
-            try:
-                _shutil.copy2(bak, settings_path)
-            except Exception:
-                pass
         return ApplyResult(
             ok=False,
-            summary="Cursor apply failed (rollback attempted).",
+            summary="Cursor apply failed.",
             error=str(exc),
             backup_path=str(bak) if bak else None,
         )
@@ -698,8 +785,6 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
     set the base URLs — the user keeps their own API keys in ~/.aider.conf.yml
     or env vars.
     """
-    import shutil as _shutil
-
     conf = Path.home() / ".aider.conf.yml"
     openai_base = proxy_url.rstrip("/") + "/v1"
 
@@ -707,46 +792,47 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
     try:
         existing = ""
         if conf.exists():
-            bak = conf.with_suffix(".yml.bak")
-            _shutil.copy2(conf, bak)
-            existing = conf.read_text(encoding="utf-8")
+            existing = conf.read_bytes().decode("utf-8")
 
+        newline = "\r\n" if "\r\n" in existing else "\n"
         # Simple key-rewrite over the YAML text. Aider's config is flat, so we
-        # can safely do line-level matching for the two keys we manage without
-        # needing a YAML parser. Any key we didn't write gets preserved.
+        # can safely do top-level line matching for the two keys we manage
+        # without needing a YAML parser. Any key we didn't write is preserved.
         lines = existing.splitlines() if existing else []
         managed_keys = {
             "openai-api-base": openai_base,
             "anthropic-api-base": proxy_url,
         }
         seen: dict[str, int] = {}
+        changes: list[str] = []
         for i, line in enumerate(lines):
-            stripped = line.lstrip()
-            for key in managed_keys:
-                if stripped.startswith(f"{key}:"):
-                    lines[i] = f"{key}: {managed_keys[key]}"
+            if line != line.lstrip():
+                continue
+            for key, val in managed_keys.items():
+                if line.startswith(f"{key}:"):
+                    desired = f"{key}: {val}"
+                    if line != desired:
+                        lines[i] = desired
+                        changes.append(f"set {key}: {val}")
                     seen[key] = i
                     break
 
-        changes: list[str] = []
         for key, val in managed_keys.items():
             if key not in seen:
                 lines.append(f"{key}: {val}")
                 changes.append(f"added {key}: {val}")
-            else:
-                changes.append(f"set {key}: {val}")
 
-        new_text = "\n".join(lines).strip() + "\n"
-        if new_text == existing:
+        if not changes:
+            existing_bak = _latest_file_backup(conf)
             return ApplyResult(
                 ok=True,
                 summary="Aider already configured — no changes.",
-                backup_path=str(bak) if bak else None,
+                backup_path=str(existing_bak) if existing_bak else None,
             )
 
-        tmp = conf.with_suffix(".yml.tmp")
-        tmp.write_text(new_text, encoding="utf-8")
-        os.replace(tmp, conf)
+        new_text = newline.join(lines) + newline
+        bak = _create_timestamped_backup(conf)
+        _atomic_write_text(conf, new_text)
 
         rollback = (
             f"cp {bak} {conf}"
@@ -762,14 +848,9 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
             rollback_cmd=rollback,
         )
     except Exception as exc:
-        if bak is not None:
-            try:
-                _shutil.copy2(bak, conf)
-            except Exception:
-                pass
         return ApplyResult(
             ok=False,
-            summary="Aider apply failed (rollback attempted).",
+            summary="Aider apply failed.",
             error=str(exc),
             backup_path=str(bak) if bak else None,
         )
@@ -783,8 +864,6 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
     stdlib-only companion. If only config.yaml exists we fall back to
     print-only with a helpful error rather than clobber the user's YAML.
     """
-    import shutil as _shutil
-
     continue_dir = Path.home() / ".continue"
     config_json = continue_dir / "config.json"
     config_yaml = continue_dir / "config.yaml"
@@ -802,18 +881,13 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
     try:
         continue_dir.mkdir(parents=True, exist_ok=True)
         if config_json.exists():
-            bak = config_json.with_suffix(".json.bak")
-            _shutil.copy2(config_json, bak)
-            import json as _json
-
             try:
-                config = _json.loads(config_json.read_text(encoding="utf-8"))
+                config = _load_json_dict(config_json)
             except Exception as exc:
                 return ApplyResult(
                     ok=False,
-                    summary="Could not parse existing config.json.",
+                    summary="Could not parse existing config.json — left unchanged.",
                     error=str(exc),
-                    backup_path=str(bak),
                 )
         else:
             config = {}
@@ -824,7 +898,6 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
                 ok=False,
                 summary="config.json 'models' field is not a list — refusing to touch.",
                 error="models_not_list",
-                backup_path=str(bak) if bak else None,
             )
 
         openai_base = proxy_url.rstrip("/") + "/v1"
@@ -868,18 +941,15 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
                 changes.append(f"added model: {title}")
 
         if not changes:
+            existing_bak = _latest_file_backup(config_json)
             return ApplyResult(
                 ok=True,
                 summary="Continue.dev already configured — no changes.",
-                backup_path=str(bak) if bak else None,
+                backup_path=str(existing_bak) if existing_bak else None,
             )
 
-        # Atomic write
-        import json as _json2
-
-        tmp = config_json.with_suffix(".json.tmp")
-        tmp.write_text(_json2.dumps(config, indent=2), encoding="utf-8")
-        os.replace(tmp, config_json)
+        bak = _create_timestamped_backup(config_json)
+        _atomic_write_text(config_json, json.dumps(config, indent=2) + "\n")
 
         rollback = (
             f"cp {bak} {config_json}"
@@ -894,22 +964,18 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
             rollback_cmd=rollback,
         )
     except Exception as exc:
-        if bak is not None and config_json.exists():
-            try:
-                _shutil.copy2(bak, config_json)
-            except Exception:
-                pass
         return ApplyResult(
             ok=False,
-            summary="Continue.dev apply failed (rollback attempted).",
+            summary="Continue.dev apply failed.",
             error=str(exc),
             backup_path=str(bak) if bak else None,
         )
 
 
 # ---------------------------------------------------------------------------
-# Backup locators — return existing .bak path for --revert, or None.
-# Claude Code uses timestamped backups. Other appliers use <original_path>.bak.
+# Backup locators — return existing latest backup path for --revert, or None.
+# All appliers create timestamped ``<file>.bak.<ns>`` backups and fall back to
+# legacy ``<file>.bak`` files created by older versions.
 # ---------------------------------------------------------------------------
 
 
@@ -926,18 +992,15 @@ def _bak_cursor() -> Optional[Path]:
     p = _cursor_settings_path()
     if p is None:
         return None
-    bak = p.with_suffix(".json.bak")
-    return bak if bak.exists() else None
+    return _latest_file_backup(p)
 
 
 def _bak_aider() -> Optional[Path]:
-    bak = Path.home() / ".aider.conf.yml.bak"
-    return bak if bak.exists() else None
+    return _latest_file_backup(Path.home() / ".aider.conf.yml")
 
 
 def _bak_continue() -> Optional[Path]:
-    bak = Path.home() / ".continue" / "config.json.bak"
-    return bak if bak.exists() else None
+    return _latest_file_backup(Path.home() / ".continue" / "config.json")
 
 
 # ---------------------------------------------------------------------------
@@ -1079,8 +1142,198 @@ def _verify_continue(proxy_url: str) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 
+def _surgical_revert_cursor(target: Path, bak: Path) -> ApplyResult:
+    """Restore only TokenPak-managed Cursor keys while preserving intervening edits."""
+    try:
+        current = _load_json_dict(target)
+    except Exception as exc:
+        return ApplyResult(
+            ok=False,
+            summary=f"Could not parse current {target} for safe revert — left unchanged.",
+            error=str(exc),
+            backup_path=str(bak),
+            rollback_cmd=f"cp {bak} {target}",
+        )
+    original = _load_json_dict(bak)
+    changes: list[str] = []
+    for key in _CURSOR_MANAGED_KEYS:
+        if key in original:
+            if current.get(key) != original[key]:
+                current[key] = original[key]
+                changes.append(f"restored {key} from {bak.name}")
+        elif key in current:
+            current.pop(key, None)
+            changes.append(f"removed {key}")
+    _atomic_write_text(target, json.dumps(current, indent=2) + "\n")
+    return ApplyResult(
+        ok=True,
+        summary=f"Reverted TokenPak settings in {target} from {bak.name} (other edits preserved).",
+        changes=changes or [f"verified TokenPak keys in {target} match {bak.name}"],
+        backup_path=str(bak),
+    )
+
+
+def _surgical_revert_continue(target: Path, bak: Path) -> ApplyResult:
+    """Restore only TokenPak-managed Continue.dev model entries, preserving user edits."""
+    try:
+        current = _load_json_dict(target)
+    except Exception as exc:
+        return ApplyResult(
+            ok=False,
+            summary=f"Could not parse current {target} for safe revert — left unchanged.",
+            error=str(exc),
+            backup_path=str(bak),
+            rollback_cmd=f"cp {bak} {target}",
+        )
+    original = _load_json_dict(bak)
+    orig_models = original.get("models")
+    orig_managed: dict[str, dict[str, Any]] = {}
+    if isinstance(orig_models, list):
+        for item in orig_models:
+            if isinstance(item, dict) and item.get("title") in _CONTINUE_MANAGED_TITLES:
+                orig_managed[str(item["title"])] = item
+
+    cur_models = current.get("models")
+    changes: list[str] = []
+    if isinstance(cur_models, list):
+        new_models: list[Any] = []
+        restored_titles: set[str] = set()
+        for item in cur_models:
+            if isinstance(item, dict) and item.get("title") in _CONTINUE_MANAGED_TITLES:
+                title = str(item["title"])
+                if title in orig_managed and title not in restored_titles:
+                    new_models.append(orig_managed[title])
+                    restored_titles.add(title)
+                    if item != orig_managed[title]:
+                        changes.append(f"restored model: {title}")
+                else:
+                    changes.append(f"removed model: {title}")
+            else:
+                new_models.append(item)
+        for title, orig_item in orig_managed.items():
+            if title not in restored_titles:
+                new_models.append(orig_item)
+                changes.append(f"restored model: {title}")
+        if "models" not in original and not new_models:
+            current.pop("models", None)
+        else:
+            current["models"] = new_models
+
+    _atomic_write_text(target, json.dumps(current, indent=2) + "\n")
+    return ApplyResult(
+        ok=True,
+        summary=f"Reverted TokenPak models in {target} from {bak.name} (other edits preserved).",
+        changes=changes or [f"verified TokenPak models in {target} match {bak.name}"],
+        backup_path=str(bak),
+    )
+
+
+def _surgical_revert_aider(target: Path, bak: Path) -> ApplyResult:
+    """Restore only TokenPak-managed Aider base-URL keys, preserving user lines."""
+    current_text = target.read_bytes().decode("utf-8")
+    orig_text = bak.read_bytes().decode("utf-8")
+    newline = "\r\n" if "\r\n" in current_text else "\n"
+
+    orig_lines: dict[str, str] = {}
+    for line in orig_text.splitlines():
+        if line != line.lstrip():
+            continue
+        for key in _AIDER_MANAGED_KEYS:
+            if line.startswith(f"{key}:"):
+                orig_lines[key] = line
+                break
+
+    out_lines: list[str] = []
+    restored: set[str] = set()
+    changes: list[str] = []
+    for line in current_text.splitlines():
+        matched_key: Optional[str] = None
+        if line == line.lstrip():
+            for key in _AIDER_MANAGED_KEYS:
+                if line.startswith(f"{key}:"):
+                    matched_key = key
+                    break
+        if matched_key is None:
+            out_lines.append(line)
+            continue
+        if matched_key in orig_lines and matched_key not in restored:
+            if line != orig_lines[matched_key]:
+                changes.append(f"restored {matched_key}")
+            out_lines.append(orig_lines[matched_key])
+            restored.add(matched_key)
+        else:
+            changes.append(f"removed {matched_key}")
+
+    for key, orig_line in orig_lines.items():
+        if key not in restored:
+            out_lines.append(orig_line)
+            changes.append(f"restored {key}")
+
+    rendered = (newline.join(out_lines) + newline) if out_lines else ""
+    _atomic_write_text(target, rendered)
+    return ApplyResult(
+        ok=True,
+        summary=f"Reverted TokenPak settings in {target} from {bak.name} (other edits preserved).",
+        changes=changes or [f"verified TokenPak keys in {target} match {bak.name}"],
+        backup_path=str(bak),
+    )
+
+
+def _surgical_revert_claude_code(target: Path, bak: Path) -> Optional[ApplyResult]:
+    """Surgically revert TokenPak keys in Claude Code settings when TokenPak-managed.
+
+    Returns ``None`` to fall back to whole-file restore when *target* does not
+    carry TokenPak's installed marker (e.g. a wiped or synthetic file).
+    """
+    from tokenpak.cli.commands.install import _INSTALLED_BASE_URL_KEY
+
+    try:
+        current = _load_json_dict(target)
+        original = _load_json_dict(bak)
+    except Exception:
+        return None
+    cur_env = current.get("env")
+    if not isinstance(cur_env, dict) or _INSTALLED_BASE_URL_KEY not in cur_env:
+        return None
+
+    orig_env = original.get("env") if isinstance(original.get("env"), dict) else {}
+    changes: list[str] = []
+    for key in ("ANTHROPIC_BASE_URL", _INSTALLED_BASE_URL_KEY, "TOKENPAK_PROFILE"):
+        if key in orig_env:
+            if cur_env.get(key) != orig_env[key]:
+                cur_env[key] = orig_env[key]
+                changes.append(f"restored env.{key} from {bak.name}")
+        elif key in cur_env:
+            cur_env.pop(key, None)
+            changes.append(f"removed env.{key}")
+    if not cur_env and "env" not in original:
+        current.pop("env", None)
+
+    cur_perms = current.get("permissions")
+    orig_perms = original.get("permissions")
+    if isinstance(cur_perms, dict) and cur_perms.get("defaultMode") in _CLAUDE_TIER_DEFAULT_MODES:
+        orig_has_mode = isinstance(orig_perms, dict) and "defaultMode" in orig_perms
+        if orig_has_mode:
+            if cur_perms.get("defaultMode") != orig_perms["defaultMode"]:
+                cur_perms["defaultMode"] = orig_perms["defaultMode"]
+                changes.append(f"restored permissions.defaultMode from {bak.name}")
+        else:
+            cur_perms.pop("defaultMode", None)
+            changes.append("removed permissions.defaultMode")
+            if not cur_perms and "permissions" not in original:
+                current.pop("permissions", None)
+
+    _atomic_write_text(target, json.dumps(current, indent=2) + "\n")
+    return ApplyResult(
+        ok=True,
+        summary=f"Reverted TokenPak settings in {target} from {bak.name} (other edits preserved).",
+        changes=changes or [f"verified TokenPak keys in {target} match {bak.name}"],
+        backup_path=str(bak),
+    )
+
+
 def _revert_integration(integration: Integration) -> ApplyResult:
-    """Restore the most recent .bak for the given integration target."""
+    """Revert TokenPak changes using the most recent backup without clobbering user edits."""
     if integration.backup_locator is None:
         return ApplyResult(
             ok=False,
@@ -1095,11 +1348,19 @@ def _revert_integration(integration: Integration) -> ApplyResult:
         )
     from tokenpak.cli.commands.install import _atomic_replacement
 
-    target_name = bak.stem
-    if integration.key == "claude-code" and target_name == "settings.json.bak":
-        target_name = "settings.json"
-    target = bak.with_name(target_name)
+    target = _target_from_backup(bak)
     try:
+        if target.is_file():
+            if integration.key == "cursor":
+                return _surgical_revert_cursor(target, bak)
+            if integration.key == "continue":
+                return _surgical_revert_continue(target, bak)
+            if integration.key == "aider":
+                return _surgical_revert_aider(target, bak)
+            if integration.key == "claude-code":
+                surgical = _surgical_revert_claude_code(target, bak)
+                if surgical is not None:
+                    return surgical
         with _atomic_replacement(target) as tmp:
             shutil.copy2(bak, tmp)
         return ApplyResult(
