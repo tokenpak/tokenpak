@@ -173,9 +173,6 @@ from .proxy_auth import (
     _is_proxy_credential,
 )
 from .proxy_auth import (
-    _is_proxy_credential,
-)
-from .proxy_auth import (
     check_proxy_auth as _check_proxy_auth,
 )
 from .proxy_auth import (
