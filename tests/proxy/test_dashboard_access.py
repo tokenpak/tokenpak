@@ -34,6 +34,7 @@ DATA = (
     "/trace/last",
     "/v1/sessions?limit=1",
     "/v1/dashboard/summary?hours=1",
+    "/v1/guard/summary?hours=1",
     "/v1/spend-guard/summary?hours=1",
 )
 

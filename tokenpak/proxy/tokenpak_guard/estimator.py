@@ -1,0 +1,340 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Token + cost projection for spend guard preflight.
+
+Single source of truth for pricing is :mod:`tokenpak.models` — we never
+duplicate the rate map (``feedback_always_dynamic``).
+
+Text retains a cheap character heuristic. Media uses bounded header decoding
+and provider sizing rules; provider usage can supply a higher input floor.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from tokenpak.core import shared_json
+
+from .contracts import RiskEstimate
+
+if TYPE_CHECKING:
+    from .usage_anchor import Projection
+
+__all__ = ["RiskEstimate", "estimate"]
+
+# char-per-token heuristic. Anthropic tokens are ~3.6 chars on average
+# for English; using 4 keeps us conservative-on-the-low-side.
+_CHARS_PER_TOKEN = 4
+
+# Default max_tokens when caller didn't set one. Anthropic API requires
+# max_tokens to be set, so this is mostly a safety net for malformed
+# requests (output cost is bounded by what the model is allowed to produce).
+_DEFAULT_OUTPUT_TOKENS = 4096
+
+# Limit of an allowance when the context window of the model is unknown.
+_LARGEST_WINDOW = 1_000_000
+
+# Parts of an OpenAI Chat message, next to its content, that the model reads.
+_CHAT_MESSAGE_PARTS = ("tool_calls", "function_call", "reasoning_content", "reasoning", "refusal")
+
+
+@dataclass
+class InputSize:
+    """Estimated input of one request.
+
+    ``files`` is the share of ``cached + fresh`` that stands for images, audio
+    and documents. ``unreadable`` comes on top of both: an allowance for files
+    and images whose size the request does not show.
+    """
+
+    cached: int = 0
+    fresh: int = 0
+    files: int = 0
+    unreadable: int = 0
+
+
+# Fields of a content block that are no text for the model. The signatures of Gemini
+# have a block of their own.
+_NO_INPUT = ("cache_control", "signature", "thoughtSignature", "thought_signature", "type")
+
+
+def _count_text_tokens(text: str) -> int:
+    """Cheap character-based token count.
+
+    Returns 0 for empty/None inputs. Used both for the new request body and
+    for prior cached context size estimation.
+    """
+    if not text:
+        return 0
+    return max(1, len(text) // _CHARS_PER_TOKEN)
+
+
+def _content_tokens(value: Any, model: str, size: InputSize, *, anthropic: bool) -> int:
+    """Tokens of one content value. Adds its files and allowances to ``size``."""
+    from ._gemini import FILE, file_size
+    from .media import audio_size, document_size, image_size
+
+    total = 0
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            total += _count_text_tokens(item)
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif not isinstance(item, dict):
+            total += _count_text_tokens(str(item)) if item is not None else 0
+        else:
+            kind = item.get("type")
+            if kind in ("tool_use", "server_tool_use", "function_call", "custom_tool_call"):
+                # Tool arguments are JSON text even when they describe media.
+                total += _count_text_tokens(json.dumps(item, ensure_ascii=False, default=str))
+            elif kind in ("image", "input_image", "image_url", "input_audio"):
+                if kind == "input_audio":
+                    known, unreadable = audio_size(item)
+                else:
+                    known, unreadable = image_size(item, model, anthropic=anthropic)
+                total += known
+                size.files += known
+                size.unreadable += unreadable
+            elif kind in ("document", "input_file", "file"):
+                source = item.get("source") or {}
+                if isinstance(source, dict) and source.get("type") == "text":
+                    total += _count_text_tokens(source.get("data") or "")
+                elif isinstance(source, dict) and source.get("type") == "content":
+                    stack.append(source.get("content"))
+                else:
+                    known, unreadable = document_size(item, model, anthropic=anthropic)
+                    total += known
+                    size.files += known
+                    size.unreadable += unreadable
+            elif kind == FILE:
+                known, unreadable = file_size(item, model)
+                total += known
+                size.files += known
+                size.unreadable += unreadable
+            elif kind in ("text", "input_text", "output_text", "summary_text"):
+                total += _count_text_tokens(item.get("text") or "")
+            elif kind == "thinking":
+                total += _count_text_tokens(item.get("thinking") or item.get("text") or "")
+            elif kind == "redacted_thinking":
+                total += _count_text_tokens(item.get("data") or item.get("text") or "")
+            else:
+                for key, child in item.items():
+                    if key not in _NO_INPUT:
+                        total += _count_text_tokens(str(key))
+                        stack.append(child)
+    return total
+
+
+def _walk_messages_body(body_json: dict[str, Any], model: str, size: InputSize) -> None:
+    """Walk an Anthropic ``/v1/messages`` or OpenAI ``/chat/completions`` body.
+
+    - cached: tokens in messages that look cached (any block with
+      ``cache_control`` set, or the first system block)
+    - fresh: tokens in messages that don't carry a cache marker — these are
+      "new" content to be tokenized fresh.
+    """
+    from .media import is_openai_model
+
+    model = model or str(body_json.get("model") or "")
+    anthropic = not is_openai_model(model)
+    cached = 0
+    fresh = 0
+
+    # System block(s)
+    sys_block = body_json.get("system")
+    if isinstance(sys_block, str):
+        # String system prompt — Anthropic auto-caches large ones, so we
+        # treat it as cached.
+        cached += _count_text_tokens(sys_block)
+    elif isinstance(sys_block, list):
+        for blk in sys_block:
+            if not isinstance(blk, dict):
+                continue
+            txt = blk.get("text", "") or ""
+            if blk.get("cache_control"):
+                cached += _count_text_tokens(txt)
+            else:
+                # Without explicit cache_control, system blocks tend to be
+                # cached implicitly by Anthropic for repeat content.
+                cached += _count_text_tokens(txt)
+
+    # Messages
+    for msg in body_json.get("messages", []) or []:
+        if not isinstance(msg, dict):
+            continue
+        for part in _CHAT_MESSAGE_PARTS:
+            value = msg.get(part)
+            if value:
+                fresh += _count_text_tokens(
+                    value
+                    if isinstance(value, str)
+                    else json.dumps(value, ensure_ascii=False, default=str)
+                )
+        content = msg.get("content")
+        if isinstance(content, str):
+            fresh += _count_text_tokens(content)
+            continue
+        if not isinstance(content, list):
+            continue
+        for blk in content:
+            if not isinstance(blk, dict):
+                continue
+            n = _content_tokens(blk, model, size, anthropic=anthropic)
+            if blk.get("cache_control"):
+                cached += n
+            else:
+                fresh += n
+
+    # Tools schema (large in long agent loops)
+    tools = body_json.get("tools") or []
+    if isinstance(tools, list) and tools:
+        # Tools are stable across a session — almost always cached.
+        cached += _count_text_tokens(json.dumps(tools, ensure_ascii=False, default=str))
+
+    size.cached += cached
+    size.fresh += fresh
+
+
+def measure(body_json: dict[str, Any], model: str) -> InputSize:
+    """Estimate the input of a request, excluding transport and output controls."""
+    from ._gemini import guard_view
+
+    size = InputSize()
+    body_json = guard_view(body_json)
+    if "messages" in body_json:
+        _walk_messages_body(body_json, model, size)
+        return size
+    size.cached = _content_tokens(body_json.get("instructions"), model, size, anthropic=False)
+    if body_json.get("tools"):
+        size.cached += _count_text_tokens(
+            json.dumps(body_json["tools"], ensure_ascii=False, default=str)
+        )
+    field = "input" if "input" in body_json else "prompt"
+    size.fresh = _content_tokens(body_json.get(field), model, size, anthropic=False)
+    return size
+
+
+def answer_count(body_json: dict[str, Any]) -> int:
+    """How many answers the request asks for. Each one has its own output limit."""
+    answers = body_json.get("n")
+    return answers if type(answers) is int and answers > 1 else 1
+
+
+def structural_tokens(body_json: dict[str, Any], model: str) -> tuple[int, int, int]:
+    """Return total/cached/fresh input. Allowances count as fresh input."""
+    size = measure(body_json, model)
+    fresh = size.fresh + size.unreadable
+    return size.cached + fresh, size.cached, fresh
+
+
+def estimate(
+    body: bytes,
+    model: str,
+    *,
+    fallback_session_tokens: int = 0,
+    projection: Projection | None = None,
+) -> RiskEstimate:
+    """Project tokens + cost for a single provider-bound request.
+
+    Parameters
+    ----------
+    body : bytes
+        Raw request body. Decoded best-effort as UTF-8 JSON.
+    model : str
+        Resolved model id (e.g. ``claude-opus-4-7``).
+    fallback_session_tokens : int
+        Provider total input plus the structural appended suffix, bound by
+        the caller to this session and model. Applies even to valid JSON.
+    projection : Projection | None
+        The same from :func:`.usage_anchor.project`. It also says which files
+        are new. The provider's count replaces the estimate of all others.
+    """
+    # Parse body
+    from ._gemini import guard_view
+
+    body_json: dict[str, Any] = {}
+    try:
+        body_json = shared_json.read(body, "replace")
+        body_json = guard_view(body_json) if isinstance(body_json, dict) else {}
+    except Exception:
+        body_json = {}
+
+    if body_json:
+        size = measure(body_json, model)
+    else:
+        # Unknown shape — fall back to whole-body fresh.
+        text = (
+            body.decode("utf-8", errors="replace") if isinstance(body, (bytes, bytearray)) else ""
+        )
+        size = InputSize(fresh=_count_text_tokens(text))
+
+    readable = size.cached + size.fresh
+    most_cached = size.cached
+    unreadable = size.unreadable
+    if projection is not None:
+        unreadable = projection.unreadable_tokens
+        if projection.new_file_tokens is not None:
+            readable += projection.new_file_tokens - size.files
+        if projection.counted_tokens is not None:
+            # The rest is new to the provider, also when a file in front of it
+            # has an estimate far above its count.
+            most_cached = min(most_cached, projection.counted_tokens)
+        readable = max(readable, projection.input_tokens)
+    if unreadable:
+        from ._context_window import get_model_max_context
+
+        # The provider refuses input beyond the window, so it cannot cost more.
+        unreadable = min(unreadable, get_model_max_context(model) or _LARGEST_WINDOW)
+    projected_input = max(readable + unreadable, fallback_session_tokens)
+    cached = min(most_cached, projected_input)
+    fresh = projected_input - cached
+    hit_ratio = cached / projected_input if projected_input else 0.0
+    projected_output = int(
+        body_json.get("max_tokens")
+        or body_json.get("max_output_tokens")
+        or body_json.get("max_completion_tokens")
+        or _DEFAULT_OUTPUT_TOKENS
+    )
+    projected_output *= answer_count(body_json)
+
+    # Pricing — always dynamic (per ``feedback_always_dynamic``). Some
+    # models cost more per token above a prompt size.
+    try:
+        from tokenpak.models import get_rates
+
+        rates = get_rates(model, input_tokens=projected_input)
+    except Exception:
+        # Most-expensive frontier-class default if the registry is wedged.
+        # Better to over-estimate and warn than silently under-block.
+        rates = {"input": 15.0, "output": 75.0, "cached": 1.50}
+
+    # Cost components: cached input gets the ``cached`` rate (~10% of input),
+    # fresh input gets full input rate, output gets output rate.
+    in_per_mtok = float(rates.get("input", 3.0))
+    out_per_mtok = float(rates.get("output", 15.0))
+    cached_per_mtok = float(rates.get("cached", in_per_mtok * 0.1))
+
+    cost = (
+        cached * cached_per_mtok / 1_000_000
+        + fresh * in_per_mtok / 1_000_000
+        + projected_output * out_per_mtok / 1_000_000
+    )
+
+    return RiskEstimate(
+        model=model,
+        current_context_tokens=cached,
+        request_tokens=fresh,
+        projected_input_tokens=projected_input,
+        projected_output_tokens=projected_output,
+        projected_cost_usd=round(cost, 6),
+        cache_hit_ratio=round(hit_ratio, 4),
+        rates={
+            "input": in_per_mtok,
+            "output": out_per_mtok,
+            "cached": cached_per_mtok,
+        },
+        unreadable_input_tokens=unreadable,
+    )

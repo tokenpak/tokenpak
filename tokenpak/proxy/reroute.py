@@ -14,7 +14,7 @@ Core economics:
     degrading answer quality; cold-starting drops stale history to ~0–250 tokens
     (or a compact TIP Handoff Pak for on-topic continuation).
 
-Modes (mirrors TIP Spend Guard):
+Modes (mirrors TokenPakGuard):
   - ``off``: disabled.
   - ``advise`` (default): evaluates every request with zero upstream calls,
     emits ``X-TokenPak-Reroute*`` headers, and writes a ready-to-use TIP Handoff
@@ -486,11 +486,11 @@ def has_reroute_skip_directive(body: Mapping[str, Any]) -> bool:
     """Return True if the latest user turn starts with ``[TIP: reroute=skip]`` / ``allow=once``.
 
     Reads Messages and Chat ``messages`` and Responses ``input`` (a string or a list of
-    items), the same turns the Spend Guard TIP header parser strips the directive from.
+    items), the same turns the TokenPakGuard TIP header parser strips the directive from.
     The last text block counts too, because Claude Code merges the next message of the
     user into the one that was paused.
     """
-    from tokenpak.proxy.spend_guard.intent import human_block
+    from tokenpak.proxy.tokenpak_guard.intent import human_block
 
     for msg in reversed(request_messages(body)):
         if isinstance(msg, Mapping) and msg.get("role") == "user":
@@ -805,7 +805,7 @@ def _prompt_rates(model: str, write_multiple: float, tokens: int) -> tuple[float
 
 def _context_window(model: str) -> Optional[int]:
     try:
-        from tokenpak.proxy.spend_guard._context_window import get_model_max_context
+        from tokenpak.proxy.tokenpak_guard._context_window import get_model_max_context
 
         return get_model_max_context(model)
     except Exception:

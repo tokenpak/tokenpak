@@ -144,6 +144,11 @@ _EXCLUDED_PREFIXES: tuple[str, ...] = (
     "tokenpak/tests/",
     "tokenpak/_snapshots/",
 )
+# Explicit, audited compatibility-shim prefixes allowed only for their own
+# deprecated-shim rule (all other naming rules still apply to these files).
+_COMPAT_SHIM_RULE_ALLOWLIST: Mapping[str, tuple[str, ...]] = {
+    "spend_guard": ("tokenpak/proxy/spend_guard/",),
+}
 _TEXT_SUFFIXES: frozenset[str] = frozenset(
     {
         ".py",
@@ -214,11 +219,12 @@ def scan_repo(
         except (OSError, UnicodeDecodeError):
             continue
         for rule_id, count in scan_text(text, rules).items():
+            shim_prefixes = _COMPAT_SHIM_RULE_ALLOWLIST.get(rule_id, ())
+            if any(norm.startswith(prefix) for prefix in shim_prefixes):
+                continue
             results[rule_id][norm] = count
     return {
-        rule_id: dict(sorted(paths.items()))
-        for rule_id, paths in sorted(results.items())
-        if paths
+        rule_id: dict(sorted(paths.items())) for rule_id, paths in sorted(results.items()) if paths
     }
 
 
