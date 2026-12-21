@@ -3109,7 +3109,7 @@
       "nosec": 0,
       "skipped_tests": 0
     },
-    "tokenpak/proxy/tokenpak_guard/tip_header.py": {
+    "tokenpak/proxy/tokenpak_guard/directive.py": {
       "CONFIDENCE.HIGH": 0,
       "CONFIDENCE.LOW": 0,
       "CONFIDENCE.MEDIUM": 0,

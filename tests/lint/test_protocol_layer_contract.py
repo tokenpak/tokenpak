@@ -12,6 +12,7 @@ from tokenpak.core._verified_json import digest, parse_json
 from tokenpak.services.optimization import verified_context
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+PROTOCOL_DIR = REPO_ROOT / "tokenpak" / "protocol"
 TIP_DIR = REPO_ROOT / "tokenpak" / "tip"
 
 
@@ -26,17 +27,26 @@ def test_verified_context_reexports_core_json_primitives() -> None:
         parse_json('{"a": NaN}')
 
 
-def test_tip_package_has_no_upward_imports_into_services_or_proxy() -> None:
-    forbidden = ("tokenpak.services", "tokenpak.proxy", "tokenpak.cli", "tokenpak.companion")
+def test_protocol_and_tip_packages_have_no_upward_imports() -> None:
+    forbidden_common = ("tokenpak.services", "tokenpak.proxy", "tokenpak.cli", "tokenpak.companion")
     offenders: list[str] = []
-    for py_file in sorted(TIP_DIR.rglob("*.py")):
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name.startswith(forbidden):
-                        offenders.append(f"{py_file.name}:{node.lineno}: import {alias.name}")
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                if node.module.startswith(forbidden):
-                    offenders.append(f"{py_file.name}:{node.lineno}: from {node.module}")
+    for pkg_dir, extra_forbidden in (
+        (PROTOCOL_DIR, ("tokenpak.tip",)),
+        (TIP_DIR, ()),
+    ):
+        forbidden = forbidden_common + extra_forbidden
+        for py_file in sorted(pkg_dir.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.startswith(forbidden):
+                            offenders.append(
+                                f"{pkg_dir.name}/{py_file.name}:{node.lineno}: import {alias.name}"
+                            )
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    if node.module.startswith(forbidden):
+                        offenders.append(
+                            f"{pkg_dir.name}/{py_file.name}:{node.lineno}: from {node.module}"
+                        )
     assert offenders == []

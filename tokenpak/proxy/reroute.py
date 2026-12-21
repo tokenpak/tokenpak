@@ -204,7 +204,7 @@ def _iter_file_paths(text: str) -> Iterator[str]:
 _IDENT_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b|\b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*\b")
 _WORD_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{2,}")
 _REROUTE_SKIP_RE = re.compile(
-    r"^\s*\[TIP:[^\]]*\b(?:reroute\s*=\s*(?:skip|off|no)|allow\s*=\s*(?:once|15m|session|on|true|1)|bypass(?:\s*=\s*(?:on|true|1|yes))?)\b[^\]]*\]",
+    r"^\s*\[(?:TPK|TIP):[^\]]*\b(?:reroute\s*=\s*(?:skip|off|no)|allow\s*=\s*(?:once|15m|session|on|true|1)|bypass(?:\s*=\s*(?:on|true|1|yes))?)\b[^\]]*\]",
     re.IGNORECASE,
 )
 
@@ -865,8 +865,10 @@ def build_reroute_handoff_pak(
             if first_lines:
                 recent_assistant.append(" ".join(first_lines)[:320])
 
-    # Strip any leading [TIP: ...] header from the carryover task prompt
-    clean_task = re.sub(r"^\s*\[TIP:[^\]]*\]\s*", "", last_user, flags=re.IGNORECASE).strip()
+    # Strip any leading [TPK: ...] or legacy directive header from the carryover task prompt
+    clean_task = re.sub(
+        r"^\s*\[(?:TPK|TIP):[^\]]*\]\s*", "", last_user, flags=re.IGNORECASE
+    ).strip()
 
     seed_lines: list[str] = []
     if topic_drift.label == "topic_pivot":
