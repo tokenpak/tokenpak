@@ -13,7 +13,7 @@ All files are in the TokenPak home on your computer, and the index of your vault
 | File or folder | Content | Text of your requests? |
 |----------------|---------|------------------------|
 | `monitor.db` | For each request: time, provider, model, tokens, estimated cost, duration, HTTP status, session. If a client signs in with the proxy token: a hash of the token | No |
-| `spend_guard.db` | Decisions of Spend Guard, and each request that it held | **Yes**, the full held request without its sign-in headers. It stays after you release or cancel the request. The secret scan did not see it yet |
+| `spend_guard.db` | Decisions of TokenPakGuard, and each request that it held | **Yes**, the full held request without its sign-in headers. It stays after you release or cancel the request. The secret scan did not see it yet |
 | `recovery/upstream/` | One file for each request whose connection to the provider failed. Errors that a provider sends, such as 429 or 500, make no file | **Yes**, the first 2,048 bytes. With `TOKENPAK_RETRY_PERSIST_BODY=1`, all of it |
 | `companion/`, `capsules/`, `paks/`, `ctx_store.db` | Journal, summaries, handoffs and shared objects of your sessions, if you use these functions | **Yes**, parts of it |
 | Vault index: `registry.db`, and `~/vault/.tokenpak` | The text of the files that you index | Text of your files |
@@ -38,7 +38,7 @@ TokenPak does not delete rows of `monitor.db`, held requests or failed requests 
 | Is the traffic encrypted? | To the provider: yes, HTTPS. From your client to the proxy: no. Put a reverse proxy with TLS in front of TokenPak if clients are on other computers |
 | Are the files encrypted? | No. Use the encryption of your disk |
 | Does it find secrets and personal data in requests? | It looks for keys, tokens, US social security numbers and some forms of US phone numbers, and for e-mail addresses in the mode `redact` or with `TOKENPAK_DLP_PII_EMAIL=1`. By default it only writes a warning. `TOKENPAK_DLP_MODE=redact` replaces them, and `block` refuses the request. It does not find everything |
-| Can I limit the cost? | Yes, with [Spend Guard](../../spend-guard.md), for requests that go through the proxy |
+| Can I limit the cost? | Yes, with [TokenPakGuard](../../spend-guard.md), for requests that go through the proxy |
 | Can I export the records? | `tokenpak last --json` gives recent requests. The databases are normal SQLite files |
 | Can I delete the records of one person? | Not with a command. The records have a session and the hash of a token, and no name |
 | Can somebody change the records? | Yes, each person who can write to the files |

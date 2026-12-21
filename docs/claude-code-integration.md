@@ -402,7 +402,7 @@ These features apply across all six modes.
 
 **Status: off by default**
 
-The proxy can add content from your vault (markdown notes, project docs, code snippets) to requests. This is off by default. The check for secrets and the Spend Guard read a request before this step, so they do not see the added content. Defaults: top 5 results, max 4 000 tokens, min relevance score 2.0.
+The proxy can add content from your vault (markdown notes, project docs, code snippets) to requests. This is off by default. The check for secrets and the TokenPakGuard read a request before this step, so they do not see the added content. Defaults: top 5 results, max 4 000 tokens, min relevance score 2.0.
 
 ```bash
 # Set these for the proxy, not for the client

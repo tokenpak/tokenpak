@@ -52,7 +52,7 @@ encrypted/hash-only capture without leaking the filesystem layout.
 ## Building a receipt
 
 ```python
-from tokenpak.proxy.spend_guard.receipt import build_request_receipt, render_receipt
+from tokenpak.proxy.tokenpak_guard.receipt import build_request_receipt, render_receipt
 from tokenpak.cli.request_explorer import get_request_by_id
 
 row = get_request_by_id("42")              # a monitor requests row (or None)

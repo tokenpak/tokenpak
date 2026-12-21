@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>TokenPak — TIP Control Plane</title>
+    <title>TokenPak — TPK Control Plane</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
 
@@ -590,7 +590,7 @@
         <header class="topbar" id="topbar">
             <div class="brand-wrap">
                 <span class="brand-title">TokenPak</span>
-                <span class="brand-sub">TIP Control Plane</span>
+                <span class="brand-sub">TPK Control Plane</span>
                 <span class="version-pill" id="proxy-version">local</span>
             </div>
             <div class="topbar-controls">
@@ -627,7 +627,7 @@
             </div>
         </section>
 
-        <!-- ── Row 1: Executive TIP Control-Plane KPIs ────────────────── -->
+        <!-- ── Row 1: Executive TPK Control-Plane KPIs ────────────────── -->
         <section class="kpi-grid" id="kpi-strip" aria-label="Control-plane summary">
             <div class="kpi-card" id="kpi-spend-card">
                 <div class="kpi-header">
@@ -649,7 +649,7 @@
 
             <div class="kpi-card" id="kpi-guard-card">
                 <div class="kpi-header">
-                    <span class="kpi-label">Spend Guard</span>
+                    <span class="kpi-label">TokenPakGuard</span>
                     <span class="pill" id="kpi-guard-pill">Checking</span>
                 </div>
                 <div class="kpi-value signal-teal" id="kpi-guard-value">Loading…</div>
@@ -729,13 +729,13 @@
             </div>
         </section>
 
-        <!-- ── Row 3: Flight Recorder, Top Sessions, Spend Guard & Compaction -->
+        <!-- ── Row 3: Request Log, Top Sessions, TokenPakGuard & Compaction -->
         <section class="card" id="flight-recorder-panel">
             <div class="card-head">
                 <div class="tab-bar" role="tablist" aria-label="Telemetry views">
                     <button class="tab-btn active" type="button" data-main-tab="recent">Recent Requests</button>
                     <button class="tab-btn" type="button" data-main-tab="sessions">Top Sessions</button>
-                    <button class="tab-btn" type="button" data-main-tab="guard">Spend Guard Policy &amp; Log</button>
+                    <button class="tab-btn" type="button" data-main-tab="guard">TokenPakGuard Policy &amp; Log</button>
                     <button class="tab-btn" type="button" data-main-tab="compaction">Optional Compaction</button>
                 </div>
                 <div id="recent-filter-wrap">
@@ -743,7 +743,7 @@
                 </div>
             </div>
 
-            <!-- Tab 1: Recent Requests (Flight Recorder) -->
+            <!-- Tab 1: Recent Requests (Request Log) -->
             <div id="main-tab-recent">
                 <div class="table-wrap">
                     <table class="data-table" id="recentTable">
@@ -791,20 +791,20 @@
                 </div>
             </div>
 
-            <!-- Tab 3: Spend Guard Policy & Audit Log -->
+            <!-- Tab 3: TokenPakGuard Policy & Audit Log -->
             <div id="main-tab-guard" hidden>
                 <div class="kv-grid" id="guard-policy-grid"></div>
                 <div class="section-divider">Quick Inline Directives (click to copy)</div>
                 <div class="chip-row">
-                    <button class="directive-chip" type="button" data-copy="[TIP: allow=once]">[TIP: allow=once]</button>
-                    <button class="directive-chip" type="button" data-copy="[TIP: reroute=skip]">[TIP: reroute=skip]</button>
-                    <button class="directive-chip" type="button" data-copy="[TIP: max=$5]">[TIP: max=$5]</button>
-                    <button class="directive-chip" type="button" data-copy="[TIP: estimate=on]">[TIP: estimate=on]</button>
-                    <button class="directive-chip" type="button" data-copy="[TIP: cancel]">[TIP: cancel]</button>
+                    <button class="directive-chip" type="button" data-copy="[TPK: allow=once]">[TPK: allow=once]</button>
+                    <button class="directive-chip" type="button" data-copy="[TPK: reroute=skip]">[TPK: reroute=skip]</button>
+                    <button class="directive-chip" type="button" data-copy="[TPK: max=$5]">[TPK: max=$5]</button>
+                    <button class="directive-chip" type="button" data-copy="[TPK: estimate=on]">[TPK: estimate=on]</button>
+                    <button class="directive-chip" type="button" data-copy="[TPK: cancel]">[TPK: cancel]</button>
                 </div>
-                <div class="section-divider">Recent Spend Guard Interventions</div>
+                <div class="section-divider">Recent TokenPakGuard Interventions</div>
                 <div class="table-wrap" id="guard-events-wrap">
-                    <p class="empty-state">No Spend Guard interventions recorded in this window.</p>
+                    <p class="empty-state">No TokenPakGuard interventions recorded in this window.</p>
                 </div>
             </div>
 
@@ -1086,7 +1086,7 @@
                 `Uptime: ${fmtDuration(health?.uptime_seconds ?? status?.uptime_seconds ?? 0)}`;
         }
 
-        // ── KPI 1 + KPI 3 + Spend Guard Tab ──────────────────────────────
+        // ── KPI 1 + KPI 3 + TokenPakGuard Tab ──────────────────────────────
         function renderSpend(w) {
             document.getElementById('kpi-spend-label').textContent = `API Spend (${windowLabel()})`;
 
@@ -1137,7 +1137,7 @@
             document.getElementById('kpi-guard-sub').textContent =
                 `${blocks} pauses · ${warns} warns · ${Number(health?.in_flight_requests || 0)} in-flight`;
 
-            // Spend Guard Policy Tab
+            // TokenPakGuard Policy Tab
             const policyGrid = document.getElementById('guard-policy-grid');
             policyGrid.innerHTML = [
                 `<div class="kv-box"><div class="kv-box-label">Guard Status</div><div class="kv-box-val">${enabled ? 'Enabled (pre-send)' : 'Disabled'}</div></div>`,
@@ -1154,7 +1154,7 @@
             }
             const evs = Array.isArray(sg?.recent_events) ? sg.recent_events : [];
             if (evs.length === 0) {
-                eventsWrap.innerHTML = `<p class="empty-state">Zero Spend Guard blocks or warnings in the last ${esc(winLbl)}. Run <code>tokenpak setup --budget-daily 25 --yes</code> to add an optional daily dollar cap.</p>`;
+                eventsWrap.innerHTML = `<p class="empty-state">Zero TokenPakGuard blocks or warnings in the last ${esc(winLbl)}. Run <code>tokenpak setup --budget-daily 25 --yes</code> to add an optional daily dollar cap.</p>`;
             } else {
                 const rows = evs.map((e) => {
                     const et = String(e.event_type || '');
@@ -1407,7 +1407,7 @@
         window.__copySeed = (idx, btn) => copyText(cachedHandoffSeeds[idx], btn);
         window.__copyRrCmd = (idx, btn) => copyText(cachedRerouteCmds[idx], btn);
 
-        // ── Flight Recorder (Recent Requests) ────────────────────────────
+        // ── Request Log (Recent Requests) ────────────────────────────
         function renderRecentTable() {
             const tbody = document.getElementById('recentBody');
             if (!cachedRecentRows) {
@@ -1563,7 +1563,7 @@
                 const pAudit = load(`/v1/cache-audit?hours=${hParam}`);
                 const pReroute = load(`/v1/reroute/scan?hours=${hParam}`);
                 const pHandoffs = load('/v1/paks/handoffs?limit=12');
-                const pGuard = load(`/v1/spend-guard/summary?hours=${hParam}`);
+                const pGuard = load(`/v1/guard/summary?hours=${hParam}`);
                 const pDash = load('/metrics/dashboard');
                 panels.push(
                     Promise.all([pGuard, pHealth]).then(current(([sg, h]) => renderSpendGuard(sg, h))),

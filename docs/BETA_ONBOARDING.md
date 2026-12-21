@@ -181,8 +181,7 @@ This runs ~20 diagnostic checks across config, vault, cache, and
 proxy. On a clean install you should see mostly `✅` with maybe a
 couple of `⚠️` (e.g. "no API key configured yet" — expected).
 
-For the protocol-level self-check (TIP integration protocol
-conformance):
+For the protocol-level self-check (TokenPak Protocol conformance):
 
 ```bash
 tokenpak doctor --conformance
@@ -190,22 +189,22 @@ tokenpak doctor --conformance
 
 Expected: 13 checks pass, verdict `pass`.
 
-You can also run TIP conformance directly with more detail:
+You can also run TokenPak Protocol conformance directly with more detail:
 
 ```bash
-tokenpak tip conformance
+tokenpak protocol conformance
 ```
 
 ---
 
-## 5. TIP capability inspection
+## 5. Protocol capability inspection
 
-TokenPak Integrity Protocol (TIP) is the open contract layer that
+TokenPak Protocol (`TPK-1.0`, formerly TIP) is the open contract layer that
 adapter providers and platform integrations declare against. List
 every capability label this install knows about:
 
 ```bash
-tokenpak tip inspect
+tokenpak protocol inspect
 ```
 
 Expected: ~20+ capability labels grouped by family (`tip.cache.*`,
@@ -214,16 +213,16 @@ Expected: ~20+ capability labels grouped by family (`tip.cache.*`,
 Validate a single capability label:
 
 ```bash
-tokenpak tip validate tip.compression.v1
+tokenpak protocol validate tip.compression.v1
 ```
 
-Expected: `✅ tip.compression.v1 — valid TIP capability label`.
+Expected: `✅ tip.compression.v1 — valid TokenPak Protocol capability label`.
 
 Validate a JSON file against a TIP schema:
 
 ```bash
 echo '["tip.compression.v1"]' > /tmp/caps.json
-tokenpak tip validate /tmp/caps.json --schema tip-capabilities.v1
+tokenpak protocol validate /tmp/caps.json --schema tip-capabilities.v1
 ```
 
 Expected: `✅ caps.json conforms to tip-capabilities.v1.json`.
@@ -406,7 +405,7 @@ let the proxy go idle, and run it again. It also refuses when
 `TOKENPAK_HOME` is set, because it moves state between the two default
 homes only.
 
-**TIP conformance fails on a fresh install.** Run `tokenpak tip
+**Protocol conformance fails on a fresh install.** Run `tokenpak protocol
 doctor` for the verbose envelope. If schemas are missing, your
 install is incomplete — `pip install --force-reinstall tokenpak`
 typically resolves it.
@@ -422,7 +421,7 @@ not part of the Beta 1 tester surface:
   recall, encryption-at-rest, and PakRecall automation. The OSS-side
   preview / explain / report commands work without it; the Pro
   daemon ships separately.
-- Hard-stop Spend Guard enforcement (Beta 1 ships warning-level
+- Hard-stop TokenPakGuard enforcement (Beta 1 ships warning-level
   only; hard stops are Pro Local).
 - Continuum continuation-PAK automation (roadmap; not shipped).
 - Multi-language SDK expansion beyond Python.

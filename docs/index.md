@@ -1,8 +1,8 @@
 # TokenPak
 
-> **The TIP control plane for coding agents — Spend Guard, Automatic Session Reroute, Prompt-Cache Forensics, Calibrated Forecasting, and Portable Knowledge Paks.**
+> **The TokenPak Protocol (`TPK-1.0`) control plane for coding agents — TokenPakGuard, Automatic Session Reroute, Prompt-Cache Forensics, Calibrated Forecasting, and Portable Knowledge Paks.**
 
-TokenPak is a local proxy for Claude Code, Codex, and SDK-driven coding agents. It preserves conversation turns byte-for-byte by default so provider prompt caches stay intact, while giving you real-time session forecasting, automatic continue-vs-cold-start rerouting (`tokenpak reroute`), pre-send Spend Guard circuit breakers, and prompt-cache forensics (`tokenpak cache-audit`).
+TokenPak is a local proxy for Claude Code, Codex, and SDK-driven coding agents. It preserves conversation turns byte-for-byte by default so provider prompt caches stay intact, while giving you real-time session forecasting, automatic continue-vs-cold-start rerouting (`tokenpak reroute`), pre-send TokenPakGuard circuit breakers, and prompt-cache forensics (`tokenpak cache-audit`).
 
 **Know how far your agent can go — and exactly when to start fresh.** Forecasts are empirical ranges derived from your own local history, not guarantees, and models without enough local history report `learning`. Provider-bound requests travel directly to your configured provider with no TokenPak cloud relay.
 
@@ -17,7 +17,7 @@ TokenPak is a local proxy for Claude Code, Codex, and SDK-driven coding agents. 
 | --- | --- | --- |
 | Return to a repository after a break | A handoff Pak with the current revision and open questions | Can you pick up the next step without reopening the same files? |
 | Keep a coding session open for hours | Cache audit and session reroute advice | Does a fresh session cost less once you include rebuilding context? |
-| Leave agents working while you focus elsewhere | Spend Guard and usage forecasts | Do spending alerts arrive early enough to change course? |
+| Leave agents working while you focus elsewhere | TokenPakGuard and usage forecasts | Do spending alerts arrive early enough to change course? |
 | Hand a task to a teammate or a different client | A portable Pak with links to the source material | Can the next person verify the decisions and run the remaining checks? |
 
 For a short, self-contained task, a pinned note or the current conversation may cover everything you need.
@@ -101,8 +101,8 @@ Then point your LLM client at `http://localhost:8766` (OpenAI-compatible clients
 | Document | Description |
 |----------|-------------|
 | [Getting Started](getting-started.md) | 5-minute setup guide |
-| [TIP Session Reroute](reroute.md) | Continue-vs-cold-start forecasting & TIP Handoff Paks |
-| [TIP Spend Guard](spend-guard.md) | Pre-send circuit breaker & rolling session caps |
+| [Session Reroute](reroute.md) | Continue-vs-cold-start forecasting & Handoff Paks |
+| [TokenPakGuard](tokenpak-guard.md) | Pre-send circuit breaker & rolling session caps |
 | [CLI Reference](cli-reference.md) | All commands and flags |
 | [REST API Reference](REST_API.md) | REST endpoints |
 | [Embedding Requests](embedding-api-reference.md) | Where the proxy sends embedding requests |
