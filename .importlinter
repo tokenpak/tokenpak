@@ -25,7 +25,7 @@ type = layers
 layers =
     tokenpak.agent
     tokenpak.cli : tokenpak.sdk : tokenpak.companion : tokenpak.dashboard : tokenpak.alerts
-    tokenpak.proxy : tokenpak.orchestration : tokenpak.plugins
+    tokenpak.proxy : tokenpak.orchestration : tokenpak.plugins : tokenpak.harnesses
     tokenpak.services
     tokenpak.telemetry : tokenpak.routing
     tokenpak.security : tokenpak.compression : tokenpak.cache : tokenpak.vault : tokenpak.sources : tokenpak.debug : tokenpak.licensing : tokenpak.creds
@@ -134,6 +134,7 @@ source_modules =
     tokenpak.companion
     tokenpak.dashboard
     tokenpak.alerts
+    tokenpak.harnesses
 forbidden_modules =
     tokenpak.services
     tokenpak.compression
