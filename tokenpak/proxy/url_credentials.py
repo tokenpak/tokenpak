@@ -170,6 +170,13 @@ def is_anthropic_oauth_headers(
         return False
     if lowered_token.startswith("sk-"):
         return False
+    has_oauth_signal = (
+        "oauth" in lower.get("anthropic-beta", "").lower()
+        or bool(lower.get("x-claude-code-session-id", "").strip())
+        or len(token) >= 16
+    )
+    if not has_oauth_signal:
+        return False
     is_anthropic_target = False
     if target_url:
         from tokenpak.proxy.circuit_breaker import provider_from_url

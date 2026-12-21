@@ -3477,7 +3477,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 CLAUDE_CODE_HEADER_ALLOWLIST if _route == "claude-code" else LEGACY_HEADER_ALLOWLIST
             )
             fwd_headers = filter_anthropic_headers(
-                incoming_headers,
+                self.headers,
                 route=_route,
                 client_has_auth=client_has_auth,
                 allowlist=_allowlist,
@@ -3523,6 +3523,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         for _name, _value in tuple(fwd_headers.items()):
             if _name.lower() == "authorization" and _is_proxy_credential(_value):
                 _strip_proxy_auth_for_upstream(fwd_headers, _value)
+        if any(
+            _rn.lower() == "authorization" and _is_proxy_credential(_rv)
+            for _rn, _rv in self.headers.items()
+        ):
+            for _fn in [k for k in fwd_headers if k.lower() == "authorization"]:
+                fwd_headers.pop(_fn, None)
 
         # A custom route owns its configured credential source. Resolve only
         # the env-var value for this request and never fall through to the
