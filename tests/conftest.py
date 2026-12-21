@@ -235,8 +235,13 @@ def _nothing_changes_a_shared_body():
     """Fail the test when code changes the parsed body that all readers of a request share."""
     try:
         from tokenpak.core import shared_json
-    except ImportError:
+    except ModuleNotFoundError as error:
         # Some CI tests run pytest on a small stand-in ``tokenpak`` package with this file.
+        # Only a missing ``tokenpak.core`` means that; any other import error fails the test.
+        if error.name != "tokenpak.core":
+            raise
+        shared_json = None
+    if shared_json is None:
         yield
         return
 
