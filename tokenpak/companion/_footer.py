@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The status footer of ``tokenpak claude`` (Windows) and ``tokenpak gemini``.
+"""The status footer of ``tokenpak claude`` and ``tokenpak gemini``.
+
+Claude Code uses it on Windows, and on Linux and macOS when the user chose the fields of
+the footer (``footer.json``, ``TOKENPAK_FOOTER_ITEMS`` or ``TOKENPAK_FOOTER_PRESET``).
 
 This module turns the JSON that a client gives to its status line into the facts of
 :class:`tokenpak.status._footer_engine.FooterInput`. The engine there says what each

@@ -148,6 +148,15 @@ itself. `tokenpak gemini` has the same line in Antigravity on every system. You
 can choose its fields in the file `footer.json` in your TokenPak home (`~/.tpk`, or
 the folder in `TOKENPAK_HOME`). The next redraw uses the change.
 
+On Linux and macOS, `tokenpak claude` draws the same line when you choose its
+fields: with a `footer.json` in a TokenPak home, or with `TOKENPAK_FOOTER_ITEMS` or
+`TOKENPAK_FOOTER_PRESET` (below). Without them it shows the line of the status
+writer (forecast, guard and runway), and a redraw starts no Python. The chosen
+line starts Python at each redraw, every 2 seconds; on a test Linux computer one
+redraw took about 0.2 to 0.3 seconds. If the chosen line cannot be drawn, the line
+of the status writer comes back. A session that started before this
+version keeps the line of the status writer until you start it again.
+
 ```json
 {
   "preset": "balanced",

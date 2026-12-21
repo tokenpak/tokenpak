@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Native Claude session binding/title/compaction hooks and a content-free Windows footer."""
+"""Native Claude session binding/title/compaction hooks and the content-free shared footer.
+
+The footer runs on Windows, and on Linux and macOS when the user chose its fields.
+"""
 
 from __future__ import annotations
 

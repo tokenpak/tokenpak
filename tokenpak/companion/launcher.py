@@ -928,7 +928,7 @@ def _write_settings(
         native_script = Path(__file__).parent / "statusline" / "native.sh"
         settings["statusLine"] = {
             "type": "command",
-            "command": shlex.join(["bash", str(native_script)]),
+            "command": shlex.join(["bash", str(native_script), *_shared_footer_arguments()]),
             "refreshInterval": 2,
         }
 
@@ -951,6 +951,23 @@ def _write_settings(
     path = generated_dir / "settings.json"
     path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
     return str(path)
+
+
+def _shared_footer_arguments() -> list[str]:
+    """The places of ``footer.json`` and the command of the shared footer, for native.sh.
+
+    With a ``footer.json`` in one of the places, or ``TOKENPAK_FOOTER_ITEMS`` or
+    ``TOKENPAK_FOOTER_PRESET``, native.sh gives the redraw to the footer that
+    Windows uses. Each home that a reader searches is named, also one that does
+    not exist yet, so a file made during the session counts at the next redraw.
+    """
+    from tokenpak import _paths
+    from tokenpak.status._footer_config import FILE_NAME
+
+    places = [str(home / FILE_NAME) for home in _paths.read_candidates()]
+    command = python_module_command("tokenpak.companion.hooks.windows_native")
+    command[1:1] = ["-X", "utf8"]
+    return [*places, "--", *command, "status"]
 
 
 def _write_system_prompt(config: CompanionConfig, *, run_dir: Path | None = None) -> str:
