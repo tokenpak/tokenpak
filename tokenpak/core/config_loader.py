@@ -124,8 +124,12 @@ def read_file(path: Path) -> ConfigDict:
     return _settings(path, _decoded(_content(path)))
 
 
+#: Legacy TokenPakGuard config sections (flat keys across both, then nested rolling_caps).
+_LEGACY_GUARD_SECTIONS = ("spend_guard", "tip_spend_guard")
+#: Canonical TokenPakGuard config section (layered after legacy sections).
+_CANONICAL_GUARD_SECTIONS = ("tokenpak_guard",)
 #: TokenPakGuard config sections ordered lowest to highest precedence.
-GUARD_SECTIONS = ("spend_guard", "tip_spend_guard", "tokenpak_guard")
+GUARD_SECTIONS = (*_LEGACY_GUARD_SECTIONS, *_CANONICAL_GUARD_SECTIONS)
 
 
 def is_number(name: str, value: object) -> bool:
@@ -171,20 +175,28 @@ def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
             merged[name] = value
 
     for source in sources:
-        found = [source.get(name) for name in GUARD_SECTIONS]
-        sections = [section for section in found if isinstance(section, dict)]
-        for section in sections:
-            for name, value in section.items():
-                if name != "rolling_caps":
-                    add(name, value)
-        blocks = [section["rolling_caps"] for section in sections if "rolling_caps" in section]
-        for block in blocks:
-            for name, value in _rolling_caps(block) if isinstance(block, dict) else ():
-                # The guard would use the last block alone, also an empty one. The
-                # limits of the first one stay, but not its switch and its window.
-                # A wrong name stays, because the guard refuses it.
-                if block is blocks[-1] or name not in _SWITCH_AND_WINDOW:
-                    add(name, value)
+        all_sections = [
+            section for name in GUARD_SECTIONS if isinstance((section := source.get(name)), dict)
+        ]
+        blocks = [section["rolling_caps"] for section in all_sections if "rolling_caps" in section]
+        last_block = blocks[-1] if blocks else None
+        for tier in (_LEGACY_GUARD_SECTIONS, _CANONICAL_GUARD_SECTIONS):
+            tier_sections = [
+                section for name in tier if isinstance((section := source.get(name)), dict)
+            ]
+            for section in tier_sections:
+                for name, value in section.items():
+                    if name != "rolling_caps":
+                        add(name, value)
+            for section in tier_sections:
+                if "rolling_caps" in section:
+                    block = section["rolling_caps"]
+                    for name, value in _rolling_caps(block) if isinstance(block, dict) else ():
+                        # The guard would use the last block alone, also an empty one. The
+                        # limits of the first one stay, but not its switch and its window.
+                        # A wrong name stays, because the guard refuses it.
+                        if block is last_block or name not in _SWITCH_AND_WINDOW:
+                            add(name, value)
     return merged
 
 

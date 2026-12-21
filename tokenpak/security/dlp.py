@@ -940,6 +940,63 @@ class DLPScanner:
             )
         return found
 
+    def scan_request_text(self, text: str) -> List[DLPMatch]:
+        """Scan raw *text* and decoded JSON string values without mutating *text*.
+
+        Catches secrets encoded with JSON Unicode escapes (e.g. ``\\u0041KIA...``),
+        including values hidden under earlier duplicate JSON object keys, while
+        preserving byte-exact wire payloads and skipping opaque fields (thinking
+        blocks, ``encrypted_content``, MCP server credentials) just like
+        :meth:`_redact_request_text`.
+        """
+        findings = self.scan(text)
+        if "\\" not in text:
+            # No backslash escapes are present; return the base raw-text scan
+            # without a duplicate JSON parse.
+            return findings
+
+        class _JsonObjectPairs(list):
+            """Preserve duplicate JSON object keys without collapsing values."""
+
+        try:
+            parsed = json.loads(text, object_pairs_hook=_JsonObjectPairs)
+        except (ValueError, RecursionError):
+            return findings
+        if not isinstance(parsed, (_JsonObjectPairs, list)):
+            return findings
+        seen = {(f.rule_id, f.match_text) for f in findings}
+        servers: Set[int] = set()
+        if isinstance(parsed, _JsonObjectPairs):
+            for k, entries in parsed:
+                if k in _MCP_SERVER_LISTS and isinstance(entries, list):
+                    servers.update(map(id, entries))
+        stack: List[Any] = [parsed]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, _JsonObjectPairs):
+                node_type = None
+                for k, v in node:
+                    if k == "type":
+                        node_type = v
+                if node_type in ("thinking", "redacted_thinking"):
+                    continue
+                kept = _OPAQUE_JSON_FIELDS
+                if id(node) in servers and node_type in ("url", "mcp"):
+                    kept |= _MCP_SERVER_FIELDS
+                values = [v for k, v in node if k not in kept]
+            else:
+                values = list(node)
+            for value in values:
+                if isinstance(value, str):
+                    for match in self.scan(value):
+                        sig = (match.rule_id, match.match_text)
+                        if sig not in seen:
+                            seen.add(sig)
+                            findings.append(match)
+                elif isinstance(value, (_JsonObjectPairs, list)):
+                    stack.append(value)
+        return findings
+
     def redact(self, text: str) -> str:
         """Return a copy of *text* with all secrets replaced by
         ``[REDACTED:<rule_id>]`` placeholders.
