@@ -176,7 +176,7 @@ def test_byte_preserved_route_forwards_exact_original_on_timeout(monkeypatch, is
 
     result = process_request(
         _request(original),
-        get_policy(ROUTE_CLAUDE_CODE),
+        {**get_policy(ROUTE_CLAUDE_CODE), "vault_injection": "byte_splice"},
         route=ROUTE_CLAUDE_CODE,
         client_has_auth=True,
         adapter=AnthropicAdapter(),

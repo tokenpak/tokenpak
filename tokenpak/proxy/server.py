@@ -158,6 +158,7 @@ from .execution_ledger import (
 )
 from .headers import (
     CLAUDE_CODE_HEADER_ALLOWLIST,
+    filter_anthropic_headers,
     forward_headers,
 )
 from .memory_guard import create_memory_guard as _create_memory_guard
@@ -190,12 +191,13 @@ from .request_body import READ_TIMEOUT_ENV as _READ_TIMEOUT_ENV
 from .request_body import ClientReader as _ClientReader
 from .request_body import ClientStalled as _ClientStalled
 from .request_body import read_timeout as _read_timeout
-from .route_policy import get_policy
+from .route_policy import get_policy, is_byte_exact_request
 from .router import (
     GOOGLE_PATHS,
     INTERCEPT_HOSTS,
     ProviderRouter,
     estimate_cost,
+    normalize_hostname,
     path_model,
     should_intercept,
 )
@@ -2572,12 +2574,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._send_policy_refusal(400, "invalid_request_body", "The request body is cut.")
             return
         ps.local_work.start(self)
+        # Capture raw inbound entity bytes + Content-Encoding before any
+        # decoding or scrubbing so byte-exact routes can preserve exact wire
+        # bytes whenever no permitted mutation occurs.
+        _raw_encoded_body = body
+        _raw_content_encoding = self.headers.get("Content-Encoding", "")
         _decoded_request_encoding = False
         if body:
             try:
                 body, _decoded_request_encoding = decode_body(
                     body,
-                    self.headers.get("Content-Encoding", ""),
+                    _raw_content_encoding,
                 )
                 if _decoded_request_encoding:
                     if self.headers.get("Content-Length") is not None:
@@ -2606,13 +2613,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(err_body)
                 return
-        if body:
+        _body_before_scrub = body
+        if body and ps.compilation_mode != "transparent":
             # Scrub any previously-injected session-economics marker before
             # this body is treated as provider-bound. A byte-identical
             # no-op whenever the marker is absent (see module docstring).
             from tokenpak.proxy.session_forecast_injection import scrub_request_body
 
-            _body_before_scrub = body
             body = scrub_request_body(body)
             if body is not _body_before_scrub and self.headers.get("Content-Length") is not None:
                 self.headers.replace_header("Content-Length", str(len(body)))
@@ -2697,7 +2704,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _route = _classify_route(self.path, self.headers)
         _policy = get_policy(_route)
         _source_platform = _policy["platform_tag"]
-        _is_byte_preserved = _policy.get("body") == "byte_preserved"
+        _is_byte_preserved = is_byte_exact_request(
+            route=_route,
+            headers=dict(self.headers),
+            target_url=target_url,
+            compilation_mode=ps.compilation_mode,
+            should_intercept_host=should_log,
+        )
 
         # Platform adapter detection (feature-flagged via TOKENPAK_PLATFORM_ADAPTERS, default ON)
         _adapters_enabled = os.environ.get("TOKENPAK_PLATFORM_ADAPTERS", "1") != "0"
@@ -2968,12 +2981,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # Scans the raw request body for secrets before compression/forwarding.
         # Default: TOKENPAK_DLP_ENABLED=1, TOKENPAK_DLP_MODE=warn (log only).
         # Opt-out: TOKENPAK_DLP_ENABLED=0
+        # Safety invariants:
+        # - On byte-exact routes, redact mode MUST NOT rewrite body bytes; if
+        #   secrets are found, it blocks with HTTP 403 and recovery instructions.
+        # - In redact/block modes, scanner exceptions fail CLOSED (HTTP 403,
+        #   0 upstream dispatches); warn mode continues to fail open.
         if (
             os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0"
             and should_log
             and is_model_request
             and body
         ):
+            _dlp_configured_mode = os.environ.get("TOKENPAK_DLP_MODE", "warn").strip().lower()
+            _dlp = None
             try:
                 import logging as _dlp_log
 
@@ -2992,11 +3012,50 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         ),
                     )
                 elif _dlp.mode == "redact":
-                    # Redacts JSON string values, so the body stays valid
-                    # JSON and thinking blocks keep their signatures.
-                    _dlp_redacted = _dlp._redact_request_text(_dlp_text)
-                    if _dlp_redacted != _dlp_text:
-                        body = _dlp_redacted.encode("utf-8")
+                    if _is_byte_preserved:
+                        # Byte-exact route: in-place redaction is forbidden
+                        # because re-serializing would break OAuth/cache/billing
+                        # fidelity. Block with HTTP 403 and recovery steps.
+                        _dlp_findings = _dlp.scan(_dlp_text)
+                        if _dlp_findings:
+                            _warn_findings(
+                                _dlp_log.getLogger(__name__),
+                                _dlp_findings,
+                                action="detected on byte-exact route; request blocked",
+                            )
+                            _dlp_err = json.dumps(
+                                {
+                                    "error": {
+                                        "type": "dlp_block_byte_exact",
+                                        "message": (
+                                            f"Request blocked by DLP scanner: "
+                                            f"{len(_dlp_findings)} secret(s) detected on a "
+                                            "byte-exact route where body redaction is "
+                                            "prohibited. Rewind or edit your message to "
+                                            "remove secrets, start a new session, or change "
+                                            "mode (TOKENPAK_DLP_MODE=warn)."
+                                        ),
+                                        "rule_ids": [f.rule_id for f in _dlp_findings],
+                                        "recovery": [
+                                            "rewind",
+                                            "new_session",
+                                            "change_mode",
+                                        ],
+                                    }
+                                }
+                            ).encode()
+                            self.send_response(403)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(_dlp_err)))
+                            self.end_headers()
+                            self.wfile.write(_dlp_err)
+                            return
+                    else:
+                        # Redacts JSON string values, so the body stays valid
+                        # JSON and thinking blocks keep their signatures.
+                        _dlp_redacted = _dlp._redact_request_text(_dlp_text)
+                        if _dlp_redacted != _dlp_text:
+                            body = _dlp_redacted.encode("utf-8")
                 elif _dlp.mode == "block":
                     _dlp_findings = _dlp.scan(_dlp_text)
                     if _dlp_findings:
@@ -3029,6 +3088,33 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             except Exception as _dlp_exc:
                 import logging as _dlp_log
 
+                _active_dlp_mode = _dlp.mode if _dlp is not None else _dlp_configured_mode
+                if _active_dlp_mode in ("redact", "block"):
+                    _dlp_log.getLogger(__name__).warning(
+                        "tokenpak.dlp: scan error in %s mode (fail-closed): %s: %s",
+                        _active_dlp_mode,
+                        type(_dlp_exc).__name__,
+                        _dlp_exc,
+                    )
+                    _dlp_err = json.dumps(
+                        {
+                            "error": {
+                                "type": "dlp_scan_error",
+                                "message": (
+                                    f"Request blocked: DLP scanner failed while "
+                                    f"TOKENPAK_DLP_MODE={_active_dlp_mode} is active "
+                                    "(fail-closed). Retry, inspect proxy logs, or switch "
+                                    "to TOKENPAK_DLP_MODE=warn."
+                                ),
+                            }
+                        }
+                    ).encode()
+                    self.send_response(403)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(_dlp_err)))
+                    self.end_headers()
+                    self.wfile.write(_dlp_err)
+                    return
                 _dlp_log.getLogger(__name__).debug(
                     "tokenpak.dlp: scan error (passthrough): %s: %s",
                     type(_dlp_exc).__name__,
@@ -3133,40 +3219,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     pass  # fail-open: never break a request over telemetry
 
             if _is_byte_preserved:
-                # Byte-preserved path (Claude Code): detect streaming from raw
-                # bytes only — never json.loads/json.dumps the body.
-                # Use the modular pipeline for vault injection (byte splice)
-                # but skip compression entirely to preserve Anthropic billing routing.
+                # Byte-exact path (Claude Code, Anthropic OAuth, transparent
+                # mode): detect streaming from raw bytes only — never mutate,
+                # vault-splice, or re-serialize the body.
                 is_streaming = b'"stream":true' in body or b'"stream": true' in body
-                try:
-                    from tokenpak.proxy.pipeline import process_request as _pipeline_run
-                    from tokenpak.proxy.request import ProxyRequest as _PReq
-                    from tokenpak.proxy.request_pipeline import _resolve_session_id as _rsi
-
-                    _pr = _PReq(
-                        method="POST",
-                        url=target_url,
-                        headers=dict(self.headers),
-                        body=body,
-                        source_platform=_source_platform,
-                        session_id=_rsi(self.headers, model),
-                    )
-                    _result = _pipeline_run(_pr, _policy, route=_route, client_has_auth=True)
-                    body = _result.request.body
-                    # Carry the vault-injection receipt off the pipeline. The stage
-                    # computes these and they were previously dropped here, which left
-                    # `tokenpak status` reporting "0 across 0 requests" forever while
-                    # injection was working. Reported values must come from the stage
-                    # that did the work, never from a default. The session write
-                    # happens later, under `ps._session_lock`, alongside every other
-                    # per-request counter update — not here.
-                    (
-                        _injected_tokens,
-                        _injected_sources,
-                        _injection_skip_reason,
-                    ) = _read_injection_receipt(_result)
-                except Exception:
-                    pass  # fail-open: vault injection failure must never break a request
+                _injection_skip_reason = "byte_exact"
             else:
                 # READ-ONLY parse — body bytes must NOT be reconstructed from this dict
                 try:
@@ -3399,21 +3456,26 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass  # validation errors must never break the proxy
 
-        # Build forwarding headers (client-supplied auth forwarded unchanged)
-        # For Anthropic routes apply a per-route allowlist (mirroring
-        # the WS-path tuple).  All other providers keep the existing blocklist
-        # path (forward_headers) — their forwarding behavior is unchanged.
+        # Build forwarding headers (client-supplied auth forwarded unchanged).
+        # For Anthropic routes, honor Claude Code / OAuth forward_all and permit
+        # anthropic-* / x-claude-code-* prefixes on allowlist routes, logging any
+        # dropped header names (never values).
+        incoming_headers = dict(self.headers)
+        client_has_auth = any(
+            name.lower() in _UPSTREAM_CREDENTIAL_HEADERS for name in incoming_headers
+        )
         if provider_from_url(target_url) == "anthropic":
             _route = _classify_route(self.path, self.headers)
             _allowlist = (
                 CLAUDE_CODE_HEADER_ALLOWLIST if _route == "claude-code" else LEGACY_HEADER_ALLOWLIST
             )
-            fwd_headers = _filter_allowlisted_forward_headers(self.headers, _allowlist)
-        else:
-            incoming_headers = dict(self.headers)
-            client_has_auth = any(
-                name.lower() in _UPSTREAM_CREDENTIAL_HEADERS for name in incoming_headers
+            fwd_headers = filter_anthropic_headers(
+                self.headers,
+                route=_route,
+                client_has_auth=client_has_auth,
+                allowlist=_allowlist,
             )
+        else:
             fwd_headers = forward_headers(
                 incoming_headers,
                 _route,
@@ -3421,7 +3483,23 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             )
         # Space around a value is not a part of it, and the HTTP client refuses it.
         fwd_headers = {name: value.strip(" \t") for name, value in fwd_headers.items()}
-        if _decoded_request_encoding:
+        # Restore exact raw encoded entity bytes + Content-Encoding on byte-exact
+        # routes when no permitted body edit occurred (leaving Codex zstd->JSON
+        # decode behavior untouched on openai/chatgpt targets).
+        _restored_raw_encoding = False
+        if (
+            _is_byte_preserved
+            and _decoded_request_encoding
+            and _raw_encoded_body is not None
+            and _raw_content_encoding
+            and body == _original_body
+            and _body_before_scrub == _original_body
+            and provider_from_url(target_url) != "openai"
+        ):
+            body = _raw_encoded_body
+            fwd_headers["Content-Encoding"] = _raw_content_encoding.strip(" \t")
+            _restored_raw_encoding = True
+        if _decoded_request_encoding and not _restored_raw_encoding:
             for header_name in tuple(fwd_headers):
                 if header_name.lower() in {"content-encoding", "content-md5"}:
                     fwd_headers.pop(header_name, None)
@@ -3438,6 +3516,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         for _name, _value in tuple(fwd_headers.items()):
             if _name.lower() == "authorization" and _is_proxy_credential(_value):
                 _strip_proxy_auth_for_upstream(fwd_headers, _value)
+        if any(
+            _rn.lower() == "authorization" and _is_proxy_credential(_rv)
+            for _rn, _rv in self.headers.items()
+        ):
+            for _fn in [k for k in fwd_headers if k.lower() == "authorization"]:
+                fwd_headers.pop(_fn, None)
 
         # A custom route owns its configured credential source. Resolve only
         # the env-var value for this request and never fall through to the
@@ -5988,12 +6072,22 @@ class ProxyServer:
             CUSTOM_PROVIDER_REGISTERED_COUNT,
             CUSTOM_PROVIDER_ROUTES,
             REGISTERED_CUSTOM_PROVIDERS,
+            env_provider_upstream_overrides,
         )
 
+        _env_upstream_urls = env_provider_upstream_overrides()
+        _router_urls = dict(CUSTOM_PROVIDER_ROUTES)
+        _router_urls.update(_env_upstream_urls)
         self.router = ProviderRouter(
-            custom_urls=dict(CUSTOM_PROVIDER_ROUTES),
+            custom_urls=_router_urls,
             custom_hosts=dict(CUSTOM_PROVIDER_HOSTS),
         )
+        if _env_upstream_urls and self._intercept_hosts is None:
+            _extra_hosts = {
+                host for url in _env_upstream_urls.values() if (host := normalize_hostname(url))
+            }
+            if _extra_hosts:
+                self._intercept_hosts = set(INTERCEPT_HOSTS) | _extra_hosts
         self.custom_provider_configured_count = CUSTOM_PROVIDER_CONFIGURED_COUNT
         self.custom_provider_registered_count = CUSTOM_PROVIDER_REGISTERED_COUNT
         self._custom_provider_credentials = {

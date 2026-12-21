@@ -16,9 +16,10 @@ Usage::
 
 from __future__ import annotations
 
-from typing import Dict
+from typing import Dict, Mapping
 
 from tokenpak.proxy.request import ROUTE_CLAUDE_CODE, ROUTE_OPENCLAW, ROUTE_SDK
+from tokenpak.proxy.url_credentials import is_anthropic_oauth_headers
 
 # ---------------------------------------------------------------------------
 # Behavior matrix
@@ -31,8 +32,9 @@ ROUTE_POLICIES: Dict[str, Dict[str, str]] = {
         # Body: preserve original bytes — no json.loads/json.dumps
         # (JSON re-serialization breaks Anthropic billing routing)
         "body": "byte_preserved",
-        # Vault injection: byte-level splice into system array
-        "vault_injection": "byte_splice",
+        # Vault injection: disabled — byte-exact routes must never splice or
+        # rewrite inbound body bytes.
+        "vault_injection": "disabled",
         # Compaction: disabled — requires JSON re-serialization
         "compaction": "disabled",
         # Cache control: client manages its own TTL ordering
@@ -99,6 +101,32 @@ def get_policy(route: str) -> Dict[str, str]:
 def is_byte_preserved(route: str) -> bool:
     """Convenience: does this route require byte-level body preservation?"""
     return get_policy(route)["body"] == "byte_preserved"
+
+
+def is_byte_exact_request(
+    *,
+    route: str,
+    headers: Mapping[str, str],
+    target_url: str = "",
+    compilation_mode: str = "",
+    should_intercept_host: bool = True,
+) -> bool:
+    """Return True when the outbound request body MUST remain byte-exact.
+
+    Byte-exact preservation is keyed on route policy, credential class +
+    provider (Anthropic subscription OAuth even without
+    ``X-Claude-Code-Session-Id``), transparent compilation mode, and
+    unintercepted passthrough targets.
+    """
+    if not should_intercept_host:
+        return True
+    if (compilation_mode or "").strip().lower() == "transparent":
+        return True
+    if is_byte_preserved(route):
+        return True
+    if is_anthropic_oauth_headers(headers, target_url):
+        return True
+    return False
 
 
 def is_auth_passthrough(route: str) -> bool:

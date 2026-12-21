@@ -65,9 +65,9 @@ class TestClaudeCodePolicy:
         policy = get_policy(ROUTE_CLAUDE_CODE)
         assert policy["compaction"] == "disabled"
 
-    def test_vault_injection_byte_splice(self):
+    def test_vault_injection_disabled(self):
         policy = get_policy(ROUTE_CLAUDE_CODE)
-        assert policy["vault_injection"] == "byte_splice"
+        assert policy["vault_injection"] == "disabled"
 
     def test_cache_control_client_managed(self):
         policy = get_policy(ROUTE_CLAUDE_CODE)

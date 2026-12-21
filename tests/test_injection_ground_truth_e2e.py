@@ -216,13 +216,8 @@ def _send(body: dict, upstream_url: str, proxy_port: int) -> None:
             "Content-Type": "application/json",
             "x-api-key": "test-key",
             "anthropic-version": "2023-06-01",
-            # Classifies the request onto the claude-code route, which is the
-            # only route whose policy is byte-preserved — and the byte-preserved
-            # branch is the ONLY place the request pipeline is invoked. Without
-            # this header the request takes the full_pipeline branch, which never
-            # calls the pipeline at all, and the suite would report "no injection"
-            # for a request that never reached the injector.
-            "X-Claude-Code-Session-Id": "ground-truth-e2e",
+            # Routes onto the json_inject SDK route (byte-exact Claude Code
+            # routes disable vault injection to preserve exact inbound bytes).
         },
         method="POST",
     )

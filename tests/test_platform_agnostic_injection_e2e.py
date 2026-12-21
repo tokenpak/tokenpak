@@ -452,16 +452,10 @@ def test_a_retrieval_failure_fails_open_and_the_request_still_completes(
     assert session.get("injection_hits", 0) == 0
 
 
-def test_injection_reaches_the_provider_uniformly_on_both_declared_routes(
+def test_injection_reaches_json_inject_route_while_byte_exact_stays_untouched(
     proxy, upstream, vault_with_content
 ):
-    """The property duty (3) actually asks for: uniform application.
-
-    Two requests, same stubbed vault content, differing only in whether
-    ``X-Claude-Code-Session-Id`` is present — which is the sole thing that
-    routes one onto byte_splice and the other onto json_inject. Both must
-    carry the marker upstream; before this branch, only the first did.
-    """
+    """Byte-exact Claude Code routes stay untouched while json_inject routes receive vault context."""
     server, upstream_url = proxy
     _, recorder = upstream
 
@@ -469,8 +463,8 @@ def test_injection_reaches_the_provider_uniformly_on_both_declared_routes(
     _send(_eligible_request(), upstream_url, server.port, claude_code=False)
 
     assert len(recorder.received_bodies) == 2, "both requests must reach the upstream"
-    byte_splice_sent = recorder.received_bodies[0].decode("utf-8", "replace")
+    byte_exact_sent = recorder.received_bodies[0].decode("utf-8", "replace")
     json_inject_sent = recorder.received_bodies[1].decode("utf-8", "replace")
 
-    assert VAULT_MARKER in byte_splice_sent, "the byte-preserved route regressed"
+    assert VAULT_MARKER not in byte_exact_sent, "byte-exact route must never splice vault content"
     assert VAULT_MARKER in json_inject_sent, "the json_inject route never received it"
