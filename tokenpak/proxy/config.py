@@ -107,6 +107,8 @@ __all__ = (
     "WS_PORT",
     "build_custom_adapters",
     "build_default_registry",
+    "detect_inactive_gateway_mirrors",
+    "env_provider_upstream_overrides",
     "get_pool_manager",
     "get_provider_display_list",
     "load_custom_providers",
@@ -116,8 +118,9 @@ __all__ = (
 
 import json
 import os
+from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Dict, Optional, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, TypeVar, cast
 
 import urllib3
 
@@ -1013,15 +1016,16 @@ def _load_tokenpak_upstream_overrides() -> Dict[str, str]:
     if not isinstance(providers, dict):
         return {}
 
+    # Multi-provider gateway mirrors (openrouter, litellm, vercel-ai-gateway)
+    # are NEVER auto-activated onto openai-chat/openai-responses because doing
+    # so would silently redirect unrelated OpenAI traffic and credentials to a
+    # third-party gateway. Use explicit custom providers or TOKENPAK_UPSTREAM_*
+    # overrides instead; see detect_inactive_gateway_mirrors() for diagnostics.
     aliases = {
         "anthropic": "anthropic-messages",
         "openai": "openai-chat",
         "openai-codex": "openai-responses",
         "google": "google-generative-ai",
-        # P0 providers
-        "openrouter": "openai-chat",
-        "litellm": "openai-chat",
-        "vercel-ai-gateway": "openai-chat",
         "kilocode": "openai-responses",
         "bedrock": "anthropic-messages",
     }
@@ -1052,6 +1056,68 @@ def _load_tokenpak_upstream_overrides() -> Dict[str, str]:
     return overrides
 
 
+_INACTIVE_GATEWAY_MIRRORS: frozenset[str] = frozenset(
+    {
+        "openrouter",
+        "litellm",
+        "vercel-ai-gateway",
+    }
+)
+
+
+def detect_inactive_gateway_mirrors(
+    cfg: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, str]]:
+    """Return configured gateway mirror entries that are intentionally not auto-activated.
+
+    Surfaced by diagnostics (such as ``tokenpak doctor``) so operators know why
+    ``tokenpak-openrouter`` / ``tokenpak-litellm`` / ``tokenpak-vercel-ai-gateway``
+    entries do not silently hijack default ``openai-chat`` routing.
+    """
+    if cfg is None:
+        try:
+            from tokenpak.core.config_loader import load_config
+
+            cfg = load_config() or {}
+        except ImportError:
+            return []
+    if not isinstance(cfg, dict):
+        return []
+    providers = None
+    models = cfg.get("models")
+    if isinstance(models, dict) and isinstance(models.get("providers"), dict):
+        providers = models["providers"]
+    elif isinstance(cfg.get("providers"), dict):
+        providers = cfg["providers"]
+    if not isinstance(providers, dict):
+        return []
+
+    found: List[Dict[str, str]] = []
+    for name, entry in sorted(providers.items()):
+        if not isinstance(name, str) or not name.startswith("tokenpak-"):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        source_provider = entry.get("source_provider") or name[len("tokenpak-") :]
+        if not isinstance(source_provider, str) or source_provider not in _INACTIVE_GATEWAY_MIRRORS:
+            continue
+        source_entry = providers.get(source_provider)
+        base_url = ""
+        if isinstance(source_entry, dict):
+            raw_url = source_entry.get("base_url") or source_entry.get("baseUrl")
+            if isinstance(raw_url, str):
+                base_url = raw_url
+        found.append(
+            {
+                "entry": name,
+                "source_provider": source_provider,
+                "base_url": base_url,
+                "status": "inactive_by_design",
+            }
+        )
+    return found
+
+
 def _load_env_upstream_overrides() -> Dict[str, str]:
     """
     Read adapter upstream overrides from env:
@@ -1064,6 +1130,39 @@ def _load_env_upstream_overrides() -> Dict[str, str]:
         if value:
             mapping[source_format] = value
     return mapping
+
+
+def env_provider_upstream_overrides(
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, str]:
+    """Map explicit ``TOKENPAK_UPSTREAM_*`` env vars onto ``ProviderRouter`` provider keys.
+
+    Honored on the live HTTP reverse-proxy path so explicit operator overrides
+    (such as ``TOKENPAK_UPSTREAM_ANTHROPIC_MESSAGES`` or
+    ``TOKENPAK_UPSTREAM_OPENAI_CHAT``) actually take effect.
+    """
+    source = os.environ if env is None else env
+    overrides: Dict[str, str] = {}
+    specs: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("anthropic", ("TOKENPAK_UPSTREAM_ANTHROPIC_MESSAGES", "TOKENPAK_UPSTREAM_ANTHROPIC")),
+        (
+            "openai",
+            (
+                "TOKENPAK_UPSTREAM_OPENAI_CHAT",
+                "TOKENPAK_UPSTREAM_OPENAI_RESPONSES",
+                "TOKENPAK_UPSTREAM_OPENAI",
+            ),
+        ),
+        ("openai-codex", ("TOKENPAK_UPSTREAM_OPENAI_CODEX",)),
+        ("google", ("TOKENPAK_UPSTREAM_GOOGLE_GENERATIVE_AI", "TOKENPAK_UPSTREAM_GOOGLE")),
+    )
+    for provider, keys in specs:
+        for env_key in keys:
+            raw = source.get(env_key, "").strip()
+            if raw:
+                overrides[provider] = raw.rstrip("/")
+                break
+    return overrides
 
 
 def _build_upstream_routes() -> Dict[str, str]:
