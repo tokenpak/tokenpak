@@ -22,8 +22,12 @@ from tokenpak.companion._footer import _short_path, _table, _text
 from tokenpak.status import _footer_state
 from tokenpak.status._footer_config import resolve_layout
 from tokenpak.status._footer_engine import (
+    API,
     DEFAULT_CACHE_TTL_SECONDS,
+    SUBSCRIPTION,
+    UNKNOWN,
     WIDGET_REGISTRY,
+    CacheRule,
     FooterInput,
     FooterModel,
     FooterSegment,
@@ -63,7 +67,10 @@ _TEXT_COLORS = {
 }
 _BADGE_COLORS = {"accent": "info", "ok": "success", "warn": "warning", "danger": "danger"}
 #: Widgets that say a state in a few words. Their warnings are badges.
+_LONG_CACHE = 12 * 3600.0
 _BADGES = frozenset({"guard", "advisory", "proxy-status", "update-pending"})
+#: Widgets that are always badges.
+_ALWAYS_BADGES = frozenset({"connection"})
 
 
 # -- What the thread used -----------------------------------------------------
@@ -84,6 +91,11 @@ class _Thread:
     read_at: float
     hit_percent: float | None = None
     cache_touched_at: float | None = None
+    #: The last write. A cache of 12 hours counts from there.
+    cache_written_at: float | None = None
+    #: Model and reasoning. A change starts the cache of the provider again.
+    prefix: tuple[str, str] = ("", "")
+    cold: bool = False
 
 
 def _usage(thread: Mapping[str, Any]) -> _Usage | None:
@@ -122,7 +134,9 @@ class CodexFooter:
     def __init__(self) -> None:
         self._threads: dict[str, _Thread] = {}
 
-    def _observe(self, thread_id: str, usage: _Usage | None, now: float) -> _Thread | None:
+    def _observe(
+        self, thread_id: str, usage: _Usage | None, now: float, prefix: tuple[str, str]
+    ) -> _Thread | None:
         """What the thread used between two reads. That can be more than one request.
 
         The first read of a thread says only where its counters are. It can be an old
@@ -137,7 +151,7 @@ class CodexFooter:
             return known
         if known is None or any(new < old for new, old in zip(usage, known.usage)):
             # A new thread, or one that the user took back to an earlier point.
-            known = _Thread(usage, now)
+            known = _Thread(usage, now, prefix=prefix)
             self._threads[thread_id] = known
             if len(self._threads) > _MAX_THREADS:
                 del self._threads[next(iter(self._threads))]
@@ -148,6 +162,12 @@ class CodexFooter:
         if read or written:
             seen = now - known.read_at <= _MAX_BREAK_SECONDS
             known.cache_touched_at = now if seen else None
+            if written:
+                known.cache_written_at = known.cache_touched_at
+            known.cold = False
+        elif prefix != known.prefix and known.cache_touched_at is not None:
+            known.cold = True  # The next request cannot read the old cache.
+        known.prefix = prefix
         known.usage, known.read_at = usage, now
         return known
 
@@ -164,17 +184,30 @@ class CodexFooter:
         thread_id = _text(thread.get("id"))
         if not valid_session(thread_id):
             thread_id = ""
-        observed = self._observe(thread_id, _usage(thread), now)
+        model = _table(thread, "model")
+        model_id = _text(model.get("id"))
+        prefix = (model_id, _text(model.get("reasoning_level")))
+        observed = self._observe(thread_id, _usage(thread), now, prefix)
         touched = observed.cache_touched_at if observed else None
 
         session_dir = _footer_state._resolve_session_dir(None, environ)
         snapshot = _footer_state._read_proxy_snapshot(session_dir, thread_id, now)
         hints = _footer_state._extract_proxy_hints(snapshot, now)
-        model = _table(thread, "model")
-        model_id = _text(model.get("id"))
         ttl = hints.get("ttl_seconds") or parse_ttl_seconds(
             environ.get(_footer.CACHE_TTL_ENV_VAR), default=_usual_lifetime(model_id)
         )
+        account = _table(state, "account")
+        # The launcher asked Codex. Without that, only a ChatGPT sign-in has plan limits.
+        plan = isinstance(account.get("rate_limits"), list) and bool(account["rate_limits"])
+        connection = _footer.chosen_connection(environ) or (SUBSCRIPTION if plan else UNKNOWN)
+        rule = _rule(
+            connection,
+            chosen="ttl_seconds" in hints
+            or bool((environ.get(_footer.CACHE_TTL_ENV_VAR) or "").strip()),
+            lifetime=float(ttl),
+        )
+        if rule is not None and not rule.refresh_on_hit and observed is not None:
+            touched = observed.cache_written_at
 
         context = _table(_table(thread, "usage"), "context")
         cost = _table(_table(thread, "usage"), "cost")
@@ -192,10 +225,13 @@ class CodexFooter:
             cache_touched_at=touched,
             cache_ttl_seconds=float(ttl),
             cache_ttl_approximate="ttl_seconds" not in hints,
-            cache_expired="expired_at" in hints and hints["expired_at"] >= (touched or 0.0),
+            cache_expired=bool(observed and observed.cold)
+            or ("expired_at" in hints and hints["expired_at"] >= (touched or 0.0)),
             cost_usd=_amount(cost.get("total_cost_usd")),
             cost_credits=_amount(cost.get("total_credits")),
-            limits=tuple(_limits(_table(state, "account"))),
+            limits=tuple(_limits(account)),
+            connection=connection,
+            cache_rule=rule,
             **_footer._local_facts(
                 environ=environ,
                 session_dir=session_dir,
@@ -223,6 +259,21 @@ class CodexFooter:
             wanted=layout.items,
         )
         return _tree(build_footer_model(facts, layout, _COLUMNS))
+
+
+def _rule(connection: str, *, chosen: bool, lifetime: float) -> CacheRule | None:
+    """What OpenAI documents for this way of paying.
+
+    An API key keeps a prompt at least 30 minutes on the newer models, and each read
+    moves that end. Codex asks for no longer time. For a ChatGPT sign-in, OpenAI says
+    nothing. ``None``: the proxy or the user named the lifetime.
+    """
+    if connection == API:
+        # A lifetime of 12 hours counts from the write, and a read does not move it.
+        return CacheRule(lifetime, is_minimum=True, refresh_on_hit=lifetime < _LONG_CACHE)
+    if chosen:
+        return None
+    return CacheRule(label="no documented expiry" if connection == SUBSCRIPTION else "unknown")
 
 
 # -- The limits of the plan ---------------------------------------------------
@@ -262,7 +313,7 @@ def _limits(account: Mapping[str, Any]) -> list[LimitWindow]:
 
 
 def _element(segment: FooterSegment) -> dict[str, Any]:
-    badge = segment.is_alert and segment.id in _BADGES
+    badge = (segment.is_alert and segment.id in _BADGES) or segment.id in _ALWAYS_BADGES
     color = (
         _BADGE_COLORS.get(segment.tone, "secondary") if badge else _TEXT_COLORS.get(segment.tone)
     )

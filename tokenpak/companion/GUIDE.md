@@ -184,6 +184,7 @@ change the file.
 | `long-context` | the tokens of a long context window (only as a warning) |
 | `cache-hit` | the share of the last prompt from the cache |
 | `cache-ttl` | when the prompt cache expires |
+| `connection` | Sub / API badge: a plan or an API key |
 | `cache-saved` | what the cache saved on the last request, at list prices |
 | `session-cost` | the session cost that the client reports |
 | `proxy-cost` | the session cost that the proxy recorded |
@@ -202,6 +203,30 @@ change the file.
 | `update-pending` | an update that is ready for the next start (only as a warning) |
 
 `rate-limits` stands for the three fields that start with `rate-`.
+
+`connection` shows how the client pays: `Sub` for a plan, `API` for an API key, and
+`?` if the client does not say it. `Sub·credits` is a Claude plan above its limit,
+where usage credits pay. `API·Bedrock`, `API·Vertex` and `API·Foundry` are Claude Code
+on the account of that cloud. `TOKENPAK_CONNECTION=subscription` or `api` sets it.
+
+With `connection` in the footer, two more things change:
+
+- A dollar figure of a plan starts with `API-equiv`. It is what the same tokens would
+  cost with an API key, not what you pay.
+- `cache-ttl` follows the cache rules of that way to pay. `≥` marks a time that the
+  provider keeps the cache at least, and `~` a guess from the settings:
+  - Claude Code 2.1.251 and later gives the end of its cache, and that counts. Before
+    its first answer, the footer uses its settings: one hour on a plan, five minutes
+    with an API key or usage credits, or what `FORCE_PROMPT_CACHING_5M`,
+    `CLAUDE_CODE_PROMPT_CACHE_TTL` or `ENABLE_PROMPT_CACHING_1H` choose.
+  - Codex with an API key keeps a cache at least 30 minutes on newer models, and each
+    read moves that end. A cache of 12 hours counts from its write. For a ChatGPT
+    sign-in, OpenAI gives no time, so the footer shows no clock. The launchers ask
+    `codex login status` once at the start, and keep only the kind of sign-in.
+  - Antigravity gives no time either.
+  - A change of the model or of the reasoning effort in Codex makes the cache cold.
+
+`TOKENPAK_CACHE_TTL` or a time that the proxy saw still counts before these rules.
 
 `proxy-cost`, `burn-rate`, `runway`, `forecast`, `guard`, `advisory` and
 `request-health` read the status that TokenPak records for a session. No part of

@@ -91,6 +91,8 @@ def _stub_setup(monkeypatch, tmp_path):
     monkeypatch.setattr(launcher, "_launcher_mode_state", lambda: ("inherit", None))
     # An older Codex. No test asks a real one.
     monkeypatch.setattr(launcher._native_footer, "problem", lambda *a, **kw: "too old")
+    # A test never starts Codex to ask for its sign-in.
+    monkeypatch.setattr(launcher._native_footer, "sign_in", lambda **kw: "")
 
 
 @pytest.mark.parametrize("platform_id", ["linux", "darwin", "win32"])
@@ -281,6 +283,38 @@ def test_codex_draws_no_footer_without_a_screen(monkeypatch, tmp_path, why):
         launcher.CompanionConfig.from_env().enabled = False
     events, command = _footer_launch(monkeypatch, ["exec"] if why == "exec" else [])
     assert events == ["stop None"] and PROVIDER not in command
+
+
+@pytest.mark.parametrize(
+    "args,environ,answer,expected",
+    [
+        ([], {}, "subscription", "subscription"),
+        ([], {}, "api", "api"),
+        ([], {}, "", None),
+        # The choice of the user counts, and Codex is not asked.
+        ([], {"TOKENPAK_CONNECTION": "api"}, None, "api"),
+        # A route of the user can pay in another way.
+        (["-c", "model_provider=mine"], {}, None, None),
+    ],
+)
+def test_the_footer_knows_how_codex_pays(monkeypatch, tmp_path, args, environ, answer, expected):
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(launcher._native_footer, "problem", lambda *a, **kw: "")
+    monkeypatch.delenv("TOKENPAK_CONNECTION", raising=False)
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+    asked = []
+
+    def sign_in(*, binary, home, environ):
+        assert answer is not None, "Codex was asked"
+        asked.append((binary, home))
+        return answer
+
+    monkeypatch.setattr(launcher._native_footer, "sign_in", sign_in)
+    _events, command = _footer_launch(monkeypatch, ["--status-surface=native", *args])
+    settings, _rest = _mcp_settings(command)
+    assert settings.get("TOKENPAK_CONNECTION") == expected
+    assert [binary for binary, _ in asked] == ([] if answer is None else ["codex"])
 
 
 def test_a_home_with_settings_is_the_one_to_ask(monkeypatch, tmp_path):

@@ -716,6 +716,12 @@ SAID = {
         ({"cache_touched_at": T0, "cache_expired": True}, "Cache Expired", True),
         ({}, None, False),
     ],
+    "connection": [
+        ({"connection": "subscription"}, "Sub", False),
+        ({"connection": "api", "connection_detail": "Bedrock"}, "API·Bedrock", False),
+        ({"connection": "unknown", "cost_usd": 0.5}, "?", False),
+        ({"connection": "unknown"}, None, False),
+    ],
     "cache-saved": [
         ({"cache_saved_usd": 0.243}, "provider cache saved ~$0.24 last call", False),
         ({"cache_saved_usd": 0.0012}, "provider cache saved ~$0.0012 last call", False),

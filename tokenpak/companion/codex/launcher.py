@@ -1100,6 +1100,11 @@ def main(
         if native:
             env[_native_footer.SWITCH] = "1"
             forwarded = [*_native_footer.options(), *forwarded]
+            # The footer shows how Codex pays. A route of the user can pay otherwise.
+            connection = _native_footer.CONNECTION
+            if not env.get(connection, "").strip() and not _has_model_route_override(args):
+                if way := _native_footer.sign_in(binary="codex", home=paths.home, environ=env):
+                    env[connection] = way
         if mcp_registered:
             # These settings must count, whatever the first setup stored for the server.
             forwarded = [
