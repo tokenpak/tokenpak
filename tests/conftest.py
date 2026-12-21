@@ -174,7 +174,7 @@ for _name in tuple(_os.environ):
     if (
         _name.startswith("TOKENPAK_")
         and not _name.startswith("TOKENPAK_TEST_")
-        and _name not in {"TOKENPAK_SNAPSHOT_GEN", "TOKENPAK_RENDER_PROBE"}
+        and _name not in {"TOKENPAK_SNAPSHOT_GEN", "TOKENPAK_RENDER_PROBE", "TOKENPAK_REALCLIENT"}
     ):
         del _os.environ[_name]
 
