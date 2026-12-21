@@ -336,3 +336,12 @@ def start_ws_server(
     t = threading.Thread(target=_run, daemon=True, name="tokenpak-ws-server")
     t.start()
     return t
+
+
+__all__ = [
+    "UPSTREAM_ROUTES",
+    "UPSTREAM_TIMEOUT",
+    "WS_MAX_CONNECTIONS",
+    "WS_PORT",
+    "start_ws_server",
+]

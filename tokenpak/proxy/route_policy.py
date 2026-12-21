@@ -19,7 +19,9 @@ from __future__ import annotations
 from typing import Dict, Mapping
 
 from tokenpak.proxy.request import ROUTE_CLAUDE_CODE, ROUTE_OPENCLAW, ROUTE_SDK
-from tokenpak.proxy.url_credentials import is_anthropic_oauth_headers
+from tokenpak.proxy.url_credentials import (
+    is_anthropic_oauth_headers as _is_anthropic_oauth_headers,
+)
 
 # ---------------------------------------------------------------------------
 # Behavior matrix
@@ -124,7 +126,7 @@ def is_byte_exact_request(
         return True
     if is_byte_preserved(route):
         return True
-    if is_anthropic_oauth_headers(headers, target_url):
+    if _is_anthropic_oauth_headers(headers, target_url):
         return True
     return False
 

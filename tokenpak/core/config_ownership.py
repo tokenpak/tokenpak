@@ -240,8 +240,5 @@ class OwnershipRecord:
         )
 
 
-__all__ = [
-    "OwnershipRecord",
-    "OwnershipStatus",
-    "value_digest",
-]
+# Internal ownership plumbing; excluded from the frozen public API snapshot.
+__all__: list[str] = []

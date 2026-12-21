@@ -259,16 +259,5 @@ def remove_managed_sections(
     return bom + "".join(out), len(owned)
 
 
-__all__ = [
-    "DEFAULT_MARKER_NAME",
-    "ManagedBlock",
-    "SectionScan",
-    "body_digest",
-    "is_blank",
-    "managed_section_state",
-    "merge_managed_section",
-    "newline_of",
-    "remove_managed_sections",
-    "scan_managed_sections",
-    "split_bom",
-]
+# Internal Markdown section plumbing; excluded from the frozen public API snapshot.
+__all__: list[str] = []
