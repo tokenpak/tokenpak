@@ -14,11 +14,36 @@ The companion installs a global AGENTS.md with rules for:
 
 from __future__ import annotations
 
+import hashlib as _hashlib
 import os
 from pathlib import Path
 
 from .. import _style
 from . import _files
+
+_HEADING = "# TokenPak Companion"
+_STYLE_HEADING = "## Output style"
+_STYLE_START = "Write dense technical markdown.  Maximize information per token."
+
+# Up to 1.36.1, Windows wrote the dash of the text in its code page: Western and others,
+# simplified Chinese, traditional Chinese. The other code pages have no such dash.
+_OLD_DASHES = ("\udc97", "\udca1\udcaa", "\udca1X")
+
+# Each text that a version of TokenPak wrote: the number of its lines and their SHA-256.
+# Only these lines can be replaced or removed, because everything else is the user's.
+# When the text or the output style changes, add the new text and keep the old ones.
+_SHIPPED = (
+    (74, "6d822aff9653affc09b9a40b74072377748f7d2ba9168bc6fcc65d8d003bbf71"),
+    (74, "949e6f15748d6e47184bf772c3f0ef0cc1a6a70b395e49a715a06d743ef437d9"),
+    (55, "2072fa462753ad9684be9a9d033536fa23cc44fd14f3f984260f7bfc27f261f5"),
+    (55, "c94ec5d96312572f3457ee5396bad98234b85927d1ce1c0d53f14e233a9a55ce"),
+    (45, "caed0fa79840a76aee6216a9a2ffa3c177dd92b9111704015791f4b452e8f2a2"),
+    (42, "ae3d610e7f8dbea0fc98c80a3eb2e97bceae76ae06f5812b11ba0abb0d18a278"),
+    (42, "794177fc337889287577c45c8d00b8f8dbae9242ae6df73e9fd9a40e331b821d"),
+    (26, "5388263c85854a02624934f4825c9d26e9a4c2ec6a4a16711a00b185fd8ce67a"),
+    (23, "bfd4eb839f9eebe2724e4e27b2db2343817b994e60de90cb50208ba8f29d602e"),
+    (23, "e35effd4f332fdc7b5e717b9f0f76f3240bd90a182835d9df79d20eb99c19ee8"),
+)
 
 _AGENTS_CONTENT = """\
 # TokenPak Companion
@@ -86,9 +111,8 @@ def _install_agents_md(target: str = "global", *, codex_home: Path | None = None
     Returns:
         Path to the written AGENTS.md file.
 
-    If AGENTS.md already exists, the TokenPak section is replaced
-    (identified by the ``# TokenPak Companion`` heading) while preserving
-    any other content.
+    Everything that TokenPak did not write stays as it is, byte for byte: see
+    :func:`_merge_agents`. A file that needs no change is not written.
     """
     if target == "global":
         agents_path = _selected_codex_home(codex_home) / "AGENTS.md"
@@ -100,56 +124,125 @@ def _install_agents_md(target: str = "global", *, codex_home: Path | None = None
     new_content = generate_agents_md().rstrip() + "\n"
 
     if agents_path.exists():
-        existing = _files.read_text(agents_path)
+        existing = _read(agents_path)
         merged = _merge_agents(existing, new_content)
+        if merged != existing:
+            _write(agents_path, merged)
     else:
-        merged = new_content
-
-    _files.write_text(agents_path, merged)
+        _files.write_text(agents_path, new_content)
     return agents_path
 
 
+def _problem(path: Path) -> str:
+    """Why TokenPak's section is not in this file, or an empty text."""
+    content = _read(path) if path.exists() else ""
+    ours = _has_section(_split(content)[1])
+    return "" if ours or _is_text(content) else "it is not a UTF-8 text"
+
+
+def _is_text(content: str) -> bool:
+    """False for UTF-16. Its two marks are no UTF-8, and most of its text has zero bytes."""
+    return "\0" not in content and not content.startswith(("\udcff\udcfe", "\udcfe\udcff"))
+
+
+def _read(path: Path) -> str:
+    """The text with its line ends. Bytes that are not UTF-8 stay as they are in `_write`."""
+    return _files.read_bytes(path).decode("utf-8", "surrogateescape")
+
+
+def _write(path: Path, text: str) -> None:
+    _files.write_bytes(path, text.encode("utf-8", "surrogateescape"))
+
+
 def _merge_agents(existing: str, tokenpak_section: str) -> str:
-    """Replace the TokenPak section in existing AGENTS.md, preserving the rest.
+    """*existing* with the section of this version, in the line ends of the file.
 
-    The TokenPak section is identified by lines between
-    ``# TokenPak Companion`` and the next top-level heading (``# ``).
+    It replaces only lines that a version of TokenPak wrote. If the user changed the
+    section, it stays, and the file gets no second one.
     """
-    marker = "# TokenPak Companion"
-    if marker not in existing:
-        # Append
-        separator = "\n\n" if existing.rstrip() else ""
-        return existing.rstrip() + separator + tokenpak_section
+    section = tokenpak_section.rstrip("\n").split("\n")
+    mark, lines = _split(existing)
+    blocks = _blocks(lines)
+    if blocks:
+        for start, count in blocks[:0:-1]:
+            _cut(lines, start, count)
+        start, count = blocks[0]
+        first, last = (_line_end(lines[index]) for index in (start, start + count - 1))
+        lines[start : start + count] = [line + first for line in section[:-1]] + [
+            section[-1] + last
+        ]
+        return mark + "\n".join(lines)
+    if _has_section(lines) or not _is_text(existing):
+        return existing  # The user changed it, or nobody could read our text in this file.
 
-    # Find and replace the TokenPak section
-    lines = existing.split("\n")
-    before: list[str] = []
-    after: list[str] = []
-    in_section = False
-    past_section = False
+    end = "\r\n" if "\r\n" in existing else "\n" if "\n" in existing else os.linesep
+    text = end.join(section)
+    if not "".join(lines).strip():
+        return mark + text + end
+    # The last line keeps its state: with a line end or without one.
+    return existing + (end + text + end if existing.endswith("\n") else end * 2 + text)
 
-    for line in lines:
-        if line.strip() == marker:
-            in_section = True
+
+def _without_section(existing: str) -> str:
+    """*existing* without the lines that TokenPak wrote."""
+    mark, lines = _split(existing)
+    for start, count in reversed(_blocks(lines)):
+        _cut(lines, start, count)
+    return mark + "\n".join(lines)
+
+
+def _split(text: str) -> tuple[str, list[str]]:
+    """The byte order mark, and the lines. A line of a Windows file ends with ``\\r``."""
+    mark = "\ufeff" if text.startswith("\ufeff") else ""
+    return mark, text.removeprefix(mark).split("\n")
+
+
+def _line_end(line: str) -> str:
+    return "\r" if line.endswith("\r") else ""
+
+
+def _has_section(lines: list[str]) -> bool:
+    # A file can have old line ends: only ``\r``. Four spaces before a line make it code.
+    parts = (part for line in lines for part in line.split("\r"))
+    return any(part.strip() == _HEADING and not part.startswith("    ") for part in parts)
+
+
+def _blocks(lines: list[str]) -> list[tuple[int, int]]:
+    """Where TokenPak's own texts are: the first line of each, and how many it has."""
+    found = ((start, _shipped_lines(lines, start)) for start in range(len(lines)))
+    return [(start, count) for start, count in found if count]
+
+
+def _shipped_lines(lines: list[str], start: int) -> int:
+    if lines[start].rstrip() != _HEADING:
+        return 0
+    for count, digest in _SHIPPED:  # The longest first: some texts begin like others.
+        part = [line.rstrip() for line in lines[start : start + count]]
+        joined = "\n".join(part)
+        for dash in _OLD_DASHES:
+            joined = joined.replace(dash, "\u2014")
+        text = joined.encode("utf-8", "surrogateescape")
+        if _hashlib.sha256(text).hexdigest() != digest:
             continue
-        if in_section and not past_section:
-            # Look for the next top-level heading
-            if line.startswith("# ") and line.strip() != marker:
-                past_section = True
-                in_section = False
-                after.append(line)
-            # Skip lines in the old TokenPak section
-            continue
-        if past_section:
-            after.append(line)
-        else:
-            before.append(line)
+        if _STYLE_HEADING not in part and _style_follows(lines[start + count :]):
+            return 0  # The user changed the part at the output style. This is only the rest.
+        return count
+    return 0
 
-    before_text = "\n".join(before).rstrip()
-    after_text = "\n".join(after).rstrip()
 
-    parts = [before_text, tokenpak_section.rstrip()]
-    if after_text:
-        parts.append(after_text)
+def _style_follows(lines: list[str]) -> bool:
+    """Whether TokenPak's output style comes after its rules, maybe with changes."""
+    rest = [line.rstrip() for line in lines if line.strip()]
+    end = next((index for index, line in enumerate(rest) if line.startswith("# ")), len(rest))
+    return rest[:1] == [_STYLE_HEADING] or _STYLE_START in rest[:end]
 
-    return "\n\n".join(p for p in parts if p) + "\n"
+
+def _cut(lines: list[str], start: int, count: int) -> None:
+    """Remove a block, and the blank line that separated it from the text before."""
+    at_end, end = start + count == len(lines), _line_end(lines[start])
+    del lines[start : start + count]
+    blank_after = start >= len(lines) or not lines[start].strip()
+    if start and blank_after and lines[start - 1] in ("", "\r"):
+        del lines[start - 1]
+    if at_end and lines:
+        lines[-1] = lines[-1].removesuffix(end)  # Our line end, and not a ``\r`` of the user.

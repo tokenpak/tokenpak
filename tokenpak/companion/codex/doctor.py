@@ -47,6 +47,7 @@ from tokenpak._python_spawn import python_code_command, python_module_command
 
 from ..config import CompanionConfig
 from . import _files
+from . import agents_md as _agents_md
 from . import hooks as _hooks
 from .mcp_config import SERVER_NAME
 from .rates_snapshot import count as rates_count
@@ -184,9 +185,12 @@ def check_agents_md() -> "tuple[bool, str]":
     if not path.exists():
         return False, f"{path} missing"
     content = _files.read_text(path)
-    if "# TokenPak Companion" not in content:
-        return False, "TokenPak section missing from AGENTS.md"
-    return True, f"{path} ({len(content)} bytes)"
+    lines = content.split("\n")
+    if not _agents_md._has_section(lines):
+        problem = _agents_md._problem(path)
+        return False, "TokenPak section missing from AGENTS.md" + (problem and f": {problem}")
+    note = "" if _agents_md._blocks(lines) else "; its section has changes, so it gets no updates"
+    return True, f"{path} ({len(content)} bytes{note})"
 
 
 def check_skills_installed() -> "tuple[bool, str]":
