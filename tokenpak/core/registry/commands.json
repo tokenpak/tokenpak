@@ -553,8 +553,8 @@
       "category": "Governance",
       "description": "Generate compliance reports (Pro)",
       "aliases": [],
-      "usage": "/tokenpak compliance [report|export] [--format JSON|CSV|PDF]",
-      "detail": "Pro report surface. For OSS trust review, start with docs/guides/enterprise/compliance-mapping.md and docs/guides/enterprise/security-architecture.md; the OSS package does not unlock compliance reports without the Pro surface.",
+      "usage": "/tokenpak compliance report <soc2|gdpr|ccpa> [--output FILE] [--period-start DATE] [--period-end DATE]",
+      "detail": "A function of TokenPak Pro. Without Pro, this command does nothing. docs/guides/enterprise/compliance-mapping.md is about TokenPak and compliance.",
       "related": [
         "audit",
         "policy"
@@ -564,13 +564,12 @@
       "command": "audit",
       "tier": "enterprise",
       "category": "Governance",
-      "description": "Audit log management (Pro)",
+      "description": "Not implemented",
       "aliases": [],
-      "usage": "/tokenpak audit [list|export|purge] [--since DATE]",
-      "detail": "Pro audit-log surface. For the current trust model and deployment controls, start with docs/guides/enterprise/security-architecture.md.",
+      "usage": "/tokenpak audit",
+      "detail": "TokenPak has no audit log command, and TokenPak Pro has none. `tokenpak last` shows the records of recent requests.",
       "related": [
-        "compliance",
-        "policy"
+        "last"
       ]
     },
     {

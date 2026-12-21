@@ -8860,6 +8860,30 @@
       "name": "record_workflow_execution"
     },
     {
+      "module": "tokenpak.plugin_api",
+      "name": "API_VERSION"
+    },
+    {
+      "module": "tokenpak.plugin_api",
+      "name": "PluginCommand"
+    },
+    {
+      "module": "tokenpak.plugin_api",
+      "name": "config_value"
+    },
+    {
+      "module": "tokenpak.plugin_api",
+      "name": "edition"
+    },
+    {
+      "module": "tokenpak.plugin_api",
+      "name": "home"
+    },
+    {
+      "module": "tokenpak.plugin_api",
+      "name": "supports"
+    },
+    {
       "module": "tokenpak.plugins",
       "name": "base"
     },

@@ -799,8 +799,8 @@ _POLISHED_LABELS: dict[str, str] = {
     "diff": "Show context changes",
     "serve": "Start proxy server",
     "replay": "Replay captured sessions",
-    "audit": "Audit log management",
-    "compliance": "Compliance reports",
+    "audit": "Not implemented",
+    "compliance": "Compliance reports (Pro)",
     # Internal / advanced — kept but separated
     "fingerprint": "Fingerprint management",
     "agent": "Agent coordination",
