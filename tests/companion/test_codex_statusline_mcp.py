@@ -597,7 +597,8 @@ def test_codex_knows_each_widget_in_each_tone(name, alert):
     segments = tuple(FooterSegment(name, "a", 1, tone, alert) for tone in TONES)
     tree = check_tree(_statusline._tree(FooterModel((segments,))))
     kinds = {child["type"] for child in tree["children"]}
-    assert kinds == {"badge" if alert and name in _statusline._BADGES else "text"}
+    badge = alert and name in _statusline._BADGES or name in _statusline._ALWAYS_BADGES
+    assert kinds == {"badge" if badge else "text"}
 
 
 def test_a_warning_has_a_color():
@@ -626,7 +627,8 @@ def test_long_texts_of_the_client():
     state["thread"]["workspace"]["cwd"] = state["thread"]["model"]["display_name"] = marks
     state["account"]["rate_limits"] = limits((marks, window(1e300, 10**30), None))
     said = draw(CodexFooter(), state, items=",".join(WIDGET_REGISTRY))
-    assert len(said) == 6 and max(map(len, said)) == _statusline._MAX_TEXT
+    assert len(said) == 7 and max(map(len, said)) == _statusline._MAX_TEXT
+    assert "Sub" in said
 
 
 def test_a_read_uses_no_network_database_or_program(home, tmp_path, monkeypatch):
@@ -1088,3 +1090,93 @@ def test_the_footer_does_not_slow_the_start_of_the_server():
         check=True,
     )
     assert done.stdout.strip() == "[]"
+
+
+# ── How Codex pays, and the cache rules of each way ─────────────────────────
+
+
+def paid(footer, *steps, items="connection,cache-ttl", account=None, **environ):
+    """Draw each step: (seconds after T0, usage, changes of the model).
+
+    The counters of Codex are sums. A time between two changes above 10 seconds is a
+    break, which gives no time.
+    """
+    environ.setdefault("TOKENPAK_CACHE_TTL", "")
+    shown = []
+    for seconds, usage, model in steps:
+        state = recorded(usage, **(account or {}))
+        state["thread"]["model"].update(model)
+        shown.append(draw(footer, state, now=T0 + seconds, items=items, **environ))
+    return shown
+
+
+def test_a_chatgpt_sign_in_has_no_clock():
+    steps = [(0, used(0), {}), (5, used(1_000, 500), {})]
+    assert paid(CodexFooter(), *steps)[-1] == ["Sub", "Cache no documented expiry"]
+
+
+def test_an_api_key_keeps_the_cache_at_least_30_minutes():
+    footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api"}
+    steps = [(0, used(0), {}), (5, used(1_000, 500), {}), (605, used(1_000, 500), {})]
+    shown = paid(footer, *steps, **api)
+    assert shown[1:] == [["API", "Cache Hot ≥30m00s"], ["API", "Cache Hot ≥20m00s"]]
+    # A read moves the end.
+    steps = [(610, used(2_000, 1_400), {}), (2_410, used(2_000, 1_400), {})]
+    assert paid(footer, *steps, **api) == [
+        ["API", "Cache Hot ≥30m00s"],
+        ["API", "Cache maybe cold"],
+    ]
+
+
+def test_a_cache_of_12_hours_counts_from_its_write():
+    footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api", "TOKENPAK_CACHE_TTL": "12h"}
+    write, read = used(1_000, 0, 1_000), used(2_000, 1_000, 1_000)
+    steps = [(0, used(0), {}), (5, write, {}), (3_600, write, {}), (3_605, read, {})]
+    assert paid(footer, *steps, **api)[-1] == ["API", "Cache Hot ≥11h00m"]
+
+
+def test_a_read_keeps_a_cache_of_12_hours_30_minutes():
+    footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api", "TOKENPAK_CACHE_TTL": "12h"}
+    write, read = used(1_000, 0, 1_000), used(2_000, 1_000, 1_000)
+    steps = [(0, used(0), {}), (5, write, {}), (42_595, write, {}), (42_600, read, {})]
+    steps.append((43_300, read, {}))
+    # The write ends at 43,205 seconds, the read at 44,400.
+    assert paid(footer, *steps, **api)[-1] == ["API", "Cache Hot ≥18m20s"]
+
+
+def test_a_cache_of_12_hours_that_the_footer_saw_only_read():
+    footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api", "TOKENPAK_CACHE_TTL": "12h"}
+    steps = [(0, used(1_000, 0, 1_000), {}), (5, used(2_000, 1_000, 1_000), {})]
+    assert paid(footer, *steps, **api)[-1] == ["API", "Cache Hot ≥30m00s"]
+
+
+@pytest.mark.parametrize("first,then", [("", "gpt-6-sol"), ("gpt-6-sol", "")])
+def test_a_model_that_codex_does_not_name_is_no_change(first, then):
+    footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api"}
+    steps = [(0, used(0), {"id": first}), (5, used(1_000, 500), {"id": first})]
+    steps.append((10, used(1_000, 500), {"id": then}))
+    assert paid(footer, *steps, **api)[-1][1].startswith("Cache Hot")
+
+
+def test_without_plan_limits_nobody_knows():
+    steps = [(0, used(0), {}), (5, used(1_000, 500), {})]
+    shown = paid(CodexFooter(), *steps, account={"rate_limits": []})
+    assert shown[-1] == ["?", "Cache unknown"]
+    assert paid(CodexFooter(), (0, used(0), {}), account={"rate_limits": []}) == [[]]
+
+
+@pytest.mark.parametrize("change", [{"id": "gpt-6-mini"}, {"reasoning_level": "high"}])
+def test_a_new_model_or_effort_makes_the_cache_cold(change):
+    footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api"}
+    steps = [(0, used(0), {}), (5, used(1_000, 500), {}), (10, used(1_000, 500), change)]
+    assert paid(footer, *steps, **api)[-1] == ["API", "Cache Expired"]
+    # The cache of the first model is still there.
+    assert paid(footer, (15, used(1_000, 500), {}), **api) == [["API", "Cache Hot ≥29m50s"]]
+    assert paid(footer, (16, used(1_000, 500), change), **api) == [["API", "Cache Expired"]]
+    # The next request writes a new cache.
+    assert paid(footer, (20, used(2_000, 500, 900), {}), **api) == [["API", "Cache Hot ≥30m00s"]]
+
+
+def test_the_old_footer_does_not_change_without_the_badge():
+    steps = [(0, used(0), {}), (5, used(1_000, 500), {})]
+    assert paid(CodexFooter(), *steps, items="cache-ttl")[-1] == ["Cache Hot ~30m00s"]

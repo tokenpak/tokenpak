@@ -38,10 +38,15 @@ from tokenpak import _paths
 from tokenpak.status import _footer_engine, _footer_state
 from tokenpak.status._footer_config import DEFAULT_PRESET, PRESETS, resolve_layout
 from tokenpak.status._footer_engine import (
+    API,
     DEFAULT_CACHE_TTL_SECONDS,
+    SUBSCRIPTION,
+    UNKNOWN,
+    CacheRule,
     FooterInput,
     FooterLayout,
     LimitWindow,
+    PromptCache,
     _amount,
     _finite_number,
 )
@@ -62,6 +67,17 @@ CACHE_TTL_ENV_VAR = "TOKENPAK_CACHE_TTL"
 BUDGET_ENV_VAR = "TOKENPAK_COMPANION_BUDGET"
 PROXY_OFFLINE_ENV_VAR = "TOKENPAK_PROXY_OFFLINE"
 ROUTING_ENV_VAR = "TOKENPAK_FORECAST_ROUTING"
+#: ``subscription`` or ``api``, when the launcher knows how the client pays.
+CONNECTION_ENV_VAR = "TOKENPAK_CONNECTION"
+
+_ON = ("1", "true", "yes", "on")
+#: Claude Code on a cloud of another company pays with that account.
+_CLOUDS = (
+    ("CLAUDE_CODE_USE_BEDROCK", "Bedrock"),
+    ("CLAUDE_CODE_USE_VERTEX", "Vertex"),
+    ("CLAUDE_CODE_USE_FOUNDRY", "Foundry"),
+)
+_LIFETIMES = {"5m": 300.0, "1h": 3600.0}
 
 
 def _table(source: object, key: str) -> Mapping[str, Any]:
@@ -98,6 +114,73 @@ def _claude_limits(payload: Mapping[str, Any]) -> list[LimitWindow]:
         if used is not None:
             found.append(LimitWindow(kind, label, used, _finite_number(window.get("resets_at"))))
     return found
+
+
+def chosen_connection(environ: Mapping[str, str]) -> str:
+    """What the launcher found out, or an empty text."""
+    word = (environ.get(CONNECTION_ENV_VAR) or "").strip().lower()
+    return word if word in (SUBSCRIPTION, API) else ""
+
+
+def _claude_connection(payload: Mapping[str, Any], environ: Mapping[str, str]) -> tuple[str, str]:
+    """A plan or an API key. Only names of variables and fields are read, never a key.
+
+    Claude Code gives ``rate_limits`` only to subscribers and behind a gateway with
+    spend limits, and only after the first answer.
+    """
+    for variable, cloud in _CLOUDS:
+        if (environ.get(variable) or "").strip().lower() in _ON:
+            return API, cloud
+    if chosen := chosen_connection(environ):
+        return chosen, ""
+    limits = _table(payload, "rate_limits")
+    plan = [_table(limits, name) for name in ("five_hour", "seven_day") if name in limits]
+    if not plan:
+        # An API key, a gateway (it gives only ``spend_limit``), or before the first answer.
+        return UNKNOWN, ""
+    # Above the limit of the plan, Claude Code uses usage credits, and those are billed.
+    full = any((_amount(window.get("used_percentage")) or 0.0) >= 100.0 for window in plan)
+    return SUBSCRIPTION, "credits" if full else ""
+
+
+def _prompt_cache(payload: Mapping[str, Any]) -> PromptCache | None:
+    """Claude Code's own data about the cache of its main conversation (2.1.251 and later)."""
+    known = _table(payload, "prompt_cache")
+    if not known:
+        return None
+
+    def flag(name: str) -> bool | None:
+        value = known.get(name)
+        return value if isinstance(value, bool) else None
+
+    expires = _amount(known.get("expires_at"))
+    return PromptCache(
+        ttl_seconds=_LIFETIMES.get(_text(known.get("ttl"))),
+        expires_at=expires or None,
+        warm=flag("warm"),
+        caching_observed=flag("caching_observed"),
+    )
+
+
+def _claude_rule(environ: Mapping[str, str], connection: str, detail: str) -> CacheRule:
+    """The lifetime that Claude Code asks for, from its settings.
+
+    The order is that of Claude Code. Its setting ``promptCacheTtl`` is in a file that a
+    redraw does not read, so the answer stays a guess.
+    """
+    if (environ.get("FORCE_PROMPT_CACHING_5M") or "").strip() == "1":
+        lifetime = 300.0
+    elif (asked := _text(environ.get("CLAUDE_CODE_PROMPT_CACHE_TTL")).strip()) in _LIFETIMES:
+        lifetime = _LIFETIMES[asked]
+    elif (environ.get("ENABLE_PROMPT_CACHING_1H") or "").strip() == "1":
+        lifetime = 3600.0
+    elif connection == SUBSCRIPTION:
+        lifetime = 300.0 if detail == "credits" else 3600.0
+    elif connection == API:
+        lifetime = 300.0
+    else:
+        return CacheRule(label="unknown")  # Five minutes or one hour: no guess.
+    return CacheRule(lifetime, approximate=True)
 
 
 def _antigravity_limits(payload: Mapping[str, Any], now: float) -> list[LimitWindow]:
@@ -230,6 +313,20 @@ def _footer_input(
         environ.get(CACHE_TTL_ENV_VAR), default=DEFAULT_CACHE_TTL_SECONDS
     )
     ttl = float(hints.get("ttl_seconds") or default_ttl)
+    # What the proxy saw, then the choice of the user, then the rules of the provider.
+    chosen_ttl = "ttl_seconds" in hints or bool((environ.get(CACHE_TTL_ENV_VAR) or "").strip())
+    if client == "antigravity":
+        # Antigravity gives quota buckets only to a signed-in plan.
+        quota = bool(_table(payload, "quota"))
+        connection = chosen_connection(environ) or (SUBSCRIPTION if quota else UNKNOWN)
+        detail = ""
+        # Google documents no lifetime for a signed-in Antigravity.
+        rule = None if chosen_ttl else CacheRule(label="unknown")
+        known = None
+    else:
+        connection, detail = _claude_connection(payload, environ)
+        rule = None if chosen_ttl else _claude_rule(environ, connection, detail)
+        known = _prompt_cache(payload)
 
     context = _table(payload, "context_window")
     usage = _table(context, "current_usage")
@@ -299,6 +396,10 @@ def _footer_input(
         cache_touched_at=clock.cache_touched_at,
         cache_ttl_seconds=ttl,
         cache_ttl_approximate=client == "antigravity" and "ttl_seconds" not in hints,
+        connection=connection,
+        connection_detail=detail,
+        prompt_cache=known,
+        cache_rule=rule,
         # A later answer of the client has made the cache warm again.
         cache_expired="expired_at" in hints
         and hints["expired_at"] >= (clock.cache_touched_at or 0.0),

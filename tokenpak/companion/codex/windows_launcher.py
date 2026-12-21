@@ -210,6 +210,11 @@ def main(argv: list[str] | None = None) -> int:
         if interactive and _codex_draws_footer(args, surface, binary, env, registered=registered):
             route += _native_footer.options()
             env[_native_footer.SWITCH] = "1"
+            # The footer shows how Codex pays: with a ChatGPT sign-in or an API key.
+            if not env.get(_native_footer.CONNECTION, "").strip():
+                codex_home = Path(env.get("CODEX_HOME") or canonical_codex_home())
+                if way := _native_footer.sign_in(binary=binary, home=codex_home, environ=env):
+                    env[_native_footer.CONNECTION] = way
         if registered:
             route += _mcp_env.options(
                 args,

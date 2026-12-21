@@ -54,14 +54,17 @@ def home(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def fake(monkeypatch):
     """What Codex answers. ``answer`` can also be an error."""
-    state = SimpleNamespace(answer=(0, NEW), calls=[])
+    state = SimpleNamespace(answer=(0, NEW), calls=[], login=(0, "Logged in using ChatGPT\n"))
 
     def run(command, **options):
         state.calls.append((command, options))
-        if isinstance(state.answer, BaseException):
-            raise state.answer
-        options["stdout"].write(state.answer[1].encode())
-        return SimpleNamespace(returncode=state.answer[0])
+        login = command[1:] == ["login", "status"]
+        answer = state.login if login else state.answer
+        if isinstance(answer, BaseException):
+            raise answer
+        # Codex says the kind of sign-in on its error output.
+        options["stderr" if login else "stdout"].write(answer[1].encode())
+        return SimpleNamespace(returncode=answer[0])
 
     monkeypatch.setattr(_native_footer.subprocess, "run", run)
     return state
@@ -458,6 +461,40 @@ def windows(home, tmp_path, monkeypatch):
     return start
 
 
+LOGIN_WARNING = "WARNING: proceeding, even though we could not create PATH aliases\n"
+
+
+@pytest.mark.parametrize(
+    "answer,said",
+    [
+        ((0, "Logged in using ChatGPT\n"), "subscription"),
+        ((0, LOGIN_WARNING + "Logged in using ChatGPT\n"), "subscription"),
+        ((0, "API key configured - ***\nAuthentication is checked later.\n"), "api"),
+        ((0, "Logged in using an API key - sk-proj-***abcd\n"), "api"),
+        ((1, "Not logged in\n"), ""),
+        ((0, "Not logged in\n"), ""),
+        ((1, "Logged in using ChatGPT\n"), ""),
+        ((0, " Logged in using ChatGPT\n"), ""),
+        ((0, "\xff\xfe"), ""),
+        (OSError("no codex"), ""),
+        (subprocess.TimeoutExpired("codex", 5), ""),
+    ],
+)
+def test_the_kind_of_sign_in(home, fake, answer, said):
+    fake.login = answer
+    assert _native_footer.sign_in(binary="codex", home=home, environ={"CODEX_HOME": "x"}) == said
+    ((command, options),) = fake.calls
+    assert command == ["codex", "login", "status"]
+    assert options["env"]["CODEX_HOME"] == str(home)
+    assert options["stdout"] is subprocess.DEVNULL and options["stdin"] is subprocess.DEVNULL
+
+
+def test_a_home_that_does_not_exist_is_not_given(tmp_path, fake):
+    missing = tmp_path / "missing"
+    _native_footer.sign_in(binary="codex", home=missing, environ={"CODEX_HOME": "x"})
+    assert "CODEX_HOME" not in fake.calls[0][1]["env"]
+
+
 @pytest.mark.parametrize("surface", [None, "on", "auto", "native", "tmux", "off"])
 @pytest.mark.parametrize("supported", [True, False])
 def test_the_windows_launcher(windows, fake, capsys, surface, supported):
@@ -468,11 +505,29 @@ def test_the_windows_launcher(windows, fake, capsys, surface, supported):
     switch = f'mcp_servers.{SERVER_NAME}.env.TOKENPAK_CODEX_STATUSLINE="1"'
     assert command.count(switch) == shown
     assert env.get("TOKENPAK_CODEX_STATUSLINE") == ("1" if shown else None)
+    connection = f'mcp_servers.{SERVER_NAME}.env.TOKENPAK_CONNECTION="subscription"'
+    assert command.count(connection) == shown
+    assert env.get("TOKENPAK_CONNECTION") == ("subscription" if shown else None)
     said = capsys.readouterr().err
     assert ("no footer in Codex" in said) is (
         surface == "tmux" or surface == "native" and not supported
     )
     assert bool(fake.calls) is (surface not in ("tmux", "off"))
+
+
+@pytest.mark.parametrize("login", [(0, "API key configured - ***\n"), (1, "Not logged in\n")])
+def test_the_windows_launcher_asks_for_the_sign_in(windows, fake, login):
+    fake.login = login
+    command, env = windows()
+    expected = "api" if login[0] == 0 else None
+    assert env.get("TOKENPAK_CONNECTION") == expected
+    assert any("TOKENPAK_CONNECTION" in word for word in command) is bool(expected)
+
+
+def test_the_windows_launcher_keeps_the_connection_of_the_user(windows, fake):
+    command, env = windows(settings={"TOKENPAK_CONNECTION": "api"})
+    assert env["TOKENPAK_CONNECTION"] == "api"
+    assert not any(call[0][1:] == ["login", "status"] for call in fake.calls)
 
 
 def test_the_windows_profile_can_choose_the_surface(windows):

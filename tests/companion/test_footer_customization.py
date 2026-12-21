@@ -716,6 +716,12 @@ SAID = {
         ({"cache_touched_at": T0, "cache_expired": True}, "Cache Expired", True),
         ({}, None, False),
     ],
+    "connection": [
+        ({"connection": "subscription"}, "Sub", False),
+        ({"connection": "api", "connection_detail": "Bedrock"}, "API·Bedrock", False),
+        ({"connection": "unknown", "cost_usd": 0.5}, "?", False),
+        ({"connection": "unknown"}, None, False),
+    ],
     "cache-saved": [
         ({"cache_saved_usd": 0.243}, "provider cache saved ~$0.24 last call", False),
         ({"cache_saved_usd": 0.0012}, "provider cache saved ~$0.0012 last call", False),
@@ -851,7 +857,8 @@ def test_the_text_of_a_widget(widget, facts, text, alert):
 
 
 def test_every_widget_is_covered():
-    assert set(SAID) == set(WIDGET_REGISTRY) == set(config.PRESETS["all"])
+    # The badge comes into the presets together with the cache rules that it brings.
+    assert set(SAID) == set(WIDGET_REGISTRY) == {*config.PRESETS["all"], "connection"}
     for widget, cases in SAID.items():
         assert WIDGET_REGISTRY[widget].can_alert == any(alert for _, _, alert in cases), widget
         # Without facts, only the name of the product is left.
