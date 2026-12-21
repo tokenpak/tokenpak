@@ -140,6 +140,74 @@ TOKENPAK_COMPANION_HOOKS=0 tokenpak claude
 
 ---
 
+### Fields of the footer
+
+On Windows, the footer of `tokenpak claude` is one line that TokenPak draws
+itself. `tokenpak gemini` has the same line in Antigravity on every system. You
+can choose its fields in the file `footer.json` in your TokenPak home (`~/.tpk`, or
+the folder in `TOKENPAK_HOME`). The next redraw uses the change.
+
+```json
+{
+  "preset": "balanced",
+  "modes": {"rate-limits": "always"},
+  "clients": {
+    "claude": {
+      "items": ["model", "git-branch", "context", "cache-ttl", "session-cost", "guard"],
+      "rows": [["model", "git-branch"], ["@default"]]
+    }
+  }
+}
+```
+
+- `preset` is `minimal`, `balanced` (the default), `economics` or `all`.
+- `items` is your own list, in the order of the line. It counts before `preset`.
+- `modes` says for a field that can warn if it shows `always` or only as an `alert`.
+- `rows` makes several lines. `@default` stands for the fields that no row names.
+- `clients` has the same keys for one client: `claude` or `antigravity`.
+
+For one session, set `TOKENPAK_FOOTER_ITEMS` (names with commas, or `none`) or
+`TOKENPAK_FOOTER_PRESET`. They count before the file. A field without a value
+shows nothing. If a line of your choice is too long for the terminal, TokenPak
+leaves out whole fields. It ignores what it cannot read in `footer.json` and does not
+change the file.
+
+| Field | What it shows |
+|---|---|
+| `brand` | the name TokenPak |
+| `session-id` | the start of the session ID |
+| `model` | the model of the session |
+| `cwd` | the working folder |
+| `git-branch` | the Git branch of the working folder |
+| `context` | how full the context window is |
+| `long-context` | the tokens of a long context window (only as a warning) |
+| `cache-hit` | the share of the last prompt from the cache |
+| `cache-ttl` | when the prompt cache expires |
+| `cache-saved` | what the cache saved on the last request, at list prices |
+| `session-cost` | the session cost that the client reports |
+| `proxy-cost` | the session cost that the proxy recorded |
+| `burn-rate` | cost or tokens per turn |
+| `runway` | turns until a limit stops the session |
+| `forecast` | the likely remaining cost or tokens |
+| `guard` | the state of the guard (only as a warning) |
+| `daily-budget` | today's cost and the daily budget |
+| `advisory` | advice to start a new session (only as a warning) |
+| `rate-5h` | the 5-hour limit of the plan (only as a warning) |
+| `rate-7d` | the weekly limit of the plan (only as a warning) |
+| `rate-other` | other limits of the plan (only as a warning) |
+| `request-health` | requests that failed in this session (only as a warning) |
+| `proxy-status` | if the client goes through the proxy (only as a warning) |
+| `recall` | if the journal has entries |
+| `update-pending` | an update that is ready for the next start (only as a warning) |
+
+`rate-limits` stands for the three fields that start with `rate-`.
+
+`proxy-cost`, `burn-rate`, `runway`, `forecast`, `guard`, `advisory` and
+`request-health` read the status that TokenPak records for a session. No part of
+TokenPak records it yet for these two footers, so these fields stay empty. For now
+`proxy-status` names only a client that does not use the proxy. `cache-saved` needs a
+model with a price for cache writes in the price list, and no Gemini model has one.
+
 ## Permission tiers and launcher defaults
 
 TokenPak manages client permissions through one tier abstraction that fans

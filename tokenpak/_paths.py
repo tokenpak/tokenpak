@@ -162,6 +162,7 @@ _MIGRATION_STATE_FILES: frozenset[str] = frozenset(
         # configuration and credentials
         "budget_config.yaml",
         "credentials.toml",
+        "footer.json",
         "goals.yaml",
         "routes.toml",
         "routes.yaml",
