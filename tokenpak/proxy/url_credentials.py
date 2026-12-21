@@ -12,9 +12,115 @@ from __future__ import annotations
 __all__: list[str] = []
 
 import re
+from typing import Mapping
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 import httpx
+
+#: Sentinel values some clients send in place of a real upstream credential.
+PLACEHOLDER_CREDENTIALS = frozenset(
+    {
+        "custom-local",
+        "placeholder",
+        "none",
+        "null",
+        "tokenpak",
+    }
+)
+
+_BUILT_IN_VENDORS = frozenset({"anthropic", "openai", "openai-codex", "google"})
+
+_VENDOR_PREFIXES: tuple[tuple[str, str, int], ...] = (
+    # (case-sensitive prefix or lower-matched handled below, vendor, min_len)
+    ("sk-ant-", "anthropic", 10),
+    ("sk-proj-", "openai", 12),
+    ("sk-svcacct-", "openai", 14),
+    ("sk-admin-", "openai", 12),
+    ("sk-or-", "openrouter", 10),
+    ("xai-", "xai", 8),
+    ("gsk_", "groq", 8),
+    ("hf_", "huggingface", 8),
+)
+
+
+def _strip_bearer(value: object) -> str:
+    """Return the raw token from an Authorization or API-key header value."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    lower = text.lower()
+    if lower == "bearer":
+        return ""
+    if lower.startswith("bearer "):
+        return text[7:].strip()
+    return text
+
+
+def is_placeholder_credential(value: object) -> bool:
+    """True when *value* is empty or a known non-credential sentinel."""
+    token = _strip_bearer(value)
+    return not token or token.lower() in PLACEHOLDER_CREDENTIALS
+
+
+def credential_vendor_hint(value: object) -> str:
+    """Return the unambiguous vendor for a known API-key prefix, or ``""``.
+
+    Operates strictly on key-prefix shape; never stores or logs values.
+    Ambiguous keys (legacy ``sk-...``, test tokens, opaque OAuth bearers)
+    return ``""`` so valid unknown formats are never falsely rejected.
+    """
+    token = _strip_bearer(value)
+    if not token:
+        return ""
+    # Google API keys always start with case-sensitive ``AIza`` and are 39 chars
+    # in production (require >= 20 chars to avoid accidental matches).
+    if token.startswith("AIza") and len(token) >= 20:
+        return "google"
+    lowered = token.lower()
+    for prefix, vendor, min_len in _VENDOR_PREFIXES:
+        if lowered.startswith(prefix) and len(token) >= min_len:
+            return vendor
+    return ""
+
+
+def credential_vendor_mismatch(
+    headers: Mapping[str, str],
+    target_provider: str,
+) -> str | None:
+    """Return an error description when a known vendor key targets the wrong provider.
+
+    Returns ``None`` when credentials match *target_provider*, when the key
+    format is ambiguous/opaque, or when *target_provider* is a custom/unknown
+    route. Never includes credential text in the returned message.
+    """
+    target = (target_provider or "").strip().lower()
+    if target not in _BUILT_IN_VENDORS:
+        return None
+
+    allowed_vendors: dict[str, frozenset[str]] = {
+        "anthropic": frozenset({"anthropic"}),
+        "openai": frozenset({"openai"}),
+        # Codex backend accepts subscription OAuth, never static API keys from
+        # OpenAI or another vendor.
+        "openai-codex": frozenset(),
+        "google": frozenset({"google"}),
+    }
+    permitted = allowed_vendors[target]
+
+    for key, raw_value in headers.items():
+        header = str(key).lower()
+        if header not in ("authorization", "x-api-key", "x-goog-api-key"):
+            continue
+        vendor = credential_vendor_hint(raw_value)
+        if not vendor:
+            continue
+        if vendor not in permitted:
+            return (
+                f"Credential vendor mismatch: {vendor} credential in {header!r} "
+                f"cannot be forwarded to provider {target!r}"
+            )
+    return None
+
 
 #: Query parameters that carry a credential, in lower case and with ``_``.
 CREDENTIAL_QUERY_KEYS = frozenset(
