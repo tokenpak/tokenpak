@@ -37,7 +37,11 @@ def handle(payload: dict, action: str) -> int:
         answer = _active_refs.hook_answer(payload)
         if answer:
             print(json.dumps(answer))
-    elif action == "status":
+    elif action in ("status", "chosen-status"):
+        # ``chosen-status``: the reader of Linux and macOS draws its own line when the
+        # user chose no footer for Claude Code. Exit code 3 says so, with no output.
+        if action == "chosen-status" and not _footer.layout_chosen("claude"):
+            return 3
         # Shared footer engine: host metrics + local cache clock + optional
         # hook budget snapshot. Zero network, database scan, or jq on redraw.
         footer = _footer.format_footer(

@@ -967,7 +967,7 @@ def _shared_footer_arguments() -> list[str]:
     places = [str(home / FILE_NAME) for home in _paths.read_candidates()]
     command = python_module_command("tokenpak.companion.hooks.windows_native")
     command[1:1] = ["-X", "utf8"]
-    return [*places, "--", *command, "status"]
+    return [*places, "--", *command, "chosen-status"]
 
 
 def _write_system_prompt(config: CompanionConfig, *, run_dir: Path | None = None) -> str:

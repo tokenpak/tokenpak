@@ -422,6 +422,16 @@ def _footer_input(
     )
 
 
+def layout_chosen(client: str, environ: Mapping[str, str] | None = None) -> bool:
+    """True when the user chose the footer of *client*: a variable or ``footer.json``.
+
+    A file only for another client, a file that cannot be read and an unknown preset
+    choose nothing. Rows or modes that change the default count as a choice.
+    """
+    layout = resolve_layout(client, os.environ if environ is None else environ)
+    return layout.source != "default" or layout != FooterLayout((PRESETS[DEFAULT_PRESET],))
+
+
 def format_footer(
     payload: Mapping[str, Any],
     *,

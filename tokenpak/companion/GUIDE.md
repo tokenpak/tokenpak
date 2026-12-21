@@ -149,13 +149,15 @@ can choose its fields in the file `footer.json` in your TokenPak home (`~/.tpk`,
 the folder in `TOKENPAK_HOME`). The next redraw uses the change.
 
 On Linux and macOS, `tokenpak claude` draws the same line when you choose its
-fields: with a `footer.json` in a TokenPak home, or with `TOKENPAK_FOOTER_ITEMS` or
-`TOKENPAK_FOOTER_PRESET` (below). Without them it shows the line of the status
-writer (forecast, guard and runway), and a redraw starts no Python. The chosen
-line starts Python at each redraw, every 2 seconds; on a test Linux computer one
-redraw took about 0.2 to 0.3 seconds. If the chosen line cannot be drawn, the line
-of the status writer comes back. A session that started before this
-version keeps the line of the status writer until you start it again.
+fields: with `TOKENPAK_FOOTER_ITEMS` or `TOKENPAK_FOOTER_PRESET` (below), or with a
+`footer.json` that has `items`, `preset`, `rows` or `modes` at the top or in
+`clients.claude`. A file only for Codex or Antigravity, a file that TokenPak cannot
+read and an unknown preset choose nothing. Without a choice the footer is the
+forecast line of TokenPak (forecast, guard and runway), and a redraw starts no
+Python. The chosen line starts Python at each redraw, every 2 seconds; on a test
+Linux computer one redraw took about 0.2 to 0.3 seconds. If the chosen line cannot
+be drawn, the forecast line comes back. A session that started before this version
+keeps the forecast line until you start it again.
 
 ```json
 {
@@ -243,7 +245,8 @@ Only the end that Claude Code gives counts before them.
 
 `proxy-cost`, `burn-rate`, `runway`, `forecast`, `guard`, `advisory` and
 `request-health` read the status that TokenPak records for a session. No part of
-TokenPak records it yet for these two footers, so these fields stay empty. For now
+TokenPak records it yet for Claude Code on Windows and for Antigravity, so these
+fields stay empty there. On Linux and macOS, `tokenpak claude` records it. For now
 `proxy-status` names only a client that does not use the proxy. `cache-saved` needs a
 model with a price for cache writes in the price list, and no Gemini model has one.
 
