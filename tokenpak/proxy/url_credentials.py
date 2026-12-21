@@ -11,6 +11,8 @@ from __future__ import annotations
 
 __all__: list[str] = []
 
+import hmac
+import os
 import re
 from typing import Mapping
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
@@ -120,6 +122,112 @@ def credential_vendor_mismatch(
                 f"cannot be forwarded to provider {target!r}"
             )
     return None
+
+
+def _is_configured_proxy_bearer(token: str) -> bool:
+    """True when *token* matches the local proxy auth token (never an upstream cred)."""
+    configured = os.environ.get("TOKENPAK_PROXY_AUTH_TOKEN", "").strip()
+    if not configured or not token:
+        return False
+    try:
+        return hmac.compare_digest(token.encode("utf-8"), configured.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
+
+
+def is_anthropic_oauth_headers(
+    headers: Mapping[str, str],
+    target_url: str = "",
+) -> bool:
+    """Return True when *headers* carry an Anthropic subscription OAuth Bearer.
+
+    Operates strictly on header shape/prefix and route target; never logs,
+    retains, or mutates credential values.
+
+    Matches both:
+    - Explicit Anthropic OAuth access-token prefix (``sk-ant-oat...``) in
+      ``Authorization: Bearer ...`` (even without ``X-Claude-Code-Session-Id``).
+    - Non-API-key ``Authorization: Bearer <token>`` sent to an Anthropic target
+      (or ``/v1/messages``) when no ``x-api-key`` header is present.
+    """
+    lower = {str(k).lower(): str(v) for k, v in headers.items()}
+    auth = lower.get("authorization", "").strip()
+    if not auth.lower().startswith("bearer "):
+        return False
+    token = auth[7:].strip()
+    if not token or is_placeholder_credential(token) or _is_configured_proxy_bearer(token):
+        return False
+    lowered_token = token.lower()
+    if lowered_token.startswith("sk-ant-oat"):
+        return True
+    if lower.get("x-api-key", "").strip():
+        return False
+    # Static Anthropic API keys (sk-ant-api...) are API credentials, not OAuth.
+    if lowered_token.startswith("sk-ant-api"):
+        return False
+    vendor = credential_vendor_hint(token)
+    if vendor and vendor != "anthropic":
+        return False
+    if lowered_token.startswith("sk-"):
+        return False
+    has_oauth_signal = (
+        "oauth" in lower.get("anthropic-beta", "").lower()
+        or bool(lower.get("x-claude-code-session-id", "").strip())
+        or len(token) >= 16
+    )
+    if not has_oauth_signal:
+        return False
+    is_anthropic_target = False
+    if target_url:
+        from tokenpak.proxy.circuit_breaker import provider_from_url
+
+        if provider_from_url(target_url) == "anthropic":
+            is_anthropic_target = True
+        else:
+            path = urlsplit(target_url).path if "://" in target_url else target_url.split("?", 1)[0]
+            if "/v1/messages" in path:
+                is_anthropic_target = True
+    elif lower.get("anthropic-version") or lower.get("anthropic-beta"):
+        is_anthropic_target = True
+    return is_anthropic_target
+
+
+def classify_connection_class(
+    headers: Mapping[str, str],
+    target_url: str = "",
+) -> str:
+    """Classify the request's upstream connection as ``subscription``, ``api``, or ``unknown``.
+
+    Read-only classification; never records or logs any credential value.
+    """
+    if is_anthropic_oauth_headers(headers, target_url):
+        return "subscription"
+    lower = {str(k).lower(): str(v) for k, v in headers.items()}
+    if lower.get("x-api-key", "").strip() and not is_placeholder_credential(lower["x-api-key"]):
+        return "api"
+    if lower.get("x-goog-api-key", "").strip() and not is_placeholder_credential(
+        lower["x-goog-api-key"]
+    ):
+        return "api"
+    auth = lower.get("authorization", "").strip()
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+        if not token or is_placeholder_credential(token) or _is_configured_proxy_bearer(token):
+            return "unknown"
+        if token.lower().startswith("sk-") or credential_vendor_hint(token):
+            return "api"
+        # Non-sk Bearer on Codex/ChatGPT target -> subscription OAuth
+        from tokenpak.proxy.circuit_breaker import provider_from_url
+
+        path = urlsplit(target_url).path if "://" in target_url else target_url.split("?", 1)[0]
+        if (
+            provider_from_url(target_url) == "openai"
+            or "chatgpt.com" in target_url.lower()
+            or "/codex/" in path
+            or "/v1/responses" in path
+        ):
+            return "subscription"
+    return "unknown"
 
 
 #: Query parameters that carry a credential, in lower case and with ``_``.

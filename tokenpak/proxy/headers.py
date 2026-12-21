@@ -17,9 +17,20 @@ sanitize strategies strip them explicitly.
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Collection, Mapping
 from typing import Dict
 
 from tokenpak.proxy.request import ROUTE_CLAUDE_CODE, ROUTE_OPENCLAW
+
+logger = logging.getLogger(__name__)
+
+# Header prefixes always permitted on Anthropic / Claude Code forwarding paths
+# (never matching hop-by-hop or TokenPak-internal headers).
+ANTHROPIC_ALLOWED_HEADER_PREFIXES: tuple[str, ...] = (
+    "anthropic-",
+    "x-claude-code-",
+)
 
 # ---------------------------------------------------------------------------
 # Header allowlists — mirrors proxy.py
@@ -111,6 +122,63 @@ def _is_internal_header(name: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _matches_prefix(name_lower: str, prefixes: tuple[str, ...]) -> bool:
+    return any(name_lower.startswith(prefix) for prefix in prefixes)
+
+
+def filter_anthropic_headers(
+    raw_headers: Mapping[str, str],
+    *,
+    route: str,
+    client_has_auth: bool = False,
+    allowlist: Collection[str] | None = None,
+) -> Dict[str, str]:
+    """Build forwarded headers for an Anthropic upstream request.
+
+    - For Claude Code with client-supplied auth (or Anthropic subscription
+      OAuth), honors ``route_policy``'s ``forward_all`` strategy: forwards every
+      client header unchanged (including byte-for-byte ``anthropic-beta`` and
+      all ``anthropic-*`` / ``x-claude-code-*`` headers) while stripping only
+      hop-by-hop and TokenPak-internal (``x-tokenpak-*`` / ``x-tpk-*``) headers.
+    - For allowlist-governed Anthropic routes, permits ``allowlist`` plus all
+      ``anthropic-*`` and ``x-claude-code-*`` prefixes (excluding hop-by-hop
+      and internal headers), and logs dropped header **names** (never values).
+    """
+    from tokenpak.proxy.url_credentials import is_anthropic_oauth_headers
+
+    if (route == ROUTE_CLAUDE_CODE and client_has_auth) or is_anthropic_oauth_headers(raw_headers):
+        return {
+            k: v
+            for k, v in raw_headers.items()
+            if k.lower() not in _HOP_BY_HOP_HEADERS and not _is_internal_header(k)
+        }
+
+    effective_allowlist = (
+        CLAUDE_CODE_HEADER_ALLOWLIST
+        if allowlist is None and route == ROUTE_CLAUDE_CODE
+        else (frozenset(allowlist) if allowlist is not None else CLAUDE_CODE_HEADER_ALLOWLIST)
+    )
+    forwarded: Dict[str, str] = {}
+    dropped: list[str] = []
+    for key, value in raw_headers.items():
+        lower = key.lower()
+        if _is_internal_header(key) or lower in _HOP_BY_HOP_HEADERS:
+            continue
+        if lower in effective_allowlist or _matches_prefix(
+            lower, ANTHROPIC_ALLOWED_HEADER_PREFIXES
+        ):
+            forwarded[lower] = value
+        else:
+            dropped.append(lower)
+    if dropped:
+        logger.debug(
+            "tokenpak.proxy.headers: dropped non-allowlisted Anthropic headers (%s): %s",
+            route or "default",
+            ", ".join(sorted(set(dropped))),
+        )
+    return forwarded
+
+
 def forward_headers(
     raw_headers: Dict[str, str],
     route: str,
@@ -143,13 +211,24 @@ def forward_headers(
         }
 
     if route == ROUTE_CLAUDE_CODE:
-        # Allowlists never contain internal names, so the allowlist filter
-        # already excludes the internal namespace; output is unchanged.
-        return {
-            k.lower(): v
-            for k, v in raw_headers.items()
-            if k.lower() in CLAUDE_CODE_HEADER_ALLOWLIST
-        }
+        forwarded: Dict[str, str] = {}
+        dropped: list[str] = []
+        for k, v in raw_headers.items():
+            kl = k.lower()
+            if _is_internal_header(k) or kl in _HOP_BY_HOP_HEADERS:
+                continue
+            if kl in CLAUDE_CODE_HEADER_ALLOWLIST or _matches_prefix(
+                kl, ANTHROPIC_ALLOWED_HEADER_PREFIXES
+            ):
+                forwarded[kl] = v
+            else:
+                dropped.append(kl)
+        if dropped:
+            logger.debug(
+                "tokenpak.proxy.headers: dropped non-allowlisted claude-code headers: %s",
+                ", ".join(sorted(set(dropped))),
+            )
+        return forwarded
 
     if route == ROUTE_OPENCLAW:
         return {
