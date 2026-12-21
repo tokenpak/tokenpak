@@ -222,8 +222,11 @@ from .upstream_retry import (
 )
 from .url_credentials import (
     CREDENTIAL_QUERY_KEYS,
+    credential_vendor_mismatch,
     drop_google_key,
     error_text,
+    has_duplicate_auth_headers,
+    is_placeholder_credential,
     take_google_key,
 )
 
@@ -248,16 +251,35 @@ _UPSTREAM_CREDENTIAL_HEADERS = frozenset(
 )
 
 
-def _has_upstream_credential(headers: Mapping[str, str], target_url: str) -> bool:
+def _body_requests_stream(body: bytes) -> bool:
+    """Return whether *body* is a JSON object with top-level ``stream: true``.
+
+    Isolated in a helper so no local reference to the shared parsed dict
+    lingers in ``_proxy_to`` across ``shared_json.forget()`` and upstream I/O.
+    """
+    parsed = shared_json.read(body)
+    return isinstance(parsed, dict) and parsed.get("stream") is True
+
+
+def _has_upstream_credential(
+    headers: Mapping[str, str],
+    target_url: str,
+    *,
+    ignore_placeholders: bool = False,
+) -> bool:
     """Return whether a client credential is already bound for upstream."""
     if any(
-        str(name).lower() in _UPSTREAM_CREDENTIAL_HEADERS and bool(str(value).strip())
+        str(name).lower() in _UPSTREAM_CREDENTIAL_HEADERS
+        and bool(str(value).strip())
+        and (not ignore_placeholders or not is_placeholder_credential(value))
         for name, value in headers.items()
     ):
         return True
     try:
         return any(
-            key.lower().replace("-", "_") in CREDENTIAL_QUERY_KEYS and bool(value)
+            key.lower().replace("-", "_") in CREDENTIAL_QUERY_KEYS
+            and bool(value)
+            and (not ignore_placeholders or not is_placeholder_credential(value))
             for key, value in parse_qsl(urlparse(target_url).query, keep_blank_values=True)
         )
     except (TypeError, ValueError):
@@ -2264,7 +2286,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._send_json(session_result)
             return
         if path.startswith("/v1/models"):
-            route = ps.router.route(path, dict(self.headers))
+            try:
+                route = ps.router.route(path, dict(self.headers))
+            except ValueError as exc:
+                self._send_policy_refusal(400, "invalid_request", str(exc))
+                return
             if route.auth_type == "oauth" and route.provider != "openai-codex":
                 # A subscription OAuth bearer cannot list API-platform
                 # models, and this request matched no subscription catalog
@@ -2354,11 +2380,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # Default passthrough for unrecognised /v1/messages/* subpaths.
             # Forwards body + headers to upstream untouched (guards future Anthropic API additions).
             ps = self._ps
-            route = ps.router.route(self.path, dict(self.headers))
+            try:
+                route = ps.router.route(self.path, dict(self.headers))
+            except ValueError as exc:
+                self._send_policy_refusal(400, "invalid_request", str(exc))
+                return
             self._proxy_to(route.full_url, "POST")
         elif self.path.startswith(("/v1/", *GOOGLE_PATHS)):
             ps = self._ps
-            route = ps.router.route(self.path, dict(self.headers))
+            try:
+                route = ps.router.route(self.path, dict(self.headers))
+            except ValueError as exc:
+                self._send_policy_refusal(400, "invalid_request", str(exc))
+                return
             self._proxy_to(route.full_url, "POST")
         elif self.path.startswith("/codex/"):
             # ChatGPT Codex subscription backend. OpenClaw's
@@ -2394,7 +2428,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if not target_url.startswith("http"):
             route = None
             if target_url.startswith(("/v1/", *GOOGLE_PATHS)):
-                route = ps.router.route(target_url, dict(self.headers))
+                try:
+                    route = ps.router.route(target_url, dict(self.headers))
+                except ValueError as exc:
+                    self._send_policy_refusal(400, "invalid_request", str(exc))
+                    return
             if route is None or route.provider != "google":
                 self.send_error(404)
                 return
@@ -2541,6 +2579,54 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     def _proxy_to_inner(self, target_url: str, method: str) -> None:
         t0 = time.time()
+        ps = self._ps
+        # Final forwarding-boundary credential & encoding validation — runs
+        # unconditionally for every HTTP entry point (including /codex/* and
+        # absolute URLs) outside any broad exception handler.
+        _dup_auth = has_duplicate_auth_headers(self.headers)
+        if _dup_auth:
+            self._send_policy_refusal(
+                400,
+                "duplicate_credential_header",
+                f"Duplicate authentication header {_dup_auth!r} is not allowed.",
+            )
+            return
+        _target_provider = ps.router._custom_provider_for_request(
+            target_url, self.headers
+        ) or ps.router._detect_provider_from_host(urlparse(target_url).netloc)
+        _vendor_mismatch = credential_vendor_mismatch(
+            self.headers, _target_provider, target_url=target_url
+        )
+        if _vendor_mismatch:
+            self._send_policy_refusal(400, "credential_vendor_mismatch", _vendor_mismatch)
+            return
+        _raw_ce_list = (
+            self.headers.get_all("Content-Encoding") or ()
+            if hasattr(self.headers, "get_all")
+            else (
+                [self.headers.get("Content-Encoding")]
+                if self.headers.get("Content-Encoding")
+                else ()
+            )
+        )
+        _ce_headers = [v.strip() for v in _raw_ce_list if v and v.strip()]
+        if len(_ce_headers) > 1 or any("," in v for v in _ce_headers):
+            err_body = json.dumps(
+                {
+                    "error": {
+                        "type": "unsupported_request_encoding",
+                        "message": (
+                            "Multiple or chained Content-Encoding headers are not supported."
+                        ),
+                    }
+                }
+            ).encode()
+            self.send_response(415)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(err_body)))
+            self.end_headers()
+            self.wfile.write(err_body)
+            return
         target_url, _google_key = take_google_key(target_url)
         if _google_key and not self.headers.get("x-goog-api-key"):
             del self.headers["x-goog-api-key"]
@@ -2551,7 +2637,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # correlation id so X-TokenPak-Request-ID carries the same value
         # as the X-Request-ID echoed on forwarded responses.
         self._tokenpak_request_id = _req_id
-        ps = self._ps
         parsed = urlparse(target_url)
 
         # Pass the handler module's public collection explicitly, unless this
@@ -2619,8 +2704,21 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(err_body)
                 return
+        # Route classification and byte-exact policy MUST be decided before
+        # scrubbing so protected routes never get re-serialized or stripped of
+        # original compression by session-economics marker scrubbing.
+        _route = _classify_route(self.path, self.headers)
+        _policy = get_policy(_route)
+        _source_platform = _policy["platform_tag"]
+        _is_byte_preserved = is_byte_exact_request(
+            route=_route,
+            headers=dict(self.headers),
+            target_url=target_url,
+            compilation_mode=ps.compilation_mode,
+            should_intercept_host=should_log,
+        )
         _body_before_scrub = body
-        if body and ps.compilation_mode != "transparent":
+        if body and not _is_byte_preserved and ps.compilation_mode != "transparent":
             # Scrub any previously-injected session-economics marker before
             # this body is treated as provider-bound. A byte-identical
             # no-op whenever the marker is absent (see module docstring).
@@ -2705,18 +2803,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 request_id=str(uuid.uuid4())[:8],
                 timestamp=datetime.now().strftime("%H:%M:%S"),
             )
-
-        # Route classification and policy lookup
-        _route = _classify_route(self.path, self.headers)
-        _policy = get_policy(_route)
-        _source_platform = _policy["platform_tag"]
-        _is_byte_preserved = is_byte_exact_request(
-            route=_route,
-            headers=dict(self.headers),
-            target_url=target_url,
-            compilation_mode=ps.compilation_mode,
-            should_intercept_host=should_log,
-        )
 
         # Platform adapter detection (feature-flagged via TOKENPAK_PLATFORM_ADAPTERS, default ON)
         _adapters_enabled = os.environ.get("TOKENPAK_PLATFORM_ADAPTERS", "1") != "0"
@@ -3012,7 +3098,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     # One warning per distinct set of rules per minute.
                     _warn_findings(
                         _dlp_log.getLogger(__name__),
-                        _dlp.scan(_dlp_text),
+                        _dlp.scan_request_text(_dlp_text),
                         hint=(
                             " (set TOKENPAK_DLP_MODE=redact to auto-redact"
                             " or TOKENPAK_DLP_ENABLED=0 to disable)"
@@ -3022,8 +3108,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     if _is_byte_preserved:
                         # Byte-exact route: in-place redaction is forbidden
                         # because re-serializing would break OAuth/cache/billing
-                        # fidelity. Block with HTTP 403 and recovery steps.
-                        _dlp_findings = _dlp.scan(_dlp_text)
+                        # fidelity. Scan both raw and decoded JSON strings and
+                        # block with HTTP 403 and recovery steps.
+                        _dlp_findings = _dlp.scan_request_text(_dlp_text)
                         if _dlp_findings:
                             _warn_findings(
                                 _dlp_log.getLogger(__name__),
@@ -3064,7 +3151,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         if _dlp_redacted != _dlp_text:
                             body = _dlp_redacted.encode("utf-8")
                 elif _dlp.mode == "block":
-                    _dlp_findings = _dlp.scan(_dlp_text)
+                    _dlp_findings = _dlp.scan_request_text(_dlp_text)
                     if _dlp_findings:
                         _warn_findings(
                             _dlp_log.getLogger(__name__),
@@ -3090,8 +3177,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         self.end_headers()
                         self.wfile.write(_dlp_err)
                         return
-            except ImportError:
-                pass
             except Exception as _dlp_exc:
                 import logging as _dlp_log
 
@@ -3227,14 +3312,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
             if _is_byte_preserved:
                 # Byte-exact path (Claude Code, Anthropic OAuth, transparent
-                # mode): detect streaming from raw bytes only — never mutate,
-                # vault-splice, or re-serialize the body.
-                is_streaming = b'"stream":true' in body or b'"stream": true' in body
+                # mode): READ-ONLY JSON parse for top-level ``stream`` boolean
+                # — never mutate, vault-splice, or re-serialize the wire bytes.
+                try:
+                    is_streaming = _body_requests_stream(body)
+                except Exception:
+                    is_streaming = False
                 _injection_skip_reason = "byte_exact"
             else:
                 # READ-ONLY parse — body bytes must NOT be reconstructed from this dict
                 try:
-                    is_streaming = shared_json.read(body).get("stream", False)
+                    is_streaming = _body_requests_stream(body)
                 except Exception:
                     pass
 
@@ -3484,15 +3572,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             )
         else:
             fwd_headers = forward_headers(
-                incoming_headers,
+                self.headers,
                 _route,
                 client_has_auth=client_has_auth,
             )
         # Space around a value is not a part of it, and the HTTP client refuses it.
         fwd_headers = {name: value.strip(" \t") for name, value in fwd_headers.items()}
-        # Restore exact raw encoded entity bytes + Content-Encoding on byte-exact
+        # Keep decoded JSON bytes in ``body`` for durable guard admission,
+        # before_send observation, ledger hashing, and cache-marker counting,
+        # while sending exact raw encoded bytes in ``_wire_body`` on byte-exact
         # routes when no permitted body edit occurred (leaving Codex zstd->JSON
         # decode behavior untouched on openai/chatgpt targets).
+        _wire_body = body
         _restored_raw_encoding = False
         if (
             _is_byte_preserved
@@ -3503,7 +3594,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             and _body_before_scrub == _original_body
             and provider_from_url(target_url) != "openai"
         ):
-            body = _raw_encoded_body
+            _wire_body = _raw_encoded_body
             fwd_headers["Content-Encoding"] = _raw_content_encoding.strip(" \t")
             _restored_raw_encoding = True
         if _decoded_request_encoding and not _restored_raw_encoding:
@@ -3511,8 +3602,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if header_name.lower() in {"content-encoding", "content-md5"}:
                     fwd_headers.pop(header_name, None)
         fwd_headers["Host"] = parsed.netloc
-        if body is not None:
-            fwd_headers["Content-Length"] = str(len(body))
+        if _wire_body is not None:
+            fwd_headers["Content-Length"] = str(len(_wire_body))
 
         # ── I5 header-allowlist: strip the proxy auth Bearer ──────────
         # An Authorization header can carry OUR proxy token, not an upstream
@@ -3612,7 +3703,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # names those hosts in its path never receives the Codex token.
         _upstream_provider = provider_from_url(target_url)
         _codex_target = _is_codex_credential_target(target_url)
-        _client_supplied_upstream_auth = _has_upstream_credential(fwd_headers, target_url)
+        _client_supplied_upstream_auth = _has_upstream_credential(
+            fwd_headers, target_url, ignore_placeholders=True
+        )
         if (
             not _is_custom_route
             and not _router_injected
@@ -3630,9 +3723,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             try:
                 _codex_token, _codex_account = _load_codex_credentials()
                 if _codex_token:
+                    for _ak in [
+                        k for k in fwd_headers if k.lower() in ("authorization", "x-api-key")
+                    ]:
+                        fwd_headers.pop(_ak, None)
                     fwd_headers["Authorization"] = f"Bearer {_codex_token}"
-                    for _ck in ("x-api-key", "X-Api-Key"):
-                        fwd_headers.pop(_ck, None)
                     if _codex_account:
                         fwd_headers["chatgpt-account-id"] = _codex_account
                     fwd_headers.setdefault("OpenAI-Beta", "responses=experimental")
@@ -3788,8 +3883,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _stream_request_started = False
                     _stream_response: httpx.Response | None = None
                     try:
+                        _acct_headers = fwd_headers
+                        if _restored_raw_encoding:
+                            _acct_headers = {
+                                k: v
+                                for k, v in fwd_headers.items()
+                                if k.lower() not in ("content-encoding", "content-md5")
+                            }
+                            if body is not None:
+                                _acct_headers["Content-Length"] = str(len(body))
                         self._guard_accounting.before_send(
-                            body=body, url=target_url, headers=fwd_headers
+                            body=body, url=target_url, headers=_acct_headers
                         )
                         _stream_request_started = True
                         if _last_upstream_attempt == 0:
@@ -3798,7 +3902,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         with pool.stream(
                             method,
                             target_url,
-                            content=body,
+                            content=_wire_body,
                             headers=fwd_headers,
                             session_key=_session_key,
                             new_connection=_new_connection,
@@ -4005,8 +4109,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 resp = None
                 for _ustream_attempt in range(_retry_policy.max_attempts):
                     try:
+                        _acct_headers = fwd_headers
+                        if _restored_raw_encoding:
+                            _acct_headers = {
+                                k: v
+                                for k, v in fwd_headers.items()
+                                if k.lower() not in ("content-encoding", "content-md5")
+                            }
+                            if body is not None:
+                                _acct_headers["Content-Length"] = str(len(body))
                         self._guard_accounting.before_send(
-                            body=body, url=target_url, headers=fwd_headers
+                            body=body, url=target_url, headers=_acct_headers
                         )
                         if _last_upstream_attempt == 0:
                             _own_seconds += time.perf_counter() - _slot_at
@@ -4014,7 +4127,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         resp = pool.request(
                             method,
                             target_url,
-                            content=body,
+                            content=_wire_body,
                             headers=fwd_headers,
                             session_key=_session_key,
                             new_connection=_new_connection,
@@ -4116,7 +4229,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # reassigned here, so every accounting/metrics read below
                 # continues to observe the original, undecorated bytes.
                 client_resp_body = resp_body
-                if is_model_request and not is_streaming and not _is_upstream_error:
+                if (
+                    is_model_request
+                    and not is_streaming
+                    and not _is_upstream_error
+                    and not _is_byte_preserved
+                ):
                     try:
                         from tokenpak.proxy.request_pipeline import (
                             _resolve_session_id as _rsi_inject,
