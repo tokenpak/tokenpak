@@ -244,19 +244,35 @@ def _load_probe_client() -> None:
         pass
 
 
+#: What ``/health`` says for a proxy that will not take the requests of a session.
+_DYING_STATES = frozenset({"shutting_down", "unhealthy", "error"})
+
+
 def _proxy_healthy(url: str, timeout: float) -> bool:
     """Whether *url* answers its health check within *timeout* seconds.
 
     The client's timeout applies to connect and to each read, but a reply
     that arrives a few bytes at a time never trips it. The whole request is
     therefore also cut off at *timeout* seconds of wall-clock time.
+
+    A proxy that stops still answers with status 200 and says it in the body. An
+    answer without a JSON body counts as healthy, because old proxies send one.
     """
     _load_probe_client()
 
     def answered() -> bool:
         import httpx
 
-        return httpx.get(f"{url}/health", timeout=timeout).status_code == 200
+        response = httpx.get(f"{url}/health", timeout=timeout)
+        if response.status_code != 200:
+            return False
+        read = getattr(response, "json", None)
+        try:
+            payload = read() if callable(read) else None
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            return True
+        status = payload.get("status") if isinstance(payload, dict) else None
+        return str(status or "").strip().lower() not in _DYING_STATES
 
     return bool(_endpoint.bounded_call(answered, timeout))
 
