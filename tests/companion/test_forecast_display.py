@@ -519,6 +519,8 @@ def native_with_footer(directory, places, command, *, settings=None, payload=_PA
         encoding="utf-8",
         capture_output=True,
         timeout=20,
+        # No terminal: the width comes from COLUMNS, also in a wide interactive shell.
+        start_new_session=True,
     )
 
 
