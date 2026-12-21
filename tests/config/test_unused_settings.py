@@ -119,7 +119,7 @@ def _functions_with(name):
 
 def test_the_list_has_each_unused_setting_of_the_spend_guard():
     """The guard has its settings as fields. Loading, checking and showing them is no use."""
-    policy, snapshot = "proxy/spend_guard/policy.py", "proxy/guard_snapshot_endpoint.py"
+    policy, snapshot = "proxy/tokenpak_guard/policy.py", "proxy/guard_snapshot_endpoint.py"
     no_use = {
         (policy, ""),
         (policy, "load_config"),
@@ -425,7 +425,11 @@ def test_the_documentation_names_only_variables_that_have_an_effect():
         found = check_variables(dict.fromkeys(names - _NOT_FOR_THE_PACKAGE, ""))
         assert [problem.name for problem in found if not problem.error] == [], path
         names -= _NOT_FOR_THE_PACKAGE | looked_up - dead
-        assert [name for name in names if "_SPEND_GUARD_" not in name] == [], path
+        assert [
+            name
+            for name in names
+            if "_SPEND_GUARD_" not in name and not name.startswith("TOKENPAK_GUARD_")
+        ] == [], path
 
 
 def test_the_commands_name_them(home, monkeypatch, capsys):

@@ -71,6 +71,21 @@ __all__ = (
     "SPEND_GUARD_SESSION_WINDOW_SECONDS",
     "SPEND_GUARD_WARN_COST_USD",
     "SPEND_GUARD_WARN_TOKENS",
+    "TOKENPAK_GUARD_AUDIT_DB_PATH",
+    "TOKENPAK_GUARD_BLOCK_COST_USD",
+    "TOKENPAK_GUARD_BLOCK_TOKENS",
+    "TOKENPAK_GUARD_DEFAULT_BASIS",
+    "TOKENPAK_GUARD_DEFAULT_CONTEXT_WINDOW_PERCENT",
+    "TOKENPAK_GUARD_DOLLAR_CAP_ENABLED_BY_DEFAULT",
+    "TOKENPAK_GUARD_ENABLED",
+    "TOKENPAK_GUARD_HARD_BLOCK_COST_USD",
+    "TOKENPAK_GUARD_HARD_BLOCK_TOKENS",
+    "TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT",
+    "TOKENPAK_GUARD_PENDING_TTL_SECONDS",
+    "TOKENPAK_GUARD_SESSION_BLOCK_COST_USD",
+    "TOKENPAK_GUARD_SESSION_WINDOW_SECONDS",
+    "TOKENPAK_GUARD_WARN_COST_USD",
+    "TOKENPAK_GUARD_WARN_TOKENS",
     "STABILITY_SCORER_ENABLED",
     "STABLE_CACHE_CONTROL_AUTO",
     "TERM_RESOLVER_ENABLED",
@@ -571,77 +586,154 @@ def skeleton_active() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# TIP Spend Guard (proxy-side pre-send circuit breaker)
+# TokenPakGuard (proxy-side pre-send circuit breaker)
 # ---------------------------------------------------------------------------
 # Surface knobs alongside compression/dlp/etc. so they're discoverable in this
-# canonical config layer. The actual SpendGuardConfig dataclass in
-# tokenpak/proxy/spend_guard/policy.py reads YAML + env vars directly (it
-# pre-dates this surface and has the same semantics), but exposing the
-# constants here keeps the proxy/config.py inventory consistent and makes
-# them visible to anyone grepping for tunables.
-# Authoritative behavior: tokenpak/proxy/spend_guard/policy.py:load_config()
-# v1.5.2 (maintainer decision 2026-05-11 rev 2): default basis is
-# context-window-utilisation %. Dollar bands stay reachable as opt-in
-# profile overrides — see SPEND_GUARD_*_COST_USD knobs below.
-SPEND_GUARD_ENABLED: bool = _cfg("spend_guard.enabled", True, "TOKENPAK_SPEND_GUARD_ENABLED", bool)
-SPEND_GUARD_DEFAULT_BASIS: str = _cfg(
-    "spend_guard.default_basis", "context_window_percent", "TOKENPAK_SPEND_GUARD_DEFAULT_BASIS", str
+# canonical config layer. The actual TokenPakGuardConfig dataclass in
+# tokenpak/proxy/tokenpak_guard/policy.py reads YAML + env vars directly.
+# Authoritative behavior: tokenpak/proxy/tokenpak_guard/policy.py:load_config()
+# Default basis is context-window-utilisation %. Dollar bands stay reachable as
+# opt-in profile overrides. Both canonical TOKENPAK_GUARD_* / tokenpak_guard.*
+# and legacy TOKENPAK_SPEND_GUARD_* / spend_guard.* keys are accepted.
+def _cfg_guard(
+    key: str,
+    default: _ConfigValue,
+    canonical_env: str,
+    legacy_env: str,
+    converter: Callable[[str], _ConfigValue],
+) -> _ConfigValue:
+    if canonical_env in os.environ:
+        return _cfg(f"tokenpak_guard.{key}", default, canonical_env, converter)
+    if legacy_env in os.environ:
+        return _cfg(f"spend_guard.{key}", default, legacy_env, converter)
+    val = _cfg(f"tokenpak_guard.{key}", None, None, None)
+    if val is not None:
+        return _cfg(f"tokenpak_guard.{key}", default, None, converter)
+    return _cfg(f"spend_guard.{key}", default, legacy_env, converter)
+
+
+TOKENPAK_GUARD_ENABLED: bool = _cfg_guard(
+    "enabled", True, "TOKENPAK_GUARD_ENABLED", "TOKENPAK_SPEND_GUARD_ENABLED", bool
 )
-SPEND_GUARD_DEFAULT_CONTEXT_WINDOW_PERCENT: int = _cfg(
-    "spend_guard.default_context_window_percent",
+TOKENPAK_GUARD_DEFAULT_BASIS: str = _cfg_guard(
+    "default_basis",
+    "context_window_percent",
+    "TOKENPAK_GUARD_DEFAULT_BASIS",
+    "TOKENPAK_SPEND_GUARD_DEFAULT_BASIS",
+    str,
+)
+TOKENPAK_GUARD_DEFAULT_CONTEXT_WINDOW_PERCENT: int = _cfg_guard(
+    "default_context_window_percent",
     90,
+    "TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT",
     "TOKENPAK_SPEND_GUARD_CONTEXT_WINDOW_PERCENT",
     int,
 )
-SPEND_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT: int = _cfg(
-    "spend_guard.hard_stop_context_window_percent",
+TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT: int = _cfg_guard(
+    "hard_stop_context_window_percent",
     100,
+    "TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT",
     "TOKENPAK_SPEND_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT",
     int,
 )
-SPEND_GUARD_DOLLAR_CAP_ENABLED_BY_DEFAULT: bool = _cfg(
-    "spend_guard.dollar_cap_enabled_by_default",
+TOKENPAK_GUARD_DOLLAR_CAP_ENABLED_BY_DEFAULT: bool = _cfg_guard(
+    "dollar_cap_enabled_by_default",
     False,
+    "TOKENPAK_GUARD_DOLLAR_CAP_ENABLED",
     "TOKENPAK_SPEND_GUARD_DOLLAR_CAP_ENABLED",
     bool,
 )
-SPEND_GUARD_WARN_TOKENS: int = _cfg(
-    "spend_guard.warn_tokens", 100_000, "TOKENPAK_SPEND_GUARD_WARN_TOKENS", int
+TOKENPAK_GUARD_WARN_TOKENS: int = _cfg_guard(
+    "warn_tokens",
+    100_000,
+    "TOKENPAK_GUARD_WARN_TOKENS",
+    "TOKENPAK_SPEND_GUARD_WARN_TOKENS",
+    int,
 )
-SPEND_GUARD_WARN_COST_USD: float = _cfg(
-    "spend_guard.warn_cost_usd", 2.0, "TOKENPAK_SPEND_GUARD_WARN_COST_USD", float
+TOKENPAK_GUARD_WARN_COST_USD: float = _cfg_guard(
+    "warn_cost_usd",
+    2.0,
+    "TOKENPAK_GUARD_WARN_COST_USD",
+    "TOKENPAK_SPEND_GUARD_WARN_COST_USD",
+    float,
 )
-SPEND_GUARD_BLOCK_TOKENS: int = _cfg(
-    "spend_guard.block_tokens", 500_000, "TOKENPAK_SPEND_GUARD_BLOCK_TOKENS", int
+TOKENPAK_GUARD_BLOCK_TOKENS: int = _cfg_guard(
+    "block_tokens",
+    500_000,
+    "TOKENPAK_GUARD_BLOCK_TOKENS",
+    "TOKENPAK_SPEND_GUARD_BLOCK_TOKENS",
+    int,
 )
-# Dollar bands default to 0.0 (disabled) under v1.5.2. The canonical
-# defense is the context-window-% basis; dollar caps are opt-in profile
-# overrides. Setting any of these to a positive value
-# engages the dollar plane and emits a DeprecationWarning.
-SPEND_GUARD_BLOCK_COST_USD: float = _cfg(
-    "spend_guard.block_cost_usd", 0.0, "TOKENPAK_SPEND_GUARD_BLOCK_COST_USD", float
+# Dollar bands default to 0.0 (disabled). The canonical defense is the
+# context-window-% basis; dollar caps are opt-in profile overrides. Setting
+# any of these to a positive value engages the dollar plane and emits a
+# DeprecationWarning.
+TOKENPAK_GUARD_BLOCK_COST_USD: float = _cfg_guard(
+    "block_cost_usd",
+    0.0,
+    "TOKENPAK_GUARD_BLOCK_COST_USD",
+    "TOKENPAK_SPEND_GUARD_BLOCK_COST_USD",
+    float,
 )
-SPEND_GUARD_HARD_BLOCK_TOKENS: int = _cfg(
-    "spend_guard.hard_block_tokens", 1_000_000, "TOKENPAK_SPEND_GUARD_HARD_BLOCK_TOKENS", int
+TOKENPAK_GUARD_HARD_BLOCK_TOKENS: int = _cfg_guard(
+    "hard_block_tokens",
+    1_000_000,
+    "TOKENPAK_GUARD_HARD_BLOCK_TOKENS",
+    "TOKENPAK_SPEND_GUARD_HARD_BLOCK_TOKENS",
+    int,
 )
-SPEND_GUARD_HARD_BLOCK_COST_USD: float = _cfg(
-    "spend_guard.hard_block_cost_usd", 0.0, "TOKENPAK_SPEND_GUARD_HARD_BLOCK_COST_USD", float
+TOKENPAK_GUARD_HARD_BLOCK_COST_USD: float = _cfg_guard(
+    "hard_block_cost_usd",
+    0.0,
+    "TOKENPAK_GUARD_HARD_BLOCK_COST_USD",
+    "TOKENPAK_SPEND_GUARD_HARD_BLOCK_COST_USD",
+    float,
 )
-SPEND_GUARD_SESSION_BLOCK_COST_USD: float = _cfg(
-    "spend_guard.session_block_cost_usd", 0.0, "TOKENPAK_SPEND_GUARD_SESSION_BLOCK_COST_USD", float
+TOKENPAK_GUARD_SESSION_BLOCK_COST_USD: float = _cfg_guard(
+    "session_block_cost_usd",
+    0.0,
+    "TOKENPAK_GUARD_SESSION_BLOCK_COST_USD",
+    "TOKENPAK_SPEND_GUARD_SESSION_BLOCK_COST_USD",
+    float,
 )
-SPEND_GUARD_SESSION_WINDOW_SECONDS: int = _cfg(
-    "spend_guard.session_window_seconds", 3600, "TOKENPAK_SPEND_GUARD_SESSION_WINDOW_SECONDS", int
+TOKENPAK_GUARD_SESSION_WINDOW_SECONDS: int = _cfg_guard(
+    "session_window_seconds",
+    3600,
+    "TOKENPAK_GUARD_SESSION_WINDOW_SECONDS",
+    "TOKENPAK_SPEND_GUARD_SESSION_WINDOW_SECONDS",
+    int,
 )
-SPEND_GUARD_PENDING_TTL_SECONDS: int = _cfg(
-    "spend_guard.pending_ttl_seconds", 600, "TOKENPAK_SPEND_GUARD_PENDING_TTL", int
+TOKENPAK_GUARD_PENDING_TTL_SECONDS: int = _cfg_guard(
+    "pending_ttl_seconds",
+    600,
+    "TOKENPAK_GUARD_PENDING_TTL",
+    "TOKENPAK_SPEND_GUARD_PENDING_TTL",
+    int,
 )
-SPEND_GUARD_AUDIT_DB_PATH: str = _cfg(
-    "spend_guard.audit_db_path",
+TOKENPAK_GUARD_AUDIT_DB_PATH: str = _cfg_guard(
+    "audit_db_path",
     str(_paths.write_home() / "spend_guard.db"),
+    "TOKENPAK_GUARD_AUDIT_DB",
     "TOKENPAK_SPEND_GUARD_AUDIT_DB",
     str,
 )
+
+# Backwards-compatible aliases for SPEND_GUARD_* constants.
+SPEND_GUARD_ENABLED: bool = TOKENPAK_GUARD_ENABLED
+SPEND_GUARD_DEFAULT_BASIS: str = TOKENPAK_GUARD_DEFAULT_BASIS
+SPEND_GUARD_DEFAULT_CONTEXT_WINDOW_PERCENT: int = TOKENPAK_GUARD_DEFAULT_CONTEXT_WINDOW_PERCENT
+SPEND_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT: int = TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT
+SPEND_GUARD_DOLLAR_CAP_ENABLED_BY_DEFAULT: bool = TOKENPAK_GUARD_DOLLAR_CAP_ENABLED_BY_DEFAULT
+SPEND_GUARD_WARN_TOKENS: int = TOKENPAK_GUARD_WARN_TOKENS
+SPEND_GUARD_WARN_COST_USD: float = TOKENPAK_GUARD_WARN_COST_USD
+SPEND_GUARD_BLOCK_TOKENS: int = TOKENPAK_GUARD_BLOCK_TOKENS
+SPEND_GUARD_BLOCK_COST_USD: float = TOKENPAK_GUARD_BLOCK_COST_USD
+SPEND_GUARD_HARD_BLOCK_TOKENS: int = TOKENPAK_GUARD_HARD_BLOCK_TOKENS
+SPEND_GUARD_HARD_BLOCK_COST_USD: float = TOKENPAK_GUARD_HARD_BLOCK_COST_USD
+SPEND_GUARD_SESSION_BLOCK_COST_USD: float = TOKENPAK_GUARD_SESSION_BLOCK_COST_USD
+SPEND_GUARD_SESSION_WINDOW_SECONDS: int = TOKENPAK_GUARD_SESSION_WINDOW_SECONDS
+SPEND_GUARD_PENDING_TTL_SECONDS: int = TOKENPAK_GUARD_PENDING_TTL_SECONDS
+SPEND_GUARD_AUDIT_DB_PATH: str = TOKENPAK_GUARD_AUDIT_DB_PATH
 
 # Tier 1 modules
 SEMANTIC_CACHE_ENABLED: bool = _cfg(

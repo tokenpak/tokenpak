@@ -124,8 +124,8 @@ def read_file(path: Path) -> ConfigDict:
     return _settings(path, _decoded(_content(path)))
 
 
-#: The section of the Spend Guard, and its other name, which wins.
-GUARD_SECTIONS = ("spend_guard", "tip_spend_guard")
+#: TokenPakGuard config sections ordered lowest to highest precedence.
+GUARD_SECTIONS = ("spend_guard", "tip_spend_guard", "tokenpak_guard")
 
 
 def is_number(name: str, value: object) -> bool:
@@ -194,8 +194,8 @@ def with_guard_settings(data: ConfigDict, *older: Mapping[str, object]) -> Confi
         for name in GUARD_SECTIONS:
             if not isinstance(source.get(name) or {}, dict):
                 return {**data, name: source[name]}  # The guard refuses this section.
-    # The guard itself would let the `rolling_caps` of one section replace the other's.
-    if not guard_settings(*older) and not all(data.get(name) for name in GUARD_SECTIONS):
+    # The guard itself would let the `rolling_caps` of one section replace another's.
+    if not guard_settings(*older) and sum(bool(data.get(name)) for name in GUARD_SECTIONS) < 2:
         return data
     rest = {name: value for name, value in data.items() if name not in GUARD_SECTIONS}
     return {**rest, GUARD_SECTIONS[0]: guard_settings(*older, data)}
@@ -993,9 +993,9 @@ logging:
 validation:
   mode: warn  # off|warn|strict
 
-# TIP Spend Guard (proxy-side pre-send circuit breaker, available v1.5.1+)
-# docs/spend-guard.md is the user guide.
-# Every key has a TOKENPAK_SPEND_GUARD_* env-var counterpart.
+# TokenPakGuard (proxy-side pre-send circuit breaker)
+# docs/tokenpak-guard.md is the user guide.
+# Every key has a TOKENPAK_GUARD_* (or legacy TOKENPAK_SPEND_GUARD_*) env-var counterpart.
 spend_guard:
   enabled: true                       # global on/off
   # default_context_window_percent: 90      # holds a request above this part of the window

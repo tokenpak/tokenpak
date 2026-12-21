@@ -111,16 +111,16 @@ def find_problems(proxy: ProxyServer) -> list[Problem]:
 
 
 def _guard_problems(proxy: ProxyServer) -> list[Problem]:
-    """Whether Spend Guard can do for a request what each request needs.
+    """Whether TokenPakGuard can do for a request what each request needs.
 
     It reads the settings and the store with the code of a request, because it
     refuses each model request when one of the two fails.
     """
-    from .spend_guard._sqlite import is_writable
-    from .spend_guard.pending import PendingStore
-    from .spend_guard.policy import load_config, validate_accounting_basis
-    from .spend_guard.request_accounting import _request_config
-    from .spend_guard.reservation import ReservationStore
+    from .tokenpak_guard._sqlite import is_writable
+    from .tokenpak_guard.pending import PendingStore
+    from .tokenpak_guard.policy import load_config, validate_accounting_basis
+    from .tokenpak_guard.request_accounting import _request_config
+    from .tokenpak_guard.reservation import ReservationStore
 
     try:
         config = _request_config(getattr(proxy, "_guard_serving_basis", None))
@@ -128,7 +128,7 @@ def _guard_problems(proxy: ProxyServer) -> list[Problem]:
         if not config.reservations_enabled:
             config = load_config()  # the settings from the start of the proxy
     except Exception:
-        message = "Spend Guard cannot use its settings. It refuses model requests."
+        message = "TokenPakGuard cannot use its settings. It refuses model requests."
         return [Problem("spend_guard_settings_invalid", message, blocking=True)]
     if not config.enabled:
         return []
@@ -144,7 +144,7 @@ def _guard_problems(proxy: ProxyServer) -> list[Problem]:
         usable = False
     if usable:
         return []
-    message = "Spend Guard cannot use its store or the ledger. It refuses model requests."
+    message = "TokenPakGuard cannot use its store or the ledger. It refuses model requests."
     return [Problem("spend_guard_store_unavailable", message, blocking=True)]
 
 

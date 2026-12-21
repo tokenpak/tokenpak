@@ -102,6 +102,24 @@ def test_write_and_load_baseline_round_trip(tmp_path: Path) -> None:
     assert loaded == {"spend_guard": {"a.py": 1, "b.py": 2}}
 
 
+def test_compat_shim_allowlist_exempts_only_own_rule(tmp_path: Path) -> None:
+    shim_dir = tmp_path / "tokenpak" / "proxy" / "spend_guard"
+    shim_dir.mkdir(parents=True)
+    shim = shim_dir / "policy.py"
+    shim.write_text(
+        '"tokenpak.proxy.spend_guard.policy is deprecated; import from tokenpak.proxy.tokenpak_guard.policy."\n',
+        encoding="utf-8",
+    )
+    counts = nc.scan_repo(tmp_path, files=["tokenpak/proxy/spend_guard/policy.py"])
+    assert "spend_guard" not in counts
+
+    # Other rules still apply inside shim files.
+    shim.write_text('"tokenpak.proxy.spend_guard.policy PulseGuard"\n', encoding="utf-8")
+    counts2 = nc.scan_repo(tmp_path, files=["tokenpak/proxy/spend_guard/policy.py"])
+    assert "spend_guard" not in counts2
+    assert counts2.get("pulse_guard") == {"tokenpak/proxy/spend_guard/policy.py": 1}
+
+
 def test_tracked_repository_has_no_naming_regressions() -> None:
     res = subprocess.run(
         [sys.executable, str(SCRIPT)],
