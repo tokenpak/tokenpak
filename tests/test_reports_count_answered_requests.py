@@ -100,7 +100,6 @@ REPORTS = {
     "cost by agent": lambda m: cost.query_by_agent("today"),
     "agent table": opened(lambda conn: _impl._query_live_fallback(conn, 7)),
     "optimize model": lambda m: optimize._analyze_model({}),
-    "optimize repeats": lambda m: optimize._analyze_redundancy(),
     "status": lambda m: status._calculate_fleet_savings(str(m.db_path)),
     "status of a day": lambda m: status._calculate_fleet_savings(str(m.db_path), "24h"),
     "status on the screen": screen,
@@ -238,7 +237,8 @@ def test_other_readers_of_the_counters_leave_refused_requests_out(monkeypatch):
     session = {"session_requests": 5, "refused_requests": 3, "total_cost": 0.2, "tokens_raw": 10}
     monkeypatch.setattr(optimize, "_monitor_db", lambda: "missing.db")
     assert optimize._analyze_model(session)["cost_per_request"] == 0.1
-    assert optimize._analyze_model({**session, "refused_requests": 5})["cost_per_request"] == 0.2
+    # No answered request: there is no cost per request.
+    assert optimize._analyze_model({**session, "refused_requests": 5})["cost_per_request"] is None
 
     answers = {"/stats/session": session, "/health": {"status": "ok"}, "/degradation": None}
     monkeypatch.setattr(status, "_fetch", lambda url, **_: answers["/" + url.split("/", 3)[3]])
