@@ -33,7 +33,7 @@ Welcome to the TokenPak docs. Start here, then dive into specifics.
 
 | Guide | Description |
 |-------|-------------|
-| [MultiPak / Pro boundary](multipak.md) | Current OSS surface and Pro daemon boundary |
+| [PakRecall / Pro boundary](pak-recall.md) | Current OSS surface and Pro daemon boundary |
 | [Security architecture](guides/enterprise/security-architecture.md) | Who can use the proxy, keys, records and their limits |
 | [Compliance](guides/enterprise/compliance-mapping.md) | What TokenPak stores and sends, for your own assessment |
 | [Known limitations](KNOWN_LIMITATIONS.md) | Current Pro and activation limitations |

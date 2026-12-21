@@ -1,4 +1,4 @@
-# TokenPak — The TIP Control Plane for Coding Agents
+# TokenPak — The TPK Control Plane for Coding Agents
 
 [![PyPI version](https://img.shields.io/pypi/v/tokenpak.svg)](https://pypi.org/project/tokenpak/)
 [![Python 3.10+](https://img.shields.io/pypi/pyversions/tokenpak.svg)](https://pypi.org/project/tokenpak/)
@@ -7,7 +7,10 @@
 **See what your coding agent sends, how much context it reuses, and when
 starting a fresh session could cost less.**
 
-TokenPak is an open logistics layer for AI context. Its local proxy sits
+TokenPak is the open, local logistics layer for AI context. It helps AI tools
+organize, pack, hand off, protect, and track context across models, agents, and
+sessions — metering and guarding the requests you route through it while
+preserving request fidelity and provider-cache economics. Its local proxy sits
 between your client and its model provider and records a receipt for each
 monitored request. Inspect the last turn, compare models and estimate the
 cost of continuing a long conversation from the terminal. Claude Code,
@@ -131,7 +134,7 @@ and string content.
   estimate output size, cost, time to first token and duration. With little
   history, estimates rely on defaults. Compare the forecast against your
   next receipt.
-- **Check spending before sending.** [Spend Guard](docs/spend-guard.md)
+- **Check spending before sending.** [TokenPakGuard](docs/tokenpak-guard.md)
   can pause a request with HTTP 402 before the provider receives it.
   Inspect the reason and the expected cost before deciding whether to
   continue.
@@ -140,8 +143,8 @@ and string content.
   in response headers. Enforcement is opt-in. A Handoff Pak carries a
   compact summary and next task to the new conversation.
 - **Reuse project context.** Index local notes and source files for search.
-  [Portable Paks](docs/multipak.md) use the TokenPak Integrity Protocol
-  (TIP) to carry context between tools. Include the revision, key decisions
+  [Knowledge Paks](docs/pak-recall.md) use the TokenPak Protocol
+  (TPK) to carry context between tools. Include the revision, key decisions
   and verification steps so a teammate can pick up the task.
 - **Explore Dispatch.** The [Dispatch preview](docs/guides/dispatch.md)
   documents the optional `dispatch` extra and its current limitations.
@@ -161,7 +164,7 @@ prompts. Check their contents before sharing them. Review the
 exposing a listener beyond `127.0.0.1`.
 
 <details>
-<summary>Offline TIP Control-Plane demo (<code>tokenpak demo</code>)</summary>
+<summary>Offline TPK Control-Plane demo (<code>tokenpak demo</code>)</summary>
 
 `tokenpak demo` shows the estimated cost of each option on the same fixture.
 The optional compaction section compares the size of the text before and
@@ -169,7 +172,7 @@ after compression.
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│  TokenPak — TIP Control Plane (Offline Fixture Demo)         │
+│  TokenPak — TPK Control Plane (Offline Fixture Demo)         │
 ├──────────────────────────────────────────────────────────────┤
 │  Data source                        built-in sample fixture  │
 │  Receipt status                       not a savings receipt  │
@@ -179,7 +182,7 @@ after compression.
 │    6-turn cost            $0.52 vs $0.11 (save $0.42 / 80%)  │
 │    Handoff Pak                      ~250 tok (sheds 79,750)  │
 ├──────────────────────────────────────────────────────────────┤
-│  Spend Guard    HTTP 402 pre-send pause + [TIP: allow=once]  │
+│  TokenPakGuard  HTTP 402 pre-send pause + [TPK: allow=once]  │
 │  Cache Audit           tracks hit rate & tools/system busts  │
 ├──────────────────────────────────────────────────────────────┤
 │  Optional compaction                      747 -> 502 tokens  │
@@ -205,7 +208,7 @@ See [examples/README.md](examples/README.md) for setup details and more examples
 
 ## Support
 
-- **Docs:** [docs/quickstart.md](docs/quickstart.md) · [Session Reroute](docs/reroute.md) · [Spend Guard](docs/spend-guard.md) · [API reference](docs/api-tpk-v1.md)
+- **Docs:** [docs/quickstart.md](docs/quickstart.md) · [Session Reroute](docs/reroute.md) · [TokenPakGuard](docs/tokenpak-guard.md) · [API reference](docs/api-tpk-v1.md)
 - **Issues:** [github.com/tokenpak/tokenpak/issues](https://github.com/tokenpak/tokenpak/issues)
 - **Discussions:** [github.com/tokenpak/tokenpak/discussions](https://github.com/tokenpak/tokenpak/discussions)
 - **Email:** hello@tokenpak.ai

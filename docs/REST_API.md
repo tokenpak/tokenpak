@@ -422,7 +422,7 @@ is configured, a missing, malformed, or incorrect token is rejected with
 | `degraded` | `GET /ready` lists one or more problems. The HTTP status stays `200` |
 | `shutting_down` | Graceful shutdown is in progress |
 
-Only `GET /ready` looks for the problems of Spend Guard, because this can need
+Only `GET /ready` looks for the problems of TokenPakGuard, because this can need
 a short wait.
 
 Add `?deep=true` for additive provider, process-memory, and disk diagnostics.
@@ -470,7 +470,7 @@ response above remains uncached.
 
 Says whether the proxy can serve a request now, and lists its problems. The
 access rules are the same as for `GET /health`. It sends no request to a
-provider. It opens the Spend Guard store like a request, so it makes the store
+provider. It opens the TokenPakGuard store like a request, so it makes the store
 if there is none. The answer can take some seconds when another program locks the store.
 
 - `200` — the proxy can serve requests. `problems` can still name a problem that
@@ -499,8 +499,8 @@ if there is none. The answer can take some seconds when another program locks th
 | `request_stalled` | yes | The proxy has had a request for more than 60 seconds and has not sent it. A slow provider does not count |
 | `no_free_connection` | yes | All connections to providers are in use or still closing |
 | `too_many_open_files` | yes | More than 90% of the open files that the system allows are in use (Linux only) |
-| `spend_guard_settings_invalid` | yes | Spend Guard cannot use its settings, so it refuses model requests |
-| `spend_guard_store_unavailable` | yes | Spend Guard is on and cannot use its store or, with `reservations_enabled`, the ledger, so it refuses model requests |
+| `spend_guard_settings_invalid` | yes | TokenPakGuard cannot use its settings, so it refuses model requests |
+| `spend_guard_store_unavailable` | yes | TokenPakGuard is on and cannot use its store or, with `reservations_enabled`, the ledger, so it refuses model requests |
 | `provider_failures` | no | A provider had many failures, and the proxy refuses its requests for a short time. This includes the time when one request tests the provider |
 | `provider_rate_limits` | no | A provider had many rate limits, and the proxy refuses its requests for a short time |
 | `ledger_rows_lost` | no | The ledger lost a request in the last 10 minutes |

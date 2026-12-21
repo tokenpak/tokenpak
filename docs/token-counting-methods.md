@@ -95,8 +95,7 @@ This is the dominant method by call-site count. Two flavors exist:
    SDK/integration adapters (`tokenpak/sdk/*`), vault retrieval/injection
    sizing (`tokenpak/vault/*`), most compression-engine estimators
    (`tokenpak/compression/*`), provider request-token approximations
-   (`tokenpak/proxy/providers/{anthropic,openai,google}.py`), and Spend
-   Guard's pre-flight cost projection (`tokenpak/proxy/spend_guard/estimator.py`,
+   (`tokenpak/proxy/providers/{anthropic,openai,google}.py`), and TokenPakGuard's pre-flight cost projection (`tokenpak/proxy/spend_guard/estimator.py`,
    which defines the module's own `_CHARS_PER_TOKEN = 4` constant).
 
 Two call sites are worth calling out because they gate something other than

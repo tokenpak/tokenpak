@@ -25,7 +25,7 @@ These replace the old v0.2.0 and v1.0.0 delivery checklists. See the
 - [x] Local usage and cost records, telemetry, and a local dashboard. These are
   distinct from a hosted cloud dashboard or shared team workspace.
 - [x] Session spend, burn, runway, and forecasts with explicit unavailable states;
-  Spend Guard controls and approval/audit records. Forecasts are estimates.
+  TokenPakGuard controls and approval/audit records. Forecasts are estimates.
 - [x] Claude Code and Codex companion surfaces and CLI diagnostics.
 - [x] Docker build support and local service deployment. Self-hosting is available;
   managed hosting, enterprise support, and SLA guarantees are separate proposals.
@@ -58,13 +58,13 @@ limited integrations do not establish the broader capability described here.
 - Cross-project cost reporting beyond the existing local usage records.
 - Hosted dashboards, managed proxy service, shared workspaces, role-based access
   control, and centralized API key management.
-- Team-wide audit reporting beyond the existing Spend Guard audit records.
+- Team-wide audit reporting beyond the existing TokenPakGuard audit records.
 - Slack/Discord integrations, SSO/SAML, and custom enterprise integrations.
 - Compliance documentation for SOC2 or HIPAA, dedicated support, and SLA guarantees.
 - GraphQL, gRPC compression, browser and VS Code extensions, and a Kubernetes operator.
 
 These proposals are separate from the current focus on trustworthy session cost
-accounting, Spend Guard, and forecast quality. OSS provides information and guard
+accounting, TokenPakGuard, and forecast quality. OSS provides information and guard
 controls; Pro route comparisons and recommendations are a separate product scope.
 Automatic rerouting is not a released-feature promise.
 
