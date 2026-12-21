@@ -61,6 +61,7 @@ _KNOWN_TOP_KEYS = {
     "security",
     "rate_limiting",
     "spend_guard",
+    "tip_spend_guard",
 }
 
 _KNOWN_FEATURE_KEYS = {
