@@ -156,8 +156,10 @@ def _validate_passthrough_result(result: Any, body: bytes, headers: dict[str, st
     if [stage.name for stage in result.stages] != expected_stages:
         raise RuntimeError("Claude Code passthrough did not execute the expected stage sequence")
     vault_stage = next(stage for stage in result.stages if stage.name == "vault_injection")
-    if vault_stage.skipped or "injection_text" not in vault_stage.details:
-        raise RuntimeError("Claude Code passthrough did not exercise vault injection")
+    if not vault_stage.skipped:
+        raise RuntimeError(
+            "Claude Code passthrough must skip vault injection to preserve exact bytes"
+        )
 
 
 def _time_batch(fn: Callable[[], Any], iterations: int) -> float:
