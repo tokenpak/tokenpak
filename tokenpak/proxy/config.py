@@ -721,26 +721,33 @@ WS_PORT: int = int(os.environ.get("TOKENPAK_WS_PORT", "8767"))
 WS_MAX_CONNECTIONS: int = int(os.environ.get("TOKENPAK_WS_MAX_CONNECTIONS", "50"))
 
 # ---------------------------------------------------------------------------
-# Plugin system — run custom compressors first
+# Plugin system — eager startup discovery disabled (unused in proxy path)
 # ---------------------------------------------------------------------------
+# The proxy forwarding pipeline does not invoke CompressorPlugin instances, so
+# importing and instantiating configured plugin classes at proxy startup only
+# incurs startup cost and third-party code-execution exposure with no runtime
+# effect. Keep `_plugin_registry` defined for compatibility and emit a warning
+# when plugin settings are present without importing any target module.
 _plugin_registry = None
-try:
-    from tokenpak.plugins.registry import PluginRegistry as _PluginRegistry
 
-    _plugin_registry = _PluginRegistry()
-    _plugin_registry.discover()
-    _loaded = _plugin_registry.get_plugins()
-    if _loaded:
-        _logging.getLogger("tokenpak.proxy.config").info(
-            "Plugin system: %d plugin(s) loaded", len(_loaded)
+
+def _warn_unused_startup_plugins() -> None:
+    env_plugins = os.environ.get("TOKENPAK_PLUGINS", "").strip()
+    cfg_plugins: object = []
+    if _loaded_cfg is not None:
+        try:
+            cfg_plugins = _loaded_cfg("plugins.enabled", [])
+        except Exception:
+            cfg_plugins = []
+    if env_plugins or (isinstance(cfg_plugins, list) and cfg_plugins):
+        _logging.getLogger("tokenpak.proxy.config").warning(
+            "Compressor plugin startup loading is disabled because the proxy "
+            "forwarding path does not execute plugins; configured entries in "
+            "TOKENPAK_PLUGINS / plugins.enabled were not imported."
         )
-    else:
-        _logging.getLogger("tokenpak.proxy.config").info("Plugin system: no plugins configured")
-except Exception as _plugin_init_err:
-    _logging.getLogger("tokenpak.proxy.config").warning(
-        "Plugin system init failed (disabled): %s", _plugin_init_err
-    )
-    _plugin_registry = None
+
+
+_warn_unused_startup_plugins()
 
 
 # --- Tier 2B Cache Registry singleton (initialized at module load if enabled) ---

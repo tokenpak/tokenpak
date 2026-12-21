@@ -676,7 +676,7 @@ def test_run_install_cmd_still_creates_missing_settings(tmp_home, no_openclaw, m
             "TOKENPAK_PROFILE": "balanced",
         }
     }
-    no_openclaw.assert_called_once_with(PROXY_URL)
+    no_openclaw.assert_not_called()
 
 
 def test_configure_settings_reads_utf8_with_bom_as_valid(claude_dir):
