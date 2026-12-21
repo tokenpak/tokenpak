@@ -6,7 +6,7 @@ import base64
 from datetime import datetime, timezone
 from typing import Any
 
-from tokenpak.services.optimization.verified_context import parse_json
+from tokenpak.core._verified_json import parse_json
 from tokenpak.tip.handoff_evidence import _utc
 
 
