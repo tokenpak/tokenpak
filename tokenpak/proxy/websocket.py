@@ -13,17 +13,22 @@ Extracted from tokenpak/runtime/proxy.py during the proxy modularization.
 import asyncio
 import http.client
 import json
+import os
 import ssl
 import threading
 from typing import Any, Callable, Dict
 from urllib.parse import urlparse
 
 from tokenpak.proxy.config import (
+    COMPILATION_MODE,
     UPSTREAM_ROUTES,
     UPSTREAM_TIMEOUT,
     WS_MAX_CONNECTIONS,
     WS_PORT,
 )
+from tokenpak.proxy.headers import filter_anthropic_headers
+from tokenpak.proxy.passthrough import _classify_route
+from tokenpak.proxy.route_policy import is_byte_exact_request
 
 # ---------------------------------------------------------------------------
 # Active connection tracking
@@ -74,24 +79,12 @@ async def _ws_handler(websocket: Any, compact_request_body: CompactRequest) -> N
             await websocket.close(1008, "Receive timeout")
             return
 
+        raw_bytes: bytes = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
         try:
-            req_data = json.loads(raw)
+            req_data = json.loads(raw_bytes)
         except (json.JSONDecodeError, UnicodeDecodeError):
             await websocket.close(1003, "Invalid JSON")
             return
-
-        # Force streaming
-        req_data["stream"] = True
-        body_bytes: bytes = json.dumps(req_data).encode()
-
-        # Apply TokenPak compression pipeline (sync — run in thread executor)
-        loop = asyncio.get_event_loop()
-        try:
-            compressed_body, _sent, _orig, _prot = await loop.run_in_executor(
-                None, compact_request_body, body_bytes
-            )
-        except Exception:
-            compressed_body = body_bytes
 
         # Resolve Anthropic upstream
         upstream_base = UPSTREAM_ROUTES.get("anthropic-messages", "https://api.anthropic.com")
@@ -99,20 +92,57 @@ async def _ws_handler(websocket: Any, compact_request_body: CompactRequest) -> N
         upstream_host = parsed_up.netloc or "api.anthropic.com"
         upstream_path = "/v1/messages"
 
-        # Forward headers: pass through auth headers from WS upgrade request
-        fwd_headers: Dict[str, str] = {
-            "Content-Type": "application/json",
-            "Content-Length": str(len(compressed_body)),
-            "Host": upstream_host,
-            "anthropic-version": "2023-06-01",
-        }
+        ws_headers: Dict[str, str] = {}
         try:
             for hname, hval in websocket.request.headers.items():
-                hl = hname.lower()
-                if hl in ("x-api-key", "authorization", "anthropic-version", "anthropic-beta"):
-                    fwd_headers[hl] = hval
+                ws_headers[str(hname)] = str(hval)
         except Exception:
             pass
+
+        ws_route = _classify_route(upstream_path, ws_headers)
+        ws_comp_mode = os.environ.get("TOKENPAK_COMPILATION_MODE", COMPILATION_MODE)
+        ws_byte_exact = is_byte_exact_request(
+            route=ws_route,
+            headers=ws_headers,
+            target_url=upstream_base + upstream_path,
+            compilation_mode=ws_comp_mode,
+        )
+
+        if ws_byte_exact:
+            # Byte-exact route (Claude Code, Anthropic OAuth, transparent mode):
+            # forward inbound bytes untouched — never re-serialize or compact.
+            compressed_body = raw_bytes
+        else:
+            # Force streaming
+            req_data["stream"] = True
+            body_bytes: bytes = json.dumps(req_data).encode()
+
+            # Apply TokenPak compression pipeline (sync — run in thread executor)
+            loop = asyncio.get_event_loop()
+            try:
+                compressed_body, _sent, _orig, _prot = await loop.run_in_executor(
+                    None, compact_request_body, body_bytes
+                )
+            except Exception:
+                compressed_body = body_bytes
+
+        loop = asyncio.get_event_loop()
+
+        # Forward headers: preserve anthropic-* / x-claude-code-* prefixes and auth,
+        # stripping hop-by-hop and TokenPak-internal headers.
+        client_has_auth = any(k.lower() in ("x-api-key", "authorization") for k in ws_headers)
+        filtered = filter_anthropic_headers(
+            ws_headers,
+            route=ws_route,
+            client_has_auth=client_has_auth,
+        )
+        fwd_headers: Dict[str, str] = {
+            "Content-Type": "application/json",
+            "anthropic-version": "2023-06-01",
+        }
+        fwd_headers.update(filtered)
+        fwd_headers["Content-Length"] = str(len(compressed_body))
+        fwd_headers["Host"] = upstream_host
 
         # Connect to upstream and stream SSE back (sync — run in executor)
         def _connect_upstream() -> tuple[http.client.HTTPSConnection, http.client.HTTPResponse]:

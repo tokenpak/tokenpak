@@ -144,9 +144,9 @@ def _declared_injection_modes() -> set[str]:
     }
 
 
-def test_route_policy_declares_both_modes():
-    """Sanity: the policy table is still the thing this test is guarding."""
-    assert _declared_injection_modes() == {"byte_splice", "json_inject"}
+def test_route_policy_declares_json_inject_only():
+    """Byte-exact routes disable vault injection; json_inject stays declared on pipeline routes."""
+    assert _declared_injection_modes() == {"json_inject"}
 
 
 def test_every_route_policy_resolves():
@@ -169,11 +169,8 @@ def test_every_declared_injection_mode_has_a_call_site():
     src = inspect.getsource(server_mod)
     handler = src[src.index("def _proxy_to_inner") :]
 
-    # The byte-preserved branch runs the full pipeline; the json path calls the
-    # vault stage directly (the other stages are handled inline on that path).
-    assert "process_request" in handler or "_pipeline_run" in handler, (
-        "byte_splice has no injection call site in the request handler"
-    )
+    # Every declared vault_injection mode ("json_inject") must have a call site
+    # in the request handler (byte-exact routes disable vault injection).
     assert "stage_vault_injection" in handler, (
         "json_inject is declared in route policy but no call site exists in the "
         "request handler — automatic context silently skips those routes"
