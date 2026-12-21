@@ -36,7 +36,7 @@ from typing import Callable, Mapping, Optional
 from urllib.parse import urlparse
 
 from tokenpak.creds.model import KIND_BEARER, KIND_OAUTH
-from tokenpak.proxy.url_credentials import usable_key
+from tokenpak.proxy.url_credentials import is_placeholder_credential, usable_key
 
 log = logging.getLogger(__name__)
 
@@ -74,18 +74,16 @@ _CLIENT_CRED_HEADERS = ("x-api-key", "x-goog-api-key", "authorization")
 def _client_has_credentials(headers: Mapping[str, str]) -> bool:
     """True if the inbound request already carries real auth.
 
-    We treat obviously-placeholder values (``custom-local``, empty
-    strings, ``placeholder``) as "no credential" so OpenClaw-style
-    clients that send a marker don't bypass the router. Real OAuth
-    tokens and API keys are never this short/generic.
+    We treat obviously-placeholder values (``custom-local``, ``placeholder``,
+    ``tokenpak``, ``none``, ``null``, or empty strings — both raw and after
+    ``Bearer ``) as "no credential" so gateway/adapter clients that send a
+    sentinel marker don't bypass the router. Real OAuth tokens and API keys
+    are never this short/generic.
     """
     for header in _CLIENT_CRED_HEADERS:
         value = _get_header_ci(headers, header) or ""
         value = value.strip()
         if not value:
-            continue
-        lowered = value.lower()
-        if lowered in ("custom-local", "placeholder", "none", "null"):
             continue
         if header == "authorization":
             # Require a real-looking bearer — "Bearer " alone is
@@ -93,6 +91,8 @@ def _client_has_credentials(headers: Mapping[str, str]) -> bool:
             parts = value.split(None, 1)
             if len(parts) < 2 or not parts[1].strip():
                 continue
+        if is_placeholder_credential(value):
+            continue
         return True
     return False
 

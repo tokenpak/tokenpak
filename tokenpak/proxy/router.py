@@ -5,6 +5,8 @@ Routes requests to appropriate LLM providers (Anthropic, OpenAI, Google).
 Handles provider detection, cost estimation, and URL construction.
 """
 
+import hmac
+import os
 import posixpath
 import re
 from dataclasses import dataclass
@@ -13,7 +15,12 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlsplit, urlu
 
 from tokenpak.core import shared_json
 from tokenpak.models import estimate_cost
-from tokenpak.proxy.url_credentials import has_google_key
+from tokenpak.proxy.url_credentials import (
+    credential_vendor_hint,
+    credential_vendor_mismatch,
+    has_google_key,
+    is_placeholder_credential,
+)
 
 # Provider base URLs
 PROVIDER_URLS = {
@@ -147,18 +154,49 @@ def _host_header_parts(value: str) -> tuple[str, int | None] | None:
         return None
 
 
+def _is_proxy_auth_bearer(credential: str) -> bool:
+    """Return True when *credential* matches the configured proxy auth token."""
+    configured = os.environ.get("TOKENPAK_PROXY_AUTH_TOKEN", "").strip()
+    if not configured or not credential:
+        return False
+    try:
+        return hmac.compare_digest(credential.encode("utf-8"), configured.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
+
+
 def _is_codex_oauth_authorization(headers: Dict[str, str]) -> bool:
-    """Return true for a supplied OAuth bearer rather than an OpenAI API key.
+    """Return true for a supplied Codex OAuth bearer rather than an API key.
 
     The token value is used only for in-memory route classification and is
     never copied into a route result or log record.
+
+    Placeholder sentinels (``placeholder``, ``custom-local``, ``tokenpak``),
+    recognized third-party API keys (``AIza...``, ``sk-ant-...``, ``xai-...``,
+    ``gsk_...``, ``sk-or-...``, ``hf_...``), requests carrying Anthropic or
+    Google auth headers, and TokenPak's own proxy-auth bearer are never
+    classified as Codex subscription OAuth.
     """
     lower_headers = {key.lower(): value for key, value in headers.items()}
+    if (
+        lower_headers.get("x-api-key")
+        or lower_headers.get("anthropic-version")
+        or lower_headers.get("x-goog-api-key")
+    ):
+        return False
     authorization = lower_headers.get("authorization", "").strip()
     if not authorization.lower().startswith("bearer "):
         return False
     credential = authorization[7:].strip()
-    return bool(credential) and not credential.lower().startswith("sk-")
+    if not credential or is_placeholder_credential(credential):
+        return False
+    if credential.lower().startswith("sk-"):
+        return False
+    if credential_vendor_hint(credential):
+        return False
+    if _is_proxy_auth_bearer(credential):
+        return False
+    return True
 
 
 def normalize_hostname(value: str) -> str:
@@ -392,6 +430,9 @@ class ProviderRouter:
             provider = self._custom_provider_for_request(
                 path, headers
             ) or self._detect_provider_from_host(parsed.netloc)
+            mismatch = credential_vendor_mismatch(headers, provider)
+            if mismatch:
+                raise ValueError(mismatch)
             model = self._request_model(path, body)
             from .oauth import analyze_request as _analyze_oauth
 
@@ -411,6 +452,9 @@ class ProviderRouter:
         provider = self._custom_provider_for_request(path, headers) or self._detect_provider(
             path, headers, body
         )
+        mismatch = credential_vendor_mismatch(headers, provider)
+        if mismatch:
+            raise ValueError(mismatch)
         base_url = self.provider_urls.get(provider, self.provider_urls["anthropic"])
         model = self._request_model(path, body)
         from .oauth import analyze_request as _analyze_oauth
@@ -523,7 +567,10 @@ class ProviderRouter:
         # Header-based detection (lower priority than path/body)
         auth = lower_headers.get("authorization", "")
         if auth.lower().startswith("bearer "):
-            if "google" in route_path.lower():
+            vendor_hint = credential_vendor_hint(auth)
+            if vendor_hint == "anthropic":
+                return "anthropic"
+            if vendor_hint == "google" or "google" in route_path.lower():
                 return "google"
             if route_path == "/v1/models" and _is_codex_oauth_authorization(headers):
                 # Model-catalog listing with a subscription OAuth bearer.
