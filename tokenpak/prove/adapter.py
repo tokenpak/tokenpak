@@ -23,8 +23,8 @@ Three axes, all user-extensible:
 
   **Platform** — how the request reaches the provider:
     - ``api``:   direct HTTPS to provider
-    - ``proxy``: HTTPS through the tokenpak proxy (compression, caching active)
-    - ``cli``:   subprocess (``claude -p``, ``codex exec``, etc.)
+    - ``proxy``: HTTPS through the tokenpak proxy
+    - ``cli``:   subprocess (``claude -p`` or ``codex exec``, also with ``tokenpak`` before)
 
   **Model + pricing** — selected from the built-in table or user config,
   with seed catalog rates for built-in models when available.
@@ -61,19 +61,29 @@ __all__ = (
 
 import json
 import os
+import re
+import shutil
 import subprocess
+import sys
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol, TextIO, TypedDict, cast
+from urllib.parse import quote, urlsplit
 
 import httpx
 import yaml
 
 from tokenpak import _paths
 from tokenpak._proxy_url import proxy_base_url
+from tokenpak.core._usage_facts import count as _count
+from tokenpak.core._usage_facts import measurement as _measurement
+from tokenpak.models import ModelInfo
 from tokenpak.models import get_registry as _get_registry
+from tokenpak.models._cache_pricing import RequestRates, model_rates
+from tokenpak.prove._comparison import problem, turn_summary
 from tokenpak.prove.scenario import read_text
 
 # ── Data classes ────────────────────────────────────────────────────────
@@ -107,6 +117,10 @@ class TurnResult:
     cost_usd: float = 0.0
     response_text: str = ""
     error: str = ""
+    cache_creation_1h_tokens: int = 0  # A part of cache_creation_tokens.
+    usage_known: bool = True  # False: the provider did not send the token counts.
+    cost_known: bool = True  # False: cost_usd is no measurement.
+    stop_reason: str = ""  # In the words of the provider.
 
 
 @dataclass
@@ -124,6 +138,10 @@ class ArmConfig:
     api_key_env: str = ""
     format: str = ""  # anthropic | openai | google (auto-detected)
     cli_command: str = ""  # for platform=cli, e.g. "claude -p" or "codex exec"
+
+    # The conversation of a command, for its next turn.
+    _session_id: str = field(default="", init=False, repr=False, compare=False)
+    _counted: dict[str, int] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def resolve(self) -> "ArmConfig":
         """Fill in blanks from the provider registry."""
@@ -163,6 +181,8 @@ class ArmResult:
     total_cost_usd: float = 0.0
     total_latency_s: float = 0.0
     error: str = ""
+    format: str = ""
+    expected_turns: int = 0  # 0: unknown
 
     def finalize(self) -> None:
         self.total_input_tokens = sum(t.input_tokens for t in self.turns)
@@ -269,31 +289,69 @@ def _get_provider(name: str) -> _ProviderConfig:
     return {}
 
 
-def _get_model_rates(
-    provider: str, model: str, input_tokens: int | None = None
-) -> dict[str, float]:
-    """Get pricing rates for a model and a prompt size, with prefix fallback.
+_Rates = dict[str, float]
+
+
+def _listed_rates(provider: str, name: str) -> _Rates | None:
+    """The prices of a row in the list or in the user's file, or None if it has none."""
+    row: object = _get_provider(provider).get("models", {}).get(name)
+    if not isinstance(row, dict):
+        return None
+    prices = {key: _measurement(row.get(key)) for key in ("input", "output", "cached")}
+    if prices["input"] is None or prices["output"] is None:
+        return None
+    if prices["cached"] is None:
+        prices["cached"] = prices["input"]
+    return cast(_Rates, prices)
+
+
+def _price_source(provider: str, model: str) -> tuple[ModelInfo | None, _Rates | None]:
+    """The row of the catalog and the row of the list for a model. Two Nones: no price.
 
     The row of the catalog counts, except when the user's file or a longer name in
-    the built-in list is closer to the model.
+    the built-in list is closer to the model. Then only the list row is in the answer.
     """
-    models = _get_provider(provider).get("models", {})
-    key = max((key for key in models if model.startswith(key)), key=len, default="")
-    if key in _load_user_providers().get(provider, {}).get("models", {}):
-        return models[key]
+    models = _get_provider(provider).get("models") or {}
+    key = max((key for key in models if model.startswith(str(key))), key=len, default="")
+    listed = _listed_rates(provider, key) if key else None
+    if key in (_load_user_providers().get(provider, {}).get("models") or {}):
+        return None, listed
 
     info = _get_registry().resolve(model)
     if key and (info.source != "seed" or len(info.model_id) <= len(key)):
         info = _get_registry().resolve(key)
         if key not in (info.model_id, *info.aliases):
-            return models[key]
+            return None, listed
     if info.source != "seed" or (not key and info.provider != provider):
-        return models.get(key, {"input": 3.0, "output": 15.0, "cached": 0.30})
+        return None, listed
+    return info, listed
+
+
+def _get_model_rates(provider: str, model: str, input_tokens: int | None = None) -> _Rates:
+    """Get pricing rates for a model and a prompt size, with a guess for an unknown one."""
+    info, listed = _price_source(provider, model)
+    if info is None:
+        return listed or {"input": 3.0, "output": 15.0, "cached": 0.30}
     info = info.for_prompt(input_tokens)
     cache_read = info.cache_read_per_mtok
     if cache_read is None:
-        cache_read = models[key]["cached"] if key else info.input_per_mtok
+        cache_read = listed["cached"] if listed else info.input_per_mtok
     return {"input": info.input_per_mtok, "output": info.output_per_mtok, "cached": cache_read}
+
+
+def _request_rates(provider: str, model: str, prompt_tokens: int | None) -> RequestRates:
+    """The same rates, with the prices of cache writes."""
+    rates = _get_model_rates(provider, model, prompt_tokens)
+    info, _ = _price_source(provider, model)
+    if info is not None:
+        return model_rates(info, prompt_tokens or 0)._replace(read=rates["cached"])
+    short, long = 1.0, 1.0
+    if _get_provider(provider).get("format", provider) == "anthropic":
+        short, long = 1.25, 2.0  # Anthropic asks this for five minutes and for one hour.
+    price = rates["input"]
+    return RequestRates(
+        price, rates["output"], rates["cached"], price * short, price * short, price * long
+    )
 
 
 def list_providers() -> list[dict[str, object]]:
@@ -331,17 +389,39 @@ def estimate_cost(
     cache_read_tok: int = 0,
     cache_write_tok: int = 0,
 ) -> float:
+    """The cost of one request in USD, with guessed prices for an unknown model.
+
+    The cache writes of a provider that counts them inside the input tokens have the
+    price of input tokens.
+    """
     prompt, written = input_tok, 0
     if _get_provider(provider).get("format", provider) == "anthropic":
         # Anthropic reports the cached tokens outside the input tokens.
         prompt, written = input_tok + cache_read_tok + cache_write_tok, cache_write_tok
-    rates = _get_model_rates(provider, model, prompt)
+    rates = _request_rates(provider, model, prompt)
     fresh = max(0, prompt - cache_read_tok - written)
+    return rates.cost(fresh, cache_read_tok, written, output_tok) / 1_000_000
+
+
+def _turn_cost(cfg: ArmConfig, turn: TurnResult) -> float | None:
+    """The cost of a measured turn, or None without token counts or without a price."""
+    if turn.error or not turn.usage_known or _price_source(cfg.provider, cfg.model) == (None, None):
+        return None
+    cached = turn.cache_read_tokens + turn.cache_creation_tokens
+    prompt = turn.input_tokens
+    if cfg.format == "anthropic":
+        prompt += cached
+    # A turn of a command can be many requests, and the size of each one is unknown.
+    size = None if cfg.platform == "cli" else prompt
     return (
-        fresh * rates["input"] / 1_000_000
-        + cache_read_tok * rates["cached"] / 1_000_000
-        + written * rates["input"] * 1.25 / 1_000_000  # the price of a 5-minute write
-        + output_tok * rates["output"] / 1_000_000
+        _request_rates(cfg.provider, cfg.model, size).cost(
+            max(0, prompt - cached),
+            turn.cache_read_tokens,
+            turn.cache_creation_tokens,
+            turn.output_tokens,
+            written_1h=turn.cache_creation_1h_tokens,
+        )
+        / 1_000_000
     )
 
 
@@ -351,6 +431,180 @@ def estimate_cost(
 
 _MAX_RETRIES = 3
 _RETRY_BACKOFF = [10, 30, 60]  # seconds between retries for 429/529
+_TIMEOUT_S = 180.0
+
+_Event = Mapping[str, object]
+
+
+def _part(value: object, *names: str) -> _Event:
+    """The object at this path, or an empty one."""
+    for name in names:
+        value = value.get(name) if isinstance(value, Mapping) else None
+    return value if isinstance(value, Mapping) else {}
+
+
+def _items(value: object) -> list[object]:
+    return value if isinstance(value, list) else []
+
+
+def _text(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+class _Answer:
+    """What one attempt received until now."""
+
+    def __init__(self, log_file: TextIO | None) -> None:
+        self.parts: list[str] = []
+        self.counts: dict[str, int] = {}
+        self.stop_reason = ""
+        self.ended = False  # The provider said that the answer is complete.
+        self.error = ""
+        self._log_file = log_file
+
+    def say(self, text: object) -> None:
+        if isinstance(text, str) and text:
+            self.parts.append(text)
+            if self._log_file:
+                self._log_file.write(text)
+                self._log_file.flush()
+
+    def count(self, usage: _Event, **names: str) -> None:
+        """Take the counts that *usage* has. The last one of each kind is right."""
+        for kind, name in names.items():
+            value = _count(usage.get(name))
+            if value is not None:
+                self.counts[kind] = value
+
+    def stop(self, reason: object) -> None:
+        if _text(reason):
+            self.stop_reason, self.ended = _text(reason), True
+
+    def turn(self, seconds: float) -> TurnResult:
+        if not (self.error or self.ended):
+            self.error = "The answer ended before it was complete"
+        counts = self.counts
+        return TurnResult(
+            input_tokens=counts.get("input", 0),
+            output_tokens=counts.get("output", 0),
+            cache_read_tokens=counts.get("read", 0),
+            cache_creation_tokens=counts.get("written", 0),
+            cache_creation_1h_tokens=counts.get("written_1h", 0),
+            latency_s=seconds,
+            response_text="".join(self.parts),
+            error=self.error,
+            usage_known="input" in counts and "output" in counts,
+            stop_reason=self.stop_reason,
+        )
+
+
+def _error_text(event: _Event) -> str:
+    """The text of an error that comes in place of an event."""
+    error = event.get("error")
+    if not error:
+        return ""
+    return _text(_part(error).get("message")) or _text(error) or json.dumps(error)
+
+
+def _stream_turn(
+    client: httpx.Client,
+    url: str,
+    headers: dict[str, str],
+    body: dict[str, object],
+    read_event: Callable[[_Answer, _Event], None],
+    log_file: TextIO | None,
+) -> TurnResult:
+    """Send one turn and read the events of its answer.
+
+    It tries again only when the provider did no work: a full rate limit, or no
+    connection. The time is the one of the last attempt, without the waits.
+    """
+    attempt = 0
+    while True:
+        answer, t0, wait = _Answer(log_file), time.perf_counter(), 0.0
+        try:
+            with client.stream("POST", url, headers=headers, json=body, timeout=_TIMEOUT_S) as resp:
+                if resp.status_code != 200:
+                    text = resp.read().decode(errors="replace")
+                    answer.error = f"HTTP {resp.status_code}: {text[:200]}"
+                    if resp.status_code in (429, 529):
+                        wait = _RETRY_BACKOFF[min(attempt, len(_RETRY_BACKOFF) - 1)]
+                else:
+                    _read_stream(answer, resp, read_event)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            answer.error = f"No connection: {exc}"
+            wait = 1.0
+        except httpx.TimeoutException:
+            answer.error = "Request timed out"
+        except Exception as exc:
+            answer.error = str(exc) or type(exc).__name__
+        if not wait or attempt >= _MAX_RETRIES:
+            return answer.turn(time.perf_counter() - t0)
+        attempt += 1
+        print(f"      {answer.error[:80]}: next attempt in {wait:g}s...", file=sys.stderr)
+        time.sleep(wait)
+
+
+def _read_stream(
+    answer: _Answer, resp: httpx.Response, read_event: Callable[[_Answer, _Event], None]
+) -> None:
+    for line in _lines(resp):
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if data == b"[DONE]":
+            answer.ended = True
+            return
+        try:
+            event = json.loads(data.decode(errors="replace"))
+        except ValueError:
+            continue
+        answer.error = _error_text(_part(event))
+        if not answer.error:
+            read_event(answer, _part(event))
+        if answer.error:
+            return
+
+
+def _lines(resp: httpx.Response) -> Iterator[bytes]:
+    """The lines of a stream. ``iter_lines`` would also cut a JSON string at U+2028."""
+    rest: list[bytes] = []
+    for data in resp.iter_bytes():
+        first, *others = re.split(rb"[\r\n]", data)
+        rest.append(first)
+        if others:
+            yield b"".join(rest)
+            yield from others[:-1]
+            rest = [others[-1]]
+    yield b"".join(rest)
+
+
+def _v1_url(base_url: str, path: str) -> str:
+    """Base URLs come with and without their version."""
+    return f"{base_url.rstrip('/').removesuffix('/v1')}/v1/{path}"
+
+
+def _count_anthropic(answer: _Answer, usage: _Event) -> None:
+    answer.count(
+        usage,
+        input="input_tokens",
+        read="cache_read_input_tokens",
+        written="cache_creation_input_tokens",
+    )
+    answer.count(_part(usage, "cache_creation"), written_1h="ephemeral_1h_input_tokens")
+
+
+def _anthropic_event(answer: _Answer, event: _Event) -> None:
+    kind = event.get("type")
+    if kind == "message_start":
+        _count_anthropic(answer, _part(event, "message", "usage"))
+    elif kind == "content_block_delta":
+        answer.say(_part(event, "delta").get("text"))
+    elif kind == "message_delta":
+        usage = _part(event, "usage")
+        _count_anthropic(answer, usage)
+        answer.count(usage, output="output_tokens")
+        answer.stop(_part(event, "delta").get("stop_reason"))
 
 
 def _run_turn_anthropic(
@@ -363,75 +617,29 @@ def _run_turn_anthropic(
     max_tokens: int,
     log_file: TextIO | None,
 ) -> TurnResult:
-    result = TurnResult()
-    t0 = time.monotonic()
-    body = {
+    body: dict[str, object] = {
         "model": model,
         "max_tokens": max_tokens,
         "system": system,
         "messages": messages,
         "stream": True,
     }
-    url = f"{base_url}/v1/messages"
     headers = {"anthropic-version": "2023-06-01", "content-type": "application/json"}
     if api_key:
         headers["x-api-key"] = api_key
-    parts: list[str] = []
-    last_error = ""
-    for attempt in range(_MAX_RETRIES + 1):
-        parts.clear()
-        last_error = ""
-        try:
-            with client.stream("POST", url, headers=headers, json=body, timeout=180.0) as resp:
-                if resp.status_code in (429, 529) and attempt < _MAX_RETRIES:
-                    resp.read()
-                    wait = _RETRY_BACKOFF[min(attempt, len(_RETRY_BACKOFF) - 1)]
-                    import sys as _sys
+    url = _v1_url(base_url, "messages")
+    return _stream_turn(client, url, headers, body, _anthropic_event, log_file)
 
-                    print(f"      rate limited, retrying in {wait}s...", file=_sys.stderr)
-                    time.sleep(wait)
-                    continue
-                if resp.status_code != 200:
-                    result.error = (
-                        f"HTTP {resp.status_code}: {resp.read().decode(errors='replace')[:200]}"
-                    )
-                    result.latency_s = time.monotonic() - t0
-                    return result
-                for line in resp.iter_lines():
-                    if not line.startswith("data: "):
-                        continue
-                    d = line[6:]
-                    if d == "[DONE]":
-                        break
-                    try:
-                        evt = json.loads(d)
-                    except json.JSONDecodeError:
-                        continue
-                    t = evt.get("type", "")
-                    if t == "message_start":
-                        u = evt.get("message", {}).get("usage", {})
-                        result.input_tokens = u.get("input_tokens") or 0
-                        result.cache_read_tokens = u.get("cache_read_input_tokens") or 0
-                        result.cache_creation_tokens = u.get("cache_creation_input_tokens") or 0
-                    elif t == "content_block_delta":
-                        txt = evt.get("delta", {}).get("text", "")
-                        if txt:
-                            parts.append(txt)
-                            if log_file:
-                                log_file.write(txt)
-                                log_file.flush()
-                    elif t == "message_delta":
-                        result.output_tokens = evt.get("usage", {}).get("output_tokens", 0)
-            break  # success
-        except httpx.TimeoutException:
-            last_error = "Request timed out"
-        except Exception as e:
-            last_error = str(e)
-    if last_error:
-        result.error = last_error
-    result.latency_s = time.monotonic() - t0
-    result.response_text = "".join(parts)
-    return result
+
+def _openai_event(answer: _Answer, event: _Event) -> None:
+    for choice in _items(event.get("choices"))[:1]:
+        answer.say(_part(choice, "delta").get("content"))
+        answer.stop(_part(choice).get("finish_reason"))
+    usage = _part(event, "usage")
+    answer.count(usage, input="prompt_tokens", output="completion_tokens")
+    answer.count(
+        _part(usage, "prompt_tokens_details"), read="cached_tokens", written="cache_write_tokens"
+    )
 
 
 def _run_turn_openai(
@@ -444,75 +652,35 @@ def _run_turn_openai(
     max_tokens: int,
     log_file: TextIO | None,
 ) -> TurnResult:
-    result = TurnResult()
-    t0 = time.monotonic()
-    full_msgs = [{"role": "system", "content": system}] + messages
-    body = {
+    body: dict[str, object] = {
         "model": model,
         "max_tokens": max_tokens,
-        "messages": full_msgs,
+        "messages": [{"role": "system", "content": system}] + messages,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    url = f"{base_url}/v1/chat/completions"
     headers = {"content-type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    parts: list[str] = []
-    last_error = ""
-    for attempt in range(_MAX_RETRIES + 1):
-        parts.clear()
-        last_error = ""
-        try:
-            with client.stream("POST", url, headers=headers, json=body, timeout=180.0) as resp:
-                if resp.status_code == 429 and attempt < _MAX_RETRIES:
-                    resp.read()
-                    wait = _RETRY_BACKOFF[min(attempt, len(_RETRY_BACKOFF) - 1)]
-                    import sys as _sys
+    url = _v1_url(base_url, "chat/completions")
+    return _stream_turn(client, url, headers, body, _openai_event, log_file)
 
-                    print(f"      rate limited, retrying in {wait}s...", file=_sys.stderr)
-                    time.sleep(wait)
-                    continue
-                if resp.status_code != 200:
-                    result.error = (
-                        f"HTTP {resp.status_code}: {resp.read().decode(errors='replace')[:200]}"
-                    )
-                    result.latency_s = time.monotonic() - t0
-                    return result
-                for line in resp.iter_lines():
-                    if not line.startswith("data: "):
-                        continue
-                    d = line[6:].strip()
-                    if d == "[DONE]":
-                        break
-                    try:
-                        evt = json.loads(d)
-                    except json.JSONDecodeError:
-                        continue
-                    choices = evt.get("choices", [])
-                    if choices:
-                        txt = choices[0].get("delta", {}).get("content", "")
-                        if txt:
-                            parts.append(txt)
-                            if log_file:
-                                log_file.write(txt)
-                                log_file.flush()
-                    usage = evt.get("usage")
-                    if usage:
-                        result.input_tokens = usage.get("prompt_tokens", 0)
-                        result.output_tokens = usage.get("completion_tokens", 0)
-                        det = usage.get("prompt_tokens_details") or {}
-                        result.cache_read_tokens = det.get("cached_tokens") or 0
-            break  # success
-        except httpx.TimeoutException:
-            last_error = "Request timed out"
-        except Exception as e:
-            last_error = str(e)
-    if last_error:
-        result.error = last_error
-    result.latency_s = time.monotonic() - t0
-    result.response_text = "".join(parts)
-    return result
+
+def _google_event(answer: _Answer, event: _Event) -> None:
+    for candidate in _items(event.get("candidates"))[:1]:
+        for part in _items(_part(candidate, "content").get("parts")):
+            if not _part(part).get("thought"):
+                answer.say(_part(part).get("text"))
+        answer.stop(_part(candidate).get("finishReason"))
+    blocked = _text(_part(event, "promptFeedback").get("blockReason"))
+    if blocked:
+        answer.error = f"The provider blocked the prompt: {blocked}"
+    usage = _part(event, "usageMetadata")
+    answer.count(usage, input="promptTokenCount", read="cachedContentTokenCount")
+    # The tokens of the model's thoughts are not in the count of the answer.
+    output = [_count(usage.get(name)) for name in ("candidatesTokenCount", "thoughtsTokenCount")]
+    if output != [None, None]:
+        answer.counts["output"] = sum(tokens or 0 for tokens in output)
 
 
 def _run_turn_google(
@@ -526,59 +694,26 @@ def _run_turn_google(
     log_file: TextIO | None,
 ) -> TurnResult:
     """Google Gemini generateContent (streaming)."""
-    result = TurnResult()
-    t0 = time.monotonic()
-    # Convert messages to Gemini contents format
-    contents = []
-    for m in messages:
-        role = "user" if m["role"] == "user" else "model"
-        contents.append({"role": role, "parts": [{"text": m["content"]}]})
     body: dict[str, object] = {
-        "contents": contents,
+        "contents": [
+            {
+                "role": "user" if message["role"] == "user" else "model",
+                "parts": [{"text": message["content"]}],
+            }
+            for message in messages
+        ],
         "generationConfig": {"maxOutputTokens": max_tokens},
     }
     if system:
         body["systemInstruction"] = {"parts": [{"text": system}]}
-    url = f"{base_url}/models/{model}:streamGenerateContent?alt=sse"
-    if api_key:
-        url += f"&key={api_key}"
     headers = {"content-type": "application/json"}
-    parts: list[str] = []
-    try:
-        with client.stream("POST", url, headers=headers, json=body, timeout=120.0) as resp:
-            if resp.status_code != 200:
-                result.error = (
-                    f"HTTP {resp.status_code}: {resp.read().decode(errors='replace')[:200]}"
-                )
-                result.latency_s = time.monotonic() - t0
-                return result
-            for line in resp.iter_lines():
-                if not line.startswith("data: "):
-                    continue
-                try:
-                    evt = json.loads(line[6:])
-                except json.JSONDecodeError:
-                    continue
-                for cand in evt.get("candidates", []):
-                    for part in cand.get("content", {}).get("parts", []):
-                        txt = part.get("text", "")
-                        if txt:
-                            parts.append(txt)
-                            if log_file:
-                                log_file.write(txt)
-                                log_file.flush()
-                usage = evt.get("usageMetadata")
-                if usage:
-                    result.input_tokens = usage.get("promptTokenCount", 0)
-                    result.output_tokens = usage.get("candidatesTokenCount", 0)
-                    result.cache_read_tokens = usage.get("cachedContentTokenCount", 0)
-    except httpx.TimeoutException:
-        result.error = "Request timed out"
-    except Exception as e:
-        result.error = str(e)
-    result.latency_s = time.monotonic() - t0
-    result.response_text = "".join(parts)
-    return result
+    if api_key:
+        headers["x-goog-api-key"] = api_key
+    base_url = base_url.rstrip("/")
+    if not urlsplit(base_url).path:  # The address of the proxy has no version.
+        base_url += "/v1beta"
+    url = f"{base_url}/models/{quote(model, safe='')}:streamGenerateContent?alt=sse"
+    return _stream_turn(client, url, headers, body, _google_event, log_file)
 
 
 _TurnExecutor = Callable[
@@ -649,10 +784,9 @@ def _execute_turn_api(
     api_key = _resolve_api_key(cfg.provider, cfg.api_key_env)
     if not api_key:
         return TurnResult(error=f"No API key found for {cfg.provider}")
-    run_fn = _FORMAT_DISPATCH.get(cfg.format)
-    if not run_fn:
-        return TurnResult(error=f"Unknown format: {cfg.format}")
-    return run_fn(client, cfg.base_url, api_key, cfg.model, system, messages, max_tokens, log_file)
+    return _FORMAT_DISPATCH[cfg.format](
+        client, cfg.base_url, api_key, cfg.model, system, messages, max_tokens, log_file
+    )
 
 
 def _execute_turn_proxy(
@@ -665,16 +799,13 @@ def _execute_turn_proxy(
 ) -> TurnResult:
     """Execute via tokenpak proxy — same format, different base URL.
 
-    If no env API key is set, send with empty key so the proxy injects
-    its own credentials (from key pool, Claude CLI OAuth, or Codex OAuth).
-    Sending a fake key would cause the proxy to pass it through as-is,
-    which the upstream provider rejects.
+    Without an API key in the environment, the request has none, so that the
+    proxy can use the credentials that it is configured with.
     """
     api_key = os.environ.get(cfg.api_key_env, "")
-    run_fn = _FORMAT_DISPATCH.get(cfg.format)
-    if not run_fn:
-        return TurnResult(error=f"Unknown format: {cfg.format}")
-    return run_fn(client, cfg.base_url, api_key, cfg.model, system, messages, max_tokens, log_file)
+    return _FORMAT_DISPATCH[cfg.format](
+        client, cfg.base_url, api_key, cfg.model, system, messages, max_tokens, log_file
+    )
 
 
 def _execute_turn_cli(
@@ -685,117 +816,211 @@ def _execute_turn_cli(
     log_file: TextIO | None,
     client: httpx.Client,
 ) -> TurnResult:
-    """Execute via CLI subprocess with real multi-turn sessions.
+    """Execute via ``claude -p`` or ``codex exec``, also behind ``tokenpak``.
 
-    Uses claude/codex in print mode with --session-id and --resume to
-    maintain a real conversation across turns. This gives:
-      - Subscription billing (not API rate limits)
-      - Real conversation context (not prompt concatenation)
-      - Provider-side auto-caching between turns
-      - Actual token counts from the JSON output format
-
-    The session_id is stored on cfg._session_id (set by run_arm on first turn).
+    The program keeps the conversation, so each turn sends only the latest prompt. It
+    goes through stdin, because a command line has limits that a prompt does not have.
+    The counts come from the JSON output of the program, never from the length of a text.
     """
-    result = TurnResult()
-    t0 = time.monotonic()
+    words = _command_words(cfg.cli_command)
+    if _program(words) == "claude":
+        command, read_output = _claude_command(cfg, words, len(messages) > 1), _read_claude
+    else:
+        command, read_output = _codex_command(cfg, words), _read_codex
 
-    # Only send the latest user message (conversation state is maintained
-    # by the CLI tool via --resume)
-    latest_msg = messages[-1]["content"] if messages else ""
-
-    cmd = cfg.cli_command
-    if not cmd:
-        result.error = f"No cli_command configured for provider {cfg.provider}"
-        return result
-
-    cmd_parts = cmd.split()
-
-    # Add model flag
-    if cfg.model and "claude" in cmd:
-        cmd_parts.extend(["--model", cfg.model])
-    elif cfg.model and "codex" in cmd:
-        cmd_parts.extend(["--model", cfg.model])
-
-    # Multi-turn: use --session-id for turn 1, --resume for turns 2+
-    session_id = getattr(cfg, "_session_id", "")
-    if session_id and len(messages) > 1:
-        # Continue existing conversation
-        cmd_parts.extend(["--resume", session_id])
-    elif session_id:
-        # First turn with pre-assigned session ID
-        cmd_parts.extend(["--session-id", session_id])
-
-    # Use JSON output to get structured results with token counts
-    if "claude" in cmd:
-        cmd_parts.extend(["--output-format", "json"])
-
-    # Add the prompt
-    cmd_parts.extend(["-p", latest_msg])
-
+    answer, t0 = _Answer(log_file), time.perf_counter()
     try:
         proc = subprocess.run(
-            cmd_parts,
+            [shutil.which(command[0]) or command[0], *command[1:]],
+            # Bytes, because Windows changes the line ends of a text.
+            input=messages[-1]["content"].encode(errors="replace") if messages else b"",
             capture_output=True,
-            text=True,
             timeout=300,
         )
-
-        if proc.returncode != 0 and not proc.stdout.strip():
-            result.error = proc.stderr.strip()[:300] or f"Exit code {proc.returncode}"
-            result.latency_s = time.monotonic() - t0
-            return result
-
-        # Parse JSON output for real metrics
-        output = proc.stdout.strip()
-        if "claude" in cmd and output.startswith("{"):
-            try:
-                data = json.loads(output)
-                result.response_text = data.get("result", output)
-                # Extract session ID for subsequent turns
-                sid = data.get("session_id", "")
-                if sid:
-                    setattr(cfg, "_session_id", sid)
-                # Extract real token usage
-                usage = data.get("usage", {}) or {}
-                result.input_tokens = usage.get("input_tokens") or 0
-                result.output_tokens = usage.get("output_tokens", 0)
-                result.cache_read_tokens = usage.get("cache_read_input_tokens") or 0
-                result.cache_creation_tokens = usage.get("cache_creation_input_tokens") or 0
-                # Cost from API response
-                cost_usd = data.get("cost_usd", 0)
-                if cost_usd:
-                    result.cost_usd = cost_usd
-            except json.JSONDecodeError:
-                result.response_text = output
-        else:
-            result.response_text = output
-
-        # Fallback: estimate tokens from text if not in JSON
-        if not result.input_tokens:
-            result.input_tokens = len(latest_msg) // 4
-        if not result.output_tokens:
-            result.output_tokens = len(result.response_text) // 4
-
-        if log_file:
-            log_file.write(result.response_text)
-            log_file.flush()
-
+        read_output(cfg, answer, proc.stdout.decode(errors="replace"))
+        if proc.returncode and not answer.error:
+            said = proc.stderr.decode(errors="replace").strip().replace("\r\n", "\n")
+            answer.error = said[-300:] or f"Exit code {proc.returncode}"
     except subprocess.TimeoutExpired:
-        result.error = "CLI command timed out (300s)"
+        answer.error = "CLI command timed out (300s)"
     except FileNotFoundError:
-        result.error = f"Command not found: {cmd_parts[0]}"
-    except Exception as e:
-        result.error = str(e)
+        answer.error = f"Command not found: {command[0]}"
+    except Exception as exc:
+        answer.error = str(exc) or type(exc).__name__
+    return answer.turn(time.perf_counter() - t0)
 
-    result.latency_s = time.monotonic() - t0
-    return result
 
+def _command_words(command: str) -> list[str]:
+    """The words of a command. The path of its program can have spaces."""
+    words = command.split()
+    for end in range(1, len(words) + 1):
+        program = " ".join(words[:end])
+        if shutil.which(program):
+            return [program, *words[end:]]
+    return words
+
+
+def _program(words: list[str]) -> str:
+    """Which program a command starts, or nothing for another one."""
+    names = [Path(word).stem.lower() for word in words]
+    return next((name for name in ("claude", "codex") if any(name in n for n in names)), "")
+
+
+def _json_lines(output: str) -> list[_Event]:
+    """The JSON objects of an output that can have other lines too.
+
+    With its setting ``verbose``, Claude Code puts all objects into one list.
+    """
+    events: list[_Event] = []
+    for line in output.split("\n"):  # splitlines() would also cut a text at U+2028.
+        if line.startswith(("{", "[")):
+            try:
+                value = json.loads(line)
+            except ValueError:
+                continue
+            events += map(_part, value if isinstance(value, list) else [value])
+    return events
+
+
+def _claude_command(cfg: ArmConfig, words: list[str], resumed: bool) -> list[str]:
+    command = [*words]
+    if not {"-p", "--print"} & set(words):
+        command.append("-p")
+    if cfg.model:
+        command += ["--model", cfg.model]
+    return [
+        *command,
+        "--output-format",
+        "json",
+        "--resume" if resumed else "--session-id",
+        cfg._session_id,
+    ]
+
+
+def _read_claude(cfg: ArmConfig, answer: _Answer, output: str) -> None:
+    result = next((e for e in reversed(_json_lines(output)) if e.get("type") == "result"), {})
+    if not result:
+        return
+    text = _text(result.get("result"))
+    subtype = _text(result.get("subtype"))
+    if result.get("is_error") or subtype not in ("", "success"):
+        answer.error = text[:300] or subtype or "Claude Code reported an error"
+        return
+    cfg._session_id = _text(result.get("session_id")) or cfg._session_id
+    answer.say(text)
+    answer.ended = True
+    answer.stop(result.get("stop_reason"))
+    usage = _part(result, "usage")
+    _count_anthropic(answer, usage)
+    answer.count(usage, output="output_tokens")
+
+
+def _codex_command(cfg: ArmConfig, words: list[str]) -> list[str]:
+    command = [*words, "resume"] if cfg._session_id else [*words]
+    command.append("--json")
+    if cfg.model:
+        command += ["--model", cfg.model]
+    if cfg._session_id:
+        command.append(cfg._session_id)
+    return [*command, "-"]
+
+
+def _read_codex(cfg: ArmConfig, answer: _Answer, output: str) -> None:
+    for event in _json_lines(output):
+        kind = event.get("type")
+        if kind == "thread.started":
+            cfg._session_id = _text(event.get("thread_id"))
+        elif kind == "item.completed" and _part(event, "item").get("type") == "agent_message":
+            answer.say(_part(event, "item").get("text"))
+        elif kind in ("turn.failed", "error"):
+            answer.error = _error_text(event) or _text(event.get("message")) or "Codex failed"
+        elif kind == "turn.completed":
+            answer.error, answer.ended = "", True  # Codex tried again after an error.
+            answer.count(
+                _part(event, "usage"),
+                input="input_tokens",
+                output="output_tokens",
+                read="cached_input_tokens",
+                written="cache_write_input_tokens",
+            )
+    # Codex counts the whole thread, so this turn is what came after the last one.
+    total, answer.counts = answer.counts, {}
+    for name, tokens in total.items():
+        answer.counts[name] = max(0, tokens - cfg._counted.get(name, 0))
+    cfg._counted = total
+
+
+#: The providers that the proxy finds by the path of a request.
+_PROXY_PROVIDERS = ("anthropic", "google", "openai")
 
 _PLATFORM_DISPATCH: dict[str, _TurnExecutor] = {
     "api": _execute_turn_api,
     "proxy": _execute_turn_proxy,
     "cli": _execute_turn_cli,
 }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Checks before the first request
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class CannotRun(ValueError):
+    """Too few arms can run. No request was sent."""
+
+
+def arm_problem(cfg: ArmConfig) -> str:
+    """Why this arm cannot run, as far as that is known without a request."""
+    cfg = replace(cfg).resolve()
+    if cfg.platform not in _PLATFORM_DISPATCH:
+        return f"Unknown platform: {cfg.platform}"
+    if cfg.platform == "cli":
+        words = _command_words(cfg.cli_command)
+        if not words:
+            return f"No cli_command configured for provider {cfg.provider}"
+        if not _program(words):
+            return f"prove can run claude and codex, not {cfg.cli_command!r}"
+        return "" if shutil.which(words[0]) else f"Command not found: {words[0]}"
+    if cfg.format not in _FORMAT_DISPATCH:
+        return f"Unknown format: {cfg.format}"
+    if cfg.provider not in _PROXY_PROVIDERS and _place(cfg.base_url) == _place(proxy_base_url()):
+        # The request, and its key, would go to the provider of the same format.
+        return (
+            f"The TokenPak proxy has no route for provider {cfg.provider}. "
+            "Use platform: api without the proxy's base_url for this arm."
+        )
+    return ""
+
+
+def _missing_key(cfg: ArmConfig) -> str:
+    cfg = replace(cfg).resolve()
+    if cfg.platform != "api" or _resolve_api_key(cfg.provider, cfg.api_key_env):
+        return ""
+    return f"No API key found for {cfg.provider}"
+
+
+def _place(url: str) -> tuple[str, int | None]:
+    """The computer and the port of an address. All names of this computer are the same."""
+    try:
+        parts = urlsplit(url)
+        host, port = (parts.hostname or "").rstrip("."), parts.port
+    except ValueError:  # No address. The request will say so.
+        return url, None
+    if host in ("::1", "0.0.0.0", "::") or host.startswith("127.") or host.endswith(".localhost"):
+        host = "localhost"
+    return host, port or {"http": 80, "https": 443}.get(parts.scheme)
+
+
+def check_arms(arms: Sequence[ArmConfig]) -> None:
+    """Stop before the first paid request, if there will be nothing to compare.
+
+    Raises:
+        CannotRun: fewer than two arms can run, or the only one cannot.
+    """
+    found = [(cfg.name, arm_problem(cfg) or _missing_key(cfg)) for cfg in arms]
+    broken = [f"\n    {name}: {reason}" for name, reason in found if reason]
+    if broken and len(arms) - len(broken) < min(2, len(arms)):
+        raise CannotRun("No request was sent. These arms cannot run:" + "".join(broken))
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -825,12 +1050,9 @@ def run_arm(
         ArmResult with per-turn and aggregate metrics.
     """
     cfg = cfg.resolve()
-
-    # For CLI platforms, assign a unique session ID for multi-turn state
-    if cfg.platform == "cli" and not getattr(cfg, "_session_id", ""):
-        import uuid
-
-        setattr(cfg, "_session_id", str(uuid.uuid4()))
+    cfg._session_id, cfg._counted = "", {}
+    if cfg.platform == "cli" and _program(_command_words(cfg.cli_command)) == "claude":
+        cfg._session_id = str(uuid.uuid4())  # Codex gives its own.
 
     result = ArmResult(
         arm_name=cfg.name,
@@ -838,12 +1060,14 @@ def run_arm(
         provider=cfg.provider,
         model=cfg.model,
         via_tokenpak=cfg.via_tokenpak,
+        format=cfg.format,
+        expected_turns=len(turns),
     )
 
-    executor = _PLATFORM_DISPATCH.get(cfg.platform)
-    if not executor:
-        result.error = f"Unknown platform: {cfg.platform}"
+    result.error = arm_problem(cfg)
+    if result.error:
         return result
+    executor = _PLATFORM_DISPATCH[cfg.platform]
 
     log_file = None
     if log_path:
@@ -876,14 +1100,8 @@ def run_arm(
             turn_result.turn_number = turn.number
             turn_result.label = turn.label
             if not turn_result.cost_usd:
-                turn_result.cost_usd = estimate_cost(
-                    cfg.provider,
-                    cfg.model,
-                    turn_result.input_tokens,
-                    turn_result.output_tokens,
-                    turn_result.cache_read_tokens,
-                    turn_result.cache_creation_tokens,
-                )
+                cost = _turn_cost(cfg, turn_result)
+                turn_result.cost_usd, turn_result.cost_known = cost or 0.0, cost is not None
 
             if turn_result.response_text:
                 messages.append({"role": "assistant", "content": turn_result.response_text})
@@ -893,17 +1111,7 @@ def run_arm(
                 if turn_result.error:
                     log_file.write(f"  ERROR: {turn_result.error}\n")
                 else:
-                    cache = (
-                        f" ({turn_result.cache_read_tokens:,} cached)"
-                        if turn_result.cache_read_tokens
-                        else ""
-                    )
-                    log_file.write(
-                        f"  {turn_result.input_tokens:,} input{cache}"
-                        f" / {turn_result.output_tokens:,} output"
-                        f" / {turn_result.latency_s:.1f}s"
-                        f" / ${turn_result.cost_usd:.4f}\n"
-                    )
+                    log_file.write(f"  {turn_summary(cfg.format, turn_result)}\n")
                 log_file.flush()
 
             result.turns.append(turn_result)
@@ -917,7 +1125,9 @@ def run_arm(
 
     finally:
         if log_file:
-            log_file.write(f"\n{'=' * 60}\n  COMPLETE\n{'=' * 60}\n")
+            reason = problem(result)
+            outcome = f"NOT COMPLETE: {reason}" if reason else "COMPLETE"
+            log_file.write(f"\n{'=' * 60}\n  {outcome}\n{'=' * 60}\n")
             log_file.flush()
             log_file.close()
 
