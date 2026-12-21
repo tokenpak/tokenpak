@@ -1046,14 +1046,9 @@ def env_provider_upstream_overrides(
     overrides: Dict[str, str] = {}
     specs: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("anthropic", ("TOKENPAK_UPSTREAM_ANTHROPIC_MESSAGES", "TOKENPAK_UPSTREAM_ANTHROPIC")),
-        (
-            "openai",
-            (
-                "TOKENPAK_UPSTREAM_OPENAI_CHAT",
-                "TOKENPAK_UPSTREAM_OPENAI_RESPONSES",
-                "TOKENPAK_UPSTREAM_OPENAI",
-            ),
-        ),
+        ("openai-chat", ("TOKENPAK_UPSTREAM_OPENAI_CHAT",)),
+        ("openai-responses", ("TOKENPAK_UPSTREAM_OPENAI_RESPONSES",)),
+        ("openai", ("TOKENPAK_UPSTREAM_OPENAI",)),
         ("openai-codex", ("TOKENPAK_UPSTREAM_OPENAI_CODEX",)),
         ("google", ("TOKENPAK_UPSTREAM_GOOGLE_GENERATIVE_AI", "TOKENPAK_UPSTREAM_GOOGLE")),
     )

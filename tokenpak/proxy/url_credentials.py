@@ -76,7 +76,10 @@ def credential_vendor_hint(value: object) -> str:
         return ""
     # Google API keys always start with case-sensitive ``AIza`` and are 39 chars
     # in production (require >= 20 chars to avoid accidental matches).
+    # Google OAuth access tokens always start with ``ya29.``.
     if token.startswith("AIza") and len(token) >= 20:
+        return "google"
+    if token.startswith("ya29.") and len(token) >= 20:
         return "google"
     lowered = token.lower()
     for prefix, vendor, min_len in _VENDOR_PREFIXES:
@@ -85,12 +88,62 @@ def credential_vendor_hint(value: object) -> str:
     return ""
 
 
+def has_duplicate_auth_headers(header_items: object) -> str | None:
+    """Return the lowercased header name if an auth header appears more than once.
+
+    Accepts an ``HTTPMessage`` (supporting ``.items()`` with repeated keys) or any
+    iterable of ``(name, value)`` pairs. Rejects duplicate credential headers
+    case-insensitively so conflicting credentials cannot bypass dict-based
+    validation.
+
+    When ``TOKENPAK_PROXY_AUTH_TOKEN`` is configured and one or more
+    ``Authorization`` lines carry the local proxy auth token (with at most one
+    non-proxy ``Authorization`` line), the proxy strips *all* ``Authorization``
+    lines before upstream forwarding (I5), so those pairs are allowed to reach
+    the proxy-auth stripper cleanly.
+    """
+    from tokenpak.proxy.proxy_auth import _is_proxy_credential
+
+    if hasattr(header_items, "items"):
+        pairs = list(header_items.items())
+    else:
+        pairs = list(header_items)
+    seen: set[str] = set()
+    auth_values: list[str] = []
+    for key, raw_value in pairs:
+        lower = str(key).lower()
+        if lower == "authorization":
+            auth_values.append(str(raw_value or ""))
+            continue
+        if lower in (
+            "api-key",
+            "anthropic-api-key",
+            "openai-api-key",
+            "x-api-key",
+            "x-goog-api-key",
+        ):
+            if lower in seen:
+                return lower
+            seen.add(lower)
+    if len(auth_values) > 1:
+        has_proxy_line = any(_is_proxy_credential(v) for v in auth_values)
+        non_proxy_count = sum(1 for v in auth_values if not _is_proxy_credential(v))
+        if not (has_proxy_line and non_proxy_count <= 1):
+            return "authorization"
+    return None
+
+
 def credential_vendor_mismatch(
     headers: Mapping[str, str],
     target_provider: str,
+    *,
+    target_url: str = "",
 ) -> str | None:
     """Return an error description when a known vendor key targets the wrong provider.
 
+    Checks both authentication headers (``Authorization``, ``x-api-key``,
+    ``x-goog-api-key``, ``api-key``, ``anthropic-api-key``, ``openai-api-key``)
+    and credential-bearing URL query parameters when *target_url* is supplied.
     Returns ``None`` when credentials match *target_provider*, when the key
     format is ambiguous/opaque, or when *target_provider* is a custom/unknown
     route. Never includes credential text in the returned message.
@@ -109,9 +162,17 @@ def credential_vendor_mismatch(
     }
     permitted = allowed_vendors[target]
 
-    for key, raw_value in headers.items():
+    items = headers.items()
+    for key, raw_value in items:
         header = str(key).lower()
-        if header not in ("authorization", "x-api-key", "x-goog-api-key"):
+        if header not in (
+            "api-key",
+            "anthropic-api-key",
+            "authorization",
+            "openai-api-key",
+            "x-api-key",
+            "x-goog-api-key",
+        ):
             continue
         vendor = credential_vendor_hint(raw_value)
         if not vendor:
@@ -121,6 +182,22 @@ def credential_vendor_mismatch(
                 f"Credential vendor mismatch: {vendor} credential in {header!r} "
                 f"cannot be forwarded to provider {target!r}"
             )
+
+    if target_url and "?" in target_url:
+        query = urlsplit(target_url).query
+        for part in re.split(r"[&;]", query):
+            if not part or "=" not in part:
+                continue
+            qkey = _name(part)
+            if qkey not in CREDENTIAL_QUERY_KEYS:
+                continue
+            qsecret = unquote_plus(part.partition("=")[2]).strip()
+            vendor = credential_vendor_hint(qsecret)
+            if vendor and vendor not in permitted:
+                return (
+                    f"Credential vendor mismatch: {vendor} credential in query parameter "
+                    f"{qkey!r} cannot be forwarded to provider {target!r}"
+                )
     return None
 
 
@@ -273,7 +350,9 @@ def _name(parameter: str) -> str:
 
 
 def _google_keys(query: str) -> list[str]:
-    return [unquote_plus(p.partition("=")[2]) for p in query.split("&") if _name(p) == "key"]
+    return [
+        unquote_plus(p.partition("=")[2]) for p in re.split(r"[&;]", query) if _name(p) == "key"
+    ]
 
 
 def has_google_key(url: str) -> bool:
@@ -296,7 +375,21 @@ def take_google_key(url: str) -> tuple[str, str]:
     key = next(filter(str.strip, _google_keys(parts.query)), "")
     if not (key := usable_key(key)):
         return url, ""
-    query = "&".join(p for p in parts.query.split("&") if _name(p) != "key")
+    tokens = re.split(r"([&;])", parts.query)
+    out: list[str] = []
+    skipped_between = False
+    for idx in range(0, len(tokens), 2):
+        param = tokens[idx]
+        if not param or _name(param) == "key":
+            if out:
+                skipped_between = True
+            continue
+        if out:
+            sep = "&" if skipped_between else tokens[idx - 1]
+            out.append(sep)
+        out.append(param)
+        skipped_between = False
+    query = "".join(out)
     return urlunsplit(parts._replace(query=query)), key
 
 
@@ -321,8 +414,12 @@ def without_credentials(url: str) -> str:
         parts = urlsplit(url)
     except ValueError:
         return url.split("?", 1)[0].rsplit("@", 1)[-1]
-    query = "&".join(
-        p.partition("=")[0] + "=REDACTED" if _name(p) in CREDENTIAL_QUERY_KEYS else p
-        for p in parts.query.split("&")
-    )
+    tokens = re.split(r"([&;])", parts.query)
+    redacted = [
+        tok
+        if tok in ("&", ";")
+        else (tok.partition("=")[0] + "=REDACTED" if _name(tok) in CREDENTIAL_QUERY_KEYS else tok)
+        for tok in tokens
+    ]
+    query = "".join(redacted)
     return urlunsplit(parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1], query=query))

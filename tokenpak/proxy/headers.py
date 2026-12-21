@@ -83,7 +83,7 @@ _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
     )
 )
 
-# Broader blocklist for the ``sanitize`` strategy (non-Anthropic providers).
+# Broader blocklist for the ``sanitize`` and ``forward_all`` strategies.
 BLOCKED_FORWARD_HEADERS: frozenset[str] = frozenset(
     (
         "host",
@@ -94,11 +94,55 @@ BLOCKED_FORWARD_HEADERS: frozenset[str] = frozenset(
         "keep-alive",
         "proxy-authenticate",
         "proxy-authorization",
+        "proxy-connection",
         "te",
+        "trailer",
         "trailers",
         "upgrade",
     )
 )
+
+_FORWARD_ALL_BLOCKED: frozenset[str] = BLOCKED_FORWARD_HEADERS | frozenset(("cookie",))
+
+
+def _connection_nominated_headers(raw_headers: Mapping[str, str]) -> frozenset[str]:
+    """Return lowercased header names nominated by inbound ``Connection`` headers."""
+    values: list[str] = []
+    if hasattr(raw_headers, "get_all"):
+        values.extend(str(v) for v in (raw_headers.get_all("connection") or ()))
+    else:
+        for k, v in raw_headers.items():
+            if str(k).lower() == "connection":
+                values.append(str(v))
+    nominated: set[str] = set()
+    for val in values:
+        for token in val.split(","):
+            name = token.strip().lower()
+            if name:
+                nominated.add(name)
+    return frozenset(nominated)
+
+
+def _merge_repeated_header_items(raw_headers: Mapping[str, str]) -> list[tuple[str, str]]:
+    """Preserve repeated ``anthropic-beta`` values in original order without dropping flags."""
+    if not hasattr(raw_headers, "items"):
+        return list(raw_headers)
+    items = list(raw_headers.items())
+    betas: list[str] = []
+    other: list[tuple[str, str]] = []
+    beta_key_name = "anthropic-beta"
+    for k, v in items:
+        if str(k).lower() == "anthropic-beta":
+            if not betas:
+                beta_key_name = str(k)
+            val = str(v).strip()
+            if val:
+                betas.append(val)
+        else:
+            other.append((str(k), str(v)))
+    if betas:
+        other.append((beta_key_name, ",".join(betas)))
+    return other
 
 
 # ---------------------------------------------------------------------------
@@ -146,11 +190,13 @@ def filter_anthropic_headers(
     """
     from tokenpak.proxy.url_credentials import is_anthropic_oauth_headers
 
+    nominated = _connection_nominated_headers(raw_headers)
+    blocked = _FORWARD_ALL_BLOCKED | nominated
+    merged_items = _merge_repeated_header_items(raw_headers)
+
     if (route == ROUTE_CLAUDE_CODE and client_has_auth) or is_anthropic_oauth_headers(raw_headers):
         return {
-            k: v
-            for k, v in raw_headers.items()
-            if k.lower() not in _HOP_BY_HOP_HEADERS and not _is_internal_header(k)
+            k: v for k, v in merged_items if k.lower() not in blocked and not _is_internal_header(k)
         }
 
     effective_allowlist = (
@@ -160,9 +206,9 @@ def filter_anthropic_headers(
     )
     forwarded: Dict[str, str] = {}
     dropped: list[str] = []
-    for key, value in raw_headers.items():
+    for key, value in merged_items:
         lower = key.lower()
-        if _is_internal_header(key) or lower in _HOP_BY_HOP_HEADERS:
+        if _is_internal_header(key) or lower in blocked:
             continue
         if lower in effective_allowlist or _matches_prefix(
             lower, ANTHROPIC_ALLOWED_HEADER_PREFIXES
@@ -201,21 +247,24 @@ def forward_headers(
         (``x-tokenpak-*`` / ``x-tpk-*``) are never included, whichever
         strategy applies.
     """
+    nominated = _connection_nominated_headers(raw_headers)
+    blocked = _FORWARD_ALL_BLOCKED | nominated
+    merged_items = _merge_repeated_header_items(raw_headers)
+
     if route == ROUTE_CLAUDE_CODE and client_has_auth:
         # Client-auth pass-through: forward ALL headers (like a pure relay),
-        # except hop-by-hop and TokenPak-internal headers.
+        # except hop-by-hop, proxy-auth, cookie, Connection-nominated, and
+        # TokenPak-internal headers.
         return {
-            k: v
-            for k, v in raw_headers.items()
-            if k.lower() not in _HOP_BY_HOP_HEADERS and not _is_internal_header(k)
+            k: v for k, v in merged_items if k.lower() not in blocked and not _is_internal_header(k)
         }
 
     if route == ROUTE_CLAUDE_CODE:
         forwarded: Dict[str, str] = {}
         dropped: list[str] = []
-        for k, v in raw_headers.items():
+        for k, v in merged_items:
             kl = k.lower()
-            if _is_internal_header(k) or kl in _HOP_BY_HOP_HEADERS:
+            if _is_internal_header(k) or kl in blocked:
                 continue
             if kl in CLAUDE_CODE_HEADER_ALLOWLIST or _matches_prefix(
                 kl, ANTHROPIC_ALLOWED_HEADER_PREFIXES
@@ -231,18 +280,16 @@ def forward_headers(
         return forwarded
 
     if route == ROUTE_OPENCLAW:
-        return {
-            k.lower(): v for k, v in raw_headers.items() if k.lower() in OPENCLAW_HEADER_ALLOWLIST
-        }
+        return {k.lower(): v for k, v in merged_items if k.lower() in OPENCLAW_HEADER_ALLOWLIST}
 
     # Default (SDK + unknown): sanitize — strip known-bad headers
     return sanitize_headers(raw_headers)
 
 
 def sanitize_headers(raw_headers: Dict[str, str]) -> Dict[str, str]:
-    """Strip hop-by-hop, dangerous, and TokenPak-internal headers (fallback strategy)."""
+    """Strip hop-by-hop, dangerous, Connection-nominated, and TokenPak-internal headers."""
+    blocked = BLOCKED_FORWARD_HEADERS | _connection_nominated_headers(raw_headers)
+    merged_items = _merge_repeated_header_items(raw_headers)
     return {
-        k: v
-        for k, v in raw_headers.items()
-        if k.lower() not in BLOCKED_FORWARD_HEADERS and not _is_internal_header(k)
+        k: v for k, v in merged_items if k.lower() not in blocked and not _is_internal_header(k)
     }
