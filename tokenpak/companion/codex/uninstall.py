@@ -20,6 +20,7 @@ from typing import Callable as _Callable
 from typing import cast as _cast
 
 from . import _files
+from . import agents_md as _agents_md
 from . import hooks as _hooks
 from .hooks import TOKENPAK_HOOK_MARKER as TOKENPAK_HOOK_MARKER
 from .mcp_config import SERVER_NAME
@@ -81,41 +82,25 @@ def clean_hooks_json(path: Path | None = None) -> "tuple[bool, str]":
 
 
 def clean_agents_md(path: Path | None = None) -> "tuple[bool, str]":
-    """Remove the ``# TokenPak Companion`` section from AGENTS.md.
+    """Remove the lines that TokenPak wrote from AGENTS.md. All others stay as they are.
 
-    Uses the same section-boundary logic as :func:`agents_md._merge_agents`:
-    everything from the marker heading up to the next top-level ``# `` heading.
+    A section that the user changed stays too: nobody can tell whose lines it has.
     """
     path = path or (_selected_codex_home() / "AGENTS.md")
     if not path.exists():
         return False, "AGENTS.md absent"
 
-    marker = "# TokenPak Companion"
-    existing = _files.read_text(path)
-    if marker not in existing:
+    existing = _agents_md._read(path)
+    remaining = _agents_md._without_section(existing)
+    if remaining == existing:
+        if _agents_md._has_section(_agents_md._split(existing)[1]):
+            return False, f"kept the TokenPak section of {path}: it has changes that are not ours"
         return False, "no TokenPak section to remove"
-
-    lines = existing.split("\n")
-    kept: list[str] = []
-    in_section = False
-    for line in lines:
-        if line.strip() == marker:
-            in_section = True
-            continue
-        if in_section:
-            if line.startswith("# ") and line.strip() != marker:
-                in_section = False
-                kept.append(line)
-            # skip lines inside the section
-            continue
-        kept.append(line)
-
-    remaining = "\n".join(kept).strip()
-    if not remaining:
+    if not remaining.removeprefix("\ufeff").strip() and not path.is_symlink():
         path.unlink()
         return True, f"deleted {path} (only tokenpak section inside)"
 
-    _files.write_text(path, remaining + "\n")
+    _agents_md._write(path, remaining)
     return True, f"removed tokenpak section from {path}"
 
 
