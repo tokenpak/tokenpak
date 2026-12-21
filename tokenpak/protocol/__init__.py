@@ -131,6 +131,16 @@ from tokenpak.protocol.control_plane_contract import (
     TokenPakGuardBlockPayload,
 )
 from tokenpak.protocol.fidelity_contract import FidelityPolicy
+from tokenpak.protocol.handoff_v2 import (
+    HANDOFF_V2_PROFILE,
+    ArtifactBinding,
+    HandoffManifestV2,
+    HandoffVerificationError,
+    SignedHandoffEnvelopeV2,
+    build_handoff_manifest_v2,
+    sign_handoff_v2,
+    verify_handoff_v2,
+)
 from tokenpak.protocol.optimization_contract import OptimizationContract
 from tokenpak.protocol.pak import (
     Pak,
@@ -151,6 +161,14 @@ from tokenpak.protocol.pak import (
     default_retention_for,
 )
 from tokenpak.protocol.route_contract import OptimizationRouteClass
+from tokenpak.protocol.signer import (
+    LocalSigner,
+    ReceiverTrustStore,
+    generate_local_signer,
+    load_local_signer,
+    load_or_create_local_signer,
+    verify_ed25519_signature,
+)
 from tokenpak.protocol.telemetry_contract import SavingsSource, TelemetryPolicy
 from tokenpak.protocol.trace_contract import (
     CacheTrace,
@@ -293,4 +311,19 @@ __all__ = [
     "ContextPackage",
     "parse_context_level",
     "context_level_label",
+    # Signed local handoff v2 & local Ed25519 trust:
+    "HANDOFF_V2_PROFILE",
+    "ArtifactBinding",
+    "HandoffManifestV2",
+    "HandoffVerificationError",
+    "SignedHandoffEnvelopeV2",
+    "build_handoff_manifest_v2",
+    "sign_handoff_v2",
+    "verify_handoff_v2",
+    "LocalSigner",
+    "ReceiverTrustStore",
+    "generate_local_signer",
+    "load_local_signer",
+    "load_or_create_local_signer",
+    "verify_ed25519_signature",
 ]

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from .bridge import ArtifactPayload, ClaimedHandoff, ContextBridge
 from .codec import (
     DEFAULT_CODEBOOK_PATH,
     DEFAULT_DECISION_SCHEMA_PATH,
@@ -33,9 +34,12 @@ from .store import ChunkManifestEntry, ContextStore, build_cache_stable_prompt
 
 __all__ = [
     "ArmDecision",
+    "ArtifactPayload",
     "CalibratedRouter",
     "ChunkManifestEntry",
+    "ClaimedHandoff",
     "Codebook",
+    "ContextBridge",
     "ContextStore",
     "DEFAULT_CODEBOOK_PATH",
     "DEFAULT_DECISION_SCHEMA_PATH",

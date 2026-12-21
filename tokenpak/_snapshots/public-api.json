@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-21T21:43:28Z",
+  "generated_at": "2026-12-21T22:37:26Z",
   "package_version": "1.37.0",
   "symbols": [
     {
@@ -5001,6 +5001,10 @@
     },
     {
       "module": "tokenpak.context",
+      "name": "ArtifactPayload"
+    },
+    {
+      "module": "tokenpak.context",
       "name": "CalibratedRouter"
     },
     {
@@ -5009,7 +5013,15 @@
     },
     {
       "module": "tokenpak.context",
+      "name": "ClaimedHandoff"
+    },
+    {
+      "module": "tokenpak.context",
       "name": "Codebook"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "ContextBridge"
     },
     {
       "module": "tokenpak.context",
@@ -5102,6 +5114,18 @@
     {
       "module": "tokenpak.context",
       "name": "token_efficiency_gain"
+    },
+    {
+      "module": "tokenpak.context.bridge",
+      "name": "ArtifactPayload"
+    },
+    {
+      "module": "tokenpak.context.bridge",
+      "name": "ClaimedHandoff"
+    },
+    {
+      "module": "tokenpak.context.bridge",
+      "name": "ContextBridge"
     },
     {
       "module": "tokenpak.context.codec",
@@ -9133,6 +9157,10 @@
     },
     {
       "module": "tokenpak.protocol",
+      "name": "ArtifactBinding"
+    },
+    {
+      "module": "tokenpak.protocol",
       "name": "CONTROL_PLANE_CAPABILITIES"
     },
     {
@@ -9225,11 +9253,27 @@
     },
     {
       "module": "tokenpak.protocol",
+      "name": "HANDOFF_V2_PROFILE"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "HandoffManifestV2"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "HandoffVerificationError"
+    },
+    {
+      "module": "tokenpak.protocol",
       "name": "INFO_TOKENPAK_GUARD_ESTIMATE"
     },
     {
       "module": "tokenpak.protocol",
       "name": "LEGACY_TIP_VERSION_HEADER"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "LocalSigner"
     },
     {
       "module": "tokenpak.protocol",
@@ -9333,6 +9377,10 @@
     },
     {
       "module": "tokenpak.protocol",
+      "name": "ReceiverTrustStore"
+    },
+    {
+      "module": "tokenpak.protocol",
       "name": "Recommendation"
     },
     {
@@ -9350,6 +9398,10 @@
     {
       "module": "tokenpak.protocol",
       "name": "SessionReroutePayload"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "SignedHandoffEnvelopeV2"
     },
     {
       "module": "tokenpak.protocol",
@@ -9601,6 +9653,10 @@
     },
     {
       "module": "tokenpak.protocol",
+      "name": "build_handoff_manifest_v2"
+    },
+    {
+      "module": "tokenpak.protocol",
       "name": "context_level_label"
     },
     {
@@ -9609,7 +9665,31 @@
     },
     {
       "module": "tokenpak.protocol",
+      "name": "generate_local_signer"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "load_local_signer"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "load_or_create_local_signer"
+    },
+    {
+      "module": "tokenpak.protocol",
       "name": "parse_context_level"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "sign_handoff_v2"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "verify_ed25519_signature"
+    },
+    {
+      "module": "tokenpak.protocol",
+      "name": "verify_handoff_v2"
     },
     {
       "module": "tokenpak.protocol.cache_contract",
@@ -10020,6 +10100,38 @@
       "name": "verify_handoff"
     },
     {
+      "module": "tokenpak.protocol.handoff_v2",
+      "name": "ArtifactBinding"
+    },
+    {
+      "module": "tokenpak.protocol.handoff_v2",
+      "name": "HANDOFF_V2_PROFILE"
+    },
+    {
+      "module": "tokenpak.protocol.handoff_v2",
+      "name": "HandoffManifestV2"
+    },
+    {
+      "module": "tokenpak.protocol.handoff_v2",
+      "name": "HandoffVerificationError"
+    },
+    {
+      "module": "tokenpak.protocol.handoff_v2",
+      "name": "SignedHandoffEnvelopeV2"
+    },
+    {
+      "module": "tokenpak.protocol.handoff_v2",
+      "name": "build_handoff_manifest_v2"
+    },
+    {
+      "module": "tokenpak.protocol.handoff_v2",
+      "name": "sign_handoff_v2"
+    },
+    {
+      "module": "tokenpak.protocol.handoff_v2",
+      "name": "verify_handoff_v2"
+    },
+    {
       "module": "tokenpak.protocol.manifest_trust",
       "name": "authenticated_manifest"
     },
@@ -10102,6 +10214,30 @@
     {
       "module": "tokenpak.protocol.route_contract",
       "name": "OptimizationRouteClass"
+    },
+    {
+      "module": "tokenpak.protocol.signer",
+      "name": "LocalSigner"
+    },
+    {
+      "module": "tokenpak.protocol.signer",
+      "name": "ReceiverTrustStore"
+    },
+    {
+      "module": "tokenpak.protocol.signer",
+      "name": "generate_local_signer"
+    },
+    {
+      "module": "tokenpak.protocol.signer",
+      "name": "load_local_signer"
+    },
+    {
+      "module": "tokenpak.protocol.signer",
+      "name": "load_or_create_local_signer"
+    },
+    {
+      "module": "tokenpak.protocol.signer",
+      "name": "verify_ed25519_signature"
     },
     {
       "module": "tokenpak.protocol.telemetry_contract",
@@ -20845,6 +20981,10 @@
     },
     {
       "module": "tokenpak.tip",
+      "name": "ArtifactBinding"
+    },
+    {
+      "module": "tokenpak.tip",
       "name": "CONTROL_PLANE_CAPABILITIES"
     },
     {
@@ -20937,11 +21077,27 @@
     },
     {
       "module": "tokenpak.tip",
+      "name": "HANDOFF_V2_PROFILE"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "HandoffManifestV2"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "HandoffVerificationError"
+    },
+    {
+      "module": "tokenpak.tip",
       "name": "INFO_TOKENPAK_GUARD_ESTIMATE"
     },
     {
       "module": "tokenpak.tip",
       "name": "LEGACY_TIP_VERSION_HEADER"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "LocalSigner"
     },
     {
       "module": "tokenpak.tip",
@@ -21045,6 +21201,10 @@
     },
     {
       "module": "tokenpak.tip",
+      "name": "ReceiverTrustStore"
+    },
+    {
+      "module": "tokenpak.tip",
       "name": "Recommendation"
     },
     {
@@ -21062,6 +21222,10 @@
     {
       "module": "tokenpak.tip",
       "name": "SessionReroutePayload"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "SignedHandoffEnvelopeV2"
     },
     {
       "module": "tokenpak.tip",
@@ -21313,6 +21477,10 @@
     },
     {
       "module": "tokenpak.tip",
+      "name": "build_handoff_manifest_v2"
+    },
+    {
+      "module": "tokenpak.tip",
       "name": "context_level_label"
     },
     {
@@ -21321,7 +21489,31 @@
     },
     {
       "module": "tokenpak.tip",
+      "name": "generate_local_signer"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "load_local_signer"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "load_or_create_local_signer"
+    },
+    {
+      "module": "tokenpak.tip",
       "name": "parse_context_level"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "sign_handoff_v2"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "verify_ed25519_signature"
+    },
+    {
+      "module": "tokenpak.tip",
+      "name": "verify_handoff_v2"
     },
     {
       "module": "tokenpak.tip.cache_contract",

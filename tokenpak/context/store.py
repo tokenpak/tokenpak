@@ -68,12 +68,59 @@ class _Grant:
     created_at: float
     expires_at: float
     revoked_at: Optional[float] = None
+    grant_id: str = ""
+    parent_grant_id: str = ""
+    claim_only: bool = False
+    scope_binding: str = ""
 
     def active(self, now: float) -> bool:
         return self.revoked_at is None and now < self.expires_at
 
     def allows(self, recipient: str, now: float) -> bool:
-        return self.active(now) and (recipient in self.recipients or "*" in self.recipients)
+        return (
+            not self.claim_only
+            and self.active(now)
+            and (recipient in self.recipients or "*" in self.recipients)
+        )
+
+
+def _grant_active(grant: _Grant, all_grants: Sequence[_Grant], now: float) -> bool:
+    """True when *grant* is active — and for a claimed child grant, its parent is too."""
+    if not grant.active(now):
+        return False
+    if not grant.parent_grant_id:
+        return True
+    return any(
+        parent.grant_id == grant.parent_grant_id
+        and not parent.parent_grant_id
+        and parent.writer == grant.writer
+        and parent.active(now)
+        for parent in all_grants
+    )
+
+
+def _grant_allows(
+    grant: _Grant,
+    all_grants: Sequence[_Grant],
+    recipient: str,
+    now: float,
+    *,
+    require_claim: bool = False,
+) -> bool:
+    if grant.claim_only:
+        return False
+    if require_claim and not grant.parent_grant_id:
+        return False
+    return _grant_active(grant, all_grants, now) and (
+        recipient in grant.recipients or "*" in grant.recipients
+    )
+
+
+_CORE_GRANT_KEYS = frozenset(
+    {"writer", "recipients", "kind", "summary", "created_at", "expires_at", "revoked_at"}
+)
+_OPTIONAL_GRANT_KEYS = frozenset({"grant_id", "parent_grant_id", "claim_only", "scope_binding"})
+_PRIMARY_META_KEY = "__primary_meta__"
 
 
 #: When nobody needs the bytes any more. An older version revokes the one grant of a row and
@@ -90,7 +137,8 @@ def _load_grants(row: Sequence[Any]) -> List[_Grant]:
     """The grants in one row of ``ctx_objects``.
 
     The columns hold the grant that lasts longest. ``recipients_json`` is the list of its
-    recipients, as in older versions, then one object for the grant of each other writer.
+    recipients, as in older versions, optional primary grant metadata when scoped, then one
+    object for the grant of each other writer/manifest.
     An older version refuses the recipients in the objects, and its ``put`` stops at them.
     """
     try:
@@ -100,18 +148,81 @@ def _load_grants(row: Sequence[Any]) -> List[_Grant]:
     if not isinstance(entries, list):
         return []
     names = [entry for entry in entries if isinstance(entry, str)]
-    found: List[Dict[str, Any]] = [dict(zip(_Grant.__annotations__, (row[0], names, *row[2:])))]
-    if found[0]["expires_at"] == float("inf"):  # Older versions permitted this.
-        found[0]["expires_at"] = _check.MAX_TIME
-    found += [entry for entry in entries if isinstance(entry, dict)]
-    return [_Grant(**entry) for entry in found if _is_grant(entry)]
+    primary_grant_id = ""
+    primary_parent_grant_id = ""
+    primary_claim_only = False
+    primary_scope_binding = ""
+    other_entries: List[Dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if set(entry.keys()) == {_PRIMARY_META_KEY} and isinstance(entry[_PRIMARY_META_KEY], dict):
+            meta = entry[_PRIMARY_META_KEY]
+            gid = meta.get("grant_id", "")
+            pgid = meta.get("parent_grant_id", "")
+            co = meta.get("claim_only", False)
+            sb = meta.get("scope_binding", "")
+            if (
+                isinstance(gid, str)
+                and isinstance(pgid, str)
+                and isinstance(co, bool)
+                and isinstance(sb, str)
+            ):
+                primary_grant_id = gid
+                primary_parent_grant_id = pgid
+                primary_claim_only = co
+                primary_scope_binding = sb
+            continue
+        other_entries.append(entry)
+    primary = {
+        "writer": row[0],
+        "recipients": names,
+        "kind": row[2],
+        "summary": row[3],
+        "created_at": row[4],
+        "expires_at": _check.MAX_TIME if row[5] == float("inf") else row[5],
+        "revoked_at": row[6],
+        "grant_id": primary_grant_id,
+        "parent_grant_id": primary_parent_grant_id,
+        "claim_only": primary_claim_only,
+        "scope_binding": primary_scope_binding,
+    }
+    found: List[Dict[str, Any]] = [primary, *other_entries]
+    loaded: List[_Grant] = []
+    for entry in found:
+        if not _is_grant(entry):
+            continue
+        loaded.append(
+            _Grant(
+                writer=entry["writer"],
+                recipients=entry["recipients"],
+                kind=entry["kind"],
+                summary=entry["summary"],
+                created_at=entry["created_at"],
+                expires_at=entry["expires_at"],
+                revoked_at=entry["revoked_at"],
+                grant_id=entry.get("grant_id", ""),
+                parent_grant_id=entry.get("parent_grant_id", ""),
+                claim_only=bool(entry.get("claim_only", False)),
+                scope_binding=entry.get("scope_binding", ""),
+            )
+        )
+    return loaded
 
 
 def _is_grant(entry: Dict[str, Any]) -> bool:
+    keys = set(entry.keys())
+    if not _CORE_GRANT_KEYS.issubset(keys) or not keys.issubset(
+        _CORE_GRANT_KEYS | _OPTIONAL_GRANT_KEYS
+    ):
+        return False
     names = entry.get("recipients")
     return (
-        entry.keys() == _Grant.__annotations__.keys()
-        and all(isinstance(entry[key], str) for key in ("writer", "kind", "summary"))
+        all(isinstance(entry[key], str) for key in ("writer", "kind", "summary"))
+        and isinstance(entry.get("grant_id", ""), str)
+        and isinstance(entry.get("parent_grant_id", ""), str)
+        and isinstance(entry.get("claim_only", False), bool)
+        and isinstance(entry.get("scope_binding", ""), str)
         and isinstance(names, list)
         and all(isinstance(name, str) for name in names)
         and _check.finite(entry["created_at"]) is not None
@@ -120,17 +231,50 @@ def _is_grant(entry: Dict[str, Any]) -> bool:
     )
 
 
+def _serialize_other_grant(grant: _Grant) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "writer": grant.writer,
+        "recipients": grant.recipients,
+        "kind": grant.kind,
+        "summary": grant.summary,
+        "created_at": grant.created_at,
+        "expires_at": grant.expires_at,
+        "revoked_at": grant.revoked_at,
+    }
+    if grant.grant_id:
+        out["grant_id"] = grant.grant_id
+    if grant.parent_grant_id:
+        out["parent_grant_id"] = grant.parent_grant_id
+    if grant.claim_only:
+        out["claim_only"] = True
+    if grant.scope_binding:
+        out["scope_binding"] = grant.scope_binding
+    return out
+
+
 def _save_grants(conn: sqlite3.Connection, digest: str, grants: List[_Grant]) -> None:
     # The end of the first one tells when the bytes can go, see ``_END``.
     first, *others = sorted(
         grants, key=lambda g: (g.revoked_at is None, g.expires_at), reverse=True
     )
+    payload: List[Any] = [*first.recipients]
+    if first.grant_id or first.parent_grant_id or first.claim_only or first.scope_binding:
+        meta: Dict[str, Any] = {
+            "grant_id": first.grant_id,
+            "parent_grant_id": first.parent_grant_id,
+        }
+        if first.claim_only:
+            meta["claim_only"] = True
+        if first.scope_binding:
+            meta["scope_binding"] = first.scope_binding
+        payload.append({_PRIMARY_META_KEY: meta})
+    payload.extend(_serialize_other_grant(grant) for grant in others)
     conn.execute(
         "UPDATE ctx_objects SET writer=?, recipients_json=?, kind=?, summary=?, created_at=?, "
         "expires_at=?, revoked_at=? WHERE sha256=?",
         (
             first.writer,
-            json.dumps([*first.recipients, *(vars(grant) for grant in others)]),
+            json.dumps(payload),
             first.kind,
             first.summary,
             first.created_at,
@@ -254,6 +398,34 @@ class ContextStore:
                     prev_sha256 TEXT NOT NULL,
                     entry_sha256 TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS ctx_manifests (
+                    manifest_id TEXT PRIMARY KEY,
+                    writer TEXT NOT NULL,
+                    scope_binding TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    revoked_at REAL
+                );
+                CREATE TABLE IF NOT EXISTS ctx_scoped_grants (
+                    grant_id TEXT NOT NULL,
+                    parent_grant_id TEXT NOT NULL,
+                    digest TEXT NOT NULL,
+                    writer TEXT NOT NULL,
+                    recipients_json TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    revoked_at REAL,
+                    claim_only INTEGER NOT NULL DEFAULT 1,
+                    scope_binding TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (grant_id, parent_grant_id, digest)
+                );
+                CREATE TABLE IF NOT EXISTS ctx_scoped_blobs (
+                    sha256 TEXT PRIMARY KEY,
+                    body BLOB NOT NULL,
+                    bytes_len INTEGER NOT NULL
+                );
                 """
             )
             # A store of an older version can be locked or write-protected. It works without.
@@ -261,6 +433,14 @@ class ContextStore:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS ctx_objects_stored "
                     f"ON ctx_objects ({_END}) WHERE LENGTH(body) > 0"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS ctx_scoped_grants_by_digest "
+                    "ON ctx_scoped_grants (digest)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS ctx_scoped_grants_by_parent "
+                    "ON ctx_scoped_grants (parent_grant_id)"
                 )
 
     def _audit(
@@ -300,7 +480,10 @@ class ContextStore:
         code: str,
         detail: str = "artifact unavailable or unauthorized",
     ) -> HandoffCodecError:
-        """Commit the audit entry of a refusal. Returns the error to raise."""
+        """Roll back any uncommitted mutations, then commit the refusal audit entry."""
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        conn.execute("BEGIN IMMEDIATE")
         repeated = conn.execute(
             "SELECT 1 FROM (SELECT * FROM ctx_audit ORDER BY seq DESC LIMIT ?) "
             "WHERE action=? AND actor=? AND sha256=? AND outcome=? AND ABS(at - ?) < ?",
@@ -310,6 +493,83 @@ class ContextStore:
             self._audit(conn, action, actor, digest, code, now)
         conn.execute("COMMIT")
         return HandoffCodecError(code, detail)
+
+    def _has_active_scoped_grant(self, conn: sqlite3.Connection, digest: str, now: float) -> bool:
+        """True when *digest* has any active (non-revoked, unexpired) scoped grant."""
+        rows = conn.execute(
+            "SELECT g.grant_id, g.parent_grant_id, g.writer, g.expires_at, g.revoked_at, "
+            "m.revoked_at "
+            "FROM ctx_scoped_grants g "
+            "LEFT JOIN ctx_manifests m "
+            "  ON m.manifest_id = CASE WHEN g.parent_grant_id = '' THEN g.grant_id ELSE g.parent_grant_id END "
+            "WHERE g.digest = ?",
+            (digest,),
+        ).fetchall()
+        active_parents: set[tuple[str, str]] = set()
+        for gid, pgid, writer, exp, rev, m_rev in rows:
+            if not pgid and rev is None and m_rev is None and now < exp:
+                active_parents.add((gid, writer))
+        if active_parents:
+            return True
+        return False
+
+    def _scoped_grant_allows(
+        self,
+        conn: sqlite3.Connection,
+        digest: str,
+        recipient: str,
+        now: float,
+        *,
+        require_claim: bool = False,
+    ) -> Optional[tuple[str, str]]:
+        """Return ``(kind, summary)`` if an active non-claim-only scoped grant permits *recipient*."""
+        rows = conn.execute(
+            "SELECT g.grant_id, g.parent_grant_id, g.writer, g.recipients_json, g.kind, "
+            "g.summary, g.expires_at, g.revoked_at, g.claim_only, m.revoked_at "
+            "FROM ctx_scoped_grants g "
+            "LEFT JOIN ctx_manifests m "
+            "  ON m.manifest_id = CASE WHEN g.parent_grant_id = '' THEN g.grant_id ELSE g.parent_grant_id END "
+            "WHERE g.digest = ?",
+            (digest,),
+        ).fetchall()
+        active_parents: set[tuple[str, str]] = set()
+        for gid, pgid, writer, _rec_j, _k, _s, exp, rev, _co, m_rev in rows:
+            if not pgid and rev is None and m_rev is None and now < exp:
+                active_parents.add((gid, writer))
+        for gid, pgid, writer, rec_json, kind, summary, exp, rev, claim_only, m_rev in rows:
+            if claim_only or rev is not None or m_rev is not None or now >= exp:
+                continue
+            if require_claim and not pgid:
+                continue
+            if pgid and (pgid, writer) not in active_parents:
+                continue
+            try:
+                recs = json.loads(rec_json)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(recs, list) and (recipient in recs or "*" in recs):
+                return kind, summary
+        return None
+
+    def _ensure_blob_row_for_scoped_put(
+        self,
+        conn: sqlite3.Connection,
+        digest: str,
+        raw: bytes,
+        expires_at: float,
+    ) -> None:
+        """Persist immutable *raw* bytes in ``ctx_scoped_blobs`` isolated from legacy ``ctx_objects``.
+
+        Keeping scoped blobs in their own table ensures older TokenPak versions
+        reading or purging ``ctx_objects`` can neither read scoped-only artifacts
+        nor erase shared bytes while scoped grants or claims remain active, and
+        avoids reserving any sentinel writer name in ``ctx_objects``.
+        """
+        _ = expires_at
+        conn.execute(
+            "INSERT OR REPLACE INTO ctx_scoped_blobs (sha256, body, bytes_len) VALUES (?, ?, ?)",
+            (digest, raw, len(raw)),
+        )
 
     def _purge(self, conn: sqlite3.Connection, now: float) -> None:
         """Remove the bytes of a few objects that nobody can read any more.
@@ -322,9 +582,36 @@ class ContextStore:
             found = conn.execute(
                 f"SELECT sha256 FROM ctx_objects WHERE {over} LIMIT ?", (now, _PURGED)
             ).fetchall()
+            purged_any = False
             for (digest,) in found:
                 self._remove(conn, f"sha256=? AND {over}", digest, now)
-            if found:
+                purged_any = True
+            scoped_found = conn.execute(
+                "SELECT b.sha256 FROM ctx_scoped_blobs b "
+                "WHERE NOT EXISTS ("
+                "  SELECT 1 FROM ctx_scoped_grants g "
+                "  LEFT JOIN ctx_manifests m "
+                "    ON m.manifest_id = CASE WHEN g.parent_grant_id = '' THEN g.grant_id ELSE g.parent_grant_id END "
+                "  WHERE g.digest = b.sha256 "
+                "    AND g.parent_grant_id = '' "
+                "    AND g.revoked_at IS NULL "
+                "    AND m.revoked_at IS NULL "
+                "    AND g.expires_at > ?"
+                ") LIMIT ?",
+                (now, _PURGED),
+            ).fetchall()
+            for (digest,) in scoped_found:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if not self._has_active_scoped_grant(conn, digest, now):
+                        conn.execute("DELETE FROM ctx_scoped_blobs WHERE sha256=?", (digest,))
+                        purged_any = True
+                    conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+            if purged_any:
                 self._write_back(conn)
 
     def _remove(self, conn: sqlite3.Connection, where: str, *values: object) -> None:
@@ -344,6 +631,212 @@ class ContextStore:
         with _without_waiting(conn):
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
+    def _grant_id_exists(self, conn: sqlite3.Connection, scoped_id: str) -> bool:
+        """True if *scoped_id* was ever used as a manifest/parent grant (active, expired, or revoked)."""
+        if conn.execute("SELECT 1 FROM ctx_manifests WHERE manifest_id=?", (scoped_id,)).fetchone():
+            return True
+        if conn.execute(
+            "SELECT 1 FROM ctx_scoped_grants WHERE grant_id=? AND parent_grant_id='' LIMIT 1",
+            (scoped_id,),
+        ).fetchone():
+            return True
+        return False
+
+    def _insert_scoped_one_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        raw: bytes,
+        *,
+        new: _Grant,
+        ts: float,
+    ) -> ChunkManifestEntry:
+        digest = hashlib.sha256(raw).hexdigest()
+        existing = conn.execute(
+            "SELECT 1 FROM ctx_scoped_grants WHERE grant_id=? AND parent_grant_id='' AND digest=?",
+            (new.grant_id, digest),
+        ).fetchone()
+        if existing is not None:
+            raise self._refusal(
+                conn,
+                "put",
+                new.writer,
+                digest,
+                ts,
+                "grant_conflict",
+                f"grant_id {new.grant_id!r} already exists (immutable manifest identity)",
+            )
+        self._ensure_blob_row_for_scoped_put(conn, digest, raw, new.expires_at)
+        conn.execute(
+            "INSERT INTO ctx_scoped_grants "
+            "(grant_id, parent_grant_id, digest, writer, recipients_json, kind, summary, "
+            "created_at, expires_at, revoked_at, claim_only, scope_binding) "
+            "VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+            (
+                new.grant_id,
+                digest,
+                new.writer,
+                json.dumps(new.recipients),
+                new.kind,
+                new.summary,
+                new.created_at,
+                new.expires_at,
+                1 if new.claim_only else 0,
+                new.scope_binding,
+            ),
+        )
+        self._audit(conn, "put", new.writer, digest, "ok", ts)
+        return ChunkManifestEntry(
+            sha256=digest,
+            kind=new.kind,
+            bytes_len=len(raw),
+            tokens_est=max(1, len(raw) // 4),
+            summary=new.summary,
+        )
+
+    def _insert_one_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        raw: bytes,
+        *,
+        new: _Grant,
+        ts: float,
+    ) -> ChunkManifestEntry:
+        if new.grant_id:
+            return self._insert_scoped_one_in_tx(conn, raw, new=new, ts=ts)
+        digest = hashlib.sha256(raw).hexdigest()
+        row = conn.execute(f"SELECT {_GRANT} FROM ctx_objects WHERE sha256=?", (digest,)).fetchone()
+        if row is None:
+            conn.execute(
+                f"INSERT INTO ctx_objects (sha256, body, bytes_len, {_GRANT}) "
+                "VALUES (?, ?, ?, '', '[]', '', '', 0, 0, NULL)",
+                (digest, raw, len(raw)),
+            )
+        else:  # Also brings back bytes that were removed or damaged.
+            conn.execute(
+                "UPDATE ctx_objects SET body=?, bytes_len=? "
+                "WHERE sha256=? AND (body IS NOT ? OR bytes_len IS NOT ?)",
+                (raw, len(raw), digest, raw, len(raw)),
+            )
+        grants = _load_grants(row) if row else []
+        for old in grants:
+            if (
+                old.writer == new.writer
+                and not old.grant_id
+                and not old.parent_grant_id
+                and old.active(ts)
+            ):
+                new.recipients = sorted({*old.recipients, *new.recipients})
+                new.expires_at = max(old.expires_at, new.expires_at)
+                new.created_at = old.created_at
+        others = [
+            grant
+            for grant in grants
+            if not (grant.writer == new.writer and not grant.grant_id and not grant.parent_grant_id)
+        ]
+        other_ended = [g for g in others if not _grant_active(g, others, _real(ts))]
+        valid = [grant for grant in others if _grant_active(grant, others, _real(ts))]
+        _save_grants(conn, digest, [new, *valid, *other_ended[:_ENDED]])
+        self._audit(conn, "put", new.writer, digest, "ok", ts)
+        return ChunkManifestEntry(
+            sha256=digest,
+            kind=new.kind,
+            bytes_len=len(raw),
+            tokens_est=max(1, len(raw) // 4),
+            summary=new.summary,
+        )
+
+    def put_batch_atomic(
+        self,
+        items: Sequence[tuple[bytes, str, str]],
+        *,
+        writer: str,
+        recipients: Sequence[str],
+        ttl_s: float = 86_400,
+        max_object_bytes: int = 262_144,
+        now: Optional[float] = None,
+        expires_at: Optional[float] = None,
+        grant_id: str,
+        claim_only: bool = True,
+        scope_binding: str = "",
+    ) -> List[ChunkManifestEntry]:
+        """Atomically register an immutable manifest identity and store its artifacts.
+
+        Supports zero-artifact manifests so manifest ownership and revocation
+        tombstones remain authoritative even when no blobs are attached.
+        Refuses with ``grant_conflict`` if *grant_id* was ever used previously
+        (including revoked or expired manifests). Re-checks live wall time
+        inside the transaction so a lock wait never commits an already-expired
+        publication.
+        """
+        scoped_id = _check.text(grant_id, "invalid_grant_id").strip()
+        validated_writer = _check.text(writer, "invalid_writer")
+        validated_recipients = _check.recipients(recipients)
+        max_bytes = _check.count(max_object_bytes, "invalid_limit")
+        ts = _check.moment(time.time() if now is None else now)
+        manifest_expiry = (
+            _check.moment(expires_at) if expires_at is not None else _check.expiry(ttl_s, ts)
+        )
+        prepared: List[tuple[bytes, _Grant]] = []
+        seen_digests: set[str] = set()
+        for data, kind, summary in items:
+            if not isinstance(data, (bytes, bytearray)):
+                raise HandoffCodecError("invalid_body", "data must be bytes")
+            raw = bytes(data)
+            if len(raw) > max_bytes:
+                raise HandoffCodecError("object_too_large", f"{len(raw)} > {max_object_bytes}")
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest in seen_digests:
+                continue
+            seen_digests.add(digest)
+            grant = _Grant(
+                writer=validated_writer,
+                recipients=list(validated_recipients),
+                kind=_check.text(kind, "invalid_text", blank=True),
+                summary=_check.text(summary, "invalid_text", blank=True).strip()[:200],
+                created_at=ts,
+                expires_at=manifest_expiry,
+                grant_id=scoped_id,
+                claim_only=bool(claim_only),
+                scope_binding=str(scope_binding or ""),
+            )
+            prepared.append((raw, grant))
+
+        entries: List[ChunkManifestEntry] = []
+        with self._connect(write_at=ts) as conn:
+            live_ts = time.time() if now is None else ts
+            if manifest_expiry <= live_ts:
+                raise self._refusal(
+                    conn,
+                    "put",
+                    validated_writer,
+                    scoped_id[:64],
+                    live_ts,
+                    "expired_handoff",
+                    f"manifest {scoped_id!r} expired before publication could commit",
+                )
+            if self._grant_id_exists(conn, scoped_id):
+                raise self._refusal(
+                    conn,
+                    "put",
+                    validated_writer,
+                    scoped_id[:64],
+                    live_ts,
+                    "grant_conflict",
+                    f"grant_id {scoped_id!r} already exists (immutable manifest identity)",
+                )
+            conn.execute(
+                "INSERT INTO ctx_manifests "
+                "(manifest_id, writer, scope_binding, created_at, expires_at, revoked_at) "
+                "VALUES (?, ?, ?, ?, ?, NULL)",
+                (scoped_id, validated_writer, str(scope_binding or ""), live_ts, manifest_expiry),
+            )
+            for raw, grant in prepared:
+                grant.created_at = live_ts
+                entries.append(self._insert_scoped_one_in_tx(conn, raw, new=grant, ts=live_ts))
+            if not prepared:
+                self._audit(conn, "put", validated_writer, scoped_id[:64], "ok", live_ts)
+        return entries
+
     def put(
         self,
         data: bytes,
@@ -355,11 +848,19 @@ class ContextStore:
         ttl_s: float = 86_400,
         max_object_bytes: int = 262_144,
         now: Optional[float] = None,
+        grant_id: str = "",
+        claim_only: bool = False,
+        scope_binding: str = "",
     ) -> ChunkManifestEntry:
         """Store immutable *data* and return its Tier-0 manifest entry.
 
-        If *writer* shared the same bytes before, its valid grant gets the new recipients
-        too, and the later expiry. The grants of other writers do not change.
+        When *grant_id* is omitted (legacy mode), a writer's active unscoped
+        grant gains the new recipients and later expiry without affecting other
+        writers or manifest-scoped grants. When *grant_id* is supplied, the
+        grant is strictly isolated in ``ctx_manifests`` / ``ctx_scoped_grants``
+        so duplicate artifact digests across distinct manifests never merge
+        recipients, TTL, or revocation state, and revoked/foreign ``grant_id``
+        values can never be reused.
         """
         if not isinstance(data, (bytes, bytearray)):
             raise HandoffCodecError("invalid_body", "data must be bytes")
@@ -367,6 +868,9 @@ class ContextStore:
         if len(raw) > _check.count(max_object_bytes, "invalid_limit"):
             raise HandoffCodecError("object_too_large", f"{len(raw)} > {max_object_bytes}")
         ts = _check.moment(time.time() if now is None else now)
+        scoped_id = _check.text(grant_id, "invalid_grant_id", blank=True).strip()
+        if grant_id and not scoped_id:
+            raise HandoffCodecError("invalid_grant_id", "grant_id cannot be whitespace")
         new = _Grant(
             writer=_check.text(writer, "invalid_writer"),
             recipients=_check.recipients(recipients),
@@ -374,42 +878,477 @@ class ContextStore:
             summary=_check.text(summary, "invalid_text", blank=True).strip()[:200],
             created_at=ts,
             expires_at=_check.expiry(ttl_s, ts),
+            grant_id=scoped_id,
+            claim_only=bool(claim_only),
+            scope_binding=str(scope_binding or ""),
         )
-        digest = hashlib.sha256(raw).hexdigest()
         with self._connect(write_at=ts) as conn:
-            row = conn.execute(
-                f"SELECT {_GRANT} FROM ctx_objects WHERE sha256=?", (digest,)
-            ).fetchone()
-            if row is None:
+            live_ts = time.time() if now is None else ts
+            if scoped_id:
+                digest = hashlib.sha256(raw).hexdigest()
+                if new.expires_at <= live_ts:
+                    raise self._refusal(
+                        conn,
+                        "put",
+                        new.writer,
+                        digest,
+                        live_ts,
+                        "expired_handoff",
+                        f"grant {scoped_id!r} expired before commit",
+                    )
+                if self._grant_id_exists(conn, scoped_id):
+                    raise self._refusal(
+                        conn,
+                        "put",
+                        new.writer,
+                        digest,
+                        live_ts,
+                        "grant_conflict",
+                        f"grant_id {scoped_id!r} already exists (immutable manifest identity)",
+                    )
                 conn.execute(
-                    f"INSERT INTO ctx_objects (sha256, body, bytes_len, {_GRANT}) "
-                    "VALUES (?, ?, ?, '', '[]', '', '', 0, 0, NULL)",
-                    (digest, raw, len(raw)),
+                    "INSERT INTO ctx_manifests "
+                    "(manifest_id, writer, scope_binding, created_at, expires_at, revoked_at) "
+                    "VALUES (?, ?, ?, ?, ?, NULL)",
+                    (
+                        scoped_id,
+                        new.writer,
+                        new.scope_binding,
+                        live_ts,
+                        new.expires_at,
+                    ),
                 )
-            else:  # Also brings back bytes that were removed or damaged.
-                conn.execute(
-                    "UPDATE ctx_objects SET body=?, bytes_len=? "
-                    "WHERE sha256=? AND (body IS NOT ? OR bytes_len IS NOT ?)",
-                    (raw, len(raw), digest, raw, len(raw)),
-                )
-            grants = _load_grants(row) if row else []
-            for old in grants:
-                if old.writer == writer and old.active(ts):
-                    new.recipients = sorted({*old.recipients, *new.recipients})
-                    new.expires_at = max(old.expires_at, new.expires_at)
-                    new.created_at = old.created_at
-            others = [grant for grant in grants if grant.writer != writer]
-            ended = [grant for grant in others if not grant.active(_real(ts))]
-            valid = [grant for grant in others if grant.active(_real(ts))]
-            _save_grants(conn, digest, [new, *valid, *ended[:_ENDED]])
-            self._audit(conn, "put", writer, digest, "ok", ts)
+                new.created_at = live_ts
+                return self._insert_scoped_one_in_tx(conn, raw, new=new, ts=live_ts)
+            return self._insert_one_in_tx(conn, raw, new=new, ts=live_ts)
+
+    def _validate_scoped_parent_for_claim(
+        self,
+        conn: sqlite3.Connection,
+        digest: str,
+        *,
+        pid: str,
+        rec: str,
+        claimer: str,
+        ts: float,
+        expected_writer: Optional[str],
+        max_expires_at: Optional[float],
+        scope_binding: Optional[str],
+    ) -> tuple[int, str, str, str, float, str]:
+        """Validate parent scoped grant and blob existence, returning claim parameters."""
+        about = (conn, "claim", claimer, digest, ts)
+        m_row = conn.execute(
+            "SELECT revoked_at FROM ctx_manifests WHERE manifest_id=?", (pid,)
+        ).fetchone()
+        if m_row is not None and m_row[0] is not None:
+            raise self._refusal(*about, "not_resolvable")
+        blob_row = conn.execute(
+            "SELECT bytes_len, LENGTH(body) FROM ctx_scoped_blobs WHERE sha256=?",
+            (digest,),
+        ).fetchone()
+        if blob_row is None:
+            raise self._refusal(*about, "not_resolvable")
+        size, stored = blob_row
+        if stored == 0 and size:
+            raise self._refusal(*about, "not_resolvable")
+        p_row = conn.execute(
+            "SELECT writer, recipients_json, kind, summary, expires_at, revoked_at, scope_binding "
+            "FROM ctx_scoped_grants "
+            "WHERE grant_id=? AND parent_grant_id='' AND digest=?",
+            (pid, digest),
+        ).fetchone()
+        if p_row is None:
+            raise self._refusal(*about, "not_resolvable")
+        p_writer, p_rec_json, p_kind, p_summary, p_exp, p_rev, p_scope = p_row
+        if p_rev is not None or ts >= p_exp:
+            raise self._refusal(*about, "not_resolvable")
+        try:
+            p_recs = json.loads(p_rec_json)
+        except (TypeError, ValueError):
+            raise self._refusal(*about, "not_resolvable")
+        if not isinstance(p_recs, list) or rec not in p_recs:
+            raise self._refusal(*about, "not_resolvable")
+        if expected_writer is not None and p_writer != expected_writer:
+            raise self._refusal(*about, "not_resolvable")
+        if scope_binding is not None and p_scope != scope_binding:
+            raise self._refusal(*about, "not_resolvable")
+        effective_expiry = min(p_exp, max_expires_at) if max_expires_at is not None else p_exp
+        if effective_expiry <= ts:
+            raise self._refusal(*about, "not_resolvable")
+        return int(size), p_writer, p_kind, p_summary, effective_expiry, p_scope
+
+    def _claim_one_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        digest: str,
+        *,
+        pid: str,
+        rec: str,
+        claimer: str,
+        ts: float,
+        expected_writer: Optional[str] = None,
+        max_expires_at: Optional[float] = None,
+        scope_binding: Optional[str] = None,
+    ) -> ChunkManifestEntry:
+        size, p_writer, p_kind, p_summary, effective_expiry, p_scope = (
+            self._validate_scoped_parent_for_claim(
+                conn,
+                digest,
+                pid=pid,
+                rec=rec,
+                claimer=claimer,
+                ts=ts,
+                expected_writer=expected_writer,
+                max_expires_at=max_expires_at,
+                scope_binding=scope_binding,
+            )
+        )
+        claim_id = f"claim:{pid}:{claimer}"
+        conn.execute(
+            "INSERT OR REPLACE INTO ctx_scoped_grants "
+            "(grant_id, parent_grant_id, digest, writer, recipients_json, kind, summary, "
+            "created_at, expires_at, revoked_at, claim_only, scope_binding) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?)",
+            (
+                claim_id,
+                pid,
+                digest,
+                p_writer,
+                json.dumps([claimer]),
+                p_kind,
+                p_summary,
+                ts,
+                effective_expiry,
+                p_scope,
+            ),
+        )
+        self._audit(conn, "claim", claimer, digest, "ok", ts)
         return ChunkManifestEntry(
             sha256=digest,
-            kind=new.kind,
-            bytes_len=len(raw),
-            tokens_est=max(1, len(raw) // 4),
-            summary=new.summary,
+            kind=p_kind,
+            bytes_len=size,
+            tokens_est=max(1, size // 4),
+            summary=p_summary,
         )
+
+    def claim_grants_atomic(
+        self,
+        digests: Sequence[str],
+        *,
+        parent_grant_id: str,
+        recipient: str,
+        claim_recipient: str,
+        expected_writer: Optional[str] = None,
+        max_expires_at: Optional[float] = None,
+        scope_binding: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> List[ChunkManifestEntry]:
+        """Atomically validate and claim all *digests* in one SQLite transaction.
+
+        If any artifact is missing, revoked, expired, or bound to a different
+        issuer/scope, the entire transaction rolls back leaving zero partial claims.
+        """
+        ts = _check.moment(time.time() if now is None else now)
+        validated_max_exp = _check.moment(max_expires_at) if max_expires_at is not None else None
+        pid = _check.text(parent_grant_id, "invalid_grant_id").strip()
+        rec = _check.text(recipient, "invalid_recipient").strip()
+        claimer = _check.text(claim_recipient, "invalid_recipient").strip()
+        if rec == "*" or claimer == "*":
+            raise HandoffCodecError("invalid_recipient", "wildcard recipient is forbidden on claim")
+        digest_list = list(dict.fromkeys(digests))
+        if any(not _check.is_digest(d) for d in digest_list):
+            raise HandoffCodecError("not_resolvable", "artifact unavailable or unauthorized")
+
+        with self._connect(write_at=ts) as conn:
+            if now is None:
+                ts = time.time()
+            if validated_max_exp is not None and validated_max_exp <= ts:
+                raise self._refusal(conn, "claim", claimer, pid[:64], ts, "not_resolvable")
+            # Always validate ctx_manifests existence, revocation, expiry, writer, and scope
+            # even for zero-artifact manifests so missing/revoked/mismatched handoffs fail closed.
+            m_row = conn.execute(
+                "SELECT writer, scope_binding, expires_at, revoked_at "
+                "FROM ctx_manifests WHERE manifest_id=?",
+                (pid,),
+            ).fetchone()
+            if m_row is None:
+                raise self._refusal(conn, "claim", claimer, pid[:64], ts, "not_resolvable")
+            m_writer, m_scope, m_exp, m_rev = m_row
+            if (
+                m_rev is not None
+                or ts >= m_exp
+                or (expected_writer is not None and m_writer != expected_writer)
+                or (scope_binding is not None and m_scope != scope_binding)
+            ):
+                raise self._refusal(conn, "claim", claimer, pid[:64], ts, "not_resolvable")
+            if not digest_list:
+                return []
+            validated_rows: List[tuple[str, int, str, str, str, float, str]] = []
+            for digest in digest_list:
+                size, p_writer, p_kind, p_summary, effective_expiry, p_scope = (
+                    self._validate_scoped_parent_for_claim(
+                        conn,
+                        digest,
+                        pid=pid,
+                        rec=rec,
+                        claimer=claimer,
+                        ts=ts,
+                        expected_writer=expected_writer,
+                        max_expires_at=validated_max_exp,
+                        scope_binding=scope_binding,
+                    )
+                )
+                validated_rows.append(
+                    (digest, size, p_writer, p_kind, p_summary, effective_expiry, p_scope)
+                )
+
+            entries: List[ChunkManifestEntry] = []
+            claim_id = f"claim:{pid}:{claimer}"
+            for (
+                digest,
+                size,
+                p_writer,
+                p_kind,
+                p_summary,
+                effective_expiry,
+                p_scope,
+            ) in validated_rows:
+                conn.execute(
+                    "INSERT OR REPLACE INTO ctx_scoped_grants "
+                    "(grant_id, parent_grant_id, digest, writer, recipients_json, kind, summary, "
+                    "created_at, expires_at, revoked_at, claim_only, scope_binding) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?)",
+                    (
+                        claim_id,
+                        pid,
+                        digest,
+                        p_writer,
+                        json.dumps([claimer]),
+                        p_kind,
+                        p_summary,
+                        ts,
+                        effective_expiry,
+                        p_scope,
+                    ),
+                )
+                self._audit(conn, "claim", claimer, digest, "ok", ts)
+                entries.append(
+                    ChunkManifestEntry(
+                        sha256=digest,
+                        kind=p_kind,
+                        bytes_len=size,
+                        tokens_est=max(1, size // 4),
+                        summary=p_summary,
+                    )
+                )
+            return entries
+
+    def claim_grant(
+        self,
+        digest: str,
+        *,
+        parent_grant_id: str,
+        recipient: str,
+        claim_recipient: str,
+        expected_writer: Optional[str] = None,
+        max_expires_at: Optional[float] = None,
+        scope_binding: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> ChunkManifestEntry:
+        """Bind *claim_recipient* to an active manifest grant *parent_grant_id*.
+
+        The derived claim grant inherits ``min(parent.expires_at, max_expires_at)``
+        and is automatically invalidated whenever *parent_grant_id* is revoked or
+        expires.
+        """
+        ts = _check.moment(time.time() if now is None else now)
+        validated_max_exp = _check.moment(max_expires_at) if max_expires_at is not None else None
+        pid = _check.text(parent_grant_id, "invalid_grant_id").strip()
+        rec = _check.text(recipient, "invalid_recipient").strip()
+        claimer = _check.text(claim_recipient, "invalid_recipient").strip()
+        if rec == "*" or claimer == "*":
+            raise HandoffCodecError("invalid_recipient", "wildcard recipient is forbidden on claim")
+        if not _check.is_digest(digest):
+            raise HandoffCodecError("not_resolvable", "artifact unavailable or unauthorized")
+        with self._connect(write_at=ts) as conn:
+            if now is None:
+                ts = time.time()
+            return self._claim_one_in_tx(
+                conn,
+                digest,
+                pid=pid,
+                rec=rec,
+                claimer=claimer,
+                ts=ts,
+                expected_writer=expected_writer,
+                max_expires_at=validated_max_exp,
+                scope_binding=scope_binding,
+            )
+
+    def has_active_grant(
+        self,
+        digest: str,
+        *,
+        grant_id: str,
+        recipient: str,
+        expected_writer: Optional[str] = None,
+        scope_binding: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Return True iff *digest* has an active parent grant *grant_id* allowing *recipient*."""
+        ts = _check.moment(time.time() if now is None else now)
+        gid = _check.text(grant_id, "invalid_grant_id").strip()
+        rec = _check.text(recipient, "invalid_recipient").strip()
+        if rec == "*" or not _check.is_digest(digest):
+            return False
+        with self._connect() as conn:
+            if now is None:
+                ts = time.time()
+            m_row = conn.execute(
+                "SELECT revoked_at FROM ctx_manifests WHERE manifest_id=?", (gid,)
+            ).fetchone()
+            if m_row is not None and m_row[0] is not None:
+                return False
+            blob_row = conn.execute(
+                "SELECT bytes_len, LENGTH(body) FROM ctx_scoped_blobs WHERE sha256=?",
+                (digest,),
+            ).fetchone()
+            if blob_row is None:
+                return False
+            size, stored = blob_row
+            if stored == 0 and size:
+                return False
+            p_row = conn.execute(
+                "SELECT writer, recipients_json, expires_at, revoked_at, scope_binding "
+                "FROM ctx_scoped_grants "
+                "WHERE grant_id=? AND parent_grant_id='' AND digest=?",
+                (gid, digest),
+            ).fetchone()
+            if p_row is None:
+                return False
+            p_writer, p_rec_json, p_exp, p_rev, p_scope = p_row
+            if p_rev is not None or ts >= p_exp:
+                return False
+            try:
+                p_recs = json.loads(p_rec_json)
+            except (TypeError, ValueError):
+                return False
+            return (
+                isinstance(p_recs, list)
+                and rec in p_recs
+                and (expected_writer is None or p_writer == expected_writer)
+                and (scope_binding is None or p_scope == scope_binding)
+            )
+
+    def revoke_grant(
+        self,
+        grant_id: str,
+        *,
+        writer: str,
+        digests: Optional[Iterable[str]] = None,
+        now: Optional[float] = None,
+    ) -> int:
+        """Revoke *writer*'s manifest grant *grant_id* and every post-claim child derived from it.
+
+        Uses indexed lookups on ``ctx_manifests`` and ``ctx_scoped_grants``
+        (no full-table ``ctx_objects`` scan). Enforces authoritative writer
+        ownership before mutating any state, leaves unrelated manifests sharing
+        identical bytes untouched, and supports artifact-free manifests.
+        """
+        ts = _check.moment(time.time() if now is None else now)
+        gid = _check.text(grant_id, "invalid_grant_id").strip()
+        _check.text(writer, "invalid_writer")
+        revoked_rows = 0
+        with self._connect(write_at=ts) as conn:
+            if now is None:
+                ts = time.time()
+            m_row = conn.execute(
+                "SELECT writer, revoked_at FROM ctx_manifests WHERE manifest_id=?",
+                (gid,),
+            ).fetchone()
+            if m_row is not None and m_row[0] != writer:
+                detail = f"{writer!r} does not own grant {gid!r}"
+                raise self._refusal(
+                    conn,
+                    "revoke_grant",
+                    writer,
+                    gid[:64],
+                    ts,
+                    "revoke_not_writer",
+                    detail,
+                )
+
+            if digests is not None:
+                target_digests = [d for d in dict.fromkeys(digests) if _check.is_digest(d)]
+                if target_digests:
+                    placeholders = ",".join("?" for _ in target_digests)
+                    parent_rows = conn.execute(
+                        f"SELECT digest, writer FROM ctx_scoped_grants "
+                        f"WHERE grant_id=? AND parent_grant_id='' AND digest IN ({placeholders})",
+                        (gid, *target_digests),
+                    ).fetchall()
+                else:
+                    parent_rows = []
+            else:
+                parent_rows = conn.execute(
+                    "SELECT digest, writer FROM ctx_scoped_grants "
+                    "WHERE grant_id=? AND parent_grant_id=''",
+                    (gid,),
+                ).fetchall()
+
+            own_digests = [d for d, w in parent_rows if w == writer]
+            other_digests = [d for d, w in parent_rows if w != writer]
+            if not own_digests and other_digests:
+                detail = f"{writer!r} does not own grant {gid!r}"
+                raise self._refusal(
+                    conn,
+                    "revoke_grant",
+                    writer,
+                    other_digests[0],
+                    ts,
+                    "revoke_not_writer",
+                    detail,
+                )
+            if (digests is None and m_row is None) or (m_row is None and not own_digests):
+                detail = f"unknown or unowned grant {gid!r} for {writer!r}"
+                raise self._refusal(
+                    conn,
+                    "revoke_grant",
+                    writer,
+                    gid[:64],
+                    ts,
+                    "revoke_not_writer",
+                    detail,
+                )
+
+            removed_any = False
+            if digests is None and m_row is not None:
+                conn.execute(
+                    "UPDATE ctx_manifests SET revoked_at = COALESCE(revoked_at, ?) "
+                    "WHERE manifest_id=?",
+                    (ts, gid),
+                )
+                if not own_digests:
+                    self._audit(conn, "revoke_grant", writer, gid[:64], f"revoked:{gid}", ts)
+
+            for digest in own_digests:
+                conn.execute(
+                    "UPDATE ctx_scoped_grants SET revoked_at = COALESCE(revoked_at, ?) "
+                    "WHERE digest=? AND writer=? AND ("
+                    "(grant_id=? AND parent_grant_id='') OR parent_grant_id=?"
+                    ")",
+                    (ts, digest, writer, gid, gid),
+                )
+                if not self._has_active_scoped_grant(conn, digest, _real(ts)):
+                    conn.execute("DELETE FROM ctx_scoped_blobs WHERE sha256=?", (digest,))
+                    removed_any = True
+                self._audit(conn, "revoke_grant", writer, digest, f"revoked:{gid}", ts)
+                revoked_rows += 1
+
+            conn.execute("COMMIT")
+            if removed_any:
+                self._write_back(conn)
+        return revoked_rows
 
     def revoke(self, digest: str, *, writer: str, now: Optional[float] = None) -> None:
         """End the grant of *writer*. The grants of other writers do not change."""
@@ -429,10 +1368,11 @@ class ContextStore:
             if not own:
                 detail = f"{writer!r} has no grant for this object"
                 raise self._refusal(conn, "revoke", writer, digest, ts, "revoke_not_writer", detail)
-            for grant in own:
-                grant.revoked_at = grant.revoked_at or ts
+            for grant in grants:
+                if grant.writer == writer:
+                    grant.revoked_at = grant.revoked_at or ts
             _save_grants(conn, digest, grants)
-            if not any(grant.active(_real(ts)) for grant in grants):
+            if not any(_grant_active(grant, grants, _real(ts)) for grant in grants):
                 self._remove(conn, "sha256=?", digest)
             self._audit(conn, "revoke", writer, digest, "revoked", ts)
             conn.execute("COMMIT")
@@ -447,11 +1387,30 @@ class ContextStore:
         entries: List[ChunkManifestEntry] = []
         with self._connect() as conn:
             for digest in dict.fromkeys(filter(_check.is_digest, digests)):
+                scoped_match = self._scoped_grant_allows(conn, digest, recipient, ts)
+                if scoped_match is not None:
+                    blob_row = conn.execute(
+                        "SELECT bytes_len FROM ctx_scoped_blobs WHERE sha256=?", (digest,)
+                    ).fetchone()
+                    if blob_row is not None:
+                        entries.append(
+                            ChunkManifestEntry(
+                                sha256=digest,
+                                kind=scoped_match[0],
+                                bytes_len=int(blob_row[0]),
+                                tokens_est=max(1, int(blob_row[0]) // 4),
+                                summary=scoped_match[1],
+                            )
+                        )
+                        continue
                 row = conn.execute(
                     f"SELECT {_GRANT}, {_SIZE} FROM ctx_objects WHERE sha256=?", (digest,)
                 ).fetchone()
-                for grant in _load_grants(row[:-1]) if row else []:
-                    if grant.allows(recipient, ts):
+                if row is None:
+                    continue
+                grants = _load_grants(row[:-1])
+                for grant in grants:
+                    if _grant_allows(grant, grants, recipient, ts):
                         entries.append(
                             ChunkManifestEntry(
                                 sha256=digest,
@@ -471,10 +1430,13 @@ class ContextStore:
         recipient: str,
         max_bytes: int = 16_384,
         now: Optional[float] = None,
+        require_claim: bool = False,
     ) -> bytes:
         """Tier-1 selective pull: verify ACL, TTL, revocation, byte cap, and SHA-256 integrity."""
         limit = _check.count(max_bytes, "invalid_limit")
-        return self._resolve("resolve", digest, recipient, now, limit=limit)
+        return self._resolve(
+            "resolve", digest, recipient, now, limit=limit, require_claim=require_claim
+        )
 
     def resolve_range(
         self,
@@ -484,6 +1446,7 @@ class ContextStore:
         offset: int = 0,
         length: int = _MAX_RANGE,
         now: Optional[float] = None,
+        require_claim: bool = False,
     ) -> tuple[bytes, int]:
         """Return at most *length* bytes from *offset*, and the size of the whole object.
 
@@ -492,7 +1455,9 @@ class ContextStore:
         """
         start = _check.count(offset, "invalid_range")
         size = min(_check.count(length, "invalid_range"), _MAX_RANGE)
-        body = self._resolve("resolve_range", digest, recipient, now, offset=start)
+        body = self._resolve(
+            "resolve_range", digest, recipient, now, offset=start, require_claim=require_claim
+        )
         return body[start : start + size], len(body)
 
     def _resolve(
@@ -504,6 +1469,7 @@ class ContextStore:
         *,
         limit: Optional[int] = None,
         offset: int = 0,
+        require_claim: bool = False,
     ) -> bytes:
         ts = _check.moment(time.time() if now is None else now)
         _check.text(recipient, "invalid_recipient")
@@ -512,14 +1478,33 @@ class ContextStore:
         with self._connect(write_at=ts) as conn:
             if now is None:  # The grant can end while this call waits for the lock.
                 ts = time.time()
-            row = conn.execute(
-                f"SELECT {_GRANT}, {_SIZE}, LENGTH(body) FROM ctx_objects WHERE sha256=?",
-                (digest,),
-            ).fetchone()
             about = (conn, action, recipient, digest, ts)
-            if row is None or not any(g.allows(recipient, ts) for g in _load_grants(row[:-2])):
-                raise self._refusal(*about, "not_resolvable")
-            size, stored = row[-2:]
+            scoped_allowed = (
+                self._scoped_grant_allows(conn, digest, recipient, ts, require_claim=require_claim)
+                is not None
+            )
+            blob_source = "ctx_scoped_blobs" if scoped_allowed else "ctx_objects"
+            if scoped_allowed:
+                size_row = conn.execute(
+                    "SELECT bytes_len, LENGTH(body) FROM ctx_scoped_blobs WHERE sha256=?",
+                    (digest,),
+                ).fetchone()
+                if size_row is None:
+                    raise self._refusal(*about, "not_resolvable")
+                size, stored = size_row
+            else:
+                if require_claim:
+                    raise self._refusal(*about, "not_resolvable")
+                row = conn.execute(
+                    f"SELECT {_GRANT}, {_SIZE}, LENGTH(body) FROM ctx_objects WHERE sha256=?",
+                    (digest,),
+                ).fetchone()
+                if row is None:
+                    raise self._refusal(*about, "not_resolvable")
+                grants = _load_grants(row[:-2])
+                if not any(_grant_allows(g, grants, recipient, ts) for g in grants):
+                    raise self._refusal(*about, "not_resolvable")
+                size, stored = row[-2:]
             if stored == 0 and size:  # Removed, and then the clock went back.
                 raise self._refusal(*about, "not_resolvable")
             if limit is not None and max(size, stored) > limit:
@@ -527,7 +1512,7 @@ class ContextStore:
             body = b""
             if size == stored:
                 body = conn.execute(
-                    "SELECT body FROM ctx_objects WHERE sha256=?", (digest,)
+                    f"SELECT body FROM {blob_source} WHERE sha256=?", (digest,)
                 ).fetchone()[0]
             if not isinstance(body, bytes) or hashlib.sha256(body).hexdigest() != digest:
                 detail = "stored bytes failed SHA-256 integrity check"
