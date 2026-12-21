@@ -12,7 +12,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
-from tokenpak.services.optimization.verified_context import digest, parse_json
+from tokenpak.core._verified_json import digest, parse_json
 from tokenpak.tip.pak import Pak
 
 

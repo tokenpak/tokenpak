@@ -29,6 +29,7 @@ layers =
     tokenpak.services
     tokenpak.telemetry : tokenpak.routing
     tokenpak.security : tokenpak.compression : tokenpak.cache : tokenpak.vault : tokenpak.sources : tokenpak.debug : tokenpak.licensing : tokenpak.creds
+    tokenpak.tip
     tokenpak.core
 ignore_imports =
     ; Group 1 — core.registry.claude_code.adapter -> proxy.request (IMP-011).
