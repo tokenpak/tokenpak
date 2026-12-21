@@ -8,8 +8,9 @@ Invoked by Antigravity CLI via its per-session ``--settings`` overlay::
 
 Antigravity pipes session JSON state to stdin and displays stdout below the
 prompt panel (with ``stack_with_default: true`` so Antigravity's built-in
-model/quota status stays visible). Uses host-reported metrics only — zero
-network or database I/O on redraw.
+model/quota status stays visible). The user's ``footer.json`` can select other
+fields. Uses host-reported metrics and small local files only: zero network or
+database I/O on redraw.
 """
 
 from __future__ import annotations
@@ -238,7 +239,9 @@ def main() -> int:
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
             raise ValueError("status payload must be a JSON object")
-        print(format_status(payload))
+        line = format_status(payload)
+        if line:
+            print(line)
         return 0
     except Exception as exc:
         print(f"tokenpak: antigravity statusline failed ({type(exc).__name__})", file=sys.stderr)
