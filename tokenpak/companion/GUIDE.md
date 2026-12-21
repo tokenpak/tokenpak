@@ -86,8 +86,9 @@ The companion starts, prints a startup banner to stderr, then execs into the
 fragment already wired in.
 
 Interactive Claude and Codex launches include a session forecast footer by
-default. Claude uses its native footer; Codex uses a tmux pane and opens a private
-tmux session when needed. Use `--status-surface=off` to disable it. See the
+default. Claude and newer versions of Codex show it in their own footer. If Codex cannot
+do that, or if you chose another status line in Codex, TokenPak opens a tmux pane on Linux
+and macOS, in a private tmux session when needed. Use `--status-surface=off` to disable it. See the
 [session forecast guide](../../docs/companion-session-forecast.md) for estimates,
 session selection, existing status lines, and disabling the display.
 
@@ -211,10 +212,17 @@ model with a price for cache writes in the price list, and no Gemini model has o
 ### The footer of Codex
 
 The MCP server of the companion offers the same fields as a status line of Codex.
-Select it once in a session of `tokenpak codex`: type `/statusline`, choose **Choose a
-status line provider**, then **TokenPak status line**. To go back, choose **Default
-status line** there. You need a Codex version that has this menu (tested with 0.179.0).
+`tokenpak codex` selects it for the session if your Codex has this function (tested with
+0.179.0). It does not change your Codex settings.
 
+- If you chose a status line in Codex (`tui.status_line` or `tui.status_line_provider` in
+  your settings, in a profile, in the project or with `-c`), Codex shows that one. For one
+  launch, `--status-surface=native` selects the TokenPak footer instead. It does not
+  replace a status line that you name with `-c` in the same command.
+- In a session, `/statusline` and **Choose a status line provider** change it. Codex
+  stores that choice for later sessions.
+- `--status-surface=off` or `TOKENPAK_CODEX_STATUSLINE=0` switches it off. The variable
+  can also be in the `env` table of the MCP server in your Codex settings.
 - Codex asks for the footer again each second, so a change of `footer.json` shows at
   once. `tokenpak codex` gives `TOKENPAK_HOME`, `TOKENPAK_FOOTER_ITEMS` and
   `TOKENPAK_FOOTER_PRESET` to the MCP server for the session. Codex alone does not.

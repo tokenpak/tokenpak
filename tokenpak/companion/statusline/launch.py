@@ -24,6 +24,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 from tokenpak._python_spawn import python_module_command
@@ -33,9 +34,11 @@ from tokenpak.status.binding import ENV
 SCRIPTS = Path(__file__).parent
 
 
-def options(args: list[str], client: str) -> tuple[list[str], str]:
+def options(
+    args: list[str], client: str, environ: Mapping[str, str] | None = None
+) -> tuple[list[str], str]:
     forwarded = []
-    surface = os.environ.get("TOKENPAK_STATUS_SURFACE", "on")
+    surface = None
     index = 0
     while index < len(args):
         arg = args[index]
@@ -52,14 +55,64 @@ def options(args: list[str], client: str) -> tuple[list[str], str]:
         else:
             forwarded.append(arg)
         index += 1
-    if surface not in {"on", "auto", "native", "tmux", "off"}:
+    if surface is None:
+        surface = _surface_of(os.environ if environ is None else environ)
+    if surface not in _SURFACES:
         raise ValueError("--status-surface supports on, auto, native, tmux or off")
-    if client == "codex" and surface == "native":
-        raise ValueError("Codex has no custom native footer; use --status-surface=tmux")
     return forwarded, surface
 
 
-def interactive(args: list[str]) -> bool:
+_SURFACES = ("on", "auto", "native", "tmux", "off")
+_WORDS = {"": "on", "1": "on", "true": "on", "yes": "on"} | dict.fromkeys(
+    ("0", "false", "no"), "off"
+)
+
+
+def _surface_of(environ: Mapping[str, str]) -> str:
+    """The choice in the environment. A wrong word there does not stop the launch."""
+    value = (environ.get("TOKENPAK_STATUS_SURFACE") or "").strip().lower()
+    surface = _WORDS.get(value, value)
+    if surface in _SURFACES:
+        return surface
+    print(
+        "tokenpak: TOKENPAK_STATUS_SURFACE supports on, auto, native, tmux or off. "
+        f"This launch uses on, not {value!r}",
+        file=sys.stderr,
+    )
+    return "on"
+
+
+# Commands and options of Codex that Claude Code does not have. ``-p`` names a profile there.
+_CODEX_COMMANDS = {
+    "app",
+    "archive",
+    "delete",
+    "doctor",
+    "exec-server",
+    "help",
+    "migrate-nfs-db",
+    "migrate-rollouts",
+    "plugin",
+    "queue",
+    "remote-control",
+    "unarchive",
+    "update",
+}
+_CODEX_VALUES = {
+    "-p",
+    "-i",
+    "--image",
+    "--add-dir",
+    "--enable",
+    "--disable",
+    "--env",
+    "--local-provider",
+    "--remote",
+    "--remote-auth-token-env",
+}
+
+
+def interactive(args: list[str], client: str = "claude") -> bool:
     # Native noninteractive/administrative commands keep exact stream semantics.
     commands = {
         "exec",
@@ -109,6 +162,10 @@ def interactive(args: list[str]) -> bool:
         "--sandbox",
         "-s",
     }
+    if client == "codex":
+        excluded |= _CODEX_COMMANDS
+        flags = (flags - {"-p"}) | {"-V"}
+        values |= _CODEX_VALUES
     skip_value = False
     positional_seen = False
     for arg in args:

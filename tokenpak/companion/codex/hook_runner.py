@@ -86,6 +86,21 @@ def _usage(payload: dict[str, Any]) -> tuple[SessionUsage | None, str]:
         return None, f"the cost of this session could not be read ({type(exc).__name__})"
 
 
+def _show_budget(budget: float, spent: float | None = None) -> None:
+    """Give the footer the cost of today. A problem here never changes the answer of a hook."""
+    try:
+        if directory := (os.environ.get(ENV) or "").strip():
+            from tokenpak.status import _footer_state
+
+            _footer_state.record_budget_snapshot(
+                Path(directory),
+                daily_usd=gate.spent_today() if spent is None else spent,
+                budget_usd=budget,
+            )
+    except Exception:  # The budget counts also without a footer.
+        pass
+
+
 def _record_lifecycle(payload: dict[str, Any], event: str) -> None:
     try:
         journal_hook.record({**payload, "hook_event_name": event})
@@ -164,7 +179,9 @@ def _user_prompt_submit(payload: dict[str, Any]) -> int:
     (budget, wrong), share = gate.daily_budget(), ""
     if budget:
         spent = gate.spent_today()
-        if spent + cost > budget:
+        exceeded = spent + cost > budget
+        _show_budget(budget, spent)
+        if exceeded:
             return _refuse(
                 "UserPromptSubmit",
                 gate.exceeded(spent, budget),
@@ -239,7 +256,9 @@ def _pre_tool_use(payload: dict[str, Any]) -> int:
     # One turn can make hundreds of requests. Count those so far.
     _usage(payload)
     spent = gate.spent_today()
-    if spent < budget:
+    exceeded = spent >= budget
+    _show_budget(budget, spent)
+    if not exceeded:
         return 0
     tool = _text(payload, "tool_name") or "a tool"
     return _refuse(
@@ -268,6 +287,8 @@ def _stop(payload: dict[str, Any]) -> int:
         return 0
     _record_lifecycle(payload, "Stop")
     usage, _ = _usage(payload)
+    if budget := gate.daily_budget()[0]:
+        _show_budget(budget)
     if _setting("TOKENPAK_COMPANION_SHOW_COST", "1") not in _OFF:
         tokens = usage.context_tokens if usage else 0
         _say(f"tokenpak: session closeout (~{tokens:,} tokens)")

@@ -693,6 +693,65 @@ def test_the_real_cost_so_far_stops_the_next_step(tmp_path, monkeypatch, capsys,
     assert captured.err.strip() == reason
 
 
+@pytest.mark.parametrize(
+    "name,fields",
+    [
+        ("UserPromptSubmit", {"prompt": "go on"}),
+        ("PreToolUse", {"tool_name": "Bash"}),
+        ("Stop", {}),
+    ],
+)
+def test_the_footer_gets_the_cost_of_today(tmp_path, monkeypatch, name, fields):
+    (tmp_path / "launch").mkdir()
+    shown = tmp_path / "launch" / "footer_budget.json"
+    native = Native(tmp_path / "native.jsonl")
+    native.turn(1)
+    native.answer(1_000_000, 0, 0)
+    assert run(name, event(native, **fields), monkeypatch) == 0
+    assert not shown.exists()  # No budget, no file.
+    monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "9")
+    assert run(name, event(native, **fields), monkeypatch) == 0
+    found = json.loads(shown.read_text(encoding="utf-8"))
+    assert (found["daily_usd"], found["budget_usd"]) == (4.0, 9.0)
+    # Also when the hook stops the next step.
+    native.answer(1_500_000, 0, 0)
+    assert run(name, event(native, **fields), monkeypatch) == (0 if name == "Stop" else 2)
+    assert json.loads(shown.read_text(encoding="utf-8"))["daily_usd"] == 10.0
+    # Nobody can say from this file that the prompt cache is warm.
+    assert not [path for path in (tmp_path / "launch").iterdir() if "cache" in path.name]
+
+
+def test_the_last_dollar_of_the_budget(tmp_path, monkeypatch):
+    """A prompt counts with its estimate. A tool call needs something that is left."""
+    native = Native(tmp_path / "native.jsonl")
+    native.turn(1)
+    native.answer(1_000_000, 0, 0)  # 4 USD.
+    for budget, prompt, tool in (("4", 2, 2), ("4.01", 2, 0), ("99", 0, 0)):
+        monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", budget)
+        assert run("UserPromptSubmit", event(native, prompt="x"), monkeypatch) == prompt
+        assert run("PreToolUse", event(native, tool_name="Bash"), monkeypatch) == tool
+
+
+@pytest.mark.parametrize("name", ["UserPromptSubmit", "PreToolUse", "Stop"])
+@pytest.mark.parametrize("directory", ["", "missing", "launch\0"])
+def test_a_footer_that_fails_does_not_open_the_budget(tmp_path, monkeypatch, name, directory):
+    from tokenpak.status import _footer_state
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("no space")
+
+    native = Native(tmp_path / "native.jsonl")
+    native.turn(1)
+    native.answer(2_500_000, 0, 0)
+    monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "9")
+    if "\0" in directory:
+        monkeypatch.setattr(_footer_state, "record_budget_snapshot", fail)
+    else:
+        monkeypatch.setenv("TOKENPAK_COMPANION_SESSION_DIR", directory and str(tmp_path / "gone"))
+    expected = 0 if name == "Stop" else 2
+    assert run(name, event(native, prompt="x", tool_name="Bash"), monkeypatch) == expected
+
+
 def test_yesterday_does_not_count_for_today(tmp_path, monkeypatch):
     native = Native(tmp_path / "native.jsonl")
     native.now -= timedelta(days=1)
