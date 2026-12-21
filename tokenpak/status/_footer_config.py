@@ -83,7 +83,9 @@ PRESETS: dict[str, tuple[str, ...]] = {
         "request-health",
         "proxy-status",
     ),
-    "all": tuple(WIDGET_REGISTRY),
+    # The badge changes how the cache and the money show. It comes into the presets
+    # together with that change.
+    "all": tuple(widget for widget in WIDGET_REGISTRY if widget != "connection"),
 }
 
 #: One name for several widgets.

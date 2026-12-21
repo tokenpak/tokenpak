@@ -1135,6 +1135,29 @@ def test_a_cache_of_12_hours_counts_from_its_write():
     assert paid(footer, *steps, **api)[-1] == ["API", "Cache Hot ≥11h00m"]
 
 
+def test_a_read_keeps_a_cache_of_12_hours_30_minutes():
+    footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api", "TOKENPAK_CACHE_TTL": "12h"}
+    write, read = used(1_000, 0, 1_000), used(2_000, 1_000, 1_000)
+    steps = [(0, used(0), {}), (5, write, {}), (42_595, write, {}), (42_600, read, {})]
+    steps.append((43_300, read, {}))
+    # The write ends at 43,205 seconds, the read at 44,400.
+    assert paid(footer, *steps, **api)[-1] == ["API", "Cache Hot ≥18m20s"]
+
+
+def test_a_cache_of_12_hours_that_the_footer_saw_only_read():
+    footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api", "TOKENPAK_CACHE_TTL": "12h"}
+    steps = [(0, used(1_000, 0, 1_000), {}), (5, used(2_000, 1_000, 1_000), {})]
+    assert paid(footer, *steps, **api)[-1] == ["API", "Cache Hot ≥30m00s"]
+
+
+@pytest.mark.parametrize("first,then", [("", "gpt-6-sol"), ("gpt-6-sol", "")])
+def test_a_model_that_codex_does_not_name_is_no_change(first, then):
+    footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api"}
+    steps = [(0, used(0), {"id": first}), (5, used(1_000, 500), {"id": first})]
+    steps.append((10, used(1_000, 500), {"id": then}))
+    assert paid(footer, *steps, **api)[-1][1].startswith("Cache Hot")
+
+
 def test_without_plan_limits_nobody_knows():
     steps = [(0, used(0), {}), (5, used(1_000, 500), {})]
     shown = paid(CodexFooter(), *steps, account={"rate_limits": []})
@@ -1147,8 +1170,9 @@ def test_a_new_model_or_effort_makes_the_cache_cold(change):
     footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api"}
     steps = [(0, used(0), {}), (5, used(1_000, 500), {}), (10, used(1_000, 500), change)]
     assert paid(footer, *steps, **api)[-1] == ["API", "Cache Expired"]
-    # The same model again does not bring the old cache back.
-    assert paid(footer, (15, used(1_000, 500), {}), **api) == [["API", "Cache Expired"]]
+    # The cache of the first model is still there.
+    assert paid(footer, (15, used(1_000, 500), {}), **api) == [["API", "Cache Hot ≥29m50s"]]
+    assert paid(footer, (16, used(1_000, 500), change), **api) == [["API", "Cache Expired"]]
     # The next request writes a new cache.
     assert paid(footer, (20, used(2_000, 500, 900), {}), **api) == [["API", "Cache Hot ≥30m00s"]]
 

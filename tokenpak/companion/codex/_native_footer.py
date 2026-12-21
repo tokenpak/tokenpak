@@ -85,8 +85,9 @@ def problem(
 def sign_in(*, binary: str, home: Path, environ: Mapping[str, str]) -> str:
     """``subscription`` for a ChatGPT sign-in, ``api`` for an API key, else an empty text.
 
-    Codex says it on its error output. That line can show a part of the key, so only
-    its kind is kept, and nothing of it is written anywhere.
+    Codex says it on its error output. An older Codex shows a part of the key there.
+    That output goes to a temporary file, which is deleted when this function ends, and
+    only the kind of sign-in is kept.
     """
     env = {name: value for name, value in environ.items() if name != "CODEX_HOME"}
     if home.is_dir():

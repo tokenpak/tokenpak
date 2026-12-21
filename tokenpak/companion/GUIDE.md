@@ -208,6 +208,7 @@ change the file.
 `?` if the client does not say it. `Sub·credits` is a Claude plan above its limit,
 where usage credits pay. `API·Bedrock`, `API·Vertex` and `API·Foundry` are Claude Code
 on the account of that cloud. `TOKENPAK_CONNECTION=subscription` or `api` sets it.
+No preset has `connection` yet: add it to `items`.
 
 With `connection` in the footer, two more things change:
 
@@ -218,15 +219,18 @@ With `connection` in the footer, two more things change:
   - Claude Code 2.1.251 and later gives the end of its cache, and that counts. Before
     its first answer, the footer uses its settings: one hour on a plan, five minutes
     with an API key or usage credits, or what `FORCE_PROMPT_CACHING_5M`,
-    `CLAUDE_CODE_PROMPT_CACHE_TTL` or `ENABLE_PROMPT_CACHING_1H` choose.
+    `CLAUDE_CODE_PROMPT_CACHE_TTL` or `ENABLE_PROMPT_CACHING_1H` choose. If it does
+    not know how Claude Code pays and no setting names a time, it shows `unknown`.
   - Codex with an API key keeps a cache at least 30 minutes on newer models, and each
-    read moves that end. A cache of 12 hours counts from its write. For a ChatGPT
+    read moves that end. A cache of 12 hours counts from its write, and a read keeps it
+    at least 30 minutes more. For a ChatGPT
     sign-in, OpenAI gives no time, so the footer shows no clock. The launchers ask
     `codex login status` once at the start, and keep only the kind of sign-in.
   - Antigravity gives no time either.
   - A change of the model or of the reasoning effort in Codex makes the cache cold.
 
 `TOKENPAK_CACHE_TTL` or a time that the proxy saw still counts before these rules.
+Only the end that Claude Code gives counts before them.
 
 `proxy-cost`, `burn-rate`, `runway`, `forecast`, `guard`, `advisory` and
 `request-health` read the status that TokenPak records for a session. No part of

@@ -68,6 +68,7 @@ _TEXT_COLORS = {
 _BADGE_COLORS = {"accent": "info", "ok": "success", "warn": "warning", "danger": "danger"}
 #: Widgets that say a state in a few words. Their warnings are badges.
 _LONG_CACHE = 12 * 3600.0
+_READ_FLOOR = 30 * 60.0
 _BADGES = frozenset({"guard", "advisory", "proxy-status", "update-pending"})
 #: Widgets that are always badges.
 _ALWAYS_BADGES = frozenset({"connection"})
@@ -93,8 +94,9 @@ class _Thread:
     cache_touched_at: float | None = None
     #: The last write. A cache of 12 hours counts from there.
     cache_written_at: float | None = None
-    #: Model and reasoning. A change starts the cache of the provider again.
-    prefix: tuple[str, str] = ("", "")
+    #: Model and reasoning of the last request that used the cache. A cache belongs to
+    #: one model and one reasoning effort.
+    cache_prefix: tuple[str, str] | None = None
     cold: bool = False
 
 
@@ -151,7 +153,7 @@ class CodexFooter:
             return known
         if known is None or any(new < old for new, old in zip(usage, known.usage)):
             # A new thread, or one that the user took back to an earlier point.
-            known = _Thread(usage, now, prefix=prefix)
+            known = _Thread(usage, now)
             self._threads[thread_id] = known
             if len(self._threads) > _MAX_THREADS:
                 del self._threads[next(iter(self._threads))]
@@ -164,10 +166,11 @@ class CodexFooter:
             known.cache_touched_at = now if seen else None
             if written:
                 known.cache_written_at = known.cache_touched_at
-            known.cold = False
-        elif prefix != known.prefix and known.cache_touched_at is not None:
-            known.cold = True  # The next request cannot read the old cache.
-        known.prefix = prefix
+            known.cache_prefix = prefix
+        # The next request cannot read a cache of another model or effort. A part that
+        # Codex does not give is no change.
+        cached = known.cache_prefix or prefix
+        known.cold = any(old and new and old != new for old, new in zip(cached, prefix))
         known.usage, known.read_at = usage, now
         return known
 
@@ -207,7 +210,9 @@ class CodexFooter:
             lifetime=float(ttl),
         )
         if rule is not None and not rule.refresh_on_hit and observed is not None:
-            touched = observed.cache_written_at
+            # The end is the later of 12 hours after the write and 30 minutes after a read.
+            starts = [observed.cache_written_at, touched and touched - (ttl - _READ_FLOOR)]
+            touched = max((start for start in starts if start is not None), default=None)
 
         context = _table(_table(thread, "usage"), "context")
         cost = _table(_table(thread, "usage"), "cost")

@@ -162,13 +162,12 @@ def _prompt_cache(payload: Mapping[str, Any]) -> PromptCache | None:
     )
 
 
-def _claude_rule(environ: Mapping[str, str], connection: str, detail: str) -> CacheRule | None:
-    """The lifetime that Claude Code asks for, from its settings. ``None``: nobody knows.
+def _claude_rule(environ: Mapping[str, str], connection: str, detail: str) -> CacheRule:
+    """The lifetime that Claude Code asks for, from its settings.
 
     The order is that of Claude Code. Its setting ``promptCacheTtl`` is in a file that a
     redraw does not read, so the answer stays a guess.
     """
-    lifetime: float | None = None
     if (environ.get("FORCE_PROMPT_CACHING_5M") or "").strip() == "1":
         lifetime = 300.0
     elif (asked := _text(environ.get("CLAUDE_CODE_PROMPT_CACHE_TTL")).strip()) in _LIFETIMES:
@@ -179,7 +178,9 @@ def _claude_rule(environ: Mapping[str, str], connection: str, detail: str) -> Ca
         lifetime = 300.0 if detail == "credits" else 3600.0
     elif connection == API:
         lifetime = 300.0
-    return CacheRule(lifetime, approximate=True) if lifetime else None
+    else:
+        return CacheRule(label="unknown")  # Five minutes or one hour: no guess.
+    return CacheRule(lifetime, approximate=True)
 
 
 def _antigravity_limits(payload: Mapping[str, Any], now: float) -> list[LimitWindow]:

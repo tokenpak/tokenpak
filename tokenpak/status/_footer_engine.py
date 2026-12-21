@@ -23,6 +23,7 @@ from typing import Any, NamedTuple
 __all__: list[str] = []
 
 DEFAULT_CACHE_TTL_SECONDS = 300.0
+_LONGEST_CACHE = 3600.0 + 60.0  # And a minute for the clocks of two programs.
 ALWAYS, ALERT = "always", "alert"
 #: How the client pays the provider. ``unknown``: the client said nothing about it.
 SUBSCRIPTION, API, UNKNOWN = "subscription", "api", "unknown"
@@ -453,19 +454,20 @@ def _cache_hit(data: FooterInput, _view: _View) -> _Said | None:
 def _cache_ttl(data: FooterInput, view: _View) -> _Said | None:
     touched, ttl = data.cache_touched_at, data.cache_ttl_seconds
     rule, known = (data.cache_rule, data.prompt_cache) if view.provider_rules else (None, None)
-    expires: float | None = None
+    cold = data.cache_expired
     if known is not None and known.caching_observed is False:
         return _Said("no cache seen", "state")
+    end = known.expires_at if known is not None else None
     if known is not None and known.warm is False:
-        touched, ttl, expires = data.now, known.ttl_seconds or ttl, data.now
-    elif known is not None and known.expires_at is not None:
-        ttl = known.ttl_seconds or ttl
-        touched, expires = known.expires_at - ttl, known.expires_at
-        rule = CacheRule(ttl)
+        touched, ttl, cold = data.now, known.ttl_seconds or ttl, True
+    elif known is not None and end is not None and end <= data.now + _LONGEST_CACHE:
+        # A cache of Claude Code lasts one hour at most. A later end is no time in seconds.
+        ttl = known.ttl_seconds or max(ttl, end - data.now)
+        touched, rule = end - ttl, CacheRule(ttl)
     if touched is None:
         return None
     if rule is not None and rule.window_seconds is None:
-        if data.cache_expired:
+        if cold:
             rule = CacheRule(ttl)  # Without a clock, but cold all the same.
         else:
             label = _clip(_clean_text(rule.label), 32) or "unknown"
@@ -474,11 +476,10 @@ def _cache_ttl(data: FooterInput, view: _View) -> _Said | None:
         ttl = rule.window_seconds
     approximate = rule.approximate if rule is not None else data.cache_ttl_approximate
     # A known end, such as a change of the model, is no "maybe".
-    minimum = rule is not None and rule.is_minimum and not data.cache_expired
-    if expires is None:
-        # A touch that a clock of another program puts after now counts as now.
-        expires = data.now if data.cache_expired else min(touched, data.now) + ttl
-    remaining = max(0.0, expires - data.now)
+    minimum = rule is not None and rule.is_minimum and not cold
+    expires = touched + ttl
+    # A touch that a clock of another program puts after now gives no more than the lifetime.
+    remaining = 0.0 if cold else min(ttl, max(0.0, expires - data.now))
     tier = cache_tier(remaining, ttl)
     text = format_cache_segment(
         remaining,
@@ -528,10 +529,11 @@ def _session_cost(data: FooterInput, _view: _View) -> _Said | None:
         text = f"${data.cost_usd:.4f}"
         if turn is not None and turn >= 0.0001:
             text += f" (+${turn:.2f})" if turn >= 0.01 else f" (+${turn:.4f})"
-        costs.append(text)
+        costs.append(_priced(data, _view, text))
     if data.cost_credits is not None:
+        # Credits are what a plan really uses.
         costs.append(f"{data.cost_credits:.2f} credits")
-    return _Said(f"session {_priced(data, _view, ', '.join(costs))}", "usage") if costs else None
+    return _Said(f"session {', '.join(costs)}", "usage") if costs else None
 
 
 def _guard(data: FooterInput, _view: _View) -> _Said | None:

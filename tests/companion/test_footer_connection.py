@@ -20,6 +20,7 @@ from tokenpak.status._footer_engine import (
     FooterLayout,
     PromptCache,
     build_footer_model,
+    format_expiry_clock,
     render_text,
 )
 
@@ -118,6 +119,26 @@ def test_the_rule_keeps_the_clock_of_a_host_without_a_timer():
     assert show("connection,cache-ttl", **facts).startswith("Cache exp ≥")
 
 
+def test_a_touch_after_now_gives_no_more_than_the_lifetime():
+    """The clock of another program can be a little ahead. The countdown stays full."""
+    for items in ("cache-ttl", "connection,cache-ttl"):
+        layout = FooterLayout((tuple(items.split(",")),), {})
+        data = FooterInput(now=T0, cache_touched_at=T0 + 30, cache_ttl_seconds=300.0)
+        shown = render_text(build_footer_model(data, layout))
+        assert shown == f"Cache Hot 5m00s (til {format_expiry_clock(T0 + 330)})"
+
+
+def test_credits_are_not_api_dollars():
+    facts = {"connection": "subscription", "cost_usd": 0.5, "cost_credits": 3.0}
+    assert show("connection,session-cost", **facts) == (
+        "Sub | session API-equiv $0.5000, 3.00 credits"
+    )
+
+
+def test_no_preset_has_the_badge_yet():
+    assert not any("connection" in widgets for widgets in config.PRESETS.values())
+
+
 def test_without_the_badge_nothing_changes():
     facts = {
         "cache_touched_at": T0 - 10,
@@ -203,15 +224,18 @@ def draw(payload, tmp_path, items=ITEMS, **environ):
         # Above the limit of the plan, Claude Code goes on with usage credits.
         (claude(rate_limits=plan(100)), {}, "Sub·credits | Cache Hot ~5m00s"),
         # A gateway with spend limits gives only these. It can be either.
-        (claude(rate_limits={"spend_limit": {"used_percentage": 3}}), {}, "? | Cache Hot 5m00s"),
-        (claude(), {}, "? | Cache Hot 5m00s | session $0.2500"),
+        # Five minutes or one hour: the footer does not guess.
+        (claude(rate_limits={"spend_limit": {"used_percentage": 3}}), {}, "? | Cache unknown"),
+        (claude(), {}, "? | Cache unknown | session $0.2500"),
         (claude(), {"CLAUDE_CODE_USE_BEDROCK": "1"}, "API·Bedrock | Cache Hot ~5m00s"),
         (claude(), {"CLAUDE_CODE_USE_VERTEX": "true"}, "API·Vertex | Cache Hot ~5m00s"),
         (claude(), {"CLAUDE_CODE_USE_FOUNDRY": "1"}, "API·Foundry | Cache Hot ~5m00s"),
         (claude(rate_limits=plan()), {"CLAUDE_CODE_USE_BEDROCK": "0"}, "Sub | Cache Hot ~1h00m"),
         (claude(), {"TOKENPAK_CONNECTION": "api"}, "API | Cache Hot ~5m00s"),
         (claude(), {"TOKENPAK_CONNECTION": "Subscription "}, "Sub | Cache Hot ~1h00m"),
-        (claude(), {"TOKENPAK_CONNECTION": "other"}, "? | Cache Hot 5m00s"),
+        (claude(), {"TOKENPAK_CONNECTION": "other"}, "? | Cache unknown"),
+        # A setting of Claude Code names the lifetime also without the connection.
+        (claude(), {"ENABLE_PROMPT_CACHING_1H": "1"}, "? | Cache Hot ~1h00m"),
     ],
 )
 def test_how_claude_code_pays(tmp_path, payload, environ, said):
@@ -253,6 +277,11 @@ def test_an_api_key_with_the_long_cache(tmp_path):
         # What is not a fact of the right type counts as missing.
         ({"ttl": 3600, "expires_at": "soon", "warm": "yes"}, "Hot ~1h00m"),
         ({"expires_at": float("nan")}, "Hot ~1h00m"),
+        # An end beyond the longest cache is no time in seconds.
+        ({"ttl": "1h", "expires_at": 1e308, "warm": True}, "Hot ~1h00m"),
+        ({"ttl": "5m", "expires_at": (T0 + 100) * 1000, "warm": True}, "Hot ~1h00m"),
+        # Without its lifetime, the end gives the time that is left.
+        ({"expires_at": T0 + 1800, "warm": True}, "Hot 30m00s"),
         ("broken", "Hot ~1h00m"),
     ],
 )

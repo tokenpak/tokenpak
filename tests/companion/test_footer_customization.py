@@ -857,7 +857,8 @@ def test_the_text_of_a_widget(widget, facts, text, alert):
 
 
 def test_every_widget_is_covered():
-    assert set(SAID) == set(WIDGET_REGISTRY) == set(config.PRESETS["all"])
+    # The badge comes into the presets together with the cache rules that it brings.
+    assert set(SAID) == set(WIDGET_REGISTRY) == {*config.PRESETS["all"], "connection"}
     for widget, cases in SAID.items():
         assert WIDGET_REGISTRY[widget].can_alert == any(alert for _, _, alert in cases), widget
         # Without facts, only the name of the product is left.
