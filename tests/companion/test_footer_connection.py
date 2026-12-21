@@ -99,6 +99,15 @@ def test_the_cache_follows_the_rule(facts, said):
     assert show("connection,cache-ttl", **touched, **facts) == said
 
 
+def test_the_end_of_claude_code_counts_before_the_proxy():
+    known = PromptCache(3600.0, T0 + 1800, True, True)
+    facts = {"cache_touched_at": T0, "prompt_cache": known, "cache_expired": True}
+    assert show("connection,cache-ttl", **facts) == "Cache Hot 30m00s"
+    # A cold cache that Claude Code reports stays cold.
+    known = PromptCache(3600.0, None, False, True)
+    assert show("connection,cache-ttl", **{**facts, "prompt_cache": known}) == "Cache Expired"
+
+
 def test_a_minimum_says_maybe_after_its_time():
     rule = CacheRule(1800.0, is_minimum=True)
     assert show("connection,cache-ttl", cache_touched_at=T0 - 1700, cache_rule=rule) == (

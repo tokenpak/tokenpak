@@ -463,7 +463,8 @@ def _cache_ttl(data: FooterInput, view: _View) -> _Said | None:
     elif known is not None and end is not None and end <= data.now + _LONGEST_CACHE:
         # A cache of Claude Code lasts one hour at most. A later end is no time in seconds.
         ttl = known.ttl_seconds or max(ttl, end - data.now)
-        touched, rule = end - ttl, CacheRule(ttl)
+        # The end that Claude Code gives counts before a guess of the proxy.
+        touched, rule, cold = end - ttl, CacheRule(ttl), False
     if touched is None:
         return None
     if rule is not None and rule.window_seconds is None:
