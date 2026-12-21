@@ -105,14 +105,14 @@ FORBIDDEN_LAUNCH_FILENAMES: frozenset[str] = frozenset(
     }
 )
 
-#: CLI flags that bypass client permission or sandbox prompts.
+#: CLI flags and flag prefixes that bypass client permission or sandbox prompts.
 FORBIDDEN_LAUNCH_ARGV_FLAGS: frozenset[str] = frozenset(
     {
-        "--dangerously-bypass-approvals-and-sandbox",
-        "--dangerously-skip-permissions",
         "--yolo",
     }
 )
+
+FORBIDDEN_LAUNCH_ARGV_PREFIXES: tuple[str, ...] = ("--dangerously-",)
 
 VALID_DEFAULT_MODES: frozenset[str] = frozenset({"on", "off", "status"})
 
@@ -718,7 +718,9 @@ def validate_launch_plan(
         if "\x00" in arg:
             raise LaunchPlanViolationError("LaunchPlan argv_additions contains NUL byte")
         flag_name = arg.split("=", 1)[0].strip().lower()
-        if flag_name in FORBIDDEN_LAUNCH_ARGV_FLAGS:
+        if flag_name in FORBIDDEN_LAUNCH_ARGV_FLAGS or any(
+            flag_name.startswith(prefix) for prefix in FORBIDDEN_LAUNCH_ARGV_PREFIXES
+        ):
             raise LaunchPlanViolationError(
                 f"LaunchPlan may never inject permission-bypass flag {arg!r}"
             )
@@ -2007,6 +2009,7 @@ __all__ = [
     "EphemeralFile",
     "ExternalHarnessesDisabledError",
     "FORBIDDEN_LAUNCH_ARGV_FLAGS",
+    "FORBIDDEN_LAUNCH_ARGV_PREFIXES",
     "FORBIDDEN_LAUNCH_ENV_VARS",
     "FORBIDDEN_LAUNCH_FILENAMES",
     "HARNESS_API_VERSION",
