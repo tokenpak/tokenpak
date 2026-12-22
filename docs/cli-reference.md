@@ -513,6 +513,43 @@ Examples:
 - `--install-only` — Provision MCP, hooks, GEMINI.md, and skills without launching a client
 - `ARGS` — Arguments forwarded verbatim to `agy` or `gemini` (or `doctor` / `uninstall` as the first argument before `--`)
 
+### `tokenpak statusline`
+
+Customize companion footer widgets and presets
+
+**Flags:**
+
+- `--client` — Target client override (claude, codex, antigravity, gemini, gemini-cli)
+- `--width` — Preview width in columns for interactive or show output (default: 120)
+
+**Subcommands:**
+
+- `list`
+  - `--client` — Target client override (claude, codex, antigravity, gemini, gemini-cli)
+  - `--json` — Output JSON
+- `show`
+  - `--client` — Target client override (claude, codex, antigravity, gemini, gemini-cli)
+  - `--width` — Preview width in columns
+- `enable`
+  - `WIDGETS` — Widget ID(s) or group name
+  - `--mode` — choices: `always`, `alert`
+  - `--client` — Target client override (claude, codex, antigravity, gemini, gemini-cli)
+- `disable`
+  - `WIDGETS` — Widget ID(s) or group name
+  - `--client` — Target client override (claude, codex, antigravity, gemini, gemini-cli)
+- `mode`
+  - `WIDGET` — Widget ID or group name
+  - `MODE` — Display mode — choices: `always`, `alert`
+  - `--client` — Target client override (claude, codex, antigravity, gemini, gemini-cli)
+- `order`
+  - `WIDGETS` — Comma-separated widget IDs (e.g. context,cache-ttl)
+  - `--client` — Target client override (claude, codex, antigravity, gemini, gemini-cli)
+- `preset`
+  - `NAME` — Preset name (minimal, balanced, economics, all)
+  - `--client` — Target client override (claude, codex, antigravity, gemini, gemini-cli)
+- `reset`
+  - `--client` — Target client override (claude, codex, antigravity, gemini, gemini-cli)
+
 ---
 
 ## Group: Advanced

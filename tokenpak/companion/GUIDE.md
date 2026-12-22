@@ -143,6 +143,13 @@ TOKENPAK_COMPANION_HOOKS=0 tokenpak claude
 
 ### Fields of the footer
 
+Use `tokenpak statusline` to customize footer widgets interactively (or script changes
+with `tokenpak statusline list|show|enable|disable|mode|order|preset|reset`). Every
+subcommand accepts `--client claude|codex|antigravity|gemini-cli` (where `gemini` and
+`agy` map to `antigravity`) and writes `footer.json` atomically without mutating live
+session state. `tokenpak statusline show` previews per-client Subscription (`Sub`) and
+API (`API`) samples following each client's cache and money rules before saving.
+
 On Windows, the footer of `tokenpak claude` is one line that TokenPak draws
 itself. `tokenpak gemini` has the same line in Antigravity on every system. You
 can choose its fields in the file `footer.json` in your TokenPak home (`~/.tpk`, or

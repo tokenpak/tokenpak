@@ -42,6 +42,7 @@
     "start",
     "stats",
     "status",
+    "statusline",
     "stop",
     "uninstall",
     "update",
