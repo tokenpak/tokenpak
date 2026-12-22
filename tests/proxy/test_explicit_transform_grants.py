@@ -99,8 +99,9 @@ _OPENAI_BEARER = "Bearer sk-" + "proj-test"
 @pytest.fixture(autouse=True)
 def _isolate_env_and_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Isolate filesystem state, guard stores, and process-global registries."""
-    for env_key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"):
+    for env_key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
         monkeypatch.delenv(env_key, raising=False)
+        monkeypatch.delenv(env_key.lower(), raising=False)
     usage_anchor.reset_for_testing()
     reset_schema_cache_for_testing()
     monkeypatch.setattr(tsr, "_registry", tsr.ToolSchemaRegistry())
@@ -236,14 +237,18 @@ def _start_proxy(
         request_hook=request_hook,
         compilation_mode=compilation_mode,
     )
-    srv._connection_pool._make_client = lambda: httpx.Client(transport=upstream)
+    monkeypatch.setattr(
+        srv._connection_pool,
+        "_make_client",
+        lambda: httpx.Client(transport=upstream, trust_env=False),
+    )
     threading.Thread(target=srv.start, kwargs={"blocking": True}, daemon=True).start()
 
     base_url = f"http://127.0.0.1:{port}"
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         try:
-            r = httpx.get(f"{base_url}/health", timeout=0.5)
+            r = httpx.get(f"{base_url}/health", timeout=0.5, trust_env=False)
             if r.status_code == 200:
                 return srv, base_url
         except Exception:
@@ -553,6 +558,7 @@ def test_byte_exact_handler_preserves_outbound_bytes_bit_for_bit(monkeypatch: py
             },
             content=raw_bytes,
             timeout=5.0,
+            trust_env=False,
         )
         assert r1.status_code == 200
         assert captured[0]["body"] == raw_bytes
@@ -573,6 +579,7 @@ def test_byte_exact_handler_preserves_outbound_bytes_bit_for_bit(monkeypatch: py
             },
             content=raw_bytes,
             timeout=5.0,
+            trust_env=False,
         )
         assert r2.status_code == 200
         assert captured[1]["body"] == raw_bytes
@@ -616,6 +623,7 @@ def test_byte_exact_handler_strips_explicit_tpk_and_tip_control_directives(
                 },
                 json=payload,
                 timeout=5.0,
+                trust_env=False,
             )
             assert resp.status_code == 200
             sent = captured[idx]["body"]
@@ -700,6 +708,7 @@ def test_handler_exercises_all_six_normalized_transforms_and_receipt_fields(
             },
             json=req_payload,
             timeout=5.0,
+            trust_env=False,
         )
         assert resp.status_code == 200
         assert len(captured) == 1
@@ -762,6 +771,7 @@ def test_handler_exercises_all_six_normalized_transforms_and_receipt_fields(
                 "messages": [{"role": "user", "content": "[TIP: allow=once] legacy alias"}],
             },
             timeout=5.0,
+            trust_env=False,
         )
         assert resp_tip.status_code == 200
         assert b"[TIP:" not in captured[1]["body"]
@@ -827,6 +837,7 @@ def test_handler_respects_restricted_normalized_transform_grants(monkeypatch: py
                 "messages": [{"role": "user", "content": "hello"}],
             },
             timeout=5.0,
+            trust_env=False,
         )
         assert resp.status_code == 200
         assert len(captured) == 1
@@ -882,6 +893,7 @@ def test_privacy_scan_blocks_on_byte_exact_route_without_dlp_redact_grant(
                 "messages": [{"role": "user", "content": f"secret={_SYNTHETIC_AWS_KEY}"}],
             },
             timeout=5.0,
+            trust_env=False,
         )
         assert resp.status_code == 403
         assert resp.json()["error"]["type"] == expected_error_type
@@ -935,6 +947,7 @@ def test_final_privacy_scan_blocks_post_transform_secret_without_dlp_redact_gran
                 "messages": [{"role": "user", "content": "clean inbound prompt"}],
             },
             timeout=5.0,
+            trust_env=False,
         )
         assert resp.status_code == 403
         assert resp.json()["error"]["type"] == "dlp_block"
@@ -992,6 +1005,7 @@ def test_approved_replay_does_not_reapply_mutations_and_runs_final_dlp(
                 "messages": [{"role": "user", "content": "word " * 2500}],
             },
             timeout=5.0,
+            trust_env=False,
         )
         assert r1.status_code == 402
         assert r1.json()["error"].get("pending_id")
@@ -1011,6 +1025,7 @@ def test_approved_replay_does_not_reapply_mutations_and_runs_final_dlp(
                 "messages": [{"role": "user", "content": "yes"}],
             },
             timeout=5.0,
+            trust_env=False,
         )
         assert r2.status_code == 200
         assert hook_calls == 1, "Approved replay must NOT reapply mutating request_hook"
@@ -1044,6 +1059,7 @@ def test_approved_replay_does_not_reapply_mutations_and_runs_final_dlp(
                 ],
             },
             timeout=5.0,
+            trust_env=False,
         )
         assert r3.status_code == 402
         assert len(captured) == 1
@@ -1061,6 +1077,7 @@ def test_approved_replay_does_not_reapply_mutations_and_runs_final_dlp(
                 "messages": [{"role": "user", "content": "yes"}],
             },
             timeout=5.0,
+            trust_env=False,
         )
         assert r4.status_code == 403
         assert r4.json()["error"]["type"] == "dlp_block"

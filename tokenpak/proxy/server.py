@@ -3364,10 +3364,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 _active_dlp_mode = _dlp.mode if _dlp is not None else _dlp_configured_mode
                 if _active_dlp_mode in ("redact", "block"):
                     _dlp_log.getLogger(__name__).warning(
-                        "tokenpak.dlp: scan error in %s mode (fail-closed): %s: %s",
+                        "tokenpak.dlp: scan error in %s mode (fail-closed): %s",
                         _active_dlp_mode,
                         type(_dlp_exc).__name__,
-                        _dlp_exc,
                     )
                     _dlp_err = json.dumps(
                         {
@@ -3389,9 +3388,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     self.wfile.write(_dlp_err)
                     return
                 _dlp_log.getLogger(__name__).debug(
-                    "tokenpak.dlp: scan error (passthrough): %s: %s",
+                    "tokenpak.dlp: scan error (passthrough): %s",
                     type(_dlp_exc).__name__,
-                    _dlp_exc,
                 )
 
         # A replayed request, one without its TIP directive or a redacted one is another body.
@@ -3896,10 +3894,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _active_post_mode = _post_dlp.mode if _post_dlp is not None else _post_dlp_mode
                     if _active_post_mode in ("redact", "block"):
                         _post_dlp_log.getLogger(__name__).warning(
-                            "tokenpak.dlp: post-transform scan error in %s mode (fail-closed): %s: %s",
+                            "tokenpak.dlp: post-transform scan error in %s mode (fail-closed): %s",
                             _active_post_mode,
                             type(_post_dlp_exc).__name__,
-                            _post_dlp_exc,
                         )
                         _dlp_err = json.dumps(
                             {
