@@ -39,12 +39,13 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from types import TracebackType
 from typing import Callable, Iterator, cast
 
 from tokenpak.core.runtime import _launch_lease
+from tokenpak.platform import process
 
 try:
     import tomllib
@@ -87,6 +88,14 @@ _PROCESS_LIVE = "live"
 _PROCESS_DEAD = "dead-or-reused"
 _PROCESS_UNKNOWN = "unknown"
 _PROCESS_OBSERVED = "observed"
+#: ``codex_pid`` while the launcher has not started Codex, and while Codex is not known.
+_CODEX_NOT_STARTED = 0
+_CODEX_UNKNOWN = -1
+#: How long to look for Codex, how often, and how long the program that the launcher
+#: started can still turn out to be only a wrapper with the same name.
+_CODEX_SEARCH_S = 30.0
+_CODEX_SEARCH_STEP_S = 0.25
+_CODEX_WRAPPER_S = 1.0
 _ENDED_STATES = frozenset("ZXx")
 
 RETENTION_MAX_HOMES = 5
@@ -249,6 +258,11 @@ class PidSentinel:
     origin: str | None = None
     #: The start of ``pid`` as a text that does not depend on the time zone.
     started: str = ""
+    #: Codex itself. ``pid`` is the program that the launcher started, and that can
+    #: be a wrapper: Codex continues when only its wrapper is killed. The two
+    #: fields do not decide whose record this is, because they are filled in later.
+    codex_pid: int = field(default=-1, compare=False)
+    codex_started: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -963,6 +977,8 @@ def _sentinel_from_data(data: object) -> PidSentinel | None:
             home=str(data["home"]),
             origin=None if data.get("origin") is None else str(data["origin"]),
             started=str(data.get("started", "")),
+            codex_pid=int(data.get("codex_pid", _CODEX_UNKNOWN)),
+            codex_started=str(data.get("codex_started", "")),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -1045,16 +1061,21 @@ def _sentinel_liveness(
     *,
     expected_home: Path | None = None,
     proc_root: Path = Path("/proc"),
+    with_codex: bool = True,
 ) -> str:
-    """Return live, proven-dead/reused, or unknown incarnation evidence."""
+    """Return live, proven-dead/reused, or unknown incarnation evidence.
+
+    A session is dead only when the recorded process and Codex are both dead.
+    ``with_codex=False`` asks only for the recorded process.
+    """
     if expected_home is not None:
         try:
             if Path(sentinel.home).resolve() != expected_home.resolve():
                 return _PROCESS_UNKNOWN
         except OSError:
             return _PROCESS_UNKNOWN
-    evidence, identity = _process_identity_evidence(sentinel.pid, proc_root=proc_root)
     if sentinel.origin is None:
+        evidence, identity = _process_identity_evidence(sentinel.pid, proc_root=proc_root)
         # A lease of an older version does not tell on which computer its process
         # is absent. Linux has always accepted the absence.
         if evidence == _PROCESS_DEAD and not _reads_proc(proc_root):
@@ -1063,9 +1084,11 @@ def _sentinel_liveness(
             return evidence
         same = identity[1] == sentinel.start_time_ticks
         return _PROCESS_LIVE if same and identity[0] not in _ENDED_STATES else _PROCESS_DEAD
-    liveness = _incarnation_liveness(
-        sentinel.pid, sentinel.started, evidence, identity, proc_root=proc_root
-    )
+    liveness = _incarnation_liveness(sentinel.pid, sentinel.started, proc_root)
+    if liveness == _PROCESS_DEAD and with_codex and sentinel.codex_pid != _CODEX_NOT_STARTED:
+        if sentinel.codex_pid < 0:
+            return _PROCESS_UNKNOWN
+        liveness = _incarnation_liveness(sentinel.codex_pid, sentinel.codex_started, proc_root)
     # A process with this number and start time is the one of the lease, also when
     # the name of the computer has changed. Its absence proves nothing elsewhere.
     if liveness == _PROCESS_DEAD and sentinel.origin != _launch_lease._computer():
@@ -1073,15 +1096,9 @@ def _sentinel_liveness(
     return liveness
 
 
-def _incarnation_liveness(
-    pid: int,
-    started: str,
-    evidence: str,
-    identity: tuple[str, int] | None,
-    *,
-    proc_root: Path,
-) -> str:
+def _incarnation_liveness(pid: int, started: str, proc_root: Path) -> str:
     """Whether the process *pid* that began at *started* still runs."""
+    evidence, identity = _process_identity_evidence(pid, proc_root=proc_root)
     if evidence != _PROCESS_OBSERVED or identity is None:
         return evidence
     if identity[0] in _ENDED_STATES:
@@ -1090,6 +1107,32 @@ def _incarnation_liveness(
     if not started or not now:
         return _PROCESS_UNKNOWN
     return _PROCESS_LIVE if now == started else _PROCESS_DEAD
+
+
+def _is_codex(name: str) -> bool:
+    return re.fullmatch(r"codex(-.*)?", name.lower().removesuffix(".exe")) is not None
+
+
+def _codex_of(root: int, *, settled: bool) -> int | None:
+    """The process of Codex at or below *root*, 0 when *root* has ended.
+
+    ``None``: not known yet. *settled* says that *root* had the time to start
+    another Codex if it is only a wrapper.
+    """
+    processes = process.table()
+    if root not in processes:
+        return 0 if processes else None
+    family = [root]
+    for parent in family:  # The list grows while it is read.
+        family += [
+            pid
+            for pid, (above, _name) in processes.items()
+            if above == parent and pid not in family
+        ]
+    below = [pid for pid in family[1:] if _is_codex(processes[pid][1])]
+    if below:
+        return below[0]
+    return root if settled and _is_codex(processes[root][1]) else None
 
 
 def sentinel_is_live(
@@ -1307,10 +1350,12 @@ def _inspect_sentinel_temp_artifacts(
                 if candidate is None or candidate.mode != MODE_ISOLATED:
                     unsafe = True
                     continue
+                # The record beside it tells about Codex.
                 liveness = _sentinel_liveness(
                     candidate,
                     expected_home=path,
                     proc_root=proc_root,
+                    with_codex=False,
                 )
                 if liveness == _PROCESS_UNKNOWN:
                     unsafe = True
@@ -2431,10 +2476,12 @@ def _recover_sentinel_temps(
             if dir_fd is not None:
                 _fsync_directory(dir_fd)
             continue
+        # The record beside it tells about Codex.
         liveness = _sentinel_liveness(
             candidate,
             expected_home=path.parent,
             proc_root=proc_root,
+            with_codex=False,
         )
         if liveness == _PROCESS_LIVE:
             if shared_home:
@@ -2523,6 +2570,8 @@ class SessionLease:
         self.owns_sentinel = owns_sentinel
         self._released = False
         self._handoff_temp: tuple[str, tuple[int, int], PidSentinel] | None = None
+        self._search: threading.Thread | None = None
+        self._search_end = threading.Event()
 
     def assert_home_binding(self) -> None:
         """Fail if the selected pathname no longer names the pinned home."""
@@ -2658,6 +2707,7 @@ class SessionLease:
                             home=str(paths.home.resolve()),
                             origin=_launch_lease._computer(),
                             started=started,
+                            codex_pid=_CODEX_NOT_STARTED,
                         )
                         owns = claim(sentinel)
                 finally:
@@ -2673,6 +2723,7 @@ class SessionLease:
                     home=str(paths.home.resolve()),
                     origin=_launch_lease._computer(),
                     started=started,
+                    codex_pid=_CODEX_NOT_STARTED,
                 )
                 owns = claim(sentinel)
             return cls(
@@ -2697,6 +2748,8 @@ class SessionLease:
             current = read_pid_sentinel(self.paths.pid_sentinel, dir_fd=self.home_fd)
             if current != self.sentinel:
                 raise HomeInUseError("PID sentinel ownership changed before child launch")
+            # From here, Codex can run without a record of its number.
+            self._rewrite(replace(self.sentinel, codex_pid=_CODEX_UNKNOWN))
             name, identity = _create_sentinel_temp(
                 self.paths.pid_sentinel,
                 self.sentinel,
@@ -2704,6 +2757,49 @@ class SessionLease:
                 phase="transfer",
             )
             self._handoff_temp = (name, identity, self.sentinel)
+
+    def _rewrite(self, sentinel: PidSentinel) -> None:
+        """Replace the own record. The caller holds the guard and has checked the owner."""
+        _write_sentinel_atomic(
+            self.paths.pid_sentinel,
+            sentinel,
+            dir_fd=self.home_fd,
+            phase="acquire",
+            replace_existing=True,
+        )
+        self.sentinel = sentinel
+
+    def follow(self, pid: int) -> None:
+        """Transfer the lease to *pid*, and then also record Codex if *pid* is a wrapper."""
+        self.transfer_to(pid)
+        if self.owns_sentinel:
+            self._search = threading.Thread(
+                target=self._search_codex, args=(pid,), name="tokenpak-codex-search", daemon=True
+            )
+            self._search.start()
+
+    def _search_codex(self, root: int) -> None:
+        """Until this succeeds, a killed session stays unknown and is not replaced."""
+        begun = time.monotonic()
+        while not self._search_end.wait(_CODEX_SEARCH_STEP_S):
+            waited = time.monotonic() - begun
+            with contextlib.suppress(Exception):
+                pid = _codex_of(root, settled=waited >= _CODEX_WRAPPER_S)
+                if pid == 0 or (pid is not None and self._record_codex(pid)):
+                    return
+            if waited > _CODEX_SEARCH_S:
+                return
+
+    def _record_codex(self, pid: int) -> bool:
+        identity = _proc_identity(pid, self.proc_root)
+        started = _started(pid, identity[1], self.proc_root) if identity else ""
+        if not started:
+            return False
+        with self._mutation_guard():
+            if read_pid_sentinel(self.paths.pid_sentinel, dir_fd=self.home_fd) != self.sentinel:
+                return True  # Another program has changed the record. Leave it.
+            self._rewrite(replace(self.sentinel, codex_pid=pid, codex_started=started))
+        return True
 
     def transfer_to(self, pid: int) -> None:
         """Transfer the lease to the spawned child process incarnation."""
@@ -2788,6 +2884,9 @@ class SessionLease:
         """Remove only the still-matching sentinel owned by this session."""
         if self._released:
             return False
+        self._search_end.set()
+        if self._search is not None:
+            self._search.join()
         if not self.owns_sentinel:
             # Never touch a sentinel another live session owns; just drop the
             # pinned descriptor this launch is holding.
