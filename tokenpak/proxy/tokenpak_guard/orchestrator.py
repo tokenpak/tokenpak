@@ -94,8 +94,16 @@ _EXPIRE_SWEEP_LOCK = threading.Lock()
 _LAST_EXPIRE_SWEEP = 0.0
 
 
-def _estimate_anchored(body: bytes, model: str, session_id: str):
+def _estimate_anchored(body: bytes, model: str, session_id: str, *, target_url: str = ""):
+    from .estimator import is_embedding_endpoint
+
     projection = project_or_none(body, model, session_id)
+    if is_embedding_endpoint(target_url):
+        return (
+            run_estimate(body, model, projection=projection, target_url=target_url)
+            if projection
+            else run_estimate(body, model, target_url=target_url)
+        )
     return (
         run_estimate(body, model, projection=projection)
         if projection
@@ -200,6 +208,7 @@ class InboundGuardContext:
     resent_hold: bool = False
     cross_merged_directive: Optional[TIPDirective] = None
     cross_merged_held_blob: bytes = b""
+    non_conversational: bool = False
 
 
 @dataclass(frozen=True)
@@ -256,10 +265,22 @@ def _resolve_pending_step(
     try:
         from .replay import resolve_pending
 
+        expired = existing_pending.expires_at <= time.time()
         intent = parse_intent(forward_body, reply_at)
         if any_no and parse_intent(forward_body, 1) == Intent.NEGATIVE:
             intent = Intent.NEGATIVE
         if not has_human_text(forward_body) and not _tip_acts(tip_directive):
+            if expired:
+                return (
+                    None,
+                    forward_body,
+                    None,
+                    None,
+                    "",
+                    tip_directive,
+                    existing_pending.pending_id,
+                    False,
+                )
             return (
                 _held_response(existing_pending),
                 forward_body,
@@ -276,7 +297,6 @@ def _resolve_pending_step(
             and (tip_directive.allow_scope or tip_directive.bypass)
             and intent != Intent.NEGATIVE
         )
-        expired = existing_pending.expires_at <= time.time()
         if not _tip_acts(tip_directive) and (
             resent
             or existing_pending.request_hash == request_hash
@@ -423,6 +443,14 @@ def _resolve_pending_step(
         )
 
 
+def _route_scope_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Preserve proxy-managed route scope on fallback hold lookups."""
+    for k, v in headers.items():
+        if str(k).lower() == "x-tokenpak-route-scope" and str(v).strip():
+            return {"X-TokenPak-Route-Scope": str(v).strip()}
+    return {}
+
+
 def prepare_inbound(
     body: bytes,
     model: str,
@@ -430,6 +458,7 @@ def prepare_inbound(
     headers: dict[str, str],
     *,
     config: Optional[SpendGuardConfig] = None,
+    target_url: str = "",
     _spent: Optional[list[bool]] = None,
 ) -> InboundGuardResult:
     """Phase 1: inbound control resolution on the raw client body.
@@ -448,6 +477,34 @@ def prepare_inbound(
     # Disabled → forward unchanged. This is the soft-launch path.
     if not cfg.enabled:
         return InboundGuardResult(outcome=GuardOutcome.passthrough(body))
+
+    from .estimator import is_non_conversational_endpoint
+
+    if is_non_conversational_endpoint(target_url):
+        # Programmatic non-conversational endpoints (embeddings, batches,
+        # legacy completions, images, audio) never parse input as human
+        # Yes/No/[TPK:] replies and never interact with pending holds.
+        return InboundGuardResult(
+            context=InboundGuardContext(
+                cfg=cfg,
+                raw_body=body,
+                forward_body=body,
+                inbound_model=model,
+                session_id=session_id,
+                headers=headers,
+                subagent=_subagent(headers),
+                tip_directive=None,
+                tip_turn="",
+                directive_turn="",
+                spent=False,
+                scope_replay=None,
+                late_pending=None,
+                late_reply_hash="",
+                reply_at=0,
+                existing_pending_id="",
+                non_conversational=True,
+            )
+        )
 
     store = PendingStore(cfg.audit_db_path)
     subagent = _subagent(headers)
@@ -500,7 +557,9 @@ def prepare_inbound(
         if not subagent and existing is None:
             existing = store.latest_hold(session_id, headers=headers)
             if existing is None:
-                existing = store.latest_hold(session_id, model=model, headers={})
+                existing = store.latest_hold(
+                    session_id, model=model, headers=_route_scope_headers(headers)
+                )
         if not resent and (existing or tip_directive.bare):
             if not subagent:
                 approvals.revoke_session(session_scope_key, approval_key, session_id=session_id)
@@ -532,7 +591,9 @@ def prepare_inbound(
         spent.append(True)
 
     if not subagent and existing_pending is None and parse_intent(forward_body) == Intent.NEGATIVE:
-        existing_pending = store.latest_hold(session_id, model=model, headers={})
+        existing_pending = store.latest_hold(
+            session_id, model=model, headers=_route_scope_headers(headers)
+        )
 
     # Read-only directive turn-dedup check in Phase 1 (commits strictly in
     # Phase 3). For persistent grants (`15m`/`session`), defer the `used &&
@@ -671,6 +732,7 @@ def resolve_cross_model_hold(
     cfg = ctx.cfg
     if (
         not cfg.enabled
+        or ctx.non_conversational
         or final_model == ctx.inbound_model
         or ctx.subagent
         or ctx.scope_replay is not None
@@ -688,7 +750,9 @@ def resolve_cross_model_hold(
 
     model_pending = store.latest_hold(session_id, model=final_model, headers=headers)
     if model_pending is None and parse_intent(ctx.forward_body) == Intent.NEGATIVE:
-        model_pending = store.latest_hold(session_id, model=final_model, headers={})
+        model_pending = store.latest_hold(
+            session_id, model=final_model, headers=_route_scope_headers(headers)
+        )
     if model_pending is None:
         return InboundGuardResult(context=ctx)
 
@@ -825,6 +889,7 @@ def admit_final(
     final_model: str,
     *,
     target_url: str = "",
+    headless: bool = False,
 ) -> GuardOutcome:
     """Phase 3: single authoritative post-transform cost admission.
 
@@ -844,6 +909,7 @@ def admit_final(
         final_model,
         target_url=target_url,
         _spent=spent,
+        headless=headless,
     )
     if spent and outcome.kind in ("forward", "forward_modified", "replay"):
         outcome.tip_spent = True
@@ -857,6 +923,7 @@ def _admit_final(
     *,
     target_url: str,
     _spent: list[bool],
+    headless: bool = False,
 ) -> GuardOutcome:
     cfg = ctx.cfg
     if not cfg.enabled:
@@ -881,13 +948,17 @@ def _admit_final(
     eval_body = final_body
     reply_at = ctx.reply_at
 
+    from .estimator import is_non_conversational_endpoint
+
+    non_conversational = ctx.non_conversational or is_non_conversational_endpoint(target_url)
+
     # Execute deferred Phase 1 maintenance writes now that Phase 2 (Reroute /
     # transforms / final outbound DLP) has succeeded.
     if ctx.deferred_cancel and not subagent:
         approvals.revoke_session(session_scope_key, approval_key, session_id=session_id)
     if ctx.expired_to_discard:
         store.discard(ctx.expired_to_discard)
-    if not subagent:
+    if not subagent and not non_conversational:
         keep_id = (
             scope_replay.pending_id
             if scope_replay is not None
@@ -922,7 +993,12 @@ def _admit_final(
 
     # Unconditional post-transform anti-loop dedup (also protects Phase 3
     # retries from inserting duplicate holds for identical bodies/models).
-    if scope_replay is None and not subagent and not _tip_acts(tip_directive):
+    if (
+        scope_replay is None
+        and not subagent
+        and not non_conversational
+        and not _tip_acts(tip_directive)
+    ):
         post_hash = hash_request(eval_body, final_model)
         recent = store.recent_block_by_hash(post_hash, within_seconds=30.0, session_id=session_id)
         if (
@@ -987,6 +1063,7 @@ def _admit_final(
             final_model,
             target_url=target_url,
             _spent=_spent,
+            headless=headless,
         )
 
     # ── Estimate + decide (strictly on final post-transform body & model)
@@ -994,7 +1071,13 @@ def _admit_final(
     forward_body = eval_body
     body = ctx.raw_body
     try:
-        est = _estimate_anchored(forward_body, model, session_id)
+        from .estimator import is_embedding_endpoint
+
+        est = (
+            _estimate_anchored(forward_body, model, session_id, target_url=target_url)
+            if is_embedding_endpoint(target_url)
+            else _estimate_anchored(forward_body, model, session_id)
+        )
     except Exception as e:
         from . import _fail_closed_outcome
 
@@ -1197,6 +1280,15 @@ def _admit_final(
             )
 
         grant_helps = False
+        headless_advisory_note: Optional[str] = None
+        headless_advisory_decision: Optional[PreflightDecision] = None
+        total_projected_tokens = int(est.projected_input_tokens) + int(est.projected_output_tokens)
+        explicit_block_tokens_hit = bool(
+            headless
+            and cfg.block_tokens_explicit
+            and cfg.block_tokens > 0
+            and total_projected_tokens >= cfg.block_tokens
+        )
         if earlier_hold_expired and (
             decision.decision in ("allow", "warn") or decision.requires_approval
         ):
@@ -1204,7 +1296,99 @@ def _admit_final(
                 decision="block", reason="earlier_hold_expired", requires_approval=True, risk=est
             )
         elif (
-            decision.reason == "projected_exceeds_context_window_percent"
+            explicit_block_tokens_hit
+            and decision.decision in ("allow", "warn")
+            and not (
+                scope_replay is not None
+                and (tip_directive is None or tip_directive.allow_scope not in ("15m", "session"))
+            )
+            and not (
+                tip_directive is not None
+                and not tip_directive.limit_only
+                and tip_directive.allow_scope not in ("15m", "session")
+                and (
+                    tip_directive.allow_scope == "once"
+                    or tip_directive.max_cost_usd is not None
+                    or tip_directive.max_tokens is not None
+                )
+            )
+        ):
+            # On headless /p/<provider>/ routes, an operator-explicit block_tokens
+            # ceiling applies even on known-context models below the context-% band.
+            decision = PreflightDecision(
+                decision="block",
+                reason="projected_tokens_exceeded",
+                requires_approval=True,
+                threshold_hit=f"block_tokens>={cfg.block_tokens}",
+                risk=est,
+            )
+        elif (
+            headless
+            and not cfg.headless_enforce_soft
+            and decision.decision == "block"
+            and decision.requires_approval
+        ):
+            # Headless /p/<provider>/ profile: operator-set limits (dollar caps,
+            # explicit context %, explicit block_tokens, rolling caps, non-approvable
+            # blocks) and the 100% hard ceiling stay enforced as HTTP 402. Only the
+            # inherited default soft threshold downgrades to advisory forward while
+            # flowing through the normal allow path (preserving admission tickets,
+            # reservations, and receipts without consuming any active context grant).
+            pct_hard_stop_tokens: Optional[int] = (
+                int(model_max_context_tokens * cfg.hard_stop_context_window_percent / 100.0)
+                if model_max_context_tokens is not None and model_max_context_tokens > 0
+                else None
+            )
+            if est.batch_items:
+                from ._context_window import get_model_max_context
+
+                allowance_hit_pct_hard = any(
+                    item_in >= int(item_ctx * cfg.hard_stop_context_window_percent / 100.0)
+                    for item_model, item_in, _ in est.batch_items
+                    if (item_ctx := get_model_max_context(item_model)) and item_ctx > 0
+                )
+            else:
+                allowance_hit_pct_hard = bool(
+                    pct_hard_stop_tokens is not None
+                    and est.projected_input_tokens >= pct_hard_stop_tokens
+                )
+            inherited_context_soft = (
+                decision.reason == "projected_exceeds_context_window_percent"
+                and not cfg.default_context_window_percent_explicit
+                and not allowance_hit_pct_hard
+                and not explicit_block_tokens_hit
+            )
+            inherited_fallback_tokens = (
+                decision.reason == "projected_tokens_exceeded"
+                and (pct_hard_stop_tokens is None or bool(est.batch_items))
+                and not cfg.block_tokens_explicit
+                and not (
+                    cfg.hard_block_tokens > 0 and total_projected_tokens >= cfg.hard_block_tokens
+                )
+            )
+            if inherited_context_soft or inherited_fallback_tokens:
+                without_default_soft = decide(
+                    est,
+                    cfg,
+                    tip=tip_directive,
+                    session_running_cost_usd=session_running,
+                    model_max_context_tokens=model_max_context_tokens,
+                    context_soft_approved=True,
+                    request_soft_approved=inherited_fallback_tokens,
+                )
+                if without_default_soft.decision in ("allow", "warn"):
+                    headless_advisory_note = decision.threshold_hit or decision.reason
+                    headless_advisory_decision = decision
+                    decision = without_default_soft
+                else:
+                    decision = without_default_soft
+
+        if (
+            not earlier_hold_expired
+            and not headless
+            and headless_advisory_note is None
+            and not explicit_block_tokens_hit
+            and decision.reason == "projected_exceeds_context_window_percent"
             and session_id
             and (subagent or approvals.active(approval_key))
         ):
@@ -1328,6 +1512,30 @@ def _admit_final(
                     admission_ticket=admission_ticket,
                     audit_event="replay",
                 )
+            if headless_advisory_note is not None and headless_advisory_decision is not None:
+                _audit(
+                    cfg,
+                    "headless_advisory",
+                    session_id,
+                    background=True,
+                    decision_str="advisory",
+                    reason=headless_advisory_decision.reason,
+                    projected_cost=est.projected_cost_usd,
+                    projected_tokens=int(est.projected_input_tokens)
+                    + int(est.projected_output_tokens),
+                    tip=tip_directive,
+                )
+                kind_adv: OutcomeKind = (
+                    "forward_modified" if forward_body is not body else "forward"
+                )
+                return GuardOutcome(
+                    kind=kind_adv,
+                    body=forward_body,
+                    decision=headless_advisory_decision,
+                    admission_ticket=admission_ticket,
+                    audit_event="headless_advisory",
+                    advisory=headless_advisory_note,
+                )
             if decision.decision == "warn":
                 # Advisory only: queued so the forwarded request does not wait.
                 _audit(
@@ -1381,8 +1589,10 @@ def _admit_final(
                 audit_event="hard_block",
             )
 
-        # ── Block → store pending atomically, return block JSON
+        # ── Block → store pending atomically (unless non-conversational / non-approvable)
         _cancel_admission()  # blocked requests never reach the provider
+        if non_conversational and decision.requires_approval:
+            decision = replace(decision, requires_approval=False)
         if not decision.requires_approval:
             _audit(
                 cfg,
@@ -1526,6 +1736,7 @@ def evaluate(
     *,
     config: Optional[SpendGuardConfig] = None,
     target_url: str = "",
+    headless: bool = False,
 ) -> GuardOutcome:
     """Run the full pre-send pipeline (Phase 1 + Phase 3 with no transforms).
 
@@ -1540,6 +1751,7 @@ def evaluate(
         session_id,
         headers,
         config=config,
+        target_url=target_url,
         _spent=spent,
     )
     if prep.outcome is not None:
@@ -1551,6 +1763,7 @@ def evaluate(
         model,
         target_url=target_url,
         _spent=spent,
+        headless=headless,
     )
     if spent and outcome.kind in ("forward", "forward_modified", "replay"):
         outcome.tip_spent = True

@@ -10,11 +10,12 @@ import os
 import posixpath
 import re
 from dataclasses import dataclass
-from typing import Collection, Dict, Mapping, Optional
+from typing import Collection, Dict, Iterator, Mapping, Optional
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
 from tokenpak.core import shared_json
 from tokenpak.core.provider_contracts import (
+    ProviderSpec,
     builtin_intercept_hosts,
     builtin_provider_urls,
 )
@@ -24,6 +25,7 @@ from tokenpak.proxy.url_credentials import (
     credential_vendor_mismatch,
     has_google_key,
     is_placeholder_credential,
+    usable_key,
 )
 
 # Provider base URLs (derived from tokenpak.core.provider_contracts)
@@ -47,6 +49,216 @@ _SENSITIVE_ENDPOINT_QUERY_KEYS = frozenset(
         "token",
     }
 )
+
+
+_NAMED_PROVIDER_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_LITERAL_TOKENPAK_KEY = "tokenpak"
+
+
+def _has_ascii_control(value: str) -> bool:
+    """True when *value* contains any ASCII control character (0x00–0x1F or 0x7F)."""
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def parse_named_provider_path(path: str) -> Optional[tuple[str, str]]:
+    """Parse ``/p/<provider>/...`` into ``(provider_slug, stripped_upstream_path)``.
+
+    Returns ``None`` if *path* is not under ``/p/``. Raises ``ValueError`` if
+    *path* starts with ``/p/`` (or equals ``/p``) but carries a malformed
+    provider slug, control characters, fragment, backslash, encoded slash,
+    scheme-relative prefix, or path traversal segment.
+    """
+    if not path:
+        return None
+    raw_path, sep, query = path.partition("?")
+    if raw_path != "/p" and not raw_path.startswith("/p/"):
+        return None
+    if _has_ascii_control(raw_path) or "\\" in raw_path or "#" in raw_path:
+        raise ValueError("Forbidden character in named provider route path")
+    if _has_ascii_control(query) or "#" in query:
+        raise ValueError("Forbidden character in named provider route query")
+    remainder = raw_path[3:] if raw_path.startswith("/p/") else ""
+    if not remainder:
+        raise ValueError("Named provider route requires a provider slug: /p/<provider>/...")
+    slug, _, rest = remainder.partition("/")
+    norm_slug = slug.strip().lower()
+    if not _NAMED_PROVIDER_SLUG_RE.fullmatch(norm_slug):
+        raise ValueError(f"Invalid provider slug {slug!r} in named provider route")
+    if rest.startswith("/") or rest.startswith("@"):
+        raise ValueError("Leading '//' or '@' is forbidden in named provider route")
+    # Iteratively unquote each segment (up to 4 passes) to catch raw, double-,
+    # and triple-encoded traversal, slashes, backslashes, or ASCII controls.
+    for seg in rest.split("/"):
+        cand = seg
+        for _ in range(4):
+            if cand in ("..", ".") or "/" in cand or "\\" in cand or _has_ascii_control(cand):
+                raise ValueError(
+                    "Path traversal, encoded slash, or control byte is forbidden in named provider route"
+                )
+            next_cand = unquote(cand)
+            if next_cand == cand:
+                break
+            cand = next_cand
+        else:
+            if (
+                cand in ("..", ".")
+                or "/" in cand
+                or "\\" in cand
+                or _has_ascii_control(cand)
+                or unquote(cand) != cand
+            ):
+                raise ValueError(
+                    "Excessive percent-encoding or traversal is forbidden in named provider route"
+                )
+    upstream_path = f"/{rest}" if rest else "/"
+    if sep:
+        upstream_path = f"{upstream_path}?{query}"
+    return norm_slug, upstream_path
+
+
+def resolve_named_provider_url(spec: ProviderSpec, stripped_path: str) -> str:
+    """Build the upstream target URL for a named provider route without duplicate ``/v1``.
+
+    Delegates path joining and fixed-base query merging to
+    :func:`_join_upstream_url` and pins the resulting scheme and authority to
+    ``spec.base_url``.
+    """
+    url = _join_upstream_url(spec.base_url, stripped_path)
+    parsed_base = urlparse(spec.base_url)
+    parsed_url = urlparse(url)
+    if (
+        parsed_url.scheme.lower() != parsed_base.scheme.lower()
+        or parsed_url.netloc.lower() != parsed_base.netloc.lower()
+    ):
+        raise ValueError("Named provider route cannot alter upstream scheme or host")
+    return url
+
+
+UPSTREAM_CREDENTIAL_HEADERS = frozenset(
+    {
+        "api-key",
+        "anthropic-api-key",
+        "authorization",
+        "openai-api-key",
+        "x-api-key",
+        "x-goog-api-key",
+    }
+)
+
+
+def _iter_credential_header_values(
+    headers: Mapping[str, str],
+) -> Iterator[tuple[str, str, str]]:
+    """Yield ``(header_name, lower_name, raw_value)`` across every upstream credential header.
+
+    Uses ``headers.get_all(...)`` when available (e.g. ``http.client.HTTPMessage``)
+    so repeated headers of the same name are all inspected. Skips any
+    ``Authorization`` header carrying TokenPak's own proxy-auth token
+    (``TOKENPAK_PROXY_AUTH_TOKEN``), which authenticates the client to the proxy
+    and is stripped before upstream forwarding.
+    """
+    from .proxy_auth import _is_proxy_credential
+
+    seen_names: set[str] = set()
+    get_all = getattr(headers, "get_all", None)
+    for name in headers.keys():
+        low = str(name).lower()
+        if low not in UPSTREAM_CREDENTIAL_HEADERS or low in seen_names:
+            continue
+        seen_names.add(low)
+        values = get_all(name) if callable(get_all) else [headers[name]]
+        for val in values or ():
+            raw = str(val).strip()
+            if not raw:
+                continue
+            if low == "authorization" and _is_proxy_credential(raw):
+                continue
+            yield name, low, raw
+
+
+def _extract_credential_token(low_header_name: str, raw_value: str) -> str:
+    """Extract the credential token from a header value (stripping ``Bearer `` on Authorization)."""
+    raw = raw_value.strip()
+    if low_header_name == "authorization":
+        parts = raw.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            return parts[1].strip()
+    return raw
+
+
+def is_literal_tokenpak_key(headers: Mapping[str, str], query_key: str = "") -> bool:
+    """True when the caller sent the reserved literal ``tokenpak`` key sentinel."""
+    if (query_key or "").strip().lower() == _LITERAL_TOKENPAK_KEY:
+        return True
+    for _, low, raw in _iter_credential_header_values(headers):
+        if _extract_credential_token(low, raw).lower() == _LITERAL_TOKENPAK_KEY:
+            return True
+    return False
+
+
+def has_ambiguous_literal_tokenpak_credentials(
+    headers: Mapping[str, str],
+    query_keys: Collection[str] = (),
+) -> bool:
+    """True when literal ``tokenpak`` is combined with any other non-empty credential.
+
+    Inspects every upstream credential header in :data:`UPSTREAM_CREDENTIAL_HEADERS`
+    (including repeated headers) plus every raw ``?key=`` query value.
+    """
+    has_literal = False
+    has_other = False
+    for qk in query_keys:
+        val = str(qk).strip()
+        if not val:
+            continue
+        if val.lower() == _LITERAL_TOKENPAK_KEY:
+            has_literal = True
+        else:
+            has_other = True
+    for _, low, raw in _iter_credential_header_values(headers):
+        token = _extract_credential_token(low, raw)
+        if not token:
+            continue
+        if token.lower() == _LITERAL_TOKENPAK_KEY:
+            has_literal = True
+        else:
+            has_other = True
+    return has_literal and has_other
+
+
+def strip_literal_tokenpak_headers(fwd_headers: dict[str, str]) -> None:
+    """Remove any literal ``tokenpak`` credential headers across all credential header names."""
+    for name in list(fwd_headers.keys()):
+        low = name.lower()
+        if low not in UPSTREAM_CREDENTIAL_HEADERS:
+            continue
+        raw = str(fwd_headers[name]).strip()
+        if _extract_credential_token(low, raw).lower() == _LITERAL_TOKENPAK_KEY:
+            fwd_headers.pop(name, None)
+
+
+def resolve_named_provider_credential(
+    spec: ProviderSpec,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[tuple[str, str]]:
+    """Resolve the configured API key for *spec* strictly from its own env var.
+
+    Returns ``(header_name, header_value)`` or ``None`` if no usable non-placeholder
+    key is set. Never falls back across providers and never reads subscription OAuth tokens.
+    """
+    if not spec.api_key_env:
+        return None
+    source = os.environ if env is None else env
+    key = usable_key(source.get(spec.api_key_env))
+    if not key or is_placeholder_credential(key):
+        return None
+    fmt = (spec.wire_format or "").strip().lower()
+    if fmt == "anthropic-messages" or spec.name == "anthropic":
+        return "x-api-key", key
+    if fmt == "google-generative-ai" or spec.name == "google":
+        return "x-goog-api-key", key
+    return "Authorization", f"Bearer {key}"
 
 
 def _normalize_endpoint_host(hostname: str) -> str:

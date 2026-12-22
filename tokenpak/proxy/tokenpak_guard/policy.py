@@ -103,6 +103,7 @@ _KNOWN_SPEND_GUARD_KEYS: frozenset[str] = frozenset(
         "pending_ttl_seconds",
         "audit_db_path",
         "audit_min_cost_usd",
+        "headless_enforce_soft",
         "rolling_caps_enabled",
         "rolling_caps_window_seconds",
         "rolling_caps_per_agent_max_cost_usd",
@@ -371,6 +372,22 @@ class TokenPakGuardConfig:
     # without an agent header are held to these only: the built-in values must
     # not start to block traffic that the operator never limited.
     explicit_fleet_caps: tuple[str, ...] = field(default=(), repr=False)
+    # Opt-in toggle for headless /p/<provider>/ routes: when False (default),
+    # operator-set limits and the 100% hard ceiling stay enforced, while the
+    # inherited default 90% interactive-approval soft threshold emits an
+    # advisory header + receipt instead of holding for a human Yes/No reply.
+    headless_enforce_soft: bool = field(default=False, kw_only=True)
+    # True when ``default_context_window_percent`` or ``block_tokens`` was set
+    # explicitly by operator config, env var, or direct non-default construction.
+    # Headless /p/<provider>/ routes downgrade ONLY inherited defaults to advisory.
+    default_context_window_percent_explicit: bool = field(default=False, repr=False, kw_only=True)
+    block_tokens_explicit: bool = field(default=False, repr=False, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.default_context_window_percent != 90:
+            self.default_context_window_percent_explicit = True
+        if self.block_tokens != 500_000:
+            self.block_tokens_explicit = True
 
     def fleet_cap(self, name: str, *, tagged: bool) -> float:
         """Return per-fleet cap ``name`` as it applies to a request; 0 is off.
@@ -584,6 +601,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
     if "default_context_window_percent" in sg:
         try:
             cfg.default_context_window_percent = int(sg["default_context_window_percent"])
+            cfg.default_context_window_percent_explicit = True
         except (TypeError, ValueError):
             raise ValueError(
                 "spend_guard.default_context_window_percent must be an integer "
@@ -631,6 +649,8 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
                 # Set, even to a value that does not parse: an unparsable
                 # value keeps the fixed default, as before context scaling.
                 cfg.warn_tokens_explicit = True
+            if k == "block_tokens":
+                cfg.block_tokens_explicit = True
             if k.startswith("rolling_caps_per_"):
                 _set_rolling_cap(cfg, k, sg[k], int)
                 continue
@@ -668,11 +688,20 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
                 pass
     if "audit_db_path" in sg and sg["audit_db_path"]:
         cfg.audit_db_path = str(sg["audit_db_path"])
+    if "headless_enforce_soft" in sg:
+        cfg.headless_enforce_soft = _coerce_bool_strict(
+            sg["headless_enforce_soft"], name="headless_enforce_soft"
+        )
 
     # Env overrides (highest priority; canonical TOKENPAK_GUARD_* wins over
     # legacy TOKENPAK_SPEND_GUARD_* on conflict). Malformed boolean values
     # raise ValueError instead of silently disabling the guard.
     env = os.environ
+    if "TOKENPAK_GUARD_HEADLESS_ENFORCE_SOFT" in env:
+        cfg.headless_enforce_soft = _coerce_bool_strict(
+            env["TOKENPAK_GUARD_HEADLESS_ENFORCE_SOFT"],
+            name="TOKENPAK_GUARD_HEADLESS_ENFORCE_SOFT",
+        )
     _enabled_val, _enabled_key = resolve_guard_env(
         "TOKENPAK_GUARD_ENABLED", "TOKENPAK_SPEND_GUARD_ENABLED", env
     )
@@ -686,6 +715,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
     if "TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT" in env:
         try:
             cfg.default_context_window_percent = int(env["TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT"])
+            cfg.default_context_window_percent_explicit = True
         except (TypeError, ValueError):
             raise ValueError(
                 "TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT must be an integer in [0, 100]; "
@@ -696,6 +726,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
             cfg.default_context_window_percent = int(
                 env["TOKENPAK_SPEND_GUARD_CONTEXT_WINDOW_PERCENT"]
             )
+            cfg.default_context_window_percent_explicit = True
         except (TypeError, ValueError):
             raise ValueError(
                 "TOKENPAK_SPEND_GUARD_CONTEXT_WINDOW_PERCENT must be an integer in [0, 100]; "
@@ -837,6 +868,8 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
         if env_key in env:
             if attr == "warn_tokens":
                 cfg.warn_tokens_explicit = True  # see the config file case above
+            if attr == "block_tokens":
+                cfg.block_tokens_explicit = True
             if attr.startswith("rolling_caps_per_"):
                 _set_rolling_cap(cfg, attr, env[env_key], env_caster)
                 continue
@@ -1038,7 +1071,27 @@ def decide(
 
     # 1. Context-window-% hard stop — canonical absolute ceiling.
     #    No TIP/Yes/bypass crosses it. Fires before any TIP processing.
-    if pct_hard_stop_tokens is not None and input_tokens - allowance >= pct_hard_stop_tokens:
+    batch_items = getattr(estimate, "batch_items", ()) or ()
+    if batch_items:
+        from ._context_window import get_model_max_context
+
+        for item_model, item_in, item_unreadable in batch_items:
+            item_ctx = get_model_max_context(item_model)
+            if item_ctx is not None and item_ctx > 0:
+                item_hard = int(item_ctx * cfg.hard_stop_context_window_percent / 100.0)
+                if item_in - item_unreadable >= item_hard:
+                    return PreflightDecision(
+                        decision="hard_block",
+                        reason="projected_exceeds_context_window_hard_stop",
+                        requires_approval=False,
+                        threshold_hit=(
+                            f"hard_stop_context_window_percent>={cfg.hard_stop_context_window_percent}"
+                            f" max_context={item_ctx}"
+                            f" projected_input={item_in}"
+                        ),
+                        risk=estimate,
+                    )
+    elif pct_hard_stop_tokens is not None and input_tokens - allowance >= pct_hard_stop_tokens:
         return PreflightDecision(
             decision="hard_block",
             reason="projected_exceeds_context_window_hard_stop",
@@ -1069,7 +1122,7 @@ def decide(
     # and the token-band ceiling would otherwise pin the user to a
     # sub-context cap.
     if (
-        pct_hard_stop_tokens is None
+        (pct_hard_stop_tokens is None or bool(batch_items))
         and cfg.hard_block_tokens > 0
         and tokens - allowance >= cfg.hard_block_tokens
     ):
@@ -1127,24 +1180,48 @@ def decide(
 
     # 4. Context-window-% soft block (canonical). An operator can set it above
     #    the hard stop; then an allowance asks at the hard stop.
-    if pct_block_tokens is not None and pct_hard_stop_tokens is not None and allowance:
-        pct_block_tokens = min(pct_block_tokens, pct_hard_stop_tokens)
-    if (
-        pct_block_tokens is not None
-        and input_tokens >= pct_block_tokens
-        and not (context_scope or context_soft_approved or request_soft_approved)
-    ):
-        return PreflightDecision(
-            decision="block",
-            reason="projected_exceeds_context_window_percent",
-            requires_approval=True,
-            threshold_hit=(
-                f"default_context_window_percent>={cfg.default_context_window_percent}"
-                f" max_context={model_max_context_tokens}"
-                f" projected_input={input_tokens}"
-            ),
-            risk=estimate,
-        )
+    if batch_items:
+        if not (context_scope or context_soft_approved or request_soft_approved):
+            from ._context_window import get_model_max_context
+
+            for item_model, item_in, item_unreadable in batch_items:
+                item_ctx = get_model_max_context(item_model)
+                if item_ctx is not None and item_ctx > 0:
+                    item_soft = int(item_ctx * cfg.default_context_window_percent / 100.0)
+                    item_hard = int(item_ctx * cfg.hard_stop_context_window_percent / 100.0)
+                    if item_unreadable:
+                        item_soft = min(item_soft, item_hard)
+                    if item_in >= item_soft:
+                        return PreflightDecision(
+                            decision="block",
+                            reason="projected_exceeds_context_window_percent",
+                            requires_approval=True,
+                            threshold_hit=(
+                                f"default_context_window_percent>={cfg.default_context_window_percent}"
+                                f" max_context={item_ctx}"
+                                f" projected_input={item_in}"
+                            ),
+                            risk=estimate,
+                        )
+    else:
+        if pct_block_tokens is not None and pct_hard_stop_tokens is not None and allowance:
+            pct_block_tokens = min(pct_block_tokens, pct_hard_stop_tokens)
+        if (
+            pct_block_tokens is not None
+            and input_tokens >= pct_block_tokens
+            and not (context_scope or context_soft_approved or request_soft_approved)
+        ):
+            return PreflightDecision(
+                decision="block",
+                reason="projected_exceeds_context_window_percent",
+                requires_approval=True,
+                threshold_hit=(
+                    f"default_context_window_percent>={cfg.default_context_window_percent}"
+                    f" max_context={model_max_context_tokens}"
+                    f" projected_input={input_tokens}"
+                ),
+                risk=estimate,
+            )
 
     # 5a'. The hard dollar stop, reached only with the allowance.
     if (
@@ -1170,10 +1247,20 @@ def decide(
             risk=estimate,
         )
 
-    # 5c. Legacy token-band block — advisory fallback. Engaged only when
-    #     the context-window-% basis didn't have a known max-context to
-    #     denominate against (otherwise pct_block_tokens above handles it).
-    if pct_block_tokens is None and tokens >= effective_block_tokens and not request_soft_approved:
+    # 5c. Legacy token-band block — advisory fallback for unknown-context models
+    #     and aggregate token ceiling for multi-item batch payloads.
+    if batch_items:
+        if cfg.block_tokens > 0 and tokens >= cfg.block_tokens and not request_soft_approved:
+            return PreflightDecision(
+                decision="block",
+                reason="projected_tokens_exceeded",
+                requires_approval=True,
+                threshold_hit=f"block_tokens>={cfg.block_tokens}",
+                risk=estimate,
+            )
+    elif (
+        pct_block_tokens is None and tokens >= effective_block_tokens and not request_soft_approved
+    ):
         return PreflightDecision(
             decision="block",
             reason="projected_tokens_exceeded",

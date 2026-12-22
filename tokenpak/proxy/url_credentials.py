@@ -360,7 +360,7 @@ def has_google_key(url: str) -> bool:
     return any(map(usable_key, _google_keys(url.partition("?")[2])))
 
 
-def take_google_key(url: str) -> tuple[str, str]:
+def take_google_key(url: str, *, is_google: bool = False) -> tuple[str, str]:
     """Split a Google request URL into the URL without its API key, and the key.
 
     Google accepts the key as the ``key`` parameter and as the
@@ -369,7 +369,7 @@ def take_google_key(url: str) -> tuple[str, str]:
     """
     from tokenpak.proxy.circuit_breaker import provider_from_url
 
-    if "?" not in url or provider_from_url(url) != "google":
+    if "?" not in url or (not is_google and provider_from_url(url) != "google"):
         return url, ""
     parts = urlsplit(url)
     key = next(filter(str.strip, _google_keys(parts.query)), "")

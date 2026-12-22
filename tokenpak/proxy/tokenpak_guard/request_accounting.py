@@ -123,6 +123,7 @@ class RequestAccounting:
         *,
         precomputed_estimate=None,
         precomputed_decision=None,
+        target_url: str = "",
     ) -> GuardOutcome | None:
         if self.store is None:
             return None
@@ -136,10 +137,19 @@ class RequestAccounting:
         from ._context_window import get_model_max_context
         from ._gemini import guard_view
         from .block_response import hard_block
-        from .estimator import answer_count, estimate
+        from .estimator import (
+            _batch_item_payload,
+            _extract_batch_items,
+            _has_top_level_content,
+            answer_count,
+            estimate,
+            is_embedding_endpoint,
+            measure,
+        )
         from .policy import decide
         from .usage_anchor import project_or_none
 
+        is_emb = is_embedding_endpoint(target_url)
         if precomputed_estimate is not None:
             est = precomputed_estimate
         else:
@@ -147,11 +157,18 @@ class RequestAccounting:
                 # The same projection as the question to the user, so an approved
                 # request is not refused here for an estimate that is out of date.
                 projection = project_or_none(body, model, self.session_id)
-                est = (
-                    estimate(body, model, projection=projection)
-                    if projection
-                    else estimate(body, model)
-                )
+                if is_emb:
+                    est = (
+                        estimate(body, model, projection=projection, target_url=target_url)
+                        if projection
+                        else estimate(body, model, target_url=target_url)
+                    )
+                else:
+                    est = (
+                        estimate(body, model, projection=projection)
+                        if projection
+                        else estimate(body, model)
+                    )
             except Exception:
                 if self.config.accounting_basis == "provider_tokens":
                     raise ReservationUnavailable(
@@ -172,60 +189,141 @@ class RequestAccounting:
                 http_status=402,
                 decision=decision,
             )
-        payload = guard_view(shared_json.read(body))
-        declared = [
-            payload[k]
-            for k in ("max_tokens", "max_completion_tokens", "max_output_tokens")
-            if k in payload
-        ]
-        if (
-            any(type(value) is not int or value <= 0 for value in declared)
-            or len(set(declared)) > 1
-        ):
-            raise ValueError("ambiguous or invalid output-token limit")
-        output = pessimistic_output_reservation(
-            declared[0] if declared else None, context, est.projected_input_tokens
-        ) * answer_count(payload)
-        # Bound the projection against every known token-rate band, including
-        # long-context and one-hour writes. Assigned tier/region and extra fees
-        # may still be unknown; this is a projection, not a billed-cost bound.
-        # A predicted cache hit must never lower the pending reservation.
-        from tokenpak.models import get_pricing
+        raw_payload = shared_json.read(body)
+        payload = guard_view(raw_payload) if isinstance(raw_payload, dict) else {}
 
-        pricing = get_pricing(model)
-        input_rate = est.rates["input"]
-        output_rate = est.rates["output"]
-        if pricing is not None:
-            for rates in (pricing, *pricing.rate_bands):
-                input_rate = max(
-                    input_rate,
-                    rates.input_per_mtok,
-                    rates.cache_write_per_mtok or 0,
-                    rates.cache_read_per_mtok or 0,
-                )
-                output_rate = max(output_rate, rates.output_per_mtok)
-        reserved_input = est.projected_input_tokens
-        if self.config.accounting_basis == "provider_tokens":
-            if (
-                type(context) is not int
-                or context <= 0
-                or not declared
-                or pricing is None
-                or input_rate <= 0
-                or output_rate <= 0
-            ):
-                raise ReservationUnavailable(
-                    "provider-token admission requires a known context, rates and explicit output bound"
-                )
-            # A full context bound avoids treating the character heuristic as
-            # a maximum actual token count. The cost stays only a projection.
-            reserved_input = context
-        projection = Projection(
-            (reserved_input * input_rate + output * output_rate) / 1_000_000,
-            reserved_input,
-            output,
-            reserved_input,
+        from tokenpak.models import get_pricing, get_rates
+
+        def _worst_rates(
+            target_model: str,
+            target_input: int,
+            fallback_in: float | None = None,
+            fallback_out: float | None = None,
+        ) -> tuple[object, float, float]:
+            pr = get_pricing(target_model)
+            if fallback_in is None or fallback_out is None:
+                try:
+                    r = get_rates(target_model, input_tokens=target_input)
+                except Exception:
+                    r = {"input": 15.0, "output": 75.0}
+                in_r = max(0.0, float(r.get("input", 3.0)))
+                out_r = max(0.0, float(r.get("output", 15.0)))
+            else:
+                in_r = fallback_in
+                out_r = fallback_out
+            if pr is not None:
+                for rates in (pr, *pr.rate_bands):
+                    in_r = max(
+                        in_r,
+                        rates.input_per_mtok,
+                        rates.cache_write_per_mtok or 0,
+                        rates.cache_read_per_mtok or 0,
+                    )
+                    out_r = max(out_r, rates.output_per_mtok)
+            return pr, in_r, out_r
+
+        raw_batch_items = (
+            _extract_batch_items(raw_payload) if isinstance(raw_payload, dict) else None
         )
+        batch_items = (
+            raw_batch_items if raw_batch_items and not _has_top_level_content(raw_payload) else None
+        )
+        if batch_items is not None:
+            reserved_input = 0
+            output = 0
+            projected_cost = 0.0
+            for item in batch_items:
+                item_payload = _batch_item_payload(item)
+                if item_payload is None:
+                    raise ValueError("invalid batch item payload")
+                item_model = str(item_payload.get("model") or model or "")
+                item_context = get_model_max_context(item_model)
+                item_view = guard_view(item_payload)
+                item_decl = [
+                    item_view[k]
+                    for k in ("max_tokens", "max_completion_tokens", "max_output_tokens")
+                    if k in item_view
+                ]
+                if (
+                    any(type(value) is not int or value <= 0 for value in item_decl)
+                    or len(set(item_decl)) > 1
+                ):
+                    raise ValueError("ambiguous or invalid output-token limit")
+                sub = measure(item_view, item_model, _in_batch=True)
+                item_in = sub.cached + sub.fresh + sub.unreadable
+                item_out = (
+                    0
+                    if is_emb
+                    else pessimistic_output_reservation(
+                        item_decl[0] if item_decl else None, item_context, item_in
+                    )
+                    * answer_count(item_view)
+                )
+                item_pr, item_in_r, item_out_r = _worst_rates(item_model, item_in)
+                if self.config.accounting_basis == "provider_tokens":
+                    if (
+                        type(item_context) is not int
+                        or item_context <= 0
+                        or (not is_emb and not item_decl)
+                        or item_pr is None
+                        or item_in_r <= 0
+                        or (not is_emb and item_out_r <= 0)
+                    ):
+                        raise ReservationUnavailable(
+                            "provider-token admission requires a known context, rates and explicit output bound"
+                        )
+                    item_in = item_context
+                reserved_input += item_in
+                output += item_out
+                projected_cost += (item_in * item_in_r + item_out * item_out_r) / 1_000_000
+            projection = Projection(projected_cost, reserved_input, output, reserved_input)
+        else:
+            declared = [
+                payload[k]
+                for k in ("max_tokens", "max_completion_tokens", "max_output_tokens")
+                if k in payload
+            ]
+            if (
+                any(type(value) is not int or value <= 0 for value in declared)
+                or len(set(declared)) > 1
+            ):
+                raise ValueError("ambiguous or invalid output-token limit")
+            output = (
+                0
+                if is_emb
+                else pessimistic_output_reservation(
+                    declared[0] if declared else None, context, est.projected_input_tokens
+                )
+                * answer_count(payload)
+            )
+            pricing, input_rate, output_rate = _worst_rates(
+                model,
+                est.projected_input_tokens,
+                est.rates["input"],
+                est.rates["output"],
+            )
+            reserved_input = est.projected_input_tokens
+            if self.config.accounting_basis == "provider_tokens":
+                if (
+                    type(context) is not int
+                    or context <= 0
+                    or (not is_emb and not declared)
+                    or pricing is None
+                    or input_rate <= 0
+                    or (not is_emb and output_rate <= 0)
+                ):
+                    raise ReservationUnavailable(
+                        "provider-token admission requires a known context, rates and explicit output bound"
+                    )
+                # A full context bound avoids treating the character heuristic as
+                # a maximum actual token count. The cost stays only a projection.
+                reserved_input = context
+            projection = Projection(
+                (reserved_input * input_rate + output * output_rate) / 1_000_000,
+                reserved_input,
+                output,
+                reserved_input,
+            )
         caps = RollingCapsConfig(
             enabled=self.config.rolling_caps_enabled,
             window_seconds=self.config.rolling_caps_window_seconds,

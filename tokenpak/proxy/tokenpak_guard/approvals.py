@@ -17,16 +17,16 @@ __all__: list[str] = []
 
 def scope_key(session: str, model: str, headers: dict[str, str]) -> str:
     normalized = {str(k).lower(): str(v).strip() for k, v in headers.items()}
-    return hashlib.sha256(
-        json.dumps(
-            [
-                session,
-                model,
-                normalized.get("x-tokenpak-fleet", ""),
-                normalized.get("x-tokenpak-agent", ""),
-            ]
-        ).encode()
-    ).hexdigest()
+    parts = [
+        session,
+        model,
+        normalized.get("x-tokenpak-fleet", ""),
+        normalized.get("x-tokenpak-agent", ""),
+    ]
+    route_scope = normalized.get("x-tokenpak-route-scope", "")
+    if route_scope:
+        parts.append(route_scope)
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:

@@ -210,6 +210,7 @@ class RouteExecutionReceipt:
     cache_creation_ephemeral_5m_input_tokens: int = 0
     ttl_seconds: Optional[int] = None
     directive_stripped: bool = False
+    guard_advisory: str = ""
 
     def __post_init__(self) -> None:
         if self.connection_class not in _VALID_CONNECTION_CLASSES:
@@ -233,6 +234,7 @@ class RouteExecutionReceipt:
             "cache_creation_ephemeral_5m_input_tokens": self.cache_creation_ephemeral_5m_input_tokens,
             "ttl_seconds": self.ttl_seconds,
             "directive_stripped": self.directive_stripped,
+            "guard_advisory": self.guard_advisory,
         }
 
 

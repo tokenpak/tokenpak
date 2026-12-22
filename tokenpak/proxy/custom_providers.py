@@ -138,18 +138,80 @@ class CustomProvider:
         )
 
 
+def _raw_configured_provider_slug_counts() -> Counter[str]:
+    """Count normalized lowercase slugs directly in raw ``config.yaml`` before dedup.
+
+    Ensures case-variant names (e.g. ``West`` and ``west``) sharing a host/port
+    authority are still recognized as colliding for ``/p/<slug>/`` even when
+    :func:`load_custom_providers` deduplicated one by endpoint authority.
+    """
+    from tokenpak.core import config_loader as _cl
+
+    cfg = _cl.load_config()
+    providers_section = cfg.get("providers") if isinstance(cfg, dict) else None
+    if not isinstance(providers_section, dict):
+        return Counter()
+    counts: Counter[str] = Counter()
+    for name, entry in providers_section.items():
+        if isinstance(name, str) and isinstance(entry, dict) and name.strip():
+            counts[name.strip().lower()] += 1
+    return counts
+
+
 def build_provider_registry(
     custom_providers: Optional[list[CustomProvider]] = None,
     *,
     url_overrides: Optional[Mapping[str, str]] = None,
+    raw_slug_counts: Optional[Mapping[str, int]] = None,
 ) -> ProviderRegistry:
-    """Build a unified :class:`ProviderRegistry` from built-in and custom providers."""
+    """Build a unified :class:`ProviderRegistry` from built-in and custom providers.
+
+    Case-variant custom provider names that normalize to the same lowercase slug
+    (for example ``West`` and ``west``, whether on distinct endpoints or sharing
+    an authority) are skipped with a warning so proxy startup never fails and
+    ``/p/<slug>/`` never silently guesses based on config ordering while root
+    routing stays compatible.
+    """
     registry = ProviderRegistry(BUILTIN_PROVIDER_SPECS)
     providers = load_custom_providers() if custom_providers is None else custom_providers
+    slug_counts = Counter(cp.name.strip().lower() for cp in providers if cp.name.strip())
+    effective_raw_counts = (
+        raw_slug_counts
+        if raw_slug_counts is not None
+        else (_raw_configured_provider_slug_counts() if custom_providers is None else None)
+    )
+    if effective_raw_counts is not None:
+        for raw_slug, raw_count in effective_raw_counts.items():
+            if raw_count > slug_counts[raw_slug]:
+                slug_counts[raw_slug] = raw_count
     for cp in providers:
-        registry.register(cp.to_provider_spec(), override=False)
+        slug = cp.name.strip().lower()
+        if not slug:
+            logger.warning("custom_providers: skipping empty provider name in registry")
+            continue
+        if slug_counts[slug] > 1:
+            logger.warning(
+                "custom_providers: skipping ambiguous case-variant /p/%s/ entry %r "
+                "(multiple custom providers normalize to %r; root routing unaffected)",
+                slug,
+                cp.name,
+                slug,
+            )
+            continue
+        try:
+            registry.register(cp.to_provider_spec(), override=False)
+        except ValueError as exc:
+            logger.warning(
+                "custom_providers: skipping custom provider %r in ProviderRegistry (%s)",
+                cp.name,
+                exc,
+            )
     if url_overrides:
-        registry = registry.with_overrides(url_overrides)
+        provider_overrides = {
+            k: v for k, v in url_overrides.items() if k not in ("openai-chat", "openai-responses")
+        }
+        if provider_overrides:
+            registry = registry.with_overrides(provider_overrides)
     return registry
 
 

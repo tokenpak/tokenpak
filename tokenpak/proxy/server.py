@@ -95,7 +95,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING, Any, TypedDict, cast
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 import httpx
 
@@ -201,11 +201,18 @@ from .route_policy import build_route_plan, get_policy
 from .router import (
     GOOGLE_PATHS,
     INTERCEPT_HOSTS,
+    UPSTREAM_CREDENTIAL_HEADERS,
     ProviderRouter,
     estimate_cost,
+    has_ambiguous_literal_tokenpak_credentials,
+    is_literal_tokenpak_key,
     normalize_hostname,
+    parse_named_provider_path,
     path_model,
+    resolve_named_provider_credential,
+    resolve_named_provider_url,
     should_intercept,
+    strip_literal_tokenpak_headers,
 )
 from .startup import format_startup_report, run_startup_checks
 from .stats import CompressionStats
@@ -246,16 +253,23 @@ if TYPE_CHECKING:
     from tokenpak.proxy.custom_providers import CustomProvider
 
 
-_UPSTREAM_CREDENTIAL_HEADERS = frozenset(
-    {
-        "api-key",
-        "anthropic-api-key",
-        "authorization",
-        "openai-api-key",
-        "x-api-key",
-        "x-goog-api-key",
-    }
-)
+def _normalize_named_endpoint_path(raw_path: str) -> str:
+    """Percent-decode, strip ``;`` matrix params, and collapse empty segments for named routing."""
+    segments: list[str] = []
+    for seg in raw_path.split("/"):
+        cand = seg
+        for _ in range(4):
+            nxt = unquote(cand)
+            if nxt == cand:
+                break
+            cand = nxt
+        cleaned = cand.split(";", 1)[0]
+        if cleaned:
+            segments.append(cleaned)
+    return "/" + "/".join(segments) if segments else ""
+
+
+_UPSTREAM_CREDENTIAL_HEADERS = UPSTREAM_CREDENTIAL_HEADERS
 
 
 def _body_requests_stream(body: bytes) -> bool:
@@ -1859,6 +1873,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._send_json(ps.status())
             return
 
+        if (path.partition("?")[0] == "/p" or path.startswith("/p/")) and (
+            self._try_handle_named_provider("GET")
+        ):
+            return
+
         # Reject new proxied requests while shutting down
         if ps.shutdown.is_shutting_down and path.startswith("http"):
             self._send_503_shutdown()
@@ -2339,6 +2358,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self._send_app_endpoint_dispatch_error(_exc)
                 return
 
+        if (self.path.partition("?")[0] == "/p" or self.path.startswith("/p/")) and (
+            self._try_handle_named_provider("POST")
+        ):
+            return
+
         if ps.shutdown.is_shutting_down and self.path.startswith(("http", "/v1/", *GOOGLE_PATHS)):
             self._send_503_shutdown()
             return
@@ -2422,7 +2446,115 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     def _forward_resource_request(self, method: str) -> None:
         if self._admit_request():
+            if (self.path.partition("?")[0] == "/p" or self.path.startswith("/p/")) and (
+                self._try_handle_named_provider(method)
+            ):
+                return
             self._forward_full_url_or_google_path(method)
+
+    def _drain_small_request_body(self) -> None:
+        """Drain small unread request bodies before early 4xx/5xx refusals.
+
+        Prevents Windows TCP stacks from emitting RST (WinError 10053) when the
+        handler closes a connection that still has unread POST/PUT/PATCH bytes.
+        """
+        try:
+            cl = int(self.headers.get("Content-Length", "0") or "0")
+            if 0 < cl <= 65536:
+                self.rfile.read(cl)
+        except Exception:
+            pass
+
+    def _try_handle_named_provider(self, method: str) -> bool:
+        """Resolve and forward explicit ``/p/<provider>/...`` routes before root heuristics.
+
+        Returns ``False`` if ``self.path`` is not under ``/p/`` (leaving root
+        ``/`` handling byte-for-byte unchanged). Returns ``True`` whenever the
+        request was handled (either forwarded or answered locally with 404/503).
+        """
+        try:
+            parsed_named = parse_named_provider_path(self.path)
+        except ValueError as exc:
+            self._drain_small_request_body()
+            self._send_policy_refusal(404, "unknown_provider", str(exc))
+            return True
+        if parsed_named is None:
+            return False
+        ps = self._ps
+        if ps.shutdown.is_shutting_down:
+            self._drain_small_request_body()
+            self._send_503_shutdown()
+            return True
+        slug, stripped_path = parsed_named
+        spec = ps.provider_registry.get(slug)
+        if spec is None or (
+            spec.is_custom and spec.name not in ps._named_custom_provider_credentials
+        ):
+            self._drain_small_request_body()
+            self._send_policy_refusal(
+                404,
+                "unknown_provider",
+                f"Unknown TokenPak provider route '/p/{slug}/'.",
+            )
+            return True
+        if spec.name == "openai":
+            _raw_stripped = _normalize_named_endpoint_path(stripped_path.partition("?")[0]).lower()
+            _ep_override = ""
+            if _raw_stripped.endswith("/chat/completions") or "/chat/completions/" in _raw_stripped:
+                _ep_override = ps._env_upstream_overrides.get("openai-chat", "")
+            elif _raw_stripped.endswith("/responses") or "/responses/" in _raw_stripped:
+                _ep_override = ps._env_upstream_overrides.get("openai-responses", "")
+            if _ep_override:
+                from dataclasses import replace as _dc_replace
+
+                spec = _dc_replace(spec, base_url=_ep_override)
+        # Validate raw incoming query keys (including semicolon-delimited keys)
+        # BEFORE URL query merging can overwrite or percent-encode them.
+        _is_named_google_pre = spec.wire_format == "google-generative-ai"
+        _raw_q_keys: list[str] = []
+        if "?" in stripped_path:
+            from .url_credentials import _google_keys as _extract_query_keys
+
+            _raw_q_keys = [
+                k.strip() for k in _extract_query_keys(stripped_path.partition("?")[2]) if k.strip()
+            ]
+        if has_ambiguous_literal_tokenpak_credentials(self.headers, _raw_q_keys):
+            self._drain_small_request_body()
+            self._send_policy_refusal(
+                400,
+                "ambiguous_credential_header",
+                "Cannot combine the configured-key sentinel with another credential.",
+            )
+            return True
+        if any(k.lower() == "tokenpak" for k in _raw_q_keys) and not _is_named_google_pre:
+            self._drain_small_request_body()
+            self._send_policy_refusal(
+                400,
+                "invalid_credential_transport",
+                "Query-parameter configured-key sentinel is only supported on Google provider routes.",
+            )
+            return True
+        _pre_google_key = ""
+        if _is_named_google_pre and _raw_q_keys:
+            stripped_path, _pre_google_key = take_google_key(stripped_path, is_google=True)
+        try:
+            target_url = resolve_named_provider_url(spec, stripped_path)
+        except ValueError as exc:
+            self._drain_small_request_body()
+            self._send_policy_refusal(400, "invalid_provider_path", str(exc))
+            return True
+        self._named_provider_spec = spec
+        self._named_provider_headless = True
+        self._named_provider_raw_q_keys = _raw_q_keys
+        self._named_provider_google_key = _pre_google_key
+        try:
+            self._proxy_to(target_url, method)
+        finally:
+            self._named_provider_spec = None
+            self._named_provider_headless = False
+            self._named_provider_raw_q_keys = []
+            self._named_provider_google_key = ""
+        return True
 
     def _forward_full_url_or_google_path(self, method: str) -> None:
         """Forward a full URL, or a path that is for the Gemini API.
@@ -2590,7 +2722,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         except Exception:
             _replay_hdrs = {}
         for _hk, _hv in _replay_hdrs.items():
-            if str(_hk).lower() == "x-tokenpak-held-cache-markers-eligible":
+            if str(_hk).lower() in (
+                "x-tokenpak-held-cache-markers-eligible",
+                "x-tokenpak-route-scope",
+            ):
                 continue
             try:
                 self.headers[_hk] = _hv
@@ -2633,24 +2768,35 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def _proxy_to_inner(self, target_url: str, method: str) -> None:
         t0 = time.time()
         ps = self._ps
+        _named_spec = getattr(self, "_named_provider_spec", None)
+        _is_named_google = bool(
+            _named_spec is not None and _named_spec.wire_format == "google-generative-ai"
+        )
         # Final forwarding-boundary credential & encoding validation — runs
-        # unconditionally for every HTTP entry point (including /codex/* and
-        # absolute URLs) outside any broad exception handler.
+        # unconditionally for every HTTP entry point (including /codex/*,
+        # /p/<provider>/*, and absolute URLs) outside any broad exception handler.
         _dup_auth = has_duplicate_auth_headers(self.headers)
         if _dup_auth:
+            self._drain_small_request_body()
             self._send_policy_refusal(
                 400,
                 "duplicate_credential_header",
                 f"Duplicate authentication header {_dup_auth!r} is not allowed.",
             )
             return
-        _target_provider = ps.router._custom_provider_for_request(
-            target_url, self.headers
-        ) or ps.router._detect_provider_from_host(urlparse(target_url).netloc)
+        _target_provider = (
+            _named_spec.name
+            if _named_spec is not None
+            else (
+                ps.router._custom_provider_for_request(target_url, self.headers)
+                or ps.router._detect_provider_from_host(urlparse(target_url).netloc)
+            )
+        )
         _vendor_mismatch = credential_vendor_mismatch(
             self.headers, _target_provider, target_url=target_url
         )
         if _vendor_mismatch:
+            self._drain_small_request_body()
             self._send_policy_refusal(400, "credential_vendor_mismatch", _vendor_mismatch)
             return
         _raw_ce_list = (
@@ -2664,6 +2810,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         )
         _ce_headers = [v.strip() for v in _raw_ce_list if v and v.strip()]
         if len(_ce_headers) > 1 or any("," in v for v in _ce_headers):
+            self._drain_small_request_body()
             err_body = json.dumps(
                 {
                     "error": {
@@ -2680,7 +2827,37 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(err_body)
             return
-        target_url, _google_key = take_google_key(target_url)
+        if _named_spec is not None:
+            _q_keys: list[str] = list(getattr(self, "_named_provider_raw_q_keys", None) or ())
+            if "?" in target_url:
+                from .url_credentials import _google_keys as _extract_query_keys
+
+                _q_keys.extend(
+                    k.strip()
+                    for k in _extract_query_keys(target_url.partition("?")[2])
+                    if k.strip()
+                )
+            if has_ambiguous_literal_tokenpak_credentials(self.headers, _q_keys):
+                self._drain_small_request_body()
+                self._send_policy_refusal(
+                    400,
+                    "ambiguous_credential_header",
+                    "Cannot combine the configured-key sentinel with another credential.",
+                )
+                return
+            _has_lit_qkey = any(k.lower() == "tokenpak" for k in _q_keys)
+            if _has_lit_qkey and not _is_named_google:
+                self._drain_small_request_body()
+                self._send_policy_refusal(
+                    400,
+                    "invalid_credential_transport",
+                    "Query-parameter configured-key sentinel is only supported on Google provider routes.",
+                )
+                return
+        target_url, _google_key = take_google_key(target_url, is_google=_is_named_google)
+        _pre_gkey = getattr(self, "_named_provider_google_key", "") or ""
+        if _pre_gkey and not _google_key:
+            _google_key = _pre_gkey
         if _google_key and not self.headers.get("x-goog-api-key"):
             del self.headers["x-goog-api-key"]
             self.headers["x-goog-api-key"] = _google_key
@@ -2700,16 +2877,39 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         should_log = should_intercept(
             target_url, ps._intercept_hosts if ps._intercept_hosts is not None else INTERCEPT_HOSTS
         )
-        is_model_request = any(
-            endpoint in target_url
-            for endpoint in (
-                "/messages",
-                "/chat/completions",
-                "/responses",
-                ":generateContent",
-                ":streamGenerateContent",
+        if _named_spec is not None:
+            _p_path = _normalize_named_endpoint_path(parsed.path)
+            _p_low = _p_path.lower()
+            is_model_request = method == "POST" and (
+                _p_low.endswith("/messages")
+                or _p_low.endswith("/messages/batches")
+                or _p_low.endswith("/chat/completions")
+                or _p_low.endswith("/completions")
+                or _p_low.endswith("/embeddings")
+                or _p_low.endswith("/responses")
+                or _p_low.endswith("/responses/compact")
+                or _p_low.endswith("/responses/input_tokens")
+                or _p_low.endswith("/images/generations")
+                or _p_low.endswith("/audio/speech")
+                or _p_low.endswith("/batches")
+                or ":generatecontent" in _p_low
+                or ":streamgeneratecontent" in _p_low
+                or ":embedcontent" in _p_low
+                or ":batchembedcontents" in _p_low
+                or ":batchgeneratecontent" in _p_low
+                or ":predictlongrunning" in _p_low
             )
-        )
+        else:
+            is_model_request = any(
+                endpoint in target_url
+                for endpoint in (
+                    "/messages",
+                    "/chat/completions",
+                    "/responses",
+                    ":generateContent",
+                    ":streamGenerateContent",
+                )
+            )
 
         content_length = int(self.headers.get("Content-Length", 0))
         body: bytes | None = self.rfile.read(content_length) if content_length > 0 else None
@@ -2772,11 +2972,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if _cand and _cand != "unknown":
                 _detected_provider = _cand
         _plan_provider = (
-            ps.router._custom_provider_for_request(target_url, self.headers)
-            or _host_provider
-            or _detected_provider
-            or provider_from_url(target_url)
-            or "unknown"
+            _named_spec.name
+            if _named_spec is not None
+            else (
+                ps.router._custom_provider_for_request(target_url, self.headers)
+                or _host_provider
+                or _detected_provider
+                or provider_from_url(target_url)
+                or "unknown"
+            )
         )
         _route_plan = build_route_plan(
             route=_route,
@@ -2916,6 +3120,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _removed_tokens = 0
         _reroute_pre_sg_body = body
         _reroute_response_headers: dict[str, str] = {}
+        _guard_advisory: str = ""
+        _guard_advisory_headers: dict[str, str] = {}
+        _is_headless_guard = bool(getattr(self, "_named_provider_headless", False))
         _url_is_streaming = "streamGenerateContent" in target_url or "alt=sse" in target_url
 
         _sg_inbound_malformed = False
@@ -2953,6 +3160,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if not isinstance(_p, dict):
                     return (path_model(url) or fallback), strict
                 _raw_m = _p.get("model")
+                if (_raw_m is None or _raw_m == "") and isinstance(_p.get("requests"), list):
+                    for _b_item in _p["requests"]:
+                        if (
+                            isinstance(_b_item, dict)
+                            and isinstance(_b_item.get("params"), dict)
+                            and _b_item["params"].get("model") not in (None, "")
+                        ):
+                            _raw_m = _b_item["params"].get("model")
+                            break
                 if _raw_m is None or _raw_m == "":
                     return (path_model(url) or fallback), False
                 if isinstance(_raw_m, str):
@@ -3005,6 +3221,75 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 None if held_plan.permits(Transform.CACHE_MARKERS) else cache_markers(replay_body)
             )
 
+        # Pre-validate /p/<provider>/ credential availability, browser/HTTPS
+        # policy, and vendor mismatch BEFORE guard Phase 1/3 so a failed
+        # credential check never consumes a held approval or spend ticket.
+        if _named_spec is not None:
+            _pre_from_web_page = _is_from_web_page(self.headers)
+            _pre_target_https = parsed.scheme.lower() == "https"
+            _pre_target_loopback = (parsed.hostname or "").lower() in {
+                "127.0.0.1",
+                "localhost",
+                "::1",
+            }
+            if _pre_from_web_page and _named_spec.is_custom and not _named_spec.api_key_env:
+                self._refuse_sign_in("A request from a browser gets no configured key.")
+                return
+            if is_literal_tokenpak_key(self.headers, _google_key):
+                if _pre_from_web_page:
+                    self._refuse_sign_in("A request from a browser gets no configured key.")
+                    return
+                if not (_named_spec.is_custom and not _named_spec.api_key_env):
+                    if not (_pre_target_https or _pre_target_loopback):
+                        self._refuse_sign_in(
+                            f"Refusing to inject {(_named_spec.api_key_env or _named_spec.name)} "
+                            "over a non-HTTPS remote upstream URL."
+                        )
+                        return
+                    if resolve_named_provider_credential(_named_spec) is None:
+                        _missing_env = _named_spec.api_key_env or _named_spec.name
+                        self._refuse_sign_in(
+                            f"No configured credential for provider '{_named_spec.name}' "
+                            f"({_missing_env} is not set or not valid)."
+                        )
+                        return
+            else:
+                _pre_cred_hdrs = {
+                    _k: _v
+                    for _k, _v in dict(self.headers).items()
+                    if not (str(_k).lower() == "authorization" and _is_proxy_credential(str(_v)))
+                }
+                _pre_mismatch = credential_vendor_mismatch(
+                    _pre_cred_hdrs, _named_spec.name, target_url=target_url
+                )
+                if _pre_mismatch:
+                    self._send_policy_refusal(400, "credential_vendor_mismatch", _pre_mismatch)
+                    return
+                if should_log and is_model_request:
+                    _pre_google_fits = (
+                        provider_from_url(target_url) == "google"
+                        or _is_named_google
+                        or _named_spec.wire_format == "google-generative-ai"
+                    )
+                    _pre_auth_err = validate_auth(
+                        {
+                            _k: _v
+                            for _k, _v in _pre_cred_hdrs.items()
+                            if _pre_google_fits or str(_k).lower() != "x-goog-api-key"
+                        }
+                    )[1]
+                    _pre_keyless_custom = _named_spec.is_custom and not _named_spec.api_key_env
+                    if _pre_auth_err and (
+                        not _pre_keyless_custom
+                        or _pre_from_web_page
+                        or _has_upstream_credential(_pre_cred_hdrs, target_url)
+                    ):
+                        if _pre_from_web_page:
+                            _pre_auth_err += " A request from a browser gets no configured key."
+                        self._refuse_sign_in(_pre_auth_err)
+                        return
+
+        _sg_custom_hdrs: dict[str, str] = {}
         if should_log and is_model_request and body:
             try:
                 from tokenpak.proxy import tokenpak_guard as _sg_mod
@@ -3020,19 +3305,31 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # MUST agree on the session key for header-less traffic.
                 _sg_session = _resolve_session_id(self.headers, "")
                 _sg_durable_guard = self._guard_accounting.store is not None
+                _sg_base_hdrs = {
+                    _k: _v
+                    for _k, _v in dict(self.headers).items()
+                    if str(_k).lower()
+                    not in ("x-tokenpak-held-cache-markers-eligible", "x-tokenpak-route-scope")
+                }
+                if _named_spec is not None:
+                    _scope_host = parsed.hostname or ""
+                    if ":" in _scope_host:
+                        _scope_host = f"[{_scope_host}]"
+                    _scope_port = f":{parsed.port}" if parsed.port else ""
+                    _sg_base_hdrs["X-TokenPak-Route-Scope"] = (
+                        f"p:{_named_spec.name}:{parsed.scheme}://{_scope_host}{_scope_port}{_p_path}"
+                    )
                 if getattr(_sg_mod, "evaluate", None) is not getattr(
                     _sg_mod, "_DEFAULT_EVALUATE", None
                 ):
                     # Preserve compatibility for callers/tests that explicitly wrap or
                     # stub tokenpak_guard.evaluate / spend_guard.evaluate: invoke their
-                    # patched evaluate once in Phase 3 after transforms and DLP.
+                    # patched evaluate once in Phase 3 after transforms and DLP, while
+                    # preserving proxy-managed route scope isolation on /p/<provider>/.
                     _sg_custom_evaluate = _sg_mod.evaluate
+                    _sg_custom_hdrs = _sg_base_hdrs
                 else:
-                    _sg_hdrs = {
-                        _k: _v
-                        for _k, _v in dict(self.headers).items()
-                        if str(_k).lower() != "x-tokenpak-held-cache-markers-eligible"
-                    }
+                    _sg_hdrs = dict(_sg_base_hdrs)
                     _sg_hdrs["X-TokenPak-Held-Cache-Markers-Eligible"] = (
                         "1"
                         if (
@@ -3041,16 +3338,21 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         )
                         else "0"
                     )
+                    from tokenpak.proxy.tokenpak_guard.estimator import (
+                        is_non_conversational_endpoint as _sg_is_non_conv,
+                    )
+
+                    _prep_kwargs: dict[str, Any] = {}
+                    if _sg_durable_guard:
+                        _prep_kwargs["config"] = self._guard_accounting.preflight_config
+                    if _sg_is_non_conv(target_url):
+                        _prep_kwargs["target_url"] = target_url
                     _sg_prep = _sg_mod.prepare_inbound(
                         body,
                         _sg_model,
                         _sg_session,
                         _sg_hdrs,
-                        **(
-                            {"config": self._guard_accounting.preflight_config}
-                            if _sg_durable_guard
-                            else {}
-                        ),
+                        **_prep_kwargs,
                     )
                     if _sg_prep.outcome is not None:
                         if _sg_prep.outcome.kind not in ("forward", "forward_modified"):
@@ -3245,8 +3547,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         #   0 upstream dispatches); warn mode continues to fail open.
         if (
             os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0"
-            and should_log
-            and is_model_request
+            and (
+                (should_log and is_model_request)
+                or (_named_spec is not None and method in ("POST", "PUT", "PATCH"))
+            )
             and not _is_guard_replay
             and body
         ):
@@ -3258,7 +3562,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 from tokenpak.security.dlp import DLPScanner, _warn_findings
 
                 _dlp = DLPScanner()
-                _dlp_text = body.decode("utf-8", errors="replace")
+                try:
+                    _dlp_text = body.decode("utf-8")
+                    _dlp_body_is_utf8 = True
+                except UnicodeDecodeError:
+                    _dlp_text = body.decode("utf-8", errors="replace")
+                    _dlp_body_is_utf8 = False
+                _dlp_ct = str(self.headers.get("Content-Type", "")).strip().lower()
+                _dlp_is_binary_or_multipart = (not _dlp_body_is_utf8) or _dlp_ct.startswith(
+                    "multipart/"
+                )
                 if _dlp.mode == "warn":
                     # One warning per distinct set of rules per minute.
                     _warn_findings(
@@ -3270,27 +3583,40 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         ),
                     )
                 elif _dlp.mode == "redact":
-                    if _is_byte_preserved:
-                        # Byte-exact route: in-place redaction is forbidden
-                        # because re-serializing would break OAuth/cache/billing
-                        # fidelity. Scan both raw and decoded JSON strings and
-                        # block with HTTP 403 and recovery steps.
+                    if _is_byte_preserved or _dlp_is_binary_or_multipart:
+                        # Byte-exact routes and binary/multipart payloads cannot
+                        # be safely lossy-decoded and re-encoded in place. Scan
+                        # for secrets and block fail-closed on findings; leave
+                        # clean payloads bit-for-bit untouched.
                         _dlp_findings = _dlp.scan_request_text(_dlp_text)
                         if _dlp_findings:
+                            _block_type = (
+                                "dlp_block_byte_exact"
+                                if _is_byte_preserved
+                                else "dlp_block_binary_redact"
+                            )
+                            _block_reason = (
+                                "a byte-exact route where body redaction is prohibited."
+                                if _is_byte_preserved
+                                else "a binary or multipart payload where in-place text redaction would corrupt bytes."
+                            )
                             _warn_findings(
                                 _dlp_log.getLogger(__name__),
                                 _dlp_findings,
-                                action="detected on byte-exact route; request blocked",
+                                action=(
+                                    "detected on byte-exact route; request blocked"
+                                    if _is_byte_preserved
+                                    else "detected in binary/multipart payload; request blocked"
+                                ),
                             )
                             _dlp_err = json.dumps(
                                 {
                                     "error": {
-                                        "type": "dlp_block_byte_exact",
+                                        "type": _block_type,
                                         "message": (
                                             f"Request blocked by DLP scanner: "
-                                            f"{len(_dlp_findings)} secret(s) detected on a "
-                                            "byte-exact route where body redaction is "
-                                            "prohibited. Rewind or edit your message to "
+                                            f"{len(_dlp_findings)} secret(s) detected on "
+                                            f"{_block_reason} Rewind or edit your message to "
                                             "remove secrets, start a new session, or change "
                                             "mode (TOKENPAK_DLP_MODE=warn)."
                                         ),
@@ -3794,7 +4120,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     from tokenpak.security.dlp import DLPScanner, _warn_findings
 
                     _post_dlp = DLPScanner()
-                    _post_text = body.decode("utf-8", errors="replace")
+                    try:
+                        _post_text = body.decode("utf-8")
+                        _post_body_is_utf8 = True
+                    except UnicodeDecodeError:
+                        _post_text = body.decode("utf-8", errors="replace")
+                        _post_body_is_utf8 = False
+                    _post_ct = str(self.headers.get("Content-Type", "")).strip().lower()
+                    _post_binary_or_multipart = (not _post_body_is_utf8) or _post_ct.startswith(
+                        "multipart/"
+                    )
                     if _post_dlp.mode == "warn":
                         _warn_findings(
                             _post_dlp_log.getLogger(__name__),
@@ -3802,7 +4137,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             hint=" (detected after outbound transform)",
                         )
                     elif _post_dlp.mode == "redact":
-                        if _route_plan.permits(Transform.DLP_REDACT):
+                        if (
+                            _route_plan.permits(Transform.DLP_REDACT)
+                            and not _post_binary_or_multipart
+                        ):
                             _post_redacted = _post_dlp._redact_request_text(_post_text)
                             if _post_redacted != _post_text:
                                 body = _post_redacted.encode("utf-8")
@@ -3832,12 +4170,24 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         else:
                             _post_findings = _post_dlp.scan_request_text(_post_text)
                             if _post_findings:
+                                _post_is_bin_block = (
+                                    _post_binary_or_multipart
+                                    and _route_plan.permits(Transform.DLP_REDACT)
+                                )
                                 _dlp_err = json.dumps(
                                     {
                                         "error": {
-                                            "type": "dlp_block_byte_exact",
+                                            "type": (
+                                                "dlp_block_binary_redact"
+                                                if _post_is_bin_block
+                                                else "dlp_block_byte_exact"
+                                            ),
                                             "message": (
                                                 "Request blocked by post-transform DLP scanner "
+                                                "in a binary or multipart payload where in-place "
+                                                "text redaction would corrupt bytes."
+                                                if _post_is_bin_block
+                                                else "Request blocked by post-transform DLP scanner "
                                                 "on a route where redaction is disallowed."
                                             ),
                                             "rule_ids": [f.rule_id for f in _post_findings],
@@ -3915,16 +4265,32 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     )
 
                     if _sg_custom_evaluate is not None:
+                        import inspect as _inspect
+
+                        _custom_kwargs: dict[str, Any] = {}
+                        _accepts_kw = False
+                        _param_names: set[str] = set()
+                        try:
+                            _eval_sig = _inspect.signature(_sg_custom_evaluate)
+                            _param_names = set(_eval_sig.parameters.keys())
+                            _accepts_kw = any(
+                                p.kind == _inspect.Parameter.VAR_KEYWORD
+                                for p in _eval_sig.parameters.values()
+                            )
+                        except (TypeError, ValueError):
+                            pass
+                        if _sg_durable_guard and (_accepts_kw or "config" in _param_names):
+                            _custom_kwargs["config"] = self._guard_accounting.preflight_config
+                        if _is_headless_guard and (_accepts_kw or "headless" in _param_names):
+                            _custom_kwargs["headless"] = True
+                        if _accepts_kw or "target_url" in _param_names:
+                            _custom_kwargs["target_url"] = target_url
                         _sg_outcome = _sg_custom_evaluate(
                             body,
                             _sg_guard_model,
                             _sg_session,
-                            dict(self.headers),
-                            **(
-                                {"config": self._guard_accounting.preflight_config}
-                                if _sg_durable_guard
-                                else {}
-                            ),
+                            _sg_custom_hdrs or dict(self.headers),
+                            **_custom_kwargs,
                         )
                     else:
                         _sg_outcome = _sg_admit_final(
@@ -3932,6 +4298,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             body,
                             _sg_guard_model,
                             target_url=target_url,
+                            headless=_is_headless_guard,
                         )
                     _sg_admission_ticket = getattr(_sg_outcome, "admission_ticket", None)
                     _sg_outcome_decision = getattr(_sg_outcome, "decision", None)
@@ -3951,6 +4318,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _sg_anchor_body = body
                         _sg_admit_model = _sg_guard_model
                         model = _logged_model
+                        _adv_note = getattr(_sg_outcome, "advisory", None)
+                        if _adv_note:
+                            _guard_advisory = str(_adv_note)
+                            _guard_advisory_headers = {
+                                "X-TokenPak-Guard": "advisory",
+                                "X-TokenPak-Guard-Advisory": _guard_advisory,
+                            }
                     elif _sg_outcome.kind == "replay":
                         if _sg_outcome.body is not None:
                             body = _sg_outcome.body
@@ -4068,14 +4442,26 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     )
 
                     _rv = get_request_validator()
-                    if _rv.mode != "off":
-                        try:
-                            _route_for_validation = ps.router.route(
-                                target_url, dict(self.headers), body
-                            )
-                            _provider = _route_for_validation.provider
-                        except Exception:
-                            _provider = "unknown"
+                    _should_validate_schema = _rv.mode != "off" and (
+                        _named_spec is None
+                        or _p_low.endswith("/messages")
+                        or _p_low.endswith("/chat/completions")
+                        or ":generatecontent" in _p_low
+                        or ":streamgeneratecontent" in _p_low
+                    )
+                    if _should_validate_schema:
+                        if _named_spec is not None:
+                            _provider = _named_spec.wire_format
+                            if _provider == "google-generative-ai":
+                                _provider = "google"
+                        else:
+                            try:
+                                _route_for_validation = ps.router.route(
+                                    target_url, dict(self.headers), body
+                                )
+                                _provider = _route_for_validation.provider
+                            except Exception:
+                                _provider = "unknown"
                         _val_result = _rv.validate_bytes(body, target_url, _provider)
                         if not _val_result.valid and _rv.mode == "strict":
                             _err_payload = _val_result.to_error_response()
@@ -4097,7 +4483,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         client_has_auth = any(
             name.lower() in _UPSTREAM_CREDENTIAL_HEADERS for name in incoming_headers
         )
-        if provider_from_url(target_url) == "anthropic":
+        if provider_from_url(target_url) == "anthropic" or (
+            _named_spec is not None and _named_spec.name == "anthropic"
+        ):
             _route = _classify_route(self.path, self.headers)
             _allowlist = (
                 CLAUDE_CODE_HEADER_ALLOWLIST if _route == "claude-code" else LEGACY_HEADER_ALLOWLIST
@@ -4164,21 +4552,100 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # generic credential router, which could select an unrelated provider
         # secret. Client-supplied upstream credentials remain authoritative.
         _custom_provider = None
-        try:
-            _credential_route = ps.router.route(target_url, dict(self.headers), body)
-            _usage_parser_provider = _credential_route.provider or "unknown"
-            _custom_provider = ps._custom_provider_credentials.get(_credential_route.provider)
-        except Exception:
-            _custom_provider = None
+        if _named_spec is not None:
+            _usage_parser_provider = _named_spec.name
+            if _named_spec.is_custom:
+                _custom_provider = ps._named_custom_provider_credentials.get(
+                    _named_spec.name
+                ) or ps._custom_provider_credentials.get(_named_spec.name)
+        else:
+            try:
+                _credential_route = ps.router.route(target_url, dict(self.headers), body)
+                _usage_parser_provider = _credential_route.provider or "unknown"
+                _custom_provider = ps._custom_provider_credentials.get(_credential_route.provider)
+            except Exception:
+                _custom_provider = None
         _is_custom_route = _custom_provider is not None
-        if _custom_provider is None:
+        if _custom_provider is None and not _is_named_google:
             drop_google_key(fwd_headers, target_url)
         # Any web page can send a request to this port. It gets no credential of the user.
         _from_web_page = _is_from_web_page(self.headers)
-        _custom_injected = not _from_web_page and _inject_custom_provider_credential(
-            fwd_headers,
-            target_url,
-            _custom_provider,
+        _target_is_https = parsed.scheme.lower() == "https"
+        _target_is_loopback = (parsed.hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}
+
+        # ── Explicit /p/<provider>/ credential resolution ────────────────────
+        # Reserve literal API key "tokenpak" on /p/<provider>/ to inject the
+        # operator's configured credential strictly for that provider's own
+        # api_key_env. Never leaks "tokenpak" upstream, never crosses vendors,
+        # and never reads subscription OAuth tokens for API routes.
+        _named_cred_injected = False
+        _named_local_no_key = False
+        if _named_spec is not None:
+            if _from_web_page and _named_spec.is_custom and not _named_spec.api_key_env:
+                self._refuse_sign_in("A request from a browser gets no configured key.")
+                return
+            _wants_tokenpak_cred = is_literal_tokenpak_key(self.headers, _google_key)
+            if _wants_tokenpak_cred:
+                strip_literal_tokenpak_headers(fwd_headers)
+                # Refuse mixing literal "tokenpak" with ANY separate real credential header.
+                _extra_cred_hdrs = [
+                    k
+                    for k, v in fwd_headers.items()
+                    if k.lower() in _UPSTREAM_CREDENTIAL_HEADERS and str(v).strip()
+                ]
+                if _extra_cred_hdrs or (_google_key and _google_key.strip().lower() != "tokenpak"):
+                    self._send_policy_refusal(
+                        400,
+                        "ambiguous_credential_header",
+                        "Cannot combine the configured-key sentinel with another credential.",
+                    )
+                    return
+                if _from_web_page:
+                    self._refuse_sign_in("A request from a browser gets no configured key.")
+                    return
+                if _named_spec.is_custom and not _named_spec.api_key_env:
+                    _named_local_no_key = True
+                else:
+                    if not (_target_is_https or _target_is_loopback):
+                        self._refuse_sign_in(
+                            f"Refusing to inject {(_named_spec.api_key_env or _named_spec.name)} "
+                            "over a non-HTTPS remote upstream URL."
+                        )
+                        return
+                    _resolved_cred = resolve_named_provider_credential(_named_spec)
+                    if _resolved_cred is None:
+                        _missing_env = _named_spec.api_key_env or _named_spec.name
+                        self._refuse_sign_in(
+                            f"No configured credential for provider '{_named_spec.name}' "
+                            f"({_missing_env} is not set or not valid)."
+                        )
+                        return
+                    _cred_hdr, _cred_val = _resolved_cred
+                    for _existing in list(fwd_headers.keys()):
+                        if _existing.lower() == _cred_hdr.lower():
+                            fwd_headers.pop(_existing, None)
+                    fwd_headers[_cred_hdr] = _cred_val
+                    _named_cred_injected = True
+            elif is_literal_tokenpak_key(fwd_headers):
+                # Defensive backstop: literal sentinel must never leave localhost upstream.
+                strip_literal_tokenpak_headers(fwd_headers)
+                self._refuse_sign_in("Configured-key sentinel cannot be forwarded upstream.")
+                return
+            _mismatch_err = credential_vendor_mismatch(
+                fwd_headers, _named_spec.name, target_url=target_url
+            )
+            if _mismatch_err:
+                self._send_policy_refusal(400, "credential_vendor_mismatch", _mismatch_err)
+                return
+
+        _custom_injected = (
+            _named_spec is None
+            and not _from_web_page
+            and _inject_custom_provider_credential(
+                fwd_headers,
+                target_url,
+                _custom_provider,
+            )
         )
 
         # ── Router-based credential injection (feature-flagged) ──────
@@ -4187,9 +4654,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # no-op; the legacy Codex-auth path below then runs unchanged.
         # Upstream credentials leave the proxy only over HTTPS (TPK-001): a
         # plain-HTTP target never receives a router-selected credential.
-        _target_is_https = parsed.scheme.lower() == "https"
         _router_injected = False
-        if not _is_custom_route and _target_is_https and not _from_web_page:
+        if _named_spec is None and not _is_custom_route and _target_is_https and not _from_web_page:
             try:
                 _router_injected = _creds_router_inject(
                     fwd_headers,
@@ -4205,9 +4671,20 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 _router_injected = False  # fail-open
 
         auth_err = None
-        if should_log and is_model_request and not (_custom_injected or _router_injected):
-            _google_key_fits = provider_from_url(target_url) == "google" or (
-                _custom_provider is not None and _custom_provider.format == "google-generative-ai"
+        if (
+            should_log
+            and is_model_request
+            and not (
+                _custom_injected or _router_injected or _named_cred_injected or _named_local_no_key
+            )
+        ):
+            _google_key_fits = (
+                provider_from_url(target_url) == "google"
+                or _is_named_google
+                or (
+                    _custom_provider is not None
+                    and _custom_provider.format == "google-generative-ai"
+                )
             )
             auth_err = validate_auth(
                 {
@@ -4239,6 +4716,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # The target must be an HTTPS URL whose parsed host is chatgpt.com,
         # openai.com or one of their subdomains (TPK-001), so a URL that only
         # names those hosts in its path never receives the Codex token.
+        # Named /p/openai routes NEVER switch to ChatGPT/Codex OAuth.
         _upstream_provider = provider_from_url(target_url)
         _codex_target = _is_codex_credential_target(target_url)
         _client_supplied_upstream_auth = _has_upstream_credential(
@@ -4246,7 +4724,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         )
         _codex_injected = False
         if (
-            not _is_custom_route
+            _named_spec is None
+            and not _is_custom_route
             and not _router_injected
             and not _from_web_page
             and not _client_supplied_upstream_auth
@@ -4280,7 +4759,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # any credential value).
         if _codex_injected:
             _final_connection_class = "subscription"
-        elif _custom_injected:
+        elif _custom_injected or _named_cred_injected:
             _final_connection_class = "api"
         elif _router_injected:
             _final_connection_class = classify_connection_class(fwd_headers, target_url)
@@ -4342,6 +4821,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         else None
                     ),
                     precomputed_decision=_sg_outcome_decision,
+                    target_url=target_url,
                 )
             except Exception as exc:
                 from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
@@ -4548,6 +5028,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 self.send_header("X-Request-ID", _req_id)
                                 for _rk, _rv in _reroute_response_headers.items():
                                     self.send_header(_rk, _rv)
+                                for _gk, _gv in _guard_advisory_headers.items():
+                                    self.send_header(_gk, _gv)
                                 self.end_headers()
 
                                 sse_content_encoding = resp.headers.get("content-encoding", "")
@@ -4790,6 +5272,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self.send_header("X-Request-ID", _req_id)
                 for _rk, _rv in _reroute_response_headers.items():
                     self.send_header(_rk, _rv)
+                for _gk, _gv in _guard_advisory_headers.items():
+                    self.send_header(_gk, _gv)
                 self.end_headers()
 
                 # Optional, default-off client-return decoration: a SEPARATE
@@ -5260,6 +5744,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         cache_creation_ephemeral_5m_input_tokens=int(cache_creation_5m_tokens or 0),
                         ttl_seconds=_obs_ttl,
                         directive_stripped=_directive_stripped,
+                        guard_advisory=_guard_advisory,
                     )
                     ps._record_execution_receipt(_exec_receipt)
                     if (
@@ -6774,6 +7259,7 @@ class ProxyServer:
         request_hook: RequestHook | None = None,
         shutdown_timeout: float | None = None,
         intercept_hosts: set[str] | None = None,
+        custom_providers: list[CustomProvider] | None = None,
     ) -> None:
         from .tokenpak_guard.serving_basis import capture_serving_basis
 
@@ -6827,24 +7313,97 @@ class ProxyServer:
             REGISTERED_CUSTOM_PROVIDERS,
             env_provider_upstream_overrides,
         )
+        from tokenpak.proxy.custom_providers import (
+            _raw_configured_provider_slug_counts,
+            build_provider_registry,
+        )
 
+        _active_custom_providers = (
+            list(REGISTERED_CUSTOM_PROVIDERS)
+            if custom_providers is None
+            else list(custom_providers)
+        )
         _env_upstream_urls = env_provider_upstream_overrides()
-        _router_urls = dict(CUSTOM_PROVIDER_ROUTES)
+        self._env_upstream_overrides = dict(_env_upstream_urls)
+        _router_urls = (
+            dict(CUSTOM_PROVIDER_ROUTES)
+            if custom_providers is None
+            else {f"custom-{cp.name}": cp.endpoint for cp in _active_custom_providers}
+        )
         _router_urls.update(_env_upstream_urls)
+        _router_hosts = (
+            dict(CUSTOM_PROVIDER_HOSTS)
+            if custom_providers is None
+            else {
+                cp.endpoint_identity: f"custom-{cp.name}"
+                for cp in _active_custom_providers
+                if cp.endpoint_identity
+            }
+        )
         self.router = ProviderRouter(
             custom_urls=_router_urls,
-            custom_hosts=dict(CUSTOM_PROVIDER_HOSTS),
+            custom_hosts=_router_hosts,
         )
-        if _env_upstream_urls and self._intercept_hosts is None:
-            _extra_hosts = {
-                host for url in _env_upstream_urls.values() if (host := normalize_hostname(url))
+        _raw_slug_counts = (
+            _raw_configured_provider_slug_counts() if custom_providers is None else None
+        )
+        # Keep OpenAI endpoint-specific overrides (`openai-chat`, `openai-responses`)
+        # separate from provider-registry overrides so a custom provider named
+        # `openai-chat` or `openai-responses` is never silently redirected.
+        _registry_url_overrides = (
+            {
+                _k: _v
+                for _k, _v in _env_upstream_urls.items()
+                if _k not in ("openai-chat", "openai-responses")
             }
+            if _env_upstream_urls
+            else None
+        )
+        self.provider_registry = build_provider_registry(
+            _active_custom_providers,
+            url_overrides=_registry_url_overrides,
+            raw_slug_counts=_raw_slug_counts,
+        )
+        if self._intercept_hosts is None:
+            _extra_hosts: set[str] = set()
+            if _env_upstream_urls:
+                _extra_hosts |= {
+                    host for url in _env_upstream_urls.values() if (host := normalize_hostname(url))
+                }
+            if custom_providers is not None:
+                _extra_hosts |= {
+                    host
+                    for cp in _active_custom_providers
+                    if (host := normalize_hostname(cp.endpoint))
+                }
             if _extra_hosts:
                 self._intercept_hosts = set(INTERCEPT_HOSTS) | _extra_hosts
-        self.custom_provider_configured_count = CUSTOM_PROVIDER_CONFIGURED_COUNT
-        self.custom_provider_registered_count = CUSTOM_PROVIDER_REGISTERED_COUNT
+        self.custom_provider_configured_count = (
+            CUSTOM_PROVIDER_CONFIGURED_COUNT
+            if custom_providers is None
+            else len(_active_custom_providers)
+        )
+        self.custom_provider_registered_count = (
+            CUSTOM_PROVIDER_REGISTERED_COUNT
+            if custom_providers is None
+            else len(_active_custom_providers)
+        )
         self._custom_provider_credentials = {
-            f"custom-{provider.name}": provider for provider in REGISTERED_CUSTOM_PROVIDERS
+            f"custom-{provider.name}": provider for provider in _active_custom_providers
+        }
+        _custom_slug_counts: dict[str, int] = {}
+        for _cp in _active_custom_providers:
+            _s = _cp.name.strip().lower()
+            if _s:
+                _custom_slug_counts[_s] = _custom_slug_counts.get(_s, 0) + 1
+        if _raw_slug_counts is not None:
+            for _rs, _rc in _raw_slug_counts.items():
+                if _rc > _custom_slug_counts.get(_rs, 0):
+                    _custom_slug_counts[_rs] = _rc
+        self._named_custom_provider_credentials = {
+            f"custom-{provider.name.strip().lower()}": provider
+            for provider in _active_custom_providers
+            if provider.name.strip() and _custom_slug_counts.get(provider.name.strip().lower()) == 1
         }
         self.trace_storage = TraceStorage(max_traces=50)
         self.session_filter = SessionFilter()
