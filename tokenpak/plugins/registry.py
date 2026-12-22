@@ -4,12 +4,19 @@ import importlib
 import json
 import logging
 import os
+import warnings
 from pathlib import Path
 from typing import List, Type
 
 from tokenpak.plugins.base import CompressorPlugin
 
 logger = logging.getLogger(__name__)
+
+_DEPRECATION_MSG = (
+    "tokenpak.plugins.registry.PluginRegistry is deprecated and scheduled for "
+    "removal in a future major release; third-party proxy plugins are no longer "
+    "loaded at proxy startup. Migrate client integrations to tokenpak.harnesses."
+)
 
 #: Largest legacy ``tokenpak.config.json`` read to decide whether to warn.
 _LEGACY_CONFIG_MAX_BYTES = 1_048_576
@@ -52,9 +59,13 @@ class PluginRegistry:
     def register(self, plugin_cls: Type[CompressorPlugin]) -> None:
         """Register a plugin class (instantiates it immediately).
 
+        .. deprecated:: 1.38.0
+            Scheduled for removal in a future major release.
+
         Raises:
             ValueError: if a plugin with the same ``name`` is already registered.
         """
+        warnings.warn(_DEPRECATION_MSG, DeprecationWarning, stacklevel=2)
         instance = plugin_cls()
         pname = instance.name or plugin_cls.__name__
         if pname in self._names:
@@ -68,7 +79,12 @@ class PluginRegistry:
     # ------------------------------------------------------------------
 
     def discover(self) -> None:
-        """Load plugins from env var and config file."""
+        """Load plugins from env var and config file.
+
+        .. deprecated:: 1.38.0
+            Scheduled for removal in a future major release.
+        """
+        warnings.warn(_DEPRECATION_MSG, DeprecationWarning, stacklevel=2)
         self._discover_from_env()
         self._discover_from_config()
 

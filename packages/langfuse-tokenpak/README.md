@@ -1,5 +1,7 @@
 # langfuse-tokenpak
 
+> **Status: Inactive / Archived.** This standalone wrapper package is no longer actively published. Use the core [`tokenpak`](https://pypi.org/project/tokenpak/) package and its local proxy / SDK routes instead.
+
 **TokenPak integration for Langfuse** — Visualize context packs in your traces so developers see structured blocks instead of raw prompts.
 
 [![PyPI version](https://img.shields.io/pypi/v/langfuse-tokenpak)](https://pypi.org/project/langfuse-tokenpak/)
