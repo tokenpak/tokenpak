@@ -12,6 +12,7 @@ lives outside ``tests/protocol`` so that nothing there can switch it off.
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -108,12 +109,26 @@ assert len(REQUIRED_CASES) == 55
 assert len(set(REQUIRED_CASES)) == 55
 
 
+def _without_basetemp(addopts: str) -> str:
+    """Drop ``--basetemp``: pytest rejects one that is a parent of the tree it runs in."""
+    kept: list[str] = []
+    args = iter(shlex.split(addopts))
+    for arg in args:
+        if arg == "--basetemp":
+            next(args, None)
+        elif not arg.startswith("--basetemp="):
+            kept.append(arg)
+    return shlex.join(kept)
+
+
+# Limit: a hostile collection hook can still drop this gate; ci.yml's broad run covers those paths.
 def assert_required_cases_pass(root: Path, work: Path, addopts: str | None = None) -> None:
     """Run ``root``'s protocol tests and require a pass for every case above."""
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(REPO_ROOT), env.get("PYTHONPATH")]))
     if addopts is not None:
         env["PYTEST_ADDOPTS"] = addopts
+    env["PYTEST_ADDOPTS"] = _without_basetemp(env.get("PYTEST_ADDOPTS", ""))
     work.mkdir(parents=True, exist_ok=True)
     record = work / "passed.txt"
     # The directory, not the file: naming the file would bypass ``collect_ignore``.
@@ -234,10 +249,11 @@ def test_gate_fails_when_addopts_stops_a_case(tmp_path: Path, addopts: str) -> N
         assert_required_cases_pass(root, tmp_path / "run", addopts=addopts)
 
 
-def test_gate_leaves_an_inherited_basetemp_alone(tmp_path: Path) -> None:
-    root = _copy_protocol_tests(tmp_path / "repo")
+@pytest.mark.parametrize("option", ["--basetemp={}", "--basetemp {}"])
+def test_gate_leaves_an_inherited_basetemp_alone(tmp_path: Path, option: str) -> None:
+    # A parent of the copied tree, as when the outer run sets the option.
     outer = tmp_path / "outer"
-    outer.mkdir()
+    root = _copy_protocol_tests(outer / "repo")
     (outer / "kept").touch()
-    assert_required_cases_pass(root, outer / "run", addopts=f"--basetemp={outer.as_posix()}")
+    assert_required_cases_pass(root, outer / "run", addopts=option.format(outer.as_posix()))
     assert (outer / "kept").is_file()
