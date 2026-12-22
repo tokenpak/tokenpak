@@ -11101,6 +11101,7 @@ def cmd_validate(args: CommandArgs) -> None:
     import json as _json
     import sys as _sys
 
+    from tokenpak.cli.exit_codes import EXIT_FAILURE
     from tokenpak.core.validator import TokenPakValidator
 
     profile = getattr(args, "profile", None)
@@ -11109,7 +11110,7 @@ def cmd_validate(args: CommandArgs) -> None:
         result = validator.validate_file(args.file, verbose=getattr(args, "verbose", False))
     except RuntimeError as exc:  # the schema in the package is missing or damaged
         print(_display_text(f"{exc}. Reinstall tokenpak."), file=_sys.stderr)
-        _sys.exit(2)
+        _sys.exit(EXIT_FAILURE)
 
     if getattr(args, "json_output", False):
         print(_json.dumps(result.to_dict(), indent=2))
@@ -11143,7 +11144,7 @@ def _build_validate_parser(sub: Subparsers) -> argparse.ArgumentParser:
             "Check a TokenPak block document: a JSON file with header, metadata and blocks. "
             "The TOKENPAK/1.0 text form, Pak files, signed handoffs and configuration files "
             "are other formats, and this command does not check them. Exit codes: 0 valid "
-            "(warnings are allowed), 1 not valid or not readable, 2 usage or tool error."
+            "(warnings are allowed), 1 not valid or not readable, 2 wrong usage."
         ),
     )
     p.add_argument("file", help="Path to the block document (.json)")

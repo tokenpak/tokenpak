@@ -374,7 +374,7 @@ def test_cli_exit_code(profile: str | None, code: int) -> None:
         assert all(set(issue) == {"level", "field", "message"} for issue in payload["issues"])
 
 
-def test_cli_reports_a_damaged_schema_as_a_tool_error(
+def test_cli_reports_a_damaged_schema_as_a_failure(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(core, "_SCHEMA_PATH", tmp_path / "absent.json")
@@ -382,7 +382,7 @@ def test_cli_reports_a_damaged_schema_as_a_tool_error(
     try:
         with pytest.raises(SystemExit) as stopped:
             cmd_validate(_parser().parse_args([str(ANNOTATED), "--profile", "strict", "--json"]))
-        assert stopped.value.code == 2
+        assert stopped.value.code == 1
         captured = capsys.readouterr()
         assert captured.out == ""
         assert "Cannot read the packaged schema" in captured.err
