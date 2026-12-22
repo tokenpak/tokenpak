@@ -138,13 +138,33 @@ _SCHEMA_READY_LOCK = threading.Lock()
 _SCHEMA_READY: set[str] = set()
 
 
+def _has_schema(conn: sqlite3.Connection) -> bool:
+    # fetchall() ends the read, so that this connection holds no lock after it.
+    return bool(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_plans'"
+        ).fetchall()
+    )
+
+
 def _ensure_schema_once(conn: sqlite3.Connection, path: Path) -> None:
+    """Create the table on first use, and again if the file was deleted since then.
+
+    The check and the statement of the caller use one open file, so a table that
+    the check finds is there for the write, also when the path is deleted between
+    the two. The rows of a deleted file are gone; nothing writes them again.
+    """
     key = str(path)
-    if key in _SCHEMA_READY:
+    if key in _SCHEMA_READY and _has_schema(conn):
         return
     with _SCHEMA_READY_LOCK:
         if key in _SCHEMA_READY:
-            return
+            if _has_schema(conn):
+                return
+            logger.warning(
+                "execution_ledger: the ledger file was deleted or emptied while the "
+                "proxy runs; its plans are gone and a new ledger starts"
+            )
         try:
             conn.execute("PRAGMA journal_mode=WAL")
         except sqlite3.Error:
