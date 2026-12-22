@@ -70,20 +70,30 @@ def known_lifetimes(written: int, written_5m: int, written_1h: int) -> tuple[int
 
 
 def _write_band(
-    bands: Sequence[RateBand], context: PricingContext, lifetime: int
+    bands: Sequence[RateBand],
+    context: PricingContext,
+    lifetime: int,
+    *,
+    as_of: str | datetime | None = None,
 ) -> RateBand | None:
     """The single band for this lifetime, or None without exactly one matching band."""
     context = replace(context, cache_ttl_seconds=lifetime)
     bands = [band for band in bands if band.cache_ttl_seconds == lifetime]
     try:
-        return select_rate_band(bands, context)
+        return select_rate_band(bands, context, as_of=as_of)
     except ValueError:  # Two bands apply, so none of them is the price.
         return None
 
 
-def _write_price(bands: Sequence[RateBand], context: PricingContext, lifetime: int) -> float | None:
+def _write_price(
+    bands: Sequence[RateBand],
+    context: PricingContext,
+    lifetime: int,
+    *,
+    as_of: str | datetime | None = None,
+) -> float | None:
     """The price of the bands for this lifetime, or None without exactly one price."""
-    band = _write_band(bands, context, lifetime)
+    band = _write_band(bands, context, lifetime, as_of=as_of)
     return None if band is None else band.cache_write_per_mtok
 
 
@@ -99,6 +109,7 @@ def request_rates(
     unknown_read: float = 1.0,
     unknown_write: float = 1.0,
     unit: float = 1.0,
+    as_of: str | datetime | None = None,
 ) -> RequestRates:
     """The prices for one request. Its *context* has the size of the whole prompt.
 
@@ -106,7 +117,7 @@ def request_rates(
     million tokens, which are divided by *unit*. Without a price for cached tokens,
     the last two multiples of the input price count.
     """
-    band = _long_prompt_band(bands, context)
+    band = _long_prompt_band(bands, context, as_of=as_of)
     if band is not None:
         input_rate, output_rate = band.input_per_mtok / unit, band.output_per_mtok / unit
         read, write = band.cache_read_per_mtok, band.cache_write_per_mtok
@@ -114,18 +125,18 @@ def request_rates(
         write_rate = None if write is None else write / unit
     if write_rate is None:
         write_rate = input_rate * unknown_write
-    short_band = _write_band(bands, context, FIVE_MINUTES)
+    short_band = _write_band(bands, context, FIVE_MINUTES, as_of=as_of)
     short = None if short_band is None else short_band.cache_write_per_mtok
     if short is None:
-        short_band = _write_band(bands, context, THIRTY_MINUTES)
+        short_band = _write_band(bands, context, THIRTY_MINUTES, as_of=as_of)
         short = None if short_band is None else short_band.cache_write_per_mtok
     if short is not None and short_band is not None and short_band.effective_from is not None:
         # An active dated cache-write band (e.g. Gemini 4 from 2027-01-12) supersedes
         # the undated scalar cache-write rate for ordinary cache writes as well.
         write_rate = short / unit
-    long = _write_price(bands, context, ONE_HOUR)
+    long = _write_price(bands, context, ONE_HOUR, as_of=as_of)
     if long is None:
-        long = _write_price(bands, context, TWELVE_HOURS)
+        long = _write_price(bands, context, TWELVE_HOURS, as_of=as_of)
     if long is not None:
         long_rate = long / unit
     elif provider in _ONE_HOUR_MULTIPLE:
@@ -142,7 +153,7 @@ def request_rates(
     )
 
 
-def _normalize_as_of(as_of: str | None) -> str | None:
+def _normalize_as_of(as_of: str | datetime | None) -> str | None:
     """Normalize ISO-8601 / naive local timestamps to UTC ISO-8601 for band selection.
 
     Production ``monitor.db`` rows store timezone-naive local ISO strings via
@@ -150,6 +161,12 @@ def _normalize_as_of(as_of: str | None) -> str | None:
     the host's local timezone before converting to UTC. Any malformed or
     out-of-range timestamp returns ``None`` instead of raising.
     """
+    if isinstance(as_of, datetime):
+        try:
+            dt = as_of if as_of.tzinfo is not None else as_of.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        except (ValueError, OverflowError, OSError):
+            return None
     if not as_of or not isinstance(as_of, str):
         return None
     candidate = as_of.strip()
@@ -166,11 +183,13 @@ def _normalize_as_of(as_of: str | None) -> str | None:
         return None
 
 
-def model_rates(info: ModelInfo, prompt_tokens: int, *, as_of: str | None = None) -> RequestRates:
+def model_rates(
+    info: ModelInfo, prompt_tokens: int, *, as_of: str | datetime | None = None
+) -> RequestRates:
     """The prices of *info* in USD per million tokens."""
     return request_rates(
         info.rate_bands,
-        PricingContext(max(0, int(prompt_tokens)), as_of=_normalize_as_of(as_of)),
+        PricingContext(max(0, int(prompt_tokens))),
         provider=info.provider,
         input_rate=info.input_per_mtok,
         output_rate=info.output_per_mtok,
@@ -178,6 +197,7 @@ def model_rates(info: ModelInfo, prompt_tokens: int, *, as_of: str | None = None
         write_rate=info.cache_write_per_mtok,
         unknown_read=0.1,  # These two as in `tokenpak.models.estimate_cost`.
         unknown_write=1.25,
+        as_of=_normalize_as_of(as_of),
     )
 
 
@@ -188,7 +208,9 @@ class RateTable:
         self._models: dict[str, tuple[ModelInfo, list[int], list[str]]] = {}
         self._rates: dict[tuple[str, int, int], RequestRates] = {}
 
-    def rates(self, model: str, prompt_tokens: int, *, as_of: str | None = None) -> RequestRates:
+    def rates(
+        self, model: str, prompt_tokens: int, *, as_of: str | datetime | None = None
+    ) -> RequestRates:
         """USD per million tokens for a prompt of this size, cached tokens included."""
         if model not in self._models:
             info = get_registry().resolve(model)

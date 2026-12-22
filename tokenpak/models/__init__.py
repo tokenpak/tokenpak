@@ -21,6 +21,8 @@ Usage::
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from ._pricing import PricingContext, RateBand
 from ._quote import PricingQuote, PricingQuoteUnavailable, quote_workload
 from ._registry import ModelInfo, ModelRegistry, get_registry
@@ -55,6 +57,7 @@ def get_rates(
     *,
     context: PricingContext | None = None,
     input_tokens: int | None = None,
+    as_of: str | datetime | None = None,
 ) -> dict[str, float]:
     """Return ``{"input": X, "output": Y, "cached": Z}`` for a model.
 
@@ -65,8 +68,8 @@ def get_rates(
     """
     if not model:
         return {"input": 3.0, "output": 15.0, "cached": 0.30}
-    info = get_registry().resolve(model).for_prompt(input_tokens)
-    band = info.rate_band_for(context)
+    info = get_registry().resolve(model).for_prompt(input_tokens, as_of=as_of)
+    band = info.rate_band_for(context, as_of=as_of)
     input_rate = band.input_per_mtok if band is not None else info.input_per_mtok
     output_rate = band.output_per_mtok if band is not None else info.output_per_mtok
     cache_read_rate = band.cache_read_per_mtok if band is not None else info.cache_read_per_mtok
@@ -87,11 +90,15 @@ def get_tier(model: str) -> int:
 
 
 def get_model_costs(
-    model: str, *, context: PricingContext | None = None, input_tokens: int | None = None
+    model: str,
+    *,
+    context: PricingContext | None = None,
+    input_tokens: int | None = None,
+    as_of: str | datetime | None = None,
 ) -> dict[str, float]:
     """Return ``{"input": X, "output": Y}`` — simplified form for fast-path callers."""
-    info = get_registry().resolve(model).for_prompt(input_tokens)
-    band = info.rate_band_for(context)
+    info = get_registry().resolve(model).for_prompt(input_tokens, as_of=as_of)
+    band = info.rate_band_for(context, as_of=as_of)
     if band is not None:
         return {"input": band.input_per_mtok, "output": band.output_per_mtok}
     return {"input": info.input_per_mtok, "output": info.output_per_mtok}
@@ -120,6 +127,8 @@ def estimate_cost(
     cache_read_tokens: int = 0,
     cache_creation_tokens: int = 0,
     cache_write_multiple: float | None = None,
+    *,
+    as_of: str | datetime | None = None,
 ) -> float:
     """
     Estimate cost for a request in dollars.
@@ -132,13 +141,14 @@ def estimate_cost(
         cache_creation_tokens: Tokens written to cache
         cache_write_multiple: Price of a cache write as a multiple of the input price.
             It depends on the lifetime of the cache. Without it, the catalog price counts.
+        as_of: Optional timestamp for dated rate-band selection.
 
     Returns:
         Estimated cost in dollars
     """
     # Resolve the same catalog entry for input, output, and cache prices.
     raw_pricing = get_pricing(model) if model else None
-    pricing = raw_pricing.for_prompt(input_tokens) if raw_pricing is not None else None
+    pricing = raw_pricing.for_prompt(input_tokens, as_of=as_of) if raw_pricing is not None else None
     input_rate = pricing.input_per_mtok if pricing is not None else _DEFAULT_INPUT_RATE
     output_rate = pricing.output_per_mtok if pricing is not None else _DEFAULT_OUTPUT_RATE
     # An explicit cache price takes precedence, including an explicit zero.
@@ -153,7 +163,7 @@ def estimate_cost(
     elif raw_pricing is not None and raw_pricing.rate_bands:
         from ._cache_pricing import model_rates as _model_rates
 
-        cache_write_rate = _model_rates(raw_pricing, input_tokens).write
+        cache_write_rate = _model_rates(raw_pricing, input_tokens, as_of=as_of).write
     else:
         cache_write_rate = (
             pricing.cache_write_per_mtok
