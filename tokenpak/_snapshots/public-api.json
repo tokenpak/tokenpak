@@ -1,7 +1,7 @@
 {
   "version": "1.0",
   "generated_at": "2026-12-18T16:10:07Z",
-  "package_version": "1.37.0",
+  "package_version": "1.37.1",
   "symbols": [
     {
       "module": "tokenpak",
@@ -10305,6 +10305,14 @@
     },
     {
       "module": "tokenpak.proxy.config",
+      "name": "detect_inactive_gateway_mirrors"
+    },
+    {
+      "module": "tokenpak.proxy.config",
+      "name": "env_provider_upstream_overrides"
+    },
+    {
+      "module": "tokenpak.proxy.config",
       "name": "get_pool_manager"
     },
     {
@@ -10817,6 +10825,10 @@
     },
     {
       "module": "tokenpak.proxy.headers",
+      "name": "ANTHROPIC_ALLOWED_HEADER_PREFIXES"
+    },
+    {
+      "module": "tokenpak.proxy.headers",
       "name": "BLOCKED_FORWARD_HEADERS"
     },
     {
@@ -10834,6 +10846,10 @@
     {
       "module": "tokenpak.proxy.headers",
       "name": "ROUTE_OPENCLAW"
+    },
+    {
+      "module": "tokenpak.proxy.headers",
+      "name": "filter_anthropic_headers"
     },
     {
       "module": "tokenpak.proxy.headers",
@@ -11749,7 +11765,15 @@
     },
     {
       "module": "tokenpak.proxy.route_policy",
+      "name": "is_anthropic_oauth_headers"
+    },
+    {
+      "module": "tokenpak.proxy.route_policy",
       "name": "is_auth_passthrough"
+    },
+    {
+      "module": "tokenpak.proxy.route_policy",
+      "name": "is_byte_exact_request"
     },
     {
       "module": "tokenpak.proxy.route_policy",
@@ -13261,6 +13285,10 @@
     },
     {
       "module": "tokenpak.proxy.websocket",
+      "name": "COMPILATION_MODE"
+    },
+    {
+      "module": "tokenpak.proxy.websocket",
       "name": "UPSTREAM_ROUTES"
     },
     {
@@ -13274,6 +13302,22 @@
     {
       "module": "tokenpak.proxy.websocket",
       "name": "WS_PORT"
+    },
+    {
+      "module": "tokenpak.proxy.websocket",
+      "name": "credential_vendor_mismatch"
+    },
+    {
+      "module": "tokenpak.proxy.websocket",
+      "name": "filter_anthropic_headers"
+    },
+    {
+      "module": "tokenpak.proxy.websocket",
+      "name": "has_duplicate_auth_headers"
+    },
+    {
+      "module": "tokenpak.proxy.websocket",
+      "name": "is_byte_exact_request"
     },
     {
       "module": "tokenpak.proxy.websocket",
