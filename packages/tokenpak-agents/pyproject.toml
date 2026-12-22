@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "TokenPak Team" }]
 license = { text = "Apache-2.0" }
+classifiers = [
+  "Development Status :: 7 - Inactive",
+]
 dependencies = ["tokenpak>=1.5.0"]
 
 [project.optional-dependencies]

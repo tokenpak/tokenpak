@@ -21,9 +21,16 @@ Usage::
 from __future__ import annotations
 
 import logging
+import warnings
 from typing import Any, Dict, Optional
 
 _log = logging.getLogger(__name__)
+
+_DEPRECATION_MSG = (
+    "tokenpak.core.extensions (entry point group 'tokenpak.sdk') is deprecated "
+    "and scheduled for removal in a future major release; migrate to "
+    "tokenpak.harnesses (HarnessAdapter SPI)."
+)
 
 # Internal registry — maps adapter name → adapter instance
 _EXTENSIONS: Dict[str, Any] = {}
@@ -32,8 +39,11 @@ _EXTENSIONS: Dict[str, Any] = {}
 def register(name: str, adapter: Any) -> None:
     """Register an adapter instance under *name*.
 
-    Idempotent: overwrites any previous entry for *name* with a warning.
+    .. deprecated:: 1.38.0
+        Use ``tokenpak.harnesses`` (``HarnessAdapter`` SPI) instead.
+        Scheduled for removal in a future major release.
     """
+    warnings.warn(_DEPRECATION_MSG, DeprecationWarning, stacklevel=2)
     if name in _EXTENSIONS:
         _log.warning("extensions.register: overwriting existing adapter %r", name)
     _EXTENSIONS[name] = adapter
@@ -58,12 +68,11 @@ def list_adapters() -> Dict[str, Any]:
 def discover() -> int:
     """Discover and load adapters from installed entry points.
 
-    Scans the ``tokenpak.sdk`` entry point group. Each entry point
-    should resolve to a module with a ``register()`` function.
-
-    Returns:
-        Number of adapters discovered and loaded.
+    .. deprecated:: 1.38.0
+        Use ``tokenpak.harnesses`` (``HarnessAdapter`` SPI) instead.
+        Scheduled for removal in a future major release.
     """
+    warnings.warn(_DEPRECATION_MSG, DeprecationWarning, stacklevel=2)
     loaded = 0
     try:
         from importlib.metadata import entry_points
