@@ -848,30 +848,18 @@ def _portable_process_evidence(pid: int) -> tuple[str, tuple[str, int] | None]:
             ctypes.POINTER(FILETIME),
         )
         kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
-        kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-        kernel32.WaitForSingleObject.restype = wintypes.DWORD
-        if not 0 < pid <= 0xFFFFFFFF:  # The call would cut a larger number.
-            return _PROCESS_UNKNOWN, None
-        # The first access also allows to wait for the process. A process of
-        # another user can refuse that, and then its end cannot be proven.
-        handle = kernel32.OpenProcess(0x101000, False, pid)
-        can_wait = bool(handle)
+        handle = kernel32.OpenProcess(0x1000, False, pid)
         if not handle:
             # ERROR_INVALID_PARAMETER is the answer for a number that no process has.
-            if getattr(ctypes, "get_last_error")() == 87:
-                return _PROCESS_DEAD, None
-            handle = kernel32.OpenProcess(0x1000, False, pid)
-            if not handle:
-                return _PROCESS_UNKNOWN, None
+            absent = getattr(ctypes, "get_last_error")() == 87
+            return (_PROCESS_DEAD if absent else _PROCESS_UNKNOWN), None
         try:
-            if can_wait and kernel32.WaitForSingleObject(handle, 0) == 0:
-                return _PROCESS_DEAD, None
             exit_code = wintypes.DWORD()
             created, exited, kernel, user = FILETIME(), FILETIME(), FILETIME(), FILETIME()
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                 return _PROCESS_UNKNOWN, None
-            if exit_code.value != 259:  # Set before the end, while files are still open.
-                return _PROCESS_UNKNOWN, None
+            if exit_code.value != 259:  # STILL_ACTIVE
+                return _PROCESS_DEAD, None
             if not kernel32.GetProcessTimes(
                 handle,
                 ctypes.byref(created),
