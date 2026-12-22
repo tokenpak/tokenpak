@@ -7,8 +7,17 @@ an explicit ``[TIP: ...]`` directive.
 
 Public surface:
 
+    prepare_inbound(body, model, session_id, headers, *, config=None) -> InboundGuardResult
+        Phase 1 inbound control resolution before transforms/DLP.
+
+    resolve_cross_model_hold(ctx, final_model, final_body) -> InboundGuardResult
+        Phase 2b cross-model hold lookup before final outbound DLP (read-only on continuation).
+
+    admit_final(ctx, final_body, final_model, *, target_url="") -> GuardOutcome
+        Phase 3 single authoritative post-transform cost admission.
+
     evaluate(body, model, session_id, headers, *, config=None) -> GuardOutcome
-        Single entry point used by the proxy hook in ``proxy/server.py``.
+        Direct one-shot entry point delegating to prepare_inbound + admit_final.
 
     GuardOutcome
         Tagged-union result. Either ``forward_body`` (bytes to send upstream
@@ -64,6 +73,9 @@ __all__ = [
     "DEFAULT_BLOCK_RATIO",
     "get_model_max_context",
     "evaluate",
+    "prepare_inbound",
+    "resolve_cross_model_hold",
+    "admit_final",
 ]
 
 
@@ -191,38 +203,12 @@ def _fail_closed_outcome(exc: Exception) -> "GuardOutcome":
     )
 
 
-def evaluate(
-    body: bytes,
-    model: str,
-    session_id: str,
-    headers: dict[str, Any] | None = None,
-    *,
-    config: Any = None,
-) -> "GuardOutcome":
-    """Top-level guard entry point.
-
-    Imported lazily by ``proxy/server.py`` to keep startup cheap and avoid
-    circular imports. Internal guard failures fail closed with a structured
-    402, so store corruption or other evaluator faults cannot silently forward
-    provider-bound traffic while TokenPakGuard is enabled. Lock contention
-    that outlasts the in-request retries also fails closed, as a retryable
-    503 with ``Retry-After``.
-    """
-    if config is not None and getattr(config, "enabled", True) is False:
-        return GuardOutcome.passthrough(body)
-
-    # Lazy import — ``orchestrator`` pulls in pending/intent/replay/audit
-    # which are heavier than estimator/policy alone.
-    #
-    # Transient lock contention on the guard state store gets bounded
-    # in-request retries (the evaluation pipeline is idempotent up to the
-    # point the lock can fire); anything else fails closed immediately.
+def _run_fail_closed(fn, *args, **kwargs) -> Any:
+    """Execute a guard entry point with bounded transient-lock retries and fail-closed fallback."""
     last_lock_exc: Exception | None = None
     for attempt, backoff in enumerate((*_LOCK_RETRY_BACKOFF_SEC, None)):
         try:
-            from .orchestrator import evaluate as _evaluate
-
-            return _evaluate(body, model, session_id, headers or {}, config=config)
+            return fn(*args, **kwargs)
         except Exception as exc:
             if not _is_transient_lock_error(exc):
                 _log.warning(
@@ -248,3 +234,118 @@ def evaluate(
         last_lock_exc,
     )
     return _state_busy_outcome(last_lock_exc, retries=len(_LOCK_RETRY_BACKOFF_SEC))
+
+
+def prepare_inbound(
+    body: bytes,
+    model: str,
+    session_id: str,
+    headers: dict[str, Any] | None = None,
+    *,
+    config: Any = None,
+):
+    """Fail-closed Phase 1 entry point: inbound control resolution before transforms/DLP."""
+
+    class _FallbackInboundResult:
+        def __init__(self, outcome: GuardOutcome) -> None:
+            self.outcome = outcome
+            self.context = None
+
+    if config is not None and getattr(config, "enabled", True) is False:
+        return _FallbackInboundResult(GuardOutcome.passthrough(body))
+
+    def _call():
+        from .orchestrator import prepare_inbound as _prepare_inbound
+
+        return _prepare_inbound(
+            body,
+            model,
+            session_id,
+            headers or {},
+            config=config,
+        )
+
+    result = _run_fail_closed(_call)
+    if isinstance(result, GuardOutcome):
+        return _FallbackInboundResult(result)
+    return result
+
+
+def resolve_cross_model_hold(
+    ctx: Any,
+    final_model: str,
+    final_body: bytes,
+):
+    """Fail-closed Phase 2b entry point: cross-model hold lookup before final DLP.
+
+    Read-only on its continuation path; terminal cancel/expired-negative outcomes
+    discard the hold and revoke grants immediately, matching Phase 1.
+    """
+
+    class _FallbackInboundResult:
+        def __init__(self, outcome: GuardOutcome) -> None:
+            self.outcome = outcome
+            self.context = None
+
+    def _call():
+        from .orchestrator import resolve_cross_model_hold as _resolve_cross
+
+        return _resolve_cross(ctx, final_model, final_body)
+
+    result = _run_fail_closed(_call)
+    if isinstance(result, GuardOutcome):
+        return _FallbackInboundResult(result)
+    return result
+
+
+def admit_final(
+    ctx: Any,
+    final_body: bytes,
+    final_model: str,
+    *,
+    target_url: str = "",
+) -> "GuardOutcome":
+    """Fail-closed Phase 3 entry point: single authoritative post-transform cost admission."""
+
+    def _call():
+        from .orchestrator import admit_final as _admit_final
+
+        return _admit_final(
+            ctx,
+            final_body,
+            final_model,
+            target_url=target_url,
+        )
+
+    return _run_fail_closed(_call)
+
+
+def evaluate(
+    body: bytes,
+    model: str,
+    session_id: str,
+    headers: dict[str, Any] | None = None,
+    *,
+    config: Any = None,
+) -> "GuardOutcome":
+    """Top-level guard entry point.
+
+    Imported lazily by ``proxy/server.py`` to keep startup cheap and avoid
+    circular imports. Internal guard failures fail closed with a structured
+    402, so store corruption or other evaluator faults cannot silently forward
+    provider-bound traffic while TokenPakGuard is enabled. Lock contention
+    that outlasts the in-request retries also fails closed, as a retryable
+    503 with ``Retry-After``.
+    """
+    if config is not None and getattr(config, "enabled", True) is False:
+        return GuardOutcome.passthrough(body)
+
+    def _call():
+        from .orchestrator import evaluate as _evaluate
+
+        return _evaluate(body, model, session_id, headers or {}, config=config)
+
+    return _run_fail_closed(_call)
+
+
+_DEFAULT_EVALUATE = evaluate

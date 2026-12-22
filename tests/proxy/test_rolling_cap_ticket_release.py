@@ -196,21 +196,22 @@ def _no_free_slot(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("arrange", "request_args", "status"),
+    ("arrange", "request_args", "status", "reaches_spend_check"),
     [
-        (_open_breaker, {}, 503),
-        (_no_free_slot, {}, 503),
-        (None, {"key": False}, 401),
+        (_open_breaker, {}, 503, True),
+        (_no_free_slot, {}, 503, True),
+        (None, {"key": False}, 401, True),
         (
             lambda monkeypatch: monkeypatch.setenv("TOKENPAK_DLP_MODE", "block"),
             {"text": "AKIA" + "Q3EXAMPLE7KEYZ2W"},
             403,
+            False,
         ),
     ],
     ids=["breaker-open", "no-free-slot", "no-credentials", "blocked-content"],
 )
 def test_a_local_refusal_frees_its_spend_before_the_answer(
-    proxy, monkeypatch, arrange, request_args, status
+    proxy, monkeypatch, arrange, request_args, status, reaches_spend_check
 ):
     admitted = []
     admit = rc.admit_pending_spend
@@ -222,7 +223,10 @@ def test_a_local_refusal_frees_its_spend_before_the_answer(
     assert send(proxy, **request_args)[0] == status
     assert not rc._INFLIGHT
     assert proxy._connection_pool.sent == 0
-    assert admitted, "the request must get as far as the spend check"
+    if reaches_spend_check:
+        assert admitted, "the request must get as far as the spend check"
+    else:
+        assert not admitted, "DLP block refuses before post-transform spend admission"
 
 
 TOKEN_CAP = {

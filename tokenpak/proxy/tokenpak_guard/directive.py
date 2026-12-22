@@ -264,6 +264,138 @@ def parse_and_strip_directive(
     return directive, json.dumps(own).encode("utf-8")
 
 
+def _directive_identity(d: ProtocolDirective) -> tuple[Any, ...]:
+    """Return a comparable identity for a parsed directive header."""
+    return (
+        d.raw.strip(),
+        d.allow_scope,
+        d.bypass,
+        d.cancel,
+        d.max_cost_usd,
+        d.max_tokens,
+        d.estimate_only,
+        d.reroute_skip,
+        d.reason,
+        tuple(d.unknown_keys),
+    )
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _strip_expected_merged_directive(
+    body: bytes,
+    expected: ProtocolDirective,
+    *,
+    reply_at: int = 0,
+) -> Optional[bytes]:
+    """Strip the exact *expected* merged control directive from *body*, or return None.
+
+    Fails closed (returns ``None``) if *body* is not a strict UTF-8 JSON object
+    (including non-finite constants or numeric literals that reserialize as
+    non-finite), if no candidate block matches *expected*'s identity, if the
+    match is ambiguous (multiple matching blocks, or only in the held prefix
+    ``idx < reply_at`` when ``reply_at > 0``), or if the remainder still starts
+    with a directive matching *expected*.
+    """
+    if not body or json.detect_encoding(body) != "utf-8":
+        return None
+    try:
+        own = json.loads(body.decode("utf-8"), parse_constant=_reject_non_finite_constant)
+    except Exception:
+        return None
+    if not isinstance(own, dict):
+        return None
+
+    expected_id = _directive_identity(expected)
+    expected_raw_lower = expected.raw.strip().lower()
+    view = guard_view(own)
+    target_holder: Optional[dict[str, Any]] = None
+    target_field = ""
+    target_rest = ""
+    remaining_texts: list[str] = []
+
+    for field in ("messages", "input"):
+        history = view.get(field)
+        if field == "input" and isinstance(history, str):
+            cand, rest = parse_directive(history)
+            if cand is None or _directive_identity(cand) != expected_id or rest == history:
+                return None
+            again, _ = parse_directive(rest)
+            if again is not None and _directive_identity(again) == expected_id:
+                return None
+            target_holder, target_field, target_rest = own, "input", rest
+            remaining_texts = [rest]
+            break
+        if not isinstance(history, list):
+            continue
+        latest_user: Optional[dict[str, Any]] = None
+        for message in reversed(history):
+            if isinstance(message, dict) and message.get("role") == "user":
+                latest_user = message
+                break
+        if latest_user is None:
+            continue
+        content = latest_user.get("content")
+        if isinstance(content, str):
+            cand, rest = parse_directive(content)
+            if cand is None or _directive_identity(cand) != expected_id or rest == content:
+                return None
+            again, _ = parse_directive(rest)
+            if again is not None and _directive_identity(again) == expected_id:
+                return None
+            target_holder, target_field, target_rest = latest_user, "content", rest
+            remaining_texts = [rest]
+            break
+        if isinstance(content, list):
+            matches: list[tuple[int, dict[str, Any], str]] = []
+            text_blocks: list[tuple[int, dict[str, Any]]] = []
+            for idx, blk in enumerate(content):
+                if (
+                    isinstance(blk, dict)
+                    and blk.get("type", "text") in ("text", "input_text")
+                    and isinstance(blk.get("text"), str)
+                ):
+                    text_blocks.append((idx, blk))
+                    cand, rest = parse_directive(blk["text"])
+                    if (
+                        cand is not None
+                        and _directive_identity(cand) == expected_id
+                        and rest != blk["text"]
+                    ):
+                        matches.append((idx, blk, rest))
+            # Reject duplicate matching directives anywhere in the latest user turn,
+            # even when reply_at > 0 (held prefix duplicates must also fail closed).
+            if len(matches) != 1:
+                return None
+            match_idx, blk, rest = matches[0]
+            if reply_at > 0 and reply_at < len(content) and match_idx < reply_at:
+                return None
+            again, _ = parse_directive(rest)
+            if again is not None and _directive_identity(again) == expected_id:
+                return None
+            target_holder, target_field, target_rest = blk, "text", rest
+            remaining_texts = [
+                rest if idx == match_idx else str(b["text"]) for idx, b in text_blocks
+            ]
+            break
+        break
+
+    if target_holder is None:
+        return None
+    # Fail closed if the recognized raw directive token still survives anywhere in
+    # the latest user turn (for example mid-text in another block after collapse).
+    if expected_raw_lower and any(expected_raw_lower in txt.lower() for txt in remaining_texts):
+        return None
+    target_holder[target_field] = target_rest
+    try:
+        serialized = json.dumps(own, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        return None
+    return serialized if serialized != body else None
+
+
 def strip_directive(text: str) -> str:
     """Convenience: strip a leading ``[TPK: ...]`` (or legacy) directive from a string."""
     _, rem = parse_directive(text)
