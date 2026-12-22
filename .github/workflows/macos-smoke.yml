@@ -115,8 +115,9 @@ jobs:
           cd "$work"
           cat > provider.py <<'PY'
           import json
-          from http.server import BaseHTTPRequestHandler, HTTPServer
+          from http.server import BaseHTTPRequestHandler
           from pathlib import Path
+          from socketserver import TCPServer
 
 
           class Provider(BaseHTTPRequestHandler):
@@ -136,8 +137,9 @@ jobs:
                   self.wfile.write(body)
 
 
-          server = HTTPServer(("127.0.0.1", 0), Provider)
-          Path("provider-port.tmp").write_text(str(server.server_port))
+          # HTTPServer would first look up the name of its address, which takes 35 s on this runner.
+          server = TCPServer(("127.0.0.1", 0), Provider)
+          Path("provider-port.tmp").write_text(str(server.server_address[1]))
           Path("provider-port.tmp").rename("provider-port.txt")
           server.serve_forever()
           PY
@@ -201,7 +203,7 @@ jobs:
         if: ${{ !cancelled() && steps.guard.outcome == 'success' }}
         run: |
           python -m pip install --target "$RUNNER_TEMP/test-tools" pytest==8.3.5 pytest-timeout==2.4.0
-          PYTHONPATH="$RUNNER_TEMP/test-tools" "$RUNNER_TEMP/smoke-venv/bin/python" -m pytest -q -rs --tb=short --durations=10 \
+          PYTHONPATH="$RUNNER_TEMP/test-tools" "$RUNNER_TEMP/smoke-venv/bin/python" -m pytest -q -rfEs --tb=short --durations=10 \
             tests/test_clean_stop.py \
             tests/test_lifecycle.py \
             tests/test_start_outside_project.py \
