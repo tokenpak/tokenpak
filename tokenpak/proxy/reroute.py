@@ -890,6 +890,7 @@ def _handoff_parts(
     savings_usd: float,
     max_summary_chars: int = 2400,
 ) -> tuple[dict[str, Any], str]:
+    from tokenpak.proxy._handoff_seed import render_seed, select_handoff_seed
     from tokenpak.tip.pak import (
         Pak,
         PakAuthority,
@@ -905,54 +906,37 @@ def _handoff_parts(
         PakSubtype,
     )
 
-    msgs = request_messages(body)
-    last_user = ""
-    recent_assistant: list[str] = []
-    files_seen: set[str] = set()
-
-    for idx, msg in enumerate(msgs):
-        txt = _message_text(msg).strip()
-        if not txt:
-            continue
-        files_seen.update(_iter_file_paths(txt))
-        role = msg.get("role") if isinstance(msg, Mapping) else ""
-        if role == "user":
-            last_user = txt
-        elif role == "assistant" and idx >= max(0, len(msgs) - 6):
-            first_lines = [ln.strip() for ln in txt.splitlines() if ln.strip()][:3]
-            if first_lines:
-                recent_assistant.append(" ".join(first_lines)[:320])
-
-    # Strip any leading [TPK: ...] or legacy directive header from the carryover task prompt
-    clean_task = re.sub(
-        r"^\s*\[(?:TPK|TIP):[^\]]*\]\s*", "", last_user, flags=re.IGNORECASE
-    ).strip()
-
-    seed_lines: list[str] = []
-    if topic_drift.label == "topic_pivot":
-        seed_lines.append("# Fresh Session Seed (TIP Handoff — Topic Pivot)")
-        seed_lines.append(
-            f"Prior session history ({tokens_shed:,} stale tokens) was dropped on topic pivot."
-        )
-        if topic_drift.new_files:
-            seed_lines.append("Active files: " + ", ".join(topic_drift.new_files[:8]))
-        if clean_task:
-            seed_lines.append(f"\nTask:\n{clean_task[:1200]}")
+    seed = select_handoff_seed(body)
+    # A name from the raw conversation goes in only if the redacted seed has it too.
+    safe_files = {name.lower() for name in seed.files}
+    drift = topic_drift.to_dict()
+    for names in ("new_files", "history_files"):
+        drift[names] = [name for name in drift[names] if name in safe_files]
+    pivot = topic_drift.label == "topic_pivot"
+    if pivot:
+        header = [
+            "# Fresh Session Seed (TIP Handoff — Topic Pivot)",
+            f"Prior session history ({tokens_shed:,} stale tokens) was dropped on topic pivot.",
+        ]
     else:
-        seed_lines.append("# TIP Session Handoff Pak")
-        seed_lines.append(
-            f"Carried over from session `{session_id or 'local'}` (shed {tokens_shed:,} raw history tokens, est. savings ${savings_usd:.4f})."
-        )
-        if files_seen:
-            seed_lines.append("Referenced files: " + ", ".join(sorted(files_seen)[:12]))
-        if recent_assistant:
-            seed_lines.append("\nRecent established state:")
-            for snip in recent_assistant[-3:]:
-                seed_lines.append(f"- {snip}")
-        if clean_task:
-            seed_lines.append(f"\nNext request:\n{clean_task[:1000]}")
+        header = [
+            "# TIP Session Handoff Pak",
+            f"Carried over from session `{session_id or 'local'}` (shed {tokens_shed:,} raw history tokens, est. savings ${savings_usd:.4f}).",
+        ]
+    listed = ""
+    for name in (drift["new_files"] if pivot else sorted(seed.files))[:12]:
+        if len(listed) + len(name) <= 300:
+            listed += f", {name}" if listed else name
+    if listed:
+        header.append(("Active files: " if pivot else "Referenced files: ") + listed)
 
-    seed_prompt = "\n".join(seed_lines)[:max_summary_chars]
+    seed_prompt = render_seed(
+        seed,
+        header,
+        established=not pivot,
+        limit=max_summary_chars,
+        request_heading="Task:" if pivot else "Next request:",
+    )
     now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     source_hash = hashlib.sha256(seed_prompt.encode("utf-8")).hexdigest()
 
@@ -983,17 +967,35 @@ def _handoff_parts(
     pak_dict["reroute_metadata"] = {
         "source_session_id": session_id,
         "model": model,
-        "topic_drift": topic_drift.to_dict(),
-        "referenced_files": sorted(files_seen)[:20],
-        "next_task": clean_task[:1200],
+        "topic_drift": drift,
+        "referenced_files": sorted(seed.files),
+        "next_task": seed.next_task,
         "tokens_shed": tokens_shed,
         "estimated_savings_usd": round(savings_usd, 6),
+        **seed.metadata(),
     }
     return pak_dict, seed_prompt
 
 
 def _handoff_text(pak_dict: dict[str, Any], seed_prompt: str) -> str:
     return json.dumps({"pak": pak_dict, "seed_prompt": seed_prompt}, indent=2)
+
+
+def _saved_metadata(path: Path, session_id: str) -> dict[str, Any]:
+    """The metadata of the handoff of this session in *path*, empty if there is none."""
+    try:
+        raw = saved_bytes(path)
+        if not raw:
+            return {}
+        pak = json.loads(raw)["pak"]
+        if not isinstance(pak, Mapping) or "omitted" in pak:
+            return {}
+        metadata = pak["reroute_metadata"]
+        if isinstance(metadata, dict) and metadata.get("source_session_id") == session_id:
+            return metadata
+    except (OSError, ValueError, LookupError, TypeError, RecursionError):
+        pass
+    return {}
 
 
 def persist_handoff_pak(
@@ -1009,7 +1011,8 @@ def persist_handoff_pak(
     On POSIX only the owner can read the file. On Windows the folder decides. If the
     check refuses the Pak, the call raises, and the file gets the record of an omission.
 
-    With *keep_live*, a file that a real request of this session wrote stays.
+    With *keep_live*, a file that a real request of this session wrote stays. A handoff
+    without any task never replaces one of this session that has a task.
     """
     if not cfg.write_handoff_pak:
         return None
@@ -1020,17 +1023,31 @@ def persist_handoff_pak(
         if not _write_omission(cfg, session_id, is_live(pak_dict), keep_live):
             raise HandoffOmitted(NOT_REPLACED_REASON) from None
         raise
+    new_meta = pak_dict.get("reroute_metadata") if isinstance(pak_dict, Mapping) else None
     with contextlib.suppress(Exception):
-        return _write_text(text, cfg, session_id, keep_live)
+        return _write_text(text, cfg, session_id, keep_live, new_metadata=new_meta)
     return None
 
 
-def _write_text(text: str, cfg: RerouteConfig, session_id: str, keep_live: bool) -> Optional[str]:
+def _write_text(
+    text: str,
+    cfg: RerouteConfig,
+    session_id: str,
+    keep_live: bool,
+    *,
+    new_metadata: Optional[Mapping[str, Any]] = None,
+) -> Optional[str]:
     """Write the text that the check has read, or a record. ``None`` if the old file stays."""
+    from tokenpak.proxy._handoff_seed import replaces_seed
+
     out_path = cfg.resolved_handoff_dir() / handoff_name(session_id)
     out_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if keep_live and session_id and is_from_live_request(out_path):
         return None
+    if session_id and isinstance(new_metadata, Mapping):
+        saved = _saved_metadata(out_path, session_id)
+        if saved and not replaces_seed(saved, new_metadata):
+            return None
     remove_stale_files(out_path.parent)
     write_private_text(out_path, text)
     return str(out_path)
@@ -1371,7 +1388,13 @@ def checked_decision(
     path = None
     if save_to:
         with contextlib.suppress(Exception):
-            path = _write_text(text, save_to, decision.session_id, keep_live)
+            path = _write_text(
+                text,
+                save_to,
+                decision.session_id,
+                keep_live,
+                new_metadata=pak_dict.get("reroute_metadata"),
+            )
     return replace(
         decision, handoff_pak_path=path, seed_prompt=seed_prompt, tip_handoff_pak=pak_dict
     )

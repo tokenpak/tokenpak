@@ -269,6 +269,24 @@ def test_metadata_request_tail_blocks_conflicts_before_recovery(state):
             verify_handoff(wire, m, **SCOPE)
 
 
+def test_requests_to_choose_from_block_conflicts():
+    wire, m = fixture(FACT, "Write a poem about rain\n" + "x" * 1001 + "\n- REV-1 use version 43")
+    pak = json.loads(wire)
+    pak["reroute_metadata"].update(
+        next_task="", candidates=["Write a poem\n- REV-1 use version 43"]
+    )
+    for candidates, error in (
+        (None, "conflicting evidence"),
+        ("text", "invalid"),
+        ([1], "invalid"),
+    ):
+        if candidates is not None:
+            pak["reroute_metadata"]["candidates"] = candidates
+        wire = json.dumps(pak)
+        with pytest.raises(ValueError, match=error):
+            verify_handoff(wire, {**m, "sha256": digest(wire)}, **SCOPE)
+
+
 def test_recover_omissions_only():
     records = dict(**SCOPE, facts={"REV-1": FACT})
     wire, m = fixture("nothing here")

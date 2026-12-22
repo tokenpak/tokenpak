@@ -81,7 +81,11 @@ def verify_handoff(
     request = meta["next_task"]
     if not isinstance(request, str):
         raise ValueError("invalid next task")
-    for line in request.splitlines():
+    # Without a selected task, the metadata lists the requests to choose from.
+    choices = meta.get("candidates", [])
+    if not isinstance(choices, list) or not all(isinstance(text, str) for text in choices):
+        raise ValueError("invalid candidates")
+    for line in "\n".join([request, *choices]).splitlines():
         line = line.strip().removeprefix("- ").strip()
         label = re.match(r"[A-Za-z0-9_-]+", line)
         if label and label[0] in required and digest(line) != required[label[0]]:
