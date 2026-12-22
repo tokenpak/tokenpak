@@ -227,7 +227,7 @@ def _run_selected(
     lease: SessionLease | None = None
     if paths.home.exists():
         try:
-            lease = SessionLease.acquire(paths)
+            lease = SessionLease.acquire(paths, join_unknown=False)
         except (OSError, RuntimeError, HomeInUseError) as exc:
             print(
                 f"tokenpak codex uninstall: selected home is active or unsafe: {exc}",

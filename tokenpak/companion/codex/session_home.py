@@ -83,6 +83,10 @@ _PROCESS_LIVE = "live"
 _PROCESS_DEAD = "dead-or-reused"
 _PROCESS_UNKNOWN = "unknown"
 _PROCESS_OBSERVED = "observed"
+_SAFE_TO_REMOVE = (
+    "Remove that file only when no Codex uses this home, in no container and on "
+    "no other computer. Then start again."
+)
 
 RETENTION_MAX_HOMES = 5
 RETENTION_MAX_AGE_S = 7 * 24 * 60 * 60
@@ -2269,8 +2273,12 @@ def _recover_sentinel_temps(
     dir_fd: int | None,
     proc_root: Path,
     shared_home: bool = False,
-) -> None:
+    join_unknown: bool = False,
+) -> bool:
     """Recover only positively identified crash artifacts under the guard.
+
+    Return whether a hand-over was interrupted, so that its Codex may still run.
+    Only with ``join_unknown``; without it, that is a refusal.
 
     ``shared_home`` marks the user's own Codex home, where concurrent sessions
     are supported.  There, an artifact belonging to a *live* process is not a
@@ -2295,6 +2303,7 @@ def _recover_sentinel_temps(
                 raise HomeInUseError("sentinel recovery artifact inventory exceeds limit")
             if _is_sentinel_temp_candidate(candidate_entry.name):
                 names.append(candidate_entry.name)
+    interrupted = False
     for name in names:
         match = _SENTINEL_TEMP_RE.fullmatch(name)
         if match is None:
@@ -2322,8 +2331,12 @@ def _recover_sentinel_temps(
         phase = match.group(1)
         if candidate is None:
             if phase == "transfer":
+                if join_unknown:
+                    interrupted = True
+                    continue
                 raise HomeInUseError(
-                    f"partial transfer sentinel requires manual inspection: {path.parent / name}"
+                    f"partial transfer sentinel requires manual inspection: {path.parent / name}. "
+                    + _SAFE_TO_REMOVE
                 )
             os.unlink(name if dir_fd is not None else path.parent / name, dir_fd=dir_fd)
             if dir_fd is not None:
@@ -2350,15 +2363,20 @@ def _recover_sentinel_temps(
                 continue
             raise HomeInUseError(
                 f"incomplete sentinel recovery evidence for PID {candidate.pid}: "
-                f"{path.parent / name}"
+                f"{path.parent / name}. {_SAFE_TO_REMOVE}"
             )
         if phase == "transfer":
+            if join_unknown:
+                interrupted = True
+                continue
             raise HomeInUseError(
-                f"interrupted transfer sentinel requires manual inspection: {path.parent / name}"
+                f"interrupted transfer sentinel of PID {candidate.pid} requires manual "
+                f"inspection: {path.parent / name}. {_SAFE_TO_REMOVE}"
             )
         os.unlink(name if dir_fd is not None else path.parent / name, dir_fd=dir_fd)
         if dir_fd is not None:
             _fsync_directory(dir_fd)
+    return interrupted
 
 
 def _write_sentinel_exclusive(
@@ -2402,7 +2420,8 @@ class SessionLease:
     ever deletes it.  A shared-home launch that finds the slot already held by
     a live session therefore proceeds without owning it (``owns_sentinel`` is
     False) instead of refusing, and every mutation below is a no-op for a
-    non-owner so it can never disturb the owner's lease.
+    non-owner so it can never disturb the owner's lease.  The same holds when the
+    state of the recorded session is unknown, such as after a crash on macOS.
     """
 
     def __init__(
@@ -2467,7 +2486,13 @@ class SessionLease:
         pid: int | None = None,
         session_id: str | None = None,
         proc_root: Path = Path("/proc"),
+        join_unknown: bool = True,
     ) -> "SessionLease":
+        """Claim the home, or join the session that already uses the shared one.
+
+        ``join_unknown=False`` refuses when that session may only be a leftover.
+        """
+        join_unknown = join_unknown and paths.mode == MODE_SHARED
         home_fd: int | None = None
         owner_pid = pid if pid is not None else os.getpid()
         identity = _proc_identity(owner_pid, proc_root)
@@ -2487,12 +2512,14 @@ class SessionLease:
             sentinel and must not mutate it.
             """
             with _lease_guard(paths.home, home_fd=home_fd):
-                _recover_sentinel_temps(
+                if _recover_sentinel_temps(
                     paths.pid_sentinel,
                     dir_fd=home_fd,
                     proc_root=proc_root,
                     shared_home=paths.mode == MODE_SHARED,
-                )
+                    join_unknown=join_unknown,
+                ):
+                    return False
                 if _sentinel_stat(paths.pid_sentinel, home_fd) is not None:
                     existing = read_pid_sentinel(paths.pid_sentinel, dir_fd=home_fd)
                     if existing is None:
@@ -2508,6 +2535,8 @@ class SessionLease:
                         expected_home=paths.home,
                         proc_root=proc_root,
                     )
+                    if liveness == _PROCESS_UNKNOWN and join_unknown:
+                        return False
                     if process_liveness == _PROCESS_LIVE and liveness != _PROCESS_LIVE:
                         raise HomeInUseError(
                             f"live {paths.pid_sentinel} is bound to another home; "
@@ -2526,8 +2555,8 @@ class SessionLease:
                         return False
                     if liveness == _PROCESS_UNKNOWN:
                         raise HomeInUseError(
-                            f"incomplete {paths.pid_sentinel} process evidence; "
-                            "refusing unsafe replacement"
+                            f"incomplete {paths.pid_sentinel} process evidence for "
+                            f"PID {existing.pid}; refusing unsafe replacement. {_SAFE_TO_REMOVE}"
                         )
                     _unlink_sentinel(paths.pid_sentinel, home_fd)
                 _write_sentinel_exclusive(paths.pid_sentinel, sentinel, dir_fd=home_fd)
