@@ -3,15 +3,40 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import logging
+import math
 import os
 import re
 import signal
 import tempfile
 import time
+from dataclasses import replace as _replace
 from pathlib import Path
 
+from tokenpak.core.atomic_config_io import (
+    ConfigBusyError as _ConfigBusyError,
+)
+from tokenpak.core.atomic_config_io import (
+    SymlinkPolicy as _SymlinkPolicy,
+)
+from tokenpak.core.atomic_config_io import (
+    atomic_write_text as _atomic_write_text,
+)
+from tokenpak.core.atomic_config_io import (
+    locked as _locked,
+)
+from tokenpak.core.contracts.session_economics import (
+    CacheState as _CacheState,
+)
+from tokenpak.core.contracts.session_economics import (
+    NumericValue as _NumericValue,
+)
+from tokenpak.core.route_plan import (
+    _is_link_or_reparse_point,
+    _snapshot_lock_dir,
+)
 from tokenpak.core.runtime.update_pending import cached_detect, marker_path
 from tokenpak.status.binding import current_session, run_dir, valid_session
 from tokenpak.status.display import WIDTHS, render
@@ -155,6 +180,246 @@ def pending_version() -> str:
         return ""
 
 
+_PROXY_OBSERVED_KEYS = (
+    "connection",
+    "connection_class",
+    "cache_window",
+    "ttl_seconds",
+    "cache_creation_ephemeral_1h_input_tokens",
+    "cache_creation_ephemeral_5m_input_tokens",
+    "cache_observed_at",
+)
+
+
+def _iso_epoch(value: object) -> float | None:
+    """Parse an ISO-8601 UTC timestamp string into epoch seconds, or None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        return parsed.timestamp() if parsed.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _safe_finite_float(value: object) -> float | None:
+    """Convert numeric JSON values safely, rejecting bools, NaN, inf, and overflow."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+_MAX_VALID_TTL_SECONDS = 86400 * 7
+_SNAPSHOT_LOCK_TIMEOUT_SECONDS = 1.5
+
+
+def _safe_valid_ttl(value: object) -> int | None:
+    """Return a bounded positive integer TTL in seconds, or None if invalid/overflowing."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value <= 0 or value > _MAX_VALID_TTL_SECONDS:
+        return None
+    return value
+
+
+def _write_merged_snapshot(target: Path, payload: dict) -> dict:
+    """Locked write of ``status/<session>.json`` preserving newer proxy cache/connection truth."""
+    lock_state_dir = _snapshot_lock_dir(target)
+    with _locked(
+        target,
+        timeout=_SNAPSHOT_LOCK_TIMEOUT_SECONDS,
+        state_dir=lock_state_dir,
+        symlink_policy=_SymlinkPolicy.REFUSE,
+    ):
+        existing: dict = {}
+        if target.is_file():
+            try:
+                parsed = json.loads(target.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    existing = parsed
+            except (OSError, ValueError):
+                existing = {}
+
+        merged = dict(payload)
+        for key in _PROXY_OBSERVED_KEYS:
+            if key in existing and key not in merged:
+                if key == "ttl_seconds":
+                    merged[key] = _safe_valid_ttl(existing[key])
+                elif key == "cache_observed_at":
+                    valid_obs = _safe_finite_float(existing[key])
+                    if valid_obs is not None:
+                        merged[key] = valid_obs
+                else:
+                    merged[key] = existing[key]
+
+        existing_window = existing.get("cache_window")
+        existing_ttl = _safe_valid_ttl(existing.get("ttl_seconds"))
+        existing_obs_ts = _safe_finite_float(existing.get("cache_observed_at"))
+        econ = merged.get("session_economics")
+        if isinstance(econ, dict):
+            state_cur = econ.get("state")
+            worker_as_of = _iso_epoch(econ.get("as_of"))
+            worker_last_touch: float | None = None
+            worker_has_observed = False
+            existing_state_ttl = None
+            if isinstance(state_cur, dict):
+                existing_state_ttl = state_cur.get("cache_ttl_seconds")
+                worker_has_observed = (
+                    isinstance(existing_state_ttl, dict)
+                    and existing_state_ttl.get("state") == "observed"
+                )
+                if worker_as_of is not None:
+                    idle_obj = state_cur.get("idle_seconds")
+                    if isinstance(idle_obj, dict) and idle_obj.get("state") == "observed":
+                        idle_val = _safe_finite_float(idle_obj.get("value"))
+                        if idle_val is not None:
+                            worker_last_touch = worker_as_of - max(0.0, idle_val)
+            proxy_is_newer = existing_obs_ts is not None and (
+                worker_last_touch is None or existing_obs_ts >= worker_last_touch
+            )
+            gen_ts = _safe_finite_float(merged.get("generated_at"))
+            ref_now = (
+                gen_ts
+                if gen_ts is not None
+                else (worker_as_of if worker_as_of is not None else time.time())
+            )
+            if existing_window == "unknown":
+                if not worker_has_observed or proxy_is_newer:
+                    econ = dict(econ)
+                    state = econ.get("state")
+                    state_block = dict(state) if isinstance(state, dict) else {}
+                    state_block["cache_ttl_seconds"] = {
+                        "state": "no_data",
+                        "value": None,
+                        "reason": "cache_window_unknown",
+                        "unit": "seconds",
+                    }
+                    if proxy_is_newer and existing_obs_ts is not None:
+                        proxy_idle = round(max(0.0, ref_now - existing_obs_ts), 3)
+                        state_block["idle_seconds"] = {
+                            "state": "observed",
+                            "value": proxy_idle,
+                            "source": "proxy.route_plan",
+                            "unit": "seconds",
+                        }
+                        if proxy_idle < 300.0:
+                            state_block["cache_state"] = "warm"
+                        elif proxy_idle >= 3600.0:
+                            state_block["cache_state"] = "expired"
+                        else:
+                            state_block["cache_state"] = "unknown"
+                    econ["state"] = state_block
+                    merged["session_economics"] = econ
+                elif isinstance(existing_state_ttl, dict):
+                    worker_ttl = _safe_valid_ttl(existing_state_ttl.get("value"))
+                    if worker_ttl is not None:
+                        merged["ttl_seconds"] = worker_ttl
+                        merged["cache_window"] = "1h" if worker_ttl == 3600 else "5m"
+                    # Proxy observation is strictly older than the worker's
+                    # observation; clear stale cache_observed_at so later
+                    # refreshes never treat an older proxy timestamp (or an
+                    # inactive request) as fresh cache activity.
+                    merged.pop("cache_observed_at", None)
+            elif existing_ttl is not None:
+                if not worker_has_observed or proxy_is_newer:
+                    econ = dict(econ)
+                    state = econ.get("state")
+                    state_block = dict(state) if isinstance(state, dict) else {}
+                    state_block["cache_ttl_seconds"] = {
+                        "state": "observed",
+                        "value": existing_ttl,
+                        "source": "proxy.route_plan",
+                        "unit": "seconds",
+                    }
+                    if proxy_is_newer and existing_obs_ts is not None:
+                        proxy_idle = round(max(0.0, ref_now - existing_obs_ts), 3)
+                        state_block["idle_seconds"] = {
+                            "state": "observed",
+                            "value": proxy_idle,
+                            "source": "proxy.route_plan",
+                            "unit": "seconds",
+                        }
+                        state_block["cache_state"] = (
+                            "warm" if proxy_idle < float(existing_ttl) else "expired"
+                        )
+                    econ["state"] = state_block
+                    merged["session_economics"] = econ
+                elif isinstance(existing_state_ttl, dict):
+                    # Worker observation is strictly newer than stale proxy TTL:
+                    # sync top-level ttl_seconds/cache_window so a later read-only
+                    # proxy response cannot resurrect the older proxy TTL, and clear
+                    # stale cache_observed_at without promoting worker_last_touch so
+                    # an inactive request can never resurrect an expired cache.
+                    worker_ttl = _safe_valid_ttl(existing_state_ttl.get("value"))
+                    if worker_ttl is not None:
+                        merged["ttl_seconds"] = worker_ttl
+                        merged["cache_window"] = "1h" if worker_ttl == 3600 else "5m"
+                    merged.pop("cache_observed_at", None)
+
+        _atomic_write_text(
+            target,
+            json.dumps(merged, sort_keys=True),
+            mode=0o600,
+            symlink_policy=_SymlinkPolicy.REFUSE,
+        )
+        return merged
+
+
+def _snapshot_with_merged_ttl(snapshot, merged: dict):
+    """Apply reconciled proxy cache TTL, idle, and state to *snapshot* before rendering ``.line``."""
+    if snapshot.economics is None:
+        return snapshot
+    econ = merged.get("session_economics")
+    if not isinstance(econ, dict):
+        return snapshot
+    state = econ.get("state")
+    if not isinstance(state, dict):
+        return snapshot
+    ttl_dict = state.get("cache_ttl_seconds")
+    if not isinstance(ttl_dict, dict):
+        return snapshot
+    ttl_state = ttl_dict.get("state")
+    if ttl_state == "no_data":
+        new_ttl = _NumericValue.no_data(
+            reason=str(ttl_dict.get("reason") or "cache_window_unknown"),
+            unit=str(ttl_dict.get("unit") or "seconds"),
+        )
+    elif ttl_state == "observed" and isinstance(ttl_dict.get("value"), (int, float)):
+        new_ttl = _NumericValue.observed(
+            ttl_dict["value"],
+            source=str(ttl_dict.get("source") or "proxy.route_plan"),
+            unit=str(ttl_dict.get("unit") or "seconds"),
+        )
+    else:
+        return snapshot
+    state_updates: dict = {"cache_ttl_seconds": new_ttl}
+    idle_dict = state.get("idle_seconds")
+    if (
+        isinstance(idle_dict, dict)
+        and idle_dict.get("source") == "proxy.route_plan"
+        and idle_dict.get("state") == "observed"
+        and isinstance(idle_dict.get("value"), (int, float))
+    ):
+        state_updates["idle_seconds"] = _NumericValue.observed(
+            idle_dict["value"],
+            source="proxy.route_plan",
+            unit=str(idle_dict.get("unit") or "seconds"),
+        )
+    cstate_raw = state.get("cache_state")
+    if isinstance(cstate_raw, str):
+        try:
+            state_updates["cache_state"] = _CacheState(cstate_raw)
+        except ValueError:
+            pass
+    new_state = _replace(snapshot.economics.state, **state_updates)
+    new_econ = _replace(snapshot.economics, state=new_state)
+    return _replace(snapshot, economics=new_econ)
+
+
 def refresh(directory: Path, proxy: str, routing_mode: str) -> bool:
     """Write the current session's status files; False when the proxy timed out."""
     global _last_written
@@ -165,11 +430,32 @@ def refresh(directory: Path, proxy: str, routing_mode: str) -> bool:
     pending = pending_version()
     # Cache key is validated by current_session before it reaches any path.
     cache = directory / "status"
+    if _is_link_or_reparse_point(cache):
+        raise OSError(f"Refusing symlinked status directory: {cache}")
     cache.mkdir(mode=0o700, exist_ok=True)
-    content = f"{int(snapshot.generated_at + MAX_AGE)}\n"
-    content += "".join(f"{width}|{render(snapshot, width, pending)}\n" for width in WIDTHS)
+    snap_dict = snapshot.to_dict()
+    try:
+        merged = _write_merged_snapshot(cache / f"{session}.json", snap_dict)
+        rendered_snapshot = _snapshot_with_merged_ttl(snapshot, merged)
+    except Exception as exc:
+        if _is_link_or_reparse_point(cache):
+            raise OSError(f"Refusing symlinked status directory: {cache}") from exc
+        logging.getLogger(__name__).debug(
+            "status snapshot merge failed; falling back to unmerged .line: %s", exc
+        )
+        rendered_snapshot = snapshot
+        # Avoid an unlocked .json overwrite when another writer actively holds the
+        # lock; for other merge errors (e.g. lock-dir error), write .json too.
+        if not isinstance(exc, _ConfigBusyError):
+            try:
+                atomic_write(cache / f"{session}.json", json.dumps(snap_dict, sort_keys=True))
+            except OSError:
+                pass
+    if _is_link_or_reparse_point(cache):
+        raise OSError(f"Refusing symlinked status directory: {cache}")
+    content = f"{int(rendered_snapshot.generated_at + MAX_AGE)}\n"
+    content += "".join(f"{width}|{render(rendered_snapshot, width, pending)}\n" for width in WIDTHS)
     atomic_write(cache / f"{session}.line", content)
-    atomic_write(cache / f"{session}.json", json.dumps(snapshot.to_dict(), sort_keys=True))
     # /clear replaces only the pair this writer last produced. Never enumerate
     # the run directory: unrelated entries must not make every tick more work.
     # Files from an earlier writer remain expired and can be cleaned at launch
