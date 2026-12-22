@@ -83,9 +83,13 @@ jobs:
 
 
           def loopback_only(event, args):
-              if event in ("socket.getaddrinfo", "socket.gethostbyname"):
+              if event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"):
                   host = args[0]
-              elif event in ("socket.connect", "socket.sendto") and isinstance(args[1], tuple):
+              elif event == "socket.getnameinfo":
+                  host = args[0][0]
+              elif event in ("socket.connect", "socket.sendto", "socket.sendmsg") and isinstance(
+                  args[1], tuple
+              ):
                   host = args[1][0]
               else:
                   return
@@ -100,9 +104,16 @@ jobs:
           "$smoke_python" - <<'PY'
           import socket
 
+          address = ("192.0.2.1", 443)
+          datagram = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
           for call in (
               lambda: socket.getaddrinfo("example.com", 443),
-              lambda: socket.create_connection(("192.0.2.1", 443), 1),
+              lambda: socket.gethostbyname("example.com"),
+              lambda: socket.gethostbyaddr(address[0]),
+              lambda: socket.getnameinfo(address, 0),
+              lambda: socket.socket().connect(address),
+              lambda: datagram.sendto(b"x", address),
+              lambda: datagram.sendmsg([b"x"], [], 0, address),
           ):
               try:
                   call()
