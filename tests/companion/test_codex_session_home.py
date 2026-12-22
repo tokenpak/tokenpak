@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -693,13 +693,16 @@ def test_shared_start_after_a_kill(leftover) -> None:
 
 
 def test_shared_start_beside_a_session_in_an_unknown_state(
-    leftover, monkeypatch: pytest.MonkeyPatch
+    leftover, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     paths, record = leftover
     _write_private_sentinel(paths.pid_sentinel, record)
     unknown = (sh._PROCESS_UNKNOWN, None)
     monkeypatch.setattr(sh, "_process_identity_evidence", lambda *_a, **_k: unknown)
     _run_beside(paths)
+    (notice,) = capsys.readouterr().err.splitlines()
+    for text in (f"{paths.pid_sentinel} (PID {record.pid})", "only when no Codex uses"):
+        assert text in notice
     with pytest.raises(sh.HomeInUseError) as refusal:
         sh.SessionLease.acquire(paths, session_id="uninstall", join_unknown=False)
     for text in (str(paths.pid_sentinel), f"PID {record.pid};", "only when no Codex uses"):
@@ -710,7 +713,11 @@ def test_shared_start_beside_a_session_in_an_unknown_state(
 @pytest.mark.parametrize("complete", [True, False])
 @pytest.mark.parametrize("with_record", [True, False])
 def test_shared_start_beside_an_interrupted_hand_over(
-    leftover, monkeypatch: pytest.MonkeyPatch, complete: bool, with_record: bool
+    leftover,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    complete: bool,
+    with_record: bool,
 ) -> None:
     """Its Codex may run, and no file has the number of that process."""
     paths, record = leftover
@@ -723,8 +730,56 @@ def test_shared_start_beside_an_interrupted_hand_over(
     dead = (sh._PROCESS_DEAD, None)
     monkeypatch.setattr(sh, "_process_identity_evidence", lambda *_a, **_k: dead)
     _run_beside(paths)
+    (notice,) = capsys.readouterr().err.splitlines()
+    number = f"PID {record.pid}" if complete else "no readable PID"
+    assert f"{marker} ({number})" in notice
     with pytest.raises(sh.HomeInUseError, match="transfer sentinel.*only when no Codex uses"):
         sh.SessionLease.acquire(paths, session_id="uninstall", join_unknown=False)
+
+
+@pytest.mark.parametrize("own", ["sessions", "workspaces", "link", "record"])
+@pytest.mark.parametrize("hand_over", ["no", "complete", "partial"])
+def test_start_in_the_home_of_one_session_is_not_a_shared_start(
+    leftover,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    own: str,
+    hand_over: str,
+) -> None:
+    """CODEX_HOME can name a home that TokenPak made, while the mode is the default."""
+    paths, record = leftover
+    if own != "record":
+        folder = "sessions" if own == "link" else own
+        home = tmp_path / "tokenpak" / "companion" / "codex" / folder / "one"
+        home.mkdir(parents=True)
+        if own == "link":
+            link = tmp_path / "link"
+            try:
+                link.symlink_to(home, target_is_directory=True)
+            except OSError:
+                pytest.skip("this account cannot make links")
+            home = link
+        monkeypatch.setenv(sh.ENV_CODEX_HOME, str(home))
+        paths = sh.select_paths()
+        assert (paths.mode, paths.home) == (sh.MODE_SHARED, home)
+        record = replace(record, home=str(home.resolve()))
+    else:
+        record = replace(record, mode=sh.MODE_WORKSPACE)
+    _write_private_sentinel(paths.pid_sentinel, record)
+    state = sh._PROCESS_UNKNOWN
+    if hand_over != "no":
+        state = sh._PROCESS_DEAD
+        marker = paths.home / f".codex.pid.transfer.{uuid.uuid4().hex}.tmp"
+        _write_private_sentinel(marker, record)
+        if hand_over == "partial":
+            marker.write_text("partial", encoding="utf-8")
+    before = _session_files(paths.home)
+    monkeypatch.setattr(sh, "_process_identity_evidence", lambda *_a, **_k: (state, None))
+    with pytest.raises(sh.HomeInUseError, match="only when no Codex uses"):
+        sh.SessionLease.acquire(paths, session_id="next")
+    assert _session_files(paths.home) == before
+    assert capsys.readouterr().err == ""
 
 
 def test_own_home_refuses_an_unknown_session_and_says_what_to_do(
