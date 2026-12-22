@@ -100,14 +100,15 @@ class TokenPakGuardBlockPayload:
     projected_input_tokens: Optional[int] = None
     projected_output_tokens: Optional[int] = None
     projected_cost_usd: Optional[float] = None
+    pending_id: Optional[str] = None
+    approval_prompt: Optional[str] = None
+    retryable: bool = True
+    # Callers can pass the fields above by position. Add new fields only at the end.
     cache_hit_ratio: Optional[float] = None
     model: Optional[str] = None
-    pending_id: Optional[str] = None
     expires_at: Optional[float] = None
     requires_approval: Optional[bool] = None
-    approval_prompt: Optional[str] = None
     approval_prompt_available: Optional[bool] = None
-    retryable: bool = True
     recovery_status: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -184,12 +185,13 @@ class SessionReroutePayload:
     savings_pct: float = 0.0
     break_even_turns: Optional[int] = None
     tokens_shed: int = 0
-    topic_drift: Optional[dict[str, Any]] = None
     reasons: tuple[str, ...] = field(default_factory=tuple)
     handoff_pak_path: Optional[str] = None
     seed_prompt: Optional[str] = None
-    retryable: bool = True
     bypass_directive: str = "[TPK: reroute=skip]"
+    # Callers can pass the fields above by position. Add new fields only at the end.
+    topic_drift: Optional[dict[str, Any]] = None
+    retryable: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         err: dict[str, Any] = {
