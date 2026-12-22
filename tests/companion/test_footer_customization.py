@@ -266,14 +266,16 @@ def test_a_change_of_the_same_size_counts(home):
 def test_the_small_presets():
     assert config.PRESETS["minimal"] == (
         "context",
+        "connection",
         "cache-ttl",
         "session-cost",
         "guard",
         "proxy-status",
     )
     assert " ".join(config.PRESETS["economics"]) == (
-        "brand session-cost proxy-cost burn-rate runway forecast cache-hit cache-ttl cache-saved"
-        " guard daily-budget advisory rate-5h rate-7d rate-other request-health proxy-status"
+        "brand connection session-cost proxy-cost burn-rate runway forecast cache-hit cache-ttl"
+        " cache-saved guard daily-budget advisory rate-5h rate-7d rate-other request-health"
+        " proxy-status"
     )
 
 
@@ -597,7 +599,7 @@ def test_times_that_no_calendar_has(home, tmp_path):
     assert "Hot" in draw(environ=environ)
     assert "Cache" in draw(client="antigravity", environ=environ)
     (tmp_path / "footer_clock_sess-1234-5678.json").write_text('{"last_cache_touch": 1e300}')
-    assert "Hot" in draw(session_dir=tmp_path)
+    assert "Hot" in draw(session_dir=tmp_path, environ={"TOKENPAK_CONNECTION": "api"})
 
 
 # ── What each widget says ───────────────────────────────────────────────────
@@ -922,7 +924,7 @@ def test_the_default_footer_has_its_old_order(home, tmp_path):
         claude(rate_limits=limits), session_dir=tmp_path, environ={"TOKENPAK_PROXY_OFFLINE": "1"}
     )
     words = [part.split(" ")[0] for part in line.split(" | ")]
-    assert words[:9] == "TokenPak sess-123 context Cache Hot session guard today 5h".split()
+    assert words[:10] == "TokenPak sess-123 context Cache Sub Cache session guard today 5h".split()
 
 
 @pytest.mark.parametrize(
@@ -935,11 +937,12 @@ def test_the_default_footer_has_its_old_order(home, tmp_path):
     ],
 )
 def test_the_expiry_says_what_expires(choice, start):
-    assert draw(environ={config.ITEMS_ENV: choice}).startswith(start)
+    assert draw(environ={config.ITEMS_ENV: choice, "TOKENPAK_CONNECTION": "api"}).startswith(start)
 
 
 def test_the_cache_clock_runs_while_no_widget_shows_it(home, tmp_path):
-    hidden, shown = {config.ITEMS_ENV: "none"}, {config.ITEMS_ENV: "cache-ttl"}
+    hidden = {config.ITEMS_ENV: "none", "TOKENPAK_CONNECTION": "api"}
+    shown = {config.ITEMS_ENV: "cache-ttl", "TOKENPAK_CONNECTION": "api"}
 
     def at(seconds, environ, tokens=10_000):
         payload = claude()
@@ -949,9 +952,9 @@ def test_the_cache_clock_runs_while_no_widget_shows_it(home, tmp_path):
         )
 
     assert at(0, hidden) == ""
-    assert at(100, shown) == "Cache Hot 3m20s"
+    assert at(100, shown) == "Cache Hot ~3m20s"
     assert at(250, hidden, tokens=10_001) == ""
-    assert at(260, shown, tokens=10_001) == "Cache Hot 4m50s"
+    assert at(260, shown, tokens=10_001) == "Cache Hot ~4m50s"
 
 
 def test_a_session_that_goes_back_starts_a_new_turn(home, tmp_path):
@@ -980,7 +983,7 @@ def test_a_new_answer_counts_more_than_an_old_status(home, tmp_path):
     def at(seconds, tokens):
         payload = claude()
         payload["context_window"]["current_usage"]["input_tokens"] = tokens
-        environ = {config.ITEMS_ENV: "cache-ttl"}
+        environ = {config.ITEMS_ENV: "cache-ttl", "TOKENPAK_CONNECTION": "api"}
         return _footer.format_footer(
             payload, environ=environ, session_dir=tmp_path, now_epoch=T0 + seconds, max_columns=80
         )
@@ -991,7 +994,7 @@ def test_a_new_answer_counts_more_than_an_old_status(home, tmp_path):
         data = {**data, "as_of": moment.isoformat(), **other}
         write_snapshot(tmp_path, data, written=T0 + seconds)
 
-    assert at(0, 1) == "Cache Hot 5m00s"
+    assert at(0, 1) == "Cache Hot ~5m00s"
     cold(10)
     assert at(11, 1) == "Cache Expired"
     assert [at(seconds, 2) for seconds in (12, 13)] == ["Cache Hot 5m00s", "Cache Hot 4m59s"]
@@ -1006,12 +1009,11 @@ def test_a_new_answer_counts_more_than_an_old_status(home, tmp_path):
 def test_the_lifetime_that_the_proxy_saw(home, tmp_path):
     seen = {"cache_ttl_seconds": {"state": "observed", "value": 3600, "source": "test"}}
     write_snapshot(tmp_path, {"state": seen})
-    choice = {config.ITEMS_ENV: "cache-ttl"}
+    choice = {config.ITEMS_ENV: "cache-ttl", "TOKENPAK_CONNECTION": "api"}
     assert draw(session_dir=tmp_path, environ=choice).startswith("Cache Hot 1h00m")
-    # Antigravity says "about" only for a lifetime that nobody saw.
-    known = draw(session_dir=tmp_path, client="antigravity", environ=choice)
-    assert known.startswith("Cache exp ") and "~" not in known
-    assert "exp ~" in draw(client="antigravity", session_dir=tmp_path / "x", environ=choice)
+    # Antigravity has no documented cache window -> STOP rule keeps it unknown even with proxy TTL.
+    assert draw(session_dir=tmp_path, client="antigravity", environ=choice) == "Cache unknown"
+    assert draw(client="antigravity", session_dir=tmp_path / "x", environ=choice) == "Cache unknown"
 
 
 def write_snapshot(folder, data, written=T0):

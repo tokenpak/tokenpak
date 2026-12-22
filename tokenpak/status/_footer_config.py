@@ -50,12 +50,13 @@ _MAX_BYTES = 64 * 1024
 _LOCK_SECONDS = 2.0
 
 PRESETS: dict[str, tuple[str, ...]] = {
-    "minimal": ("context", "cache-ttl", "session-cost", "guard", "proxy-status"),
+    "minimal": ("context", "connection", "cache-ttl", "session-cost", "guard", "proxy-status"),
     "balanced": (
         "brand",
         "session-id",
         "context",
         "cache-hit",
+        "connection",
         "cache-ttl",
         "session-cost",
         "guard",
@@ -66,6 +67,7 @@ PRESETS: dict[str, tuple[str, ...]] = {
     ),
     "economics": (
         "brand",
+        "connection",
         "session-cost",
         "proxy-cost",
         "burn-rate",
@@ -83,9 +85,7 @@ PRESETS: dict[str, tuple[str, ...]] = {
         "request-health",
         "proxy-status",
     ),
-    # The badge changes how the cache and the money show. It comes into the presets
-    # together with that change.
-    "all": tuple(widget for widget in WIDGET_REGISTRY if widget != "connection"),
+    "all": tuple(WIDGET_REGISTRY),
 }
 
 #: One name for several widgets.

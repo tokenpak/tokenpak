@@ -203,11 +203,12 @@ class CodexFooter:
         # The launcher asked Codex. Without that, only a ChatGPT sign-in has plan limits.
         plan = isinstance(account.get("rate_limits"), list) and bool(account["rate_limits"])
         connection = _footer.chosen_connection(environ) or (SUBSCRIPTION if plan else UNKNOWN)
+        has_proxy_ttl = "ttl_seconds" in hints
+        has_env_override = bool((environ.get(_footer.CACHE_TTL_ENV_VAR) or "").strip())
         rule = _rule(
             connection,
-            chosen="ttl_seconds" in hints
-            or bool((environ.get(_footer.CACHE_TTL_ENV_VAR) or "").strip()),
             lifetime=float(ttl),
+            is_override=has_env_override and not has_proxy_ttl,
         )
         if rule is not None and not rule.refresh_on_hit and observed is not None:
             # The end is the later of 12 hours after the write and 30 minutes after a read.
@@ -266,18 +267,27 @@ class CodexFooter:
         return _tree(build_footer_model(facts, layout, _COLUMNS))
 
 
-def _rule(connection: str, *, chosen: bool, lifetime: float) -> CacheRule | None:
+_OPENAI_MIN_PREFIX = 1024
+
+
+def _rule(connection: str, *, lifetime: float, is_override: bool = False) -> CacheRule:
     """What OpenAI documents for this way of paying.
 
     An API key keeps a prompt at least 30 minutes on the newer models, and each read
-    moves that end. Codex asks for no longer time. For a ChatGPT sign-in, OpenAI says
-    nothing. ``None``: the proxy or the user named the lifetime.
+    moves that end. Codex asks for no longer time. When ``TOKENPAK_CACHE_TTL`` is set
+    on an API connection, label it ``(override)`` so a user setting is never shown as
+    a provider fact. For a ChatGPT sign-in, OpenAI says nothing — never show a
+    countdown even if a proxy hint or ``TOKENPAK_CACHE_TTL`` is present.
     """
     if connection == API:
         # A lifetime of 12 hours counts from the write, and a read does not move it.
-        return CacheRule(lifetime, is_minimum=True, refresh_on_hit=lifetime < _LONG_CACHE)
-    if chosen:
-        return None
+        return CacheRule(
+            lifetime,
+            is_minimum=True,
+            refresh_on_hit=lifetime < _LONG_CACHE,
+            is_override=is_override,
+            min_prefix_tokens=_OPENAI_MIN_PREFIX,
+        )
     return CacheRule(label="no documented expiry" if connection == SUBSCRIPTION else "unknown")
 
 

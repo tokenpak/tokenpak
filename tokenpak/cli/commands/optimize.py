@@ -169,7 +169,7 @@ def _add_ledger(conn: sqlite3.Connection, found: Dict[str, Any]) -> None:
     sources = {"provider": 0, "estimate": 0, "unknown": 0}
 
     have = {str(row[1]) for row in conn.execute("PRAGMA table_info(requests)")}
-    names = (*_usage_facts.USAGE_COLUMNS, *_usage_facts.LIFETIME_COLUMNS)
+    names = (*_usage_facts.USAGE_COLUMNS, *_usage_facts.LIFETIME_COLUMNS, "timestamp")
     columns = ", ".join(name if name in have else f"NULL AS {name}" for name in names)
     for row in conn.execute(
         f"SELECT {columns} FROM requests WHERE {where} AND model = ?", [*params, top[0]]
@@ -191,8 +191,10 @@ def _add_ledger(conn: sqlite3.Connection, found: Dict[str, Any]) -> None:
             known[index] += count is not None
         new, read, written, output = (count or 0 for count in tokens)
         short, long = (_usage_facts.count(row[key]) or 0 for key in _usage_facts.LIFETIME_COLUMNS)
+        raw_ts = row["timestamp"]
+        as_of_ts = str(raw_ts) if isinstance(raw_ts, str) and raw_ts.strip() else None
         for name in models:
-            rates = prices.rates(name, new + read + written)
+            rates = prices.rates(name, new + read + written, as_of=as_of_ts)
             cost = rates.cost(new, read, written, output, written_5m=short, written_1h=long)
             costs[name] += cost / 1_000_000
     averages = (round(total / rows) if rows else None for total, rows in zip(totals, known))
