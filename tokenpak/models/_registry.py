@@ -141,11 +141,21 @@ class ModelInfo:
         """Return the stated tier that tier decisions may rank by, else ``None``."""
         return _catalog_tier(self.tier) if self._has_explicit_tier else None
 
-    def rate_band_for(self, context: PricingContext | None) -> RateBand | None:
+    def rate_band_for(
+        self,
+        context: PricingContext | None,
+        *,
+        as_of: str | datetime | None = None,
+    ) -> RateBand | None:
         """Return the context-specific rate band, or ``None`` for scalar rates."""
-        return select_rate_band(self.rate_bands, context)
+        return select_rate_band(self.rate_bands, context, as_of=as_of)
 
-    def for_prompt(self, input_tokens: int | None) -> ModelInfo:
+    def for_prompt(
+        self,
+        input_tokens: int | None,
+        *,
+        as_of: str | datetime | None = None,
+    ) -> ModelInfo:
         """This model with its rates for a prompt of *input_tokens*, cached ones included.
 
         Some models cost more per token above a prompt size. Then all tokens of
@@ -153,7 +163,7 @@ class ModelInfo:
         """
         if type(input_tokens) is not int or input_tokens <= 0:
             return self
-        band = _long_prompt_band(self.rate_bands, PricingContext(input_tokens))
+        band = _long_prompt_band(self.rate_bands, PricingContext(input_tokens), as_of=as_of)
         if band is None:
             return self
         return replace(

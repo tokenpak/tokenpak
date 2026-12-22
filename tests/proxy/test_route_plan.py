@@ -5,6 +5,7 @@ final DLP, and read-only per-session footer cache/connection receipts.
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import http.server
 import json
@@ -20,6 +21,7 @@ import pytest
 from tokenpak.core.provider_contracts import (
     BUILTIN_PROVIDER_SPECS,
     ProviderRegistry,
+    builtin_provider_urls,
 )
 from tokenpak.core.route_plan import (
     BYTE_EXACT_TRANSFORMS,
@@ -218,6 +220,24 @@ def test_unified_provider_registry_covers_builtins_customs_and_overrides():
     assert unified.get("deepseek").base_url == "https://api.deepseek.com/v1"
     assert "api.deepseek.com" in unified.intercept_hosts()
     assert unified.get("openai").base_url == "http://127.0.0.1:19999"
+
+
+def test_router_provider_urls_is_static_ast_dict_literal_matching_contracts():
+    """PROVIDER_URLS in router.py must stay a literal dict matching builtin_provider_urls()."""
+    router_path = Path(__file__).resolve().parents[2] / "tokenpak" / "proxy" / "router.py"
+    tree = ast.parse(router_path.read_text(encoding="utf-8"))
+    literal_urls = None
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "PROVIDER_URLS" for t in node.targets)
+            and isinstance(node.value, ast.Dict)
+        ):
+            literal_urls = ast.literal_eval(node.value)
+            break
+    assert isinstance(literal_urls, dict) and literal_urls
+    assert literal_urls == builtin_provider_urls()
+    assert literal_urls == PROVIDER_URLS
 
 
 # ---------------------------------------------------------------------------
