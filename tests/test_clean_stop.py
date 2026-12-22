@@ -13,11 +13,12 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
 
+from tests._loopback_server import ThreadingLoopbackHTTPServer
 from tests.proxy._proxy_subprocess import ProxyProc
 from tokenpak import _cli_core as cli
 from tokenpak.cli.commands import menu, uninstall
@@ -66,8 +67,8 @@ class _SlowAnswer(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def provider() -> Iterator[ThreadingHTTPServer]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowAnswer)
+def provider() -> Iterator[ThreadingLoopbackHTTPServer]:
+    server = ThreadingLoopbackHTTPServer(("127.0.0.1", 0), _SlowAnswer)
     server.began, server.go_on = threading.Event(), threading.Event()  # type: ignore[attr-defined]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server
@@ -77,7 +78,7 @@ def provider() -> Iterator[ThreadingHTTPServer]:
 
 
 @pytest.fixture
-def proxy(provider: ThreadingHTTPServer, monkeypatch) -> Iterator[ProxyProc]:
+def proxy(provider: ThreadingLoopbackHTTPServer, monkeypatch) -> Iterator[ProxyProc]:
     """A proxy with a PID file, as after `tokenpak start`."""
     running = ProxyProc(f"http://127.0.0.1:{provider.server_address[1]}")
     try:
