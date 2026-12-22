@@ -1,0 +1,220 @@
+name: macOS packaged smoke
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/macos-smoke.yml
+      - pyproject.toml
+      - MANIFEST.in
+      - tokenpak/__init__.py
+      - tokenpak/__main__.py
+      - tokenpak/_cli_core.py
+      - tokenpak/_paths.py
+      - tokenpak/_python_spawn.py
+      - tokenpak/cli/__init__.py
+      - tokenpak/cli/main.py
+      - tokenpak/companion/launcher.py
+      - tokenpak/companion/codex/**
+      - tokenpak/core/runtime/**
+      - tokenpak/platform/**
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to test (default is the selected branch)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-smoke:
+    name: Packaged command (macOS, Python ${{ matrix.python-version }})
+    runs-on: macos-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.13']
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Build wheel from checked-out commit
+        run: |
+          python -m venv "$RUNNER_TEMP/build-venv"
+          build_python="$RUNNER_TEMP/build-venv/bin/python"
+          "$build_python" -m pip install build==1.6.1 setuptools==84.2.1
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)"
+          export SOURCE_DATE_EPOCH
+          "$build_python" -m build --wheel --no-isolation
+          git rev-parse HEAD
+          shasum -a 256 dist/*.whl
+      - name: Install wheel into clean environment
+        run: |
+          python -m venv "$RUNNER_TEMP/smoke-venv"
+          smoke_python="$RUNNER_TEMP/smoke-venv/bin/python"
+          "$smoke_python" -m pip install dist/*.whl
+          "$smoke_python" -m pip check
+          "$smoke_python" -m pip freeze --all
+      - name: Refuse connections off this computer
+        id: guard
+        run: |
+          smoke_python="$RUNNER_TEMP/smoke-venv/bin/python"
+          # Python loads this file in every process of the environment, the proxy included.
+          cat > "$("$smoke_python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/sitecustomize.py" <<'PY'
+          import sys
+
+          LOCAL = {None, "", "127.0.0.1", "::1", "localhost", "0.0.0.0", "::"}
+
+
+          def loopback_only(event, args):
+              if event in ("socket.getaddrinfo", "socket.gethostbyname"):
+                  host = args[0]
+              elif event in ("socket.connect", "socket.sendto") and isinstance(args[1], tuple):
+                  host = args[1][0]
+              else:
+                  return
+              if isinstance(host, bytes):
+                  host = host.decode()
+              if host not in LOCAL:
+                  raise OSError("smoke refused a connection off this computer")
+
+
+          sys.addaudithook(loopback_only)
+          PY
+          "$smoke_python" - <<'PY'
+          import socket
+
+          for call in (
+              lambda: socket.getaddrinfo("example.com", 443),
+              lambda: socket.create_connection(("192.0.2.1", 443), 1),
+          ):
+              try:
+                  call()
+              except OSError as error:
+                  assert "smoke refused" in str(error), error
+              else:
+                  raise SystemExit("the network guard is not active")
+          PY
+      - name: Run the packaged command outside the checkout
+        run: |
+          work="$RUNNER_TEMP/packaged smoke"
+          mkdir -p "$work/home"
+          cd "$work"
+          cat > provider.py <<'PY'
+          import json
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          from pathlib import Path
+
+
+          class Provider(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                  with open("provider-requests.txt", "a", newline="\n") as log:
+                      log.write(f"{self.path} {request['model']}\n")
+                  usage = {"input_tokens": 9, "output_tokens": 1}
+                  answer = {"id": "msg_smoke", "type": "message", "role": "assistant"}
+                  answer |= {"model": request["model"], "stop_reason": "end_turn", "usage": usage}
+                  answer["content"] = [{"type": "text", "text": "loopback answer"}]
+                  body = json.dumps(answer).encode()
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+
+
+          server = HTTPServer(("127.0.0.1", 0), Provider)
+          Path("provider-port.tmp").write_text(str(server.server_port))
+          Path("provider-port.tmp").rename("provider-port.txt")
+          server.serve_forever()
+          PY
+          python="$RUNNER_TEMP/smoke-venv/bin/python"
+          tokenpak="$RUNNER_TEMP/smoke-venv/bin/tokenpak"
+          export HOME="$work/home" TOKENPAK_HOME="$work/home/.tpk"
+
+          "$python" provider.py > provider.log 2>&1 &
+          provider=$!
+          finish() {
+            code=$?
+            trap - EXIT
+            "$tokenpak" stop --force || true
+            kill "$provider" || true
+            if [ "$code" -ne 0 ]; then
+              cat provider.log || true
+              "$tokenpak" logs || true
+            fi
+            exit "$code"
+          }
+          trap finish EXIT
+          for _ in $(seq 50); do
+            [ -f provider-port.txt ] && break
+            sleep 0.2
+          done
+          TOKENPAK_UPSTREAM_ANTHROPIC_MESSAGES="http://127.0.0.1:$(cat provider-port.txt)"
+          TOKENPAK_PORT="$("$python" -c 'import socket; s = socket.create_server(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+          export TOKENPAK_UPSTREAM_ANTHROPIC_MESSAGES TOKENPAK_PORT
+
+          version="$("$python" -c 'from importlib.metadata import version; print(version("tokenpak"))')"
+          "$tokenpak" --version | tee version.txt
+          grep -F "$version" version.txt
+          "$tokenpak" --help > help.txt
+          grep -F "start" help.txt
+          "$tokenpak" doctor
+
+          "$tokenpak" start
+          pid="$(cat "$TOKENPAK_HOME/proxy.pid")"
+          kill -0 "$pid"
+          proxy="http://127.0.0.1:$TOKENPAK_PORT"
+          curl -fsS --max-time 10 "$proxy/health" > health.json
+          "$python" -c 'import json, sys; assert json.load(open("health.json"))["pid"] == int(sys.argv[1])' "$pid"
+
+          curl -fsS --max-time 60 "$proxy/v1/messages" \
+            -H 'Content-Type: application/json' -H 'x-api-key: smoke' -H 'anthropic-version: 2023-06-01' \
+            -d '{"model":"claude-sonnet-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}' \
+            > answer.json
+          "$python" -c 'import json; assert json.load(open("answer.json"))["content"][0]["text"] == "loopback answer"'
+          printf '/v1/messages claude-sonnet-4-5\n' | diff - provider-requests.txt
+
+          "$tokenpak" stop
+          if kill -0 "$pid" 2> /dev/null; then
+            echo "::error::The proxy process still runs after stop."
+            exit 1
+          fi
+          if curl -s --max-time 5 "$proxy/health"; then
+            echo "::error::The proxy still answers after stop."
+            exit 1
+          fi
+      - name: Run platform tests from the checkout
+        if: ${{ !cancelled() && steps.guard.outcome == 'success' }}
+        run: |
+          python -m pip install --target "$RUNNER_TEMP/test-tools" pytest==8.3.5 pytest-timeout==2.4.0
+          PYTHONPATH="$RUNNER_TEMP/test-tools" "$RUNNER_TEMP/smoke-venv/bin/python" -m pytest -q -rs --tb=short --durations=10 \
+            tests/test_clean_stop.py \
+            tests/test_lifecycle.py \
+            tests/test_start_outside_project.py \
+            tests/test_paths.py \
+            tests/test_cache_store_multiprocess.py \
+            tests/licensing/test_license_write_lock.py \
+            tests/licensing/test_license_is_written_owner_only.py \
+            tests/companion/test_launcher.py \
+            tests/companion/test_codex_launcher.py \
+            tests/companion/test_codex_session_home.py \
+            tests/companion/test_codex_state_lock.py \
+            tests/cli/test_maintenance_platform.py \
+            tests/cli/test_home_migrate.py \
+            tests/proxy/test_locked_ledger.py \
+            tests/proxy/test_sqlite_connection_cleanup.py \
+            tests/proxy/spend_guard/test_durable_reservations.py
