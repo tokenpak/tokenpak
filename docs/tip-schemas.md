@@ -142,8 +142,8 @@ array of strings matching `tip.<group>.<feature>`, `tpk.<group>.<feature>` or `e
 **Conformance.**
 
 - A producer must declare only capabilities it actually implements, using the
-  exact label grammar; the `tip.` namespace is reserved for labels defined by
-  the protocol, and vendor extensions must use `ext.<vendor>.<feature>`.
+  exact label grammar; the `tip.` and `tpk.` namespaces are reserved for labels
+  defined by the protocol, and vendor extensions must use `ext.<vendor>.<feature>`.
 - Labels are compared as exact strings; there is no implied hierarchy or
   wildcard matching.
 - A consumer must ignore labels it does not recognize rather than fail, and

@@ -556,11 +556,11 @@ Customize companion footer widgets and presets
 
 ### `tokenpak validate`
 
-Validate JSON files
+Check a TokenPak block document: a JSON file with header, metadata and blocks. The TOKENPAK/1.0 text form, Pak files, signed handoffs and configuration files are other formats, and this command does not check them. Exit codes: 0 valid (warnings are allowed), 1 not valid or not readable, 2 usage or tool error.
 
 **Flags:**
 
-- `FILE` — Path to the .json TokenPak file
+- `FILE` — Path to the block document (.json)
 - `--profile` — Check against the full v1.0 schema for one role: strict (a pack you write), receiver (a 1.x pack you read) or compat (receiver, for a pack with a root _comment). Without it, the basic checks run — choices: `strict`, `receiver`, `compat`
 - `--verbose`, `-v` — Show quality hints in addition to errors/warnings
 - `--json` — Output validation result as JSON
