@@ -1759,11 +1759,40 @@ def _render_listing(proxy_url: str) -> str:
     lines.append("  SDKs:")
     for i in sdks:
         lines.append(_row(i))
+
+    # Dynamically append any registered harness adapters not already listed above.
+    known_keys = {i.key for i in INTEGRATIONS}
+    extra_harnesses = _extra_harness_entries(known_keys)
+    if extra_harnesses:
+        lines.append("")
+        lines.append("  Harnesses:")
+        for entry in extra_harnesses:
+            if not entry.trusted:
+                lines.append(
+                    f"    ? {entry.name:14s} {entry.distribution}  (untrusted external adapter)"
+                )
+                continue
+            try:
+                adapter = (
+                    entry.adapter
+                    if entry.adapter is not None
+                    else _harness_registry().load(entry.name)
+                )
+                det = adapter.detect()
+                badge = "✓" if det.detected else "✗"
+                suffix = f"  ({det.location or det.detail})" if det.detected else "  (not detected)"
+                lines.append(f"    {badge} {entry.name:14s} {entry.distribution}{suffix}")
+            except Exception as exc:
+                lines.append(f"    ! {entry.name:14s} {entry.distribution}  (error: {exc})")
+
     lines.append("")
     lines.append("  Next step:")
-    lines.append("    tokenpak integrate <client>      # show setup instructions")
+    lines.append("    tokenpak integrate <client>                    # show setup instructions")
     lines.append(
-        "    tokenpak integrate --all         # show instructions for every supported client"
+        "    tokenpak integrate <client> --default status   # inspect per-launch vs default mode"
+    )
+    lines.append(
+        "    tokenpak integrate --all                       # show instructions for every supported client"
     )
     lines.append("")
     return "\n".join(lines)
@@ -1814,14 +1843,406 @@ def _render_apply(integration: Integration, result: ApplyResult) -> str:
     return "\n".join(lines)
 
 
+def _harness_registry():
+    from tokenpak.harnesses import get_default_registry
+
+    return get_default_registry()
+
+
+def _extra_harness_entries(known_keys: set[str]):
+    try:
+        entries = _harness_registry().list_entries(discover=True)
+    except Exception:
+        return ()
+    return tuple(e for e in entries if e.name not in known_keys)
+
+
+def _format_inspect_report(report: Any) -> str:
+    lines: list[str] = [""]
+    lines.append(f"  TOKENPAK integrate — {report.label}  (--default status)")
+    lines.append("  " + "─" * 40)
+    lines.append(f"  Detected          {'yes' if report.detected else 'no'}")
+    lines.append(f"  Requested mode    {report.requested_mode.value}")
+    lines.append(f"  Actual routing    {report.actual_routing}")
+    avail = (
+        ", ".join(report.companion_parts_available) if report.companion_parts_available else "none"
+    )
+    missing = (
+        ", ".join(report.companion_parts_missing) if report.companion_parts_missing else "none"
+    )
+    lines.append(f"  Companion parts   available: {avail} | missing: {missing}")
+    lines.append(f"  Hook trust        {report.hook_trust_state.value}")
+    perms = ", ".join(report.permission_changes) if report.permission_changes else "none"
+    lines.append(f"  Permission edits  {perms}")
+    leftovers = ", ".join(report.legacy_leftovers) if report.legacy_leftovers else "none"
+    lines.append(f"  Legacy leftovers  {leftovers}")
+    for warn in report.warnings:
+        lines.append(f"  Warning           {warn}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _inspect_report_to_dict(report: Any) -> dict[str, Any]:
+    return {
+        "adapter_name": report.adapter_name,
+        "label": report.label,
+        "detected": report.detected,
+        "requested_mode": report.requested_mode.value,
+        "actual_routing": report.actual_routing,
+        "companion_parts_available": list(report.companion_parts_available),
+        "companion_parts_missing": list(report.companion_parts_missing),
+        "hook_trust_state": report.hook_trust_state.value,
+        "permission_changes": list(report.permission_changes),
+        "legacy_leftovers": list(report.legacy_leftovers),
+        "warnings": list(report.warnings),
+        "proxy_required": report.proxy_required,
+    }
+
+
+def _emit_json_or_text(payload: dict[str, Any], text: str, *, as_json: bool) -> None:
+    if as_json:
+        import json
+
+        print(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False))
+    else:
+        print(text)
+
+
+def _run_default_mode(
+    *,
+    client: Optional[str],
+    default_mode: str,
+    proxy_url: str,
+    allow_shared_writes: bool,
+    as_json: bool,
+) -> int:
+    """Execute ``tokenpak integrate <client> --default on|off|status``."""
+    from tokenpak.core.harness import (
+        EditPlan,
+        EditPlanRequest,
+        EditPlanViolationError,
+        HarnessError,
+        InspectReport,
+        IntegrationMode,
+        _manifest_path_for,
+        apply_edit_plan,
+        list_preserved_harness_entries,
+        revert_adapter_state,
+        validate_harness_name,
+    )
+
+    mode = default_mode.strip().lower()
+    if not client:
+        msg = (
+            f"integrate: --default {mode} requires a specific client "
+            f"(e.g. `tokenpak integrate codex --default {mode}`)."
+        )
+        _emit_json_or_text({"ok": False, "error": msg}, msg, as_json=as_json)
+        return 2
+
+    # Adapter-independent --default off runs strictly from recorded manifests
+    # BEFORE touching HarnessRegistry or trust.json so recovery still succeeds
+    # even after trust revocation, unreadable trust.json, entry-point drift,
+    # api_version mismatch, import errors, or package removal.
+    if mode == "off":
+        manifest_exists = False
+        has_preserved_entries = False
+        valid_name = True
+        try:
+            validate_harness_name(client)
+        except ValueError:
+            valid_name = False
+        if valid_name:
+            try:
+                mpath = _manifest_path_for(client)
+                manifest_exists = mpath.exists() or mpath.is_symlink()
+                if not manifest_exists:
+                    has_preserved_entries = any(
+                        p_adp == client for p_adp, _ in list_preserved_harness_entries()
+                    )
+            except Exception as exc:
+                _emit_json_or_text(
+                    {"ok": False, "adapter_name": client, "mode": "off", "error": str(exc)},
+                    f"integrate: {exc}",
+                    as_json=as_json,
+                )
+                return 2
+        if manifest_exists or has_preserved_entries:
+            try:
+                res = revert_adapter_state(client)
+                has_failure = any(o.status == "failed" for o in res.outcomes)
+                payload = {
+                    "ok": not has_failure,
+                    "adapter_name": res.adapter_name,
+                    "mode": "off",
+                    "outcomes": [
+                        {"target": str(o.target), "status": o.status, "detail": o.detail}
+                        for o in res.outcomes
+                    ],
+                    "warnings": list(res.warnings),
+                }
+                lines = [f"  Disabled --default on for {client}:"]
+                if not res.outcomes:
+                    lines.append("    • No recorded --default on edits to revert.")
+                for o in res.outcomes:
+                    lines.append(f"    • {o.target}: {o.status} ({o.detail})")
+                for w in res.warnings:
+                    lines.append(f"    ! {w}")
+                if as_json:
+                    json.dumps(payload, allow_nan=False)
+                _emit_json_or_text(payload, "\n".join(lines), as_json=as_json)
+                return 1 if has_failure else 0
+            except Exception as exc:
+                _emit_json_or_text(
+                    {"ok": False, "adapter_name": client, "mode": "off", "error": str(exc)},
+                    f"integrate: {exc}",
+                    as_json=as_json,
+                )
+                return 2
+
+    try:
+        registry = _harness_registry()
+        entries = {entry.name: entry for entry in registry.list_entries(discover=True)}
+    except Exception as exc:
+        _emit_json_or_text(
+            {"ok": False, "adapter_name": client, "mode": mode, "error": str(exc)},
+            f"integrate: {exc}",
+            as_json=as_json,
+        )
+        return 2
+
+    if mode == "off" and client in entries:
+        try:
+            res = revert_adapter_state(client)
+            has_failure = any(o.status == "failed" for o in res.outcomes)
+            payload = {
+                "ok": not has_failure,
+                "adapter_name": res.adapter_name,
+                "mode": "off",
+                "outcomes": [
+                    {"target": str(o.target), "status": o.status, "detail": o.detail}
+                    for o in res.outcomes
+                ],
+                "warnings": list(res.warnings),
+            }
+            lines = [f"  Disabled --default on for {client}:"]
+            if not res.outcomes:
+                lines.append("    • No recorded --default on edits to revert.")
+            for o in res.outcomes:
+                lines.append(f"    • {o.target}: {o.status} ({o.detail})")
+            for w in res.warnings:
+                lines.append(f"    ! {w}")
+            if as_json:
+                json.dumps(payload, allow_nan=False)
+            _emit_json_or_text(payload, "\n".join(lines), as_json=as_json)
+            return 1 if has_failure else 0
+        except Exception as exc:
+            _emit_json_or_text(
+                {"ok": False, "adapter_name": client, "mode": "off", "error": str(exc)},
+                f"integrate: {exc}",
+                as_json=as_json,
+            )
+            return 2
+
+    if client in entries:
+        # Always go through registry.load() so trust revocation is enforced
+        # even if an adapter object was previously cached in-process.
+        try:
+            adapter = registry.load(client)
+        except Exception as exc:
+            _emit_json_or_text(
+                {"ok": False, "error": str(exc)}, f"integrate: {exc}", as_json=as_json
+            )
+            return 2
+
+        if mode == "status":
+            try:
+                report = adapter.inspect()
+                if not isinstance(report, InspectReport):
+                    raise HarnessError(
+                        f"Adapter {client!r} returned {type(report).__name__} instead of InspectReport"
+                    )
+                payload = {
+                    "ok": True,
+                    "mode": "status",
+                    "inspect": _inspect_report_to_dict(report),
+                }
+                rendered_text = _format_inspect_report(report)
+                if as_json:
+                    json.dumps(payload, allow_nan=False)
+                _emit_json_or_text(payload, rendered_text, as_json=as_json)
+                return 0
+            except Exception as exc:
+                _emit_json_or_text(
+                    {"ok": False, "adapter_name": client, "mode": "status", "error": str(exc)},
+                    f"integrate: {exc}",
+                    as_json=as_json,
+                )
+                return 2
+
+        if mode == "on":
+            req = EditPlanRequest(
+                proxy_url=proxy_url,
+                mode=IntegrationMode.DEFAULT_ON,
+                allow_shared_writes=allow_shared_writes,
+            )
+            try:
+                plan = adapter.plan(req)
+                if not isinstance(plan, EditPlan):
+                    raise EditPlanViolationError(
+                        f"Adapter {client!r} returned {type(plan).__name__} instead of EditPlan"
+                    )
+                if plan.adapter_name != client:
+                    raise EditPlanViolationError(
+                        f"EditPlan adapter_name {plan.adapter_name!r} does not match "
+                        f"requested client {client!r}"
+                    )
+                res = apply_edit_plan(plan, allow_shared_writes=allow_shared_writes)
+                payload = {
+                    "ok": True,
+                    "adapter_name": res.adapter_name,
+                    "mode": "on",
+                    "outcomes": [
+                        {
+                            "target": str(o.target),
+                            "kind": o.kind.value,
+                            "status": o.status,
+                            "detail": o.detail,
+                            "backup_path": str(o.backup_path) if o.backup_path else None,
+                        }
+                        for o in res.outcomes
+                    ],
+                    "warnings": list(res.warnings),
+                    "manifest_path": str(res.manifest_path) if res.manifest_path else None,
+                }
+                lines = [f"  Enabled --default on for {client}: {plan.summary}"]
+                for o in res.outcomes:
+                    lines.append(f"    • {o.target}: {o.status} ({o.detail})")
+                for w in res.warnings:
+                    lines.append(f"    ! {w}")
+                if as_json:
+                    json.dumps(payload, allow_nan=False)
+                _emit_json_or_text(payload, "\n".join(lines), as_json=as_json)
+                return 0
+            except Exception as exc:
+                _emit_json_or_text(
+                    {"ok": False, "adapter_name": client, "mode": "on", "error": str(exc)},
+                    f"integrate: {exc}",
+                    as_json=as_json,
+                )
+                return 2
+
+    # Fallback for built-in INTEGRATIONS keys not yet migrated to HarnessAdapter.
+    integration = _find(client)
+    if integration is not None:
+        try:
+            loc = integration.detector()
+        except Exception:
+            loc = None
+        if mode == "status":
+            actual_routing = "unknown"
+            legacy_leftovers: list[str] = []
+            warnings: list[str] = []
+            if integration.verify_fn is not None:
+                try:
+                    verify_ok, verify_msg = integration.verify_fn(proxy_url)
+                    if verify_ok:
+                        actual_routing = "legacy_global"
+                        legacy_leftovers.append(str(verify_msg))
+                except Exception as exc:
+                    warnings.append(f"Legacy route verification failed: {exc}")
+            warnings.append(
+                f"Full HarnessAdapter inspection is not yet registered for '{integration.key}'; "
+                "permission changes and hook trust state could not be inspected."
+            )
+            payload = {
+                "ok": True,
+                "mode": "status",
+                "inspect": {
+                    "adapter_name": integration.key,
+                    "label": integration.label,
+                    "detected": bool(loc),
+                    "inspection_supported": False,
+                    "requested_mode": "unknown",
+                    "actual_routing": actual_routing,
+                    "companion_parts_available": [],
+                    "companion_parts_missing": [],
+                    "hook_trust_state": "unknown",
+                    "permission_changes": [],
+                    "legacy_leftovers": legacy_leftovers,
+                    "warnings": warnings,
+                    "proxy_required": False,
+                },
+            }
+            lines = [
+                "",
+                f"  TOKENPAK integrate — {integration.label}  (--default status)",
+                "  " + "─" * 40,
+                f"  Detected          {'yes (' + loc + ')' if loc else 'no'}",
+                "  Requested mode    unknown (HarnessAdapter not registered yet)",
+                f"  Actual routing    {actual_routing}",
+            ]
+            if legacy_leftovers:
+                lines.append(f"  Legacy leftovers  {', '.join(legacy_leftovers)}")
+            for w in warnings:
+                lines.append(f"  ! {w}")
+            lines.append("")
+            _emit_json_or_text(payload, "\n".join(lines), as_json=as_json)
+            return 0
+        msg = (
+            f"integrate: --default {mode} is not yet available for '{client}' "
+            "(no HarnessAdapter registered for global default edits)."
+        )
+        _emit_json_or_text({"ok": False, "error": msg}, msg, as_json=as_json)
+        return 2
+
+    known = sorted({i.key for i in INTEGRATIONS} | set(entries.keys()))
+    msg = f"integrate: unknown client '{client}'. Known clients: {', '.join(known)}"
+    _emit_json_or_text({"ok": False, "error": msg}, msg, as_json=as_json)
+    return 2
+
+
 def run_integrate(args: argparse.Namespace) -> int:
     """CLI handler for `tokenpak integrate`."""
+    from tokenpak.core.harness import HarnessFlagConflictError, validate_default_flag_combination
+
     proxy_url = getattr(args, "proxy_url", None) or DEFAULT_PROXY_URL
     apply_mode = bool(getattr(args, "apply", False))
     revert_mode = bool(getattr(args, "revert", False))
+    default_mode = getattr(args, "default", None)
+    allow_shared_writes = bool(getattr(args, "allow_shared_writes", False))
+    as_json = bool(getattr(args, "json", False))
+    tier_flag = getattr(args, "tier", None)
     client = getattr(args, "client", None)
     show_all = getattr(args, "all", False)
     no_tui = _is_no_tui()
+
+    # Enforce strict flag exclusivity for --default on|off|status.
+    try:
+        validate_default_flag_combination(
+            default=default_mode,
+            apply=apply_mode,
+            revert=revert_mode,
+            tier=tier_flag,
+            all_clients=show_all,
+        )
+    except HarnessFlagConflictError as exc:
+        _emit_json_or_text({"ok": False, "error": str(exc)}, f"integrate: {exc}", as_json=as_json)
+        return 2
+
+    if allow_shared_writes and (default_mode is None or str(default_mode).strip().lower() != "on"):
+        msg = "integrate: --allow-shared-writes can only be used with --default on."
+        _emit_json_or_text({"ok": False, "error": msg}, msg, as_json=as_json)
+        return 2
+
+    if default_mode is not None:
+        return _run_default_mode(
+            client=client,
+            default_mode=str(default_mode),
+            proxy_url=proxy_url,
+            allow_shared_writes=allow_shared_writes,
+            as_json=as_json,
+        )
 
     # --revert requires a specific client.
     if revert_mode:
@@ -1866,9 +2287,28 @@ def run_integrate(args: argparse.Namespace) -> int:
 
     integration = _find(client)
     if integration is None:
-        known = ", ".join(i.key for i in INTEGRATIONS)
+        # Check dynamically discovered HarnessAdapter entries before failing.
+        registry = _harness_registry()
+        entries = {entry.name: entry for entry in registry.list_entries(discover=True)}
+        if client in entries:
+            if apply_mode or tier_flag is not None:
+                msg = (
+                    f"integrate: '{client}' is managed via the HarnessAdapter interface; "
+                    f"use `tokenpak integrate {client} --default on|off|status` "
+                    "instead of --apply/--tier."
+                )
+                _emit_json_or_text({"ok": False, "error": msg}, msg, as_json=as_json)
+                return 2
+            return _run_default_mode(
+                client=client,
+                default_mode="status",
+                proxy_url=proxy_url,
+                allow_shared_writes=False,
+                as_json=as_json,
+            )
+        known = sorted({i.key for i in INTEGRATIONS} | set(entries.keys()))
         print(
-            f"integrate: unknown client '{client}'. Known clients: {known}",
+            f"integrate: unknown client '{client}'. Known clients: {', '.join(known)}",
         )
         return 2
 

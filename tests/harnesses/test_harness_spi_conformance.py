@@ -540,23 +540,22 @@ def test_surgical_revert_preserves_intervening_user_edits_and_historical_ambigui
     edited["routing"]["url"] = "http://127.0.0.1:8766/v1"
     target.write_text(json.dumps(edited, indent=2) + "\n", encoding="utf-8")
 
-    # Revert without importing any adapter:
-    # - `user_added_after_on` stays untouched;
-    # - `routing/label` (still matching last committed digest) is removed;
-    # - `routing/url` (historical digest ambiguity) is PRESERVED with a warning!
+    # Under the narrowed fail-closed contract, revert NEVER merges into or overwrites
+    # a client file that changed after `--default on`: it leaves the file untouched,
+    # reports `status="preserved"` with a clear warning, and clears stale ownership.
     reverted = revert_adapter_state(
         "sample-cli",
         ownership_state_dir=own_dir,
         manifest_dir=manifest_dir,
     )
-    assert reverted.outcomes[0].status == "surgical_reverted"
-    assert any("earlier TokenPak write" in w for w in reverted.warnings)
+    assert reverted.outcomes[0].status == "preserved"
+    assert any("modified after --default on" in w for w in reverted.warnings)
 
     final_data = json.loads(target.read_text(encoding="utf-8"))
     assert final_data["theme"] == "dark"
     assert final_data["user_added_after_on"] == "keep-me"
     assert final_data["routing"]["url"] == "http://127.0.0.1:8766/v1"
-    assert "label" not in final_data["routing"]
+    assert final_data["routing"]["label"] == "tokenpak-managed"
 
 
 def test_edit_plan_managed_section_surgical_revert_and_crlf(tmp_path: Path) -> None:
@@ -588,11 +587,11 @@ def test_edit_plan_managed_section_surgical_revert_and_crlf(tmp_path: Path) -> N
         ownership_state_dir=own_dir,
         manifest_dir=manifest_dir,
     )
-    assert reverted.outcomes[0].status == "surgical_reverted"
+    assert reverted.outcomes[0].status == "preserved"
     final_text = rules_md.read_bytes().decode("utf-8")
     assert "Keep this note." in final_text
     assert "User trailing note." in final_text
-    assert "Use local TokenPak routing." not in final_text
+    assert "Use local TokenPak routing." in final_text
 
 
 def test_edit_plan_refuses_symlink_under_refuse_policy(tmp_path: Path) -> None:

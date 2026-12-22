@@ -95,6 +95,9 @@ class Op:
     plan_detail: str = ""
     # The step prints a report of its own, which must not get into --json.
     prints: bool = False
+    # Exact target path for hard-delete ops and tag for harness recovery ops.
+    target_path: Optional[Path] = None
+    harness_op: bool = False
 
 
 class Companion(NamedTuple):
@@ -432,6 +435,43 @@ def _stop_proxy() -> "tuple[str, str]":
     return (_OUTCOME_DONE, "; ".join(done)) if done else (_OUTCOME_NOOP, "no running proxy")
 
 
+def _check_recorded_proxy_alive() -> "tuple[str, str]":
+    """Read-only check whether any recorded proxy PID file names a live process.
+
+    Used when ``_stop_proxy`` is intentionally skipped (for example while
+    preserved harness client files still route to the proxy), so a proxy started
+    on a non-default port via ``tokenpak start --port <N>`` or a different
+    ``TOKENPAK_PORT`` is still detected before any ``--hard`` data delete runs.
+    """
+    from tokenpak.core.runtime import lifecycle
+
+    for pid_path in _proxy_pid_paths():
+        try:
+            os.lstat(pid_path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return _OUTCOME_FAIL, (
+                f"could not read recorded proxy PID file {pid_path} ({exc}); "
+                "refusing to delete proxy state"
+            )
+        try:
+            raw = pid_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            return _OUTCOME_FAIL, (
+                f"could not read recorded proxy PID file {pid_path} ({exc}); "
+                "refusing to delete proxy state"
+            )
+        try:
+            pid = int(raw)
+        except ValueError:
+            # Matches _stop_proxy: malformed text names no PID; _check_no_proxy probes the port.
+            continue
+        if lifecycle.pid_alive(pid):
+            return _OUTCOME_FAIL, f"recorded proxy PID {pid} ({pid_path}) is still running"
+    return _OUTCOME_NOOP, "no live recorded proxy PID"
+
+
 def _check_no_proxy() -> "tuple[str, str]":
     """Look for a proxy that no pid file names, before its files are deleted."""
     from tokenpak.core.runtime import lifecycle
@@ -682,15 +722,117 @@ def _children(folder: Path, purge: _Purge) -> list[Path]:
 # ---------------------------------------------------------------------------
 
 
+def _norm_client_path(path: Path) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(str(path.expanduser()))))
+
+
 def _build_plan(
     *,
     hard: bool,
     keep_data: bool,
     home: Path,
     teardowns: Sequence[Companion] = (),
+    harness_state: dict[str, Any] | None = None,
 ) -> "tuple[list[Op], list[Path]]":
     """Assemble the ordered operation plan and the retained-path list."""
     ops: list[Op] = []
+    if harness_state is None:
+        harness_state = {
+            "protected_targets": set(),
+            "protected_adapters": set(),
+            "has_preserved": False,
+        }
+
+    # Enumerate and revert harness --default on manifests FIRST so corrupt
+    # manifests fail safe before any legacy client-config teardown runs, and
+    # valid harness exact-byte restores run before legacy un-routing can alter
+    # shared files.
+    _manifest_dir = home / "companion" / "harnesses" / "applied"
+    try:
+        from tokenpak.core.harness import (
+            list_applied_harness_adapters,
+            list_preserved_harness_entries,
+            revert_adapter_state,
+        )
+
+        _applied_harnesses = list_applied_harness_adapters(manifest_dir=_manifest_dir)
+        _prior_preserved_entries = list_preserved_harness_entries(manifest_dir=_manifest_dir)
+        if _prior_preserved_entries:
+            harness_state["has_preserved"] = True
+            for _p_adp, _pt in _prior_preserved_entries:
+                harness_state["protected_targets"].add(_norm_client_path(Path(_pt)))
+            _preserved_summary = "; ".join(f"{a}:{t}" for a, t in _prior_preserved_entries)
+
+            def _report_prior_preserved(_msg: str = _preserved_summary) -> tuple[str, str]:
+                return (
+                    _OUTCOME_DONE,
+                    f"preserved client files require manual review ({_msg}); "
+                    "remove/review files then clear via `tokenpak integrate <client> --default off`",
+                )
+
+            ops.append(
+                Op(
+                    describe="Check preserved harness --default on client files",
+                    run=_report_prior_preserved,
+                    plan_detail=f"preserved: {_preserved_summary}",
+                    phase="soft",
+                    harness_op=True,
+                )
+            )
+    except Exception as _list_exc:
+        _list_err = f"{type(_list_exc).__name__}: {_list_exc}"
+
+        def _report_harness_list_failure(_err: str = _list_err) -> tuple[str, str]:
+            return (_OUTCOME_FAIL, f"failed to list harness --default on manifests: {_err}")
+
+        ops.append(
+            Op(
+                describe="List applied harness --default on manifests",
+                run=_report_harness_list_failure,
+                phase="soft",
+                harness_op=True,
+            )
+        )
+    else:
+        for _adapter_name in _applied_harnesses:
+
+            def _revert_harness(
+                _name: str = _adapter_name,
+                _mdir: Path = _manifest_dir,
+                _state: dict[str, Any] = harness_state,
+            ) -> tuple[str, str]:
+                try:
+                    res = revert_adapter_state(_name, manifest_dir=_mdir)
+                except Exception as exc:
+                    _state["protected_adapters"].add(_name.lower())
+                    return (_OUTCOME_FAIL, f"{_name}: {exc}")
+                if not res.outcomes:
+                    return (_OUTCOME_NOOP, f"{_name}: no recorded edits")
+                parts: list[str] = []
+                for o in res.outcomes:
+                    if o.status in ("preserved", "failed"):
+                        _state["protected_targets"].add(_norm_client_path(o.target))
+                        _state["protected_adapters"].add(_name.lower())
+                        if o.status == "preserved":
+                            _state["has_preserved"] = True
+                        parts.append(f"{o.target}={o.status} ({o.detail})")
+                    else:
+                        parts.append(f"{o.target.name}={o.status}")
+                summary = "; ".join(parts)
+                if res.warnings:
+                    summary += f" ({len(res.warnings)} warning(s))"
+                if any(o.status == "failed" for o in res.outcomes):
+                    return (_OUTCOME_FAIL, summary)
+                return (_OUTCOME_DONE, summary)
+
+            ops.append(
+                Op(
+                    describe=f"Revert {_adapter_name} harness --default on edits",
+                    run=_revert_harness,
+                    phase="soft",
+                    harness_op=True,
+                )
+            )
 
     routed_note, routed_detail = _routing_status()
     ops.append(
@@ -720,6 +862,7 @@ def _build_plan(
                 prints=True,
             )
         )
+
     ops.append(Op(describe="Stop running proxy (if any)", run=_stop_proxy, phase="soft"))
 
     retained: list[Path] = []
@@ -748,6 +891,7 @@ def _build_plan(
                         describe=f"Delete {target}",
                         run=partial(_remove_path, target),
                         phase="hard",
+                        target_path=target,
                     )
                 )
             if not to_delete:
@@ -1009,8 +1153,17 @@ def run_uninstall(
             return 2
 
     # ── Build the single ordered plan (drives dry-run AND real run) ─────────
+    harness_state: dict[str, Any] = {
+        "protected_targets": set(),
+        "protected_adapters": set(),
+        "has_preserved": False,
+    }
     ops, retained_paths = _build_plan(
-        hard=hard, keep_data=keep_data, home=home, teardowns=teardowns
+        hard=hard,
+        keep_data=keep_data,
+        home=home,
+        teardowns=teardowns,
+        harness_state=harness_state,
     )
     retained = [str(p) for p in retained_paths]
 
@@ -1048,22 +1201,120 @@ def run_uninstall(
     # A companion prints its own report; suppress noise under --json so output
     # stays parseable.
     proxy_runs = False
+    proxy_skip_detail = "not deleted: the proxy still runs"
+    harness_revert_failed = False
+    harness_list_failed = False
+    _protected_recovery_paths = frozenset(
+        {
+            home / "companion",
+            home / "companion" / "harnesses",
+            home / "companion" / "ownership",
+        }
+    )
+
+    def _is_same_or_ancestor(candidate: Path | None, protected_norms: set[str]) -> bool:
+        if candidate is None or not protected_norms:
+            return False
+        cand_norm = _norm_client_path(candidate)
+        cand_prefix = cand_norm if cand_norm.endswith(os.sep) else (cand_norm + os.sep)
+        for prot in protected_norms:
+            if prot == cand_norm or prot.startswith(cand_prefix):
+                return True
+        return False
+
     for op in ops:
         if proxy_runs and op.phase in ("check", "hard"):
-            outcome, detail = _OUTCOME_SKIP, "not deleted: the proxy still runs"
+            outcome, detail = _OUTCOME_SKIP, proxy_skip_detail
             if op.phase == "check":
                 detail = "the proxy still runs"
+        elif (
+            (harness_list_failed or harness_revert_failed or harness_state["has_preserved"])
+            and op.phase == "soft"
+            and not op.harness_op
+        ):
+            outcome = _OUTCOME_SKIP
+            if op.run is _stop_proxy:
+                detail = (
+                    "skipped: preserved or failed harness client files may still route to "
+                    "the proxy; leaving proxy running so clients stay reachable"
+                )
+            elif harness_list_failed or harness_revert_failed:
+                detail = (
+                    "skipped: harness --default on revert failed or manifests are unreadable; "
+                    "refusing to modify client files until recovery state is repaired"
+                )
+            else:
+                detail = (
+                    "skipped: harness --default on revert preserved modified client file(s); "
+                    "leaving client configs untouched for manual review"
+                )
+        elif (harness_list_failed or harness_revert_failed) and op.phase == "check":
+            outcome = _OUTCOME_SKIP
+            detail = (
+                "skipped: proxy was left running because harness revert or manifest listing failed"
+            )
+        elif harness_state["has_preserved"] and op.phase == "check":
+            pid_outcome, _pid_detail = _check_recorded_proxy_alive()
+            if pid_outcome == _OUTCOME_FAIL:
+                proxy_runs = True
+                if "could not read" in _pid_detail:
+                    proxy_skip_detail = "not deleted: recorded proxy PID file could not be verified"
+                outcome = _OUTCOME_SKIP
+                detail = (
+                    f"skipped: {_pid_detail}; skipping hard data purge while proxy state is active "
+                    "or unreadable"
+                )
+            else:
+                chk_outcome, chk_detail = op.run()
+                if chk_outcome == _OUTCOME_FAIL:
+                    proxy_runs = True
+                    outcome = _OUTCOME_SKIP
+                    detail = (
+                        "skipped: proxy was left running because preserved client files may still "
+                        "route to it; skipping hard data purge while the proxy runs"
+                    )
+                else:
+                    outcome, detail = chk_outcome, chk_detail
+        elif (harness_list_failed or harness_revert_failed) and op.phase == "hard":
+            outcome = _OUTCOME_SKIP
+            detail = (
+                "not deleted: harness --default on manifest listing or revert failed; "
+                "refusing hard purge until recovery state is repaired"
+            )
+        elif (
+            harness_state["has_preserved"]
+            and op.phase == "hard"
+            and (
+                op.target_path in _protected_recovery_paths
+                or _is_same_or_ancestor(op.target_path, harness_state["protected_targets"])
+            )
+        ):
+            outcome = _OUTCOME_SKIP
+            detail = (
+                "not deleted: harness --default on revert preserved modified client "
+                "files; keeping recovery metadata, backups, and protected target paths intact"
+            )
         elif output_json and op.prints:
             outcome, detail = _silenced(op.run)
         else:
             outcome, detail = op.run()
         if op.run in (_stop_proxy, _check_no_proxy) and outcome == _OUTCOME_FAIL:
             proxy_runs = True
+        if op.harness_op and outcome == _OUTCOME_FAIL:
+            harness_revert_failed = True
+            if op.describe == "List applied harness --default on manifests":
+                harness_list_failed = True
         receipt.record(op, outcome, detail)
 
     # ── Package removal LAST (after all home purging) ───────────────────────
     if package:
-        if proxy_runs:
+        if harness_revert_failed or harness_state["has_preserved"]:
+            detail = (
+                "harness --default on revert failed or preserved modified client files; "
+                "keeping the package installed so recovery commands remain available"
+            )
+            _record_package(receipt, package.text or _STAYS, _OUTCOME_SKIP, detail)
+        elif proxy_runs:
             detail = "the proxy still runs; stop it, then run uninstall again"
             _record_package(receipt, package.text or _STAYS, _OUTCOME_SKIP, detail)
         elif package.problem:
