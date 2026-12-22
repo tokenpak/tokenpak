@@ -217,7 +217,7 @@ jobs:
         if: ${{ !cancelled() && steps.guard.outcome == 'success' }}
         run: |
           python -m pip install --target "$RUNNER_TEMP/test-tools" pytest==8.3.5 pytest-timeout==2.4.0
-          PYTHONPATH="$RUNNER_TEMP/test-tools" "$RUNNER_TEMP/smoke-venv/bin/python" -m pytest -q -rfEs --tb=short --durations=10 \
+          PYTHONPATH="$RUNNER_TEMP/test-tools" "$RUNNER_TEMP/smoke-venv/bin/python" -m pytest -o addopts= -q -rfEs --tb=short --durations=10 \
             tests/test_clean_stop.py \
             tests/test_lifecycle.py \
             tests/test_start_outside_project.py \
@@ -233,4 +233,6 @@ jobs:
             tests/cli/test_home_migrate.py \
             tests/proxy/test_locked_ledger.py \
             tests/proxy/test_sqlite_connection_cleanup.py \
-            tests/proxy/spend_guard/test_durable_reservations.py
+            tests/proxy/spend_guard/test_durable_reservations.py | tee tests.txt
+          # pytest also ends with 0 when it only lists or skips the tests.
+          grep -E '(^|[^0-9])[1-9][0-9]* passed' tests.txt
