@@ -485,10 +485,26 @@ def test_no_second_listener_on_the_address_of_all_networks():
     first = _ThreadedHTTPServer(("127.0.0.1", 0), _ProxyHandler)
     address = ("0.0.0.0", first.server_address[1])
     second = _ThreadedHTTPServer(address, _ProxyHandler, bind_and_activate=False)
-    with pytest.raises(OSError):
+    try:
+        if not process.is_macos():
+            with pytest.raises(OSError):
+                second.server_bind()
+            return
+        # macOS allows it, and gives a local request to the more exact address.
         second.server_bind()
-    first.server_close()
-    second.server_close()
+        second.server_activate()
+        first.socket.settimeout(5)
+        second.socket.settimeout(0.2)
+        for _ in range(3):
+            with socket.create_connection(first.server_address, timeout=5) as request:
+                accepted, source = first.socket.accept()
+                accepted.close()
+                assert source == request.getsockname()
+        with pytest.raises(socket.timeout):
+            second.socket.accept()
+    finally:
+        first.server_close()
+        second.server_close()
 
 
 def test_a_background_program_has_no_part_in_the_terminal(monkeypatch):
