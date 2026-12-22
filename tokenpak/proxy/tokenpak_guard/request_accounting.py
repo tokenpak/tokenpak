@@ -114,7 +114,16 @@ class RequestAccounting:
         # TIP/pending/context policy still runs, without a second local hold.
         return replace(self.config, rolling_caps_enabled=False)
 
-    def admit(self, body: bytes, model: str, request_id: str, headers) -> GuardOutcome | None:
+    def admit(
+        self,
+        body: bytes,
+        model: str,
+        request_id: str,
+        headers,
+        *,
+        precomputed_estimate=None,
+        precomputed_decision=None,
+    ) -> GuardOutcome | None:
         if self.store is None:
             return None
         from tokenpak.proxy.request_pipeline import _resolve_agent_id, _resolve_session_id
@@ -131,25 +140,31 @@ class RequestAccounting:
         from .policy import decide
         from .usage_anchor import project_or_none
 
-        try:
-            # The same projection as the question to the user, so an approved
-            # request is not refused here for an estimate that is out of date.
-            projection = project_or_none(body, model, self.session_id)
-            est = (
-                estimate(body, model, projection=projection)
-                if projection
-                else estimate(body, model)
-            )
-        except Exception:
-            if self.config.accounting_basis == "provider_tokens":
-                raise ReservationUnavailable(
-                    "provider-token admission requires a measurable request"
-                ) from None
-            # Preserve the estimator's explicit passthrough exception. The
-            # send is still persisted as unmeasurable coverage, never zero.
-            return None
+        if precomputed_estimate is not None:
+            est = precomputed_estimate
+        else:
+            try:
+                # The same projection as the question to the user, so an approved
+                # request is not refused here for an estimate that is out of date.
+                projection = project_or_none(body, model, self.session_id)
+                est = (
+                    estimate(body, model, projection=projection)
+                    if projection
+                    else estimate(body, model)
+                )
+            except Exception:
+                if self.config.accounting_basis == "provider_tokens":
+                    raise ReservationUnavailable(
+                        "provider-token admission requires a measurable request"
+                    ) from None
+                # Preserve the estimator's explicit passthrough exception. The
+                # send is still persisted as unmeasurable coverage, never zero.
+                return None
         context = get_model_max_context(model)
-        decision = decide(est, self.config, model_max_context_tokens=context)
+        if precomputed_decision is not None:
+            decision = precomputed_decision
+        else:
+            decision = decide(est, self.config, model_max_context_tokens=context)
         if decision.decision == "hard_block":
             return GuardOutcome(
                 kind="hard_block",
