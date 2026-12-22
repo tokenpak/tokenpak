@@ -17,6 +17,8 @@ on:
       - tokenpak/companion/codex/**
       - tokenpak/core/runtime/**
       - tokenpak/platform/**
+      - tokenpak/proxy/server.py
+      - tokenpak/telemetry/monitoring/server.py
   workflow_dispatch:
     inputs:
       ref:
@@ -68,11 +70,12 @@ jobs:
           "$smoke_python" -m pip install dist/*.whl
           "$smoke_python" -m pip check
           "$smoke_python" -m pip freeze --all
-      - name: Refuse connections off this computer
+      - name: Refuse connections of Python off this computer
         id: guard
         run: |
           smoke_python="$RUNNER_TEMP/smoke-venv/bin/python"
           # Python loads this file in every process of the environment, the proxy included.
+          # It does not cover other programs: curl below calls only 127.0.0.1.
           cat > "$("$smoke_python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/sitecustomize.py" <<'PY'
           import sys
 
