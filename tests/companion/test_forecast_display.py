@@ -468,3 +468,347 @@ def test_native_reader_prints_marker_only_when_pending(tmp_path, monkeypatch):
         ).stdout
     assert "update" not in outputs["clean"]
     assert outputs["pending"] == f"{outputs['clean']} | update 1.30.3 pending"
+
+
+# -- A chosen footer on Linux and macOS ---------------------------------------
+
+#: Variables that the shared footer reads. A test sets the ones it needs.
+_FOOTER_ENVIRONMENT = (
+    "TOKENPAK_FOOTER_ITEMS",
+    "TOKENPAK_FOOTER_PRESET",
+    "TOKENPAK_HOME",
+    "TOKENPAK_CONNECTION",
+    "TOKENPAK_CACHE_TTL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "FORCE_PROMPT_CACHING_5M",
+    "CLAUDE_CODE_PROMPT_CACHE_TTL",
+    "ENABLE_PROMPT_CACHING_1H",
+)
+_PAYLOAD = '{"session_id":"sess-fixture-1"}'
+_CODEX_ONLY = '{"clients": {"codex": {"preset": "minimal"}}}'
+
+posix_only = pytest.mark.skipif(
+    os.name == "nt", reason="native.sh is the reader of Linux and macOS"
+)
+
+
+def stand_in_footer(tmp_path):
+    """A command in the place of the shared footer: it keeps its input and answers."""
+    script = tmp_path / "footer.sh"
+    script.write_text(
+        'cat > "$0.input"\nprintf "shared footer"\nexit "${STAND_IN_EXIT:-0}"\n',
+        encoding="utf-8",
+    )
+    return ["/bin/bash", str(script)], tmp_path / "footer.sh.input"
+
+
+def native_with_footer(directory, places, command, *, settings=None, payload=_PAYLOAD, columns=200):
+    env = {**os.environ, session_binding.ENV: str(directory)}
+    for name in (*_FOOTER_ENVIRONMENT, "COLUMNS"):
+        env.pop(name, None)
+    if columns is not None:
+        env["COLUMNS"] = str(columns)
+    env.update(settings or {})
+    return subprocess.run(
+        ["/bin/bash", str(NATIVE), *map(str, places), "--", *command],
+        input=payload,
+        env=env,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=20,
+        # No terminal: the width comes from COLUMNS, also in a wide interactive shell.
+        start_new_session=True,
+    )
+
+
+def real_footer(tmp_path, monkeypatch, *, version_info=None):
+    """The places and the command that the launcher gives native.sh, in a test home."""
+    from tokenpak.companion import launcher
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    words = launcher._shared_footer_arguments()
+    split = words.index("--")
+    places, command = words[:split], words[split + 1 :]
+    if version_info is not None:
+        from tokenpak._python_spawn import python_module_command
+
+        command = python_module_command(
+            "tokenpak.companion.hooks.windows_native", version_info=version_info
+        )
+        command[1:1] = ["-X", "utf8"]
+        command.append("chosen-status")
+    return [Path(place) for place in places], command
+
+
+def forecast_line(directory, columns=200):
+    return native(directory, _PAYLOAD, columns=columns).stdout
+
+
+@posix_only
+def test_without_a_chosen_footer_no_python_starts(tmp_path, monkeypatch):
+    cache(monkeypatch, tmp_path)
+    command, received = stand_in_footer(tmp_path)
+    places = [tmp_path / "home-a" / "footer.json", tmp_path / "home-b" / "footer.json"]
+    got = native_with_footer(tmp_path, places, command)
+    assert got.stdout == forecast_line(tmp_path)
+    assert got.stdout.startswith("TP sess-fix") and not got.stderr
+    assert not received.exists()
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "settings, first, second",
+    [
+        ({"TOKENPAK_FOOTER_ITEMS": "model,cache-ttl"}, None, None),
+        ({"TOKENPAK_FOOTER_PRESET": "minimal"}, None, None),
+        ({}, None, '{"preset": "minimal"}'),
+        ({}, '{"clients": {"claude": {"items": ["model"]}}}', None),
+        ({}, '{"modes": {"rate-limits": "always"}}', _CODEX_ONLY),
+    ],
+    ids=["items", "preset", "file-in-second-home", "file-for-claude", "file-with-modes"],
+)
+def test_a_choice_starts_the_shared_footer(tmp_path, monkeypatch, settings, first, second):
+    cache(monkeypatch, tmp_path)
+    command, received = stand_in_footer(tmp_path)
+    places = [tmp_path / "home-a" / "footer.json", tmp_path / "home-b" / "footer.json"]
+    for place, text in zip(places, (first, second)):
+        if text is not None:
+            place.parent.mkdir()
+            place.write_text(text, encoding="utf-8")
+    got = native_with_footer(tmp_path, places, command, settings=settings)
+    assert got.stdout == "shared footer" and not got.stderr
+    assert received.read_text(encoding="utf-8") == _PAYLOAD
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "settings, first, second",
+    [
+        ({"TOKENPAK_FOOTER_ITEMS": "  "}, None, None),
+        ({}, _CODEX_ONLY, None),
+        ({}, "{not json", None),
+        ({}, "[]", None),
+        # Python reads only the first file that exists.
+        ({}, _CODEX_ONLY, '{"preset": "minimal"}'),
+        ({}, "folder", '{"preset": "minimal"}'),
+    ],
+    ids=["blank", "codex-only", "not-json", "not-a-table", "first-file-counts", "a-folder"],
+)
+def test_no_choice_for_claude_starts_no_python(tmp_path, monkeypatch, settings, first, second):
+    cache(monkeypatch, tmp_path)
+    command, received = stand_in_footer(tmp_path)
+    places = [tmp_path / "home-a" / "footer.json", tmp_path / "home-b" / "footer.json"]
+    for place, text in zip(places, (first, second)):
+        if text == "folder":
+            place.mkdir(parents=True)
+        elif text is not None:
+            place.parent.mkdir()
+            place.write_text(text, encoding="utf-8")
+    got = native_with_footer(tmp_path, places, command, settings=settings)
+    assert got.stdout == forecast_line(tmp_path) and not got.stderr
+    assert not received.exists()
+
+
+@posix_only
+def test_a_failed_shared_footer_gives_the_forecast_line(tmp_path, monkeypatch):
+    cache(monkeypatch, tmp_path)
+    command, _ = stand_in_footer(tmp_path)
+    settings = {"STAND_IN_EXIT": "1", "TOKENPAK_FOOTER_PRESET": "minimal"}
+    got = native_with_footer(tmp_path, [tmp_path / "none.json"], command, settings=settings)
+    assert got.stdout == forecast_line(tmp_path) and not got.stderr
+
+
+@posix_only
+def test_an_older_overlay_keeps_the_forecast_line(tmp_path, monkeypatch):
+    """Settings written by an earlier version name no footer command."""
+    cache(monkeypatch, tmp_path)
+    monkeypatch.setenv("TOKENPAK_FOOTER_PRESET", "minimal")
+    got = native(tmp_path, _PAYLOAD)
+    assert got.stdout.startswith("TP sess-fix") and not got.stderr
+
+
+def test_overlay_names_the_footer_places_and_the_shared_footer(tmp_path, monkeypatch):
+    import shlex
+
+    from tokenpak import _paths
+    from tokenpak.companion import launcher
+    from tokenpak.companion.config import CompanionConfig
+
+    if os.name == "nt":
+        pytest.skip("Windows draws the shared footer without native.sh")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "chosen home"))
+    directory = session_binding.create_launch_dir(tmp_path / "run")
+    config = CompanionConfig(journal_dir=tmp_path / "journal")
+    overlay = json.loads(
+        Path(launcher._write_settings(config, run_dir=directory, status_line=True)).read_text()
+    )
+    words = shlex.split(overlay["statusLine"]["command"])
+    assert words[0] == "bash" and Path(words[1]).resolve() == NATIVE.resolve()
+    split = words.index("--")
+    assert words[2:split] == [str(home / "footer.json") for home in _paths.read_candidates()]
+    assert str(tmp_path / "chosen home" / "footer.json") in words[2:split]
+    command = words[split + 1 :]
+    assert command[1:3] == ["-X", "utf8"] and command[-1] == "chosen-status"
+    assert any("tokenpak.companion.hooks.windows_native" in word for word in command)
+
+
+@posix_only
+@pytest.mark.parametrize("version_info", [None, (3, 10)], ids=["this-python", "python-3.10-form"])
+def test_the_shared_footer_decides_by_the_rules_of_python(tmp_path, monkeypatch, version_info):
+    places, command = real_footer(tmp_path, monkeypatch, version_info=version_info)
+    launch_dir = tmp_path / "launch"
+    cache(monkeypatch, launch_dir)
+    forecast = forecast_line(launch_dir)
+    payload = json.dumps({"session_id": "sess-fixture-1", "model": {"display_name": "Opus"}})
+
+    def footer(settings, **kw):
+        got = native_with_footer(
+            launch_dir,
+            places,
+            command,
+            settings={"HOME": str(tmp_path), **settings},
+            payload=payload,
+            **kw,
+        )
+        assert not got.stderr
+        return got.stdout
+
+    # An unknown preset chooses nothing: Python says so, and the forecast line stays.
+    assert footer({"TOKENPAK_FOOTER_PRESET": "bogus"}) == forecast
+    assert footer({"TOKENPAK_FOOTER_ITEMS": ","}) == forecast
+    # The default preset by name is a choice.
+    assert footer({"TOKENPAK_FOOTER_PRESET": "balanced"}).startswith("TokenPak | sess-fix")
+    # Each field off: the line is empty.
+    assert footer({"TOKENPAK_FOOTER_ITEMS": "none"}) == ""
+    # Rows give lines.
+    places[0].parent.mkdir(exist_ok=True)
+    places[0].write_text(
+        json.dumps(
+            {
+                "clients": {
+                    "claude": {"items": ["brand", "model"], "rows": [["model"], ["@default"]]}
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert footer({}) == "Opus\nTokenPak"
+    # Without COLUMNS the width of the terminal bounds the line, as on the forecast line.
+    places[0].write_text('{"preset": "all"}', encoding="utf-8")
+    narrow = footer({}, columns=None)
+    assert narrow and all(len(line) <= 76 for line in narrow.splitlines())
+
+
+#: ``expires_at`` and ``resets_at`` are seconds from the start of the test.
+_PLAN = {"five_hour": {"used_percentage": 20, "resets_at": 3000}}
+
+
+def _from_now(node, now):
+    if isinstance(node, dict):
+        return {
+            key: now + value if key in ("expires_at", "resets_at") else _from_now(value, now)
+            for key, value in node.items()
+        }
+    return node
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "payload, settings, expected",
+    [
+        (  # A plan, the cache of one hour, warm.
+            {
+                "rate_limits": _PLAN,
+                "prompt_cache": {
+                    "ttl": "1h",
+                    "expires_at": 3000,
+                    "warm": True,
+                    "caching_observed": True,
+                },
+            },
+            {},
+            r"Sub \| Cache Hot (4\d|50)m\d\ds \(til .+\)",
+        ),
+        (  # A plan, the cache of one hour, cold.
+            {
+                "rate_limits": _PLAN,
+                "prompt_cache": {
+                    "ttl": "1h",
+                    "expires_at": -5,
+                    "warm": False,
+                    "caching_observed": True,
+                },
+            },
+            {},
+            r"Sub \| Cache Expired \(cold start\)",
+        ),
+        (  # An API key, the cache of five minutes.
+            {
+                "prompt_cache": {
+                    "ttl": "5m",
+                    "expires_at": 200,
+                    "warm": True,
+                    "caching_observed": True,
+                }
+            },
+            {"TOKENPAK_CONNECTION": "api"},
+            r"API \| Cache Hot [23]m\d\ds \(til .+\)",
+        ),
+        (  # Bedrock.
+            {
+                "prompt_cache": {
+                    "ttl": "5m",
+                    "expires_at": 200,
+                    "warm": True,
+                    "caching_observed": True,
+                }
+            },
+            {"CLAUDE_CODE_USE_BEDROCK": "1"},
+            r"API·Bedrock \| Cache Hot [23]m\d\ds \(til .+\)",
+        ),
+        (  # Claude Code without prompt_cache, and no clock of this session: no guess.
+            {"rate_limits": _PLAN},
+            {},
+            r"Sub",
+        ),
+        (  # Claude Code saw no caching.
+            {
+                "rate_limits": _PLAN,
+                "prompt_cache": {
+                    "ttl": "1h",
+                    "expires_at": 3000,
+                    "warm": True,
+                    "caching_observed": False,
+                },
+            },
+            {},
+            r"Sub \| no cache seen",
+        ),
+    ],
+    ids=["plan-1h-warm", "plan-1h-cold", "api-5m", "bedrock", "no-prompt-cache", "no-caching"],
+)
+def test_the_shared_footer_follows_the_cache_rules_on_linux_and_macos(
+    tmp_path, monkeypatch, payload, settings, expected
+):
+    import re
+
+    places, command = real_footer(tmp_path, monkeypatch)
+    directory = tmp_path / "launch"
+    directory.mkdir()
+    got = native_with_footer(
+        directory,
+        places,
+        command,
+        settings={
+            "TOKENPAK_FOOTER_ITEMS": "connection,cache-ttl",
+            "HOME": str(tmp_path),
+            **settings,
+        },
+        payload=json.dumps({"session_id": "sess-fixture-1", **_from_now(payload, time.time())}),
+    )
+    assert re.fullmatch(expected, got.stdout.strip()), (got.stdout, got.stderr)
