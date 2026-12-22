@@ -1231,6 +1231,58 @@ def test_a_launcher_that_ends_before_codex_has_a_number(shared, program, started
     assert _start_again(shared) == ("refused" if started else "replaced")
 
 
+@pytest.mark.parametrize("record", ["none", "ended", "codex-live", "other-live", "before-codex"])
+def test_a_leftover_marker_of_a_killed_launcher(
+    shared, program, portable: bool, record: str
+) -> None:
+    """The marker of a hand-over stays when the launcher is killed at that moment."""
+    launcher_process = subprocess.Popen(_python(), stdin=subprocess.PIPE)
+    try:
+        lease = sh.SessionLease.acquire(shared, pid=launcher_process.pid, session_id="earlier")
+        before = shared.pid_sentinel.read_bytes()
+        lease.begin_transfer()
+        (marker,) = shared.home.glob(".codex.pid.transfer.*")
+        if lease.home_fd is not None:
+            os.close(lease.home_fd)
+        _end(launcher_process)
+        handed_over = replace(
+            lease.sentinel,
+            pid=program.pid,
+            started=sh._started(program.pid, sh._proc_identity(program.pid)[1], Path("/proc")),
+            codex_pid=0,
+        )
+        if record == "none":
+            shared.pid_sentinel.unlink()
+        elif record == "before-codex":
+            shared.pid_sentinel.write_bytes(before)
+        elif record == "other-live":
+            other = replace(handed_over, session_id="other")
+            _write_private_sentinel(shared.pid_sentinel, other)
+        else:
+            _write_private_sentinel(shared.pid_sentinel, handed_over)
+        if record == "ended":
+            _end(program)
+
+        def start() -> str:
+            lease = sh.SessionLease.acquire(shared, session_id="next")
+            lease.release()
+            return "replaced" if lease.owns_sentinel else "joined"
+
+        if record in {"ended", "before-codex"}:
+            assert start() == "replaced"
+            assert not marker.exists()
+        elif portable:
+            assert start() == ("replaced" if record == "none" else "joined")
+            assert marker.exists()
+        else:
+            # Linux has always refused this, and nothing proves that Codex has ended.
+            with pytest.raises(sh.HomeInUseError, match="interrupted transfer"):
+                start()
+    finally:
+        launcher_process.kill()
+        launcher_process.communicate()
+
+
 @pytest.mark.parametrize(
     "table, settled, expected",
     [

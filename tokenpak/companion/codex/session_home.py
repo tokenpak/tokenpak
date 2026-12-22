@@ -2483,6 +2483,29 @@ def _recover_sentinel_temps(
             proc_root=proc_root,
             with_codex=False,
         )
+        if phase == "transfer" and candidate.origin is not None and liveness != _PROCESS_LIVE:
+            if liveness == _PROCESS_DEAD:
+                record = read_pid_sentinel(path, dir_fd=dir_fd)
+                if (
+                    record is not None
+                    and record.origin is not None
+                    and record.session_id == candidate.session_id
+                    and _sentinel_liveness(record, expected_home=path.parent, proc_root=proc_root)
+                    == _PROCESS_DEAD
+                ):
+                    # The whole session has ended, also the Codex that it handed over to.
+                    os.unlink(name if dir_fd is not None else path.parent / name, dir_fd=dir_fd)
+                    if dir_fd is not None:
+                        _fsync_directory(dir_fd)
+                    continue
+            if shared_home and not _reads_proc(proc_root):
+                # The record decides, as it does for an unknown launcher.
+                continue
+            if liveness == _PROCESS_DEAD or candidate.origin != _launch_lease._computer():
+                raise HomeInUseError(
+                    f"interrupted transfer sentinel requires manual inspection: "
+                    f"{path.parent / name}"
+                )
         if liveness == _PROCESS_LIVE:
             if shared_home:
                 # Another live session's handoff marker. Not ours to reclaim,
