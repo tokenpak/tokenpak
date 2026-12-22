@@ -1,5 +1,4 @@
 {
-  "_comment": "MCP-enabled pack: agent with full MCP server ecosystem",
   "header": {
     "version": "1.0",
     "id": "pak_mcp_enabled_001",

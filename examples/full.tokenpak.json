@@ -1,5 +1,4 @@
 {
-  "_comment": "Full TokenPak — all 9 sections populated",
   "header": {
     "version": "1.0",
     "id": "pak_full_example01",
@@ -10,8 +9,7 @@
     "task": "debug_proxy_authentication_failure",
     "source": "agent:orchestrator",
     "target": "agent:coding_agent",
-    "tags": ["debugging", "proxy", "authentication", "urgent"],
-    "expires": "2026-03-08T08:30:00Z"
+    "tags": ["debugging", "proxy", "authentication", "urgent"]
   },
   "blocks": [
     {
