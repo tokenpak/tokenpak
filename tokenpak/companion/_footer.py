@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The status footer of ``tokenpak claude`` (Windows) and ``tokenpak gemini``.
+"""The status footer of ``tokenpak claude`` and ``tokenpak gemini``.
+
+Claude Code uses it on Windows, and on Linux and macOS when the user chose the fields of
+the footer (``footer.json``, ``TOKENPAK_FOOTER_ITEMS`` or ``TOKENPAK_FOOTER_PRESET``).
 
 This module turns the JSON that a client gives to its status line into the facts of
 :class:`tokenpak.status._footer_engine.FooterInput`. The engine there says what each
@@ -417,6 +420,16 @@ def _footer_input(
             wanted=wanted,
         ),
     )
+
+
+def layout_chosen(client: str, environ: Mapping[str, str] | None = None) -> bool:
+    """True when the user chose the footer of *client*: a variable or ``footer.json``.
+
+    A file only for another client, a file that cannot be read and an unknown preset
+    choose nothing. Rows or modes that change the default count as a choice.
+    """
+    layout = resolve_layout(client, os.environ if environ is None else environ)
+    return layout.source != "default" or layout != FooterLayout((PRESETS[DEFAULT_PRESET],))
 
 
 def format_footer(
