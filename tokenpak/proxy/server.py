@@ -2663,7 +2663,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # decoding or scrubbing so byte-exact routes can preserve exact wire
         # bytes whenever no permitted mutation occurs.
         _raw_encoded_body = body
-        _raw_content_encoding = self.headers.get("Content-Encoding", "")
+        _raw_content_encoding = _ce_headers[0] if _ce_headers else ""
         _decoded_request_encoding = False
         if body:
             try:
