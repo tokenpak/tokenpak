@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """
 Test vectors for TokenPak Protocol v1.0 validation.
 
@@ -6,15 +7,20 @@ Tests cover:
 - Invalid packs (missing required fields, bad types, constraint violations)
 - Warning conditions (expired TTL, quality hints)
 - Round-trip: all example files load and validate
+- Public ``tokenpak.validator`` identity parity and ``tokenpak validate`` CLI
 """
 
-import pytest
+from __future__ import annotations
 
-pytest.importorskip("tokenpak.validator", reason="module not available in current build")
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+import tokenpak.core.validator as core_validator
+import tokenpak.validator as public_validator
 from tokenpak.validator import (
     INVALID_PACK_BAD_BLOCK_TYPE,
     INVALID_PACK_BAD_VERSION,
@@ -23,10 +29,19 @@ from tokenpak.validator import (
     INVALID_PACK_NO_BLOCKS,
     VALID_PACK_MINIMAL,
     TokenPakValidator,
+    ValidationIssue,
+    ValidationResult,
 )
 
 EXAMPLES_DIR = Path(__file__).parent.parent.parent / "examples"
 SCHEMAS_DIR = Path(__file__).parent.parent.parent / "schemas"
+REQUIRED_EXAMPLE_FILES = (
+    "minimal.tokenpak.json",
+    "full.tokenpak.json",
+    "agent_handoff.tokenpak.json",
+    "mcp_enabled.tokenpak.json",
+    "rag_retrieval.tokenpak.json",
+)
 
 
 @pytest.fixture
@@ -368,58 +383,28 @@ class TestVerboseHints:
 
 
 class TestExampleFiles:
-    @pytest.mark.parametrize(
-        "example_file",
-        [
-            "minimal.tokenpak.json",
-            "full.tokenpak.json",
-            "agent_handoff.tokenpak.json",
-            "mcp_enabled.tokenpak.json",
-            "rag_retrieval.tokenpak.json",
-        ],
-    )
+    @pytest.mark.parametrize("example_file", REQUIRED_EXAMPLE_FILES)
     def test_example_file_is_valid(self, validator, example_file):
         path = EXAMPLES_DIR / example_file
-        if not path.exists():
-            pytest.skip(f"Example file not found: {path}")
+        assert path.is_file(), f"Required example file not found: {path}"
         result = validator.validate_file(path)
         assert result.valid, f"Example '{example_file}' failed validation:\n" + "\n".join(
             str(e) for e in result.errors
         )
 
-    @pytest.mark.parametrize(
-        "example_file",
-        [
-            "minimal.tokenpak.json",
-            "full.tokenpak.json",
-            "agent_handoff.tokenpak.json",
-            "mcp_enabled.tokenpak.json",
-            "rag_retrieval.tokenpak.json",
-        ],
-    )
+    @pytest.mark.parametrize("example_file", REQUIRED_EXAMPLE_FILES)
     def test_example_file_is_valid_json(self, example_file):
         path = EXAMPLES_DIR / example_file
-        if not path.exists():
-            pytest.skip(f"Example file not found: {path}")
-        with open(path) as f:
+        assert path.is_file(), f"Required example file not found: {path}"
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
         assert isinstance(data, dict)
 
-    @pytest.mark.parametrize(
-        "example_file",
-        [
-            "minimal.tokenpak.json",
-            "full.tokenpak.json",
-            "agent_handoff.tokenpak.json",
-            "mcp_enabled.tokenpak.json",
-            "rag_retrieval.tokenpak.json",
-        ],
-    )
+    @pytest.mark.parametrize("example_file", REQUIRED_EXAMPLE_FILES)
     def test_example_file_has_required_sections(self, example_file):
         path = EXAMPLES_DIR / example_file
-        if not path.exists():
-            pytest.skip(f"Example file not found: {path}")
-        with open(path) as f:
+        assert path.is_file(), f"Required example file not found: {path}"
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
         assert "header" in data
         assert "metadata" in data
@@ -435,15 +420,150 @@ class TestSchemaFile:
         assert (SCHEMAS_DIR / "tokenpak-v1.0.json").exists()
 
     def test_schema_file_is_valid_json(self):
-        with open(SCHEMAS_DIR / "tokenpak-v1.0.json") as f:
+        with open(SCHEMAS_DIR / "tokenpak-v1.0.json", encoding="utf-8") as f:
             schema = json.load(f)
         assert isinstance(schema, dict)
 
     def test_schema_has_required_fields(self):
-        with open(SCHEMAS_DIR / "tokenpak-v1.0.json") as f:
+        with open(SCHEMAS_DIR / "tokenpak-v1.0.json", encoding="utf-8") as f:
             schema = json.load(f)
         assert schema.get("$schema")
         assert schema.get("title")
         assert "properties" in schema
         assert "required" in schema
         assert set(schema["required"]) == {"header", "metadata", "blocks"}
+
+
+# ── Public re-export surface & CLI contract ──────────────────────────────────
+
+
+class TestValidatorSurfaceCompatibility:
+    def test_public_validator_reexports_preserve_exact_identity(self):
+        expected_names = (
+            "TokenPakValidator",
+            "ValidationIssue",
+            "ValidationResult",
+            "VALID_PACK_MINIMAL",
+            "INVALID_PACK_MISSING_HEADER",
+            "INVALID_PACK_BAD_VERSION",
+            "INVALID_PACK_NO_BLOCKS",
+            "INVALID_PACK_BAD_BLOCK_TYPE",
+            "INVALID_PACK_DUPLICATE_BLOCK_IDS",
+        )
+        assert set(public_validator.__all__) == set(expected_names)
+        for name in expected_names:
+            assert getattr(public_validator, name) is getattr(core_validator, name)
+
+        result = TokenPakValidator().validate(VALID_PACK_MINIMAL)
+        assert isinstance(result, ValidationResult)
+        assert isinstance(result, core_validator.ValidationResult)
+        issue = ValidationIssue("info", "header.version", "ok")
+        assert isinstance(issue, core_validator.ValidationIssue)
+
+    def test_fresh_subprocess_import_requires_no_alias_or_warnings(self):
+        code = (
+            "import json, warnings\n"
+            "with warnings.catch_warnings(record=True) as caught:\n"
+            "    warnings.simplefilter('always')\n"
+            "    import tokenpak.validator as pub\n"
+            "    import tokenpak.core.validator as core\n"
+            "payload = {\n"
+            "    'same_cls': pub.TokenPakValidator is core.TokenPakValidator,\n"
+            "    'same_issue': pub.ValidationIssue is core.ValidationIssue,\n"
+            "    'same_result': pub.ValidationResult is core.ValidationResult,\n"
+            "    'warnings': [str(w.message) for w in caught],\n"
+            "    'valid': pub.TokenPakValidator().validate(pub.VALID_PACK_MINIMAL).valid,\n"
+            "}\n"
+            "print(json.dumps(payload))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        assert proc.returncode == 0, f"stderr:\n{proc.stderr}"
+        payload = json.loads(proc.stdout)
+        assert payload == {
+            "same_cls": True,
+            "same_issue": True,
+            "same_result": True,
+            "warnings": [],
+            "valid": True,
+        }
+
+
+class TestCliValidateCommand:
+    @pytest.mark.parametrize("example_file", REQUIRED_EXAMPLE_FILES)
+    def test_cli_validate_accepts_required_example(self, example_file):
+        path = EXAMPLES_DIR / example_file
+        assert path.is_file(), f"Required example file not found: {path}"
+        proc = subprocess.run(
+            [sys.executable, "-m", "tokenpak", "validate", str(path), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        payload = json.loads(proc.stdout)
+        assert payload["valid"] is True
+        assert payload["errors"] == 0
+
+    def test_cli_validate_rejects_bad_major_and_missing_file(self, tmp_path):
+        bad_pack = tmp_path / "bad_major.tokenpak.json"
+        bad_pack.write_text(json.dumps(INVALID_PACK_BAD_VERSION), encoding="utf-8")
+
+        proc_bad = subprocess.run(
+            [sys.executable, "-m", "tokenpak", "validate", str(bad_pack), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        assert proc_bad.returncode == 1
+        bad_payload = json.loads(proc_bad.stdout)
+        assert bad_payload["valid"] is False
+        assert bad_payload["errors"] >= 1
+
+        missing = tmp_path / "does_not_exist.tokenpak.json"
+        proc_missing = subprocess.run(
+            [sys.executable, "-m", "tokenpak", "validate", str(missing), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        assert proc_missing.returncode == 1
+        missing_payload = json.loads(proc_missing.stdout)
+        assert missing_payload["valid"] is False
+
+    def test_cli_validate_warns_on_unknown_minor_with_exit_zero(self, tmp_path):
+        minor_pack = tmp_path / "minor_1_99.tokenpak.json"
+        minor_pack.write_text(
+            json.dumps(
+                {
+                    "header": {
+                        "version": "1.99",
+                        "id": "pak_cli_minor",
+                        "created": "2026-03-07T00:00:00Z",
+                    },
+                    "metadata": {"task": "t", "source": "a"},
+                    "blocks": [{"type": "knowledge", "id": "b", "content": "x"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, "-m", "tokenpak", "validate", str(minor_pack), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        assert proc.returncode == 0, f"stderr:\n{proc.stderr}"
+        payload = json.loads(proc.stdout)
+        assert payload["valid"] is True
+        assert payload["errors"] == 0
+        assert payload["warnings"] >= 1
