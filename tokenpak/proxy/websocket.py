@@ -13,9 +13,11 @@ Extracted from tokenpak/runtime/proxy.py during the proxy modularization.
 import asyncio
 import http.client
 import json
+import logging
 import os
 import ssl
 import threading
+from contextlib import suppress
 from typing import Any, Callable, Dict
 from urllib.parse import urlparse
 
@@ -170,39 +172,43 @@ async def _ws_handler(websocket: Any, compact_request_body: CompactRequest) -> N
 
         # Outbound DLP enforcement (mirrors HTTP proxy fail-closed policy).
         if os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0" and raw_bytes:
-            dlp_configured_mode = os.environ.get("TOKENPAK_DLP_MODE", "warn").strip().lower()
-            dlp = None
+            dlp_mode = os.environ.get("TOKENPAK_DLP_MODE", "warn").strip().lower()
+            dlp_findings: list[Any] = []
+            dlp_failed = False
+            # Nothing of a scanner error is kept: its text can quote the request.
+            # The log and the close come after this try, so that no traceback of
+            # theirs shows the error.
             try:
-                import logging as _dlp_log
-
                 from tokenpak.security.dlp import DLPScanner, _warn_findings
 
                 dlp = DLPScanner()
+                dlp_mode = dlp.mode
                 dlp_text = raw_bytes.decode("utf-8", errors="replace")
-                if dlp.mode == "warn":
-                    _warn_findings(
-                        _dlp_log.getLogger(__name__),
-                        dlp.scan_request_text(dlp_text),
-                    )
-                elif dlp.mode == "block" or (dlp.mode == "redact" and ws_byte_exact):
-                    dlp_findings = dlp.scan_request_text(dlp_text)
-                    if dlp_findings:
-                        _warn_findings(
-                            _dlp_log.getLogger(__name__),
-                            dlp_findings,
-                            action="detected on websocket route; request blocked",
-                        )
-                        await websocket.close(1008, "Blocked by DLP policy")
-                        return
-                elif dlp.mode == "redact":
+                if dlp_mode == "redact" and not ws_byte_exact:
                     redacted = dlp._redact_request_text(dlp_text)
                     if redacted != dlp_text:
                         raw_bytes = redacted.encode("utf-8")
                         req_data = json.loads(raw_bytes)
+                else:
+                    dlp_findings = dlp.scan_request_text(dlp_text)
             except Exception:
-                active_mode = dlp.mode if dlp is not None else dlp_configured_mode
-                if active_mode in ("redact", "block"):
-                    await websocket.close(1008, "DLP scanner error (fail-closed)")
+                dlp_failed = True
+            if dlp_failed and dlp_mode in ("redact", "block"):
+                await websocket.close(1008, "DLP scanner error (fail-closed)")
+                return
+            if dlp_findings and not dlp_failed:
+                blocked = dlp_mode != "warn"
+                # A log handler that fails does not change what happens to the request.
+                with suppress(Exception):
+                    _warn_findings(
+                        logging.getLogger(__name__),
+                        dlp_findings,
+                        action="detected on websocket route; request blocked"
+                        if blocked
+                        else "detected in outbound request",
+                    )
+                if blocked:
+                    await websocket.close(1008, "Blocked by DLP policy")
                     return
 
         if ws_byte_exact:
