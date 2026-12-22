@@ -74,8 +74,10 @@ def recording_proxy(tmp_path, monkeypatch, forwarding_proxy):
         server.received.append(request)
         return server.answer(request)
 
-    server._connection_pool._make_client = lambda: httpx.Client(
-        transport=httpx.MockTransport(upstream)
+    monkeypatch.setattr(
+        server._connection_pool,
+        "_make_client",
+        lambda: httpx.Client(transport=httpx.MockTransport(upstream), trust_env=False),
     )
     server.start(blocking=False)
 
