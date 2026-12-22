@@ -3239,8 +3239,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # Default: TOKENPAK_DLP_ENABLED=1, TOKENPAK_DLP_MODE=warn (log only).
         # Opt-out: TOKENPAK_DLP_ENABLED=0
         # Safety invariants:
-        # - On byte-exact routes, redact mode MUST NOT rewrite body bytes; if
-        #   secrets are found, it blocks with HTTP 403 and recovery instructions.
+        # - The scan never depends on the right to redact. When the RoutePlan
+        #   does not permit DLP_REDACT (every byte-exact route, and a normalized
+        #   route without that grant), redact mode MUST NOT rewrite body bytes;
+        #   if secrets are found, it blocks with HTTP 403 and recovery
+        #   instructions.
         # - In redact/block modes, scanner exceptions fail CLOSED (HTTP 403,
         #   0 upstream dispatches); warn mode continues to fail open.
         if (
@@ -3270,17 +3273,20 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         ),
                     )
                 elif _dlp.mode == "redact":
-                    if _is_byte_preserved:
-                        # Byte-exact route: in-place redaction is forbidden
-                        # because re-serializing would break OAuth/cache/billing
+                    if not _route_plan.permits(Transform.DLP_REDACT):
+                        # In-place redaction is forbidden: on a byte-exact route
+                        # re-serializing would break OAuth/cache/billing
                         # fidelity. Scan both raw and decoded JSON strings and
                         # block with HTTP 403 and recovery steps.
+                        _route_kind = (
+                            "byte-exact route" if _is_byte_preserved else "no-redaction route"
+                        )
                         _dlp_findings = _dlp.scan_request_text(_dlp_text)
                         if _dlp_findings:
                             _warn_findings(
                                 _dlp_log.getLogger(__name__),
                                 _dlp_findings,
-                                action="detected on byte-exact route; request blocked",
+                                action=f"detected on {_route_kind}; request blocked",
                             )
                             _dlp_err = json.dumps(
                                 {
@@ -3289,7 +3295,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                         "message": (
                                             f"Request blocked by DLP scanner: "
                                             f"{len(_dlp_findings)} secret(s) detected on a "
-                                            "byte-exact route where body redaction is "
+                                            f"{_route_kind} where body redaction is "
                                             "prohibited. Rewind or edit your message to "
                                             "remove secrets, start a new session, or change "
                                             "mode (TOKENPAK_DLP_MODE=warn)."
@@ -3309,19 +3315,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             self.end_headers()
                             self.wfile.write(_dlp_err)
                             return
-                    else:
-                        # Redacts JSON string values, so the body stays valid
-                        # JSON and thinking blocks keep their signatures.
-                        if _route_plan.permits(Transform.DLP_REDACT):
-                            _dlp_redacted = _dlp._redact_request_text(_dlp_text)
-                            if _dlp_redacted != _dlp_text:
-                                body = _dlp_redacted.encode("utf-8")
-                                _applied_transforms.append(Transform.DLP_REDACT)
-                                _body_mutated_by_transform = True
-                        else:
+                        if not _is_byte_preserved:
                             _skipped_transforms.append(
                                 (Transform.DLP_REDACT, "disallowed_by_route_plan")
                             )
+                    else:
+                        # Redacts JSON string values, so the body stays valid
+                        # JSON and thinking blocks keep their signatures.
+                        _dlp_redacted = _dlp._redact_request_text(_dlp_text)
+                        if _dlp_redacted != _dlp_text:
+                            body = _dlp_redacted.encode("utf-8")
+                            _applied_transforms.append(Transform.DLP_REDACT)
+                            _body_mutated_by_transform = True
                 elif _dlp.mode == "block":
                     _dlp_findings = _dlp.scan_request_text(_dlp_text)
                     if _dlp_findings:
