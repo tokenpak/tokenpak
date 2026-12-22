@@ -137,7 +137,7 @@ and which content must survive untouched. The schema is closed
 ### Capability set — `tip-capabilities.v1.json`
 
 The set of capability labels a format or platform adapter declares: a unique
-array of strings matching `tip.<group>.<feature>` or `ext.<vendor>.<feature>`.
+array of strings matching `tip.<group>.<feature>`, `tpk.<group>.<feature>` or `ext.<vendor>.<feature>`.
 
 **Conformance.**
 
