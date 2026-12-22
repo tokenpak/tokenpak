@@ -63,7 +63,9 @@
 
 ---
 
-## Wire Format (compact)
+## Text Form (informational)
+
+TokenPak ships no reader or writer for this form, and `tokenpak validate` checks JSON only.
 
 ```
 TOKENPAK/1.0
@@ -88,6 +90,9 @@ Context content...
 tokenpak validate pack.json # validate
 tokenpak validate pack.json --verbose # detailed output
 tokenpak validate pack.json --json # machine-readable
+tokenpak validate pack.json --profile strict # a pack you write
+tokenpak validate pack.json --profile receiver # a 1.x pack you read
+tokenpak validate pack.json --profile compat # an annotated pack (root "_comment")
 ```
 
 ---
@@ -114,7 +119,8 @@ ISO 8601 UTC: `"2026-03-08T08:30:00Z"` — receivers should reject expired packs
 
 - Unknown major version → **reject**
 - Unknown minor version → **warn, continue**
-- Unknown optional fields → **ignore** (forward compat)
+- Unknown optional fields → **ignore** when you read (forward compat), **never write** them
+- Unknown block type → **skip with a warning**, but reject the pack if the block is `critical` or no usable block is left
 
 ---
 

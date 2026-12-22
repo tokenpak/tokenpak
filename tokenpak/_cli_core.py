@@ -457,7 +457,7 @@ _COMMAND_GROUPS = {
         ("replay", "Replay captured sessions"),
         ("audit", "Not implemented"),
         ("compliance", "Compliance reports (Pro)"),
-        ("validate", "Validate JSON files"),
+        ("validate", "Check a TokenPak block document (JSON)"),
         ("config-check", "Validate config"),
         ("diff", "Show context changes"),
         ("stats", "Live proxy statistics or the latest 100 local requests"),
@@ -11097,7 +11097,7 @@ def cmd_fingerprint_clear_cache(args: CommandArgs) -> None:
 
 
 def cmd_validate(args: CommandArgs) -> None:
-    """Validate a TokenPak JSON file against the v1.0 protocol schema."""
+    """Check a TokenPak block document (JSON, protocol v1.0)."""
     import json as _json
     import sys as _sys
 
@@ -11136,8 +11136,17 @@ def cmd_validate(args: CommandArgs) -> None:
 
 
 def _build_validate_parser(sub: Subparsers) -> argparse.ArgumentParser:
-    p = sub.add_parser("validate", help="Validate a TokenPak JSON file against the v1.0 schema")
-    p.add_argument("file", help="Path to the .json TokenPak file")
+    p = sub.add_parser(
+        "validate",
+        help="Check a TokenPak block document (JSON, protocol v1.0)",
+        description=(
+            "Check a TokenPak block document: a JSON file with header, metadata and blocks. "
+            "The TOKENPAK/1.0 text form, Pak files, signed handoffs and configuration files "
+            "are other formats, and this command does not check them. Exit codes: 0 valid "
+            "(warnings are allowed), 1 not valid or not readable, 2 usage or tool error."
+        ),
+    )
+    p.add_argument("file", help="Path to the block document (.json)")
     p.add_argument(
         "--profile",
         choices=("strict", "receiver", "compat"),
