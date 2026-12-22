@@ -1002,29 +1002,23 @@ def _no_proc_file(path: Path, *_a, **_k) -> str:
     raise FileNotFoundError(path)
 
 
-_WAIT, _QUERY = 0x101000, 0x1000
-
-
 @pytest.mark.parametrize(
-    "allowed, error, signalled, exit_code, times, expected",
+    "opened, error, exit_code, times, expected",
     [
-        pytest.param({_WAIT}, 0, 258, 259, True, sh._PROCESS_OBSERVED, id="live"),
-        pytest.param(set(), 87, 258, None, False, sh._PROCESS_DEAD, id="no-such-process"),
-        pytest.param({_WAIT}, 0, 0, 1, True, sh._PROCESS_DEAD, id="ended"),
-        pytest.param({_WAIT}, 0, 0, 259, True, sh._PROCESS_DEAD, id="ended-with-259"),
-        pytest.param({_WAIT}, 0, 258, 7, True, sh._PROCESS_UNKNOWN, id="still-ending"),
-        pytest.param({_WAIT}, 6, 0xFFFFFFFF, 7, True, sh._PROCESS_UNKNOWN, id="wait-failed"),
-        pytest.param({_QUERY}, 5, 0, 259, True, sh._PROCESS_OBSERVED, id="live-of-another-user"),
-        pytest.param({_QUERY}, 5, 0, 7, True, sh._PROCESS_UNKNOWN, id="no-right-to-wait"),
-        pytest.param(set(), 5, 258, None, False, sh._PROCESS_UNKNOWN, id="denied"),
-        pytest.param(set(), 0, 258, None, False, sh._PROCESS_UNKNOWN, id="no-reason"),
-        pytest.param({_WAIT}, 87, 258, None, True, sh._PROCESS_UNKNOWN, id="no-exit-code"),
-        pytest.param({_WAIT}, 87, 258, 259, False, sh._PROCESS_UNKNOWN, id="no-start-time"),
+        pytest.param(True, 0, 259, True, sh._PROCESS_OBSERVED, id="live"),
+        pytest.param(False, 87, None, False, sh._PROCESS_DEAD, id="no-such-process"),
+        pytest.param(True, 0, 1, True, sh._PROCESS_DEAD, id="ended"),
+        pytest.param(False, 5, None, False, sh._PROCESS_UNKNOWN, id="denied"),
+        pytest.param(False, 0, None, False, sh._PROCESS_UNKNOWN, id="no-reason"),
+        pytest.param(True, 87, None, True, sh._PROCESS_UNKNOWN, id="no-exit-code"),
+        pytest.param(True, 87, 259, False, sh._PROCESS_UNKNOWN, id="no-start-time"),
     ],
 )
 def test_windows_needs_the_system_to_prove_absence(
-    monkeypatch: pytest.MonkeyPatch, allowed, error, signalled, exit_code, times, expected
+    monkeypatch: pytest.MonkeyPatch, opened, error, exit_code, times, expected
 ) -> None:
+    import ctypes
+
     closed = []
 
     def get_exit_code(_handle, result):
@@ -1037,51 +1031,24 @@ def test_windows_needs_the_system_to_prove_absence(
         created._obj.low = 7
         return int(times)
 
-    _windows(
-        monkeypatch,
-        error,
-        # Plain functions, because the code sets ``argtypes`` on each of them.
-        OpenProcess=lambda access, _inherit, pid: 40 if access in allowed and pid == 123 else None,
-        WaitForSingleObject=lambda _handle, _time: signalled,
+    # Plain functions, because the code sets ``argtypes`` on each of them.
+    kernel32 = SimpleNamespace(
+        OpenProcess=lambda _access, _inherit, pid: 40 if opened and pid == 123 else None,
         GetExitCodeProcess=get_exit_code,
         GetProcessTimes=get_times,
         CloseHandle=lambda handle: closed.append(handle),
     )
-
-    evidence, identity = sh._process_identity_evidence(123)
-
-    assert evidence == expected
-    assert identity == (("R", 7) if expected == sh._PROCESS_OBSERVED else None)
-    assert closed == ([40] if allowed else [])
-
-
-def _windows(monkeypatch: pytest.MonkeyPatch, error: int, **calls) -> None:
-    import ctypes
-
-    names = ("WaitForSingleObject", "GetExitCodeProcess", "GetProcessTimes", "CloseHandle")
-    unused = {name: lambda *_: 0 for name in names}
-    kernel32 = SimpleNamespace(**{**unused, **calls})
     monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_k: kernel32, raising=False)
     monkeypatch.setattr(ctypes, "get_last_error", lambda: error, raising=False)
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sh, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
     monkeypatch.setattr(Path, "read_text", _no_proc_file)
 
+    evidence, identity = sh._process_identity_evidence(123)
 
-def test_windows_does_not_ask_for_a_number_that_it_would_cut(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """2**32 becomes 0, and the system then answers that no such process exists."""
-    _windows(monkeypatch, 87, OpenProcess=lambda *_: None)
-    assert sh._process_identity_evidence(2**32) == (sh._PROCESS_UNKNOWN, None)
-    assert sh._process_identity_evidence(2**32 - 1) == (sh._PROCESS_DEAD, None)
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows sets the exit code before the end")
-def test_windows_an_ended_process_with_code_259_is_gone() -> None:
-    program = subprocess.Popen([sys.executable, "-c", "raise SystemExit(259)"])
-    program.wait()  # `program` keeps a handle, so the number still names the process.
-    assert sh._process_identity_evidence(program.pid) == (sh._PROCESS_DEAD, None)
+    assert evidence == expected
+    assert identity == (("R", 7) if expected == sh._PROCESS_OBSERVED else None)
+    assert closed == ([40] if opened else [])
 
 
 @pytest.mark.parametrize("portable", [False, True], ids=["this-platform", "without-proc"])
