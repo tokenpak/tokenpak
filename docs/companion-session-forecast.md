@@ -123,3 +123,31 @@ ten-second expiry. Cache files are private, live under the companion's own run
 directory, and contain bounded session metadata rather than request bodies.
 The snapshot JSON preserves field sources, timestamps, routing mode, and the
 original session-economics contract. The optional Pro daemon is not required.
+
+## Customize the footer (`tokenpak statusline`)
+
+Use `tokenpak statusline` to open the interactive widget customizer or run
+scriptable subcommands (`list`, `show`, `enable`, `disable`, `mode`, `order`,
+`preset`, `reset`) with optional `--client claude|codex|antigravity|gemini-cli`
+(where `gemini` and `agy` alias `antigravity`). Changes are written atomically
+to `footer.json` in your TokenPak home.
+
+- **Connection badge (`connection`):** Displays `Sub` for a subscription plan,
+  `API` for an API key (with cloud suffixes such as `API·Bedrock` or
+  `API·Vertex` where detected), `Sub·credits` for Claude usage credits past
+  plan limits, or `?` when unknown.
+- **Per-path cache display (`cache-ttl`):**
+  - Claude Code: `1h` / `5m` from Claude Code's reported prompt-cache fields
+    (falling back to plan/API settings marked `~` before the first reply).
+  - OpenAI / Codex API key: `≥30m` default (or `≥12h` when requested).
+  - Codex ChatGPT sign-in: `no documented expiry` (no countdown clock).
+  - Gemini CLI API key: `best effort` before 2027-01-12; `≥5m (implied)`
+    thereafter on Gemini 4 catalog models.
+  - Antigravity and Gemini CLI Google sign-in: `unknown`.
+- **Money display:** Subscription sessions show plan usage percentages (`5h` /
+  `7d` when enabled in `always` mode or in alert) and label dollar estimates as
+  `API-equiv`. API sessions show the session cost reported by the client (with
+  catalog-rate estimates for cache savings).
+- Use `tokenpak statusline show` to preview both Subscription and API samples
+  for the target client without writing to `footer.json` or mutating live
+  session state.
