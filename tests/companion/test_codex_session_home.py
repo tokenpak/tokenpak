@@ -14,6 +14,7 @@ import time
 import uuid
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -944,6 +945,169 @@ def test_portable_posix_identity_uses_locale_stable_start_time(monkeypatch) -> N
     assert first == second
     assert first is not None and first[0] == "S" and first[1] > 0
     assert captured["env"]["LC_ALL"] == "C"
+
+
+_PS_ROW = "S+ Sat Jul 11 18:00:00 2026\n"
+
+
+@pytest.mark.parametrize(
+    "ps, kernel, expected",
+    [
+        pytest.param((0, _PS_ROW), None, sh._PROCESS_OBSERVED, id="live"),
+        pytest.param((1, ""), ProcessLookupError(), sh._PROCESS_DEAD, id="dead"),
+        pytest.param((1, ""), PermissionError(), sh._PROCESS_UNKNOWN, id="denied"),
+        pytest.param((1, ""), None, sh._PROCESS_UNKNOWN, id="ps-shows-nothing-of-a-live-one"),
+        pytest.param((1, ""), OSError(errno.EIO, "x"), sh._PROCESS_UNKNOWN, id="kernel-error"),
+        pytest.param((1, ""), OverflowError(), sh._PROCESS_UNKNOWN, id="too-large"),
+        pytest.param((1, _PS_ROW), ProcessLookupError(), sh._PROCESS_UNKNOWN, id="ps-failed"),
+        pytest.param((0, "S+\n"), ProcessLookupError(), sh._PROCESS_UNKNOWN, id="unreadable"),
+        pytest.param(
+            subprocess.TimeoutExpired("ps", 2),
+            ProcessLookupError(),
+            sh._PROCESS_UNKNOWN,
+            id="timeout",
+        ),
+        pytest.param(
+            FileNotFoundError("ps"), ProcessLookupError(), sh._PROCESS_UNKNOWN, id="no-ps"
+        ),
+    ],
+)
+def test_posix_without_proc_needs_the_kernel_to_prove_absence(
+    monkeypatch: pytest.MonkeyPatch, ps, kernel, expected
+) -> None:
+    def fake_run(*_a, **_k):
+        if isinstance(ps, Exception):
+            raise ps
+        return SimpleNamespace(returncode=ps[0], stdout=ps[1], stderr="")
+
+    def fake_kill(pid, signal_number):
+        assert (pid, signal_number) == (123, 0)
+        if kernel is not None:
+            raise kernel
+
+    posix = SimpleNamespace(**{**vars(os), "name": "posix", "kill": fake_kill})
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sh, "os", posix)
+    monkeypatch.setattr(sh.subprocess, "run", fake_run)
+    monkeypatch.setattr(Path, "read_text", _no_proc_file)
+
+    evidence, identity = sh._process_identity_evidence(123)
+
+    assert evidence == expected
+    assert (identity is not None) == (expected == sh._PROCESS_OBSERVED)
+    assert sh._portable_process_identity(123) == identity
+
+
+def _no_proc_file(path: Path, *_a, **_k) -> str:
+    raise FileNotFoundError(path)
+
+
+@pytest.mark.parametrize(
+    "opened, error, exit_code, times, expected",
+    [
+        pytest.param(True, 0, 259, True, sh._PROCESS_OBSERVED, id="live"),
+        pytest.param(False, 87, None, False, sh._PROCESS_DEAD, id="no-such-process"),
+        pytest.param(True, 0, 1, True, sh._PROCESS_DEAD, id="ended"),
+        pytest.param(False, 5, None, False, sh._PROCESS_UNKNOWN, id="denied"),
+        pytest.param(False, 0, None, False, sh._PROCESS_UNKNOWN, id="no-reason"),
+        pytest.param(True, 87, None, True, sh._PROCESS_UNKNOWN, id="no-exit-code"),
+        pytest.param(True, 87, 259, False, sh._PROCESS_UNKNOWN, id="no-start-time"),
+    ],
+)
+def test_windows_needs_the_system_to_prove_absence(
+    monkeypatch: pytest.MonkeyPatch, opened, error, exit_code, times, expected
+) -> None:
+    import ctypes
+
+    closed = []
+
+    def get_exit_code(_handle, result):
+        if exit_code is None:
+            return 0
+        result._obj.value = exit_code
+        return 1
+
+    def get_times(_handle, created, *_others):
+        created._obj.low = 7
+        return int(times)
+
+    # Plain functions, because the code sets ``argtypes`` on each of them.
+    kernel32 = SimpleNamespace(
+        OpenProcess=lambda _access, _inherit, pid: 40 if opened and pid == 123 else None,
+        GetExitCodeProcess=get_exit_code,
+        GetProcessTimes=get_times,
+        CloseHandle=lambda handle: closed.append(handle),
+    )
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_k: kernel32, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: error, raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sh, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
+    monkeypatch.setattr(Path, "read_text", _no_proc_file)
+
+    evidence, identity = sh._process_identity_evidence(123)
+
+    assert evidence == expected
+    assert identity == (("R", 7) if expected == sh._PROCESS_OBSERVED else None)
+    assert closed == ([40] if opened else [])
+
+
+@pytest.mark.parametrize("portable", [False, True], ids=["this-platform", "without-proc"])
+@pytest.mark.parametrize("owner", ["live", "dead", "reused", "unknown"])
+def test_shared_start_replaces_only_the_record_of_a_process_that_is_gone(
+    homes: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    owner: str,
+    portable: bool,
+) -> None:
+    """The record stays after a crash. `tokenpak codex` then refused each start on macOS."""
+    if portable:
+        if os.name == "nt":
+            pytest.skip("Windows never has /proc")
+        monkeypatch.setattr(sys, "platform", "darwin")
+    source, _ = homes
+    paths = sh.select_paths(
+        "shared", workspace_dir=tmp_path, source_home=source, selected_home=source
+    )
+    program = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    try:
+        identity = sh._proc_identity(program.pid)
+        assert identity is not None
+        record = sh.PidSentinel(
+            schema="tokenpak.codex.pid.v1",
+            pid=program.pid,
+            start_time_ticks=identity[1] + (owner == "reused"),
+            session_id="earlier",
+            mode="shared",
+            home=str(paths.home.resolve()),
+        )
+        _write_private_sentinel(paths.pid_sentinel, record)
+        before = paths.pid_sentinel.read_bytes()
+        if owner == "dead":
+            program.kill()
+            program.wait()
+        if owner == "unknown":
+            monkeypatch.setattr(
+                sh, "_process_identity_evidence", lambda *_a, **_k: (sh._PROCESS_UNKNOWN, None)
+            )
+            with pytest.raises(sh.HomeInUseError, match="refusing unsafe replacement"):
+                sh.SessionLease.acquire(paths, session_id="next")
+            assert paths.pid_sentinel.read_bytes() == before
+            return
+        lease = sh.SessionLease.acquire(paths, session_id="next")
+        try:
+            if owner == "live":
+                assert not lease.owns_sentinel
+                assert paths.pid_sentinel.read_bytes() == before
+            else:
+                assert lease.owns_sentinel
+                assert sh.read_pid_sentinel(paths.pid_sentinel) == lease.sentinel
+        finally:
+            lease.release()
+        assert paths.pid_sentinel.exists() == (owner == "live")
+    finally:
+        program.kill()
+        program.communicate()
 
 
 def test_proc_stat_read_failure_is_unknown_without_portable_fallback(
