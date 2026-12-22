@@ -95,7 +95,7 @@ EXPECTED = {
                 {
                     "name": "Run platform tests from the checkout",
                     "if": "${{ !cancelled() && steps.guard.outcome == 'success' }}",
-                    "run": "412427ca0be164a83619eb11cab972d852c6ce43a532b9959ac36b80296602e5",
+                    "run": "f76ef01807098afa32a5d3f7cdc954b0f8cdffee6439f4ddbe01b6f28ac5d23b",
                 },
             ],
         }
@@ -153,10 +153,11 @@ STILL_ANSWERS = '            echo "::error::The proxy still answers after stop."
         ("test_durable_reservations.py", "test_durable_reservations.py || true"),
         ("--durations=10", "--co"),
         ("-o addopts= ", ""),
-        ("if failures or errors or total <= skipped:", "if errors or total <= skipped:"),
-        ("if failures or errors or total <= skipped:", "if failures or errors:"),
+        ('int(suite.attrib["failures"]) or ', ""),
+        ("if not count:", "if not passed:"),
+        ('python - "$RUNNER_TEMP/tests.xml" "${tests[@]}"', 'python - "$RUNNER_TEMP/tests.xml"'),
         ("--durations=10", "--durations=10 -k test_paths"),
-        ("            tests/companion/test_codex_session_home.py \\\n", ""),
+        ("            tests/companion/test_codex_session_home.py\n", ""),
         ('          "$tokenpak" stop\n', ""),
         ("code=$?\n", "code=0\n"),
         ('  exit "$code"\n', '  code=0\n            exit "$code"\n'),
@@ -216,6 +217,7 @@ BROKEN = "import pytest\n@pytest.fixture\ndef broken(): assert False\ndef test_t
         ("def test_one(): pass\ndef test_two(): assert False", "", ENDS_WITH_0, False),
         ("def test_one(): pass\n" + BROKEN, "", ENDS_WITH_0, False),
         ("collect_ignore = []", "", ENDS_WITH_0, False),
+        ("def test_one(): pass", "\npython_functions = test_one", "", False),
         ("def test_one(): pass", "", "import os\ndef pytest_sessionstart(): os._exit(0)", False),
     ],
     ids=[
@@ -228,18 +230,25 @@ BROKEN = "import pytest\n@pytest.fixture\ndef broken(): assert False\ndef test_t
         "conftest-hides-failure",
         "conftest-hides-error",
         "conftest-hides-no-tests",
+        "one-file-without-tests",
         "no-results",
     ],
 )
 def test_the_test_step_needs_a_test_that_passed(
     tmp_path: Path, content: str, options: str, conftest: str, passes: bool
 ) -> None:
-    """The tail of the step, with one small test file."""
+    """The step without its installation, with two small test files."""
     (job,) = yaml.safe_load(TEXT)["jobs"].values()
-    script = job["steps"][-1]["run"].replace("\\\n", " ")
-    command = re.sub(r"^.*?-m pytest", "python -m pytest", script, flags=re.S)
-    command = re.sub(r"( +tests/\S+\.py)+", " test_small.py", command)
+    command = job["steps"][-1]["run"]
+    for pattern, new in [
+        (r"^python -m pip .*\n", ""),
+        (r"\nPYTHONPATH=.* -m pytest ", "\npython -m pytest "),
+        (r"(\s+tests/\S+\.py)+", " test_small.py test_other.py"),
+    ]:
+        command, count = re.subn(pattern, new, command)
+        assert count == 1
     (tmp_path / "test_small.py").write_text(content, encoding="utf-8")
+    (tmp_path / "test_other.py").write_text("def test_other(): pass", encoding="utf-8")
     (tmp_path / "conftest.py").write_text(conftest, encoding="utf-8")
     (tmp_path / "pytest.ini").write_text(f"[pytest]\naddopts = {options}\n", encoding="utf-8")
     command = 'python() { "$PYTHON" "$@"; }\n' + command

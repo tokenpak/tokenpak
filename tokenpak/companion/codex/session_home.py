@@ -308,6 +308,13 @@ def _generated_tokenpak_root(home: Path) -> Path | None:
     return None
 
 
+def _is_home_of_one_session(home: Path) -> bool:
+    """Whether TokenPak made this home. On some disks, other capitals name the same one."""
+    return any(
+        _generated_tokenpak_root(Path(str(path).casefold())) for path in (home, home.resolve())
+    )
+
+
 def workspace_hash(workspace_dir: Path | str) -> str:
     """Return a stable short digest for an equivalent resolved directory."""
     resolved = str(Path(workspace_dir).expanduser().resolve())
@@ -2365,7 +2372,8 @@ def _recover_sentinel_temps(
                 f"live sentinel recovery artifact claims PID {candidate.pid}: {path.parent / name}"
             )
         if liveness == _PROCESS_UNKNOWN:
-            if shared_home:
+            own_home = phase == "transfer" and _is_home_of_one_session(Path(candidate.home))
+            if shared_home and not own_home:
                 # Cannot prove the owner is gone, so leave the artifact alone
                 # rather than deleting it or blocking a supported concurrent
                 # launch on unprovable evidence.
@@ -2502,15 +2510,9 @@ class SessionLease:
 
         ``join_unknown=False`` refuses when that session may only be a leftover.
         """
-        # CODEX_HOME can also name a home that TokenPak made for one session. On some
-        # disks, other capitals name the same directory.
+        # CODEX_HOME can also name a home that TokenPak made for one session.
         join_unknown = (
-            join_unknown
-            and paths.mode == MODE_SHARED
-            and not any(
-                _generated_tokenpak_root(Path(str(home).casefold()))
-                for home in (paths.home, paths.home.resolve())
-            )
+            join_unknown and paths.mode == MODE_SHARED and not _is_home_of_one_session(paths.home)
         )
         home_fd: int | None = None
         owner_pid = pid if pid is not None else os.getpid()
@@ -2534,7 +2536,12 @@ class SessionLease:
                 may_join = join_unknown
                 if may_join and _sentinel_stat(paths.pid_sentinel, home_fd) is not None:
                     record = read_pid_sentinel(paths.pid_sentinel, dir_fd=home_fd)
-                    may_join = record is not None and record.mode == MODE_SHARED
+                    # This path can be a second mount of a home that retention can delete.
+                    may_join = (
+                        record is not None
+                        and record.mode == MODE_SHARED
+                        and not _is_home_of_one_session(Path(record.home))
+                    )
                 if _recover_sentinel_temps(
                     paths.pid_sentinel,
                     dir_fd=home_fd,

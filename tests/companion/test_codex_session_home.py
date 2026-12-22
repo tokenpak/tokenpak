@@ -820,6 +820,29 @@ def test_start_in_the_home_of_one_session_is_not_a_shared_start(
     assert capsys.readouterr().err == ""
 
 
+@pytest.mark.parametrize("folder", ["sessions", "workspaces", "SESSIONS"])
+@pytest.mark.parametrize("left", ["record", "marker", "both"])
+def test_a_second_path_of_the_home_of_one_session_is_not_a_shared_start(
+    leftover, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, folder: str, left: str
+) -> None:
+    """Retention sees the ended session under the first path and can delete the home."""
+    paths, record = leftover
+    first = tmp_path / "tokenpak" / "companion" / "codex" / folder / "one"
+    record = replace(record, home=str(first))
+    if left != "marker":
+        _write_private_sentinel(paths.pid_sentinel, record)
+    if left != "record":
+        marker = paths.home / f".codex.pid.transfer.{uuid.uuid4().hex}.tmp"
+        _write_private_sentinel(marker, record)
+    before = _session_files(paths.home)
+    dead = (sh._PROCESS_DEAD, None)
+    monkeypatch.setattr(sh, "_process_identity_evidence", lambda *_a, **_k: dead)
+    with pytest.raises(sh.HomeInUseError, match="only when no Codex uses"):
+        sh.SessionLease.acquire(paths, session_id="next")
+    assert _session_files(paths.home) == before
+    assert capsys.readouterr().err == ""
+
+
 def test_own_home_refuses_an_unknown_session_and_says_what_to_do(
     homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
