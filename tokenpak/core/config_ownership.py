@@ -27,7 +27,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from tokenpak.core.atomic_config_io import atomic_write_text, external_state_dir_for
+from tokenpak.core.atomic_config_io import (
+    atomic_write_text,
+    external_state_dir_for,
+    parse_json_object_bytes,
+)
 
 _RECORD_SUFFIX = ".owned.json"
 _RECORD_VERSION = 1
@@ -47,7 +51,16 @@ class OwnershipStatus(str, Enum):
 
 def value_digest(value: Any) -> str:
     """SHA-256 of *value*'s canonical JSON (ASCII-escaped, never unencodable)."""
-    canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    try:
+        canonical = json.dumps(
+            value,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        )
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise ValueError(f"cannot compute canonical JSON digest: {exc}") from None
     return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
 
@@ -63,8 +76,10 @@ def _created_value(content: Any, name: str) -> Any:
     """
     if name in ("file", "eol"):
         return content
+    raw_name = name[1:] if name.startswith("/") else name
     current = content
-    for part in name.split("/"):
+    for raw_part in raw_name.split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
         if not isinstance(current, dict) or part not in current:
             return _MISSING
         current = current[part]
@@ -106,11 +121,11 @@ class OwnershipRecord:
 
     def _load(self) -> None:
         try:
-            raw = self.path.read_text(encoding="utf-8")
-            parsed = json.loads(raw)
+            raw = self.path.read_bytes()
+            parsed = parse_json_object_bytes(
+                raw, self.path, allow_empty=False, reject_unencodable=True
+            )
         except (OSError, ValueError, RecursionError):
-            return
-        if not isinstance(parsed, dict):
             return
         version = parsed.get("version")
         # Only the exact int 1: ``True`` and ``1.0`` compare equal to 1 in Python.

@@ -178,6 +178,7 @@ def atomic_write_bytes(
     *,
     mode: int | None = None,
     symlink_policy: SymlinkPolicy = SymlinkPolicy.PRESERVE_WRITE_TARGET,
+    before_replace: Callable[[Path], None] | None = None,
 ) -> Path:
     """Atomically write raw *data* to *path* with fsync and temp cleanup."""
     target = resolve_write_target(path, symlink_policy=symlink_policy)
@@ -192,6 +193,8 @@ def atomic_write_bytes(
         if mode is not None:
             with contextlib.suppress(OSError):
                 os.chmod(tmp, mode)
+        if before_replace is not None:
+            before_replace(target)
         os.replace(tmp, target)
     finally:
         with contextlib.suppress(FileNotFoundError):
@@ -205,6 +208,7 @@ def atomic_write_text(
     *,
     mode: int | None = None,
     symlink_policy: SymlinkPolicy = SymlinkPolicy.PRESERVE_WRITE_TARGET,
+    before_replace: Callable[[Path], None] | None = None,
 ) -> Path:
     """Atomically write UTF-8 text to *path* according to *symlink_policy*.
 
@@ -215,7 +219,13 @@ def atomic_write_text(
         encoded = content.encode("utf-8")
     except UnicodeEncodeError:
         raise ValueError(f"{path} content cannot be encoded as UTF-8; left unchanged") from None
-    return atomic_write_bytes(path, encoded, mode=mode, symlink_policy=symlink_policy)
+    return atomic_write_bytes(
+        path,
+        encoded,
+        mode=mode,
+        symlink_policy=symlink_policy,
+        before_replace=before_replace,
+    )
 
 
 def latest_owner_backup(path: Path, *, backup_dir: Path | None = None) -> Path | None:
@@ -296,7 +306,73 @@ def _finite_float(text: str) -> float:
     return value
 
 
-def read_json_object(path: Path, *, allow_empty: bool = True) -> dict[str, Any]:
+_MAX_JSON_NESTING_DEPTH = 512
+
+
+def _exceeds_json_depth(data: Any, *, max_depth: int = _MAX_JSON_NESTING_DEPTH) -> bool:
+    """Return True if *data* nests JSON containers deeper than *max_depth* (iterative)."""
+    stack: list[tuple[Any, int]] = [(data, 1)]
+    while stack:
+        value, depth = stack.pop()
+        if depth > max_depth:
+            return True
+        if isinstance(value, dict):
+            next_depth = depth + 1
+            for item in value.values():
+                if isinstance(item, (dict, list, tuple)):
+                    stack.append((item, next_depth))
+        elif isinstance(value, (list, tuple)):
+            next_depth = depth + 1
+            for item in value:
+                if isinstance(item, (dict, list, tuple)):
+                    stack.append((item, next_depth))
+    return False
+
+
+def parse_json_object_bytes(
+    raw: bytes,
+    path: Path,
+    *,
+    allow_empty: bool = True,
+    reject_unencodable: bool = False,
+) -> dict[str, Any]:
+    """Parse a JSON object directly from *raw* bytes with strict validation.
+
+    Fails closed (raises ``ValueError``) if *raw* is not UTF-8, contains invalid
+    or too deeply nested JSON, contains non-finite numbers (``NaN``, ``Infinity``,
+    ``1e400``), or has a non-object root. When *reject_unencodable* is ``True``,
+    also rejects strings/keys containing escaped lone surrogates that UTF-8
+    cannot encode.
+    """
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path} is not valid UTF-8: {exc}") from exc
+    if allow_empty and not text.strip():
+        return {}
+    try:
+        parsed = json.loads(text, parse_constant=_refuse_constant, parse_float=_finite_float)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{path} contains invalid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{path} root must be a JSON object")
+    if _exceeds_json_depth(parsed):
+        raise ValueError(f"{path} exceeds maximum JSON nesting depth; left unchanged")
+    if reject_unencodable:
+        bad_where = _unencodable_at(parsed)
+        if bad_where is not None:
+            raise ValueError(
+                f"{path} contains text that cannot be encoded as UTF-8 at {bad_where}; left unchanged"
+            )
+    return parsed
+
+
+def read_json_object(
+    path: Path,
+    *,
+    allow_empty: bool = True,
+    reject_unencodable: bool = False,
+) -> dict[str, Any]:
     """Read a JSON object from *path*, returning ``{}`` when absent or blank.
 
     Fails closed (raises ``ValueError``) if an existing non-empty file is not
@@ -305,19 +381,12 @@ def read_json_object(path: Path, *, allow_empty: bool = True) -> dict[str, Any]:
     """
     if not path.exists():
         return {}
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError(f"{path} is not valid UTF-8: {exc}") from exc
-    if allow_empty and not raw.strip():
-        return {}
-    try:
-        parsed = json.loads(raw, parse_constant=_refuse_constant, parse_float=_finite_float)
-    except (ValueError, RecursionError) as exc:
-        raise ValueError(f"{path} contains invalid JSON: {exc}") from exc
-    if not isinstance(parsed, dict):
-        raise ValueError(f"{path} root must be a JSON object")
-    return parsed
+    return parse_json_object_bytes(
+        path.read_bytes(),
+        path,
+        allow_empty=allow_empty,
+        reject_unencodable=reject_unencodable,
+    )
 
 
 def _unencodable_at(data: Any) -> str | None:
@@ -338,9 +407,33 @@ def _unencodable_at(data: Any) -> str | None:
                 except UnicodeEncodeError:
                     return f"{where}[{shown}]"
                 stack.append((f"{where}[{shown}]", item))
-        elif isinstance(value, list):
+        elif isinstance(value, (list, tuple)):
             stack.extend((f"{where}[{i}]", item) for i, item in reversed(list(enumerate(value))))
     return None
+
+
+def _serialize_json_object(path: Path, data: dict[str, Any]) -> str:
+    """Validate and serialize *data* as deterministic indented UTF-8 JSON text."""
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} root must be a JSON object")
+    if _exceeds_json_depth(data):
+        raise ValueError(f"{path} exceeds maximum JSON nesting depth; left unchanged")
+    try:
+        serialized = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    except ValueError:
+        raise ValueError(
+            f"{path} would hold a number that is not finite, which JSON cannot hold; left unchanged"
+        ) from None
+    except RecursionError:
+        raise ValueError(f"{path} exceeds maximum JSON nesting depth; left unchanged") from None
+    try:
+        serialized.encode("utf-8")
+    except UnicodeEncodeError:
+        where = _unencodable_at(data) or "$"
+        raise ValueError(
+            f"{path} would hold text that cannot be encoded as UTF-8 at {where}; left unchanged"
+        ) from None
+    return serialized
 
 
 def write_json_object(
@@ -349,6 +442,7 @@ def write_json_object(
     *,
     mode: int | None = None,
     symlink_policy: SymlinkPolicy = SymlinkPolicy.PRESERVE_WRITE_TARGET,
+    before_replace: Callable[[Path], None] | None = None,
 ) -> Path:
     """Serialize *data* as deterministic indented UTF-8 JSON and write atomically.
 
@@ -356,20 +450,14 @@ def write_json_object(
     cannot encode (such as a lone surrogate), and for a number that is not
     finite (which JSON cannot hold), before touching the file.
     """
-    try:
-        serialized = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-    except ValueError:
-        raise ValueError(
-            f"{path} would hold a number that is not finite, which JSON cannot hold; left unchanged"
-        ) from None
-    try:
-        serialized.encode("utf-8")
-    except UnicodeEncodeError:
-        where = _unencodable_at(data) or "$"
-        raise ValueError(
-            f"{path} would hold text that cannot be encoded as UTF-8 at {where}; left unchanged"
-        ) from None
-    return atomic_write_text(path, serialized, mode=mode, symlink_policy=symlink_policy)
+    serialized = _serialize_json_object(path, data)
+    return atomic_write_text(
+        path,
+        serialized,
+        mode=mode,
+        symlink_policy=symlink_policy,
+        before_replace=before_replace,
+    )
 
 
 def remove_or_empty(target: Path, original: Path) -> str:

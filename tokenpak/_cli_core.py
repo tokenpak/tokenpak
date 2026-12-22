@@ -4043,6 +4043,28 @@ def _build_stub_parsers(sub: Subparsers) -> None:
         action="store_true",
         help="Confirm `--tier auto`, or the legacy `--tier fleet`, without a question",
     )
+    p_integrate.add_argument(
+        "--default",
+        choices=["on", "off", "status"],
+        default=None,
+        help="Manage global client default routing via registered HarnessAdapter plugins "
+        "(on | off | status; built-in legacy clients support status fallback until "
+        "per-client adapters register); cannot be combined with --apply, --revert, "
+        "--tier, or --all",
+    )
+    p_integrate.add_argument(
+        "--allow-shared-writes",
+        action="store_true",
+        default=False,
+        help="Explicitly consent to writing shared cross-client files "
+        "(such as ~/.agents/skills or ~/.gemini/GEMINI.md) with --default on",
+    )
+    p_integrate.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit machine-readable JSON output for --default status|on|off",
+    )
 
     def _integrate_dispatch(args: CommandArgs) -> object:
         from tokenpak.cli.commands.integrate import run_integrate
@@ -4052,8 +4074,13 @@ def _build_stub_parsers(sub: Subparsers) -> None:
 
             try:
                 # The integration default's spelling, on the port start selects.
-                # To restore the old settings of a client, no port is necessary.
-                strict = not getattr(args, "revert", False)
+                # Restoring settings or inspecting status needs no running proxy.
+                strict = not getattr(args, "revert", False) and getattr(
+                    args, "default", None
+                ) not in (
+                    "off",
+                    "status",
+                )
                 args.proxy_url = f"http://localhost:{selected_port(strict=strict)}"
             except SavedPortError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
