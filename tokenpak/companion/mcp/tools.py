@@ -356,6 +356,186 @@ def _load_local_reroute_handoff(target: str) -> Optional[str]:
     return None
 
 
+def _mcp_caller_source_tool() -> str:
+    """Resolve the MCP client's own tool/harness provenance from its launch env.
+
+    Only returns values matching the proxy's strict single-line identifier format
+    so unexpected env strings never cause ``journal_write`` HTTP 400 errors.
+    """
+    import re as _re
+
+    ident_re = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    for var in ("TOKENPAK_HARNESS", "TOKENPAK_CLIENT", "TOKENPAK_TOOL"):
+        raw = _os.environ.get(var) or ""
+        if raw and ident_re.fullmatch(raw):
+            return raw
+    return ""
+
+
+def _verified_mailbox_list() -> list[dict[str, Any]]:
+    """List verified, non-expired, non-revoked v2 handoffs for the bound receiver (read-only)."""
+    from tokenpak import _paths
+    from tokenpak.context.bridge import HandoffMailbox, resolve_receiver_binding
+
+    try:
+        binding = resolve_receiver_binding()
+        if binding is None:
+            return []
+        # Read-only listing: pass bridge=None so listing NEVER creates ctx_store.db.
+        mailbox = HandoffMailbox(binding.mailbox_dir, None)
+        return mailbox.list_for_receiver(binding, extra_pak_dirs=(_paths.under("paks"),))
+    except Exception:
+        return []
+
+
+def _try_claim_verified_handoff(state: CompanionState, target: str) -> Optional[tuple[bool, str]]:
+    """Attempt exact-ID verified claim-on-load when a receiver handoff binding is active.
+
+    Returns ``None`` when no receiver handoff binding is configured or *target*
+    is not a signed v2 handoff (or reserved alias/prefix when verified handoffs
+    exist for this receiver), preserving full backward compatibility with v1
+    capsules and aliases when no verified v2 handoffs are present.
+    Returns ``(True, json_payload)`` on verified claim, or ``(False, error_json)``
+    on fail-closed verification error.
+    """
+    from tokenpak import _paths
+    from tokenpak.context.bridge import (
+        _EXACT_MANIFEST_ID_RE,
+        _RESERVED_AMBIGUOUS_IDS,
+        ContextBridge,
+        HandoffMailbox,
+        resolve_receiver_binding,
+    )
+    from tokenpak.context.store import ContextStore
+    from tokenpak.protocol.handoff_v2 import HandoffVerificationError
+    from tokenpak.status.binding import valid_session
+
+    binding = resolve_receiver_binding()
+    if binding is None:
+        return None
+
+    clean_target = (target or "").strip()
+    extra_dirs = (_paths.under("paks"),)
+    ro_mailbox = HandoffMailbox(binding.mailbox_dir, None)
+    verified_for_receiver = ro_mailbox.list_for_receiver(binding, extra_pak_dirs=extra_dirs)
+    verified_ids = [str(item["manifest_id"]) for item in verified_for_receiver]
+
+    # Refuse reserved aliases ("latest", "active", "current") ONLY when verified
+    # v2 handoffs exist for THIS receiver, preserving legacy v1 capsule aliases
+    # when no verified v2 handoffs are present.
+    if clean_target.lower() in _RESERVED_AMBIGUOUS_IDS:
+        if not verified_ids:
+            return None
+        return (
+            False,
+            json.dumps(
+                {
+                    "error": "handoff_verification_failed",
+                    "code": "exact_id_required",
+                    "detail": (
+                        f"Ambiguous alias {clean_target!r} is refused while verified "
+                        "handoffs exist for this receiver; pass the exact manifest_id."
+                    ),
+                }
+            ),
+        )
+
+    # Non-v2 session IDs (e.g. "sess@host", "my session") cannot match a signed v2
+    # manifest ID; fall through to v1 capsule lookup cleanly.
+    if not _EXACT_MANIFEST_ID_RE.fullmatch(clean_target):
+        return None
+
+    try:
+        found = ro_mailbox.discover_exact_id(clean_target, extra_pak_dirs=extra_dirs)
+    except HandoffVerificationError as exc:
+        return (
+            False,
+            json.dumps(
+                {
+                    "error": "handoff_verification_failed",
+                    "code": exc.code,
+                    "detail": exc.detail,
+                }
+            ),
+        )
+
+    if found is None:
+        # Check prefix/substring refusal ONLY against THIS receiver's own verified
+        # handoff manifest IDs (never leaking other recipients' mailbox entries or
+        # blocking unrelated legacy v1 capsule IDs).
+        if clean_target and any(
+            vid != clean_target and (clean_target in vid or vid.startswith(clean_target))
+            for vid in verified_ids
+        ):
+            return (
+                False,
+                json.dumps(
+                    {
+                        "error": "handoff_verification_failed",
+                        "code": "exact_id_required",
+                        "detail": (
+                            f"Partial or substring handoff ID {clean_target!r} is "
+                            "forbidden; pass the exact manifest_id."
+                        ),
+                    }
+                ),
+            )
+        return None
+
+    if not valid_session(state.session_id):
+        return (
+            False,
+            json.dumps(
+                {
+                    "error": "session_unavailable",
+                    "detail": "a bound receiver session identity is required to claim a handoff",
+                }
+            ),
+        )
+
+    store = ContextStore(binding.ctx_store_path)
+    mailbox = HandoffMailbox(binding.mailbox_dir, ContextBridge(store))
+    try:
+        claimed = mailbox.claim_exact_id(
+            clean_target,
+            binding=binding,
+            claim_session_id=state.session_id,
+            extra_pak_dirs=extra_dirs,
+        )
+    except HandoffVerificationError as exc:
+        return (
+            False,
+            json.dumps(
+                {
+                    "error": "handoff_verification_failed",
+                    "code": exc.code,
+                    "detail": exc.detail,
+                }
+            ),
+        )
+
+    return (
+        True,
+        json.dumps(
+            {
+                "verified": True,
+                "profile": claimed.manifest.profile,
+                "manifest_id": claimed.manifest.manifest_id,
+                "issuer": claimed.manifest.issuer,
+                "recipient": claimed.manifest.recipient,
+                "scope_project": claimed.manifest.scope_project,
+                "workspace": claimed.manifest.workspace,
+                "source_session": claimed.manifest.source_session,
+                "revision": claimed.manifest.revision,
+                "claim_session_id": claimed.claim_session_id,
+                "continuation_pak": dict(claimed.manifest.continuation_pak),
+                "claimed_artifacts": list(claimed.artifact_uris),
+            },
+            indent=2,
+        ),
+    )
+
+
 def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
     """Load / list memory capsules and TIP Session Reroute Handoff Paks."""
     session_id = str(args.get("session_id", "")).strip()
@@ -369,16 +549,30 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
     # no saved reroute handoff Paks are present.
     if raw_session_ids is None and not include_journal:
         if not session_id:
+            verified = _verified_mailbox_list()
             status, body = _proxy_get("/tpk/v1/capsules", {"limit": 10})
             if status == 0:
+                if verified:
+                    return json.dumps({"verified_handoffs": verified}, indent=2)
                 return json.dumps(_proxy_transport_error(body))
             if status >= 400:
+                if verified:
+                    return json.dumps({"verified_handoffs": verified}, indent=2)
                 return json.dumps(body)
             handoffs = _list_local_reroute_handoffs(limit=10)
-            if handoffs and isinstance(body, dict):
+            if (handoffs or verified) and isinstance(body, dict):
                 body = dict(body)
-                body["handoff_paks"] = handoffs
+                if handoffs:
+                    body["handoff_paks"] = handoffs
+                if verified:
+                    body["verified_handoffs"] = verified
             return json.dumps(body, indent=2)
+
+        # Signed v2 exact-ID verify + claim-on-load runs BEFORE proxy/seed_prompt
+        # fallback so trusted handoffs never silently downgrade to unverified text.
+        claimed_res = _try_claim_verified_handoff(state, session_id)
+        if claimed_res is not None:
+            return claimed_res[1]
 
         # Carry the CALLER's session_id so the proxy can attribute the
         # load_capsule savings event to the right session journal.
@@ -452,6 +646,10 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
 
     caller_params = {"caller_session_id": state.session_id} if state.session_id else {}
     for target in requested_ids:
+        claimed_res = _try_claim_verified_handoff(state, target)
+        if claimed_res is not None:
+            add("Pak", target, claimed_res[1], "load_pak")
+            continue
         status, body = _proxy_get(
             f"/tpk/v1/capsules/{_url_parse.quote(target, safe='')}",
             caller_params,
@@ -548,6 +746,9 @@ def _handle_journal_write(state: CompanionState, args: dict[str, Any]) -> str:
         return json.dumps({"error": "No active session"})
 
     body: dict[str, Any] = {"content": content, "entry_type": entry_type}
+    caller_tool = _mcp_caller_source_tool()
+    if caller_tool:
+        body["source_tool"] = caller_tool
     if raw_references:
         body["metadata"] = {
             "references": [reference.strip() for reference in raw_references],
@@ -895,7 +1096,9 @@ def _handle_resolve_ctx(state: CompanionState, args: dict[str, Any]) -> str:
     the operator (``TOKENPAK_CTX_STORE`` or ``<TokenPak home>/ctx_store.db``)
     and the recipient is the bound session. A call that passes ``store_path``
     or ``recipient`` is refused before any store is opened, and a call without
-    a valid bound session fails closed.
+    a valid bound session fails closed. Post-claim artifact revocation is
+    enforced via ``ContextStore`` (``ContextBridge.revoke_handoff()``), while
+    receiver trust-file revocation blocks future discovery and claims.
 
     With ``offset`` or ``length``, the answer is a part of the object, and
     ``next_offset`` says where the next part starts.

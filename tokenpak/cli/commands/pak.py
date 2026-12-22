@@ -737,6 +737,95 @@ def cmd_pak_import(args: Any) -> int:
         )
         return 1
 
+    # Signed tokenpak.local.handoff.v2 envelopes MUST pass cryptographic Ed25519
+    # signature and receiver trust verification BEFORE installation, refuse
+    # symlinks/junctions before resolve(), and install under a 1:1 SHA-256
+    # collision-free filename so exact-ID discovery works without collisions.
+    if payload.get("profile") == "tokenpak.local.handoff.v2":
+        import os
+
+        from tokenpak.context.bridge import (
+            _is_link_or_junction,
+            _manifest_filename,
+            _safe_exact_manifest_id,
+        )
+        from tokenpak.core._verified_json import parse_json as _strict_parse
+        from tokenpak.core.atomic_config_io import SymlinkPolicy, atomic_write_text
+        from tokenpak.protocol.handoff_v2 import (
+            HandoffManifestV2,
+            SignedHandoffEnvelopeV2,
+            verify_handoff_v2,
+        )
+        from tokenpak.protocol.signer import ReceiverTrustStore
+
+        trust_env = (os.environ.get("TOKENPAK_HANDOFF_TRUST_FILE") or "").strip()
+        trust_path = (
+            Path(trust_env) if trust_env else _paths.under("companion", "handoffs", "trust.json")
+        )
+        if not trust_path.is_file() or _is_link_or_junction(trust_path):
+            print(
+                f"✗ tokenpak pak import — receiver trust store required to verify signed v2 "
+                f"handoff ({trust_path} not found; set TOKENPAK_HANDOFF_TRUST_FILE)",
+                file=sys.stderr,
+            )
+            return 1
+
+        try:
+            trust = ReceiverTrustStore.load(trust_path)
+            env = SignedHandoffEnvelopeV2.from_dict(payload)
+            raw_manifest = HandoffManifestV2.from_dict(_strict_parse(env.wire))
+            exact_id = _safe_exact_manifest_id(raw_manifest.manifest_id)
+            manifest = verify_handoff_v2(
+                env,
+                trust=trust,
+                expected_project=raw_manifest.scope_project,
+                expected_workspace=raw_manifest.workspace,
+                expected_recipient=raw_manifest.recipient,
+            )
+        except Exception as exc:
+            print(
+                f"✗ tokenpak pak import — signed v2 handoff verification failed: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+
+        store_dir = _paths.write_under("paks")
+        if _is_link_or_junction(store_dir):
+            print(
+                f"✗ tokenpak pak import — refusing symlinked/junctioned paks directory: {store_dir}",
+                file=sys.stderr,
+            )
+            return 1
+        store_dir.mkdir(parents=True, exist_ok=True)
+        raw_target = store_dir / _manifest_filename(exact_id)
+        if _is_link_or_junction(raw_target):
+            print(
+                f"✗ tokenpak pak import — refusing symlinked destination: {raw_target}",
+                file=sys.stderr,
+            )
+            return 1
+        if not raw_target.resolve().is_relative_to(store_dir.resolve()):
+            print(
+                f"✗ tokenpak pak import — invalid manifest_id {exact_id!r}",
+                file=sys.stderr,
+            )
+            return 1
+        if raw_target.exists() and not getattr(args, "force", False):
+            print(
+                f"✗ tokenpak pak import — already installed: {raw_target} (use --force to overwrite)",
+                file=sys.stderr,
+            )
+            return 1
+        atomic_write_text(
+            raw_target,
+            json.dumps(env.to_dict(), sort_keys=True, indent=2) + "\n",
+            symlink_policy=SymlinkPolicy.REFUSE,
+            mode=0o600,
+        )
+        print(f"✅ Imported verified signed v2 handoff {manifest.manifest_id} → {raw_target}")
+        print(f"   signature & wire sha256 verified: {env.manifest_sha256[:24]}…")
+        return 0
+
     declared = payload.get("checksum", "")
     if declared and not isinstance(declared, str):
         print(
