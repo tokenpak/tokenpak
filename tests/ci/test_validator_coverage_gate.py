@@ -3,9 +3,10 @@
 
 The cases in ``test_protocol_validation.py`` were once skipped as a whole by a
 module-level ``importorskip``, and the run still looked green. This gate runs
-``tests/protocol`` the way CI selects tests and requires each case below to be
-reported as passed. A skip, a deselection, a rename, an ignored file or a
-failure hidden by xfail leaves a case without a pass.
+``tests/protocol`` the way CI selects tests and requires a passed call phase for
+each case below. A skip, a deselection, a rename, an ignored file, a body that
+never runs or a failure hidden by xfail leaves a case without one. The gate
+lives outside ``tests/protocol`` so that nothing there can switch it off.
 """
 
 from __future__ import annotations
@@ -14,7 +15,6 @@ import os
 import shutil
 import subprocess
 import sys
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -22,6 +22,22 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CASES_FILE = "tests/protocol/test_protocol_validation.py"
 CI_MARKERS = "not integration and not chaos and not slow and not needs_fast_host"
+NESTED_TIMEOUT = 60
+# Longer than the nested run, so that its own limit is the one that reports.
+pytestmark = pytest.mark.timeout(NESTED_TIMEOUT + 30)
+
+# Runs pytest and records each test whose body ran and passed.
+RECORD_PASSED_CALLS = """
+import sys, pytest
+
+class Record:
+    def pytest_runtest_logreport(self, report):
+        if report.when == "call" and report.passed:
+            with open(sys.argv[1], "a", encoding="utf-8") as out:
+                out.write(report.nodeid + "\\n")
+
+sys.exit(pytest.main(sys.argv[2:], plugins=[Record()]))
+"""
 
 # The 55 protocol validator cases that must pass on every run.
 REQUIRED_CASES: tuple[str, ...] = (
@@ -92,49 +108,47 @@ assert len(REQUIRED_CASES) == 55
 assert len(set(REQUIRED_CASES)) == 55
 
 
-def assert_required_cases_pass(root: Path, report: Path, addopts: str | None = None) -> None:
+def assert_required_cases_pass(root: Path, work: Path, addopts: str | None = None) -> None:
     """Run ``root``'s protocol tests and require a pass for every case above."""
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(REPO_ROOT), env.get("PYTHONPATH")]))
     if addopts is not None:
         env["PYTEST_ADDOPTS"] = addopts
+    work.mkdir(parents=True, exist_ok=True)
+    record = work / "passed.txt"
     # The directory, not the file: naming the file would bypass ``collect_ignore``.
     proc = subprocess.run(
         [
             sys.executable,
-            "-m",
-            "pytest",
+            "-c",
+            RECORD_PASSED_CALLS,
+            str(record),
             "tests/protocol",
-            f"--ignore=tests/protocol/{Path(__file__).name}",
             "-q",
             "--runxfail",  # an xfail marker must not hide a failing case
+            # Its own folder: a basetemp inherited from the outer run would be cleared.
+            f"--basetemp={work / 'basetemp'}",
             "-m",
             CI_MARKERS,
-            f"--junitxml={report}",
         ],
         cwd=root,
         env=env,
         capture_output=True,
         text=True,
         check=False,
-        timeout=120,
+        timeout=NESTED_TIMEOUT,
     )
-    assert report.is_file(), f"no test report was written:\n{proc.stdout}\n{proc.stderr}"
-    passed = set()
-    for case in ET.parse(report).iter("testcase"):
-        if any(child.tag in {"skipped", "failure", "error"} for child in case):
-            continue
-        classname = case.get("classname", "")
-        if classname.startswith("tests.protocol.test_protocol_validation."):
-            passed.add(f"{classname.rsplit('.', 1)[1]}::{case.get('name')}")
-    missing = [case for case in REQUIRED_CASES if case not in passed]
-    assert not missing, f"{len(missing)} required case(s) did not pass: {missing[:5]}"
+    passed = set(record.read_text(encoding="utf-8").splitlines()) if record.is_file() else set()
+    missing = [case for case in REQUIRED_CASES if f"{CASES_FILE}::{case}" not in passed]
+    assert not missing, (
+        f"{len(missing)} required case(s) did not pass: {missing[:5]}\n{proc.stdout[-3000:]}"
+    )
     assert proc.returncode == 0, f"protocol tests failed:\n{proc.stdout[-3000:]}"
 
 
 def test_every_required_validator_case_passes(tmp_path: Path) -> None:
     assert len(set(REQUIRED_CASES)) == 55
-    assert_required_cases_pass(REPO_ROOT, tmp_path / "report.xml")
+    assert_required_cases_pass(REPO_ROOT, tmp_path / "run")
 
 
 def test_public_validator_names_are_the_core_objects() -> None:
@@ -190,7 +204,8 @@ DEFEATS = {
     ),
     "renamed-case": lambda r: _edit(r, _FIRST_CASE, "    def unused_minimal_pack("),
     "conftest-collect-ignore": lambda r: (r / "tests/protocol/conftest.py").write_text(
-        'collect_ignore = ["test_protocol_validation.py"]\n', encoding="utf-8"
+        'collect_ignore = ["test_protocol_validation.py", "test_validator_coverage_gate.py"]\n',
+        encoding="utf-8",
     ),
     "missing-example": lambda r: (r / "examples/full.tokenpak.json").unlink(),
     "missing-schema": lambda r: (r / "schemas/tokenpak-v1.0.json").unlink(),
@@ -199,7 +214,7 @@ DEFEATS = {
 
 def test_gate_passes_on_an_unchanged_copy(tmp_path: Path) -> None:
     root = _copy_protocol_tests(tmp_path / "repo")
-    assert_required_cases_pass(root, tmp_path / "report.xml")
+    assert_required_cases_pass(root, tmp_path / "run")
 
 
 @pytest.mark.parametrize("defeat", DEFEATS)
@@ -207,12 +222,22 @@ def test_gate_fails_when_coverage_is_lost(tmp_path: Path, defeat: str) -> None:
     root = _copy_protocol_tests(tmp_path / "repo")
     DEFEATS[defeat](root)
     with pytest.raises(AssertionError, match="did not pass"):
-        assert_required_cases_pass(root, tmp_path / "report.xml")
+        assert_required_cases_pass(root, tmp_path / "run")
 
 
-def test_gate_fails_when_addopts_deselects_a_case(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "addopts", ["-k 'not test_minimal_pack_is_valid'", "--setup-only", "--setup-plan"]
+)
+def test_gate_fails_when_addopts_stops_a_case(tmp_path: Path, addopts: str) -> None:
     root = _copy_protocol_tests(tmp_path / "repo")
     with pytest.raises(AssertionError, match="did not pass"):
-        assert_required_cases_pass(
-            root, tmp_path / "report.xml", addopts="-k 'not test_minimal_pack_is_valid'"
-        )
+        assert_required_cases_pass(root, tmp_path / "run", addopts=addopts)
+
+
+def test_gate_leaves_an_inherited_basetemp_alone(tmp_path: Path) -> None:
+    root = _copy_protocol_tests(tmp_path / "repo")
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    (outer / "kept").touch()
+    assert_required_cases_pass(root, outer / "run", addopts=f"--basetemp={outer.as_posix()}")
+    assert (outer / "kept").is_file()
