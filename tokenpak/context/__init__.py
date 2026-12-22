@@ -3,7 +3,17 @@
 
 from __future__ import annotations
 
-from .bridge import ArtifactPayload, ClaimedHandoff, ContextBridge
+from .bridge import (
+    ArtifactPayload,
+    ClaimedHandoff,
+    ContextBridge,
+    HandoffMailbox,
+    ReceiverBinding,
+    canonical_workspace_path,
+    resolve_receiver_binding,
+    workspace_digest,
+    workspace_mailbox_id,
+)
 from .codec import (
     DEFAULT_CODEBOOK_PATH,
     DEFAULT_DECISION_SCHEMA_PATH,
@@ -41,6 +51,12 @@ __all__ = [
     "Codebook",
     "ContextBridge",
     "ContextStore",
+    "HandoffMailbox",
+    "ReceiverBinding",
+    "canonical_workspace_path",
+    "resolve_receiver_binding",
+    "workspace_digest",
+    "workspace_mailbox_id",
     "DEFAULT_CODEBOOK_PATH",
     "DEFAULT_DECISION_SCHEMA_PATH",
     "DEFAULT_STATE_SCHEMA_PATH",

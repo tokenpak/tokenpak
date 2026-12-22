@@ -738,7 +738,64 @@ def _require_journal_metadata(metadata: Any) -> str | None:
     return None
 
 
-def _record_handoff(session_id: str, content: str) -> dict[str, Any]:
+_SOURCE_TOOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _validate_source_tool_token(value: object) -> Optional[str]:
+    """Validate *value* as a strict single-line tool identifier (no whitespace/control/surrogates)."""
+    if not isinstance(value, str) or not value:
+        return None
+    if value != value.strip():
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if not _SOURCE_TOOL_RE.fullmatch(value):
+        return None
+    return value
+
+
+def _resolve_caller_source_tool(
+    handler: Any = None,
+    body: Optional[dict[str, Any]] = None,
+    explicit: Optional[str] = None,
+) -> str:
+    """Resolve the caller's tool/harness provenance rather than the proxy daemon's env.
+
+    Note: Caller-supplied labels are sanitized to strict single-line identifiers
+    and represent caller-reported attribution rather than cryptographic auth.
+    """
+    candidates: list[object] = [explicit]
+    if isinstance(body, dict):
+        candidates.append(body.get("source_tool"))
+        meta = body.get("metadata")
+        if isinstance(meta, dict):
+            candidates.append(meta.get("source_tool"))
+    if handler is not None and getattr(handler, "headers", None) is not None:
+        hdrs = handler.headers
+        for hdr_name in ("X-TokenPak-Client", "X-TokenPak-Tool"):
+            val = hdrs.get(hdr_name)
+            if val:
+                candidates.append(val)
+    for candidate in candidates:
+        valid = _validate_source_tool_token(candidate)
+        if valid is not None:
+            return valid
+    env_tool = os.environ.get("TOKENPAK_TOOL", "")
+    _require_utf8(env_tool, "source_tool")
+    valid_env = _validate_source_tool_token(env_tool)
+    if valid_env is not None:
+        return valid_env
+    return "unknown"
+
+
+def _record_handoff(
+    session_id: str,
+    content: str,
+    *,
+    source_tool: Optional[str] = None,
+) -> dict[str, Any]:
     """Write the authoritative shared handoff record and a readable
     current-session capsule. Returns the handoff record dict.
 
@@ -754,8 +811,12 @@ def _record_handoff(session_id: str, content: str) -> dict[str, Any]:
     if not validate_path_segment(session_id):
         raise ValueError("session_id must be one safe path segment")
     _require_utf8(content, "content")
-    source_tool = os.environ.get("TOKENPAK_TOOL", "") or "unknown"
-    _require_utf8(source_tool, "source_tool")
+    raw_source = source_tool if source_tool is not None else os.environ.get("TOKENPAK_TOOL", "")
+    if isinstance(raw_source, str):
+        _require_utf8(raw_source, "source_tool")
+    resolved_source_tool = _resolve_caller_source_tool(explicit=source_tool)
+    _require_utf8(resolved_source_tool, "source_tool")
+    source_tool = resolved_source_tool
     cdir = _companion_dir()
     capdir = cdir / "capsules"
     capsule_path = capdir / f"{session_id}.md"
@@ -920,6 +981,24 @@ def _handle_journal_post(handler: Any, session_id: str, body: dict[str, Any]) ->
     if not isinstance(metadata, dict):
         _send_error(handler, 400, "invalid_metadata", "metadata must be an object")
         return
+    if "source_tool" in body and body["source_tool"] is not None:
+        if _validate_source_tool_token(body["source_tool"]) is None:
+            _send_error(
+                handler,
+                400,
+                "invalid_source_tool",
+                "source_tool must be a single-line identifier matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+            )
+            return
+    if "source_tool" in metadata and metadata["source_tool"] is not None:
+        if _validate_source_tool_token(metadata["source_tool"]) is None:
+            _send_error(
+                handler,
+                400,
+                "invalid_source_tool",
+                "metadata.source_tool must be a single-line identifier matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+            )
+            return
     reason = _require_journal_metadata(metadata)
     if reason is not None:
         detail = (
@@ -962,7 +1041,8 @@ def _handle_journal_post(handler: Any, session_id: str, body: dict[str, Any]) ->
     handoff = None
     if _is_handoff(entry_type, content):
         try:
-            handoff = _record_handoff(session_id, content)
+            caller_tool = _resolve_caller_source_tool(handler=handler, body=body)
+            handoff = _record_handoff(session_id, content, source_tool=caller_tool)
         except Exception:
             handoff = None  # mirroring is best-effort; the entry already landed
     out: dict[str, Any] = {
