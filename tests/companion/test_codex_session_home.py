@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -961,10 +961,6 @@ _PS_ROW = "S+ Sat Jul 11 18:00:00 2026\n"
         pytest.param((1, ""), OverflowError(), sh._PROCESS_UNKNOWN, id="too-large"),
         pytest.param((1, _PS_ROW), ProcessLookupError(), sh._PROCESS_UNKNOWN, id="ps-failed"),
         pytest.param((0, "S+\n"), ProcessLookupError(), sh._PROCESS_UNKNOWN, id="unreadable"),
-        pytest.param((0, "S+ Sat\n"), ProcessLookupError(), sh._PROCESS_UNKNOWN, id="cut-early"),
-        pytest.param(
-            (0, _PS_ROW.replace(" 2026", "")), ProcessLookupError(), sh._PROCESS_UNKNOWN, id="cut"
-        ),
         pytest.param(
             subprocess.TimeoutExpired("ps", 2),
             ProcessLookupError(),
@@ -1088,156 +1084,63 @@ def test_windows_an_ended_process_with_code_259_is_gone() -> None:
     assert sh._process_identity_evidence(program.pid) == (sh._PROCESS_DEAD, None)
 
 
-def _hide_proc(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Let Linux answer like macOS, which has only ``ps``."""
-    monkeypatch.setattr(sys, "platform", "darwin")
-    read_text, exists = Path.read_text, Path.exists
-
-    def in_proc(path: Path) -> bool:
-        return path.parts[1:2] == ("proc",)
-
-    monkeypatch.setattr(
-        Path,
-        "read_text",
-        lambda p, *a, **k: (_no_proc_file if in_proc(p) else read_text)(p, *a, **k),
-    )
-    monkeypatch.setattr(Path, "exists", lambda p, *a, **k: not in_proc(p) and exists(p, *a, **k))
-    with pytest.raises(FileNotFoundError):
-        Path("/proc/self/stat").read_text()
-
-
-@pytest.fixture(params=["this-platform", "without-proc"])
-def portable(request, monkeypatch: pytest.MonkeyPatch) -> bool:
-    """Whether the platform of the test has no /proc."""
-    if request.param == "without-proc":
-        if os.name == "nt":
-            pytest.skip("Windows never has /proc")
-        _hide_proc(monkeypatch)
-    return not sys.platform.startswith("linux")
-
-
-@pytest.fixture
-def program():
-    running = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
-    yield running
-    running.kill()
-    running.communicate()
-
-
-@pytest.fixture
-def shared(homes: tuple[Path, Path], tmp_path: Path) -> sh.SessionPaths:
-    source, _ = homes
-    return sh.select_paths(
-        "shared", workspace_dir=tmp_path, source_home=source, selected_home=source
-    )
-
-
-def _record_of(paths: sh.SessionPaths, pid: int) -> sh.PidSentinel:
-    """What a launcher with this number leaves when it is killed."""
-    lease = sh.SessionLease.acquire(paths, pid=pid, session_id="earlier")
-    if lease.home_fd is not None:
-        os.close(lease.home_fd)
-    return lease.sentinel
-
-
-def _end(program: subprocess.Popen) -> None:
-    program.kill()
-    program.wait()
-
-
-def _start_again(paths: sh.SessionPaths) -> str:
-    """What the next `tokenpak codex` does with the record that it finds."""
-    before = paths.pid_sentinel.read_bytes()
-    try:
-        lease = sh.SessionLease.acquire(paths, session_id="next")
-    except sh.HomeInUseError as error:
-        assert "refusing unsafe replacement" in str(error)
-        assert paths.pid_sentinel.read_bytes() == before
-        return "refused"
-    try:
-        if not lease.owns_sentinel:
-            assert paths.pid_sentinel.read_bytes() == before
-            return "joined"
-        assert sh.read_pid_sentinel(paths.pid_sentinel) == lease.sentinel
-        return "replaced"
-    finally:
-        lease.release()
-
-
-@pytest.mark.parametrize(
-    "owner, expected",
-    [("live", "joined"), ("dead", "replaced"), ("reused", "replaced"), ("unknown", "refused")],
-)
+@pytest.mark.parametrize("portable", [False, True], ids=["this-platform", "without-proc"])
+@pytest.mark.parametrize("owner", ["live", "dead", "reused", "unknown"])
 def test_shared_start_replaces_only_the_record_of_a_process_that_is_gone(
-    shared, program, portable, monkeypatch: pytest.MonkeyPatch, owner: str, expected: str
+    homes: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    owner: str,
+    portable: bool,
 ) -> None:
     """The record stays after a crash. `tokenpak codex` then refused each start on macOS."""
-    record = _record_of(shared, program.pid)
-    if owner == "dead":
-        _end(program)
-    if owner == "reused":
-        _write_private_sentinel(shared.pid_sentinel, replace(record, started="earlier"))
-    if owner == "unknown":
-        monkeypatch.setattr(
-            sh, "_process_identity_evidence", lambda *_a, **_k: (sh._PROCESS_UNKNOWN, None)
-        )
-    assert _start_again(shared) == expected
-
-
-@pytest.mark.parametrize("alive", [True, False])
-def test_the_absence_of_a_process_of_another_computer_proves_nothing(
-    shared, program, portable, alive: bool
-) -> None:
-    """Two computers, or two containers, can share one Codex home."""
-    record = _record_of(shared, program.pid)
-    _write_private_sentinel(shared.pid_sentinel, replace(record, origin="linux other pid:[1]"))
-    if not alive:
-        _end(program)
-    # Its own number and start time identify it, also after the computer got a new name.
-    assert _start_again(shared) == ("joined" if alive else "refused")
-    _write_private_sentinel(
-        shared.pid_sentinel, replace(record, origin="linux other pid:[1]", started="earlier")
+    if portable:
+        if os.name == "nt":
+            pytest.skip("Windows never has /proc")
+        monkeypatch.setattr(sys, "platform", "darwin")
+    source, _ = homes
+    paths = sh.select_paths(
+        "shared", workspace_dir=tmp_path, source_home=source, selected_home=source
     )
-    assert _start_again(shared) == "refused"
-
-
-@pytest.mark.parametrize("owner", ["live", "dead", "reused"])
-def test_a_record_of_an_older_version_is_judged_as_before(
-    shared, program, portable: bool, owner: str
-) -> None:
-    """It does not name its computer. Only Linux took the absence of the process as proof."""
-    record = _record_of(shared, program.pid)
-    ticks = record.start_time_ticks + (owner == "reused")
-    old = replace(record, start_time_ticks=ticks, origin=None, started="")
-    _write_private_sentinel(shared.pid_sentinel, old)
-    if owner == "dead":
-        _end(program)
-    dead = "refused" if portable else "replaced"
-    assert _start_again(shared) == {"live": "joined", "dead": dead, "reused": "replaced"}[owner]
-
-
-@pytest.mark.skipif(os.name == "nt", reason="Windows does not use ps")
-def test_a_live_process_stays_the_same_in_another_time_zone(
-    shared, program, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """``ps`` prints local time, so a journey made a running session look like a reused number."""
-    _hide_proc(monkeypatch)
-    monkeypatch.setenv("TZ", "UTC")
-    _record_of(shared, program.pid)
-    monkeypatch.setenv("TZ", "Asia/Tokyo")
-    assert _start_again(shared) == "joined"
-
-
-def test_version_1_37_reads_a_new_record_and_the_reverse(shared, program) -> None:
-    """It knows six fields, takes each by its name and ignores the others."""
-    record = _record_of(shared, program.pid)
-    data = json.loads(shared.pid_sentinel.read_bytes())
-    known = ("schema", "pid", "start_time_ticks", "session_id", "mode", "home")
-    old = {key: data[key] for key in known}
-    assert old["schema"] == "tokenpak.codex.pid.v1"
-    identity = sh._proc_identity(program.pid)
-    assert identity is not None and old["start_time_ticks"] == identity[1]
-    assert sh._sentinel_from_data(old) == replace(record, origin=None, started="")
+    program = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    try:
+        identity = sh._proc_identity(program.pid)
+        assert identity is not None
+        record = sh.PidSentinel(
+            schema="tokenpak.codex.pid.v1",
+            pid=program.pid,
+            start_time_ticks=identity[1] + (owner == "reused"),
+            session_id="earlier",
+            mode="shared",
+            home=str(paths.home.resolve()),
+        )
+        _write_private_sentinel(paths.pid_sentinel, record)
+        before = paths.pid_sentinel.read_bytes()
+        if owner == "dead":
+            program.kill()
+            program.wait()
+        if owner == "unknown":
+            monkeypatch.setattr(
+                sh, "_process_identity_evidence", lambda *_a, **_k: (sh._PROCESS_UNKNOWN, None)
+            )
+            with pytest.raises(sh.HomeInUseError, match="refusing unsafe replacement"):
+                sh.SessionLease.acquire(paths, session_id="next")
+            assert paths.pid_sentinel.read_bytes() == before
+            return
+        lease = sh.SessionLease.acquire(paths, session_id="next")
+        try:
+            if owner == "live":
+                assert not lease.owns_sentinel
+                assert paths.pid_sentinel.read_bytes() == before
+            else:
+                assert lease.owns_sentinel
+                assert sh.read_pid_sentinel(paths.pid_sentinel) == lease.sentinel
+        finally:
+            lease.release()
+        assert paths.pid_sentinel.exists() == (owner == "live")
+    finally:
+        program.kill()
+        program.communicate()
 
 
 def test_proc_stat_read_failure_is_unknown_without_portable_fallback(

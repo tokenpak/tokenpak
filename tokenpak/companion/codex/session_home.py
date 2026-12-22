@@ -44,8 +44,6 @@ from pathlib import Path
 from types import TracebackType
 from typing import Callable, Iterator, cast
 
-from tokenpak.core.runtime import _launch_lease
-
 try:
     import tomllib
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 backport
@@ -73,8 +71,6 @@ SAFE_CONFIG_FILES = ("config.toml",)
 SAFE_CREDENTIAL_LINKS = ("auth.json",)
 _ISOLATION_BREAKING_CONFIG_KEYS = ("sqlite_home", "log_dir")
 
-#: One row of ``ps -o stat=,lstart=``: "S+ Sat Jul 11 18:00:00 2026".
-_PS_ROW_RE = re.compile(r"[A-Za-z]\S*\s+\S+\s+\S+\s+\S+\s+\d\d:\d\d:\d\d\s+\d{4}")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _THREAD_LEASE_LOCK = threading.RLock()
 _GUARD_LOCK_TIMEOUT_S = 5.0
@@ -87,7 +83,6 @@ _PROCESS_LIVE = "live"
 _PROCESS_DEAD = "dead-or-reused"
 _PROCESS_UNKNOWN = "unknown"
 _PROCESS_OBSERVED = "observed"
-_ENDED_STATES = frozenset("ZXx")
 
 RETENTION_MAX_HOMES = 5
 RETENTION_MAX_AGE_S = 7 * 24 * 60 * 60
@@ -234,10 +229,7 @@ class ProvisionedHome:
 
 @dataclass(frozen=True)
 class PidSentinel:
-    """Validated lifecycle lease stored in ``codex.pid``.
-
-    Versions up to 1.37.0 write and read only the fields without a default.
-    """
+    """Validated lifecycle lease stored in ``codex.pid``."""
 
     schema: str
     pid: int
@@ -245,10 +237,6 @@ class PidSentinel:
     session_id: str
     mode: str
     home: str
-    #: The computer and container of the process numbers. ``None``: an older version.
-    origin: str | None = None
-    #: The start of ``pid`` as a text that does not depend on the time zone.
-    started: str = ""
 
 
 @dataclass(frozen=True)
@@ -813,11 +801,32 @@ def _portable_process_evidence(pid: int) -> tuple[str, tuple[str, int] | None]:
     ended, is proof. A refused, failed or late inspection is not.
     """
     if os.name == "posix":
-        evidence, state, start = _ps_evidence(pid)
-        if evidence != _PROCESS_OBSERVED:
-            return evidence, None
-        fingerprint = int.from_bytes(hashlib.sha256(start.encode("utf-8")).digest()[:8], "big")
-        return _PROCESS_OBSERVED, (state, fingerprint or 1)
+        try:
+            result = subprocess.run(
+                ["ps", "-o", "stat=,lstart=", "-p", str(pid)],
+                capture_output=True,
+                env={**os.environ, "LC_ALL": "C"},
+                text=True,
+                timeout=2,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return _PROCESS_UNKNOWN, None
+        row = result.stdout.strip()
+        if not row:
+            # ``ps`` also prints nothing when it fails, so ask the kernel.
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return _PROCESS_DEAD, None
+            except (OSError, OverflowError):
+                pass  # PermissionError: the process exists.
+            return _PROCESS_UNKNOWN, None
+        fields = row.split(maxsplit=1)
+        if result.returncode != 0 or len(fields) != 2:
+            return _PROCESS_UNKNOWN, None
+        fingerprint = int.from_bytes(hashlib.sha256(fields[1].encode("utf-8")).digest()[:8], "big")
+        return _PROCESS_OBSERVED, (fields[0][0], fingerprint or 1)
 
     if os.name == "nt":  # pragma: no cover - exercised on Windows CI
         import ctypes
@@ -877,52 +886,6 @@ def _portable_process_evidence(pid: int) -> tuple[str, tuple[str, int] | None]:
     return _PROCESS_UNKNOWN, None
 
 
-def _ps_evidence(pid: int, **zone: str) -> tuple[str, str, str]:
-    """What ``ps`` proves about *pid*, with its state and the text of its start."""
-    try:
-        result = subprocess.run(
-            ["ps", "-o", "stat=,lstart=", "-p", str(pid)],
-            capture_output=True,
-            env={**os.environ, "LC_ALL": "C", **zone},
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return _PROCESS_UNKNOWN, "", ""
-    row = result.stdout.strip()
-    if not row:
-        # ``ps`` also prints nothing when it fails, so ask the kernel.
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return _PROCESS_DEAD, "", ""
-        except (OSError, OverflowError):
-            pass  # PermissionError: the process exists.
-        return _PROCESS_UNKNOWN, "", ""
-    # Half a row is not another start time.
-    if result.returncode != 0 or not _PS_ROW_RE.fullmatch(row):
-        return _PROCESS_UNKNOWN, "", ""
-    state, start = row.split(maxsplit=1)
-    return _PROCESS_OBSERVED, state[0], start
-
-
-def _reads_proc(proc_root: Path) -> bool:
-    return proc_root != Path("/proc") or sys.platform.startswith("linux")
-
-
-def _started(pid: int, start_ticks: int, proc_root: Path) -> str:
-    """The start of *pid* for a lease; empty when it is not known.
-
-    *start_ticks* is the answer of ``_proc_identity``. Only on macOS it depends on
-    the time zone, so the same process looks like another one after a journey.
-    """
-    portable = not _reads_proc(proc_root) and not (proc_root / str(pid) / "stat").exists()
-    if portable and os.name == "posix":
-        return " ".join(_ps_evidence(pid, TZ="UTC")[2].split())
-    return str(start_ticks)
-
-
 def _proc_identity(pid: int, proc_root: Path = Path("/proc")) -> tuple[str, int] | None:
     """Return ``(state, start-time ticks)`` for one process incarnation."""
     if pid <= 0:
@@ -961,8 +924,6 @@ def _sentinel_from_data(data: object) -> PidSentinel | None:
             session_id=str(data["session_id"]),
             mode=str(data["mode"]),
             home=str(data["home"]),
-            origin=None if data.get("origin") is None else str(data["origin"]),
-            started=str(data.get("started", "")),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -1001,7 +962,8 @@ def _process_identity_evidence(
     """Separate proven absence from incomplete process inspection."""
     if pid <= 0:
         return _PROCESS_DEAD, None
-    if _reads_proc(proc_root):
+    use_proc = proc_root != Path("/proc") or sys.platform.startswith("linux")
+    if use_proc:
         try:
             root_info = proc_root.stat()
         except OSError:
@@ -1054,42 +1016,12 @@ def _sentinel_liveness(
         except OSError:
             return _PROCESS_UNKNOWN
     evidence, identity = _process_identity_evidence(sentinel.pid, proc_root=proc_root)
-    if sentinel.origin is None:
-        # A lease of an older version does not tell on which computer its process
-        # is absent. Linux has always accepted the absence.
-        if evidence == _PROCESS_DEAD and not _reads_proc(proc_root):
-            return _PROCESS_UNKNOWN
-        if evidence != _PROCESS_OBSERVED or identity is None:
-            return evidence
-        same = identity[1] == sentinel.start_time_ticks
-        return _PROCESS_LIVE if same and identity[0] not in _ENDED_STATES else _PROCESS_DEAD
-    liveness = _incarnation_liveness(
-        sentinel.pid, sentinel.started, evidence, identity, proc_root=proc_root
-    )
-    # A process with this number and start time is the one of the lease, also when
-    # the name of the computer has changed. Its absence proves nothing elsewhere.
-    if liveness == _PROCESS_DEAD and sentinel.origin != _launch_lease._computer():
-        return _PROCESS_UNKNOWN
-    return liveness
-
-
-def _incarnation_liveness(
-    pid: int,
-    started: str,
-    evidence: str,
-    identity: tuple[str, int] | None,
-    *,
-    proc_root: Path,
-) -> str:
-    """Whether the process *pid* that began at *started* still runs."""
     if evidence != _PROCESS_OBSERVED or identity is None:
         return evidence
-    if identity[0] in _ENDED_STATES:
+    state, start_ticks = identity
+    if state in {"Z", "X", "x"} or start_ticks != sentinel.start_time_ticks:
         return _PROCESS_DEAD
-    now = _started(pid, identity[1], proc_root)
-    if not started or not now:
-        return _PROCESS_UNKNOWN
-    return _PROCESS_LIVE if now == started else _PROCESS_DEAD
+    return _PROCESS_LIVE
 
 
 def sentinel_is_live(
@@ -2579,7 +2511,6 @@ class SessionLease:
         if state in {"Z", "X", "x"}:
             raise RuntimeError(f"launcher PID {owner_pid} is not running")
         validated_session_id = _validated_session_id(session_id)
-        started = _started(owner_pid, start_ticks, proc_root)
 
         def claim(sentinel: PidSentinel) -> bool:
             """Take the sentinel; return whether this session owns it.
@@ -2656,8 +2587,6 @@ class SessionLease:
                             session_id=validated_session_id,
                             mode=paths.mode,
                             home=str(paths.home.resolve()),
-                            origin=_launch_lease._computer(),
-                            started=started,
                         )
                         owns = claim(sentinel)
                 finally:
@@ -2671,8 +2600,6 @@ class SessionLease:
                     session_id=validated_session_id,
                     mode=paths.mode,
                     home=str(paths.home.resolve()),
-                    origin=_launch_lease._computer(),
-                    started=started,
                 )
                 owns = claim(sentinel)
             return cls(
@@ -2726,8 +2653,6 @@ class SessionLease:
             session_id=self.sentinel.session_id,
             mode=self.sentinel.mode,
             home=self.sentinel.home,
-            origin=_launch_lease._computer(),
-            started=_started(pid, start_ticks, self.proc_root),
         )
         published = False
         try:
