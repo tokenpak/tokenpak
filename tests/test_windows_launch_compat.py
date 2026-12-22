@@ -515,7 +515,7 @@ def test_native_status_renders_only_valid_metrics(profile, capsys):
     }
     windows_native.handle(payload, "status")
     assert capsys.readouterr().out.strip() == (
-        "TokenPak | claude-s | context 12% | session $0.0100"
+        "TokenPak | claude-s | context 12% | ? | session $0.0100"
     )
     payload["context_window"]["used_percentage"] = 140
     payload["cost"]["total_cost_usd"] = -1

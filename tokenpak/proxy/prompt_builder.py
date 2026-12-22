@@ -90,9 +90,9 @@ def _cache_control_dict() -> dict[str, Any]:
     extended TTL, billed at 2x write / 0.1x read). Any other value falls back
     to default (no explicit ttl key).
 
-    Extended 1h caching trades a 25% higher write cost for keeping the cache
-    warm across request gaps longer than 5 minutes — worthwhile for cron
-    cycles that fire every 30 min and would otherwise always cache-miss.
+    Extended 1h caching trades a 60% higher write cost (2.0x vs 1.25x for 5m) for
+    keeping the cache warm across request gaps longer than 5 minutes — worthwhile
+    for cron cycles that fire every 30 min and would otherwise always cache-miss.
     """
     ttl = os.environ.get("TOKENPAK_CACHE_TTL", "").strip().lower()
     if ttl == "1h":

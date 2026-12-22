@@ -276,6 +276,12 @@ class CacheRule:
     #: A guess from the settings, not a fact of the provider.
     approximate: bool = False
     label: str = ""
+    #: Explicitly set by user via TOKENPAK_CACHE_TTL override.
+    is_override: bool = False
+    #: Provider docs imply refresh-on-hit without explicitly guaranteeing it.
+    refresh_implied: bool = False
+    #: Minimum prefix tokens required by the provider for prompt caching.
+    min_prefix_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -372,9 +378,9 @@ class _View(NamedTuple):
 
     compact: bool = False
     after: str = ""  # The widget directly before it in the same row.
-    #: The footer shows the connection, so the cache and money widgets follow the rules
-    #: of that way to pay. Without the badge, they show what they showed before.
-    provider_rules: bool = False
+    #: Provider cache, connection-money, and rate-limit rules always apply so hiding
+    #: the connection badge in a custom layout can never bypass the STOP rule.
+    provider_rules: bool = True
 
 
 class _Said(NamedTuple):
@@ -465,6 +471,15 @@ def _cache_ttl(data: FooterInput, view: _View) -> _Said | None:
         ttl = known.ttl_seconds or max(ttl, end - data.now)
         # The end that Claude Code gives counts before a guess of the proxy.
         touched, rule, cold = end - ttl, CacheRule(ttl), False
+    if (
+        rule is not None
+        and rule.min_prefix_tokens is not None
+        and data.cache_hit_percent is None
+        and data.context_tokens is not None
+        and data.context_tokens < rule.min_prefix_tokens
+        and not (known is not None and known.caching_observed is True)
+    ):
+        return _Said("no cache", "state")
     if touched is None:
         return None
     if rule is not None and rule.window_seconds is None:
@@ -494,6 +509,10 @@ def _cache_ttl(data: FooterInput, view: _View) -> _Said | None:
         clock_only=data.clock_only,
         minimum=minimum,
     )
+    if rule is not None and rule.is_override:
+        text = f"{text} (override)"
+    elif rule is not None and rule.refresh_implied and not cold:
+        text = f"{text} (implied)"
     tone = {"Hot": "ok", "Warm": "warn"}.get(tier, "warn" if minimum else "danger")
     return _Said(text, tone, tier != "Hot")
 
@@ -563,6 +582,10 @@ def _advisory(data: FooterInput, _view: _View) -> _Said | None:
 
 def _limit(kind: str) -> _Build:
     def build(data: FooterInput, _view: _View) -> _Said | None:
+        # API connections pay per token and never show subscription plan-% windows
+        # (5h/7d), while gateway spend limits ("other") remain visible for API users.
+        if _view.provider_rules and data.connection == API and kind != "other":
+            return None
         # A plan can have several limits of one kind. The fullest one stops the user first.
         found = [limit for limit in data.limits if limit.kind == kind and limit.used_percent >= 0.0]
         if not found:
@@ -752,7 +775,7 @@ def build_footer_model(
     A narrow footer (below 95 columns) uses the short form of the cache expiry.
     """
     compact = max_columns is not None and max_columns < _COMPACT_COLUMNS
-    provider_rules = "connection" in layout.items
+    provider_rules = True
     rows: list[tuple[FooterSegment, ...]] = []
     for names in layout.rows:
         row: list[FooterSegment] = []

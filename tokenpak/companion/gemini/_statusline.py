@@ -211,6 +211,16 @@ def write_settings_overlay(
     return path
 
 
+def _resolve_status_client(payload: Mapping[str, Any], environ: Mapping[str, str]) -> str:
+    """Route Gemini CLI payloads to ``gemini-cli`` rules and Antigravity payloads to ``antigravity``."""
+    hint = (environ.get("TOKENPAK_CLIENT") or "").strip().lower()
+    if hint in ("gemini", "gemini-cli"):
+        return "gemini-cli"
+    if isinstance(payload.get("auth_type"), str) and payload["auth_type"].strip():
+        return "gemini-cli"
+    return "antigravity"
+
+
 def format_status(
     payload: Mapping[str, Any],
     *,
@@ -219,11 +229,12 @@ def format_status(
     now_epoch: float | None = None,
     max_columns: int | None = None,
 ) -> str:
-    """Render the consistent TokenPak status bar from Antigravity's JSON payload."""
+    """Render the consistent TokenPak status bar from Antigravity or Gemini CLI JSON."""
+    env = os.environ if environ is None else environ
     return _footer.format_footer(
         payload,
-        client="antigravity",
-        environ=environ,
+        client=_resolve_status_client(payload, env),
+        environ=env,
         session_dir=session_dir,
         now_epoch=now_epoch,
         max_columns=max_columns,

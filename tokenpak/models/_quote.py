@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
@@ -77,7 +77,7 @@ def quote_workload(
         info = (registry or get_registry()).resolve(model)
         if info.model_id != model or info.source != "seed" or info.provider != provider:
             raise ValueError("exact model and provider must have catalog evidence")
-        band = info.rate_band_for(context)
+        band = info.rate_band_for(replace(context, as_of=as_of))
         if band is None:
             raise ValueError("no price band matches the explicit workload")
         if (
@@ -118,10 +118,13 @@ def quote_workload(
         raise PricingQuoteUnavailable(str(exc)) from exc
     as_of = as_of.astimezone(timezone.utc)
     valid_until = valid_until.astimezone(timezone.utc)
+    context_payload = asdict(context)
+    if context_payload.get("as_of") is None:
+        context_payload.pop("as_of", None)
     payload = {
         "provider": provider,
         "model": model,
-        "context": asdict(context),
+        "context": context_payload,
         "band": band.to_mapping(),
         "as_of": as_of.isoformat(),
         "valid_until": valid_until.isoformat(),

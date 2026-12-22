@@ -12,13 +12,16 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import NamedTuple
 
 from ._pricing import PricingContext, RateBand, _long_prompt_band, select_rate_band
 from ._registry import ModelInfo, get_registry
 
 FIVE_MINUTES = 300
+THIRTY_MINUTES = 1_800
 ONE_HOUR = 3_600
+TWELVE_HOURS = 43_200
 
 # Anthropic asks twice the input price for a one-hour write, for each of its models.
 # It counts for models without a price band of their own.
@@ -66,14 +69,21 @@ def known_lifetimes(written: int, written_5m: int, written_1h: int) -> tuple[int
     return written_5m, written_1h
 
 
-def _write_price(bands: Sequence[RateBand], context: PricingContext, lifetime: int) -> float | None:
-    """The price of the bands for this lifetime, or None without exactly one price."""
+def _write_band(
+    bands: Sequence[RateBand], context: PricingContext, lifetime: int
+) -> RateBand | None:
+    """The single band for this lifetime, or None without exactly one matching band."""
     context = replace(context, cache_ttl_seconds=lifetime)
     bands = [band for band in bands if band.cache_ttl_seconds == lifetime]
     try:
-        band = select_rate_band(bands, context)
+        return select_rate_band(bands, context)
     except ValueError:  # Two bands apply, so none of them is the price.
         return None
+
+
+def _write_price(bands: Sequence[RateBand], context: PricingContext, lifetime: int) -> float | None:
+    """The price of the bands for this lifetime, or None without exactly one price."""
+    band = _write_band(bands, context, lifetime)
     return None if band is None else band.cache_write_per_mtok
 
 
@@ -104,8 +114,18 @@ def request_rates(
         write_rate = None if write is None else write / unit
     if write_rate is None:
         write_rate = input_rate * unknown_write
-    short = _write_price(bands, context, FIVE_MINUTES)
+    short_band = _write_band(bands, context, FIVE_MINUTES)
+    short = None if short_band is None else short_band.cache_write_per_mtok
+    if short is None:
+        short_band = _write_band(bands, context, THIRTY_MINUTES)
+        short = None if short_band is None else short_band.cache_write_per_mtok
+    if short is not None and short_band is not None and short_band.effective_from is not None:
+        # An active dated cache-write band (e.g. Gemini 4 from 2027-01-12) supersedes
+        # the undated scalar cache-write rate for ordinary cache writes as well.
+        write_rate = short / unit
     long = _write_price(bands, context, ONE_HOUR)
+    if long is None:
+        long = _write_price(bands, context, TWELVE_HOURS)
     if long is not None:
         long_rate = long / unit
     elif provider in _ONE_HOUR_MULTIPLE:
@@ -122,11 +142,35 @@ def request_rates(
     )
 
 
-def model_rates(info: ModelInfo, prompt_tokens: int) -> RequestRates:
+def _normalize_as_of(as_of: str | None) -> str | None:
+    """Normalize ISO-8601 / naive local timestamps to UTC ISO-8601 for band selection.
+
+    Production ``monitor.db`` rows store timezone-naive local ISO strings via
+    ``datetime.now().isoformat()``; naive strings are therefore interpreted in
+    the host's local timezone before converting to UTC. Any malformed or
+    out-of-range timestamp returns ``None`` instead of raising.
+    """
+    if not as_of or not isinstance(as_of, str):
+        return None
+    candidate = as_of.strip()
+    if not candidate:
+        return None
+    if len(candidate) == 10 and candidate[4] == "-" and candidate[7] == "-":
+        candidate = f"{candidate}T00:00:00Z"
+    try:
+        parsed = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.astimezone()
+        return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def model_rates(info: ModelInfo, prompt_tokens: int, *, as_of: str | None = None) -> RequestRates:
     """The prices of *info* in USD per million tokens."""
     return request_rates(
         info.rate_bands,
-        PricingContext(max(0, int(prompt_tokens))),
+        PricingContext(max(0, int(prompt_tokens)), as_of=_normalize_as_of(as_of)),
         provider=info.provider,
         input_rate=info.input_per_mtok,
         output_rate=info.output_per_mtok,
@@ -141,10 +185,10 @@ class RateTable:
     """The prices for many requests. It looks up each price step of a model once."""
 
     def __init__(self) -> None:
-        self._models: dict[str, tuple[ModelInfo, list[int]]] = {}
-        self._rates: dict[tuple[str, int], RequestRates] = {}
+        self._models: dict[str, tuple[ModelInfo, list[int], list[str]]] = {}
+        self._rates: dict[tuple[str, int, int], RequestRates] = {}
 
-    def rates(self, model: str, prompt_tokens: int) -> RequestRates:
+    def rates(self, model: str, prompt_tokens: int, *, as_of: str | None = None) -> RequestRates:
         """USD per million tokens for a prompt of this size, cached tokens included."""
         if model not in self._models:
             info = get_registry().resolve(model)
@@ -154,9 +198,28 @@ class RateTable:
                 for limit in (band.min_input_tokens, band.max_input_tokens)
                 if limit is not None
             }
-            self._models[model] = (info, sorted(limits))
-        info, steps = self._models[model]
-        key = (model, bisect_right(steps, prompt_tokens))
+            cutoffs = sorted(
+                {
+                    ts
+                    for band in info.rate_bands
+                    for ts in (band.effective_from, band.expires_at)
+                    if ts is not None
+                }
+            )
+            self._models[model] = (info, sorted(limits), cutoffs)
+        info, steps, cutoffs = self._models[model]
+        norm_as_of = _normalize_as_of(as_of) if cutoffs else None
+        era = -1
+        if cutoffs and norm_as_of:
+            try:
+                from ._pricing import parse_pricing_timestamp
+
+                ts_dt = parse_pricing_timestamp(norm_as_of)
+                era = bisect_right([parse_pricing_timestamp(c) for c in cutoffs], ts_dt)
+            except ValueError:
+                era = -1
+                norm_as_of = None
+        key = (model, bisect_right(steps, prompt_tokens), era)
         if key not in self._rates:
-            self._rates[key] = model_rates(info, prompt_tokens)
+            self._rates[key] = model_rates(info, prompt_tokens, as_of=norm_as_of)
         return self._rates[key]

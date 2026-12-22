@@ -31,7 +31,9 @@ A redraw uses no network, no database and no other program.
 
 from __future__ import annotations
 
+import datetime
 import os
+import re
 import time
 from collections.abc import Collection, Mapping
 from pathlib import Path
@@ -81,6 +83,117 @@ _CLOUDS = (
     ("CLAUDE_CODE_USE_FOUNDRY", "Foundry"),
 )
 _LIFETIMES = {"5m": 300.0, "1h": 3600.0}
+_CLAUDE_MIN_PREFIX = 512
+_GEMINI_MIN_PREFIX = 4096
+_GEMINI_MIN_TURN_ADDITION = 2050
+_GEMINI_DATED_TTL_CACHE: dict[str, tuple[float | None, float | None]] = {}
+
+
+def _extract_payload_model(payload: Mapping[str, Any]) -> str:
+    """Extract a model identifier string from a status-line payload, or ``""``."""
+    raw = payload.get("model")
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, Mapping):
+        for key in ("id", "name", "display_name"):
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+_DATED_SUFFIX_RE = re.compile(r"-\d{8}$")
+
+
+def _gemini_dated_cache_window(model: str) -> tuple[float | None, float | None]:
+    """Read *model*'s dated cache window effective epoch and TTL from ``seed_catalog.json``.
+
+    Data-driven: resolves the exact catalog model (or dated ``-YYYYMMDD`` snapshot
+    of that model) instead of letting arbitrary prefix matches inherit Gemini 4's
+    dated cutoff. Returns ``(None, None)`` for unknown or older Gemini models.
+    """
+    key = (model or "").strip().lower()
+    if not key:
+        return None, None
+    if key in _GEMINI_DATED_TTL_CACHE:
+        return _GEMINI_DATED_TTL_CACHE[key]
+    try:
+        from tokenpak.models import get_registry
+        from tokenpak.models._pricing import parse_pricing_timestamp
+
+        info = get_registry().resolve(key)
+        canonical = (info.model_id or "").strip().lower()
+        base_key = key
+        m = _DATED_SUFFIX_RE.search(key)
+        if m:
+            try:
+                datetime.datetime.strptime(m.group(0)[1:], "%Y%m%d")
+                base_key = key[: m.start()]
+            except ValueError:
+                base_key = key
+        known_names = {canonical, *(a.strip().lower() for a in info.aliases)}
+        if info.source == "seed" and (key in known_names or base_key in known_names):
+            for band in info.rate_bands:
+                if band.effective_from and band.cache_ttl_seconds:
+                    eff_epoch = parse_pricing_timestamp(band.effective_from).timestamp()
+                    result = (eff_epoch, float(band.cache_ttl_seconds))
+                    _GEMINI_DATED_TTL_CACHE[key] = result
+                    return result
+    except Exception:
+        pass
+    _GEMINI_DATED_TTL_CACHE[key] = (None, None)
+    return None, None
+
+
+def _gemini_cli_connection(
+    payload: Mapping[str, Any], environ: Mapping[str, str]
+) -> tuple[str, str]:
+    """Detect Gemini CLI auth mode from env-var presence and payload auth_type only.
+
+    Never reads, strips, stores, or logs ``GEMINI_API_KEY``'s value.
+    """
+    auth_type = _text(payload.get("auth_type")).strip().lower()
+    if (environ.get("GOOGLE_GENAI_USE_VERTEXAI") or "").strip().lower() in _ON or (
+        auth_type == "vertex-ai"
+    ):
+        return API, "Vertex"
+    if chosen := chosen_connection(environ):
+        return chosen, ""
+    if auth_type == "oauth-personal":
+        return SUBSCRIPTION, ""
+    if auth_type == "gemini-api-key" or any(k == "GEMINI_API_KEY" for k in environ):
+        return API, ""
+    return UNKNOWN, ""
+
+
+def _gemini_cli_rule(
+    payload: Mapping[str, Any],
+    connection: str,
+    detail: str,
+    now: float,
+) -> tuple[CacheRule, bool]:
+    """Return ``(CacheRule, forced_cold)`` for Gemini CLI (data-driven effective date)."""
+    if connection != API or detail == "Vertex":
+        return CacheRule(label="unknown", min_prefix_tokens=_GEMINI_MIN_PREFIX), False
+    if payload.get("thinking_level_changed") is True or payload.get("tools_changed") is True:
+        return CacheRule(window_seconds=300.0, min_prefix_tokens=_GEMINI_MIN_PREFIX), True
+    added = _finite_number(payload.get("turn_added_tokens"))
+    if added is not None and added < _GEMINI_MIN_TURN_ADDITION:
+        return CacheRule(label="no cache", min_prefix_tokens=_GEMINI_MIN_PREFIX), False
+    eff_epoch, ttl_s = _gemini_dated_cache_window(_extract_payload_model(payload))
+    if eff_epoch is not None and ttl_s is not None and now >= eff_epoch:
+        return (
+            CacheRule(
+                window_seconds=ttl_s,
+                is_minimum=True,
+                refresh_on_hit=True,
+                approximate=True,
+                refresh_implied=True,
+                min_prefix_tokens=_GEMINI_MIN_PREFIX,
+            ),
+            False,
+        )
+    return CacheRule(label="best effort", min_prefix_tokens=_GEMINI_MIN_PREFIX), False
 
 
 def _table(source: object, key: str) -> Mapping[str, Any]:
@@ -182,8 +295,10 @@ def _claude_rule(environ: Mapping[str, str], connection: str, detail: str) -> Ca
     elif connection == API:
         lifetime = 300.0
     else:
-        return CacheRule(label="unknown")  # Five minutes or one hour: no guess.
-    return CacheRule(lifetime, approximate=True)
+        return CacheRule(
+            label="unknown", min_prefix_tokens=_CLAUDE_MIN_PREFIX
+        )  # Five minutes or one hour: no guess.
+    return CacheRule(lifetime, approximate=True, min_prefix_tokens=_CLAUDE_MIN_PREFIX)
 
 
 def _antigravity_limits(payload: Mapping[str, Any], now: float) -> list[LimitWindow]:
@@ -317,18 +432,38 @@ def _footer_input(
     )
     ttl = float(hints.get("ttl_seconds") or default_ttl)
     # What the proxy saw, then the choice of the user, then the rules of the provider.
-    chosen_ttl = "ttl_seconds" in hints or bool((environ.get(CACHE_TTL_ENV_VAR) or "").strip())
-    if client == "antigravity":
+    has_env_override = bool((environ.get(CACHE_TTL_ENV_VAR) or "").strip())
+    has_proxy_ttl = "ttl_seconds" in hints
+    forced_cold = False
+    if client == "gemini-cli":
+        connection, detail = _gemini_cli_connection(payload, environ)
+        base_rule, forced_cold = _gemini_cli_rule(payload, connection, detail, now)
+        if has_proxy_ttl and base_rule.window_seconds is not None and not forced_cold:
+            rule = CacheRule(ttl, min_prefix_tokens=_GEMINI_MIN_PREFIX)
+        elif has_env_override and base_rule.window_seconds is not None and not forced_cold:
+            # Never show a countdown on undocumented-window modes (pre-cutoff
+            # Gemini, Vertex, or Google sign-in) even when TOKENPAK_CACHE_TTL is set.
+            rule = CacheRule(default_ttl, is_override=True, min_prefix_tokens=_GEMINI_MIN_PREFIX)
+        else:
+            rule = base_rule
+        known = None
+    elif client == "antigravity":
         # Antigravity gives quota buckets only to a signed-in plan.
         quota = bool(_table(payload, "quota"))
         connection = chosen_connection(environ) or (SUBSCRIPTION if quota else UNKNOWN)
         detail = ""
-        # Google documents no lifetime for a signed-in Antigravity.
-        rule = None if chosen_ttl else CacheRule(label="unknown")
+        # Google documents no cache window for Antigravity — never fabricate a
+        # countdown from proxy hints or TOKENPAK_CACHE_TTL (STOP rule).
+        rule = CacheRule(label="unknown")
         known = None
     else:
         connection, detail = _claude_connection(payload, environ)
-        rule = None if chosen_ttl else _claude_rule(environ, connection, detail)
+        if has_proxy_ttl:
+            rule = CacheRule(ttl, min_prefix_tokens=_CLAUDE_MIN_PREFIX)
+        elif has_env_override:
+            rule = CacheRule(default_ttl, is_override=True, min_prefix_tokens=_CLAUDE_MIN_PREFIX)
+        else:
+            rule = _claude_rule(environ, connection, detail)
         known = _prompt_cache(payload)
 
     context = _table(payload, "context_window")
@@ -404,8 +539,8 @@ def _footer_input(
         prompt_cache=known,
         cache_rule=rule,
         # A later answer of the client has made the cache warm again.
-        cache_expired="expired_at" in hints
-        and hints["expired_at"] >= (clock.cache_touched_at or 0.0),
+        cache_expired=forced_cold
+        or ("expired_at" in hints and hints["expired_at"] >= (clock.cache_touched_at or 0.0)),
         clock_only=client == "antigravity",
         cache_saved_usd=_cache_saved(payload, usage) if "cache-saved" in wanted else None,
         cost_usd=cost,
@@ -441,15 +576,16 @@ def format_footer(
     now_epoch: float | None = None,
     max_columns: int | None = None,
 ) -> str:
-    """Render a consistent developer status footer for Claude or Antigravity.
+    """Render a consistent developer status footer for Claude, Gemini CLI, or Antigravity.
 
     Parameters
     ----------
     payload:
-        Host-supplied stdin JSON payload (Claude Code or Antigravity ``agy``).
+        Host-supplied stdin JSON payload (Claude Code, Gemini CLI, or Antigravity ``agy``).
     client:
-        ``"claude"`` or ``"antigravity"``. It selects the fields of the payload, the
-        table in ``footer.json``, and for Antigravity the expiry as a wall-clock time.
+        ``"claude"``, ``"gemini-cli"``, or ``"antigravity"``. It selects the fields of
+        the payload, the table in ``footer.json``, and for Antigravity the expiry as a
+        wall-clock time.
     environ:
         Environment mapping (defaults to ``os.environ``).
     session_dir:

@@ -254,9 +254,10 @@ def _ledger_costs(
     have = {str(row[1]).lower() for row in conn.execute("PRAGMA table_info(requests)")}
     names = (*_usage_facts.USAGE_COLUMNS, *_usage_facts.LIFETIME_COLUMNS)
     counts = ", ".join(name if name in have else "NULL" for name in names)
+    ts_col = "timestamp" if "timestamp" in have else "NULL"
     rows = conn.execute(
         f"""
-        SELECT {group}, model, {counts},
+        SELECT {group}, model, {ts_col}, {counts},
                {_usage_facts.origin_sql(have)}, {_usage_facts.removed_sql(have)},
                {", ".join(conditions)}
         FROM requests
@@ -264,13 +265,14 @@ def _ledger_costs(
         """,
         params * 2,
     )
-    for label, model, *values in rows:
+    for label, model, event_ts, *values in rows:
         row = dict(zip(names, values))
         origin, removed, *wanted = values[len(names) :]
         usage = _usage_facts.recorded_usage(row)
         read, written = usage.cache_read_tokens or 0, usage.cache_creation_tokens or 0
         prompt = (usage.uncached_input or 0) + read + written
-        rates = table.rates(str(model or ""), prompt)
+        as_of_ts = str(event_ts) if isinstance(event_ts, str) and event_ts.strip() else None
+        rates = table.rates(str(model or ""), prompt, as_of=as_of_ts)
         written_5m, written_1h = (
             _usage_facts.count(row[name]) or 0 for name in _usage_facts.LIFETIME_COLUMNS
         )

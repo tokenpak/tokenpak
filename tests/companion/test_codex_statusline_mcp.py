@@ -269,10 +269,16 @@ def test_the_recorded_session():
     start = ["GPT-6-Sol", "C:\\work 東"]
     assert lines[0] == [*start, "5h 105% (42m03s)"]
     assert lines[1] == [*start, "context 0%", "5h 105% (41m58s)"]
-    assert lines[2][2:] == ["context 7%", "Cache 60.0%", "Hot ~30m00s", "5h 105% (41m53s)"]
+    # recorded() carries ChatGPT subscription rate_limits -> STOP rule shows no countdown.
+    assert lines[2][2:] == [
+        "context 7%",
+        "Cache 60.0%",
+        "Cache no documented expiry",
+        "5h 105% (41m53s)",
+    ]
     # The counters grow also through ``/compact``, where the context becomes small.
-    assert lines[3][2:5] == ["context 0%", "Cache 67.5%", "Hot ~30m00s"]
-    assert lines[4][2:5] == ["context 16%", "Cache 72.0%", "Hot ~30m00s"]
+    assert lines[3][2:5] == ["context 0%", "Cache 67.5%", "Cache no documented expiry"]
+    assert lines[4][2:5] == ["context 16%", "Cache 72.0%", "Cache no documented expiry"]
 
 
 def test_the_context_in_tokens():
@@ -295,30 +301,37 @@ def test_the_first_read_is_only_a_start():
 
 
 def test_a_read_without_news_changes_nothing():
-    footer = CodexFooter()
-    draw(footer, recorded(used(0)))
-    draw(footer, recorded(used(1_000, 500)))
-    assert draw(footer, recorded(used(1_000, 500)), now=T0 + 100) == ["Cache 50.0%", "Hot ~3m20s"]
-    assert draw(footer, recorded(used(1_000, 500)), now=T0 + 299)[1] == "Warm ~1s"
-    assert "Expired" in draw(footer, recorded(used(1_000, 500)), now=T0 + 301)[1]
+    footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api"}
+    draw(footer, recorded(used(0)), **api)
+    draw(footer, recorded(used(1_000, 500)), **api)
+    assert draw(footer, recorded(used(1_000, 500)), now=T0 + 100, **api) == [
+        "Cache 50.0%",
+        "Hot ≥3m20s (override)",
+    ]
+    assert draw(footer, recorded(used(1_000, 500)), now=T0 + 299, **api)[1] == "Warm ≥1s (override)"
+    assert "maybe cold" in draw(footer, recorded(used(1_000, 500)), now=T0 + 301, **api)[1]
 
 
 def test_an_answer_alone_does_not_warm_the_cache():
-    footer = CodexFooter()
-    draw(footer, recorded(used(0)))
-    draw(footer, recorded(used(1_000, 500)))
+    footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api"}
+    draw(footer, recorded(used(0)), **api)
+    draw(footer, recorded(used(1_000, 500)), **api)
     later = recorded(used(1_000, 500, output=900, cost={"total_cost_usd": 2.0}))
-    assert draw(footer, later, now=T0 + 100) == ["Cache 50.0%", "Hot ~3m20s"]
+    assert draw(footer, later, now=T0 + 100, **api) == ["Cache 50.0%", "Hot ≥3m20s (override)"]
 
 
 def test_a_request_without_cache():
-    footer = CodexFooter()
-    draw(footer, recorded(used(0)))
-    draw(footer, recorded(used(1_000, 500)))
+    footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api"}
+    draw(footer, recorded(used(0)), **api)
+    draw(footer, recorded(used(1_000, 500)), **api)
     # No share of 0%, and the old entry runs on.
-    assert draw(footer, recorded(used(3_000, 500)), now=T0 + 100) == ["Cache Hot ~3m20s"]
+    assert draw(footer, recorded(used(3_000, 500)), now=T0 + 100, **api) == [
+        "Cache Hot ≥3m20s (override)"
+    ]
     # A write alone starts the time, and has no share.
-    assert draw(footer, recorded(used(4_000, 500, 1_000)), now=T0 + 101) == ["Cache Hot ~5m00s"]
+    assert draw(footer, recorded(used(4_000, 500, 1_000)), now=T0 + 101, **api) == [
+        "Cache Hot ≥5m00s (override)"
+    ]
 
 
 @pytest.mark.parametrize("back", [used(900, 500), used(2_000, 400), used(2_000, 500, 0, 9)])
@@ -332,29 +345,37 @@ def test_a_thread_that_goes_back_starts_again(back):
 
 
 def test_each_thread_has_its_own_counters():
-    footer = CodexFooter()
-    draw(footer, recorded(used(0), thread="A"))
-    draw(footer, recorded(used(1_000, 500), thread="A"))
-    assert draw(footer, recorded(used(50_000, 49_000), thread="B"), now=T0 + 50) == []
-    assert draw(footer, recorded(used(60_000, 58_000), thread="B"), now=T0 + 50)[0] == "Cache 90.0%"
-    assert draw(footer, recorded(used(1_000, 500), thread="A"), now=T0 + 100) == [
+    footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api"}
+    draw(footer, recorded(used(0), thread="A"), **api)
+    draw(footer, recorded(used(1_000, 500), thread="A"), **api)
+    assert draw(footer, recorded(used(50_000, 49_000), thread="B"), now=T0 + 50, **api) == []
+    assert (
+        draw(footer, recorded(used(60_000, 58_000), thread="B"), now=T0 + 50, **api)[0]
+        == "Cache 90.0%"
+    )
+    assert draw(footer, recorded(used(1_000, 500), thread="A"), now=T0 + 100, **api) == [
         "Cache 50.0%",
-        "Hot ~3m20s",
+        "Hot ≥3m20s (override)",
     ]
 
 
 def test_after_a_break_nobody_knows_the_age_of_the_cache():
     """Codex reads only the thread on the screen. Its last request can be long ago."""
-    footer = CodexFooter()
-    draw(footer, recorded(used(0), thread="A"))
+    footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api"}
+    draw(footer, recorded(used(0), thread="A"), **api)
     warm = used(10_000, 9_000)
-    assert draw(footer, recorded(warm, thread="A"), now=T0 + 10)[1] == "Hot ~5m00s"
-    draw(footer, recorded(used(0), thread="B"), now=T0 + 11)
+    assert (
+        draw(footer, recorded(warm, thread="A"), now=T0 + 10, **api)[1] == "Hot ≥5m00s (override)"
+    )
+    draw(footer, recorded(used(0), thread="B"), now=T0 + 11, **api)
     back = recorded(used(20_000, 17_000), thread="A")
-    assert draw(footer, back, now=T0 + 2_700) == ["Cache 80.0%"]
-    assert draw(footer, back, now=T0 + 2_701) == ["Cache 80.0%"]
+    assert draw(footer, back, now=T0 + 2_700, **api) == ["Cache 80.0%"]
+    assert draw(footer, back, now=T0 + 2_701, **api) == ["Cache 80.0%"]
     following = recorded(used(30_000, 26_000), thread="A")
-    assert draw(footer, following, now=T0 + 2_702) == ["Cache 90.0%", "Hot ~5m00s"]
+    assert draw(footer, following, now=T0 + 2_702, **api) == [
+        "Cache 90.0%",
+        "Hot ≥5m00s (override)",
+    ]
 
 
 def test_it_forgets_the_threads_that_were_not_read_for_the_longest_time():
@@ -381,13 +402,16 @@ def test_it_forgets_the_threads_that_were_not_read_for_the_longest_time():
     ],
 )
 def test_wrong_counters_are_not_read(broken):
-    footer = CodexFooter()
-    draw(footer, recorded(used(0)))
-    draw(footer, recorded(used(1_000, 500)))
+    footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api"}
+    draw(footer, recorded(used(0)), **api)
+    draw(footer, recorded(used(1_000, 500)), **api)
     wrong = used(5_000, 1_000)
     wrong["total"].update(broken)
-    assert draw(footer, recorded(wrong), now=T0 + 100) == ["Cache 50.0%", "Hot ~3m20s"]
-    assert draw(footer, recorded(used(2_000, 600)), now=T0 + 100)[0] == "Cache 10.0%"
+    assert draw(footer, recorded(wrong), now=T0 + 100, **api) == [
+        "Cache 50.0%",
+        "Hot ≥3m20s (override)",
+    ]
+    assert draw(footer, recorded(used(2_000, 600)), now=T0 + 100, **api)[0] == "Cache 10.0%"
 
 
 @pytest.mark.parametrize("thread", ["", "../../x", "a" * 65, "東", None, 5, ["a"]])
@@ -402,13 +426,13 @@ def test_a_wrong_thread_id_has_no_memory(thread, tmp_path):
 @pytest.mark.parametrize(
     "model,variable,said",
     [
-        ("gpt-6-sol", "", "Hot ~30m00s"),
-        ("gpt-6-sol", "10m", "Hot ~10m00s"),
-        ("gpt-4o", "", "Hot ~5m00s"),  # The price list has no lifetime for it.
-        ("claude-opus-5-5", "", "Hot ~5m00s"),  # It has two. The short one is sure.
-        ("gpt-99-new", "", "Hot ~5m00s"),
-        ("", "", "Hot ~5m00s"),
-        (None, "", "Hot ~5m00s"),
+        ("gpt-6-sol", "", "Hot ≥30m00s"),
+        ("gpt-6-sol", "10m", "Hot ≥10m00s (override)"),
+        ("gpt-4o", "", "Hot ≥5m00s"),  # The price list has no lifetime for it.
+        ("claude-opus-5-5", "", "Hot ≥5m00s"),  # It has two. The short one is sure.
+        ("gpt-99-new", "", "Hot ≥5m00s"),
+        ("", "", "Hot ≥5m00s"),
+        (None, "", "Hot ≥5m00s"),
     ],
 )
 def test_the_lifetime_of_the_cache(model, variable, said):
@@ -416,7 +440,7 @@ def test_the_lifetime_of_the_cache(model, variable, said):
     for usage in (used(0), used(1_000, 500)):
         state = recorded(usage)
         state["thread"]["model"]["id"] = model
-        shown = draw(footer, state, TOKENPAK_CACHE_TTL=variable)
+        shown = draw(footer, state, TOKENPAK_CONNECTION="api", TOKENPAK_CACHE_TTL=variable)
     assert shown == ["Cache 50.0%", said]
 
 
@@ -433,28 +457,33 @@ def test_what_the_proxy_knows_of_the_thread(tmp_path):
         },
     }
     (tmp_path / "status" / "A.json").write_text(json.dumps(document), encoding="utf-8")
-    folder = {"TOKENPAK_COMPANION_SESSION_DIR": str(tmp_path)}
+    folder = {"TOKENPAK_COMPANION_SESSION_DIR": str(tmp_path), "TOKENPAK_CONNECTION": "api"}
     footer, items = CodexFooter(), "cache-ttl,guard"
     draw(footer, recorded(used(0), thread="A"), items=items, **folder)
     state = recorded(used(1_000, 500), thread="A")
-    assert draw(footer, state, items=items, **folder) == ["Cache Hot 1h00m", "guard hard_stop"]
+    assert draw(footer, state, items=items, **folder) == ["Cache Hot ≥1h00m", "guard hard_stop"]
     document["session_economics"]["state"]["cache_state"] = "expired"
     (tmp_path / "status" / "A.json").write_text(json.dumps(document), encoding="utf-8")
     assert draw(footer, state, items="cache-ttl", **folder) == ["Cache Expired"]
     assert draw(footer, state, now=T0 + 30, items="cache-ttl", **folder) == ["Cache Expired"]
     # A request after that status has warmed the cache again.
     later = recorded(used(2_000, 1_500), thread="A")
-    assert draw(footer, later, now=T0 + 31, items="cache-ttl", **folder) == ["Cache Hot 1h00m"]
-    # After the snapshot the usual lifetime is only a guess again.
-    assert draw(footer, later, now=T0 + 91, items=items, **folder) == ["Cache Hot ~4m00s"]
+    assert draw(footer, later, now=T0 + 31, items="cache-ttl", **folder) == ["Cache Hot ≥1h00m"]
+    # After the snapshot expires, the TOKENPAK_CACHE_TTL="5m" override applies.
+    assert draw(footer, later, now=T0 + 91, items=items, **folder) == [
+        "Cache Hot ≥4m00s (override)"
+    ]
 
 
 @pytest.mark.parametrize(
     "cost,said",
     [
-        ({"total_cost_usd": 0.4213}, ["session $0.4213"]),
+        ({"total_cost_usd": 0.4213}, ["session API-equiv $0.4213"]),
         ({"total_credits": 3.5}, ["session 3.50 credits"]),
-        ({"total_cost_usd": 0.4213, "total_credits": 3.5}, ["session $0.4213, 3.50 credits"]),
+        (
+            {"total_cost_usd": 0.4213, "total_credits": 3.5},
+            ["session API-equiv $0.4213, 3.50 credits"],
+        ),
         ({"total_cost_usd": -1, "total_credits": "3"}, []),
         ({}, []),
         (None, []),
@@ -562,7 +591,9 @@ def test_a_state_without_facts(state):
 def test_the_hooks_of_codex_give_the_spend_of_today(tmp_path):
     _footer_state.record_budget_snapshot(tmp_path, daily_usd=1.5, budget_usd=5.0, now_epoch=T0)
     folder = {"TOKENPAK_COMPANION_SESSION_DIR": str(tmp_path)}
-    assert draw(CodexFooter(), recorded(), items="daily-budget", **folder) == ["today $1.50/$5.00"]
+    assert draw(CodexFooter(), recorded(), items="daily-budget", **folder) == [
+        "today API-equiv $1.50/$5.00"
+    ]
 
 
 # ── The tree ────────────────────────────────────────────────────────────────
@@ -1132,7 +1163,7 @@ def test_a_cache_of_12_hours_counts_from_its_write():
     footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api", "TOKENPAK_CACHE_TTL": "12h"}
     write, read = used(1_000, 0, 1_000), used(2_000, 1_000, 1_000)
     steps = [(0, used(0), {}), (5, write, {}), (3_600, write, {}), (3_605, read, {})]
-    assert paid(footer, *steps, **api)[-1] == ["API", "Cache Hot ≥11h00m"]
+    assert paid(footer, *steps, **api)[-1] == ["API", "Cache Hot ≥11h00m (override)"]
 
 
 def test_a_read_keeps_a_cache_of_12_hours_30_minutes():
@@ -1141,13 +1172,13 @@ def test_a_read_keeps_a_cache_of_12_hours_30_minutes():
     steps = [(0, used(0), {}), (5, write, {}), (42_595, write, {}), (42_600, read, {})]
     steps.append((43_300, read, {}))
     # The write ends at 43,205 seconds, the read at 44,400.
-    assert paid(footer, *steps, **api)[-1] == ["API", "Cache Hot ≥18m20s"]
+    assert paid(footer, *steps, **api)[-1] == ["API", "Cache Hot ≥18m20s (override)"]
 
 
 def test_a_cache_of_12_hours_that_the_footer_saw_only_read():
     footer, api = CodexFooter(), {"TOKENPAK_CONNECTION": "api", "TOKENPAK_CACHE_TTL": "12h"}
     steps = [(0, used(1_000, 0, 1_000), {}), (5, used(2_000, 1_000, 1_000), {})]
-    assert paid(footer, *steps, **api)[-1] == ["API", "Cache Hot ≥30m00s"]
+    assert paid(footer, *steps, **api)[-1] == ["API", "Cache Hot ≥30m00s (override)"]
 
 
 @pytest.mark.parametrize("first,then", [("", "gpt-6-sol"), ("gpt-6-sol", "")])
@@ -1177,6 +1208,6 @@ def test_a_new_model_or_effort_makes_the_cache_cold(change):
     assert paid(footer, (20, used(2_000, 500, 900), {}), **api) == [["API", "Cache Hot ≥30m00s"]]
 
 
-def test_the_old_footer_does_not_change_without_the_badge():
+def test_chat_gpt_sign_in_keeps_stop_rule_without_the_badge():
     steps = [(0, used(0), {}), (5, used(1_000, 500), {})]
-    assert paid(CodexFooter(), *steps, items="cache-ttl")[-1] == ["Cache Hot ~30m00s"]
+    assert paid(CodexFooter(), *steps, items="cache-ttl")[-1] == ["Cache no documented expiry"]

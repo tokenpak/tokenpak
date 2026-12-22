@@ -56,9 +56,9 @@ PRICES = {
     "gpt-5.5-pro": (30, 180, 30, None),
     "gpt-5.4-pro": (30, 180, 30, None),
     "gpt-5.2-pro": (21, 168, 21, None),
-    "gemini-4-carbon": (4, 20, 0.20, None),
-    "gemini-4-neon": (3, 15, 0.15, None),
-    "gemini-4-hydrogen": (1.50, 7.50, 0.075, None),
+    "gemini-4-carbon": (4, 20, 0.20, 4.0),
+    "gemini-4-neon": (3, 15, 0.15, 3.0),
+    "gemini-4-hydrogen": (1.50, 7.50, 0.075, 1.50),
     "gemini-helium": (1.50, 7.50, 0.075, None),
     # The price from 2027-01-01 on. Until then Google asks half of it.
     "gemini-3.8-flash": (1.50, 7.50, 0.15, None),
