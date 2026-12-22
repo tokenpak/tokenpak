@@ -84,8 +84,7 @@ _PROCESS_DEAD = "dead-or-reused"
 _PROCESS_UNKNOWN = "unknown"
 _PROCESS_OBSERVED = "observed"
 _SAFE_TO_REMOVE = (
-    "Remove that file only when no Codex uses this home, in no container and on "
-    "no other computer. Then start again."
+    "Remove that file only when no Codex uses this home, in no container and on no other computer."
 )
 
 RETENTION_MAX_HOMES = 5
@@ -100,6 +99,15 @@ _RETENTION_RECEIPT_NAME = ".tokenpak-retention.jsonl"
 _RETENTION_QUARANTINE_PREFIX = ".tokenpak-quarantine."
 _RETENTION_QUARANTINE_RE = re.compile(rf"^{re.escape(_RETENTION_QUARANTINE_PREFIX)}[0-9a-f]{{32}}$")
 _RETENTION_MAX_RECEIPT_BYTES = 16 * 1024 * 1024
+
+
+def _print_start_beside(file: Path, pid: int | None) -> None:
+    number = "no readable PID" if pid is None else f"PID {pid}"
+    print(
+        f"tokenpak: starting Codex beside a session that may have ended: {file} ({number}). "
+        + _SAFE_TO_REMOVE,
+        file=sys.stderr,
+    )
 
 
 def _is_sentinel_temp_candidate(name: str) -> bool:
@@ -2332,6 +2340,7 @@ def _recover_sentinel_temps(
         if candidate is None:
             if phase == "transfer":
                 if join_unknown:
+                    _print_start_beside(path.parent / name, None)
                     interrupted = True
                     continue
                 raise HomeInUseError(
@@ -2366,7 +2375,8 @@ def _recover_sentinel_temps(
                 f"{path.parent / name}. {_SAFE_TO_REMOVE}"
             )
         if phase == "transfer":
-            if join_unknown:
+            if join_unknown and candidate.mode == MODE_SHARED:
+                _print_start_beside(path.parent / name, candidate.pid)
                 interrupted = True
                 continue
             raise HomeInUseError(
@@ -2492,7 +2502,13 @@ class SessionLease:
 
         ``join_unknown=False`` refuses when that session may only be a leftover.
         """
-        join_unknown = join_unknown and paths.mode == MODE_SHARED
+        # CODEX_HOME can also name a home that TokenPak made for one session.
+        join_unknown = (
+            join_unknown
+            and paths.mode == MODE_SHARED
+            and _generated_tokenpak_root(paths.home) is None
+            and _generated_tokenpak_root(paths.home.resolve()) is None
+        )
         home_fd: int | None = None
         owner_pid = pid if pid is not None else os.getpid()
         identity = _proc_identity(owner_pid, proc_root)
@@ -2512,12 +2528,16 @@ class SessionLease:
             sentinel and must not mutate it.
             """
             with _lease_guard(paths.home, home_fd=home_fd):
+                may_join = join_unknown
+                if may_join and _sentinel_stat(paths.pid_sentinel, home_fd) is not None:
+                    record = read_pid_sentinel(paths.pid_sentinel, dir_fd=home_fd)
+                    may_join = record is not None and record.mode == MODE_SHARED
                 if _recover_sentinel_temps(
                     paths.pid_sentinel,
                     dir_fd=home_fd,
                     proc_root=proc_root,
                     shared_home=paths.mode == MODE_SHARED,
-                    join_unknown=join_unknown,
+                    join_unknown=may_join,
                 ):
                     return False
                 if _sentinel_stat(paths.pid_sentinel, home_fd) is not None:
@@ -2535,7 +2555,8 @@ class SessionLease:
                         expected_home=paths.home,
                         proc_root=proc_root,
                     )
-                    if liveness == _PROCESS_UNKNOWN and join_unknown:
+                    if liveness == _PROCESS_UNKNOWN and may_join:
+                        _print_start_beside(paths.pid_sentinel, existing.pid)
                         return False
                     if process_liveness == _PROCESS_LIVE and liveness != _PROCESS_LIVE:
                         raise HomeInUseError(
