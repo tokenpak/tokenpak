@@ -14,6 +14,10 @@ from typing import Collection, Dict, Mapping, Optional
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
 from tokenpak.core import shared_json
+from tokenpak.core.provider_contracts import (
+    builtin_intercept_hosts,
+    builtin_provider_urls,
+)
 from tokenpak.models import estimate_cost
 from tokenpak.proxy.url_credentials import (
     credential_vendor_hint,
@@ -22,27 +26,15 @@ from tokenpak.proxy.url_credentials import (
     is_placeholder_credential,
 )
 
-# Provider base URLs
-PROVIDER_URLS = {
-    "anthropic": "https://api.anthropic.com",
-    "openai": "https://api.openai.com",
-    # openai-codex: ChatGPT subscription OAuth.  Clients address the standard
-    # /v1/responses surface; TokenPak rewrites it to the ChatGPT backend path.
-    "openai-codex": "https://chatgpt.com/backend-api",
-    "google": "https://generativelanguage.googleapis.com",
-}
+# Provider base URLs (derived from tokenpak.core.provider_contracts)
+PROVIDER_URLS = builtin_provider_urls()
 
 #: Starts of paths that only Google's Gemini API has. The last one is for files.
 GOOGLE_PATHS = ("/v1beta/", "/v1alpha/", "/upload/v1")
 
 # Hosts we intercept for logging/processing.
 # Custom providers registered in config.yaml are added at startup by config.py.
-INTERCEPT_HOSTS = {
-    "api.anthropic.com",
-    "api.openai.com",
-    "chatgpt.com",
-    "generativelanguage.googleapis.com",
-}
+INTERCEPT_HOSTS = builtin_intercept_hosts()
 
 _DEFAULT_ENDPOINT_PORTS = {"http": 80, "https": 443}
 _SENSITIVE_ENDPOINT_QUERY_KEYS = frozenset(

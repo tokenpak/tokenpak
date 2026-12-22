@@ -109,6 +109,12 @@ from tokenpak.cache.telemetry import get_collector as _get_cache_collector
 from tokenpak.core import shared_json
 from tokenpak.core.config import debug_log, get_stats_footer_enabled
 from tokenpak.core.reasoning import REASONING_EFFORTS
+from tokenpak.core.route_plan import (
+    RouteExecutionReceipt,
+    Transform,
+    classify_observed_cache_window,
+    write_session_cache_snapshot,
+)
 from tokenpak.dashboard.export_api import ExportAPI
 from tokenpak.dashboard.session_filter import (
     FilterParams,
@@ -191,7 +197,7 @@ from .request_body import READ_TIMEOUT_ENV as _READ_TIMEOUT_ENV
 from .request_body import ClientReader as _ClientReader
 from .request_body import ClientStalled as _ClientStalled
 from .request_body import read_timeout as _read_timeout
-from .route_policy import get_policy, is_byte_exact_request
+from .route_policy import build_route_plan, get_policy
 from .router import (
     GOOGLE_PATHS,
     INTERCEPT_HOSTS,
@@ -222,6 +228,7 @@ from .upstream_retry import (
 )
 from .url_credentials import (
     CREDENTIAL_QUERY_KEYS,
+    classify_connection_class,
     credential_vendor_mismatch,
     drop_google_key,
     error_text,
@@ -2704,19 +2711,40 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(err_body)
                 return
-        # Route classification and byte-exact policy MUST be decided before
-        # scrubbing so protected routes never get re-serialized or stripped of
-        # original compression by session-economics marker scrubbing.
+        # Route classification and authoritative immutable RoutePlan MUST be
+        # decided before scrubbing so protected routes never get re-serialized
+        # or stripped of original compression by session-economics marker scrubbing.
         _route = _classify_route(self.path, self.headers)
         _policy = get_policy(_route)
         _source_platform = _policy["platform_tag"]
-        _is_byte_preserved = is_byte_exact_request(
+        _host_provider = ps.router._detect_provider_from_host(urlparse(target_url).netloc)
+        if _host_provider == "unknown":
+            _host_provider = ""
+        _detected_provider = ""
+        if not _host_provider:
+            _cand = ps.router._detect_provider(self.path, dict(self.headers), body)
+            if _cand and _cand != "unknown":
+                _detected_provider = _cand
+        _plan_provider = (
+            ps.router._custom_provider_for_request(target_url, self.headers)
+            or _host_provider
+            or _detected_provider
+            or provider_from_url(target_url)
+            or "unknown"
+        )
+        _route_plan = build_route_plan(
             route=_route,
-            headers=dict(self.headers),
+            provider=_plan_provider,
             target_url=target_url,
+            headers=dict(self.headers),
             compilation_mode=ps.compilation_mode,
             should_intercept_host=should_log,
         )
+        _is_byte_preserved = _route_plan.is_byte_exact
+        _applied_transforms: list[Transform] = []
+        _skipped_transforms: list[tuple[Transform, str]] = []
+        _body_mutated_by_transform = False
+        _directive_stripped = False
         _body_before_scrub = body
         if body and not _is_byte_preserved and ps.compilation_mode != "transparent":
             # Scrub any previously-injected session-economics marker before
@@ -2772,6 +2800,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 return
 
         model = "unknown"
+        _logged_model = model
         input_tokens = 0
         sent_input_tokens = 0
         protected_tokens = 0
@@ -2824,6 +2853,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # Disabled with: spend_guard.enabled=false in config.yaml
         #            or: TOKENPAK_SPEND_GUARD_ENABLED=0
         _sg_admission_ticket = None  # rolling-cap in-flight spend ticket
+        _sg_evaluated = False
         _sg_anchor_body = body
         _sg_client_body = body
         _client_markers = cache_markers(body)
@@ -2870,10 +2900,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     ),
                 )
                 _sg_admission_ticket = getattr(_sg_outcome, "admission_ticket", None)
+                _sg_evaluated = (
+                    _sg_outcome.kind == "replay"
+                    or _sg_outcome.decision is not None
+                    or _sg_admission_ticket is not None
+                )
                 self._guard_accounting.admission_ticket = _sg_admission_ticket
                 # Forwarded outcomes update body for downstream pipeline.
                 if _sg_outcome.kind in ("forward", "forward_modified"):
                     if _sg_outcome.body is not None:
+                        if _sg_outcome.body != body:
+                            _directive_stripped = True
+                            if _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP):
+                                _applied_transforms.append(Transform.TPK_DIRECTIVE_STRIP)
                         body = _sg_outcome.body
                     _sg_anchor_body = body
                 elif _sg_outcome.kind == "replay":
@@ -3015,7 +3054,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     parse_and_strip_tip_header as _rr_strip_tip,
                                 )
 
-                                _, body = _rr_strip_tip(body)
+                                _, _rr_stripped = _rr_strip_tip(body)
+                                if _rr_stripped != body:
+                                    _directive_stripped = True
+                                    if _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP):
+                                        if Transform.TPK_DIRECTIVE_STRIP not in _applied_transforms:
+                                            _applied_transforms.append(
+                                                Transform.TPK_DIRECTIVE_STRIP
+                                            )
+                                    body = _rr_stripped
                             except Exception:
                                 pass
 
@@ -3147,9 +3194,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     else:
                         # Redacts JSON string values, so the body stays valid
                         # JSON and thinking blocks keep their signatures.
-                        _dlp_redacted = _dlp._redact_request_text(_dlp_text)
-                        if _dlp_redacted != _dlp_text:
-                            body = _dlp_redacted.encode("utf-8")
+                        if _route_plan.permits(Transform.DLP_REDACT):
+                            _dlp_redacted = _dlp._redact_request_text(_dlp_text)
+                            if _dlp_redacted != _dlp_text:
+                                body = _dlp_redacted.encode("utf-8")
+                                _applied_transforms.append(Transform.DLP_REDACT)
+                                _body_mutated_by_transform = True
+                        else:
+                            _skipped_transforms.append(
+                                (Transform.DLP_REDACT, "disallowed_by_route_plan")
+                            )
                 elif _dlp.mode == "block":
                     _dlp_findings = _dlp.scan_request_text(_dlp_text)
                     if _dlp_findings:
@@ -3221,6 +3275,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             try:
                 route = ps.router.route(target_url, dict(self.headers), body)
                 model = route.model
+                _logged_model = model
                 _usage_parser_provider = route.provider or "unknown"
             except Exception:
                 pass
@@ -3319,6 +3374,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 except Exception:
                     is_streaming = False
                 _injection_skip_reason = "byte_exact"
+                _skipped_transforms.append((Transform.VAULT_INJECT, _route_plan.policy_reason))
             else:
                 # READ-ONLY parse — body bytes must NOT be reconstructed from this dict
                 try:
@@ -3326,69 +3382,40 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
 
-                # Vault injection for json_inject routes (OpenClaw, SDK).
-                #
-                # Route policy has declared "vault_injection": "json_inject" for
-                # these routes all along, and nothing ever performed it: the only
-                # pipeline invocation lives in the byte-preserved branch above, so
-                # automatic context reached one client and silently skipped the
-                # rest. The stage itself already implements this mode.
-                #
-                # Only the vault stage runs here, not process_request(). The other
-                # pipeline stages — header forwarding, auth injection, byte restore
-                # — are already handled on this path by the code below, and running
-                # them again would double-apply them.
-                #
-                # This runs BEFORE the compression hook so injected context is
-                # compressed like any other context and is counted by the token
-                # accounting the hook returns. Injecting afterwards would ship it
-                # uncompressed and leave the counts describing the wrong body.
-                #
-                # Receipt extraction reuses `_read_injection_receipt` (same helper
-                # the byte-preserved branch above uses) so both paths sanitize the
-                # stage's `details` identically. The session write happens later,
-                # under `ps._session_lock`, alongside every other per-request
-                # counter update — not here, matching the byte-preserved branch
-                # above exactly (it does not call `_record_injection_in_session`
-                # inline either).
-                try:
-                    from tokenpak.proxy.adapters.utils import _detect_adapter
-                    from tokenpak.proxy.pipeline import PipelineResult as _PLResultJ
-                    from tokenpak.proxy.pipeline import stage_vault_injection
-                    from tokenpak.proxy.request import ProxyRequest as _PReqJ
-                    from tokenpak.proxy.request_pipeline import _resolve_session_id as _rsiJ
+                # Vault injection for normalized routes when permitted by RoutePlan.
+                if _route_plan.permits(Transform.VAULT_INJECT):
+                    try:
+                        from tokenpak.proxy.adapters.utils import _detect_adapter
+                        from tokenpak.proxy.pipeline import PipelineResult as _PLResultJ
+                        from tokenpak.proxy.pipeline import stage_vault_injection
+                        from tokenpak.proxy.request import ProxyRequest as _PReqJ
+                        from tokenpak.proxy.request_pipeline import _resolve_session_id as _rsiJ
 
-                    _prj = _PReqJ(
-                        method="POST",
-                        url=target_url,
-                        headers=dict(self.headers),
-                        body=body,
-                        source_platform=_source_platform,
-                        session_id=_rsiJ(self.headers, model),
-                    )
-                    # The vault stage's own adapter default (`adapter=None`) falls
-                    # back to detection against a blank path/headers pair inside
-                    # `_inject_vault_context_with_text`, which always resolves to
-                    # the passthrough format adapter — whose `inject_system_context`
-                    # is a hard no-op. That default is harmless on the
-                    # byte-preserved branch above (it only reads `injection_text`;
-                    # the byte-splice stage does the actual embedding), but
-                    # json_inject applies this adapter's return value directly as
-                    # the new body. Detect against the real request so a format
-                    # adapter that actually implements injection gets picked.
-                    _adapter = _detect_adapter(target_url, dict(self.headers), body)
-                    # json_inject mode applies the mutated body in-stage; a no-op
-                    # when the stage skips (disabled route, master switch off,
-                    # empty body) since `request.body` is left untouched then.
-                    _prj, _vstage = stage_vault_injection(_prj, _policy, adapter=_adapter)
-                    body = _prj.body
-                    (
-                        _injected_tokens,
-                        _injected_sources,
-                        _injection_skip_reason,
-                    ) = _read_injection_receipt(_PLResultJ(request=_prj, stages=[_vstage]))
-                except Exception:
-                    pass  # fail-open: vault injection failure must never break a request
+                        _body_before_vault = body
+                        _prj = _PReqJ(
+                            method="POST",
+                            url=target_url,
+                            headers=dict(self.headers),
+                            body=body,
+                            source_platform=_source_platform,
+                            session_id=_rsiJ(self.headers, model),
+                        )
+                        _adapter = _detect_adapter(target_url, dict(self.headers), body)
+                        _prj, _vstage = stage_vault_injection(_prj, _policy, adapter=_adapter)
+                        body = _prj.body
+                        if body != _body_before_vault:
+                            _applied_transforms.append(Transform.VAULT_INJECT)
+                            _body_mutated_by_transform = True
+                        (
+                            _injected_tokens,
+                            _injected_sources,
+                            _injection_skip_reason,
+                        ) = _read_injection_receipt(_PLResultJ(request=_prj, stages=[_vstage]))
+                    except Exception:
+                        pass  # fail-open: vault injection failure must never break a request
+                else:
+                    _injection_skip_reason = "disallowed_by_route_plan"
+                    _skipped_transforms.append((Transform.VAULT_INJECT, "disallowed_by_route_plan"))
 
             # Google streaming is signalled by URL, not body: path contains
             # streamGenerateContent or query param ?alt=sse.
@@ -3397,39 +3424,211 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             ):
                 is_streaming = True
 
-            if ps.request_hook and not _is_byte_preserved:
-                try:
-                    _hooked = ps.request_hook(body, model, trace)
-                    _compressed = _hooked[0] != body
-                    if is_anthropic_messages_url(target_url):
-                        # Other providers have no ``cache_control`` field, and
-                        # Google refuses a request with an unknown field.
-                        _marked_body = apply_stable_cache_control(_hooked[0])
-                        _markers_changed = _marked_body != _hooked[0]
-                        _hooked = (_marked_body, *_hooked[1:])
-                    body, sent_input_tokens, input_tokens, protected_tokens = _hooked
-                    if _compressed and sent_input_tokens:
-                        _removed_tokens = max(0, input_tokens - sent_input_tokens)
-                except Exception as hook_err:
-                    # Graceful degradation: compression failed — forward original request unchanged.
-                    # The user still gets a response; we log and track the event.
-                    import logging as _logging
+            # Tool schema normalization gated and attributed independently of CAPSULE.
+            if not _is_byte_preserved and body:
+                if _route_plan.permits(Transform.TOOL_SCHEMA_NORMALIZE):
+                    try:
+                        from tokenpak.proxy.tool_schema_registry import (
+                            get_registry as _get_tool_registry,
+                        )
 
-                    _logging.getLogger(__name__).warning(
-                        "tokenpak: compression failed (passthrough mode active): %s: %s — "
-                        "original request will be forwarded unchanged",
-                        type(hook_err).__name__,
-                        hook_err,
+                        _norm_body, _schema_changed = _get_tool_registry().normalize_request(body)
+                        if _norm_body is not None and _norm_body != body:
+                            body = _norm_body
+                            _applied_transforms.append(Transform.TOOL_SCHEMA_NORMALIZE)
+                            _body_mutated_by_transform = True
+                    except Exception:
+                        pass
+                else:
+                    _skipped_transforms.append(
+                        (Transform.TOOL_SCHEMA_NORMALIZE, "disallowed_by_route_plan")
                     )
-                    print(
-                        f"  ⚠ Compression failed ({type(hook_err).__name__}): {hook_err}\n"
-                        f"    → Forwarding original request (passthrough mode). "
-                        f"Run `tokenpak doctor` for diagnostics."
-                    )
-                    get_degradation_tracker().record_compression_failure(hook_err)
-                    sent_input_tokens = input_tokens
-                    _markers_changed = False
-                    # body is unchanged (assignment failed, original value retained)
+
+            if ps.request_hook and not _is_byte_preserved:
+                if _route_plan.permits(Transform.CAPSULE):
+                    try:
+                        from tokenpak.proxy.capsule_integration import (
+                            _SKIP_TOOL_SCHEMA_NORMALIZE,
+                        )
+
+                        _body_before_hook = body
+                        _skip_tok = _SKIP_TOOL_SCHEMA_NORMALIZE.set(True)
+                        try:
+                            _hooked = ps.request_hook(body, model, trace)
+                        finally:
+                            _SKIP_TOOL_SCHEMA_NORMALIZE.reset(_skip_tok)
+                        _hook_applied: list[Transform] = []
+                        _compressed = _hooked[0] != _body_before_hook
+                        if _compressed:
+                            _hook_applied.append(Transform.CAPSULE)
+                        if is_anthropic_messages_url(target_url) and _route_plan.permits(
+                            Transform.CACHE_MARKERS
+                        ):
+                            # Other providers have no ``cache_control`` field, and
+                            # Google refuses a request with an unknown field.
+                            _marked_body = apply_stable_cache_control(_hooked[0])
+                            _markers_changed = _marked_body != _hooked[0]
+                            if _markers_changed:
+                                _hook_applied.append(Transform.CACHE_MARKERS)
+                            _hooked = (_marked_body, *_hooked[1:])
+                        body, sent_input_tokens, input_tokens, protected_tokens = _hooked
+                        if _hook_applied:
+                            _applied_transforms.extend(_hook_applied)
+                            _body_mutated_by_transform = True
+                        if _compressed and sent_input_tokens:
+                            _removed_tokens = max(0, input_tokens - sent_input_tokens)
+                    except Exception as hook_err:
+                        # Graceful degradation: compression failed — forward original request unchanged.
+                        # The user still gets a response; we log and track the event.
+                        import logging as _logging
+
+                        _logging.getLogger(__name__).warning(
+                            "tokenpak: compression failed (passthrough mode active): %s: %s — "
+                            "original request will be forwarded unchanged",
+                            type(hook_err).__name__,
+                            hook_err,
+                        )
+                        print(
+                            f"  ⚠ Compression failed ({type(hook_err).__name__}): {hook_err}\n"
+                            f"    → Forwarding original request (passthrough mode). "
+                            f"Run `tokenpak doctor` for diagnostics."
+                        )
+                        get_degradation_tracker().record_compression_failure(hook_err)
+                        sent_input_tokens = input_tokens
+                        _markers_changed = False
+                        # body is unchanged (assignment failed, original value retained)
+                else:
+                    _skipped_transforms.append((Transform.CAPSULE, "disallowed_by_route_plan"))
+
+            # ── Post-transform final outbound DLP scan ──────────────────────
+            # Runs AFTER the last permitted transform so secrets introduced by
+            # vault injection, capsules, or hooks can never leave localhost.
+            if (
+                _body_mutated_by_transform
+                and os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0"
+                and body
+            ):
+                _post_dlp_mode = os.environ.get("TOKENPAK_DLP_MODE", "warn").strip().lower()
+                _post_dlp = None
+                try:
+                    import logging as _post_dlp_log
+
+                    from tokenpak.security.dlp import DLPScanner, _warn_findings
+
+                    _post_dlp = DLPScanner()
+                    _post_text = body.decode("utf-8", errors="replace")
+                    if _post_dlp.mode == "warn":
+                        _warn_findings(
+                            _post_dlp_log.getLogger(__name__),
+                            _post_dlp.scan_request_text(_post_text),
+                            hint=" (detected after outbound transform)",
+                        )
+                    elif _post_dlp.mode == "redact":
+                        if _route_plan.permits(Transform.DLP_REDACT):
+                            _post_redacted = _post_dlp._redact_request_text(_post_text)
+                            if _post_redacted != _post_text:
+                                body = _post_redacted.encode("utf-8")
+                                if Transform.DLP_REDACT not in _applied_transforms:
+                                    _applied_transforms.append(Transform.DLP_REDACT)
+                        else:
+                            _post_findings = _post_dlp.scan_request_text(_post_text)
+                            if _post_findings:
+                                _dlp_err = json.dumps(
+                                    {
+                                        "error": {
+                                            "type": "dlp_block_byte_exact",
+                                            "message": (
+                                                "Request blocked by post-transform DLP scanner "
+                                                "on a route where redaction is disallowed."
+                                            ),
+                                            "rule_ids": [f.rule_id for f in _post_findings],
+                                        }
+                                    }
+                                ).encode()
+                                self.send_response(403)
+                                self.send_header("Content-Type", "application/json")
+                                self.send_header("Content-Length", str(len(_dlp_err)))
+                                self.end_headers()
+                                self.wfile.write(_dlp_err)
+                                return
+                    elif _post_dlp.mode == "block":
+                        _post_findings = _post_dlp.scan_request_text(_post_text)
+                        if _post_findings:
+                            _warn_findings(
+                                _post_dlp_log.getLogger(__name__),
+                                _post_findings,
+                                action="detected after transform; request blocked",
+                            )
+                            _dlp_err = json.dumps(
+                                {
+                                    "error": {
+                                        "type": "dlp_block",
+                                        "message": (
+                                            f"Request blocked by final outbound DLP scanner: "
+                                            f"{len(_post_findings)} secret(s) detected after "
+                                            "context transform. Remove secrets before retrying."
+                                        ),
+                                        "rule_ids": [f.rule_id for f in _post_findings],
+                                    }
+                                }
+                            ).encode()
+                            self.send_response(403)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(_dlp_err)))
+                            self.end_headers()
+                            self.wfile.write(_dlp_err)
+                            return
+                except Exception as _post_dlp_exc:
+                    import logging as _post_dlp_log
+
+                    _active_post_mode = _post_dlp.mode if _post_dlp is not None else _post_dlp_mode
+                    if _active_post_mode in ("redact", "block"):
+                        _post_dlp_log.getLogger(__name__).warning(
+                            "tokenpak.dlp: post-transform scan error in %s mode (fail-closed): %s: %s",
+                            _active_post_mode,
+                            type(_post_dlp_exc).__name__,
+                            _post_dlp_exc,
+                        )
+                        _dlp_err = json.dumps(
+                            {
+                                "error": {
+                                    "type": "dlp_scan_error",
+                                    "message": (
+                                        f"Request blocked: final outbound DLP scanner failed "
+                                        f"while TOKENPAK_DLP_MODE={_active_post_mode} is active "
+                                        "(fail-closed)."
+                                    ),
+                                }
+                            }
+                        ).encode()
+                        self.send_response(403)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(_dlp_err)))
+                        self.end_headers()
+                        self.wfile.write(_dlp_err)
+                        return
+
+            # Keep pre-transform ``model`` untouched for ALL guard paths
+            # (preflight, durable admission, usage anchor, in-flight registry,
+            # and Codex routing — guard stays unchanged in PR-1.1a). Compute
+            # ``_logged_model`` from the post-transform body strictly for
+            # pricing and monitor.db logging, accepting only string values.
+            _logged_model = model
+            if _body_mutated_by_transform and body:
+                _parsed_final = None
+                try:
+                    _parsed_final = shared_json.read(body, "replace")
+                    if isinstance(_parsed_final, dict):
+                        _raw_model = _parsed_final.get("model")
+                        _transformed_model = (
+                            _raw_model.strip() if isinstance(_raw_model, str) else ""
+                        )
+                        _logged_model = _transformed_model or path_model(target_url) or "unknown"
+                except Exception:
+                    pass
+                finally:
+                    # Drop the dict ref immediately so shared_json.forget() releases it.
+                    _parsed_final = None
 
         if sent_input_tokens == 0:
             sent_input_tokens = input_tokens
@@ -3580,9 +3779,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         fwd_headers = {name: value.strip(" \t") for name, value in fwd_headers.items()}
         # Keep decoded JSON bytes in ``body`` for durable guard admission,
         # before_send observation, ledger hashing, and cache-marker counting,
-        # while sending exact raw encoded bytes in ``_wire_body`` on byte-exact
-        # routes when no permitted body edit occurred (leaving Codex zstd->JSON
-        # decode behavior untouched on openai/chatgpt targets).
+        # while sending exact raw encoded bytes in ``_wire_body`` on non-OpenAI
+        # byte-exact routes when no permitted body edit occurred (leaving OpenAI
+        # decoded JSON forwarding untouched).
         _wire_body = body
         _restored_raw_encoding = False
         if (
@@ -3706,6 +3905,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _client_supplied_upstream_auth = _has_upstream_credential(
             fwd_headers, target_url, ignore_placeholders=True
         )
+        _codex_injected = False
         if (
             not _is_custom_route
             and not _router_injected
@@ -3728,12 +3928,25 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     ]:
                         fwd_headers.pop(_ak, None)
                     fwd_headers["Authorization"] = f"Bearer {_codex_token}"
+                    _codex_injected = True
                     if _codex_account:
                         fwd_headers["chatgpt-account-id"] = _codex_account
                     fwd_headers.setdefault("OpenAI-Beta", "responses=experimental")
                     fwd_headers.setdefault("originator", "codex_cli_rs")
             except Exception:
                 pass  # fail-open: codex credential loading must not break requests
+
+        # Derive final read-only connection classification after proxy-side
+        # credential resolution (retaining only the classification enum, never
+        # any credential value).
+        if _codex_injected:
+            _final_connection_class = "subscription"
+        elif _custom_injected:
+            _final_connection_class = "api"
+        elif _router_injected:
+            _final_connection_class = classify_connection_class(fwd_headers, target_url)
+        else:
+            _final_connection_class = _route_plan.credential_class
 
         # The router injected the credential — still set the Codex-specific
         # beta/originator headers so ChatGPT backend routes the request.
@@ -4382,6 +4595,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     # the provider.
                     logger.debug("usage estimate unavailable", exc_info=True)
                 # After the estimate, which needs the counts of the earlier requests.
+                _response_completed = (
+                    bool(_guard_response_complete and sse_observation_buffer)
+                    if is_streaming
+                    else bool(_guard_response_complete)
+                )
                 if 200 <= _resp_status < 300:
                     try:
                         from .request_pipeline import _resolve_session_id
@@ -4390,6 +4608,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         if _guard_response_complete or (
                             is_streaming and stream_finished(sse_observation_buffer)
                         ):
+                            if not is_streaming or sse_observation_buffer:
+                                _response_completed = True
                             record_completed(
                                 _sg_anchor_body,
                                 model,
@@ -4400,9 +4620,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             )
                     except Exception:
                         logger.debug("TokenPakGuard usage anchor unavailable", exc_info=True)
+                _effective_log_model = (
+                    model if (_sg_evaluated or self._guard_accounting.ref) else _logged_model
+                )
                 _cost_observed = _cost_observation(
                     provider=_usage_parser_provider,
-                    model=model,
+                    model=_effective_log_model,
                     status_code=_resp_status,
                     usage=_provider_usage,
                     fallback_input_tokens=sent_input_tokens,
@@ -4429,7 +4652,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 else:
                     _guard_price = self._guard_accounting.price_usage(_cost_observed, model=model)
                     _price = price_request(
-                        model,
+                        _effective_log_model,
                         prompt_tokens=_prompt_tokens,
                         output_tokens=_cost_observed["output_tokens"],
                         read=_cost_observed["cache_read_tokens"],
@@ -4552,7 +4775,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if ps.monitor is not None:
                     try:
                         ps.monitor.log(
-                            model=model,
+                            model=_effective_log_model,
                             input_tokens=(
                                 _cost_observed["input_tokens"]
                                 if self._guard_accounting.ref
@@ -4651,6 +4874,53 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         )
                     except Exception:
                         pass  # DB errors must never break the request
+
+                # Read-only per-session execution receipt & footer cache snapshot
+                # (records observed 1h vs 5m cache creation window and connection
+                # class without ever mutating requests/responses or storing secrets).
+                try:
+                    _obs_window, _obs_ttl = classify_observed_cache_window(
+                        ephemeral_1h_input_tokens=cache_creation_1h_tokens,
+                        ephemeral_5m_input_tokens=cache_creation_5m_tokens,
+                        total_cache_creation_tokens=cache_creation_tokens,
+                    )
+                    _resp_ok = (
+                        isinstance(_final_upstream_status, int)
+                        and 200 <= _final_upstream_status < 300
+                        and _response_completed
+                    )
+                    _exec_receipt = RouteExecutionReceipt(
+                        route_plan=_route_plan,
+                        outcome="forwarded" if _resp_ok else "error",
+                        applied_transforms=tuple(_applied_transforms),
+                        skipped_transforms=tuple(_skipped_transforms),
+                        decision_reason=_route_plan.policy_reason,
+                        session_id=_mon_session_id,
+                        connection_class=_final_connection_class,
+                        cache_window=_obs_window,
+                        cache_creation_ephemeral_1h_input_tokens=int(cache_creation_1h_tokens or 0),
+                        cache_creation_ephemeral_5m_input_tokens=int(cache_creation_5m_tokens or 0),
+                        ttl_seconds=_obs_ttl,
+                        directive_stripped=_directive_stripped,
+                    )
+                    ps._record_execution_receipt(_exec_receipt)
+                    if (
+                        _mon_session_id
+                        and _resp_ok
+                        and os.environ.get("TOKENPAK_COMPANION_SESSION_DIR", "").strip()
+                    ):
+                        write_session_cache_snapshot(
+                            session_id=_mon_session_id,
+                            connection_class=_final_connection_class,
+                            ephemeral_1h_input_tokens=int(cache_creation_1h_tokens or 0),
+                            ephemeral_5m_input_tokens=int(cache_creation_5m_tokens or 0),
+                            total_cache_creation_tokens=int(cache_creation_tokens or 0),
+                            cache_read_tokens=int(cache_read_tokens or 0),
+                            provider=_route_plan.provider,
+                            response_ok=_resp_ok,
+                        )
+                except Exception:
+                    pass  # read-only receipt telemetry must never break request handling
 
                 # Record cache telemetry
                 try:
@@ -6256,6 +6526,11 @@ class ProxyServer:
         # Bounded LRU; never holds raw prompt content (hashes/fingerprints only).
         self._cache_prefix_state: OrderedDict[str, tuple[str, frozenset[str]]] = OrderedDict()
         self._cache_prefix_lock = threading.Lock()
+        # Per-session read-only execution receipts (cache window + connection class;
+        # never holds credential values).
+        self._session_receipts: OrderedDict[str, RouteExecutionReceipt] = OrderedDict()
+        self._session_receipt_lock = threading.Lock()
+        self.last_execution_receipt: RouteExecutionReceipt | None = None
         # Compression telemetry — writes events to ~/.tokenpak/compression_events.jsonl
         self.compression_stats = CompressionStats()
 
@@ -6526,6 +6801,21 @@ class ProxyServer:
         )
         self._signal_stop_thread = stop_thread
         stop_thread.start()
+
+    def _record_execution_receipt(self, receipt: RouteExecutionReceipt) -> None:
+        """Store the latest read-only per-session execution receipt in memory."""
+        with self._session_receipt_lock:
+            self.last_execution_receipt = receipt
+            if receipt.session_id:
+                self._session_receipts[receipt.session_id] = receipt
+                self._session_receipts.move_to_end(receipt.session_id)
+                while len(self._session_receipts) > 512:
+                    self._session_receipts.popitem(last=False)
+
+    def get_session_receipt(self, session_id: str) -> RouteExecutionReceipt | None:
+        """Return the latest read-only execution receipt for *session_id*, if any."""
+        with self._session_receipt_lock:
+            return self._session_receipts.get(session_id)
 
     def stop(self) -> None:
         """Serialize repeated/concurrent stop calls around the owned lifecycle."""
