@@ -262,6 +262,39 @@ def stage_auth_injection(
     return request, result
 
 
+def _build_builtin_full_pipeline_snapshots() -> tuple[frozenset[tuple[str, Any]], ...]:
+    from tokenpak.proxy.route_policy import (
+        _DEFAULT_POLICY,
+        _OPENCLAW_POLICY,
+        _SDK_POLICY,
+        ROUTE_DEFAULT,
+        ROUTE_POLICIES,
+    )
+
+    return tuple(
+        frozenset(builtin.items())
+        for builtin in (
+            ROUTE_POLICIES[ROUTE_DEFAULT],
+            _SDK_POLICY,
+            _OPENCLAW_POLICY,
+            _DEFAULT_POLICY,
+        )
+    )
+
+
+_BUILTIN_FULL_PIPELINE_SNAPSHOTS: tuple[frozenset[tuple[str, Any]], ...] = (
+    _build_builtin_full_pipeline_snapshots()
+)
+
+
+def _is_builtin_full_pipeline_policy(policy: Dict[str, Any]) -> bool:
+    """True only for unmodified built-in full-pipeline policies from ``get_policy()``."""
+    try:
+        return frozenset(policy.items()) in _BUILTIN_FULL_PIPELINE_SNAPSHOTS
+    except TypeError:
+        return False
+
+
 def stage_cache_control(
     request: ProxyRequest,
     policy: Dict[str, Any],
@@ -278,7 +311,10 @@ def stage_cache_control(
         result.skip_reason = "client_managed"
         return request, result
 
-    if policy.get("stable_cache_stamps") != "enabled":
+    if policy.get("stable_cache_stamps") == "disabled" or (
+        policy.get("stable_cache_stamps") != "enabled"
+        and not _is_builtin_full_pipeline_policy(policy)
+    ):
         result.skipped = True
         result.skip_reason = "stamps_disabled"
         return request, result
@@ -317,7 +353,11 @@ def stage_compaction(
     """
     result = StageResult(name="compaction")
 
-    if policy.get("compaction") != "enabled":
+    if (
+        policy.get("body") == "byte_preserved"
+        or policy.get("compaction") == "disabled"
+        or (policy.get("compaction") != "enabled" and not _is_builtin_full_pipeline_policy(policy))
+    ):
         result.skipped = True
         result.skip_reason = "disabled_by_policy"
         return request, result
@@ -355,7 +395,11 @@ def stage_ttl_hotfix(
     """
     result = StageResult(name="ttl_hotfix")
 
-    if policy.get("cache_cap") != "enabled":
+    if (
+        policy.get("cache_control") == "client_managed"
+        or policy.get("cache_cap") == "disabled"
+        or (policy.get("cache_cap") != "enabled" and not _is_builtin_full_pipeline_policy(policy))
+    ):
         result.skipped = True
         result.skip_reason = "cache_cap_disabled"
         return request, result

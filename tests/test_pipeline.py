@@ -261,7 +261,7 @@ class TestStageAuthInjection:
 
     def test_inject_from_pool(self):
         req = _make_request(headers={})
-        policy = get_policy(ROUTE_OPENCLAW)
+        policy = {"auth": "inject"}
 
         def mock_pool():
             return ("sk-pool-key-123", 0)
@@ -275,7 +275,7 @@ class TestStageAuthInjection:
 
     def test_inject_from_cli_token_fallback(self):
         req = _make_request(headers={})
-        policy = get_policy(ROUTE_OPENCLAW)
+        policy = {"auth": "inject"}
 
         def mock_cli():
             return "sk-cli-token-456"
@@ -287,7 +287,7 @@ class TestStageAuthInjection:
 
     def test_no_credentials_available(self):
         req = _make_request(headers={})
-        policy = get_policy(ROUTE_OPENCLAW)
+        policy = {"auth": "inject"}
         req, result = stage_auth_injection(req, policy, client_has_auth=False)
         assert result.skip_reason == "no_credentials_available"
 
@@ -476,13 +476,9 @@ class TestRoutePolicyIntegration:
             "auth",
             "body",
             "vault_injection",
-            "compaction",
             "cache_control",
-            "headers",
             "platform_tag",
             "cache_poison_removal",
-            "stable_cache_stamps",
-            "cache_cap",
         }
         for route_name, policy in ROUTE_POLICIES.items():
             missing = required - set(policy.keys())
@@ -491,11 +487,11 @@ class TestRoutePolicyIntegration:
     def test_claude_code_is_byte_preserved(self):
         policy = get_policy(ROUTE_CLAUDE_CODE)
         assert policy["body"] == "byte_preserved"
-        assert policy["compaction"] == "disabled"
+        assert policy["vault_injection"] == "disabled"
         assert policy["cache_control"] == "client_managed"
 
-    def test_openclaw_is_full_pipeline(self):
-        policy = get_policy(ROUTE_OPENCLAW)
+    def test_default_route_is_full_pipeline(self):
+        policy = get_policy(ROUTE_SDK)
         assert policy["body"] == "full_pipeline"
-        assert policy["compaction"] == "enabled"
-        assert policy["auth"] == "inject"
+        assert policy["auth"] == "passthrough"
+        assert policy["cache_control"] == "proxy_managed"

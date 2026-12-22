@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-21T22:37:26Z",
+  "generated_at": "2026-12-21T23:50:47Z",
   "package_version": "1.37.0",
   "symbols": [
     {
@@ -6004,6 +6004,26 @@
       "name": "profile_to_yaml"
     },
     {
+      "module": "tokenpak.core.provider_contracts",
+      "name": "BUILTIN_PROVIDER_SPECS"
+    },
+    {
+      "module": "tokenpak.core.provider_contracts",
+      "name": "ProviderRegistry"
+    },
+    {
+      "module": "tokenpak.core.provider_contracts",
+      "name": "ProviderSpec"
+    },
+    {
+      "module": "tokenpak.core.provider_contracts",
+      "name": "builtin_intercept_hosts"
+    },
+    {
+      "module": "tokenpak.core.provider_contracts",
+      "name": "builtin_provider_urls"
+    },
+    {
       "module": "tokenpak.core.registry",
       "name": "Block"
     },
@@ -6154,6 +6174,62 @@
     {
       "module": "tokenpak.core.retry",
       "name": "load_recent_retry_events"
+    },
+    {
+      "module": "tokenpak.core.route_plan",
+      "name": "BYTE_EXACT_TRANSFORMS"
+    },
+    {
+      "module": "tokenpak.core.route_plan",
+      "name": "BillingMode"
+    },
+    {
+      "module": "tokenpak.core.route_plan",
+      "name": "BodyPolicy"
+    },
+    {
+      "module": "tokenpak.core.route_plan",
+      "name": "CACHE_WINDOW_TTL_SECONDS"
+    },
+    {
+      "module": "tokenpak.core.route_plan",
+      "name": "CacheWindow"
+    },
+    {
+      "module": "tokenpak.core.route_plan",
+      "name": "ConnectionClass"
+    },
+    {
+      "module": "tokenpak.core.route_plan",
+      "name": "NORMALIZED_ROUTE_TRANSFORMS"
+    },
+    {
+      "module": "tokenpak.core.route_plan",
+      "name": "RouteExecutionReceipt"
+    },
+    {
+      "module": "tokenpak.core.route_plan",
+      "name": "RoutePlan"
+    },
+    {
+      "module": "tokenpak.core.route_plan",
+      "name": "Transform"
+    },
+    {
+      "module": "tokenpak.core.route_plan",
+      "name": "billing_mode_for_connection"
+    },
+    {
+      "module": "tokenpak.core.route_plan",
+      "name": "classify_observed_cache_window"
+    },
+    {
+      "module": "tokenpak.core.route_plan",
+      "name": "resolve_status_snapshot_dir"
+    },
+    {
+      "module": "tokenpak.core.route_plan",
+      "name": "write_session_cache_snapshot"
     },
     {
       "module": "tokenpak.core.runtime",
@@ -11913,6 +11989,10 @@
     },
     {
       "module": "tokenpak.proxy.custom_providers",
+      "name": "build_provider_registry"
+    },
+    {
+      "module": "tokenpak.proxy.custom_providers",
       "name": "get_provider_display_list"
     },
     {
@@ -13185,6 +13265,10 @@
     },
     {
       "module": "tokenpak.proxy.route_policy",
+      "name": "ROUTE_DEFAULT"
+    },
+    {
+      "module": "tokenpak.proxy.route_policy",
       "name": "ROUTE_OPENCLAW"
     },
     {
@@ -13194,6 +13278,10 @@
     {
       "module": "tokenpak.proxy.route_policy",
       "name": "ROUTE_SDK"
+    },
+    {
+      "module": "tokenpak.proxy.route_policy",
+      "name": "build_route_plan"
     },
     {
       "module": "tokenpak.proxy.route_policy",

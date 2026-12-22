@@ -32,6 +32,7 @@ from __future__ import annotations
 __all__ = (
     "CustomProvider",
     "build_custom_adapters",
+    "build_provider_registry",
     "get_provider_display_list",
     "load_custom_providers",
 )
@@ -44,6 +45,11 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Optional
 
+from tokenpak.core.provider_contracts import (
+    BUILTIN_PROVIDER_SPECS,
+    ProviderRegistry,
+    ProviderSpec,
+)
 from tokenpak.proxy.adapters.base import FormatAdapter, TokenCounter
 from tokenpak.proxy.adapters.canonical import CanonicalRequest
 from tokenpak.proxy.adapters.registry import AdapterRegistry
@@ -110,6 +116,41 @@ class CustomProvider:
         if parts is None:  # construction is validated by the loader
             raise ValueError(f"invalid custom-provider endpoint: {self.endpoint!r}")
         return parts[2]
+
+    def to_provider_spec(self) -> ProviderSpec:
+        """Convert this custom provider entry into a unified :class:`ProviderSpec`.
+
+        Uses the router's canonical ``custom-<name>`` namespace so custom
+        providers match ``CUSTOM_PROVIDER_ROUTES`` / ``CUSTOM_PROVIDER_HOSTS``
+        and never overwrite built-in providers, while registering the bare name
+        as a non-overriding alias when it does not collide with a built-in.
+        """
+        bare = self.name.strip().lower()
+        return ProviderSpec(
+            name=f"custom-{bare}",
+            base_url=self.endpoint,
+            wire_format=self.format,
+            api_key_env=self.api_key_env,
+            is_custom=True,
+            is_subscription_backend=False,
+            aliases=(bare,) if bare else (),
+            extra=dict(self.extra),
+        )
+
+
+def build_provider_registry(
+    custom_providers: Optional[list[CustomProvider]] = None,
+    *,
+    url_overrides: Optional[Mapping[str, str]] = None,
+) -> ProviderRegistry:
+    """Build a unified :class:`ProviderRegistry` from built-in and custom providers."""
+    registry = ProviderRegistry(BUILTIN_PROVIDER_SPECS)
+    providers = load_custom_providers() if custom_providers is None else custom_providers
+    for cp in providers:
+        registry.register(cp.to_provider_spec(), override=False)
+    if url_overrides:
+        registry = registry.with_overrides(url_overrides)
+    return registry
 
 
 def count_configured_providers() -> int:

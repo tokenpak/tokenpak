@@ -40,10 +40,15 @@ __all__ = (
 )
 
 
+import contextvars
 import logging
 from typing import TYPE_CHECKING, Optional, Protocol, Tuple
 
 from tokenpak.core import shared_json
+
+_SKIP_TOOL_SCHEMA_NORMALIZE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "tokenpak_skip_tool_schema_normalize", default=False
+)
 
 if TYPE_CHECKING:
     from .server import PipelineTrace, StageTrace
@@ -143,13 +148,14 @@ def capsule_request_hook(
             stage.details["skip_reason"] = "disabled"
             trace.stages.append(stage)
 
-        # ── Tool schema normalization (even when capsule builder is disabled) ──
-        try:
-            from tokenpak.proxy.tool_schema_registry import get_registry as _get_registry
+        # ── Tool schema normalization (skipped when server.py gates it independently) ──
+        if not _SKIP_TOOL_SCHEMA_NORMALIZE.get():
+            try:
+                from tokenpak.proxy.tool_schema_registry import get_registry as _get_registry
 
-            body, _schema_changed = _get_registry().normalize_request(body)
-        except Exception as _exc:
-            logger.debug("tool_schema_registry: normalization skipped (%s)", _exc)
+                body, _schema_changed = _get_registry().normalize_request(body)
+            except Exception as _exc:
+                logger.debug("tool_schema_registry: normalization skipped (%s)", _exc)
 
         # Chain to base hook if present
         if base_hook:
@@ -202,16 +208,17 @@ def capsule_request_hook(
             trace.stages.append(stage)
 
     # ── Tool schema normalization (Poison 3: freeze schemas for cache stability) ──
-    # Normalize tool schemas to bit-for-byte identical bytes on every request.
-    # This prevents cache misses caused by non-deterministic tool schema ordering.
-    try:
-        from tokenpak.proxy.tool_schema_registry import get_registry as _get_registry
+    # Normalize tool schemas to bit-for-byte identical bytes on every request
+    # unless the caller gates Transform.TOOL_SCHEMA_NORMALIZE independently.
+    if not _SKIP_TOOL_SCHEMA_NORMALIZE.get():
+        try:
+            from tokenpak.proxy.tool_schema_registry import get_registry as _get_registry
 
-        body, _schema_changed = _get_registry().normalize_request(body)
-        if _schema_changed:
-            sent_tokens = _estimate_tokens(body)
-    except Exception as _exc:
-        logger.debug("tool_schema_registry: normalization skipped (%s)", _exc)
+            body, _schema_changed = _get_registry().normalize_request(body)
+            if _schema_changed:
+                sent_tokens = _estimate_tokens(body)
+        except Exception as _exc:
+            logger.debug("tool_schema_registry: normalization skipped (%s)", _exc)
 
     # Chain to base hook if present
     if base_hook:
