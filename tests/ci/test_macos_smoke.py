@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import sys
 from hashlib import sha256
 from pathlib import Path
 
 import pytest
 import yaml
+
+from tests.ci._bash import workflow_bash
 
 ROOT = Path(__file__).resolve().parents[2]
 TEXT = (ROOT / ".github" / "workflows" / "macos-smoke.yml").read_text(encoding="utf-8")
@@ -90,7 +95,7 @@ EXPECTED = {
                 {
                     "name": "Run platform tests from the checkout",
                     "if": "${{ !cancelled() && steps.guard.outcome == 'success' }}",
-                    "run": "4bd95f425fc8cf09d6316dcd1a5c4f1453b3f7b58e8b7469c24b7c461a8f1422",
+                    "run": "09c5f3dfc120d133461547e760945f9ef96ac76bcfae2c430eb70ad5f9e04744",
                 },
             ],
         }
@@ -145,6 +150,8 @@ STILL_ANSWERS = '            echo "::error::The proxy still answers after stop."
         ('  exit "$code"\n', "  exit 0\n"),
         ("test_durable_reservations.py", "test_durable_reservations.py || true"),
         ("--durations=10", "--co"),
+        ("-o addopts= ", ""),
+        ("          grep -E '(^|[^0-9])[1-9][0-9]* passed' tests.txt\n", ""),
         ("--durations=10", "--durations=10 -k test_paths"),
         ("            tests/companion/test_codex_session_home.py \\\n", ""),
         ('          "$tokenpak" stop\n', ""),
@@ -185,6 +192,38 @@ def test_an_update_of_an_action_needs_no_change_here() -> None:
     updated, count = re.subn(r"@[0-9a-f]{40}\b", "@" + "0123456789" * 4, TEXT)
     assert count == 2
     assert _problems(updated) == []
+
+
+@pytest.mark.parametrize(
+    "content, options, passes",
+    [
+        ("def test_one(): pass", "", True),
+        ("def test_one(): assert False", "", False),
+        ("def test_one(): pass", "--collect-only", True),  # It runs all the same.
+        ("import pytest\ndef test_one(): pytest.skip()", "", False),
+        ("collect_ignore = []", "", False),
+    ],
+    ids=["passes", "fails", "ignores-addopts", "only-skipped", "no-tests"],
+)
+def test_the_test_step_needs_a_test_that_passed(
+    tmp_path: Path, content: str, options: str, passes: bool
+) -> None:
+    """The tail of the step, with one small test file."""
+    (job,) = yaml.safe_load(TEXT)["jobs"].values()
+    script = job["steps"][-1]["run"].replace("\\\n", " ")
+    command = re.sub(r"^.*?-m pytest", '"$PYTHON" -m pytest', script, flags=re.S)
+    command = re.sub(r"( +tests/\S+\.py)+", " test_small.py", command)
+    (tmp_path / "test_small.py").write_text(content, encoding="utf-8")
+    (tmp_path / "pytest.ini").write_text(f"[pytest]\naddopts = {options}\n", encoding="utf-8")
+    result = subprocess.run(
+        [workflow_bash(), "--noprofile", "--norc", "-eo", "pipefail", "-c", command],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHON": Path(sys.executable).as_posix()},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (result.returncode == 0) is passes, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("host, refused", [("192.0.2.1", True), ("127.0.0.1", False)])
