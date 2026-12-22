@@ -234,6 +234,24 @@ def test_a_live_request_always_replaces_the_handoff_of_its_session(live):
     assert "docs/b.md" in path.read_text(encoding="utf-8")
 
 
+def test_a_merged_reply_and_tool_output_keep_the_task_in_the_handoff(live):
+    task, word = "Repair the parser in src/parser.py", {"type": "text", "text": "word " * 60_000}
+    call = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "git push"}}
+    result = {"type": "tool_result", "tool_use_id": "t1", "content": "RAW-OUTPUT"}
+    for reply in ("yes", "[TPK: allow=once]"):
+        path = live(
+            [
+                {"role": "user", "content": [{"type": "text", "text": task}, word]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Started."}, call]},
+                {"role": "user", "content": [result, {"type": "text", "text": reply}]},
+            ]
+        )
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert saved["pak"]["reroute_metadata"]["next_task"].startswith(task)
+        assert task in saved["seed_prompt"] and "Bash (git push)" in saved["seed_prompt"]
+        assert "RAW-OUTPUT" not in path.read_text(encoding="utf-8")
+
+
 def test_a_question_replaces_only_what_no_live_request_of_its_session_wrote(recording_proxy, live):
     """In the names of earlier versions, these two sessions had the same file."""
     path = live(LONG, "a b")
