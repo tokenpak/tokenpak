@@ -6,6 +6,45 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.37.1] — 2026-12-22
+
+### Fixed
+
+- Prevent Codex AGENTS.md merge and uninstall from deleting trailing or user-edited content, with atomic UTF-8 writes. ([#889](https://github.com/tokenpak/tokenpak/pull/889))
+- Requests of Claude Code and of a Claude subscription reach the provider byte for byte and keep their 1-hour prompt cache. ([#900](https://github.com/tokenpak/tokenpak/pull/900))
+- `TOKENPAK_UPSTREAM_*` addresses that you set now work for normal HTTP requests. ([#900](https://github.com/tokenpak/tokenpak/pull/900), [#908](https://github.com/tokenpak/tokenpak/pull/908))
+- Spend Guard prices a Gemini request by the model in its address, which is the model that answers. Before, another model name in the body gave the price, also when a held request was approved.
+- The secret scan no longer takes a decorator in a diff, such as `+@pytest.fixture`, for an e-mail address.
+
+### Changed
+
+- The proxy no longer switches on the mirror addresses `tokenpak-openrouter`, `tokenpak-litellm` and `tokenpak-vercel-ai-gateway` by itself when it starts. Set the address of such a gateway yourself; the release log shows how. ([#900](https://github.com/tokenpak/tokenpak/pull/900))
+- Vault notes are no longer added to requests of Claude Code or of a Claude subscription. ([#900](https://github.com/tokenpak/tokenpak/pull/900))
+
+### Compatibility
+
+- The proxy refuses a request with a key that clearly belongs to another provider, or with the same key header more than once (HTTP 400), and a request with more than one `Content-Encoding` (HTTP 415). ([#873](https://github.com/tokenpak/tokenpak/pull/873), [#908](https://github.com/tokenpak/tokenpak/pull/908))
+- In DLP mode `redact`, a request that must reach the provider unchanged, such as one of Claude Code, gets HTTP 403 if it contains a secret, an e-mail address or a phone number. Before, the proxy changed the request. ([#900](https://github.com/tokenpak/tokenpak/pull/900))
+
+### Known issues
+
+- When the connection to a provider breaks after the proxy sent a request, or the provider answers with an error such as 503, the proxy can send the same request up to three times. The provider may charge for each send. A one-time approval in Spend Guard is affected too: one approval can lead to three sends. To prevent this, set `TOKENPAK_UPSTREAM_RETRIES=1` where the proxy starts, and restart the proxy. The cost: the proxy then does not repeat any request, also not after a refused connection, a timeout or the answers 429, 502, 503 and 504, and it opens a new connection for each request. With or without this setting, Spend Guard counts a request that ends with the answer 502 or 504 as free, although the provider may charge for it.
+- The DLP modes `redact` and `block` check only requests to a model for messages, not others such as `/v1/embeddings` and `/v1/completions`. They also miss text that is added after the scan, such as vault notes (`TOKENPAK_VAULT_INJECTION=1`, off by default), and a body in UTF-16. `redact` does not remove a secret that is the name of a JSON field.
+- Write the DLP mode in small letters and without spaces. `Block` acts as `warn`: secrets are sent.
+- In `redact` mode, an e-mail address also counts as a finding, and text such as `git@github.com` or `logo@2x.png` is taken for one. Requests of Claude Code and of a Claude subscription then get HTTP 403. Set `TOKENPAK_DLP_PII_EMAIL=0` to switch off the e-mail check.
+- Session Reroute can write a handoff file that contains secrets from your messages, in every DLP mode and also when the request is blocked. Set `TOKENPAK_REROUTE_WRITE_HANDOFF=0` to prevent this.
+- The proxy recognizes the provider of a key only if the key has a known form. If you remove a provider from the configuration, also remove its key from the clients that used it: a key without a known form can still go to OpenAI or Anthropic.
+- Spend Guard does not check a request whose body is not valid JSON.
+- If a Gemini request names one model in its address and another in its body, the ledger still records the model in the body and its price.
+
+### Security
+
+- Stop routing placeholder, proxy-auth, or non-OpenAI vendor credentials to ChatGPT Codex and reject clear cross-vendor API key mismatches before forwarding. ([#873](https://github.com/tokenpak/tokenpak/pull/873))
+- The check for keys of another provider also covers `/codex/*`, full addresses, keys in the URL and WebSocket connections. ([#908](https://github.com/tokenpak/tokenpak/pull/908))
+- In the DLP modes `redact` and `block`, a request is not sent if the scan fails. The scan also reads escaped JSON and WebSocket messages. ([#900](https://github.com/tokenpak/tokenpak/pull/900), [#908](https://github.com/tokenpak/tokenpak/pull/908))
+- The secret scan reads a compressed request that has an empty `Content-Encoding` line before the real one. Before, the request was sent without a scan.
+- The proxy no longer writes the text of a scanner error, which can quote the request, to its log or its output.
+
 ## [1.37.0] — 2026-12-20
 
 ### Added
