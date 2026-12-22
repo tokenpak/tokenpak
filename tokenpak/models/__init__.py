@@ -137,9 +137,8 @@ def estimate_cost(
         Estimated cost in dollars
     """
     # Resolve the same catalog entry for input, output, and cache prices.
-    pricing = get_pricing(model) if model else None
-    if pricing is not None:
-        pricing = pricing.for_prompt(input_tokens)
+    raw_pricing = get_pricing(model) if model else None
+    pricing = raw_pricing.for_prompt(input_tokens) if raw_pricing is not None else None
     input_rate = pricing.input_per_mtok if pricing is not None else _DEFAULT_INPUT_RATE
     output_rate = pricing.output_per_mtok if pricing is not None else _DEFAULT_OUTPUT_RATE
     # An explicit cache price takes precedence, including an explicit zero.
@@ -149,13 +148,18 @@ def estimate_cost(
         if pricing is not None and pricing.cache_read_per_mtok is not None
         else input_rate * 0.1
     )
-    cache_write_rate = (
-        pricing.cache_write_per_mtok
-        if pricing is not None and pricing.cache_write_per_mtok is not None
-        else input_rate * 1.25
-    )
     if cache_write_multiple is not None:
         cache_write_rate = input_rate * cache_write_multiple
+    elif raw_pricing is not None and raw_pricing.rate_bands:
+        from ._cache_pricing import model_rates as _model_rates
+
+        cache_write_rate = _model_rates(raw_pricing, input_tokens).write
+    else:
+        cache_write_rate = (
+            pricing.cache_write_per_mtok
+            if pricing is not None and pricing.cache_write_per_mtok is not None
+            else input_rate * 1.25
+        )
 
     # Calculate regular input (excluding cache tokens)
     regular_input = max(0, input_tokens - cache_read_tokens - cache_creation_tokens)

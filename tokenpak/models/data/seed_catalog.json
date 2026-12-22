@@ -2,7 +2,7 @@
   "_meta": {
     "version": "v5",
     "description": "Unified model registry seed data — costs are USD per 1,000,000 tokens",
-    "updated": "2026-12-19",
+    "updated": "2026-12-21",
     "sources": [
       {
         "url": "https://platform.claude.com/docs/en/about-claude/pricing",
@@ -220,19 +220,41 @@
       "2026-12-04 refresh: verified direct provider rates and existing workload bands. The catalog update date does not represent verification of every scalar row.",
       "2026-12-04 retained pricing review: historical marks documented tariffs, while estimate marks rows with an unverified rate or cache component. Retirement dates refer to the provider API. Gemini 1.5 rates are for prompts up to 128K and original Gemini 3 Pro rates are for prompts up to 200K.",
       "2026-12-19 refresh: every current Claude row and every row of OpenAI's standard text table was compared with the official pricing pages. Claude 5.5 and 5.2, Claude Opus 4.1 and 4, GPT-6 and the GPT-5 pro models got their own rows; long-prompt bands were added where the provider charges more above a prompt size",
-      "Gemini (2026-12-19): rows have Google's standard paid price for text. 'gemini-3.8-flash', 'gemini-3.6-flash' and the names that Google sends to them have the price from 2027-01-01 on; until then Google asks half of it. From 2027-01-12 on, Google also charges cache writes of Gemini 4 models with 1.25 times the input price; these rows have no price for that yet."
+      "Gemini (2026-12-19): rows have Google's standard paid price for text. 'gemini-3.8-flash', 'gemini-3.6-flash' and the names that Google sends to them have the price from 2027-01-01 on; until then Google asks half of it. From 2027-01-12 on, Google also charges cache writes of Gemini 4 models with 1.25 times the input price.",
+      "2026-12-21 cache band refresh (PR-C4d): added OpenAI GPT-5.6+ 12h cache-write bands (43200s, 2.5x input; https://developers.openai.com/api/docs/guides/prompt-caching), Gemini 4 dated 2027-01-12T00:00:00Z standard cache-write bands (300s, 1.25x input, batch excluded; https://aistudio.google.com/docs/caching), and refreshed fallback provider_cache_multipliers to current family rates (openai read 0.10 / write 1.25; google read 0.05 / write 1.0)."
     ]
   },
   "provider_cache_multipliers": {
-    "anthropic": {"read": 0.10, "write": 1.25},
-    "openai": {"read": 0.50, "write": 1.0},
-    "google": {"read": 0.25, "write": 1.0}
+    "anthropic": {
+      "read": 0.1,
+      "write": 1.25
+    },
+    "openai": {
+      "read": 0.1,
+      "write": 1.25
+    },
+    "google": {
+      "read": 0.05,
+      "write": 1.0
+    }
   },
   "shadow_targets": {
-    "anthropic-haiku": {"url": "https://api.anthropic.com/v1/messages", "model": "claude-haiku-4-5"},
-    "haiku": {"url": "https://api.anthropic.com/v1/messages", "model": "claude-haiku-4-5"},
-    "anthropic-sonnet": {"url": "https://api.anthropic.com/v1/messages", "model": "claude-sonnet-4-6"},
-    "sonnet": {"url": "https://api.anthropic.com/v1/messages", "model": "claude-sonnet-4-6"}
+    "anthropic-haiku": {
+      "url": "https://api.anthropic.com/v1/messages",
+      "model": "claude-haiku-4-5"
+    },
+    "haiku": {
+      "url": "https://api.anthropic.com/v1/messages",
+      "model": "claude-haiku-4-5"
+    },
+    "anthropic-sonnet": {
+      "url": "https://api.anthropic.com/v1/messages",
+      "model": "claude-sonnet-4-6"
+    },
+    "sonnet": {
+      "url": "https://api.anthropic.com/v1/messages",
+      "model": "claude-sonnet-4-6"
+    }
   },
   "context_windows": {
     "claude-fable-5-2": 1000000,
@@ -745,10 +767,10 @@
     "claude-fable-5-1": {
       "provider": "anthropic",
       "tier": 4,
-      "input": 10.00,
-      "output": 50.00,
+      "input": 10.0,
+      "output": 50.0,
       "cache_read": 0.25,
-      "cache_write": 12.50,
+      "cache_write": 12.5,
       "translations": {},
       "aliases": [],
       "pricing_bands": [
@@ -819,10 +841,10 @@
     "claude-fable-5": {
       "provider": "anthropic",
       "tier": 4,
-      "input": 10.00,
-      "output": 50.00,
-      "cache_read": 1.00,
-      "cache_write": 12.50,
+      "input": 10.0,
+      "output": 50.0,
+      "cache_read": 1.0,
+      "cache_write": 12.5,
       "translations": {},
       "aliases": [],
       "pricing_bands": [
@@ -893,29 +915,29 @@
     "claude-mythos-5-1": {
       "provider": "anthropic",
       "tier": 4,
-      "input": 10.00,
-      "output": 50.00,
+      "input": 10.0,
+      "output": 50.0,
       "cache_read": 0.25,
-      "cache_write": 12.50,
+      "cache_write": 12.5,
       "translations": {},
       "aliases": []
     },
     "claude-mythos-5": {
       "provider": "anthropic",
       "tier": 4,
-      "input": 10.00,
-      "output": 50.00,
-      "cache_read": 1.00,
-      "cache_write": 12.50,
+      "input": 10.0,
+      "output": 50.0,
+      "cache_read": 1.0,
+      "cache_write": 12.5,
       "translations": {},
       "aliases": []
     },
     "claude-opus-5": {
       "provider": "anthropic",
       "tier": 4,
-      "input": 5.00,
-      "output": 25.00,
-      "cache_read": 0.50,
+      "input": 5.0,
+      "output": 25.0,
+      "cache_read": 0.5,
       "cache_write": 6.25,
       "translations": {},
       "aliases": [],
@@ -987,10 +1009,10 @@
     "claude-sonnet-5": {
       "provider": "anthropic",
       "tier": 2,
-      "input": 2.00,
-      "output": 10.00,
-      "cache_read": 0.20,
-      "cache_write": 2.50,
+      "input": 2.0,
+      "output": 10.0,
+      "cache_read": 0.2,
+      "cache_write": 2.5,
       "translations": {},
       "aliases": [],
       "pricing_bands": [
@@ -1061,9 +1083,9 @@
     "claude-opus-4-8": {
       "provider": "anthropic",
       "tier": 4,
-      "input": 5.00,
-      "output": 25.00,
-      "cache_read": 0.50,
+      "input": 5.0,
+      "output": 25.0,
+      "cache_read": 0.5,
       "cache_write": 6.25,
       "translations": {
         "bedrock": "anthropic.claude-opus-4-8-v1:0",
@@ -1138,9 +1160,9 @@
     "claude-opus-4-7": {
       "provider": "anthropic",
       "tier": 4,
-      "input": 5.00,
-      "output": 25.00,
-      "cache_read": 0.50,
+      "input": 5.0,
+      "output": 25.0,
+      "cache_read": 0.5,
       "cache_write": 6.25,
       "translations": {
         "bedrock": "anthropic.claude-opus-4-7-v1:0",
@@ -1215,15 +1237,17 @@
     "claude-opus-4-6": {
       "provider": "anthropic",
       "tier": 4,
-      "input": 5.00,
-      "output": 25.00,
-      "cache_read": 0.50,
+      "input": 5.0,
+      "output": 25.0,
+      "cache_read": 0.5,
       "cache_write": 6.25,
       "translations": {
         "bedrock": "anthropic.claude-opus-4-6-20260101-v1:0",
         "vertex": "claude-opus-4-6@20260101"
       },
-      "aliases": ["opus"],
+      "aliases": [
+        "opus"
+      ],
       "pricing_bands": [
         {
           "id": "standard-global-text-300s",
@@ -1292,9 +1316,9 @@
     "claude-opus-4-5": {
       "provider": "anthropic",
       "tier": 3,
-      "input": 5.00,
-      "output": 25.00,
-      "cache_read": 0.50,
+      "input": 5.0,
+      "output": 25.0,
+      "cache_read": 0.5,
       "cache_write": 6.25,
       "translations": {},
       "aliases": []
@@ -1302,9 +1326,9 @@
     "claude-sonnet-4-6": {
       "provider": "anthropic",
       "tier": 2,
-      "input": 3.00,
-      "output": 15.00,
-      "cache_read": 0.30,
+      "input": 3.0,
+      "output": 15.0,
+      "cache_read": 0.3,
       "cache_write": 3.75,
       "translations": {
         "bedrock": "anthropic.claude-sonnet-4-6-20260101-v1:0",
@@ -1379,9 +1403,9 @@
     "claude-sonnet-4-5": {
       "provider": "anthropic",
       "tier": 2,
-      "input": 3.00,
-      "output": 15.00,
-      "cache_read": 0.30,
+      "input": 3.0,
+      "output": 15.0,
+      "cache_read": 0.3,
       "cache_write": 3.75,
       "translations": {
         "bedrock": "anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -1394,9 +1418,9 @@
     "claude-haiku-4-5": {
       "provider": "anthropic",
       "tier": 1,
-      "input": 1.00,
-      "output": 5.00,
-      "cache_read": 0.10,
+      "input": 1.0,
+      "output": 5.0,
+      "cache_read": 0.1,
       "cache_write": 1.25,
       "translations": {},
       "aliases": [],
@@ -1468,10 +1492,10 @@
     "claude-haiku-3-5": {
       "provider": "anthropic",
       "tier": 1,
-      "input": 0.80,
-      "output": 4.00,
+      "input": 0.8,
+      "output": 4.0,
       "cache_read": 0.08,
-      "cache_write": 1.00,
+      "cache_write": 1.0,
       "translations": {},
       "aliases": [],
       "price_status": "historical",
@@ -1480,53 +1504,59 @@
     "claude-3-5-sonnet-20241022": {
       "provider": "anthropic",
       "tier": 2,
-      "input": 3.00,
-      "output": 15.00,
-      "cache_read": 0.30,
+      "input": 3.0,
+      "output": 15.0,
+      "cache_read": 0.3,
       "cache_write": 3.75,
       "translations": {
         "bedrock": "anthropic.claude-3-5-sonnet-20241022-v2:0",
         "vertex": "claude-3-5-sonnet@20241022"
       },
-      "aliases": ["claude-3-5-sonnet-latest"],
+      "aliases": [
+        "claude-3-5-sonnet-latest"
+      ],
       "price_status": "historical",
       "retired_on": "2025-10-28"
     },
     "claude-3-5-haiku-20241022": {
       "provider": "anthropic",
       "tier": 1,
-      "input": 0.80,
-      "output": 4.00,
+      "input": 0.8,
+      "output": 4.0,
       "cache_read": 0.08,
-      "cache_write": 1.00,
+      "cache_write": 1.0,
       "translations": {
         "bedrock": "anthropic.claude-3-5-haiku-20241022-v1:0",
         "vertex": "claude-3-5-haiku@20241022"
       },
-      "aliases": ["claude-3-5-haiku-latest"],
+      "aliases": [
+        "claude-3-5-haiku-latest"
+      ],
       "price_status": "historical",
       "retired_on": "2026-02-19"
     },
     "claude-3-opus-20240229": {
       "provider": "anthropic",
       "tier": 3,
-      "input": 15.00,
-      "output": 75.00,
-      "cache_read": 1.50,
+      "input": 15.0,
+      "output": 75.0,
+      "cache_read": 1.5,
       "cache_write": 18.75,
       "translations": {
         "bedrock": "anthropic.claude-3-opus-20240229-v1:0",
         "vertex": "claude-3-opus@20240229"
       },
-      "aliases": ["claude-3-opus-latest"],
+      "aliases": [
+        "claude-3-opus-latest"
+      ],
       "price_status": "historical",
       "retired_on": "2026-01-05"
     },
     "claude-3-sonnet-20240229": {
       "provider": "anthropic",
       "tier": 2,
-      "input": 3.00,
-      "output": 15.00,
+      "input": 3.0,
+      "output": 15.0,
       "cache_read": null,
       "cache_write": null,
       "translations": {
@@ -1543,7 +1573,7 @@
       "input": 0.25,
       "output": 1.25,
       "cache_read": 0.03,
-      "cache_write": 0.30,
+      "cache_write": 0.3,
       "translations": {
         "bedrock": "anthropic.claude-3-haiku-20240307-v1:0",
         "vertex": "claude-3-haiku@20240307"
@@ -1623,6 +1653,68 @@
             "source_url": "https://developers.openai.com/api/docs/pricing",
             "verified_at": "2026-12-19T06:08:42Z"
           }
+        },
+        {
+          "id": "standard-global-text-43200s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 8,
+            "output": 40,
+            "cache_read": 0.4,
+            "cache_write": 20.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
+        },
+        {
+          "id": "standard-global-text-43200s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 16,
+            "output": 60,
+            "cache_read": 0.8,
+            "cache_write": 40.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
         }
       ]
     },
@@ -1696,6 +1788,68 @@
             "source": "official",
             "source_url": "https://developers.openai.com/api/docs/pricing",
             "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-43200s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 8,
+            "output": 40,
+            "cache_read": 0.4,
+            "cache_write": 20.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
+        },
+        {
+          "id": "standard-global-text-43200s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 16,
+            "output": 60,
+            "cache_read": 0.8,
+            "cache_write": 40.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
           }
         }
       ]
@@ -1771,6 +1925,68 @@
             "source_url": "https://developers.openai.com/api/docs/pricing",
             "verified_at": "2026-12-19T06:08:42Z"
           }
+        },
+        {
+          "id": "standard-global-text-43200s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 10,
+            "output": 50,
+            "cache_read": 1,
+            "cache_write": 25.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
+        },
+        {
+          "id": "standard-global-text-43200s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 20,
+            "output": 75,
+            "cache_read": 2,
+            "cache_write": 50.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
         }
       ]
     },
@@ -1844,6 +2060,68 @@
             "source": "official",
             "source_url": "https://developers.openai.com/api/docs/pricing",
             "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-43200s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 2,
+            "output": 10,
+            "cache_read": 0.1,
+            "cache_write": 5.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
+        },
+        {
+          "id": "standard-global-text-43200s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 4,
+            "output": 15,
+            "cache_read": 0.2,
+            "cache_write": 10.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
           }
         }
       ]
@@ -1919,6 +2197,68 @@
             "source_url": "https://developers.openai.com/api/docs/pricing",
             "verified_at": "2026-12-19T06:08:42Z"
           }
+        },
+        {
+          "id": "standard-global-text-43200s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 2,
+            "output": 10,
+            "cache_read": 0.1,
+            "cache_write": 5.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
+        },
+        {
+          "id": "standard-global-text-43200s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 4,
+            "output": 15,
+            "cache_read": 0.2,
+            "cache_write": 10.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
         }
       ]
     },
@@ -1992,6 +2332,68 @@
             "source": "official",
             "source_url": "https://developers.openai.com/api/docs/pricing",
             "verified_at": "2026-12-19T06:08:42Z"
+          }
+        },
+        {
+          "id": "standard-global-text-43200s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 2,
+            "output": 10,
+            "cache_read": 0.2,
+            "cache_write": 5.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
+        },
+        {
+          "id": "standard-global-text-43200s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 4,
+            "output": 15,
+            "cache_read": 0.4,
+            "cache_write": 10.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
           }
         }
       ]
@@ -2067,6 +2469,68 @@
             "source_url": "https://developers.openai.com/api/docs/pricing",
             "verified_at": "2026-12-19T06:08:42Z"
           }
+        },
+        {
+          "id": "standard-global-text-43200s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 1,
+            "output": 5,
+            "cache_read": 0.05,
+            "cache_write": 2.5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
+        },
+        {
+          "id": "standard-global-text-43200s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 2,
+            "output": 7.5,
+            "cache_read": 0.1,
+            "cache_write": 5.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
         }
       ]
     },
@@ -2141,14 +2605,76 @@
             "source_url": "https://developers.openai.com/api/docs/pricing",
             "verified_at": "2026-12-19T06:08:42Z"
           }
+        },
+        {
+          "id": "standard-global-text-43200s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 0.1,
+            "output": 0.5,
+            "cache_read": 0.01,
+            "cache_write": 0.25
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
+        },
+        {
+          "id": "standard-global-text-43200s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 0.2,
+            "output": 0.75,
+            "cache_read": 0.02,
+            "cache_write": 0.5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
         }
       ]
     },
     "gpt-4o": {
       "provider": "openai",
       "tier": 2,
-      "input": 2.50,
-      "output": 10.00,
+      "input": 2.5,
+      "output": 10.0,
       "cache_read": 1.25,
       "cache_write": null,
       "translations": {},
@@ -2158,7 +2684,7 @@
       "provider": "openai",
       "tier": 1,
       "input": 0.15,
-      "output": 0.60,
+      "output": 0.6,
       "cache_read": 0.075,
       "cache_write": null,
       "translations": {},
@@ -2167,8 +2693,8 @@
     "gpt-4-turbo": {
       "provider": "openai",
       "tier": 3,
-      "input": 10.00,
-      "output": 30.00,
+      "input": 10.0,
+      "output": 30.0,
       "cache_read": null,
       "cache_write": null,
       "translations": {},
@@ -2179,9 +2705,9 @@
     "gpt-4.1": {
       "provider": "openai",
       "tier": 2,
-      "input": 2.00,
-      "output": 8.00,
-      "cache_read": 0.50,
+      "input": 2.0,
+      "output": 8.0,
+      "cache_read": 0.5,
       "cache_write": null,
       "translations": {},
       "aliases": []
@@ -2189,9 +2715,9 @@
     "gpt-4.1-mini": {
       "provider": "openai",
       "tier": 1,
-      "input": 0.40,
-      "output": 1.60,
-      "cache_read": 0.10,
+      "input": 0.4,
+      "output": 1.6,
+      "cache_read": 0.1,
       "cache_write": null,
       "translations": {},
       "aliases": []
@@ -2199,8 +2725,8 @@
     "gpt-4.1-nano": {
       "provider": "openai",
       "tier": 1,
-      "input": 0.10,
-      "output": 0.40,
+      "input": 0.1,
+      "output": 0.4,
       "cache_read": 0.025,
       "cache_write": null,
       "translations": {},
@@ -2211,9 +2737,9 @@
     "o3": {
       "provider": "openai",
       "tier": 3,
-      "input": 2.00,
-      "output": 8.00,
-      "cache_read": 0.50,
+      "input": 2.0,
+      "output": 8.0,
+      "cache_read": 0.5,
       "cache_write": null,
       "translations": {},
       "aliases": []
@@ -2221,8 +2747,8 @@
     "o3-mini": {
       "provider": "openai",
       "tier": 1,
-      "input": 1.10,
-      "output": 4.40,
+      "input": 1.1,
+      "output": 4.4,
       "cache_read": 0.55,
       "cache_write": null,
       "translations": {},
@@ -2233,8 +2759,8 @@
     "o4-mini": {
       "provider": "openai",
       "tier": 1,
-      "input": 1.10,
-      "output": 4.40,
+      "input": 1.1,
+      "output": 4.4,
       "cache_read": 0.275,
       "cache_write": null,
       "translations": {},
@@ -2245,8 +2771,8 @@
     "o1": {
       "provider": "openai",
       "tier": 3,
-      "input": 15.00,
-      "output": 60.00,
+      "input": 15.0,
+      "output": 60.0,
       "cache_read": 7.5,
       "cache_write": null,
       "translations": {},
@@ -2257,8 +2783,8 @@
     "o1-mini": {
       "provider": "openai",
       "tier": 1,
-      "input": 1.10,
-      "output": 4.40,
+      "input": 1.1,
+      "output": 4.4,
       "cache_read": 0.55,
       "cache_write": null,
       "translations": {},
@@ -2269,12 +2795,14 @@
     "gpt-5.6-sol": {
       "provider": "openai",
       "tier": 4,
-      "input": 5.00,
-      "output": 30.00,
-      "cache_read": 0.50,
+      "input": 5.0,
+      "output": 30.0,
+      "cache_read": 0.5,
       "cache_write": 6.25,
       "translations": {},
-      "aliases": ["gpt-5.6"],
+      "aliases": [
+        "gpt-5.6"
+      ],
       "pricing_bands": [
         {
           "id": "standard-global-text-1800s-short",
@@ -2337,16 +2865,78 @@
             "source_url": "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
             "verified_at": "2026-12-04T00:48:31Z"
           }
+        },
+        {
+          "id": "standard-global-text-43200s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 5,
+            "output": 30,
+            "cache_read": 0.5,
+            "cache_write": 12.5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
+        },
+        {
+          "id": "standard-global-text-43200s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 10,
+            "output": 45,
+            "cache_read": 1,
+            "cache_write": 25.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
         }
       ]
     },
     "gpt-5.6-terra": {
       "provider": "openai",
       "tier": 2,
-      "input": 2.00,
-      "output": 12.00,
-      "cache_read": 0.20,
-      "cache_write": 2.50,
+      "input": 2.0,
+      "output": 12.0,
+      "cache_read": 0.2,
+      "cache_write": 2.5,
       "translations": {},
       "aliases": [],
       "pricing_bands": [
@@ -2411,14 +3001,76 @@
             "source_url": "https://developers.openai.com/api/docs/pricing",
             "verified_at": "2026-12-19T06:08:42Z"
           }
+        },
+        {
+          "id": "standard-global-text-43200s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 2,
+            "output": 12,
+            "cache_read": 0.2,
+            "cache_write": 5.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
+        },
+        {
+          "id": "standard-global-text-43200s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 4,
+            "output": 18,
+            "cache_read": 0.4,
+            "cache_write": 10.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
         }
       ]
     },
     "gpt-5.6-luna": {
       "provider": "openai",
       "tier": 1,
-      "input": 0.20,
-      "output": 1.20,
+      "input": 0.2,
+      "output": 1.2,
       "cache_read": 0.02,
       "cache_write": 0.25,
       "translations": {},
@@ -2485,6 +3137,68 @@
             "source_url": "https://developers.openai.com/api/docs/pricing",
             "verified_at": "2026-12-19T06:08:42Z"
           }
+        },
+        {
+          "id": "standard-global-text-43200s-short",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 272001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 0.2,
+            "output": 1.2,
+            "cache_read": 0.02,
+            "cache_write": 0.5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
+        },
+        {
+          "id": "standard-global-text-43200s-long",
+          "selectors": {
+            "min_input_tokens": 272001,
+            "max_input_tokens": 922001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 43200
+          },
+          "rates": {
+            "input": 0.4,
+            "output": 1.8,
+            "cache_read": 0.04,
+            "cache_write": 1.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+            "verified_at": "2026-12-20T00:00:00Z"
+          }
         }
       ]
     },
@@ -2531,9 +3245,9 @@
     "gpt-5.5": {
       "provider": "openai",
       "tier": 4,
-      "input": 5.00,
-      "output": 30.00,
-      "cache_read": 0.50,
+      "input": 5.0,
+      "output": 30.0,
+      "cache_read": 0.5,
       "cache_write": null,
       "translations": {},
       "aliases": [],
@@ -2611,8 +3325,8 @@
     "gpt-5.4": {
       "provider": "openai",
       "tier": 4,
-      "input": 2.50,
-      "output": 15.00,
+      "input": 2.5,
+      "output": 15.0,
       "cache_read": 0.25,
       "cache_write": null,
       "translations": {},
@@ -2652,7 +3366,7 @@
       "provider": "openai",
       "tier": 1,
       "input": 0.75,
-      "output": 4.50,
+      "output": 4.5,
       "cache_read": 0.075,
       "cache_write": null,
       "translations": {},
@@ -2661,7 +3375,7 @@
     "gpt-5.4-nano": {
       "provider": "openai",
       "tier": 1,
-      "input": 0.20,
+      "input": 0.2,
       "output": 1.25,
       "cache_read": 0.02,
       "cache_write": null,
@@ -2682,7 +3396,7 @@
       "provider": "openai",
       "tier": 4,
       "input": 1.75,
-      "output": 14.00,
+      "output": 14.0,
       "cache_read": 0.175,
       "cache_write": null,
       "translations": {},
@@ -2692,7 +3406,7 @@
       "provider": "openai",
       "tier": 4,
       "input": 1.25,
-      "output": 10.00,
+      "output": 10.0,
       "cache_read": 0.125,
       "cache_write": null,
       "translations": {},
@@ -2702,7 +3416,7 @@
       "provider": "openai",
       "tier": 4,
       "input": 1.25,
-      "output": 10.00,
+      "output": 10.0,
       "cache_read": 0.125,
       "cache_write": null,
       "translations": {},
@@ -2712,7 +3426,7 @@
       "provider": "openai",
       "tier": 1,
       "input": 0.25,
-      "output": 2.00,
+      "output": 2.0,
       "cache_read": 0.025,
       "cache_write": null,
       "translations": {},
@@ -2722,7 +3436,7 @@
       "provider": "openai",
       "tier": 1,
       "input": 0.05,
-      "output": 0.40,
+      "output": 0.4,
       "cache_read": 0.005,
       "cache_write": null,
       "translations": {},
@@ -2736,7 +3450,9 @@
       "cache_read": 0.175,
       "cache_write": null,
       "translations": {},
-      "aliases": ["gpt-5.3-chat-latest"],
+      "aliases": [
+        "gpt-5.3-chat-latest"
+      ],
       "price_status": "historical",
       "retired_on": "2026-08-10"
     },
@@ -2756,7 +3472,7 @@
       "provider": "openai",
       "tier": 2,
       "input": 1.75,
-      "output": 14.00,
+      "output": 14.0,
       "cache_read": 0.175,
       "cache_write": null,
       "translations": {},
@@ -2765,8 +3481,8 @@
     "gpt-5.3-codex-spark": {
       "provider": "openai",
       "tier": 1,
-      "input": 1.50,
-      "output": 6.00,
+      "input": 1.5,
+      "output": 6.0,
       "cache_read": null,
       "cache_write": null,
       "translations": {},
@@ -2776,12 +3492,14 @@
     "codex": {
       "provider": "openai",
       "tier": 2,
-      "input": 1.50,
-      "output": 6.00,
+      "input": 1.5,
+      "output": 6.0,
       "cache_read": 0.375,
       "cache_write": null,
       "translations": {},
-      "aliases": ["codex-mini-latest"],
+      "aliases": [
+        "codex-mini-latest"
+      ],
       "price_status": "historical",
       "retired_on": "2026-02-12"
     },
@@ -2791,9 +3509,73 @@
       "input": 4.0,
       "output": 20.0,
       "cache_read": 0.2,
-      "cache_write": null,
+      "cache_write": 4.0,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-implicit-pre-2027-01-12",
+          "selectors": {
+            "min_input_tokens": 0,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ]
+          },
+          "rates": {
+            "input": 4.0,
+            "output": 20.0,
+            "cache_read": 0.2,
+            "cache_write": 4.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://aistudio.google.com/docs/caching",
+            "verified_at": "2026-12-20T00:00:00Z",
+            "effective_from": "2026-01-01T00:00:00Z",
+            "expires_at": "2027-01-12T00:00:00Z"
+          }
+        },
+        {
+          "id": "standard-global-text-300s-from-2027-01-12",
+          "selectors": {
+            "min_input_tokens": 0,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 300
+          },
+          "rates": {
+            "input": 4.0,
+            "output": 20.0,
+            "cache_read": 0.2,
+            "cache_write": 5.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://aistudio.google.com/docs/caching",
+            "verified_at": "2026-12-20T00:00:00Z",
+            "effective_from": "2027-01-12T00:00:00Z"
+          }
+        }
+      ]
     },
     "gemini-4-argon": {
       "provider": "google",
@@ -2801,9 +3583,73 @@
       "input": 4.0,
       "output": 20.0,
       "cache_read": 0.2,
-      "cache_write": null,
+      "cache_write": 4.0,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-implicit-pre-2027-01-12",
+          "selectors": {
+            "min_input_tokens": 0,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ]
+          },
+          "rates": {
+            "input": 4.0,
+            "output": 20.0,
+            "cache_read": 0.2,
+            "cache_write": 4.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://aistudio.google.com/docs/caching",
+            "verified_at": "2026-12-20T00:00:00Z",
+            "effective_from": "2026-01-01T00:00:00Z",
+            "expires_at": "2027-01-12T00:00:00Z"
+          }
+        },
+        {
+          "id": "standard-global-text-300s-from-2027-01-12",
+          "selectors": {
+            "min_input_tokens": 0,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 300
+          },
+          "rates": {
+            "input": 4.0,
+            "output": 20.0,
+            "cache_read": 0.2,
+            "cache_write": 5.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://aistudio.google.com/docs/caching",
+            "verified_at": "2026-12-20T00:00:00Z",
+            "effective_from": "2027-01-12T00:00:00Z"
+          }
+        }
+      ]
     },
     "gemini-4-neon": {
       "provider": "google",
@@ -2811,9 +3657,73 @@
       "input": 3.0,
       "output": 15.0,
       "cache_read": 0.15,
-      "cache_write": null,
+      "cache_write": 3.0,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-implicit-pre-2027-01-12",
+          "selectors": {
+            "min_input_tokens": 0,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ]
+          },
+          "rates": {
+            "input": 3.0,
+            "output": 15.0,
+            "cache_read": 0.15,
+            "cache_write": 3.0
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://aistudio.google.com/docs/caching",
+            "verified_at": "2026-12-20T00:00:00Z",
+            "effective_from": "2026-01-01T00:00:00Z",
+            "expires_at": "2027-01-12T00:00:00Z"
+          }
+        },
+        {
+          "id": "standard-global-text-300s-from-2027-01-12",
+          "selectors": {
+            "min_input_tokens": 0,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 300
+          },
+          "rates": {
+            "input": 3.0,
+            "output": 15.0,
+            "cache_read": 0.15,
+            "cache_write": 3.75
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://aistudio.google.com/docs/caching",
+            "verified_at": "2026-12-20T00:00:00Z",
+            "effective_from": "2027-01-12T00:00:00Z"
+          }
+        }
+      ]
     },
     "gemini-4-hydrogen": {
       "provider": "google",
@@ -2821,9 +3731,73 @@
       "input": 1.5,
       "output": 7.5,
       "cache_read": 0.075,
-      "cache_write": null,
+      "cache_write": 1.5,
       "translations": {},
-      "aliases": []
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-implicit-pre-2027-01-12",
+          "selectors": {
+            "min_input_tokens": 0,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ]
+          },
+          "rates": {
+            "input": 1.5,
+            "output": 7.5,
+            "cache_read": 0.075,
+            "cache_write": 1.5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://aistudio.google.com/docs/caching",
+            "verified_at": "2026-12-20T00:00:00Z",
+            "effective_from": "2026-01-01T00:00:00Z",
+            "expires_at": "2027-01-12T00:00:00Z"
+          }
+        },
+        {
+          "id": "standard-global-text-300s-from-2027-01-12",
+          "selectors": {
+            "min_input_tokens": 0,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 300
+          },
+          "rates": {
+            "input": 1.5,
+            "output": 7.5,
+            "cache_read": 0.075,
+            "cache_write": 1.875
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://aistudio.google.com/docs/caching",
+            "verified_at": "2026-12-20T00:00:00Z",
+            "effective_from": "2027-01-12T00:00:00Z"
+          }
+        }
+      ]
     },
     "gemini-helium": {
       "provider": "google",
@@ -2983,7 +3957,9 @@
       "cache_read": null,
       "cache_write": null,
       "translations": {},
-      "aliases": ["gemini-2.0-flash"],
+      "aliases": [
+        "gemini-2.0-flash"
+      ],
       "price_status": "historical",
       "retired_on": "2026-06-01"
     },
@@ -2995,7 +3971,9 @@
       "cache_read": null,
       "cache_write": null,
       "translations": {},
-      "aliases": ["gemini-3-pro-preview"],
+      "aliases": [
+        "gemini-3-pro-preview"
+      ],
       "price_status": "historical",
       "retired_on": "2026-03-09"
     },
@@ -3003,7 +3981,7 @@
       "provider": "google",
       "tier": 2,
       "input": 1.25,
-      "output": 5.00,
+      "output": 5.0,
       "cache_read": null,
       "cache_write": null,
       "translations": {},
@@ -3015,7 +3993,7 @@
       "provider": "google",
       "tier": 1,
       "input": 0.075,
-      "output": 0.30,
+      "output": 0.3,
       "cache_read": null,
       "cache_write": null,
       "translations": {},
@@ -3026,8 +4004,8 @@
     "gpt-3.5-turbo": {
       "provider": "openai",
       "tier": 1,
-      "input": 0.50,
-      "output": 1.50,
+      "input": 0.5,
+      "output": 1.5,
       "cache_read": null,
       "cache_write": null,
       "translations": {},

@@ -355,6 +355,21 @@ class Pricing:
             self.input_rate if self.cache_write_rate is None else self.cache_write_rate
         ) / 1_000.0
 
+    def _write_per_token(self, context: PricingContext) -> float:
+        if not self.rate_bands:
+            return self.cache_write_per_token
+        rates = _cache_pricing.request_rates(
+            self.rate_bands,
+            context,
+            provider=self.provider,
+            input_rate=self.input_rate,
+            output_rate=self.output_rate,
+            read_rate=self.cache_read_rate,
+            write_rate=self.cache_write_rate,
+            unit=1_000.0,
+        )
+        return rates.write / 1_000.0
+
     def _one_hour_write_per_token(self, context: PricingContext) -> float:
         rates = _cache_pricing.request_rates(
             self.rate_bands,
@@ -1102,7 +1117,21 @@ class CostEngine:
             logger.warning(f"No pricing found for model '{model}', using fallback")
 
         self._enforce_known_unit(pricing)
+        if context is not None and event_ts and context.as_of is None:
+            context = self._with_event_as_of(context, event_ts)
         return pricing.for_context(context)
+
+    @staticmethod
+    def _with_event_as_of(
+        context: PricingContext | None, event_ts: Optional[str]
+    ) -> PricingContext | None:
+        if not event_ts:
+            return context
+        eff_ctx = context or PricingContext()
+        if eff_ctx.as_of is not None:
+            return eff_ctx
+        norm = _cache_pricing._normalize_as_of(event_ts)
+        return replace(eff_ctx, as_of=norm) if norm is not None else context
 
     def _pricing_from_row(self, row: sqlite3.Row) -> Pricing:
         columns = set(row.keys())
@@ -1219,6 +1248,7 @@ class CostEngine:
             CostResult with all cost fields.
         """
         pricing = self.get_pricing(model, event_ts)
+        effective_context = self._with_event_as_of(context, event_ts)
         return self._calculate_with_pricing(
             model,
             raw_input_tokens,
@@ -1228,7 +1258,7 @@ class CostEngine:
             cache_read_tokens=cache_read_tokens,
             cache_write_tokens=cache_write_tokens,
             cache_write_1h_tokens=cache_write_1h_tokens,
-            context=context,
+            context=effective_context,
         )
 
     @staticmethod
@@ -1549,7 +1579,7 @@ def calculate_actual(
         0.0,
         (final - read - write) * pricing.input_per_token
         + read * pricing.cache_read_per_token
-        + (write - long_write) * pricing.cache_write_per_token
+        + (write - long_write) * pricing._write_per_token(context)
         + long_write * pricing._one_hour_write_per_token(context)
         + max(0, output_tokens) * pricing.output_per_token,
     )

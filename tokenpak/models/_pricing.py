@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from math import isfinite
 
 
@@ -83,6 +83,7 @@ class PricingContext:
     service_tier: str = "standard"
     region: str = "global"
     cache_ttl_seconds: int | None = None
+    as_of: str | datetime | None = None
 
     def __post_init__(self) -> None:
         if self.input_tokens is not None:
@@ -124,6 +125,7 @@ class RateBand:
     cache_ttl_seconds: int | None = None
     verified_at: str | None = None
     expires_at: str | None = None
+    effective_from: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.band_id, str):
@@ -170,7 +172,7 @@ class RateBand:
         ):
             raise ValueError("cache_ttl_seconds must be a positive integer")
         dates = {}
-        for name in ("verified_at", "expires_at"):
+        for name in ("verified_at", "effective_from", "expires_at"):
             value = getattr(self, name)
             if value is not None:
                 dates[name] = parse_pricing_timestamp(value)
@@ -178,6 +180,12 @@ class RateBand:
             self.verified_at is None or dates["expires_at"] <= dates["verified_at"]
         ):
             raise ValueError("pricing expiry must follow verification")
+        if (
+            self.effective_from is not None
+            and self.expires_at is not None
+            and dates["expires_at"] <= dates["effective_from"]
+        ):
+            raise ValueError("pricing expiry must follow effective_from")
 
         for field_name in ("input_modalities", "output_modalities", "service_tiers", "regions"):
             object.__setattr__(
@@ -226,7 +234,13 @@ class RateBand:
             raise ValueError("rate band selectors have unknown fields")
         if set(rates_obj) - {"input", "output", "cache_read", "cache_write"}:
             raise ValueError("rate band rates have unknown fields")
-        if set(provenance_obj) - {"source", "source_url", "verified_at", "expires_at"}:
+        if set(provenance_obj) - {
+            "source",
+            "source_url",
+            "verified_at",
+            "effective_from",
+            "expires_at",
+        }:
             raise ValueError("rate band provenance has unknown fields")
 
         return cls(
@@ -253,6 +267,7 @@ class RateBand:
             regions=_normalize_selector(selectors_obj.get("regions"), "regions"),
             cache_ttl_seconds=_optional_integer(selectors_obj, "cache_ttl_seconds", None),
             verified_at=provenance_obj.get("verified_at"),
+            effective_from=provenance_obj.get("effective_from"),
             expires_at=provenance_obj.get("expires_at"),
         )
 
@@ -275,7 +290,7 @@ class RateBand:
         if self.cache_ttl_seconds is not None:
             selectors["cache_ttl_seconds"] = self.cache_ttl_seconds
         provenance = {"source": self.source, "source_url": self.source_url}
-        for name in ("verified_at", "expires_at"):
+        for name in ("verified_at", "effective_from", "expires_at"):
             if getattr(self, name) is not None:
                 provenance[name] = getattr(self, name)
         return {
@@ -286,6 +301,25 @@ class RateBand:
         }
 
     def matches(self, context: PricingContext) -> bool:
+        if self.effective_from is not None or (
+            context.as_of is not None and self.expires_at is not None
+        ):
+            if context.as_of is None:
+                check_dt = datetime.now(timezone.utc)
+            elif isinstance(context.as_of, datetime):
+                check_dt = (
+                    context.as_of
+                    if context.as_of.tzinfo is not None
+                    else context.as_of.replace(tzinfo=timezone.utc)
+                )
+            else:
+                check_dt = parse_pricing_timestamp(context.as_of)
+            if self.effective_from is not None and check_dt < parse_pricing_timestamp(
+                self.effective_from
+            ):
+                return False
+            if self.expires_at is not None and check_dt >= parse_pricing_timestamp(self.expires_at):
+                return False
         if context.input_tokens is None:
             if self.min_input_tokens or self.max_input_tokens is not None:
                 return False

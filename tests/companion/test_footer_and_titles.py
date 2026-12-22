@@ -92,39 +92,43 @@ class TestFooterCacheLifecycle:
         t0 = 1_797_645_000.0
         p1 = _cached_payload(cost=0.10, cache_read=90000, input_tokens=10000)
 
-        # Turn 1 observed at t0 -> context 28% | Cache 90.0% | Hot 5m00s, no bogus turn delta.
+        # Turn 1 observed at t0 (API connection -> 5m window with ~ fallback marker).
+        api_env = {"TOKENPAK_CONNECTION": "api"}
         line0 = _footer.format_footer(
-            p1, client="claude", environ={}, session_dir=tmp_path, now_epoch=t0
+            p1, client="claude", environ=api_env, session_dir=tmp_path, now_epoch=t0
         )
-        assert "TokenPak | sess-cac | context 28% | Cache 90.0% | Hot 5m00s (til " in line0
+        assert (
+            "TokenPak | sess-cac | context 28% | Cache 90.0% | API | Cache Hot ~5m00s (til "
+            in line0
+        )
         assert ") | session $0.1000" in line0
         assert "(+$" not in line0
 
         # 45s later while idle (identical payload) -> timer ticks down live without resetting.
         line_hot = _footer.format_footer(
-            p1, client="claude", environ={}, session_dir=tmp_path, now_epoch=t0 + 45
+            p1, client="claude", environ=api_env, session_dir=tmp_path, now_epoch=t0 + 45
         )
-        assert "Cache 90.0% | Hot 4m15s (til " in line_hot
+        assert "Cache 90.0% | API | Cache Hot ~4m15s (til " in line_hot
 
         # 200s later while idle -> 100s left -> transitions to Warm.
         line_warm = _footer.format_footer(
-            p1, client="claude", environ={}, session_dir=tmp_path, now_epoch=t0 + 200
+            p1, client="claude", environ=api_env, session_dir=tmp_path, now_epoch=t0 + 200
         )
-        assert "Cache 90.0% | Warm 1m40s (til " in line_warm
+        assert "Cache 90.0% | API | Cache Warm ~1m40s (til " in line_warm
 
         # 305s later while idle -> Expired (cold start).
         line_exp = _footer.format_footer(
-            p1, client="claude", environ={}, session_dir=tmp_path, now_epoch=t0 + 305
+            p1, client="claude", environ=api_env, session_dir=tmp_path, now_epoch=t0 + 305
         )
-        assert "Cache 90.0% | Expired (cold start)" in line_exp
+        assert "Cache 90.0% | API | Cache Expired (cold start)" in line_exp
 
         # New turn arrives at t0 + 310 with higher cost and new cache creation -> resets to Hot
         # and reports last-turn cost delta.
         p2 = _cached_payload(cost=0.18, cache_read=80000, cache_create=10000, input_tokens=10000)
         line_reset = _footer.format_footer(
-            p2, client="claude", environ={}, session_dir=tmp_path, now_epoch=t0 + 310
+            p2, client="claude", environ=api_env, session_dir=tmp_path, now_epoch=t0 + 310
         )
-        assert "Cache 80.0% | Hot 5m00s (til " in line_reset
+        assert "Cache 80.0% | API | Cache Hot ~5m00s (til " in line_reset
         assert "session $0.1800 (+$0.08)" in line_reset
 
     def test_cache_write_only_prefixes_cache_label_when_hit_pct_absent(self, tmp_path):
@@ -138,9 +142,13 @@ class TestFooterCacheLifecycle:
             cost=0.04,
         )
         line = _footer.format_footer(
-            p_create, client="claude", environ={}, session_dir=tmp_path, now_epoch=t0
+            p_create,
+            client="claude",
+            environ={"TOKENPAK_CONNECTION": "api"},
+            session_dir=tmp_path,
+            now_epoch=t0,
         )
-        assert "TokenPak | sess-cre | context 12% | Cache Hot 5m00s (til " in line
+        assert "TokenPak | sess-cre | context 12% | API | Cache Hot ~5m00s (til " in line
 
     def test_claude_and_antigravity_stay_consistent(self, tmp_path):
         t0 = 1_797_645_000.0
@@ -168,7 +176,11 @@ class TestFooterCacheLifecycle:
         )
 
         claude_line = _footer.format_footer(
-            claude_payload, client="claude", environ={}, session_dir=claude_dir, now_epoch=t0
+            claude_payload,
+            client="claude",
+            environ={"TOKENPAK_CONNECTION": "api"},
+            session_dir=claude_dir,
+            now_epoch=t0,
         )
         agy_line = agy_statusline.format_status(
             agy_payload, environ={}, session_dir=agy_dir, now_epoch=t0
@@ -176,19 +188,23 @@ class TestFooterCacheLifecycle:
         exp_clock = _footer.format_expiry_clock(t0 + 300.0)
 
         assert (
-            f"TokenPak | abcd1234 | context 87% | Cache 99.5% | Hot 5m00s (til {exp_clock})"
+            f"TokenPak | abcd1234 | context 87% | Cache 99.5% | API | Cache Hot ~5m00s (til {exp_clock})"
             in claude_line
         )
-        # Antigravity (no refreshInterval) shows non-staling clock-only expiry instead of a
-        # frozen Hot countdown, and still transitions to Expired on redraws past TTL.
-        assert f"TokenPak | abcd1234 | context 87% | Cache 99.5% | exp ~{exp_clock}" in agy_line
+        # Antigravity has no documented cache window -> reports Cache unknown instead of guessing.
+        assert "TokenPak | abcd1234 | context 87% | Cache 99.5% | ? | Cache unknown" in agy_line
         assert "today $2.50/$5.00" in claude_line
         assert "today $2.50/$5.00" in agy_line
 
-        agy_expired = agy_statusline.format_status(
-            agy_payload, environ={}, session_dir=agy_dir, now_epoch=t0 + 310
+        # Even with TOKENPAK_CACHE_TTL set, Antigravity obeys the STOP rule (no documented window).
+        agy_override = agy_statusline.format_status(
+            agy_payload,
+            environ={"TOKENPAK_CACHE_TTL": "5m"},
+            session_dir=agy_dir,
+            now_epoch=t0,
         )
-        assert "Cache 99.5% | Expired (cold start)" in agy_expired
+        assert "Cache unknown" in agy_override
+        assert "Cache exp" not in agy_override
 
     def test_developer_alerts_budget_warn_proxy_offline_rate_limit_and_proxy_snapshot(
         self, tmp_path
@@ -231,10 +247,10 @@ class TestFooterCacheLifecycle:
             session_dir=tmp_path,
             now_epoch=t0,
         )
-        assert "Cache 90.0% | Hot 1h00m" in line
+        assert "Cache 90.0% | Sub | Cache Hot 1h00m" in line
         assert "context 82%" in line
         assert "guard amber" in line
-        assert "today $4.20/$5.00!" in line
+        assert "today API-equiv $4.20/$5.00!" in line
         assert "fresh saves ~$0.42" in line
         assert "5h 85% (40m00s)" in line
         assert "proxy off" in line
@@ -249,14 +265,14 @@ class TestFooterCacheLifecycle:
         narrow = _footer.format_footer(
             payload,
             client="claude",
-            environ={"TOKENPAK_COMPANION_BUDGET": "10.0"},
+            environ={"TOKENPAK_COMPANION_BUDGET": "10.0", "TOKENPAK_CONNECTION": "api"},
             session_dir=tmp_path,
             now_epoch=t0,
-            max_columns=60,
+            max_columns=68,
         )
-        assert len(narrow) <= 60
+        assert len(narrow) <= 68
         assert "TokenPak" in narrow
-        assert "Cache 90.0% | Hot 5m00s" in narrow
+        assert "Cache Hot ~5m00s" in narrow
         assert "5h 80%" not in narrow
 
     def test_posix_display_renders_cache_hot_warm_and_expired_ascii(self):
@@ -314,12 +330,15 @@ class TestFooterCacheLifecycle:
 
     def test_windows_native_status_uses_shared_cache_footer(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setenv(binding.ENV, str(tmp_path))
+        monkeypatch.setenv("TOKENPAK_CONNECTION", "api")
         monkeypatch.delenv("TOKENPAK_COMPANION_BUDGET", raising=False)
         monkeypatch.delenv("TOKENPAK_PROXY_OFFLINE", raising=False)
         payload = _cached_payload(sid="win-sess-1", used_pct=33.0, cost=0.12)
         assert windows_native.handle(payload, "status") == 0
         out = capsys.readouterr().out.strip()
-        assert out.startswith("TokenPak | win-sess | context 33% | Cache 90.0% | Hot 5m00s (til ")
+        assert out.startswith(
+            "TokenPak | win-sess | context 33% | Cache 90.0% | API | Cache Hot ~5m00s (til "
+        )
         assert "session $0.1200" in out
 
 

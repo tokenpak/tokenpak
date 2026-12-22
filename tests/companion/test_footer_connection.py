@@ -144,11 +144,11 @@ def test_credits_are_not_api_dollars():
     )
 
 
-def test_no_preset_has_the_badge_yet():
-    assert not any("connection" in widgets for widgets in config.PRESETS.values())
+def test_every_preset_includes_the_connection_badge():
+    assert all("connection" in widgets for widgets in config.PRESETS.values())
 
 
-def test_without_the_badge_nothing_changes():
+def test_provider_rules_still_apply_without_the_badge():
     facts = {
         "cache_touched_at": T0 - 10,
         "cache_ttl_seconds": 300.0,
@@ -157,7 +157,7 @@ def test_without_the_badge_nothing_changes():
         "connection": "subscription",
         "cost_usd": 0.25,
     }
-    assert show("cache-ttl,session-cost", **facts) == "Cache Hot 4m50s | session $0.2500"
+    assert show("cache-ttl,session-cost", **facts) == "no cache seen | session API-equiv $0.2500"
 
 
 # ── Money ───────────────────────────────────────────────────────────────────
@@ -186,7 +186,7 @@ def test_without_the_badge_nothing_changes():
 def test_a_plan_shows_dollars_as_what_the_api_would_cost(item, facts, said, connection, label):
     shown = show(f"connection,{item}", connection=connection, **facts)
     assert shown.split(" | ")[-1] == said.format(label)
-    assert show(item, connection=connection, **facts) == said.format("")
+    assert show(item, connection=connection, **facts) == said.format(label)
 
 
 # ── Claude Code ─────────────────────────────────────────────────────────────
@@ -366,14 +366,14 @@ def test_antigravity_has_no_documented_lifetime(tmp_path):
         payload, environ=environ, session_dir=tmp_path, now_epoch=T0
     )
     assert line == "Sub | Cache unknown"
+    # STOP rule: neither TOKENPAK_CACHE_TTL nor hiding the connection badge fabricates a clock.
     environ["TOKENPAK_CACHE_TTL"] = "5m"
     line = agy_statusline.format_status(
         payload, environ=environ, session_dir=tmp_path, now_epoch=T0
     )
-    assert line.startswith("Sub | Cache exp ")
-    # Without the badge, the guess of before stays.
+    assert line == "Sub | Cache unknown"
     environ = {config.ITEMS_ENV: "cache-ttl"}
     line = agy_statusline.format_status(
         payload, environ=environ, session_dir=tmp_path, now_epoch=T0
     )
-    assert line.startswith("Cache exp ~")
+    assert line == "Cache unknown"

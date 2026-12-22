@@ -205,9 +205,11 @@ def run_cache_audit(
             bucket["requests"] += 1
             bucket["cache_read_tokens"] += cr_i
             bucket["cache_creation_tokens"] += cc_i
-            # Each request has its own prices: they depend on the size of the prompt
-            # and on how long the provider keeps the tokens that it wrote.
-            rates = prices.rates(m_name, (inp_i or 0) + cr_i + cc_i)
+            # Each request has its own prices: they depend on the size of the prompt,
+            # the event timestamp, and how long the provider keeps the tokens that it wrote.
+            raw_ts = row.get("timestamp")
+            as_of_ts = str(raw_ts) if isinstance(raw_ts, str) and raw_ts.strip() else None
+            rates = prices.rates(m_name, (inp_i or 0) + cr_i + cc_i, as_of=as_of_ts)
             short, long = known_lifetimes(
                 cc_i, *(count(row.get(name)) or 0 for name in LIFETIME_COLUMNS)
             )
