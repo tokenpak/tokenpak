@@ -445,6 +445,31 @@ def test_no_second_listener_on_a_port_and_a_quick_restart(monkeypatch):
     _ThreadedHTTPServer(address, _ProxyHandler).server_close()
 
 
+@pytest.mark.parametrize("which", ["proxy", "monitor"])
+@pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0"])
+def test_a_server_listens_without_a_name_lookup(monkeypatch, which, host):
+    """The lookup took 35 seconds on macOS, and `tokenpak start` waits for 15."""
+    from tokenpak.proxy.server import _ProxyHandler, _ThreadedHTTPServer
+    from tokenpak.telemetry.monitoring.server import MonitorHandler, ThreadedHTTPServer
+
+    def refuse(*_):
+        pytest.fail("looked up a name")
+
+    for lookup in ("getfqdn", "gethostbyaddr", "gethostbyname", "getnameinfo"):
+        monkeypatch.setattr(socket, lookup, refuse)
+    server_class, handler = {
+        "proxy": (_ThreadedHTTPServer, _ProxyHandler),
+        "monitor": (ThreadedHTTPServer, MonitorHandler),
+    }[which]
+    server = server_class((host, 0), handler)
+    try:
+        port = server.server_address[1]
+        assert (server.server_name, server.server_port) == (host, port)
+        socket.create_connection(("127.0.0.1", port), timeout=5).close()
+    finally:
+        server.server_close()
+
+
 def test_no_second_listener_on_the_address_of_all_networks():
     """On Windows, this needs an option of its own, or local requests could reach either proxy."""
     from tokenpak.proxy.server import _ProxyHandler, _ThreadedHTTPServer
