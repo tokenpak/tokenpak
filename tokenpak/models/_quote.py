@@ -3,13 +3,36 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 from ._pricing import PricingContext, RateBand, parse_pricing_timestamp
-from ._registry import ModelRegistry, get_registry
+from ._registry import ModelInfo, ModelRegistry, get_registry
+
+
+def _rate_band_for_quote(info: object, context: PricingContext, as_of: datetime) -> RateBand | None:
+    """Resolve a rate band while supporting legacy 1-arg ``rate_band_for(context)`` stubs."""
+    if isinstance(info, ModelInfo):
+        return info.rate_band_for(context, as_of=as_of)
+    rate_band_for = info.rate_band_for  # type: ignore[attr-defined]
+    try:
+        params = inspect.signature(rate_band_for).parameters.values()
+    except (TypeError, ValueError):
+        return rate_band_for(context)
+    accepts_as_of = any(
+        p.kind is inspect.Parameter.VAR_KEYWORD
+        or (
+            p.name == "as_of"
+            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        for p in params
+    )
+    if accepts_as_of:
+        return rate_band_for(context, as_of=as_of)
+    return rate_band_for(context)
 
 
 class PricingQuoteUnavailable(ValueError):
@@ -77,8 +100,21 @@ def quote_workload(
         info = (registry or get_registry()).resolve(model)
         if info.model_id != model or info.source != "seed" or info.provider != provider:
             raise ValueError("exact model and provider must have catalog evidence")
-        band = info.rate_band_for(replace(context, as_of=as_of))
+        band = _rate_band_for_quote(info, context, as_of)
         if band is None:
+            if any(
+                candidate.expires_at is not None
+                and as_of >= parse_pricing_timestamp(candidate.expires_at)
+                and (
+                    candidate.effective_from is None
+                    or as_of >= parse_pricing_timestamp(candidate.effective_from)
+                )
+                and candidate._matches_selectors(context)
+                for candidate in getattr(info, "rate_bands", ())
+            ):
+                raise ValueError("price verification is stale or expired")
+            raise ValueError("no price band matches the explicit workload")
+        if band.effective_from is not None and as_of < parse_pricing_timestamp(band.effective_from):
             raise ValueError("no price band matches the explicit workload")
         if (
             any(
@@ -118,13 +154,10 @@ def quote_workload(
         raise PricingQuoteUnavailable(str(exc)) from exc
     as_of = as_of.astimezone(timezone.utc)
     valid_until = valid_until.astimezone(timezone.utc)
-    context_payload = asdict(context)
-    if context_payload.get("as_of") is None:
-        context_payload.pop("as_of", None)
     payload = {
         "provider": provider,
         "model": model,
-        "context": context_payload,
+        "context": asdict(context),
         "band": band.to_mapping(),
         "as_of": as_of.isoformat(),
         "valid_until": valid_until.isoformat(),

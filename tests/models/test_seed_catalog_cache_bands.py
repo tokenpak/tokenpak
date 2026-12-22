@@ -62,8 +62,8 @@ def test_gemini_4_has_dated_2027_01_12_cache_band_and_source_url() -> None:
             PricingContext(
                 input_tokens=10_000,
                 service_tier="standard",
-                as_of=datetime(2026, 12, 21, tzinfo=timezone.utc),
             ),
+            as_of=datetime(2026, 12, 21, tzinfo=timezone.utc),
         )
         assert before is not None
         assert (
@@ -76,8 +76,8 @@ def test_gemini_4_has_dated_2027_01_12_cache_band_and_source_url() -> None:
                 input_tokens=10_000,
                 service_tier="standard",
                 cache_ttl_seconds=300,
-                as_of=datetime(2027, 1, 12, 0, 0, 1, tzinfo=timezone.utc),
             ),
+            as_of=datetime(2027, 1, 12, 0, 0, 1, tzinfo=timezone.utc),
         )
         assert after is not None
         assert after.cache_ttl_seconds == 300
@@ -90,8 +90,8 @@ def test_gemini_4_has_dated_2027_01_12_cache_band_and_source_url() -> None:
                 input_tokens=10_000,
                 service_tier="batch",
                 cache_ttl_seconds=300,
-                as_of=datetime(2027, 1, 12, 0, 0, 1, tzinfo=timezone.utc),
             ),
+            as_of=datetime(2027, 1, 12, 0, 0, 1, tzinfo=timezone.utc),
         )
         assert batch_after is None
 
@@ -137,7 +137,7 @@ def test_rate_band_positional_compatibility_and_dated_write_cost_propagation() -
     assert post_rates.write == 3.75
     assert post_rates.write_5m == 3.75
 
-    # CostEngine propagates event_ts into PricingContext.as_of so historical pricing
+    # CostEngine propagates event_ts explicitly as as_of so historical pricing
     # does not depend on wall-clock time.
     calc = CostEngine()
     pre_cost = calc.calculate(
@@ -169,7 +169,8 @@ def test_rate_band_positional_compatibility_and_dated_write_cost_propagation() -
     assert table.rates("gemini-4-neon", 10_000, as_of="2026-12-21T12:00:00").write == 3.0
     assert table.rates("gemini-4-neon", 10_000, as_of="2027-01-13T12:00:00").write == 3.75
 
-    # PricingQuote.sha256 omits as_of when None so existing fingerprints are unchanged.
+    # PricingContext keeps the canonical workload field set (no as_of field) so
+    # PricingQuote.sha256 fingerprints and **asdict(quote.context) unpacking remain stable.
     import hashlib
     from dataclasses import asdict
 
@@ -187,11 +188,11 @@ def test_rate_band_positional_compatibility_and_dated_write_cost_propagation() -
         as_of=datetime(2026, 12, 21, tzinfo=timezone.utc),
         max_age_seconds=86400 * 365,
     )
-    ctx_without_as_of = {k: v for k, v in asdict(q.context).items() if k != "as_of"}
+    assert "as_of" not in asdict(q.context)
     expected_payload = {
         "provider": q.provider,
         "model": q.model,
-        "context": ctx_without_as_of,
+        "context": asdict(q.context),
         "band": q.band.to_mapping(),
         "as_of": q.as_of.isoformat(),
         "valid_until": q.valid_until.isoformat(),
@@ -399,3 +400,166 @@ def test_r5_dated_pricing_callers_local_tz_boundary_and_malformed_timestamps(
         conn_pre.close()
         conn_post.close()
         conn_bad.close()
+
+
+def test_pricing_context_omits_as_of_and_supports_asdict_requoting_with_dated_bands() -> None:
+    """PricingContext stays free of as_of so **asdict(quote.context) composes with as_of."""
+    from dataclasses import asdict
+    from dataclasses import replace as dc_replace
+
+    from tokenpak.models import ModelRegistry, estimate_cost
+    from tokenpak.models._quote import quote_workload
+
+    # (a) PricingContext and PricingQuote.context expose only the canonical workload fields.
+    default_ctx_dict = asdict(PricingContext())
+    assert "as_of" not in default_ctx_dict
+    assert set(default_ctx_dict) == {
+        "input_tokens",
+        "input_modality",
+        "output_modality",
+        "service_tier",
+        "region",
+        "cache_ttl_seconds",
+    }
+
+    initial_quote = quote_workload(
+        provider="openai",
+        model="gpt-6.3-astra",
+        input_tokens=50_000,
+        input_modality="text",
+        output_modality="text",
+        service_tier="standard",
+        region="global",
+        cache_ttl_seconds=1800,
+        as_of=datetime(2026, 12, 21, tzinfo=timezone.utc),
+        max_age_seconds=86400 * 365,
+    )
+    assert "as_of" not in asdict(initial_quote.context)
+
+    # (b) Re-quoting via **asdict(quote.context) plus an explicit as_of succeeds without
+    # TypeError and selects pre-2027-01-12 (1.0x) vs post-2027-01-12 (1.25x) dated bands.
+    requoted = quote_workload(
+        provider=initial_quote.provider,
+        model=initial_quote.model,
+        **asdict(initial_quote.context),
+        as_of=datetime(2026, 12, 22, tzinfo=timezone.utc),
+        max_age_seconds=86400 * 365,
+    )
+    assert requoted.band == initial_quote.band
+
+    base_oai = get_registry().resolve("gpt-6.3-astra")
+    base_band = base_oai.rate_bands[0]
+    dated_model = dc_replace(
+        base_oai,
+        model_id="test-dated-requote-model",
+        rate_bands=(
+            dc_replace(
+                base_band,
+                band_id="dated-pre-2027-01-12",
+                input_per_mtok=3.0,
+                cache_ttl_seconds=300,
+                cache_write_per_mtok=3.0,
+                expires_at="2027-01-12T00:00:00Z",
+                effective_from=None,
+            ),
+            dc_replace(
+                base_band,
+                band_id="dated-post-2027-01-12",
+                input_per_mtok=3.0,
+                cache_ttl_seconds=300,
+                cache_write_per_mtok=3.75,
+                expires_at=None,
+                effective_from="2027-01-12T00:00:00Z",
+            ),
+        ),
+    )
+    dated_reg = ModelRegistry()
+    dated_reg._models["test-dated-requote-model"] = dated_model
+
+    pre_quote = quote_workload(
+        provider="openai",
+        model="test-dated-requote-model",
+        input_tokens=50_000,
+        input_modality="text",
+        output_modality="text",
+        service_tier="standard",
+        region="global",
+        cache_ttl_seconds=300,
+        as_of=datetime(2027, 1, 11, 23, 59, tzinfo=timezone.utc),
+        max_age_seconds=86400 * 365,
+        registry=dated_reg,
+    )
+    assert "as_of" not in asdict(pre_quote.context)
+    assert pre_quote.band.cache_write_per_mtok == 3.0  # 1.0x before 2027-01-12
+
+    post_quote = quote_workload(
+        provider=pre_quote.provider,
+        model=pre_quote.model,
+        **asdict(pre_quote.context),
+        as_of=datetime(2027, 1, 12, 0, 1, tzinfo=timezone.utc),
+        max_age_seconds=86400 * 365,
+        registry=dated_reg,
+    )
+    assert post_quote.band.cache_write_per_mtok == 3.75  # 1.25x from 2027-01-12
+
+    # Gemini 4 dated 2027-01-12 cache write transition remains 1.0x -> 1.25x across
+    # rate_band_for, model_rates, and estimate_cost with explicit as_of.
+    gem_info = get_registry().resolve("gemini-4-neon")
+    pre_ts = datetime(2027, 1, 11, 23, 59, tzinfo=timezone.utc)
+    post_ts = datetime(2027, 1, 12, 0, 1, tzinfo=timezone.utc)
+    pre_band = gem_info.rate_band_for(
+        PricingContext(input_tokens=10_000, service_tier="standard"),
+        as_of=pre_ts,
+    )
+    post_band = gem_info.rate_band_for(
+        PricingContext(input_tokens=10_000, service_tier="standard", cache_ttl_seconds=300),
+        as_of=post_ts,
+    )
+    assert pre_band is not None and pre_band.cache_write_per_mtok == 3.0
+    assert post_band is not None and post_band.cache_write_per_mtok == 3.75
+    assert model_rates(gem_info, 10_000, as_of=pre_ts).write == 3.0
+    assert model_rates(gem_info, 10_000, as_of=post_ts).write == 3.75
+    assert estimate_cost(
+        "gemini-4-neon",
+        1_000_000,
+        0,
+        cache_creation_tokens=1_000_000,
+        as_of=pre_ts,
+    ) == pytest.approx(3.0)
+    assert estimate_cost(
+        "gemini-4-neon",
+        1_000_000,
+        0,
+        cache_creation_tokens=1_000_000,
+        as_of=post_ts,
+    ) == pytest.approx(3.75)
+
+    # Custom duck-typed registries whose model stub implements the legacy 1-arg
+    # rate_band_for(context) signature continue to work cleanly with quote_workload.
+    class _LegacyModelStub:
+        model_id = "gpt-6.3-astra"
+        provider = "openai"
+        source = "seed"
+
+        def __init__(self, band):
+            self._band = band
+
+        def rate_band_for(self, context: PricingContext):
+            return self._band if self._band.matches(context) else None
+
+    class _LegacyRegistryStub:
+        def __init__(self, stub):
+            self._stub = stub
+
+        def resolve(self, model: str):
+            return self._stub
+
+    legacy_quote = quote_workload(
+        provider=initial_quote.provider,
+        model=initial_quote.model,
+        **asdict(initial_quote.context),
+        as_of=initial_quote.as_of,
+        max_age_seconds=86400 * 365,
+        registry=_LegacyRegistryStub(_LegacyModelStub(initial_quote.band)),
+    )
+    assert legacy_quote.sha256 == initial_quote.sha256

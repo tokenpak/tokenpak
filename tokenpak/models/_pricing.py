@@ -83,7 +83,6 @@ class PricingContext:
     service_tier: str = "standard"
     region: str = "global"
     cache_ttl_seconds: int | None = None
-    as_of: str | datetime | None = None
 
     def __post_init__(self) -> None:
         if self.input_tokens is not None:
@@ -300,26 +299,7 @@ class RateBand:
             "provenance": provenance,
         }
 
-    def matches(self, context: PricingContext) -> bool:
-        if self.effective_from is not None or (
-            context.as_of is not None and self.expires_at is not None
-        ):
-            if context.as_of is None:
-                check_dt = datetime.now(timezone.utc)
-            elif isinstance(context.as_of, datetime):
-                check_dt = (
-                    context.as_of
-                    if context.as_of.tzinfo is not None
-                    else context.as_of.replace(tzinfo=timezone.utc)
-                )
-            else:
-                check_dt = parse_pricing_timestamp(context.as_of)
-            if self.effective_from is not None and check_dt < parse_pricing_timestamp(
-                self.effective_from
-            ):
-                return False
-            if self.expires_at is not None and check_dt >= parse_pricing_timestamp(self.expires_at):
-                return False
+    def _matches_selectors(self, context: PricingContext) -> bool:
         if context.input_tokens is None:
             if self.min_input_tokens or self.max_input_tokens is not None:
                 return False
@@ -338,6 +318,27 @@ class RateBand:
                 or self.cache_ttl_seconds == context.cache_ttl_seconds
             )
         )
+
+    def matches(
+        self,
+        context: PricingContext,
+        *,
+        as_of: str | datetime | None = None,
+    ) -> bool:
+        if self.effective_from is not None or (as_of is not None and self.expires_at is not None):
+            if as_of is None:
+                check_dt = datetime.now(timezone.utc)
+            elif isinstance(as_of, datetime):
+                check_dt = as_of if as_of.tzinfo is not None else as_of.replace(tzinfo=timezone.utc)
+            else:
+                check_dt = parse_pricing_timestamp(as_of)
+            if self.effective_from is not None and check_dt < parse_pricing_timestamp(
+                self.effective_from
+            ):
+                return False
+            if self.expires_at is not None and check_dt >= parse_pricing_timestamp(self.expires_at):
+                return False
+        return self._matches_selectors(context)
 
     def is_more_specific_than(self, other: RateBand) -> bool:
         """Return whether this band's match set is a strict subset of ``other``."""
@@ -397,11 +398,16 @@ def _range_subset(left: RateBand, right: RateBand) -> tuple[bool, bool]:
     return (lower_subset and upper_subset, strict)
 
 
-def select_rate_band(bands: Sequence[RateBand], context: PricingContext | None) -> RateBand | None:
+def select_rate_band(
+    bands: Sequence[RateBand],
+    context: PricingContext | None,
+    *,
+    as_of: str | datetime | None = None,
+) -> RateBand | None:
     """Select the uniquely most-specific matching band, rejecting overlaps."""
     if context is None:
         return None
-    matches = [band for band in bands if band.matches(context)]
+    matches = [band for band in bands if band.matches(context, as_of=as_of)]
     if not matches:
         return None
     best = [
@@ -415,7 +421,12 @@ def select_rate_band(bands: Sequence[RateBand], context: PricingContext | None) 
     return best[0]
 
 
-def _long_prompt_band(bands: Sequence[RateBand], context: PricingContext) -> RateBand | None:
+def _long_prompt_band(
+    bands: Sequence[RateBand],
+    context: PricingContext,
+    *,
+    as_of: str | datetime | None = None,
+) -> RateBand | None:
     """The band of a prompt above a size limit, when the cache lifetime can be unknown.
 
     The highest limit below the prompt counts. Without a lifetime in *context*,
@@ -434,7 +445,8 @@ def _long_prompt_band(bands: Sequence[RateBand], context: PricingContext) -> Rat
                 context,
                 input_tokens=band.min_input_tokens,
                 cache_ttl_seconds=band.cache_ttl_seconds,
-            )
+            ),
+            as_of=as_of,
         )
     ]
     return max(found, key=lambda b: (b.min_input_tokens, -(b.cache_ttl_seconds or 0)), default=None)
