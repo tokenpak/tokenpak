@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from tokenpak.companion.codex import launcher
+from tokenpak.companion.codex import launcher, uninstall
 from tokenpak.companion.codex import session_home as sh
 
 
@@ -737,16 +737,20 @@ def test_shared_start_beside_an_interrupted_hand_over(
         sh.SessionLease.acquire(paths, session_id="uninstall", join_unknown=False)
 
 
-@pytest.mark.parametrize("state", ["live", "reused", "unknown", "interrupted"])
+@pytest.mark.parametrize("state", ["live", "other-start", "absent", "denied", "interrupted"])
 @pytest.mark.parametrize("real", [True, False], ids=["disk", "simulated"])
-def test_another_spelling_of_the_shared_home_names_the_same_session(
+def test_a_record_with_another_path_of_the_shared_home_is_never_replaced(
     leftover, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], state: str, real
 ) -> None:
-    """On macOS, other capitals name the same directory, and the path keeps them."""
+    """The process evidence can be wrong there: a start goes on, an uninstall does not.
+
+    On macOS, other capitals name the same directory, and the path keeps them. In a
+    container, a mount can do the same, and the PID of a live session is absent.
+    """
     paths, record = leftover
     other = paths.home.with_name(paths.home.name.upper() if real else "same-directory")
-    if real and not other.exists():
-        pytest.skip("this disk tells capitals apart")
+    if real and (not other.exists() or other.resolve() == paths.home.resolve()):
+        pytest.skip("this system has no second path for the directory")
     if not real:
         monkeypatch.setattr(Path, "samefile", lambda path, _home: path == other)
     record = replace(record, home=str(other))
@@ -756,19 +760,19 @@ def test_another_spelling_of_the_shared_home_names_the_same_session(
         _write_private_sentinel(marker, record)
     evidence = {
         "live": (sh._PROCESS_OBSERVED, ("S", record.start_time_ticks)),
-        "reused": (sh._PROCESS_OBSERVED, ("S", record.start_time_ticks + 1)),
-        "unknown": (sh._PROCESS_UNKNOWN, None),
+        "other-start": (sh._PROCESS_OBSERVED, ("S", record.start_time_ticks + 1)),
+        "absent": (sh._PROCESS_DEAD, None),
+        "denied": (sh._PROCESS_UNKNOWN, None),
         "interrupted": (sh._PROCESS_DEAD, None),
     }[state]
     monkeypatch.setattr(sh, "_process_identity_evidence", lambda *_a, **_k: evidence)
-    if state == "reused":
-        lease = sh.SessionLease.acquire(paths, session_id="next")
-        assert lease.owns_sentinel is True
-        lease.release()
-    else:
-        _run_beside(paths)
-    notices = capsys.readouterr().err.splitlines()
-    assert len(notices) == (state in {"unknown", "interrupted"})
+    _run_beside(paths)
+    (notice,) = capsys.readouterr().err.splitlines()
+    assert f"{paths.pid_sentinel} (PID {record.pid})" in notice
+    before = _session_files(paths.home)
+    assert uninstall._run_selected(paths=paths) == 1
+    assert "selected home is active or unsafe" in capsys.readouterr().err
+    assert _session_files(paths.home) == before
 
 
 @pytest.mark.parametrize("own", ["sessions", "workspaces", "SESSIONS", "link", "record"])
