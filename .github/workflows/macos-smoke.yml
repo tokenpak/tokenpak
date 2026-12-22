@@ -217,33 +217,43 @@ jobs:
         if: ${{ !cancelled() && steps.guard.outcome == 'success' }}
         run: |
           python -m pip install --target "$RUNNER_TEMP/test-tools" pytest==8.3.5 pytest-timeout==2.4.0
-          PYTHONPATH="$RUNNER_TEMP/test-tools" "$RUNNER_TEMP/smoke-venv/bin/python" -m pytest -o addopts= -q -rfEs --tb=short --durations=10 --junitxml="$RUNNER_TEMP/tests.xml" \
-            tests/test_clean_stop.py \
-            tests/test_lifecycle.py \
-            tests/test_start_outside_project.py \
-            tests/test_paths.py \
-            tests/test_cache_store_multiprocess.py \
-            tests/licensing/test_license_write_lock.py \
-            tests/licensing/test_license_is_written_owner_only.py \
-            tests/companion/test_launcher.py \
-            tests/companion/test_codex_launcher.py \
-            tests/companion/test_codex_session_home.py \
-            tests/companion/test_codex_state_lock.py \
-            tests/cli/test_maintenance_platform.py \
-            tests/cli/test_home_migrate.py \
-            tests/proxy/test_locked_ledger.py \
-            tests/proxy/test_sqlite_connection_cleanup.py \
+          tests=(
+            tests/test_clean_stop.py
+            tests/test_lifecycle.py
+            tests/test_start_outside_project.py
+            tests/test_paths.py
+            tests/test_cache_store_multiprocess.py
+            tests/licensing/test_license_write_lock.py
+            tests/licensing/test_license_is_written_owner_only.py
+            tests/companion/test_launcher.py
+            tests/companion/test_codex_launcher.py
+            tests/companion/test_codex_session_home.py
+            tests/companion/test_codex_state_lock.py
+            tests/cli/test_maintenance_platform.py
+            tests/cli/test_home_migrate.py
+            tests/proxy/test_locked_ledger.py
+            tests/proxy/test_sqlite_connection_cleanup.py
             tests/proxy/spend_guard/test_durable_reservations.py
-          # pytest can also end with 0 when all tests are skipped, or when a conftest.py says so.
-          python - "$RUNNER_TEMP/tests.xml" <<'PY'
+          )
+          PYTHONPATH="$RUNNER_TEMP/test-tools" "$RUNNER_TEMP/smoke-venv/bin/python" -m pytest -o addopts= -q -rfEs --tb=short --durations=10 --junitxml="$RUNNER_TEMP/tests.xml" "${tests[@]}"
+          # pytest can also end with 0 when it runs less, or when a conftest.py says so.
+          python - "$RUNNER_TEMP/tests.xml" "${tests[@]}" <<'PY'
           import sys
           from xml.etree import ElementTree
 
-          (suite,) = ElementTree.parse(sys.argv[1]).getroot().iter("testsuite")
-          total, failures, errors, skipped = (
-              int(suite.attrib[name]) for name in ("tests", "failures", "errors", "skipped")
-          )
-          print(f"{total} tests: {failures} failures, {errors} errors, {skipped} skipped")
-          if failures or errors or total <= skipped:
-              sys.exit("::error::A platform test failed, or no platform test passed.")
+          results, *paths = sys.argv[1:]
+          (suite,) = ElementTree.parse(results).getroot().iter("testsuite")
+          if int(suite.attrib["failures"]) or int(suite.attrib["errors"]):
+              sys.exit("::error::A platform test failed.")
+          passed = [
+              case.attrib["classname"] + "."
+              for case in suite.iter("testcase")
+              if case.find("skipped") is None
+          ]
+          for path in paths:
+              module = path.removesuffix(".py").strip("/").replace("/", ".") + "."
+              count = sum(name.startswith(module) for name in passed)
+              print(f"{path}: {count} passed")
+              if not count:
+                  sys.exit(f"::error::No test of {path} passed.")
           PY
