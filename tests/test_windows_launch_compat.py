@@ -316,44 +316,43 @@ def test_windows_codex_does_not_wait_for_a_child_of_a_command_file(monkeypatch, 
     assert time.perf_counter() - start < 4
 
 
-@pytest.mark.parametrize("writable", [True, False])
-def test_windows_codex_launch_repairs_hooks_that_cannot_start(
-    codex_profile, monkeypatch, tmp_path, capsys, writable
+def test_windows_codex_launch_warns_without_mutating_stale_hooks(
+    codex_profile, monkeypatch, tmp_path, capsys
 ):
+    """Per-launch opt-in (§B / #859 moved): normal launch never mutates CODEX_HOME/hooks.json."""
     home = tmp_path / "codex home"
     home.mkdir()
     path = home / "hooks.json"
     stale = {"type": "command", "command": r"bash C:\venv\tokenpak\companion\codex\hooks_stop.sh"}
-    path.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [stale]}]}}), encoding="utf-8")
+    external = {"type": "command", "command": r"C:\tools\codex-hook.cmd"}
+    path.write_text(
+        json.dumps({"hooks": {"Stop": [{"hooks": [external, stale]}]}}),
+        encoding="utf-8",
+    )
     before = path.read_bytes()
     calls = []
     monkeypatch.setenv("CODEX_HOME", str(home))
     monkeypatch.setattr(hooks, "os", _PlatformOs())
     monkeypatch.setattr(hooks, "_hook_fault", lambda line: "x" if line.startswith("bash") else None)
-    command = {"type": "command", "command": "python -m tokenpak.companion.codex.hook_runner Stop"}
-    monkeypatch.setattr(hooks, "_TOKENPAK_HOOK_EVENTS", {"Stop": {"hooks": [command]}})
+    monkeypatch.setattr(
+        hooks._files,
+        "write_text",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("normal Windows launch must not mutate CODEX_HOME/hooks.json")
+        ),
+    )
     monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
     monkeypatch.setattr(
         windows_launcher.subprocess, "call", lambda args, **kw: calls.append(args) or 0
     )
-    if not writable:
-        monkeypatch.setattr(hooks._files, "write_text", _refuse)
-    for launch in (1, 2):
-        assert windows_launcher.main(["exec", "hello"]) == 0
-        assert len(calls) == launch and not BYPASS_FLAGS & set(calls[-1])
-        text = capsys.readouterr().err
-        if not writable:
-            assert "cannot be repaired" in text and path.read_bytes() == before
-        elif launch == 1:
-            assert "/hooks" in text
-            before = path.read_bytes()
-            assert json.loads(before) == {"hooks": {"Stop": [{"hooks": [command]}]}}
-        else:
-            assert "hooks" not in text and path.read_bytes() == before
 
-
-def _refuse(path, text, **options):
-    raise PermissionError(13, "Permission denied", str(path))
+    assert windows_launcher.main(["exec", "hello"]) == 0
+    assert len(calls) == 1 and not BYPASS_FLAGS & set(calls[0])
+    assert path.read_bytes() == before
+    assert not (home / "hooks.state").exists()
+    err = capsys.readouterr().err
+    assert "tokenpak doctor --fix" in err
+    assert "--default on" not in err
 
 
 def test_windows_codex_missing_binary_is_an_observable_failure(profile, monkeypatch, capsys):

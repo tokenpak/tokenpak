@@ -119,6 +119,18 @@ def _refuse(event: str, message: str) -> int:
     return 2
 
 
+def _rules_additional_context() -> str:
+    """Return TokenPak companion guidance text for per-launch SessionStart hooks."""
+    if _setting("TOKENPAK_CODEX_RULES_VIA_HOOK", "0") not in {"1", "true", "yes", "on"}:
+        return ""
+    try:
+        from tokenpak.companion.codex.agents_md import generate_agents_md
+
+        return generate_agents_md().strip()
+    except Exception:
+        return ""
+
+
 def _session_start(payload: dict[str, Any]) -> int:
     session_id, source = _text(payload, "session_id"), _text(payload, "source") or "startup"
     if os.path.isdir(os.environ.get(ENV) or ""):
@@ -132,6 +144,19 @@ def _session_start(payload: dict[str, Any]) -> int:
     # After a compaction, the model gets what the session can load again. Codex reads one
     # JSON document, so the hint for the user is in the same one.
     answer = _active_refs.hook_answer({**payload, "hook_event_name": "SessionStart"}) or {}
+    rules_context = _rules_additional_context()
+    if rules_context:
+        specific = answer.get("hookSpecificOutput")
+        if isinstance(specific, dict):
+            existing_ctx = str(specific.get("additionalContext") or "").strip()
+            combined = f"{rules_context}\n\n{existing_ctx}" if existing_ctx else rules_context
+            specific["hookEventName"] = "SessionStart"
+            specific["additionalContext"] = combined
+        else:
+            answer["hookSpecificOutput"] = {
+                "hookEventName": "SessionStart",
+                "additionalContext": rules_context,
+            }
     capsule = _last_capsule(_text(payload, "cwd"))
     if capsule:
         message = f"tokenpak: prior capsule available at {capsule}"
@@ -313,8 +338,14 @@ def handle(event: str, payload: dict[str, Any]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
-    event = args[0] if args else ""
+    args = list(sys.argv[1:] if argv is None else argv)
+    event = ""
+    if len(args) >= 2 and args[0] == "--event":
+        event = args[1]
+    elif args and args[0].startswith("--event="):
+        event = args[0].split("=", 1)[1]
+    elif args:
+        event = args[0]
     try:
         payload = json.loads(sys.stdin.buffer.read())
     except (ValueError, RecursionError):

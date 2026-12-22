@@ -2088,6 +2088,32 @@ def run_doctor(
 
     # === Harness adapter diagnostics (read-only, no running proxy required) =====
     harness_reports: list[dict[str, Any]] = []
+    if fix:
+        try:
+            from tokenpak.harnesses.codex import repair_stale_windows_hooks as _repair_codex_hooks
+
+            _repaired_n, _hooks_p, _repair_err = _repair_codex_hooks()
+            if _repair_err:
+                _record(
+                    "codex_windows_hooks_repair",
+                    "warn",
+                    f"Codex hooks         could not repair {_hooks_p}",
+                    detail=_repair_err,
+                )
+            elif _repaired_n > 0:
+                _record(
+                    "codex_windows_hooks_repair",
+                    "pass",
+                    f"Codex hooks         repaired {_repaired_n} stale Windows bash hook(s) in "
+                    f"{_hooks_p} (approve once in Codex /hooks)",
+                )
+        except Exception as _hr_exc:  # pragma: no cover — repair must never crash doctor
+            _record(
+                "codex_windows_hooks_repair",
+                "warn",
+                f"Codex hooks         Windows hook repair failed ({type(_hr_exc).__name__})",
+                detail=str(_hr_exc),
+            )
     try:
         from tokenpak.harnesses import get_default_registry as _get_harness_registry
 
