@@ -137,6 +137,11 @@ class MonitorHandler(BaseHTTPRequestHandler):
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
+    def server_bind(self) -> None:
+        # ``HTTPServer`` looks up the name of the address, which can block for a long time.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = str(self.server_address[0]), self.server_address[1]
+
 
 def run(port: int = DEFAULT_PORT) -> None:
     """Start the monitor server (blocking)."""
