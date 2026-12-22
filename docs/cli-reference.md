@@ -508,7 +508,7 @@ Example session launch (opt-in for one session only):
 tokenpak codex "<paste the opt-in preview instruction above> Build and preview the local site for a 60-minute review window."
 ```
 
-Rollback: omit the instruction in a fresh session and stop only the preview resources started by that session. Normal sessions remain unchanged.
+Rollback: stop only the preview resources that the pilot session started, then omit the instruction in a fresh session. Normal sessions remain unchanged.
 
 ### `tokenpak gemini`
 

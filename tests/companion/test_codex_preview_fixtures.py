@@ -688,6 +688,44 @@ def test_preview_server_subprocess_loopback_isolation_and_clean_shutdown(tmp_pat
     assert not _port_is_open(bound_port), "pilot server port remained open after stop"
 
 
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("signal_name", ["SIGINT", "SIGTERM"])
+def test_preview_server_exits_on_stop_signal(signal_name: str) -> None:
+    # raise_signal runs the handler on the serving thread, as Ctrl+C does.
+    code = (
+        "import signal, sys, threading\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import server\n"
+        "signum = getattr(signal, sys.argv[2])\n"
+        "threading.Timer(0.5, signal.raise_signal, [signum]).start()\n"
+        "raise SystemExit(server.main(['--port', '0']))\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-B", "-c", code, str(PREVIEW_SITE_DIR), signal_name],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    port: int | None = None
+    try:
+        assert proc.stdout is not None
+        meta = json.loads(proc.stdout.readline())
+        port = int(meta["port"])
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if proc.poll() is None:
+            # On Windows the venv launcher and the server are separate processes.
+            if port is not None:
+                try:
+                    os.kill(int(meta["pid"]), signal.SIGTERM)
+                except OSError:
+                    pass
+            proc.kill()
+        proc.communicate(timeout=5)
+    assert not _port_is_open(port)
+
+
 # ---------------------------------------------------------------------------
 # 3. Core delivery, reuse, follow-up recheck, and stopped-server cases
 # ---------------------------------------------------------------------------

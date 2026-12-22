@@ -148,7 +148,9 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(meta), flush=True)
 
     def _shutdown(_signum: int, _frame: Any) -> None:
-        server.shutdown()
+        # Handlers run on the thread that is inside serve_forever(). Calling
+        # server.shutdown() from it would wait on itself, so unwind instead.
+        raise KeyboardInterrupt
 
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
