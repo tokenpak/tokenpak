@@ -240,7 +240,7 @@ def session_cumulative_cost_from_audit(
                    FROM spend_guard_audit
                    WHERE session_id = ?
                      AND ts >= ?
-                     AND event_type IN ('allow','warn','tip_bypass','replay')""",
+                     AND event_type IN ('allow','warn','headless_advisory','tip_bypass','replay')""",
                 (session_id, cutoff_ts),
             ).fetchone()
         finally:

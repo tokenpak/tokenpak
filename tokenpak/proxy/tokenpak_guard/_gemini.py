@@ -130,6 +130,15 @@ def guard_view(request: dict[str, Any]) -> dict[str, Any]:
     The text parts are the objects of the request, so a change of a text also
     changes the request.
     """
+    if (
+        "contents" not in request
+        and "content" in request
+        and "messages" not in request
+        and "input" not in request
+    ):
+        view = {key: value for key, value in request.items() if key != "content"}
+        view["messages"] = [_message(request["content"], None)]
+        return view
     if "contents" not in request or "messages" in request or "input" in request:
         return request
     options = _get(request, "generationConfig")

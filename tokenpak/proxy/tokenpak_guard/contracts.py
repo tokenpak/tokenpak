@@ -36,6 +36,11 @@ class RiskEstimate:
     # Share of projected_input_tokens that is only an allowance, for files and
     # images whose size the request does not show.
     unreadable_input_tokens: int = 0
+    # For batch payloads (/v1/messages/batches, :batchEmbedContents), holds
+    # per-item (model, projected_input_tokens, unreadable_input_tokens) tuples so
+    # context-window checks evaluate each item against its own model window
+    # independently of item order, while cost/token/rolling caps use batch totals.
+    batch_items: tuple[tuple[str, int, int], ...] = field(default=(), repr=False)
 
 
 # ---------------------------------------------------------------------------
@@ -155,6 +160,9 @@ class GuardOutcome:
     # ``bypass`` or a ``max=`` ceiling) that an earlier request of the same
     # user turn already used. The directive authorizes nothing further.
     tip_spent: bool = False
+    # Non-empty when a headless route (/p/<provider>/) downgraded the inherited
+    # default interactive-approval soft threshold to an advisory forward.
+    advisory: Optional[str] = None
 
     @classmethod
     def passthrough(cls, body: bytes) -> "GuardOutcome":

@@ -217,7 +217,17 @@ def test_every_data_route_of_the_proxy_is_known(monkeypatch):
     parts = (_ProxyHandler.do_GET, _ProxyHandler.do_POST, app_endpoints)
     source = "".join(map(inspect.getsource, parts))
     paths = set(re.findall(r'"(/[a-z][a-z0-9/_-]*)\??"', source))
-    open_to_all = {"/health", "/ready", "/dashboard", "/codex/", "/ingest", "/ingest/batch", "/v1/"}
+    open_to_all = {
+        "/health",
+        "/ready",
+        "/dashboard",
+        "/codex/",
+        "/p",
+        "/p/",
+        "/ingest",
+        "/ingest/batch",
+        "/v1/",
+    }
     open_to_all |= {"/v1/messages", "/v1/messages/", "/v1/messages/count_tokens", "/v1/models"}
     open_to_all |= {"/entry", "/token-snapshot", "/workload-snapshot"}  # Ends of other paths.
     assert len(paths) > 45
