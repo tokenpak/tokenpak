@@ -66,6 +66,29 @@ def _send(recording_proxy, stage: str):
     )
 
 
+def _leave(monkeypatch, failure: str) -> None:
+    """Make the client leave while the proxy writes the headers or the body."""
+
+    class LeftClient:
+        def write(self, _data):
+            raise ConnectionResetError("client left")
+
+        flush = close = lambda self: None
+        closed = False
+
+    handler = proxy_server._ProxyHandler
+    original = handler.end_headers
+
+    def end_headers(self):
+        if failure == "body":
+            original(self)
+        self.wfile = LeftClient()
+        if failure == "headers":
+            original(self)
+
+    monkeypatch.setattr(handler, "end_headers", end_headers)
+
+
 @pytest.mark.parametrize("may_redact", [True, False])
 @pytest.mark.parametrize("mode", ["block", "redact", "warn"])
 @pytest.mark.parametrize("stage", ["first", "after-transform"])
@@ -102,24 +125,7 @@ def test_a_client_that_left_does_not_put_the_request_text_in_a_traceback(
         _grant_only_capsule(monkeypatch)
     failed = _fail_the_scan(monkeypatch, recording_proxy, stage, mode)
 
-    class LeftClient:
-        def write(self, _data):
-            raise ConnectionResetError("client left")
-
-        flush = close = lambda self: None
-        closed = False
-
-    handler = proxy_server._ProxyHandler
-    original = handler.end_headers
-
-    def end_headers(self):
-        if failure == "body":
-            original(self)
-        self.wfile = LeftClient()
-        if failure == "headers":
-            original(self)
-
-    monkeypatch.setattr(handler, "end_headers", end_headers)
+    _leave(monkeypatch, failure)
     with pytest.raises((http.client.HTTPException, OSError)):
         _send(recording_proxy, stage)
     printed = capsys.readouterr()
@@ -128,3 +134,82 @@ def test_a_client_that_left_does_not_put_the_request_text_in_a_traceback(
     assert "ConnectionResetError" in printed.err
     assert _SECRET not in printed.err + printed.out
     assert "cannot read" not in printed.err + printed.out
+
+
+@pytest.mark.parametrize("may_redact", [True, False])
+@pytest.mark.parametrize(
+    ("stage", "mode"),
+    [
+        ("first", "block"),
+        ("first", "redact"),
+        ("first", "warn"),
+        ("after-transform", "block"),
+        ("after-transform", "redact"),
+    ],
+)
+def test_a_failing_log_handler_does_not_print_the_request_text(
+    monkeypatch, recording_proxy, capsys, stage, mode, may_redact
+):
+    if not may_redact:
+        _grant_only_capsule(monkeypatch)
+    failed = _fail_the_scan(monkeypatch, recording_proxy, stage, mode)
+
+    class FullDisk:
+        def write(self, _text):
+            raise OSError(28, "no space left")
+
+        def flush(self):
+            pass
+
+    log = logging.getLogger("tokenpak.proxy.server")
+    handler = logging.StreamHandler(FullDisk())
+    monkeypatch.setattr(log, "level", logging.DEBUG)
+    log.manager._clear_cache()
+    log.addHandler(handler)
+    try:
+        response = _send(recording_proxy, stage)
+    finally:
+        log.removeHandler(handler)
+        monkeypatch.undo()
+        log.manager._clear_cache()
+    printed = capsys.readouterr()
+    assert len(failed) == 1
+    assert response.status == (200 if mode == "warn" else 403)
+    # The handler did fail on the message about the scan.
+    assert "--- Logging error ---" in printed.err
+    assert "scan error" in printed.err
+    assert _SECRET not in printed.err + printed.out
+    assert "cannot read" not in printed.err + printed.out
+
+
+@pytest.mark.parametrize("failure", ["headers", "body"])
+@pytest.mark.parametrize(
+    ("mode", "may_redact"), [("block", True), ("block", False), ("redact", False)]
+)
+@pytest.mark.parametrize("stage", ["first", "after-transform"])
+def test_a_failed_write_of_a_finding_is_not_a_scan_error(
+    monkeypatch, recording_proxy, caplog, stage, mode, may_redact, failure
+):
+    if not may_redact:
+        _grant_only_capsule(monkeypatch)
+    if stage == "after-transform":
+        changed = httpx.Request("POST", "http://127.0.0.1", json=_CHANGED).content
+        recording_proxy.request_hook = lambda body, model, trace: (changed, 5, 5, 0)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", mode)
+    answers: list[int] = []
+    original = proxy_server._ProxyHandler.send_response
+
+    def send_response(self, code, message=None):
+        answers.append(code)
+        original(self, code, message)
+
+    monkeypatch.setattr(proxy_server._ProxyHandler, "send_response", send_response)
+    _leave(monkeypatch, failure)
+    with caplog.at_level(logging.DEBUG, logger="tokenpak.proxy.server"):
+        with pytest.raises((http.client.HTTPException, OSError)):
+            _send(recording_proxy, stage)
+    assert answers == [403]
+    assert "scan error" not in caplog.text
+    assert recording_proxy.received == []
