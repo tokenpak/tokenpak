@@ -36,7 +36,7 @@ class OptimizationPipeline:
     """
 
     def __init__(self, registry: Optional[StageRegistry] = None) -> None:
-        self.registry = registry or StageRegistry()
+        self.registry = StageRegistry() if registry is None else registry
 
     def register(self, stage: OptimizationStage) -> None:
         self.registry.register(stage)
@@ -170,7 +170,7 @@ def run_observe_only(
         target_url=target_url,
     )
 
-    runner = pipeline or _get_default_pipeline()
+    runner = _get_default_pipeline() if pipeline is None else pipeline
     runner.run_observe_only(ctx)
     return body, trace
 
