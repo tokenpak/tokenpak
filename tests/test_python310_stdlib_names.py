@@ -44,3 +44,20 @@ print(build_teacher_pack([root + "/notes"], [root + "/commands"], root + "/out")
     document = json.loads(recipes.read_text(encoding="utf-8"))
     assert document["generated_at"].endswith("+00:00")
     assert [recipe["intent"] for recipe in document["recipes"]] == ["deploy"]
+
+
+def test_toml_schema_without_tomllib() -> None:
+    code = """
+import sys, types
+import tomllib as parser
+"""
+    # On Python 3.10 the parser is the tomli dependency itself.
+    if sys.version_info < (3, 11):
+        code = "import sys, types\nimport tomli as parser\n"
+    code += """
+sys.modules["tomllib"] = None
+sys.modules["tomli"] = parser
+from tokenpak.compression.processors.data import DataProcessor
+print(DataProcessor()._process_toml("[tool]\\nname = 'x'\\n"))
+"""
+    assert _run(code).startswith("[TOML Schema]")
