@@ -3,15 +3,23 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
+from datetime import datetime
+from datetime import timezone as _timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
+
+UTC = _timezone.utc
 
 FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n", re.DOTALL)
 TAG_LINE_RE = re.compile(r"^tags:\s*\[(.*?)\]\s*$", re.MULTILINE)
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+MD_TITLE_RE = re.compile(r"""\s+(?:"[^"]*"|'[^']*')$""")
 WIKI_LINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
+DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 
 @dataclass
@@ -22,6 +30,9 @@ class TeacherPackResult:
     output_dir: Path
     recipes_path: Path
     validation_path: Path
+    # The summary this build wrote. Another build into the same output
+    # directory can replace the report file before a caller reads it.
+    validation_summary: dict[str, int] = field(default_factory=dict)
 
 
 class TeacherPackBuilder:
@@ -46,14 +57,14 @@ class TeacherPackBuilder:
 
         recipes: list[dict[str, Any]] = []
         for intent in sorted(command_intents):
-            matched_sources = [
-                item
-                for item in markdown_files
-                if intent in item["text"].lower() or intent in item["tags"]
-            ]
+            key = intent.lower()
+            matches = (
+                item for item in markdown_files if key in item["text"] or key in item["tags"]
+            )
+            matched_sources = list(islice(matches, 5))
             required = [m["path"] for m in matched_sources[:2]]
             optional = [m["path"] for m in matched_sources[2:5]]
-            estimated_tokens = sum(m["estimated_tokens"] for m in matched_sources[:5])
+            estimated_tokens = sum(m["estimated_tokens"] for m in matched_sources)
             recipes.append(
                 {
                     "intent": intent,
@@ -100,18 +111,29 @@ class TeacherPackBuilder:
             output_dir=output_dir,
             recipes_path=recipes_path,
             validation_path=validation_path,
+            validation_summary=dict(validation["summary"]),
         )
 
     def _discover_markdown_files(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
+        seen: set[Path] = set()
         for root in self.source_roots:
             if not root.exists():
                 continue
             for path in sorted(root.rglob("*.md")):
+                # Roots such as ``vault`` and ``vault/../vault`` name the same
+                # files. Keep the path from the first root that supplied it.
                 try:
-                    text = path.read_text(encoding="utf-8")
-                except Exception:
+                    identity = path.resolve()
+                except (OSError, RuntimeError):
+                    identity = path.absolute()
+                if identity in seen:
                     continue
+                try:
+                    text = path.read_text(encoding="utf-8-sig")
+                except (OSError, UnicodeError):
+                    continue
+                seen.add(identity)
                 tags = sorted({t.strip().lower() for t in self._extract_tags(text) if t.strip()})
                 links = sorted(set(self._extract_links(text)))
                 estimated_tokens = max(1, int(len(text.split()) * 1.33))
@@ -119,6 +141,7 @@ class TeacherPackBuilder:
                     {
                         "path": str(path),
                         "text": text.lower(),
+                        "digest": hashlib.sha256(text.encode("utf-8")).hexdigest(),
                         "tags": tags,
                         "links": links,
                         "estimated_tokens": estimated_tokens,
@@ -132,19 +155,18 @@ class TeacherPackBuilder:
             if not root.exists():
                 continue
             for py in sorted(root.glob("*.py")):
-                if py.name.startswith("__"):
+                if py.name.startswith("__") or not py.is_file():
                     continue
                 intents.add(py.stem.replace("_", "-"))
         return sorted(intents)
 
     def _source_fingerprint(self, markdown_files: list[dict[str, Any]], intents: list[str]) -> str:
         h = hashlib.sha256()
-        for item in sorted(markdown_files, key=lambda d: d["path"]):
-            h.update(item["path"].encode("utf-8"))
-            h.update(str(item["estimated_tokens"]).encode("utf-8"))
-            h.update("|".join(item["tags"]).encode("utf-8"))
-            h.update("|".join(item["links"]).encode("utf-8"))
-        h.update("|".join(intents).encode("utf-8"))
+        # Recipe selection uses root order. Include the original note text
+        # in the digest so equal-length edits can invalidate a stale match.
+        for item in markdown_files:
+            h.update(json.dumps([item["path"], item["digest"]]).encode("utf-8"))
+        h.update(json.dumps(intents).encode("utf-8"))
         return h.hexdigest()[:16]
 
     def _extract_tags(self, text: str) -> list[str]:
@@ -160,9 +182,25 @@ class TeacherPackBuilder:
                     tags.append(token[1:])
         return tags
 
-    def _extract_links(self, text: str) -> list[str]:
-        links = [m.group(1).strip() for m in MD_LINK_RE.finditer(text)]
-        links.extend(m.group(1).strip() for m in WIKI_LINK_RE.finditer(text))
+    def _extract_links(self, text: str) -> list[tuple[str, bool]]:
+        """Local link targets as ``(path, is_wiki_link)`` pairs."""
+        links = []
+        for pattern in (MD_LINK_RE, WIKI_LINK_RE):
+            wiki = pattern is WIKI_LINK_RE
+            for match in pattern.finditer(text):
+                raw = match.group(1).strip()
+                if wiki:
+                    raw = raw.partition("|")[0]
+                else:
+                    raw = MD_TITLE_RE.sub("", raw).strip("<>")
+                target = raw.partition("#")[0].partition("?")[0].strip()
+                if not target or target.startswith(("//", "\\\\", "http://", "https://")):
+                    continue
+                # Detect a scheme before decoding, so ``Design%3A%20API.md`` stays
+                # a local file. ``C:/notes/a.md`` is a local file, not scheme ``C``.
+                if not wiki and not DRIVE_PATH_RE.match(target) and URI_SCHEME_RE.match(target):
+                    continue
+                links.append((target if wiki else unquote(target), wiki))
         return links
 
     def _validate(
@@ -191,15 +229,18 @@ class TeacherPackBuilder:
 
         # Also detect markdown links that point to missing local files
         for source in markdown_files:
-            for link in source["links"]:
-                if link.startswith(("http://", "https://", "#")):
+            base = Path(source["path"]).parent
+            for link, wiki in source["links"]:
+                shown = link
+                if wiki and not link.lower().endswith(".md"):
+                    # ``[[Release 1.2]]`` and ``[[LICENSE]]`` may name the
+                    # exact file. Otherwise the target is the note of that name.
+                    shown = link + ".md"
+                    if _resolves(base / link, file_only=True):
+                        continue
+                if _resolves(base / shown, file_only=wiki):
                     continue
-                base = Path(source["path"]).parent
-                target = (base / link).resolve()
-                if not target.exists():
-                    stale_refs.append(
-                        {"intent": "source-link", "ref": f"{source['path']} -> {link}"}
-                    )
+                stale_refs.append({"intent": "source-link", "ref": f"{source['path']} -> {shown}"})
 
         return {
             "summary": {
@@ -211,6 +252,13 @@ class TeacherPackBuilder:
             "stale_refs": stale_refs,
             "token_budget_warnings": token_budget_warnings,
         }
+
+
+def _resolves(target: Path, *, file_only: bool) -> bool:
+    try:
+        return target.is_file() if file_only else target.exists()
+    except (OSError, ValueError):
+        return False
 
 
 def build_teacher_pack(
