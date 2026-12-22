@@ -441,6 +441,7 @@ _COMMAND_GROUPS = {
         ("claude", "Launch with Claude Code"),
         ("codex", "Launch with Codex"),
         ("gemini", "Launch with Antigravity / Gemini CLI"),
+        ("statusline", "Customize companion footer widgets and presets"),
         ("creds", "Discover credentials + doctor"),
         ("pak", "Inspect/export/import/plan Paks (PakRecall)"),
         ("test", "Interactive A/B test"),
@@ -4895,6 +4896,7 @@ def build_parser() -> argparse.ArgumentParser:
     _build_prove_parser(sub)
     _build_test_parser(sub)
     _build_telemetry_parser(sub)
+    _build_statusline_parser(sub)
 
     # --- Stub parsers for commands advertised in help/registry but not yet wired ---
     _build_stub_parsers(sub)
@@ -9191,6 +9193,13 @@ def _build_protocol_parser(sub: Subparsers) -> None:
     from tokenpak.cli.commands.protocol import build_protocol_parser
 
     build_protocol_parser(sub)
+
+
+def _build_statusline_parser(sub: Subparsers) -> None:
+    """Register the ``tokenpak statusline`` footer customizer subcommand."""
+    from tokenpak.cli.commands.statusline import build_statusline_parser
+
+    build_statusline_parser(sub)
 
 
 def _build_features_parser(sub: Subparsers) -> None:

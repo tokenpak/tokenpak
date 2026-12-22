@@ -727,6 +727,7 @@ def _section_companion(hdr: str) -> None:
             [
                 ("claude", "Launch Claude companion"),
                 ("codex", "Launch Codex companion"),
+                ("statusline", "Customize companion footer"),
             ],
             header=hdr,
             subtitle="Launch AI coding tools with tokenpak optimization active.",

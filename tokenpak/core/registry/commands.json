@@ -57,6 +57,20 @@
       ]
     },
     {
+      "command": "statusline",
+      "tier": "oss",
+      "category": "Companion",
+      "description": "Customize companion footer widgets, ordering, modes, and presets",
+      "aliases": [],
+      "usage": "/tokenpak statusline [list|show|enable|disable|mode|order|preset|reset] [--client claude|codex|gemini]",
+      "detail": "Opens an interactive widget picker or updates footer.json atomically for companion footers.",
+      "related": [
+        "claude",
+        "codex",
+        "gemini"
+      ]
+    },
+    {
       "command": "upgrade",
       "tier": "oss",
       "category": "Control",
