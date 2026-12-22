@@ -507,6 +507,17 @@ def test_cli_reference_codex_section_includes_optin_session_only_instruction() -
         assert limit in section
 
 
+def test_cli_reference_pasted_block_carries_instruction_and_every_limit() -> None:
+    # Only the quoted block is pasted into a session, so text outside it never applies.
+    manifest = _load_manifest()
+    blocks = re.findall(r"(?:^>.*\n)+", _codex_cli_reference_section(), re.MULTILINE)
+    assert len(blocks) == 1, "expected exactly one block to paste"
+    assert manifest["instruction"]["text"] in blocks[0]
+    assert len(manifest["instruction"]["limits"]) == 5
+    for limit in manifest["instruction"]["limits"]:
+        assert f"> - {limit}\n" in blocks[0], f"limit missing from pasted text: {limit[:60]}"
+
+
 @pytest.mark.timeout(30)
 def test_cli_reference_matches_generator_output() -> None:
     proc = subprocess.run(
