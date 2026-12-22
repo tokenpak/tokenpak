@@ -120,13 +120,14 @@ def _text(value: object) -> str:
         return f"<{type(value).__name__}>"
 
 
-def _refuse_repeated_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    decoded: dict[str, object] = {}
-    for key, value in pairs:
-        if key in decoded:
-            raise ValueError(f"repeated key {key!r}")
-        decoded[key] = value
-    return decoded
+def _repeated_keys(pairs: list[tuple[str, object]]) -> list[str]:
+    seen: set[str] = set()
+    repeated: list[str] = []
+    for key, _ in pairs:
+        if key in seen:
+            repeated.append(key)
+        seen.add(key)
+    return repeated
 
 
 # ── Validator ─────────────────────────────────────────────────────────────────
@@ -141,7 +142,8 @@ class TokenPakValidator:
     - ``strict``: a writer. Only declared keys, version ``1.0`` and finite
       numbers; :meth:`validate_file` also refuses a repeated key.
     - ``receiver``: a reader of any 1.x pack. Undeclared keys and blocks of an
-      unknown type are ignored with a warning. It is an error when that leaves
+      unknown type are ignored with a warning. A repeated key gives a warning,
+      and its last value counts. It is an error when that leaves
       no block, or drops a block with priority ``critical``.
     - ``compat``: ``receiver`` for annotated packs. A root ``_comment`` string
       is ignored with a warning; any other undeclared root key is an error.
@@ -202,6 +204,15 @@ class TokenPakValidator:
         """Load and validate a JSON file."""
         result = ValidationResult()
         path = Path(path)
+        repeated: dict[str, None] = {}  # in the order of the file
+
+        def read_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            keys = _repeated_keys(pairs)
+            if keys and self.profile == "strict":
+                raise ValueError(f"repeated key {keys[0]!r}")
+            repeated.update(dict.fromkeys(keys))
+            return dict(pairs)
+
         try:
             if not path.exists():
                 result.error("file", f"File not found: {path}")
@@ -209,7 +220,7 @@ class TokenPakValidator:
             with open(path, encoding="utf-8") as f:
                 decoded: object = json.load(
                     f,
-                    object_pairs_hook=_refuse_repeated_keys if self.profile == "strict" else None,
+                    object_pairs_hook=None if self.profile is None else read_object,
                 )
         except json.JSONDecodeError as e:
             result.error("file", f"Invalid JSON: {e}")
@@ -229,7 +240,11 @@ class TokenPakValidator:
         if not isinstance(decoded, dict) or not all(isinstance(key, str) for key in decoded):
             result.error("file", "Pack root must be a JSON object with string keys.")
             return result
-        return self.validate(cast(dict[str, object], decoded), verbose=verbose)
+        for key in repeated:
+            result.warning("file", f"Repeated key {key!r}. The last value is used.")
+        checked = self.validate(cast(dict[str, object], decoded), verbose=verbose)
+        checked.issues[:0] = result.issues
+        return checked
 
     # ── Section checkers ─────────────────────────────────────────────────────
 
@@ -377,7 +392,7 @@ class TokenPakValidator:
                     result.error(f"{prefix}.quality", "Must be a float between 0.0 and 1.0.")
 
             if "tokens" in block:
-                if not isinstance(block["tokens"], int) or block["tokens"] < 0:
+                if not self._is_integer(block["tokens"]) or block["tokens"] < 0:
                     result.error(f"{prefix}.tokens", "Must be a non-negative integer.")
 
         if skipped and not usable:
@@ -434,7 +449,7 @@ class TokenPakValidator:
             if "max_cost_usd" in g and not isinstance(g["max_cost_usd"], (int, float)):
                 result.error("constraints.guardrails.max_cost_usd", "Must be a number.")
             if "timeout_seconds" in g and (
-                not isinstance(g["timeout_seconds"], int) or g["timeout_seconds"] < 1
+                not self._is_integer(g["timeout_seconds"]) or g["timeout_seconds"] < 1
             ):
                 result.error(
                     "constraints.guardrails.timeout_seconds", "Must be a positive integer."
@@ -450,7 +465,7 @@ class TokenPakValidator:
                 f"Unknown status '{_text(state['status'])}'. Valid: {sorted(self.WORKFLOW_STATUSES)}",
             )
         if "step_index" in state and (
-            not isinstance(state["step_index"], int) or state["step_index"] < 0
+            not self._is_integer(state["step_index"]) or state["step_index"] < 0
         ):
             result.error("state.step_index", "Must be a non-negative integer.")
 
@@ -495,7 +510,7 @@ class TokenPakValidator:
                     "policies.compaction.mode",
                     f"Unknown mode '{_text(c['mode'])}'. Valid: {sorted(self.COMPACTION_MODES)}",
                 )
-            if "max_tokens" in c and (not isinstance(c["max_tokens"], int) or c["max_tokens"] < 1):
+            if "max_tokens" in c and (not self._is_integer(c["max_tokens"]) or c["max_tokens"] < 1):
                 result.error("policies.compaction.max_tokens", "Must be a positive integer.")
         if "budget" in policies:
             b = policies["budget"]
@@ -503,7 +518,7 @@ class TokenPakValidator:
                 result.error("policies.budget", "Must be an object.")
                 return
             if "total" in b and "per_block_max" in b:
-                if isinstance(b["total"], int) and isinstance(b["per_block_max"], int):
+                if self._is_integer(b["total"]) and self._is_integer(b["per_block_max"]):
                     if b["per_block_max"] > b["total"]:
                         result.warning(
                             "policies.budget.per_block_max", "per_block_max exceeds total budget."
@@ -555,14 +570,25 @@ class TokenPakValidator:
                 else:
                     result.warning(field, f"{message} It is ignored.")
             elif finding.keyword == "format-uri":
-                pass  # still readable
+                result.warning(field, message)  # still readable
             elif finding.keyword in ("enum", "uniqueItems") and field in warnings:
                 pass  # a default check or the skip rule already gives a warning
             else:
                 found.append((field, message))
 
-        if strict:
-            self._check_writer_rules(pack, errors, found)
+        reported = errors | {field for field, _ in found}
+        for field in _block_schema.non_finite_paths(dict(pack)):
+            if field in reported:
+                continue
+            if strict:
+                found.append((field, "Must be a finite number."))
+            else:  # in free-form data or under an undeclared key
+                result.warning(field, "Not a finite number, which JSON does not allow.")
+        if strict and "header.version" not in reported:
+            header = pack.get("header")
+            version = header.get("version") if isinstance(header, dict) else None
+            if isinstance(version, str) and version != "1.0":
+                found.append(("header.version", f"Must be '1.0', not {version!r}."))
         # An error replaces the warning that a default check gave for the same field.
         replaced = {field for field, _ in found}
         result.issues = [
@@ -572,19 +598,6 @@ class TokenPakValidator:
         ]
         for field, message in found:
             result.error(field, message)
-
-    def _check_writer_rules(
-        self, pack: Mapping[str, object], errors: set[str], found: list[tuple[str, str]]
-    ) -> None:
-        """The rules for a writer that the schema does not state."""
-        reported = errors | {field for field, _ in found}
-        header = pack.get("header")
-        version = header.get("version") if isinstance(header, dict) else None
-        if isinstance(version, str) and version != "1.0" and "header.version" not in reported:
-            found.append(("header.version", f"Must be '1.0', not {version!r}."))
-        for field in _block_schema.non_finite_paths(dict(pack)):
-            if field not in reported:
-                found.append((field, "Must be a finite number."))
 
     def _check_quality_hints(self, pack: Mapping[str, object], result: ValidationResult) -> None:
         """Non-fatal quality checks shown in verbose mode."""
@@ -618,6 +631,12 @@ class TokenPakValidator:
 
     # ── Helpers ──────────────────────────────────────────────────────────────
 
+    def _is_integer(self, value: object) -> bool:
+        """In a profile, 2.0 is an integer, as it is in JSON Schema."""
+        if self.profile is not None and isinstance(value, float):
+            return value.is_integer()
+        return isinstance(value, int)
+
     def _check_iso8601(
         self,
         field: str,
@@ -629,7 +648,10 @@ class TokenPakValidator:
             result.error(field, "Must be an ISO 8601 string.")
             return
         try:
-            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            # A profile reads each RFC 3339 form, also a lower-case "z".
+            dt = _block_schema.parse_date_time(value) if self.profile is not None else None
+            if dt is None:
+                dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
             if check_future:
                 now = datetime.now(timezone.utc)
                 if dt.utcoffset() is None:
