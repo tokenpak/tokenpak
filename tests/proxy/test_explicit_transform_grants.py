@@ -884,12 +884,26 @@ def test_privacy_scan_blocks_on_byte_exact_route_without_dlp_redact_grant(
         proxy_srv.stop()
 
 
-@pytest.mark.parametrize("dlp_mode", ["block", "redact"])
+@pytest.mark.parametrize("dlp_mode", ["block", "redact", "warn"])
 def test_final_privacy_scan_blocks_post_transform_secret_without_dlp_redact_grant(
     monkeypatch: pytest.MonkeyPatch,
     dlp_mode: str,
 ):
-    """Final outbound DLP scans and fails closed even on a normalized RoutePlan lacking DLP_REDACT."""
+    """Final outbound DLP scans and fails closed even on a normalized RoutePlan lacking DLP_REDACT.
+
+    It does so before the spend guard admits the request. Warn mode shows that
+    the guard is on and admits the same body.
+    """
+    from tokenpak.proxy import tokenpak_guard
+
+    admitted: list[bytes] = []
+    original_admit = tokenpak_guard.admit_final
+
+    def _spy_admit(ctx: Any, body: bytes, *args: Any, **kwargs: Any) -> Any:
+        admitted.append(body)
+        return original_admit(ctx, body, *args, **kwargs)
+
+    monkeypatch.setattr(tokenpak_guard, "admit_final", _spy_admit)
     upstream, captured = _mock_upstream(_openai_ok)
 
     def _secret_injecting_hook(body: bytes, model: str, trace: Any):
@@ -915,7 +929,7 @@ def test_final_privacy_scan_blocks_post_transform_secret_without_dlp_redact_gran
         monkeypatch,
         upstream,
         request_hook=_secret_injecting_hook,
-        spend_guard_enabled=False,
+        spend_guard_enabled=True,
     )
     try:
         resp = httpx.post(
@@ -931,8 +945,14 @@ def test_final_privacy_scan_blocks_post_transform_secret_without_dlp_redact_gran
             timeout=5.0,
             trust_env=False,
         )
+        if dlp_mode == "warn":
+            assert resp.status_code == 200
+            assert len(admitted) == len(captured) == 1
+            assert _SYNTHETIC_AWS_KEY.encode() in admitted[0]
+            return
         assert resp.status_code == 403
         assert resp.json()["error"]["type"] == "dlp_block"
+        assert admitted == []
         assert captured == []
     finally:
         proxy_srv.stop()
