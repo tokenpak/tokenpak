@@ -737,7 +737,41 @@ def test_shared_start_beside_an_interrupted_hand_over(
         sh.SessionLease.acquire(paths, session_id="uninstall", join_unknown=False)
 
 
-@pytest.mark.parametrize("own", ["sessions", "workspaces", "link", "record"])
+@pytest.mark.parametrize("state", ["live", "reused", "unknown", "interrupted"])
+@pytest.mark.parametrize("real", [True, False], ids=["disk", "simulated"])
+def test_another_spelling_of_the_shared_home_names_the_same_session(
+    leftover, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], state: str, real
+) -> None:
+    """On macOS, other capitals name the same directory, and the path keeps them."""
+    paths, record = leftover
+    other = paths.home.with_name(paths.home.name.upper() if real else "same-directory")
+    if real and not other.exists():
+        pytest.skip("this disk tells capitals apart")
+    if not real:
+        monkeypatch.setattr(Path, "samefile", lambda path, _home: path == other)
+    record = replace(record, home=str(other))
+    _write_private_sentinel(paths.pid_sentinel, record)
+    if state == "interrupted":
+        marker = paths.home / f".codex.pid.transfer.{uuid.uuid4().hex}.tmp"
+        _write_private_sentinel(marker, record)
+    evidence = {
+        "live": (sh._PROCESS_OBSERVED, ("S", record.start_time_ticks)),
+        "reused": (sh._PROCESS_OBSERVED, ("S", record.start_time_ticks + 1)),
+        "unknown": (sh._PROCESS_UNKNOWN, None),
+        "interrupted": (sh._PROCESS_DEAD, None),
+    }[state]
+    monkeypatch.setattr(sh, "_process_identity_evidence", lambda *_a, **_k: evidence)
+    if state == "reused":
+        lease = sh.SessionLease.acquire(paths, session_id="next")
+        assert lease.owns_sentinel is True
+        lease.release()
+    else:
+        _run_beside(paths)
+    notices = capsys.readouterr().err.splitlines()
+    assert len(notices) == (state in {"unknown", "interrupted"})
+
+
+@pytest.mark.parametrize("own", ["sessions", "workspaces", "SESSIONS", "link", "record"])
 @pytest.mark.parametrize("hand_over", ["no", "complete", "partial"])
 def test_start_in_the_home_of_one_session_is_not_a_shared_start(
     leftover,

@@ -985,11 +985,19 @@ def _sentinel_liveness(
     *,
     expected_home: Path | None = None,
     proc_root: Path = Path("/proc"),
+    any_spelling: bool = False,
 ) -> str:
-    """Return live, proven-dead/reused, or unknown incarnation evidence."""
+    """Return live, proven-dead/reused, or unknown incarnation evidence.
+
+    ``any_spelling`` also accepts another path of the same directory, such as one
+    with other capitals on macOS.
+    """
     if expected_home is not None:
         try:
-            if Path(sentinel.home).resolve() != expected_home.resolve():
+            recorded = Path(sentinel.home)
+            if recorded.resolve() != expected_home.resolve() and not (
+                any_spelling and recorded.samefile(expected_home)
+            ):
                 return _PROCESS_UNKNOWN
         except OSError:
             return _PROCESS_UNKNOWN
@@ -2355,6 +2363,7 @@ def _recover_sentinel_temps(
             candidate,
             expected_home=path.parent,
             proc_root=proc_root,
+            any_spelling=join_unknown,
         )
         if liveness == _PROCESS_LIVE:
             if shared_home:
@@ -2502,12 +2511,15 @@ class SessionLease:
 
         ``join_unknown=False`` refuses when that session may only be a leftover.
         """
-        # CODEX_HOME can also name a home that TokenPak made for one session.
+        # CODEX_HOME can also name a home that TokenPak made for one session. On some
+        # disks, other capitals name the same directory.
         join_unknown = (
             join_unknown
             and paths.mode == MODE_SHARED
-            and _generated_tokenpak_root(paths.home) is None
-            and _generated_tokenpak_root(paths.home.resolve()) is None
+            and not any(
+                _generated_tokenpak_root(Path(str(home).casefold()))
+                for home in (paths.home, paths.home.resolve())
+            )
         )
         home_fd: int | None = None
         owner_pid = pid if pid is not None else os.getpid()
@@ -2554,6 +2566,7 @@ class SessionLease:
                         existing,
                         expected_home=paths.home,
                         proc_root=proc_root,
+                        any_spelling=may_join,
                     )
                     if liveness == _PROCESS_UNKNOWN and may_join:
                         _print_start_beside(paths.pid_sentinel, existing.pid)
