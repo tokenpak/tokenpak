@@ -10,14 +10,25 @@ import json
 import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import cast
+
+from tokenpak.core import _block_schema
 
 # ── Schema location ──────────────────────────────────────────────────────────
 
 # A byte-identical copy of schemas/tokenpak-v1.0.json at the repository root.
 _SCHEMA_DIR = Path(__file__).parent / "schemas"
 _SCHEMA_PATH = _SCHEMA_DIR / "tokenpak-v1.0.json"
+
+
+@lru_cache(maxsize=1)
+def _load_schema() -> dict[str, object]:
+    try:
+        return cast("dict[str, object]", json.loads(_SCHEMA_PATH.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"Cannot read the packaged schema {_SCHEMA_PATH.name}: {e}") from e
 
 
 # ── Result types ─────────────────────────────────────────────────────────────
@@ -109,11 +120,35 @@ def _text(value: object) -> str:
         return f"<{type(value).__name__}>"
 
 
+def _refuse_repeated_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    decoded: dict[str, object] = {}
+    for key, value in pairs:
+        if key in decoded:
+            raise ValueError(f"repeated key {key!r}")
+        decoded[key] = value
+    return decoded
+
+
 # ── Validator ─────────────────────────────────────────────────────────────────
 
 
 class TokenPakValidator:
-    """Validates TokenPak packs against the v1.0 protocol spec."""
+    """Validates TokenPak packs against the v1.0 protocol spec.
+
+    Without a profile, the checks are the ones that every earlier release made.
+    A profile adds the full v1.0 schema and the rules of one role:
+
+    - ``strict``: a writer. Only declared keys, version ``1.0`` and finite
+      numbers; :meth:`validate_file` also refuses a repeated key.
+    - ``receiver``: a reader of any 1.x pack. Undeclared keys and blocks of an
+      unknown type are ignored with a warning. It is an error when that leaves
+      no block, or drops a block with priority ``critical``.
+    - ``compat``: ``receiver`` for annotated packs. A root ``_comment`` string
+      is ignored with a warning; any other undeclared root key is an error.
+    """
+
+    PROFILES = ("strict", "receiver", "compat")
+    profile: str | None = None
 
     SUPPORTED_VERSIONS = {"1.0"}
     BLOCK_TYPES = {
@@ -131,6 +166,11 @@ class TokenPakValidator:
     COMPACTION_MODES = {"lossless", "balanced", "aggressive", "semantic"}
     WORKFLOW_STATUSES = {"not_started", "in_progress", "done", "failed"}
     BLOCK_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_\-\.]+$")
+
+    def __init__(self, profile: str | None = None) -> None:
+        if profile is not None and profile not in self.PROFILES:
+            raise ValueError(f"Unknown profile {profile!r}. Valid: {', '.join(self.PROFILES)}")
+        self.profile = profile
 
     def validate(self, pack: Mapping[str, object], verbose: bool = False) -> ValidationResult:
         """Validate a parsed pack dict. Returns a ValidationResult."""
@@ -152,6 +192,8 @@ class TokenPakValidator:
             self._check_policies(pack["policies"], result)
         if "embeddings" in pack:
             self._check_embeddings(pack, result)
+        if self.profile is not None:
+            self._check_profile(pack, result)
         if verbose:
             self._check_quality_hints(pack, result)
         return result
@@ -165,7 +207,10 @@ class TokenPakValidator:
                 result.error("file", f"File not found: {path}")
                 return result
             with open(path, encoding="utf-8") as f:
-                decoded: object = json.load(f)
+                decoded: object = json.load(
+                    f,
+                    object_pairs_hook=_refuse_repeated_keys if self.profile == "strict" else None,
+                )
         except json.JSONDecodeError as e:
             result.error("file", f"Invalid JSON: {e}")
             return result
@@ -178,7 +223,7 @@ class TokenPakValidator:
         except OSError as e:
             result.error("file", f"Cannot read the file: {e.strerror or e}")
             return result
-        except ValueError as e:  # a number with too many digits
+        except ValueError as e:  # a number with too many digits, or a repeated key
             result.error("file", f"Invalid JSON: {e}")
             return result
         if not isinstance(decoded, dict) or not all(isinstance(key, str) for key in decoded):
@@ -278,6 +323,7 @@ class TokenPakValidator:
             return
 
         seen_ids = set()
+        usable = skipped = 0
         for i, block in enumerate(blocks):
             prefix = f"blocks[{i}]"
             if not isinstance(block, dict):
@@ -287,7 +333,12 @@ class TokenPakValidator:
             # type
             if "type" not in block:
                 result.error(f"{prefix}.type", "Missing required field 'type'.")
-            elif not _is_known(block["type"], self.BLOCK_TYPES):
+            elif _is_known(block["type"], self.BLOCK_TYPES):
+                usable += 1
+            elif self.profile in ("receiver", "compat") and isinstance(block["type"], str):
+                skipped += 1
+                self._skip_block(prefix, block, result)
+            else:
                 result.error(
                     f"{prefix}.type",
                     f"Unknown block type '{_text(block['type'])}'. Valid: {sorted(self.BLOCK_TYPES)}",
@@ -328,6 +379,21 @@ class TokenPakValidator:
             if "tokens" in block:
                 if not isinstance(block["tokens"], int) or block["tokens"] < 0:
                     result.error(f"{prefix}.tokens", "Must be a non-negative integer.")
+
+        if skipped and not usable:
+            result.error("blocks", "No usable block is left: every block type is unknown.")
+
+    def _skip_block(self, prefix: str, block: dict[str, object], result: ValidationResult) -> None:
+        if block.get("priority") == "critical":
+            result.error(
+                f"{prefix}.type",
+                f"Unknown block type '{block['type']}' has priority 'critical', "
+                "so the block cannot be skipped.",
+            )
+        else:
+            result.warning(
+                f"{prefix}.type", f"Unknown block type '{block['type']}'. The block is skipped."
+            )
 
     def _check_capabilities(self, caps: object, result: ValidationResult) -> None:
         if not isinstance(caps, dict):
@@ -464,6 +530,61 @@ class TokenPakValidator:
                         f"embeddings.block_vectors.{vid}",
                         f"Vector references unknown block id '{vid}'.",
                     )
+
+    def _check_profile(self, pack: Mapping[str, object], result: ValidationResult) -> None:
+        """Add the schema and the rules of the profile to the default checks."""
+        strict = self.profile == "strict"
+        errors = {issue.field for issue in result.errors}
+        warnings = {issue.field for issue in result.warnings}
+        found: list[tuple[str, str]] = []
+
+        for finding in _block_schema.findings(dict(pack), _load_schema()):
+            field, message = finding.field, finding.message
+            if field in errors or (
+                finding.keyword == "required" and _block_schema.join(field, finding.key) in errors
+            ):
+                continue  # a default check already reports it
+            if strict:
+                found.append((field, message))
+            elif finding.keyword == "additionalProperties":
+                at_root = field == finding.key
+                if self.profile == "compat" and at_root and field != "_comment":
+                    found.append((field, message))
+                elif self.profile == "compat" and at_root and not isinstance(pack[field], str):
+                    found.append((field, "A root '_comment' must be a string."))
+                else:
+                    result.warning(field, f"{message} It is ignored.")
+            elif finding.keyword == "format-uri":
+                pass  # still readable
+            elif finding.keyword in ("enum", "uniqueItems") and field in warnings:
+                pass  # a default check or the skip rule already gives a warning
+            else:
+                found.append((field, message))
+
+        if strict:
+            self._check_writer_rules(pack, errors, found)
+        # An error replaces the warning that a default check gave for the same field.
+        replaced = {field for field, _ in found}
+        result.issues = [
+            issue
+            for issue in result.issues
+            if issue.level != "warning" or issue.field not in replaced
+        ]
+        for field, message in found:
+            result.error(field, message)
+
+    def _check_writer_rules(
+        self, pack: Mapping[str, object], errors: set[str], found: list[tuple[str, str]]
+    ) -> None:
+        """The rules for a writer that the schema does not state."""
+        reported = errors | {field for field, _ in found}
+        header = pack.get("header")
+        version = header.get("version") if isinstance(header, dict) else None
+        if isinstance(version, str) and version != "1.0" and "header.version" not in reported:
+            found.append(("header.version", f"Must be '1.0', not {version!r}."))
+        for field in _block_schema.non_finite_paths(dict(pack)):
+            if field not in reported:
+                found.append((field, "Must be a finite number."))
 
     def _check_quality_hints(self, pack: Mapping[str, object], result: ValidationResult) -> None:
         """Non-fatal quality checks shown in verbose mode."""

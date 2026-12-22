@@ -561,6 +561,7 @@ Validate JSON files
 **Flags:**
 
 - `FILE` — Path to the .json TokenPak file
+- `--profile` — Check against the full v1.0 schema for one role: strict (a pack you write), receiver (a 1.x pack you read) or compat (receiver, for a pack with a root _comment). Without it, the basic checks run — choices: `strict`, `receiver`, `compat`
 - `--verbose`, `-v` — Show quality hints in addition to errors/warnings
 - `--json` — Output validation result as JSON
 
