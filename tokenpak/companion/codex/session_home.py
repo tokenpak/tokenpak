@@ -791,6 +791,15 @@ def provision(paths: SessionPaths, *, home_fd: int | None = None) -> Provisioned
 
 def _portable_process_identity(pid: int) -> tuple[str, int] | None:
     """Best-effort process incarnation identity when Linux procfs is absent."""
+    return _portable_process_evidence(pid)[1]
+
+
+def _portable_process_evidence(pid: int) -> tuple[str, tuple[str, int] | None]:
+    """The same identity, and whether its absence is proven or only unknown.
+
+    Only the answer of the system that no such process exists, or that it has
+    ended, is proof. A refused, failed or late inspection is not.
+    """
     if os.name == "posix":
         try:
             result = subprocess.run(
@@ -802,15 +811,22 @@ def _portable_process_identity(pid: int) -> tuple[str, int] | None:
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired):
-            return None
+            return _PROCESS_UNKNOWN, None
         row = result.stdout.strip()
-        if result.returncode != 0 or not row:
-            return None
+        if not row:
+            # ``ps`` also prints nothing when it fails, so ask the kernel.
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return _PROCESS_DEAD, None
+            except (OSError, OverflowError):
+                pass  # PermissionError: the process exists.
+            return _PROCESS_UNKNOWN, None
         fields = row.split(maxsplit=1)
-        if len(fields) != 2:
-            return None
+        if result.returncode != 0 or len(fields) != 2:
+            return _PROCESS_UNKNOWN, None
         fingerprint = int.from_bytes(hashlib.sha256(fields[1].encode("utf-8")).digest()[:8], "big")
-        return fields[0][0], fingerprint or 1
+        return _PROCESS_OBSERVED, (fields[0][0], fingerprint or 1)
 
     if os.name == "nt":  # pragma: no cover - exercised on Windows CI
         import ctypes
@@ -834,14 +850,16 @@ def _portable_process_identity(pid: int) -> tuple[str, int] | None:
         kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
         handle = kernel32.OpenProcess(0x1000, False, pid)
         if not handle:
-            return None
+            # ERROR_INVALID_PARAMETER is the answer for a number that no process has.
+            absent = getattr(ctypes, "get_last_error")() == 87
+            return (_PROCESS_DEAD if absent else _PROCESS_UNKNOWN), None
         try:
             exit_code = wintypes.DWORD()
             created, exited, kernel, user = FILETIME(), FILETIME(), FILETIME(), FILETIME()
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return None
+                return _PROCESS_UNKNOWN, None
             if exit_code.value != 259:  # STILL_ACTIVE
-                return None
+                return _PROCESS_DEAD, None
             if not kernel32.GetProcessTimes(
                 handle,
                 ctypes.byref(created),
@@ -849,11 +867,11 @@ def _portable_process_identity(pid: int) -> tuple[str, int] | None:
                 ctypes.byref(kernel),
                 ctypes.byref(user),
             ):
-                return None
-            return "R", (created.high << 32) | created.low
+                return _PROCESS_UNKNOWN, None
+            return _PROCESS_OBSERVED, ("R", (created.high << 32) | created.low)
         finally:
             kernel32.CloseHandle(handle)
-    return None
+    return _PROCESS_UNKNOWN, None
 
 
 def _proc_identity(pid: int, proc_root: Path = Path("/proc")) -> tuple[str, int] | None:
@@ -960,9 +978,13 @@ def _process_identity_evidence(
             return _PROCESS_UNKNOWN, None
         except OSError:
             return _PROCESS_UNKNOWN, None
-        identity = _parse_proc_stat_identity(raw)
     else:
-        identity = _proc_identity(pid, proc_root)
+        # The same source order as ``_proc_identity``, which wrote the start time.
+        try:
+            raw = (proc_root / str(pid) / "stat").read_text(encoding="utf-8")
+        except OSError:
+            return _portable_process_evidence(pid)
+    identity = _parse_proc_stat_identity(raw)
     if identity is None:
         return _PROCESS_UNKNOWN, None
     return _PROCESS_OBSERVED, identity
