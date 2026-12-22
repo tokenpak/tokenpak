@@ -246,10 +246,12 @@ def _audit_guard_bypassed_proxy_unhealthy(session_id: str | None) -> None:
     launcher's hot path.
     """
     try:
-        from tokenpak.proxy.spend_guard.audit import write_audit
+        from tokenpak.proxy.tokenpak_guard.audit import write_audit
 
-        audit_db_path = os.environ.get(
-            "TOKENPAK_SPEND_GUARD_AUDIT_DB", str(_paths.write_home() / "spend_guard.db")
+        audit_db_path = (
+            os.environ.get("TOKENPAK_GUARD_AUDIT_DB")
+            or os.environ.get("TOKENPAK_SPEND_GUARD_AUDIT_DB")
+            or str(_paths.write_home() / "spend_guard.db")
         )
         write_audit(
             audit_db_path,
