@@ -220,8 +220,18 @@ class PendingStore:
         projected_cost_usd: float,
         ttl_seconds: int = 600,
         projected_input_tokens: Optional[int] = None,
+        block_response_builder: Optional[Any] = None,
+        question_scope_key: str = "",
+        question_hash_builder: Optional[Any] = None,
     ) -> PendingRequest:
-        """Insert a new pending request and return it."""
+        """Insert a new pending request and return it.
+
+        When ``block_response_builder`` / ``question_hash_builder`` are passed,
+        the pending row (with ``block_response``) and its anti-self-approval
+        record in ``expired_approval_uses`` commit in ONE ``BEGIN IMMEDIATE``
+        transaction so transient lock retries cannot leave partial state or
+        duplicate holds.
+        """
         if not session_id:
             raise ValueError("pending requests require a non-empty session id")
         pending_id = "tpg_" + secrets.token_hex(8)
@@ -233,36 +243,7 @@ class PendingStore:
         safe_headers = redact_headers(headers)
         headers_json = _json_output.dumps(safe_headers, default=str)
 
-        with self._write() as conn:
-            # NB: expired rows are filtered out at SELECT time
-            # (``expires_at > now`` predicate). Explicit cleanup is via
-            # :meth:`expire_old` — keep store() free of side effects so
-            # diagnostics on row counts stay deterministic.
-            conn.execute(
-                """INSERT INTO pending_requests
-                       (pending_id, session_id, created_at, expires_at,
-                        request_hash, provider, model, projected_tokens,
-                        projected_cost_usd, raw_request_blob,
-                        raw_request_headers, target_url, projected_input_tokens, status)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')""",
-                (
-                    pending_id,
-                    session_id,
-                    now,
-                    expires_at,
-                    request_hash,
-                    provider,
-                    model,
-                    projected_tokens,
-                    projected_cost_usd,
-                    blob,
-                    headers_json,
-                    target_url,
-                    projected_input_tokens,
-                ),
-            )
-
-        return PendingRequest(
+        pending = PendingRequest(
             pending_id=pending_id,
             session_id=session_id,
             created_at=now,
@@ -278,6 +259,58 @@ class PendingStore:
             status="pending",
             projected_input_tokens=projected_input_tokens,
         )
+        block_resp: Optional[bytes] = (
+            block_response_builder(pending) if block_response_builder is not None else None
+        )
+        if block_resp is not None:
+            pending.block_response = block_resp
+        q_hash: Optional[str] = (
+            question_hash_builder(pending)
+            if question_scope_key and question_hash_builder is not None
+            else None
+        )
+        if q_hash is not None:
+            from .approvals import _ensure_schema as _ensure_approvals_schema
+
+            _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))
+
+        with self._write() as conn:
+            # NB: expired rows are filtered out at SELECT time
+            # (``expires_at > now`` predicate). Explicit cleanup is via
+            # :meth:`expire_old` — keep store() free of side effects so
+            # diagnostics on row counts stay deterministic.
+            conn.execute(
+                """INSERT INTO pending_requests
+                       (pending_id, session_id, created_at, expires_at,
+                        request_hash, provider, model, projected_tokens,
+                        projected_cost_usd, raw_request_blob,
+                        raw_request_headers, target_url, projected_input_tokens,
+                        status, block_response)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
+                (
+                    pending_id,
+                    session_id,
+                    now,
+                    expires_at,
+                    request_hash,
+                    provider,
+                    model,
+                    projected_tokens,
+                    projected_cost_usd,
+                    blob,
+                    headers_json,
+                    target_url,
+                    projected_input_tokens,
+                    block_resp,
+                ),
+            )
+            if q_hash is not None:
+                conn.execute(
+                    "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
+                    (question_scope_key, q_hash, now),
+                )
+
+        return pending
 
     def remember_block_response(self, pending_id: str, response: bytes) -> None:
         with self._write() as conn:
@@ -293,25 +326,48 @@ class PendingStore:
         model: Optional[str] = None,
         headers: Optional[dict[str, str]] = None,
     ) -> Optional[PendingRequest]:
-        """Latest hold in the requested scope, including expiry but not settlement."""
+        """Latest hold in the requested scope, including expiry but not settlement.
+
+        - When ``model`` is supplied, matches exact ``scope_key(session, model, headers)``
+          scope and lets any newer settled row in that scope fence older holds.
+        - When ``model`` is ``None`` and ``headers`` is supplied, matches exact
+          principal ``scope_key(session, "", headers)`` across any model; a newer
+          settled row fences only older holds of that same model, never hiding
+          another model's active hold or another principal's hold.
+        """
         if not session_id:
             return None
         from .approvals import scope_key
 
         key = scope_key(session_id, model, headers or {}) if model is not None else None
+        principal_key = (
+            scope_key(session_id, "", headers) if model is None and headers is not None else None
+        )
         rows = self._query(
             "SELECT * FROM pending_requests WHERE session_id = ? "
             "ORDER BY created_at DESC, rowid DESC",
             (session_id,),
         )
+        fenced_models: set[str] = set()
         for row in rows:
-            if (
-                key is not None
-                and scope_key(session_id, row["model"], json.loads(row["raw_request_headers"]))
-                != key
-            ):
-                continue
-            # A settled row fences older holds in this scope.
+            row_headers = json.loads(row["raw_request_headers"])
+            if key is not None:
+                if scope_key(session_id, row["model"], row_headers) != key:
+                    continue
+                # A settled row fences older holds in this exact scope.
+                if row["status"] not in ("pending", "expired"):
+                    return None
+                return _row_to_pending(row)
+            if principal_key is not None:
+                if scope_key(session_id, "", row_headers) != principal_key:
+                    continue
+                row_model = row["model"]
+                if row_model in fenced_models:
+                    continue
+                if row["status"] not in ("pending", "expired"):
+                    fenced_models.add(row_model)
+                    continue
+                return _row_to_pending(row)
             if row["status"] not in ("pending", "expired"):
                 return None
             return _row_to_pending(row)
@@ -336,7 +392,7 @@ class PendingStore:
             conn.execute(
                 "UPDATE pending_requests SET status='discarded' WHERE session_id = ? "
                 "AND status IN ('pending', 'expired') AND expires_at <= ? AND pending_id != ?",
-                params,
+                (session_id, time.time(), keep_id),
             )
 
     # -- lookup ------------------------------------------------------------
@@ -383,19 +439,18 @@ class PendingStore:
 
     # -- consume / discard -------------------------------------------------
     def consume(self, pending_id: str) -> Optional[PendingRequest]:
-        """Return the pending request and mark it consumed.
+        """Return the pending request and mark it consumed if still live.
 
-        Atomic: only succeeds once. The UPDATE is conditioned on
-        ``status='pending'`` and gated on rowcount, so of N concurrent
-        callers exactly one wins the transition and gets the row back;
-        the rest (and all subsequent calls) return None. This is what
-        prevents a held request from being replayed to the provider twice.
+        Atomic: only succeeds once and strictly while ``expires_at > now``.
+        The UPDATE is conditioned on ``status='pending' AND expires_at > ?``
+        and gated on rowcount, so of N concurrent callers at most one wins
+        the transition and an expired hold is never replayed.
         """
         with self._write() as conn:
             cur = conn.execute(
                 "UPDATE pending_requests SET status='consumed' "
-                "WHERE pending_id = ? AND status = 'pending'",
-                (pending_id,),
+                "WHERE pending_id = ? AND status = 'pending' AND expires_at > ?",
+                (pending_id, time.time()),
             )
             if cur.rowcount != 1:
                 return None

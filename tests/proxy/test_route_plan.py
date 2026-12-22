@@ -1654,14 +1654,14 @@ def test_route_plan_validation_pipeline_opt_in_and_worker_edge_cases(
     assert busy_path.read_bytes() == sentinel_bytes
 
 
-def test_usage_anchor_keeps_original_model_non_string_model_and_openai_sse_receipt(
+def test_usage_anchor_tracks_post_transform_model_non_string_model_and_openai_sse_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     import sqlite3
 
     from tokenpak.proxy.tokenpak_guard import usage_anchor
 
-    # 1. Non-string model, two-turn usage anchor preservation under original model,
+    # 1. Non-string model, two-turn usage anchor under post-transform model,
     #    canonical provider attribution over explicit localhost override, and OpenAI SSE [DONE].
     class _StreamHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
@@ -1756,7 +1756,7 @@ def test_usage_anchor_keeps_original_model_non_string_model_and_openai_sse_recei
     )
     try:
         # 1a. Turn 1 with model="gpt-4o" switched by hook to "gpt-4o-mini":
-        #     usage_anchor MUST keep original "gpt-4o", monitor.db logs "gpt-4o-mini",
+        #     usage_anchor, pricing, and monitor.db all record post-transform "gpt-4o-mini",
         #     and route_plan.provider MUST resolve to canonical "openai" (not "127.0.0.1").
         turn1_body = {
             "model": "gpt-4o",
@@ -1776,12 +1776,12 @@ def test_usage_anchor_keeps_original_model_non_string_model_and_openai_sse_recei
         rec1 = _wait_for_receipt(proxy_srv)
         assert rec1.outcome == "forwarded"
         assert rec1.route_plan.provider == "openai"
-        assert ("gpt-4o", "sess-anchor-preserve") in recorded_anchor_calls
+        assert ("gpt-4o-mini", "sess-anchor-preserve") in recorded_anchor_calls
 
-        # Turn 2 continuing the same session under original model "gpt-4o" sees Turn 1's anchor!
+        # Turn 2 continuing the same session under post-transform model "gpt-4o-mini" sees Turn 1's anchor!
         turn2_bytes = json.dumps(
             {
-                "model": "gpt-4o",
+                "model": "gpt-4o-mini",
                 "max_tokens": 32,
                 "messages": [
                     {"role": "user", "content": "first turn message"},
@@ -1792,9 +1792,9 @@ def test_usage_anchor_keeps_original_model_non_string_model_and_openai_sse_recei
         ).encode("utf-8")
         proj_orig = usage_anchor.project(turn2_bytes, "gpt-4o", "sess-anchor-preserve")
         proj_switched = usage_anchor.project(turn2_bytes, "gpt-4o-mini", "sess-anchor-preserve")
-        assert proj_orig is not None
-        assert proj_orig.input_tokens >= 500
-        assert proj_switched is None
+        assert proj_switched is not None
+        assert proj_switched.input_tokens >= 500
+        assert proj_orig is None
 
         # 1b. Non-string model (12345) logs as "unknown" in monitor.db (not "12345")
         hook_mode["kind"] = "non_string"
@@ -1907,10 +1907,10 @@ def test_usage_anchor_keeps_original_model_non_string_model_and_openai_sse_recei
         up_srv.shutdown()
 
 
-def test_durable_guard_reservation_keeps_pre_transform_model_and_completeness(
+def test_durable_guard_reservation_uses_post_transform_model_and_completeness(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """Durable guard reservations keep pre-transform model, pricing_source, and guard_usage_complete unchanged."""
+    """Durable guard reservations, pricing, and monitor rows unify on the post-transform model."""
     import sqlite3
 
     up_srv, up_port, _captured = _start_mock_upstream(lambda idx, path, hdrs, raw: (200, b"{}"))
@@ -1983,7 +1983,7 @@ def test_durable_guard_reservation_keeps_pre_transform_model_and_completeness(
         assert r_ctrl.status_code == 200
 
         # 2. Transformed: unpriced 'sonnet' switched to priced 'claude-sonnet-4-6'
-        #    must keep pre-transform model, unpriced pricing_source, and complete==0.
+        #    unifies post-transform guard admission, pricing_source, and complete==1 (PR-1.1b).
         hook_mode["switch"] = True
         r_sw = httpx.post(
             f"{base_url}/v1/messages",
@@ -2031,18 +2031,18 @@ def test_durable_guard_reservation_keeps_pre_transform_model_and_completeness(
         assert len(iso_rows) == 1
         row_model, row_pricing_src, row_complete, row_res_id = iso_rows[0]
         assert row_res_id
-        assert row_model == "sonnet"
-        assert row_pricing_src not in ("seed", "discovered")
-        assert int(row_complete or 0) == 0
+        assert row_model == "claude-sonnet-4-6"
+        assert row_pricing_src in ("seed", "discovered")
+        assert int(row_complete or 0) == 1
     finally:
         proxy_srv.stop()
         up_srv.shutdown()
 
 
-def test_non_durable_guard_keeps_pre_transform_model_and_rolling_cap_decisions(
+def test_non_durable_guard_uses_post_transform_model_for_rolling_and_session_caps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """Enabled guard without durable reservations keeps pre-transform model/cost for rolling and session caps."""
+    """Enabled guard without durable reservations enforces post-transform model/cost for rolling and session caps (PR-1.1b)."""
     import sqlite3
 
     up_srv, up_port, _captured = _start_mock_upstream(
@@ -2058,9 +2058,9 @@ def test_non_durable_guard_keeps_pre_transform_model_and_rolling_cap_decisions(
         )
     )
 
-    def _switch_4o_to_mini(body: bytes, model: str, trace: Any):
+    def _switch_mini_to_4o(body: bytes, model: str, trace: Any):
         data = json.loads(body.decode("utf-8"))
-        data["model"] = "gpt-4o-mini"
+        data["model"] = "gpt-4o"
         return json.dumps(data).encode("utf-8"), 1000, 1000, 0
 
     monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "0")
@@ -2074,7 +2074,7 @@ def test_non_durable_guard_keeps_pre_transform_model_and_rolling_cap_decisions(
         tmp_path,
         monkeypatch,
         up_port,
-        request_hook=_switch_4o_to_mini,
+        request_hook=_switch_mini_to_4o,
         spend_guard_enabled=True,
     )
     try:
@@ -2083,7 +2083,7 @@ def test_non_durable_guard_keeps_pre_transform_model_and_rolling_cap_decisions(
             "X-TokenPak-Session": "sess-nd-cap",
         }
         payload = {
-            "model": "gpt-4o",
+            "model": "gpt-4o-mini",
             "max_tokens": 256,
             "messages": [{"role": "user", "content": "hello " * 200}],
         }
@@ -2110,10 +2110,9 @@ def test_non_durable_guard_keeps_pre_transform_model_and_rolling_cap_decisions(
         assert len(rows) == 1
         assert rows[0][0] == "gpt-4o"
         assert rows[0][2] == ""  # non-durable path (no reservation)
-        assert float(rows[0][1]) > 0.002  # gpt-4o cost (~$0.0035), not gpt-4o-mini (~$0.00021)
+        assert float(rows[0][1]) > 0.002  # post-transform gpt-4o cost (~$0.0035), not gpt-4o-mini
 
-        # Second request must be blocked (HTTP 402) under the same pre-transform
-        # rolling/session cap accounting as unmodified main.
+        # Second request must be blocked (HTTP 402) under post-transform gpt-4o rolling/session cap.
         r2 = httpx.post(
             f"{base_url}/v1/chat/completions", headers=headers, json=payload, timeout=5.0
         )

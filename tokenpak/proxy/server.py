@@ -2551,6 +2551,52 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _write_guard_outcome(self, outcome, body: bytes, target_url: str) -> None:
+        """Write a non-forward TokenPakGuard response cleanly without falling through."""
+        _sg_resp = outcome.response_body or b"{}"
+        _sg_status, _sg_type = outcome.http_status or 402, "application/json"
+        try:
+            if outcome.kind in ("cancel", "estimate"):
+                from tokenpak.proxy.tokenpak_guard.provider_answer import render
+
+                _sg_status, _sg_type, _sg_resp = render(body, target_url, _sg_resp)
+            self.send_response(_sg_status)
+            self.send_header("Content-Type", _sg_type)
+            self.send_header("Content-Length", str(len(_sg_resp)))
+            self.send_header("X-TokenPak-Guard", outcome.kind)
+            self.send_header("X-TokenPak-Spend-Guard", outcome.kind)
+            _send_retry_after(self, outcome)
+            self.end_headers()
+            self.wfile.write(_sg_resp)
+        except Exception as _sg_wexc:
+            import logging as _sg_log
+
+            _sg_log.getLogger(__name__).warning(
+                "tokenpak.spend_guard: failed writing %s response "
+                "to client (%s: %s) — request stays blocked",
+                outcome.kind,
+                type(_sg_wexc).__name__,
+                _sg_wexc,
+            )
+
+    def _apply_guard_replay_headers(self, stored_headers: dict[str, Any] | None) -> None:
+        """Re-apply non-credential headers from a held request onto ``self.headers``."""
+        if not stored_headers:
+            return
+        try:
+            from tokenpak.proxy.tokenpak_guard.pending import redact_headers as _sg_redact
+
+            _replay_hdrs = _sg_redact(stored_headers)
+        except Exception:
+            _replay_hdrs = {}
+        for _hk, _hv in _replay_hdrs.items():
+            if str(_hk).lower() == "x-tokenpak-held-cache-markers-eligible":
+                continue
+            try:
+                self.headers[_hk] = _hv
+            except Exception:
+                pass
+
     def _requested_backend(self) -> str:
         headers = self.headers
         if headers is None:
@@ -2845,135 +2891,211 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 target_url[:60],
             )
 
-        # ── TokenPakGuard: pre-send circuit breaker ─────────────────────────
-        # Blocks risky requests BEFORE provider send. Returns structured
-        # error.type=tokenpak_spend_guard_blocked (HTTP 402) when the policy
-        # engine projects cost or token count above thresholds.
-        # See tokenpak/proxy/spend_guard/ + standards/29-spend-guard-agent-contract.md
-        # Disabled with: spend_guard.enabled=false in config.yaml
-        #            or: TOKENPAK_SPEND_GUARD_ENABLED=0
+        # ── TokenPakGuard Phase 1: inbound control resolution ──────────────
+        # Resolves [TPK:] directive stripping and pure control short-circuits
+        # (cancel, reprompt, pending_waiting, inbound anti-loop, active-hold
+        # replay lookup) on the raw inbound message BEFORE transforms and DLP.
+        # Cost estimation, rolling-cap admission, persistent grant creation/
+        # redemption, and durable reservations execute ONCE in Phase 3 after
+        # the last permitted transform and after final outbound DLP succeeds.
+        # See docs/architecture/post-transform-guard-admission.md.
         _sg_admission_ticket = None  # rolling-cap in-flight spend ticket
-        _sg_evaluated = False
+        _sg_outcome_decision = None  # authoritative Phase 3 decision carried into durable admit
+        _sg_ctx = None
+        _sg_custom_evaluate = None
+        _sg_session = ""
+        _sg_durable_guard = False
+        _sg_inbound_model = ""
+        _sg_admit_model = ""
+        _is_guard_replay = False
         _sg_anchor_body = body
         _sg_client_body = body
-        _client_markers = cache_markers(body)
+        _client_markers: int | None = cache_markers(body)
         _markers_changed = False
         # Input tokens that compression really removed from the body.
         _removed_tokens = 0
         _reroute_pre_sg_body = body
         _reroute_response_headers: dict[str, str] = {}
+        _url_is_streaming = "streamGenerateContent" in target_url or "alt=sse" in target_url
+
+        _sg_inbound_malformed = False
+
+        def _reject_non_finite_json(token: str) -> Any:
+            raise ValueError(f"non-finite JSON constant: {token}")
+
+        def _canonical_guard_model(
+            raw_body: bytes, url: str, fallback: str = "", *, strict: bool = False
+        ) -> tuple[str, bool]:
+            """Resolve canonical stripped model for guard/pricing/anchor/telemetry.
+
+            Returns ``(canonical_model, malformed)``.
+            - In ``strict=True`` mode (transformed bodies): empty bytes, non-UTF-8
+              encodings (including UTF-16/UTF-32), unparseable JSON, non-finite
+              JSON constants (``NaN``/``Infinity``), non-object JSON, non-string
+              ``model``, and lone-surrogate ``model`` all set ``malformed=True``
+              so Phase 3 fails closed.
+            - In ``strict=False`` mode (untransformed inbound bodies): valid JSON
+              objects with a non-string or lone-surrogate ``model`` set
+              ``malformed=True`` so even byte-exact / untransformed routes fail
+              closed rather than silently forwarding unencodable models.
+            """
+            _p = None
+            try:
+                if strict:
+                    if not raw_body or json.detect_encoding(raw_body) != "utf-8":
+                        return (path_model(url) or fallback), True
+                    _strict_text = raw_body.decode("utf-8")
+                    if b"NaN" in raw_body or b"Infinity" in raw_body:
+                        json.loads(_strict_text, parse_constant=_reject_non_finite_json)
+                    _p = shared_json.read(raw_body)
+                else:
+                    _p = shared_json.read(raw_body, "replace")
+                if not isinstance(_p, dict):
+                    return (path_model(url) or fallback), strict
+                _raw_m = _p.get("model")
+                if _raw_m is None or _raw_m == "":
+                    return (path_model(url) or fallback), False
+                if isinstance(_raw_m, str):
+                    try:
+                        _raw_m.encode("utf-8")
+                    except UnicodeEncodeError:
+                        return (path_model(url) or fallback), True
+                    _stripped = _raw_m.strip()
+                    return (_stripped or path_model(url) or fallback), False
+                return (path_model(url) or fallback), True
+            except Exception:
+                return (path_model(url) or fallback), strict
+            finally:
+                _p = None
+
+        def _replay_client_markers(held: Any, replay_body: bytes) -> int | None:
+            """Establish marker provenance from the held request's original route plan.
+
+            The proxy injects ``cache_control`` markers only on Anthropic
+            ``/v1/messages`` requests whose hold-time route permitted
+            ``Transform.CACHE_MARKERS``. That credential-free eligibility bit is
+            persisted with the hold as ``X-TokenPak-Held-Cache-Markers-Eligible``
+            (never forwarded upstream) so OAuth-only Anthropic holds and
+            hybrid/transparent mode switches retain exact provenance. Legacy hold
+            rows lacking the marker fall back conservatively using ``hybrid`` mode.
+            """
+            held_url = (getattr(held, "target_url", "") or "").strip() or target_url
+            if not is_anthropic_messages_url(held_url):
+                return cache_markers(replay_body)
+            held_headers = dict(getattr(held, "raw_request_headers", None) or {})
+            for _hk, _hv in held_headers.items():
+                if str(_hk).lower() == "x-tokenpak-held-cache-markers-eligible":
+                    _flag = str(_hv).strip()
+                    if _flag == "0":
+                        return cache_markers(replay_body)
+                    if _flag == "1":
+                        return None
+            if not held_headers:
+                return None
+            held_route = _classify_route(urlparse(held_url).path or self.path, held_headers)
+            held_plan = build_route_plan(
+                route=held_route,
+                provider=(getattr(held, "provider", "") or _plan_provider),
+                target_url=held_url,
+                headers=held_headers,
+                compilation_mode="hybrid",
+                should_intercept_host=should_log,
+            )
+            return (
+                None if held_plan.permits(Transform.CACHE_MARKERS) else cache_markers(replay_body)
+            )
+
         if should_log and is_model_request and body:
             try:
+                from tokenpak.proxy import tokenpak_guard as _sg_mod
                 from tokenpak.proxy.request_pipeline import _resolve_session_id
-                from tokenpak.proxy.tokenpak_guard import evaluate as _sg_evaluate
 
-                # Resolve model cheaply from the request body — full route
-                # resolution happens later for the forward path.
-                _sg_model = ""
-                try:
-                    _sg_model = str(shared_json.read(body, "replace").get("model") or "")
-                except Exception:
-                    pass
-                _sg_model = _sg_model or path_model(target_url)
+                # Resolve canonical inbound model cheaply from the request body.
+                _sg_model, _sg_inbound_malformed = _canonical_guard_model(body, target_url)
+                _sg_inbound_model = _sg_model
+                _sg_admit_model = _sg_model
                 # Empty-string fallback: the monitor.db row for this request
                 # is written with the same resolver and an empty model
                 # fallback, so the guard-side check and the recorded row
                 # MUST agree on the session key for header-less traffic.
-                # (A model-name pseudo-session summed zero recorded rows
-                # forever, silently disabling session-cumulative caps.)
                 _sg_session = _resolve_session_id(self.headers, "")
-                _durable_guard = self._guard_accounting.store is not None
-                _sg_outcome = _sg_evaluate(
-                    body,
-                    # Empty when the body carries no model. Pricing falls
-                    # back to default-class rates (tokenpak.models.get_rates)
-                    # without inventing a model id, and the context-window
-                    # lookup falls back to cfg.block_tokens — so guard rows
-                    # never record a fabricated model name.
-                    _sg_model,
-                    _sg_session,
-                    dict(self.headers),
-                    **(
-                        {"config": self._guard_accounting.preflight_config}
-                        if _durable_guard
-                        else {}
-                    ),
-                )
-                _sg_admission_ticket = getattr(_sg_outcome, "admission_ticket", None)
-                _sg_evaluated = (
-                    _sg_outcome.kind == "replay"
-                    or _sg_outcome.decision is not None
-                    or _sg_admission_ticket is not None
-                )
-                self._guard_accounting.admission_ticket = _sg_admission_ticket
-                # Forwarded outcomes update body for downstream pipeline.
-                if _sg_outcome.kind in ("forward", "forward_modified"):
-                    if _sg_outcome.body is not None:
-                        if _sg_outcome.body != body:
+                _sg_durable_guard = self._guard_accounting.store is not None
+                if getattr(_sg_mod, "evaluate", None) is not getattr(
+                    _sg_mod, "_DEFAULT_EVALUATE", None
+                ):
+                    # Preserve compatibility for callers/tests that explicitly wrap or
+                    # stub tokenpak_guard.evaluate / spend_guard.evaluate: invoke their
+                    # patched evaluate once in Phase 3 after transforms and DLP.
+                    _sg_custom_evaluate = _sg_mod.evaluate
+                else:
+                    _sg_hdrs = {
+                        _k: _v
+                        for _k, _v in dict(self.headers).items()
+                        if str(_k).lower() != "x-tokenpak-held-cache-markers-eligible"
+                    }
+                    _sg_hdrs["X-TokenPak-Held-Cache-Markers-Eligible"] = (
+                        "1"
+                        if (
+                            is_anthropic_messages_url(target_url)
+                            and _route_plan.permits(Transform.CACHE_MARKERS)
+                        )
+                        else "0"
+                    )
+                    _sg_prep = _sg_mod.prepare_inbound(
+                        body,
+                        _sg_model,
+                        _sg_session,
+                        _sg_hdrs,
+                        **(
+                            {"config": self._guard_accounting.preflight_config}
+                            if _sg_durable_guard
+                            else {}
+                        ),
+                    )
+                    if _sg_prep.outcome is not None:
+                        if _sg_prep.outcome.kind not in ("forward", "forward_modified"):
+                            self._write_guard_outcome(_sg_prep.outcome, body, target_url)
+                            return
+                        # Passthrough (TokenPakGuard disabled): Phase 3 skipped.
+                    else:
+                        _sg_ctx = _sg_prep.context
+                        if _sg_ctx is not None and _sg_ctx.scope_replay is not None:
+                            # Held request approved for replay: restore held post-transform
+                            # bytes and non-credential headers; Phase 2 skips initial DLP
+                            # and mutating transforms while running final outbound DLP once
+                            # before Phase 3. Replay marker attribution derives from the
+                            # held request's persisted marker-eligibility flag.
+                            _is_guard_replay = True
+                            body = _sg_ctx.forward_body
+                            _sg_anchor_body = body
+                            _client_markers = _replay_client_markers(_sg_ctx.scope_replay, body)
+                            self._apply_guard_replay_headers(
+                                _sg_ctx.scope_replay.raw_request_headers
+                            )
+                        elif _sg_ctx is not None and _sg_ctx.forward_body != body:
                             _directive_stripped = True
                             if _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP):
                                 _applied_transforms.append(Transform.TPK_DIRECTIVE_STRIP)
-                        body = _sg_outcome.body
-                    _sg_anchor_body = body
-                elif _sg_outcome.kind == "replay":
-                    # Held request is being replayed — substitute body
-                    # and headers, then continue down the normal forward path.
-                    if _sg_outcome.body is not None:
-                        body = _sg_outcome.body
-                    _sg_anchor_body = body
-                    _client_markers = cache_markers(body)
-                    if _sg_outcome.headers:
-                        # Re-apply only the held request's NON-credential
-                        # headers (content-type, api-version, etc.). Credential
-                        # headers are never persisted to disk; the held
-                        # request replays with the live approving request's own
-                        # auth, already on self.headers — so we must not let a
-                        # stale/absent stored value clobber it.
-                        try:
-                            from tokenpak.proxy.tokenpak_guard.pending import (
-                                redact_headers as _sg_redact,
+                            body = _sg_ctx.forward_body
+                            _sg_anchor_body = body
+                            _sg_strip_model, _sg_strip_bad = _canonical_guard_model(
+                                body, target_url, strict=True
                             )
+                            if _sg_strip_bad:
+                                from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
 
-                            _replay_hdrs = _sg_redact(_sg_outcome.headers)
-                        except Exception:
-                            _replay_hdrs = {}
-                        for _hk, _hv in _replay_hdrs.items():
-                            try:
-                                self.headers[_hk] = _hv
-                            except Exception:
-                                pass
-                else:
-                    # block / hard_block / cancel / reprompt / estimate.
-                    # Once the guard decided NOT to forward, a failure while
-                    # writing the response to the client must never fall
-                    # through to the forward path — hence the inner
-                    # try/except with an unconditional return.
-                    _sg_resp = _sg_outcome.response_body or b"{}"
-                    _sg_status, _sg_type = _sg_outcome.http_status or 402, "application/json"
-                    try:
-                        if _sg_outcome.kind in ("cancel", "estimate"):
-                            from tokenpak.proxy.tokenpak_guard.provider_answer import render
-
-                            _sg_status, _sg_type, _sg_resp = render(body, target_url, _sg_resp)
-                        self.send_response(_sg_status)
-                        self.send_header("Content-Type", _sg_type)
-                        self.send_header("Content-Length", str(len(_sg_resp)))
-                        self.send_header("X-TokenPak-Guard", _sg_outcome.kind)
-                        self.send_header("X-TokenPak-Spend-Guard", _sg_outcome.kind)
-                        _send_retry_after(self, _sg_outcome)
-                        self.end_headers()
-                        self.wfile.write(_sg_resp)
-                    except Exception as _sg_wexc:
-                        import logging as _sg_log
-
-                        _sg_log.getLogger(__name__).warning(
-                            "tokenpak.spend_guard: failed writing %s response "
-                            "to client (%s: %s) — request stays blocked",
-                            _sg_outcome.kind,
-                            type(_sg_wexc).__name__,
-                            _sg_wexc,
-                        )
-                    return
+                                self._write_guard_outcome(
+                                    _fail_closed_outcome(
+                                        ValueError(
+                                            "body after control directive strip is invalid JSON or has a malformed model field"
+                                        )
+                                    ),
+                                    body,
+                                    target_url,
+                                )
+                                return
+                            _sg_inbound_model = _sg_strip_model
+                            _sg_inbound_malformed = False
             except ImportError as _sg_import_exc:
                 if self._guard_accounting.config.accounting_basis == "provider_tokens":
                     from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
@@ -2987,11 +3109,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
                     self._write_accounting_block(_fail_closed_outcome(_sg_exc))
                     return
-                # The guard's own evaluate() converts internal evaluator
-                # errors into fail-closed 402s, so an exception here is a
-                # proxy-hook defect (header/session resolution, outcome
-                # handling). Forwarding without the guard is deliberate for
-                # that narrow case — but it must be LOUD, not a debug line.
                 import logging as _sg_log
 
                 _sg_log.getLogger(__name__).warning(
@@ -3008,7 +3125,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # Default mode: "advise" (zero blocking; emits X-TokenPak-Reroute*
         # headers). Set reroute.mode=enforce (or TOKENPAK_REROUTE_MODE=enforce)
         # to pause before provider send with HTTP 402 + seed_prompt.
-        if should_log and is_model_request and body:
+        if should_log and is_model_request and body and not _is_guard_replay:
             try:
                 from tokenpak.proxy.config import MONITOR_DB as _RR_DB
                 from tokenpak.proxy.request_pipeline import (
@@ -3130,6 +3247,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0"
             and should_log
             and is_model_request
+            and not _is_guard_replay
             and body
         ):
             _dlp_configured_mode = os.environ.get("TOKENPAK_DLP_MODE", "warn").strip().lower()
@@ -3375,6 +3493,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     is_streaming = False
                 _injection_skip_reason = "byte_exact"
                 _skipped_transforms.append((Transform.VAULT_INJECT, _route_plan.policy_reason))
+            elif _is_guard_replay:
+                # Approved replay of an already-transformed held request:
+                # READ-ONLY JSON parse for top-level ``stream`` boolean
+                # — never re-mutate or vault-splice the approved wire bytes.
+                try:
+                    is_streaming = _body_requests_stream(body)
+                except Exception:
+                    is_streaming = False
+                _injection_skip_reason = "guard_replay"
+                _skipped_transforms.append((Transform.VAULT_INJECT, "guard_replay"))
             else:
                 # READ-ONLY parse — body bytes must NOT be reconstructed from this dict
                 try:
@@ -3425,7 +3553,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 is_streaming = True
 
             # Tool schema normalization gated and attributed independently of CAPSULE.
-            if not _is_byte_preserved and body:
+            if not _is_byte_preserved and not _is_guard_replay and body:
                 if _route_plan.permits(Transform.TOOL_SCHEMA_NORMALIZE):
                     try:
                         from tokenpak.proxy.tool_schema_registry import (
@@ -3444,7 +3572,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         (Transform.TOOL_SCHEMA_NORMALIZE, "disallowed_by_route_plan")
                     )
 
-            if ps.request_hook and not _is_byte_preserved:
+            if ps.request_hook and not _is_byte_preserved and not _is_guard_replay:
                 if _route_plan.permits(Transform.CAPSULE):
                     try:
                         from tokenpak.proxy.capsule_integration import (
@@ -3500,11 +3628,161 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 else:
                     _skipped_transforms.append((Transform.CAPSULE, "disallowed_by_route_plan"))
 
-            # ── Post-transform final outbound DLP scan ──────────────────────
-            # Runs AFTER the last permitted transform so secrets introduced by
-            # vault injection, capsules, or hooks can never leave localhost.
+            # Reconcile canonical post-transform model BEFORE Phase 2b cross-model
+            # hold lookup and final outbound DLP so cross-model replays are
+            # substituted and DLP-scanned ONCE BEFORE Phase 3 consumes any hold
+            # or creates any grant.
+            _sg_guard_model = _sg_inbound_model
+            _sg_model_malformed = False
+            if _is_guard_replay and _sg_ctx is not None and _sg_ctx.scope_replay is not None:
+                _sg_guard_model = (_sg_ctx.scope_replay.model or "").strip() or path_model(
+                    target_url
+                )
+            elif _body_mutated_by_transform or _directive_stripped:
+                _sg_guard_model, _sg_model_malformed = _canonical_guard_model(
+                    body, target_url, strict=True
+                )
+            else:
+                _sg_model_malformed = _sg_inbound_malformed
+            _logged_model = (
+                _sg_guard_model
+                or (model.strip() if isinstance(model, str) else "")
+                or path_model(target_url)
+                or "unknown"
+            )
+            if _body_mutated_by_transform or _directive_stripped:
+                _logged_model = _sg_guard_model or path_model(target_url) or "unknown"
+
+            # Fail closed on malformed inbound model values or malformed transformed
+            # JSON whenever TokenPakGuard is active (including patched evaluate()).
+            if _sg_model_malformed and (_sg_ctx is not None or _sg_custom_evaluate is not None):
+                from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
+
+                self._write_guard_outcome(
+                    _fail_closed_outcome(
+                        ValueError(
+                            "request body is invalid UTF-8/JSON or has a malformed model field"
+                        )
+                    ),
+                    body,
+                    target_url,
+                )
+                return
+
+            # ── TokenPakGuard Phase 2b: cross-model hold lookup ────────────
+            # Runs ONLY when transforms changed the model and Phase 1 had no hold
+            # on the inbound model, strictly BEFORE final outbound DLP.
             if (
-                _body_mutated_by_transform
+                _sg_ctx is not None
+                and not _is_guard_replay
+                and _sg_guard_model != _sg_ctx.inbound_model
+            ):
+                try:
+                    from tokenpak.proxy.tokenpak_guard import (
+                        resolve_cross_model_hold as _sg_resolve_cross,
+                    )
+
+                    _sg_cross = _sg_resolve_cross(_sg_ctx, _sg_guard_model, body)
+                    if _sg_cross.outcome is not None:
+                        self._write_guard_outcome(_sg_cross.outcome, body, target_url)
+                        return
+                    if _sg_cross.context is not None:
+                        _sg_ctx = _sg_cross.context
+                        if _sg_ctx.scope_replay is not None:
+                            _is_guard_replay = True
+                            body = _sg_ctx.forward_body
+                            _sg_anchor_body = body
+                            _client_markers = _replay_client_markers(_sg_ctx.scope_replay, body)
+                            _applied_transforms.clear()
+                            _skipped_transforms.clear()
+                            _markers_changed = False
+                            _injected_tokens = 0
+                            _injected_sources = ""
+                            _injection_skip_reason = "guard_replay"
+                            _removed_tokens = 0
+                            protected_tokens = 0
+                            sent_input_tokens = 0
+                            input_tokens = max(1, len(body) // 4) if body else 0
+                            self._apply_guard_replay_headers(
+                                _sg_ctx.scope_replay.raw_request_headers
+                            )
+                            try:
+                                is_streaming = _url_is_streaming or _body_requests_stream(body)
+                            except Exception:
+                                is_streaming = _url_is_streaming
+                        elif _sg_ctx.cross_merged_directive is not None:
+                            # Cross-model merged reply recognized a specific [TPK:] directive:
+                            # strip that exact directive from the transformed body structure
+                            # (even if expired-hold fallback reset reply_at to 0 or transforms
+                            # shifted/collapsed earlier blocks). Fail closed if removal is
+                            # missing, ambiguous, incomplete, or yields invalid JSON / model.
+                            from tokenpak.proxy.tokenpak_guard.directive import (
+                                _strip_expected_merged_directive,
+                            )
+                            from tokenpak.proxy.tokenpak_guard.usage_anchor import (
+                                reply_start as _cross_reply_start,
+                            )
+
+                            _tx_at = (
+                                _cross_reply_start(body, _sg_ctx.cross_merged_held_blob)
+                                if _sg_ctx.cross_merged_held_blob
+                                else 0
+                            )
+                            _cross_stripped = _strip_expected_merged_directive(
+                                body,
+                                _sg_ctx.cross_merged_directive,
+                                reply_at=_tx_at,
+                            )
+                            if _cross_stripped is None:
+                                from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
+
+                                self._write_guard_outcome(
+                                    _fail_closed_outcome(
+                                        ValueError(
+                                            "could not safely strip merged control directive from transformed body"
+                                        )
+                                    ),
+                                    body,
+                                    target_url,
+                                )
+                                return
+                            body = _cross_stripped
+                            _sg_anchor_body = body
+                            _directive_stripped = True
+                            if (
+                                _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP)
+                                and Transform.TPK_DIRECTIVE_STRIP not in _applied_transforms
+                            ):
+                                _applied_transforms.append(Transform.TPK_DIRECTIVE_STRIP)
+                            _sg_guard_model, _sg_strip_bad = _canonical_guard_model(
+                                body, target_url, strict=True
+                            )
+                            _logged_model = _sg_guard_model or path_model(target_url) or "unknown"
+                            if _sg_strip_bad:
+                                from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
+
+                                self._write_guard_outcome(
+                                    _fail_closed_outcome(
+                                        ValueError(
+                                            "body after cross-model directive strip is invalid JSON or has a malformed model field"
+                                        )
+                                    ),
+                                    body,
+                                    target_url,
+                                )
+                                return
+                except Exception as _sg_cross_exc:
+                    from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
+
+                    self._write_accounting_block(_fail_closed_outcome(_sg_cross_exc))
+                    return
+
+            # ── Post-transform / replay final outbound DLP scan ────────────
+            # Runs ONCE AFTER the last permitted transform (or replay body
+            # substitution) and strictly BEFORE Phase 3 commits any hold
+            # consumption, grant creation, or rolling-cap spend ticket.
+            if (
+                (_body_mutated_by_transform or _is_guard_replay)
                 and os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0"
                 and body
             ):
@@ -3530,6 +3808,27 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 body = _post_redacted.encode("utf-8")
                                 if Transform.DLP_REDACT not in _applied_transforms:
                                     _applied_transforms.append(Transform.DLP_REDACT)
+                                _sg_guard_model, _sg_post_dlp_bad = _canonical_guard_model(
+                                    body, target_url, strict=True
+                                )
+                                _logged_model = (
+                                    _sg_guard_model or path_model(target_url) or "unknown"
+                                )
+                                if _sg_post_dlp_bad and (
+                                    _sg_ctx is not None or _sg_custom_evaluate is not None
+                                ):
+                                    from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
+
+                                    self._write_guard_outcome(
+                                        _fail_closed_outcome(
+                                            ValueError(
+                                                "post-DLP redacted body is invalid JSON or has a malformed model field"
+                                            )
+                                        ),
+                                        body,
+                                        target_url,
+                                    )
+                                    return
                         else:
                             _post_findings = _post_dlp.scan_request_text(_post_text)
                             if _post_findings:
@@ -3608,27 +3907,67 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         self.wfile.write(_dlp_err)
                         return
 
-            # Keep pre-transform ``model`` untouched for ALL guard paths
-            # (preflight, durable admission, usage anchor, in-flight registry,
-            # and Codex routing — guard stays unchanged in PR-1.1a). Compute
-            # ``_logged_model`` from the post-transform body strictly for
-            # pricing and monitor.db logging, accepting only string values.
-            _logged_model = model
-            if _body_mutated_by_transform and body:
-                _parsed_final = None
+            # ── TokenPakGuard Phase 3: single authoritative post-transform admission ──
+            if _sg_ctx is not None or _sg_custom_evaluate is not None:
                 try:
-                    _parsed_final = shared_json.read(body, "replace")
-                    if isinstance(_parsed_final, dict):
-                        _raw_model = _parsed_final.get("model")
-                        _transformed_model = (
-                            _raw_model.strip() if isinstance(_raw_model, str) else ""
+                    from tokenpak.proxy.tokenpak_guard import (
+                        admit_final as _sg_admit_final,
+                    )
+
+                    if _sg_custom_evaluate is not None:
+                        _sg_outcome = _sg_custom_evaluate(
+                            body,
+                            _sg_guard_model,
+                            _sg_session,
+                            dict(self.headers),
+                            **(
+                                {"config": self._guard_accounting.preflight_config}
+                                if _sg_durable_guard
+                                else {}
+                            ),
                         )
-                        _logged_model = _transformed_model or path_model(target_url) or "unknown"
-                except Exception:
-                    pass
-                finally:
-                    # Drop the dict ref immediately so shared_json.forget() releases it.
-                    _parsed_final = None
+                    else:
+                        _sg_outcome = _sg_admit_final(
+                            _sg_ctx,
+                            body,
+                            _sg_guard_model,
+                            target_url=target_url,
+                        )
+                    _sg_admission_ticket = getattr(_sg_outcome, "admission_ticket", None)
+                    _sg_outcome_decision = getattr(_sg_outcome, "decision", None)
+                    self._guard_accounting.admission_ticket = _sg_admission_ticket
+                    if _sg_outcome.kind in ("forward", "forward_modified"):
+                        if _sg_outcome.body is not None:
+                            if _sg_custom_evaluate is not None and _sg_outcome.body != body:
+                                _custom_model, _custom_bad = _canonical_guard_model(
+                                    _sg_outcome.body, target_url, fallback=_sg_guard_model
+                                )
+                                if not _custom_bad:
+                                    _sg_guard_model = _custom_model
+                                    _logged_model = (
+                                        _sg_guard_model or path_model(target_url) or "unknown"
+                                    )
+                            body = _sg_outcome.body
+                        _sg_anchor_body = body
+                        _sg_admit_model = _sg_guard_model
+                        model = _logged_model
+                    elif _sg_outcome.kind == "replay":
+                        if _sg_outcome.body is not None:
+                            body = _sg_outcome.body
+                        _sg_anchor_body = body
+                        _sg_admit_model = _sg_guard_model
+                        model = _logged_model
+                    else:
+                        self._write_guard_outcome(_sg_outcome, body, target_url)
+                        return
+                except Exception as _sg_p3_exc:
+                    from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
+
+                    self._write_accounting_block(_fail_closed_outcome(_sg_p3_exc))
+                    return
+            else:
+                _sg_admit_model = _sg_guard_model
+                _sg_anchor_body = body
 
         if sent_input_tokens == 0:
             sent_input_tokens = input_tokens
@@ -3991,7 +4330,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sem_provider = _upstream_provider or provider_from_url(target_url)
         if should_log and is_model_request and body and self._guard_accounting.store is not None:
             try:
-                _admission_block = self._guard_accounting.admit(body, model, _req_id, self.headers)
+                _admission_block = self._guard_accounting.admit(
+                    body,
+                    _sg_admit_model,
+                    _req_id,
+                    self.headers,
+                    precomputed_estimate=(
+                        _sg_outcome_decision.risk
+                        if _sg_outcome_decision is not None
+                        and getattr(_sg_outcome_decision, "risk", None) is not None
+                        else None
+                    ),
+                    precomputed_decision=_sg_outcome_decision,
+                )
             except Exception as exc:
                 from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
 
@@ -4072,7 +4423,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     stream_started=False,
                 )
 
-            _sent_markers = _client_markers if body == _sg_client_body else cache_markers(body)
+            _sent_markers = (
+                _client_markers
+                if _client_markers is not None and body == _sg_client_body
+                else cache_markers(body)
+            )
 
             # The answer can take minutes, and the parsed body is larger than the body.
             _rr_payload = _rr_pre_json = None
@@ -4612,7 +4967,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _response_completed = True
                             record_completed(
                                 _sg_anchor_body,
-                                model,
+                                _sg_admit_model,
                                 _resolve_session_id(self.headers, ""),
                                 provider_usage_object,
                                 provider=_usage_parser_provider,
@@ -4620,9 +4975,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             )
                     except Exception:
                         logger.debug("TokenPakGuard usage anchor unavailable", exc_info=True)
-                _effective_log_model = (
-                    model if (_sg_evaluated or self._guard_accounting.ref) else _logged_model
-                )
+                _effective_log_model = _logged_model
                 _cost_observed = _cost_observation(
                     provider=_usage_parser_provider,
                     model=_effective_log_model,
@@ -4650,7 +5003,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     # here, after self.wfile.write()/flush(), raced a fast
                     # client's next request against this call.
                 else:
-                    _guard_price = self._guard_accounting.price_usage(_cost_observed, model=model)
+                    _guard_price = self._guard_accounting.price_usage(
+                        _cost_observed, model=_sg_admit_model or _effective_log_model
+                    )
                     _price = price_request(
                         _effective_log_model,
                         prompt_tokens=_prompt_tokens,
@@ -4687,14 +5042,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # safety net below, which records it as failed.
                 _tip_plan_completed = _execution_ledger_complete_plan(_tip_plan_id) is not False
 
-                _cache_origin = cache_origin(
-                    from_client=_client_markers,
-                    sent=_sent_markers,
-                    changed=_markers_changed,
-                    # Anthropic caches nothing without a marker.
-                    automatic=not is_anthropic_messages_url(target_url),
-                    estimated=bool(_cached_before),
-                )
+                if _client_markers is None and _sent_markers:
+                    _cache_origin = "unknown"
+                else:
+                    _cache_origin = cache_origin(
+                        from_client=_client_markers or 0,
+                        sent=_sent_markers,
+                        changed=_markers_changed,
+                        # Anthropic caches nothing without a marker.
+                        automatic=not is_anthropic_messages_url(target_url),
+                        estimated=bool(_cached_before),
+                    )
 
                 with ps._session_lock:
                     ps.session["requests"] += 1

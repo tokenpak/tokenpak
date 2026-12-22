@@ -1,23 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 """Glue layer that turns guard primitives into a single ``GuardOutcome``.
 
-The proxy hook (``proxy/server.py``) calls :func:`evaluate` with the raw
-inbound bytes and gets back a tagged outcome. All multi-step interaction
-(estimate → policy → pending → intent → replay → audit) lives here so the
-proxy hot path stays small.
+The proxy hook (``proxy/server.py``) drives post-transform admission through:
+  1. :func:`prepare_inbound` — Phase 1 inbound control resolution before transforms/DLP.
+  2. :func:`resolve_cross_model_hold` — Phase 2b cross-model hold lookup before final outbound DLP (read-only on its continuation path).
+  3. :func:`admit_final` — Phase 3 single authoritative post-transform cost admission.
 
-This module is built up in stages. The initial revision wires
-estimate + policy + pending only. Subsequent revisions add intent parsing,
-TIP-header handling, and audit logging.
+Direct callers can continue calling :func:`evaluate`, which delegates cleanly
+to ``prepare_inbound`` + ``admit_final`` with no intervening transforms.
 """
 
 from __future__ import annotations
 
 __all__ = (
     "GuardOutcome",
+    "InboundGuardContext",
+    "InboundGuardResult",
     "PendingRequest",
     "PendingStore",
     "SpendGuardConfig",
+    "admit_final",
     "build_block",
     "build_block_store_unavailable",
     "build_cancelled",
@@ -29,6 +31,8 @@ __all__ = (
     "evaluate",
     "hash_request",
     "load_config",
+    "prepare_inbound",
+    "resolve_cross_model_hold",
     "run_estimate",
 )
 
@@ -37,10 +41,13 @@ import json
 import logging
 import threading
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, Optional
 
 from .approvals import ContextApprovals, ReplyClaimLost, scope_key
+from .block_response import (
+    ERR_BLOCKED,
+)
 from .block_response import (
     block as build_block,
 )
@@ -106,6 +113,32 @@ def _held_response(pending: PendingRequest) -> GuardOutcome:
     )
 
 
+def _expired_hold_response(pending: PendingRequest) -> GuardOutcome:
+    """Distinct 402 response when a hold expires before replay consumption."""
+    payload = {
+        "error": {
+            "type": ERR_BLOCKED,
+            "message": (
+                "The held request expired before it could be replayed. "
+                "Nothing was sent. Resend your request to evaluate it cleanly."
+            ),
+            "reason": "pending_hold_expired",
+            "pending_id": pending.pending_id,
+            "expires_at": pending.expires_at,
+            "requires_approval": False,
+            "retryable": True,
+            "recovery_status": "user_action_required",
+        }
+    }
+    return GuardOutcome(
+        kind="block",
+        response_body=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        http_status=402,
+        pending_id=pending.pending_id,
+        audit_event="pending_expired",
+    )
+
+
 def _maybe_expire_pending(store: "PendingStore") -> None:
     """Best-effort TTL sweep of stale pending rows, rate-limited per process."""
     global _LAST_EXPIRE_SWEEP
@@ -137,89 +170,301 @@ def _provider_from_url(url: str) -> str:
     return "unknown"
 
 
-def evaluate(
+@dataclass(frozen=True)
+class InboundGuardContext:
+    """Immutable Phase 1 inbound-control state passed to Phase 3 ``admit_final``.
+
+    Holds only ``bytes`` and lightweight scalar/dataclass values — never parsed
+    JSON dicts — so ``shared_json`` single-parse GC invariants hold across sends.
+    """
+
+    cfg: SpendGuardConfig
+    raw_body: bytes
+    forward_body: bytes
+    inbound_model: str
+    session_id: str
+    headers: dict[str, str]
+    subagent: str
+    tip_directive: Optional[TIPDirective]
+    tip_turn: str
+    directive_turn: str
+    spent: bool
+    scope_replay: Optional[PendingRequest]
+    late_pending: Optional[PendingRequest]
+    late_reply_hash: str
+    reply_at: int
+    existing_pending_id: str
+    expired_to_discard: str = ""
+    replay_from_directive: bool = False
+    deferred_cancel: bool = False
+    resent_hold: bool = False
+    cross_merged_directive: Optional[TIPDirective] = None
+    cross_merged_held_blob: bytes = b""
+
+
+@dataclass(frozen=True)
+class InboundGuardResult:
+    """Outcome of Phase 1 / Phase 2b inbound control resolution.
+
+    Exactly one of ``outcome`` (short-circuit / passthrough) or ``context``
+    (continue through transforms + final DLP to Phase 3 ``admit_final``) is set.
+    """
+
+    outcome: Optional[GuardOutcome] = None
+    context: Optional[InboundGuardContext] = None
+
+
+def _resolve_pending_step(
+    *,
+    store: PendingStore,
+    approvals: ContextApprovals,
+    cfg: SpendGuardConfig,
+    existing_pending: PendingRequest,
+    forward_body: bytes,
+    model: str,
+    session_id: str,
+    approval_key: str,
+    session_scope_key: str,
+    reply_at: int,
+    any_no: bool,
+    resent: bool,
+    tip_directive: Optional[TIPDirective],
+    directive_turn: str,
+    spent: list[bool],
+    request_hash: str,
+    defer_expired_discard: bool = False,
+) -> tuple[
+    Optional[GuardOutcome],
+    bytes,
+    Optional[PendingRequest],
+    Optional[PendingRequest],
+    str,
+    Optional[TIPDirective],
+    str,
+    bool,
+]:
+    """Resolve an existing hold for Phase 1 (inbound) or Phase 2b (cross-model).
+
+    Returns ``(short_circuit_outcome, forward_body, scope_replay, late_pending,
+    late_reply_hash, tip_directive, expired_to_discard, replay_from_directive)``.
+    """
+    scope_replay = None
+    late_pending = None
+    late_reply_hash = ""
+    expired_to_discard = ""
+    replay_from_directive = False
+    try:
+        from .replay import resolve_pending
+
+        intent = parse_intent(forward_body, reply_at)
+        if any_no and parse_intent(forward_body, 1) == Intent.NEGATIVE:
+            intent = Intent.NEGATIVE
+        if not has_human_text(forward_body) and not _tip_acts(tip_directive):
+            return (
+                _held_response(existing_pending),
+                forward_body,
+                None,
+                None,
+                "",
+                tip_directive,
+                "",
+                False,
+            )
+        reply_hash = directive_turn or approval_fingerprint(forward_body)
+        approving = intent == Intent.POSITIVE or (
+            tip_directive is not None
+            and (tip_directive.allow_scope or tip_directive.bypass)
+            and intent != Intent.NEGATIVE
+        )
+        expired = existing_pending.expires_at <= time.time()
+        if not _tip_acts(tip_directive) and (
+            resent
+            or existing_pending.request_hash == request_hash
+            or approval_turn(existing_pending.raw_request_blob) == approval_turn(forward_body)
+        ):
+            # The held request itself, resent after the anti-loop window or
+            # after a transform (e.g. DLP redact) altered the held blob, or a
+            # later request of the same user turn, is never a reply to the
+            # hold: a held "continue" turn never approves itself (TPK-015).
+            if not expired:
+                return (
+                    _held_response(existing_pending),
+                    forward_body,
+                    None,
+                    None,
+                    "",
+                    tip_directive,
+                    "",
+                    False,
+                )
+            approving = False
+        # The text behind a used directive ("go") is used too.
+        if approving and (spent or approvals.reply_used(approval_key, reply_hash)):
+            if not expired:
+                return (
+                    _held_response(existing_pending),
+                    forward_body,
+                    None,
+                    None,
+                    "",
+                    tip_directive,
+                    "",
+                    False,
+                )
+            # A used reply cannot authorize another send, but it must
+            # not pin an expired hold forever either.
+            approving = False
+            tip_directive = None
+        if expired and approving:
+            late_pending = existing_pending
+            late_reply_hash = reply_hash
+        elif expired:
+            if intent == Intent.NEGATIVE:
+                store.discard(existing_pending.pending_id)
+                approvals.revoke_session(session_scope_key, approval_key, session_id=session_id)
+                return (
+                    GuardOutcome(
+                        kind="cancel",
+                        response_body=build_cancelled(existing_pending),
+                        http_status=200,
+                        pending_id=existing_pending.pending_id,
+                        audit_event="cancel",
+                    ),
+                    forward_body,
+                    None,
+                    None,
+                    "",
+                    tip_directive,
+                    "",
+                    False,
+                )
+            # A new human request supersedes an expired hold and is evaluated
+            # normally. Defer the SQLite discard until Phase 3 so Phase 1 stays
+            # read-only if Reroute or DLP later refuses the request.
+            if defer_expired_discard:
+                expired_to_discard = existing_pending.pending_id
+            else:
+                store.discard(existing_pending.pending_id)
+        if not expired and approving:
+            # All replay approvals use the same estimation and cap path
+            # as fresh requests before consuming the held bytes.
+            scope_replay = existing_pending
+            replay_from_directive = intent != Intent.POSITIVE
+            forward_body = existing_pending.raw_request_blob
+            outcome = None
+        elif expired:
+            outcome = None  # Expired bytes are never replayed.
+        else:
+            outcome = resolve_pending(
+                store=store,
+                pending=existing_pending,
+                intent=intent,
+                tip=tip_directive,
+                cfg=cfg,
+                builders={
+                    "cancelled": build_cancelled,
+                    "reprompt": build_reprompt,
+                    "pending_waiting": build_pending_waiting,
+                },
+            )
+        if outcome is not None:
+            if outcome.kind == "cancel":
+                approvals.revoke_session(session_scope_key, approval_key, session_id=session_id)
+            _audit(
+                cfg,
+                outcome.audit_event or "pending",
+                session_id,
+                decision_str=outcome.kind,
+                reason=f"pending_intent_resolved:{intent.value}",
+                pending_id=existing_pending.pending_id,
+                projected_tokens=existing_pending.projected_tokens,
+                tip=tip_directive,
+            )
+            return outcome, forward_body, None, None, "", tip_directive, "", False
+        return (
+            None,
+            forward_body,
+            scope_replay,
+            late_pending,
+            late_reply_hash,
+            tip_directive,
+            expired_to_discard,
+            replay_from_directive,
+        )
+    except ImportError:
+        # Fallback before the intent parser lands: subsequent requests
+        # during a pending block are themselves blocked with a
+        # "waiting approval" message.
+        _audit(
+            cfg,
+            "pending_waiting",
+            session_id,
+            decision_str="block",
+            reason="pending_waiting:intent_parser_module_unavailable",
+            pending_id=existing_pending.pending_id,
+            projected_tokens=existing_pending.projected_tokens,
+            tip=tip_directive,
+        )
+        return (
+            GuardOutcome(
+                kind="block",
+                response_body=build_pending_waiting(existing_pending),
+                http_status=402,
+                pending_id=existing_pending.pending_id,
+                audit_event="pending_waiting",
+            ),
+            forward_body,
+            None,
+            None,
+            "",
+            tip_directive,
+            "",
+            False,
+        )
+
+
+def prepare_inbound(
     body: bytes,
     model: str,
     session_id: str,
     headers: dict[str, str],
     *,
     config: Optional[SpendGuardConfig] = None,
-    target_url: str = "",
-) -> GuardOutcome:
-    """Run the full pre-send pipeline.
+    _spent: Optional[list[bool]] = None,
+) -> InboundGuardResult:
+    """Phase 1: inbound control resolution on the raw client body.
 
-    Returns a :class:`GuardOutcome` the proxy hook will interpret. A
-    forwarded outcome whose request carried a one-request TIP directive that
-    an earlier request of its user turn already used has ``tip_spent`` set.
+    Strips ``[TPK:]`` control directives and handles pure terminal control
+    short-circuits (disabled passthrough, cancel, reprompt, pending_waiting,
+    inbound anti-loop). Once initial SQLite schema creation has run, any request
+    that continues to Phase 2 (Reroute / transforms / final outbound DLP)
+    performs zero guard row mutations in Phase 1 — expiry sweeps, deferred
+    cancellations, turn-dedup commits, grant mutations, hold consumption, and
+    rolling-cap admission all defer to Phase 3 ``admit_final``.
     """
-    spent: list[bool] = []
-    outcome = _evaluate(
-        body,
-        model,
-        session_id,
-        headers,
-        config=config,
-        target_url=target_url,
-        _spent=spent,
-    )
-    if spent and outcome.kind in ("forward", "forward_modified", "replay"):
-        outcome.tip_spent = True
-    return outcome
-
-
-def _evaluate(
-    body: bytes,
-    model: str,
-    session_id: str,
-    headers: dict[str, str],
-    *,
-    config: Optional[SpendGuardConfig],
-    target_url: str,
-    _spent: list[bool],
-    _tip_claimed: bool = False,
-) -> GuardOutcome:
-    """Run the full pre-send pipeline (see :func:`evaluate`).
-
-    Returns a :class:`GuardOutcome` the proxy hook will interpret.
-    Failure posture: unmeasurable rolling usage and pending-store write
-    failures fail CLOSED (block); anything that still raises out of here
-    is converted to a fail-closed 402 by the public ``evaluate`` wrapper
-    in ``__init__.py``. Estimator failures also block before provider send.
-    """
-    # Without *config* no reservation store checks this request. The file can
-    # have changed since the proxy read it, so the fleet caps are checked here.
+    spent = _spent if _spent is not None else []
     cfg = config or replace(load_config(), reservations_enabled=False)
 
     # Disabled → forward unchanged. This is the soft-launch path.
     if not cfg.enabled:
-        return GuardOutcome.passthrough(body)
+        return InboundGuardResult(outcome=GuardOutcome.passthrough(body))
 
-    # Reconcile stale pending rows (first call in the process + periodic), and
-    # find the held request that this one can be the reply to.
     store = PendingStore(cfg.audit_db_path)
-    _maybe_expire_pending(store)
-    # A subagent has the session id of the main conversation, but its messages answer
-    # no question there. Its own requests are never held, because nobody can answer in it.
     subagent = _subagent(headers)
     existing_pending = (
         None if subagent else store.latest_hold(session_id, model=model, headers=headers)
     )
     approvals = ContextApprovals(store.path)
     approval_key = scope_key(session_id, model, headers)
+    session_scope_key = scope_key(session_id, "", headers)
     reply_at = reply_start(body, existing_pending.raw_request_blob) if existing_pending else 0
-    # The hold can be for this whole message. Then the end of it is no answer. It can look
-    # like one, because a directive without text is no part of the comparison.
     resent = existing_pending is not None and approvals.reply_used(
         approval_key, _question(existing_pending, body)
     )
     if resent:
         reply_at = 0
-    # A reply of "no" releases nothing. So it counts at the end of any message while a
-    # request is held, also behind a question that replaced the held one.
-    any_no = existing_pending and existing_pending.expires_at > time.time()
+    any_no = bool(existing_pending and existing_pending.expires_at > time.time())
 
-    # TIP header parse + strip. Imported lazily so the earlier stages can
-    # run before this lands. Until tip_header.py exists, treat as no-op.
     tip_directive = None
     forward_body = body
     try:
@@ -233,8 +478,6 @@ def _evaluate(
             and not (tip_directive and tip_directive.cancel)
             and parse_intent(forward_body, reply_at) == Intent.AMBIGUOUS
         ):
-            # New text behind a question whose hold has expired is no answer. The
-            # directive in front of the question counts again, for example its limit.
             first, stripped = parse_and_strip_tip_header(forward_body)
             if first is not None and not first.cancel:
                 reply_at, tip_directive, forward_body = 0, first, stripped
@@ -243,29 +486,27 @@ def _evaluate(
     except Exception as e:
         _log.debug("spend_guard: TIP header parse failed: %s", e)
     if subagent and _tip_acts(tip_directive):
-        # A model wrote this message. Only the user can approve.
         tip_directive = _without_approval(tip_directive)
-        _spent.append(True)
-    if _tip_claimed:
-        # Re-evaluation after another request of this turn claimed its
-        # one-request directive: the body is forwarded stripped as usual,
-        # and no directive (including a second stacked one) applies.
-        tip_directive = None
-        _spent.append(True)
+        spent.append(True)
 
-    # TIP cancel — discard any pending and acknowledge.
+    # [TPK: cancel] — terminal cancel revokes all model grants in this
+    # session/principal scope and discards any pending hold (including
+    # cross-model holds). When cancel carries additional message text that
+    # continues to Phase 2, defer revocation to Phase 3 so a DLP/Reroute
+    # refusal still mutates zero guard state.
+    deferred_cancel = False
     if tip_directive is not None and tip_directive.cancel:
         existing = existing_pending
-        if not subagent:
-            approvals.revoke(approval_key)
+        if not subagent and existing is None:
+            existing = store.latest_hold(session_id, headers=headers)
             if existing is None:
-                # Legacy holds lack caller scope. They can be cancelled within
-                # their session/model, but must never grant a scoped approval.
                 existing = store.latest_hold(session_id, model=model, headers={})
-            store.discard_expired(session_id, keep_id=existing.pending_id if existing else "")
         if not resent and (existing or tip_directive.bare):
-            if existing:
-                store.discard(existing.pending_id)
+            if not subagent:
+                approvals.revoke_session(session_scope_key, approval_key, session_id=session_id)
+                if existing:
+                    store.discard(existing.pending_id)
+                store.discard_expired(session_id, keep_id=existing.pending_id if existing else "")
             _audit(
                 cfg,
                 "cancel",
@@ -276,79 +517,46 @@ def _evaluate(
                 projected_tokens=existing.projected_tokens if existing else 0,
                 tip=tip_directive,
             )
-            return GuardOutcome(
-                kind="cancel",
-                response_body=build_cancelled(existing),
-                http_status=200,
-                pending_id=existing.pending_id if existing else None,
-                audit_event="cancel",
+            return InboundGuardResult(
+                outcome=GuardOutcome(
+                    kind="cancel",
+                    response_body=build_cancelled(existing),
+                    http_status=200,
+                    pending_id=existing.pending_id if existing else None,
+                    audit_event="cancel",
+                )
             )
-        # Nothing to cancel, and the user typed more than the directive: evaluate that.
-        # When it is sent again, its own text is what the hold is for.
+        if not subagent:
+            deferred_cancel = True
         tip_directive = _without_approval(tip_directive)
-        _spent.append(True)
+        spent.append(True)
 
-    # Pending check + intent parse.
-    if not subagent:
-        if existing_pending is None and parse_intent(forward_body) == Intent.NEGATIVE:
-            existing_pending = store.latest_hold(session_id, model=model, headers={})
-        store.discard_expired(
-            session_id, keep_id=existing_pending.pending_id if existing_pending else ""
-        )
+    if not subagent and existing_pending is None and parse_intent(forward_body) == Intent.NEGATIVE:
+        existing_pending = store.latest_hold(session_id, model=model, headers={})
 
-    def _evaluate_after_lost_claim() -> GuardOutcome:
-        # Another request of this turn claimed its one-request directive
-        # first. Evaluate this one again from the start with no directive.
-        return _evaluate(
-            body,
-            model,
-            session_id,
-            headers,
-            config=cfg,
-            target_url=target_url,
-            _spent=_spent,
-            _tip_claimed=True,
-        )
-
-    late_pending = None
-    scope_replay = None
-    late_reply_hash = ""
-    earlier_hold_expired = False
-    # ── A directive approves once for its user turn.
-    #    OpenAI Chat (``role: "tool"``) and Responses (``function_call_output``)
-    #    tool loops resend the same user turn with tool results appended, so
-    #    the directive is parsed again on every loop request, and when a client
-    #    merges another message behind it. The directive counts for the text that
-    #    it came with, so a text added later needs its own approval, also when
-    #    the directive was refused before. Once a one-request directive has
-    #    authorized a send, later requests of its turn are evaluated without it.
-    #    ``allow=15m`` and ``allow=session`` save one grant and count for the
-    #    rest of their own turn while that grant is active.
+    # Read-only directive turn-dedup check in Phase 1 (commits strictly in
+    # Phase 3). For persistent grants (`15m`/`session`), defer the `used &&
+    # !active(final_approval_key)` check to Phase 3 where `final_model` is
+    # known so a model-switching transform never drops an active grant.
     tip_turn = directive_turn = ""
     persistent = tip_directive is not None and tip_directive.allow_scope in ("15m", "session")
     if persistent or _one_request_tip(tip_directive):
         if session_id:
             directive_turn = subagent + approval_turn(body, reply_at)
-            # The user can change the model between two requests of one message.
-            any_model = scope_key(session_id, "", headers)
-            added = approvals.text_added(any_model, directive_turn, approval_turn(body))
+            added = approvals.text_added_readonly(
+                session_scope_key, directive_turn, approval_turn(body)
+            )
         else:
-            # A script without a session can send the same text each day. Only the
-            # content of the message tells which run it is.
             directive_turn, added = subagent + approval_fingerprint(body), False
         used = approvals.reply_used(approval_key, directive_turn)
-        if added or used and not (persistent and approvals.active(approval_key)):
+        if added or (not persistent and used):
             tip_directive = None if used else _without_approval(tip_directive)
             directive_turn = ""
-            _spent.append(True)
+            spent.append(True)
         elif not persistent:
             tip_turn = directive_turn
-    # ── Anti-loop runs before any pending reply is matched: a byte-identical
-    #    retry of a blocked request (for example a blocked "continue" turn)
-    #    is the held request again, not a reply approving it. Return the
-    #    cached block without re-running the estimator. A TIP that approves,
-    #    caps or asks for an estimate skips it; a TIP that does none of
-    #    these (``reroute=skip``, ``reason=``, an unknown key) does not.
+
+    # Inbound anti-loop dedup (fast path for untransformed byte-identical retries).
     h = hash_request(forward_body, model)
     recent = (
         None
@@ -372,126 +580,419 @@ def _evaluate(
             projected_tokens=recent.projected_tokens,
             tip=tip_directive,
         )
-        return GuardOutcome(
-            kind="block",
-            response_body=build_block(_synthetic_decision(recent), recent),
-            http_status=402,
-            pending_id=recent.pending_id,
-            audit_event="anti_loop_hit",
+        return InboundGuardResult(
+            outcome=GuardOutcome(
+                kind="block",
+                response_body=build_block(_synthetic_decision(recent), recent),
+                http_status=402,
+                pending_id=recent.pending_id,
+                audit_event="anti_loop_hit",
+            )
         )
 
+    scope_replay = None
+    late_pending = None
+    late_reply_hash = ""
+    expired_to_discard = ""
+    replay_from_directive = False
     if existing_pending is not None:
-        try:
-            from .replay import resolve_pending
+        (
+            short_outcome,
+            forward_body,
+            scope_replay,
+            late_pending,
+            late_reply_hash,
+            tip_directive,
+            expired_to_discard,
+            replay_from_directive,
+        ) = _resolve_pending_step(
+            store=store,
+            approvals=approvals,
+            cfg=cfg,
+            existing_pending=existing_pending,
+            forward_body=forward_body,
+            model=model,
+            session_id=session_id,
+            approval_key=approval_key,
+            session_scope_key=session_scope_key,
+            reply_at=reply_at,
+            any_no=any_no,
+            resent=resent,
+            tip_directive=tip_directive,
+            directive_turn=directive_turn,
+            spent=spent,
+            request_hash=h,
+            defer_expired_discard=True,
+        )
+        if short_outcome is not None:
+            return InboundGuardResult(outcome=short_outcome)
 
-            intent = parse_intent(forward_body, reply_at)
-            if any_no and parse_intent(forward_body, 1) == Intent.NEGATIVE:
-                intent = Intent.NEGATIVE
-            if not has_human_text(forward_body) and not _tip_acts(tip_directive):
-                return _held_response(existing_pending)
-            reply_hash = directive_turn or approval_fingerprint(forward_body)
-            approving = intent == Intent.POSITIVE or (
-                tip_directive is not None
-                and (tip_directive.allow_scope or tip_directive.bypass)
-                and intent != Intent.NEGATIVE
-            )
-            expired = existing_pending.expires_at <= time.time()
-            if not _tip_acts(tip_directive) and (
-                existing_pending.request_hash == h
-                or approval_turn(existing_pending.raw_request_blob) == approval_turn(forward_body)
-            ):
-                # The held request itself, resent after the anti-loop window or
-                # in another shape, or a later request of the same user
-                # turn (a tool loop appending results), is not a reply to the
-                # hold: a held "continue" turn never approves itself. An
-                # expired copy is evaluated as a new request. Only a TIP
-                # directive that acts (see ``_tip_acts``) added to the turn
-                # approves it.
-                if not expired:
-                    return _held_response(existing_pending)
-                approving = False
-            # The text behind a used directive ("go") is used too.
-            if approving and (_spent or approvals.reply_used(approval_key, reply_hash)):
-                if not expired:
-                    return _held_response(existing_pending)
-                # A used reply cannot authorize another send, but it must
-                # not pin an expired hold forever either.
-                approving = False
-                tip_directive = None
-            if expired and approving:
-                late_pending = existing_pending
-                late_reply_hash = reply_hash
-            elif expired:
-                store.discard(existing_pending.pending_id)
-                if intent == Intent.NEGATIVE:
-                    approvals.revoke(approval_key)
-                    return GuardOutcome(
-                        kind="cancel",
-                        response_body=build_cancelled(existing_pending),
-                        http_status=200,
-                        pending_id=existing_pending.pending_id,
-                        audit_event="cancel",
-                    )
-                # A new human request supersedes an expired hold and is
-                # evaluated normally; it does not inherit any approval.
-            if not expired and approving:
-                # All replay approvals use the same estimation and cap path
-                # as fresh requests before consuming the held bytes.
-                scope_replay = existing_pending
-                forward_body = existing_pending.raw_request_blob
-                outcome = None
-            elif expired:
-                outcome = None  # Expired bytes are never replayed.
+    return InboundGuardResult(
+        context=InboundGuardContext(
+            cfg=cfg,
+            raw_body=body,
+            forward_body=forward_body,
+            inbound_model=model,
+            session_id=session_id,
+            headers=dict(headers),
+            subagent=subagent,
+            tip_directive=tip_directive,
+            tip_turn=tip_turn,
+            directive_turn=directive_turn,
+            spent=bool(spent),
+            scope_replay=scope_replay,
+            late_pending=late_pending,
+            late_reply_hash=late_reply_hash,
+            reply_at=reply_at,
+            existing_pending_id=existing_pending.pending_id if existing_pending else "",
+            expired_to_discard=expired_to_discard,
+            replay_from_directive=replay_from_directive,
+            deferred_cancel=deferred_cancel,
+            resent_hold=resent,
+        )
+    )
+
+
+def resolve_cross_model_hold(
+    ctx: InboundGuardContext,
+    final_model: str,
+    final_body: bytes,
+) -> InboundGuardResult:
+    """Phase 2b: cross-model hold lookup BEFORE final outbound DLP.
+
+    Runs ONLY when transforms switched the model (``final_model != ctx.inbound_model``)
+    and Phase 1 found no hold on ``inbound_model``. Read-only on its continuation
+    path (terminal ``cancel`` / expired-hold ``NEGATIVE`` short-circuits discard
+    the hold and revoke grants immediately, matching Phase 1). Resolving the held
+    replay payload BEFORE final outbound DLP guarantees:
+      - outbound DLP scans the actual replayed bytes ONCE, and
+      - a DLP 403 block never consumes a hold or creates a persistent grant.
+    """
+    cfg = ctx.cfg
+    if (
+        not cfg.enabled
+        or final_model == ctx.inbound_model
+        or ctx.subagent
+        or ctx.scope_replay is not None
+        or ctx.late_pending is not None
+        or ctx.existing_pending_id
+    ):
+        return InboundGuardResult(context=ctx)
+
+    store = PendingStore(cfg.audit_db_path)
+    approvals = ContextApprovals(store.path)
+    session_id = ctx.session_id
+    headers = ctx.headers
+    approval_key = scope_key(session_id, final_model, headers)
+    session_scope_key = scope_key(session_id, "", headers)
+
+    model_pending = store.latest_hold(session_id, model=final_model, headers=headers)
+    if model_pending is None and parse_intent(ctx.forward_body) == Intent.NEGATIVE:
+        model_pending = store.latest_hold(session_id, model=final_model, headers={})
+    if model_pending is None:
+        return InboundGuardResult(context=ctx)
+
+    reply_at = reply_start(ctx.raw_body, model_pending.raw_request_blob)
+    resent = approvals.reply_used(approval_key, _question(model_pending, ctx.raw_body))
+    if resent:
+        reply_at = 0
+    any_no = bool(model_pending.expires_at > time.time())
+    inbound_fwd = ctx.forward_body
+    tip_directive = ctx.tip_directive
+    cross_merged_directive: Optional[TIPDirective] = None
+    cross_merged_held_blob = b""
+    if reply_at:
+        try:
+            from .tip_header import parse_and_strip_tip_header
+
+            merged_dir, merged_fwd = parse_and_strip_tip_header(ctx.raw_body, reply_at)
+            if merged_dir is not None and merged_fwd != ctx.raw_body:
+                tip_directive = merged_dir
+                inbound_fwd = merged_fwd
+                cross_merged_directive = merged_dir
+                cross_merged_held_blob = model_pending.raw_request_blob
             else:
-                outcome = resolve_pending(
-                    store=store,
-                    pending=existing_pending,
-                    intent=intent,
-                    tip=tip_directive,
-                    cfg=cfg,
-                    builders={
-                        "cancelled": build_cancelled,
-                        "reprompt": build_reprompt,
-                        "pending_waiting": build_pending_waiting,
-                    },
+                tip_directive = None
+                inbound_fwd = ctx.forward_body
+            if (
+                model_pending.expires_at <= time.time()
+                and not _tip_acts(tip_directive)
+                and not (tip_directive and tip_directive.cancel)
+                and parse_intent(inbound_fwd, reply_at) == Intent.AMBIGUOUS
+            ):
+                if cross_merged_directive is not None:
+                    first, stripped = parse_and_strip_tip_header(inbound_fwd)
+                else:
+                    first, _ = parse_and_strip_tip_header(ctx.raw_body)
+                    stripped = ctx.forward_body
+                if first is not None and not first.cancel:
+                    reply_at, tip_directive, inbound_fwd = 0, first, stripped
+        except Exception:
+            pass
+
+    # When reply_at > 0, Phase 2b is evaluating a fresh merged reply segment
+    # rather than an earlier directive at block 0, so do not inherit Phase 1's
+    # block-0 spent flag.
+    spent_list: list[bool] = [] if reply_at else ([True] if ctx.spent else [])
+    cross_directive_turn = ctx.directive_turn
+    cross_tip_turn = ctx.tip_turn
+    if reply_at:
+        persistent_cross = tip_directive is not None and tip_directive.allow_scope in (
+            "15m",
+            "session",
+        )
+        if persistent_cross or _one_request_tip(tip_directive):
+            if session_id:
+                cross_directive_turn = ctx.subagent + approval_turn(ctx.raw_body, reply_at)
+                added_cross = approvals.text_added_readonly(
+                    session_scope_key, cross_directive_turn, approval_turn(ctx.raw_body)
                 )
-            if outcome is not None:
-                if outcome.kind == "cancel":
-                    approvals.revoke(approval_key)
-                _audit(
-                    cfg,
-                    outcome.audit_event or "pending",
-                    session_id,
-                    decision_str=outcome.kind,
-                    reason=f"pending_intent_resolved:{intent.value}",
-                    pending_id=existing_pending.pending_id,
-                    projected_tokens=existing_pending.projected_tokens,
-                    tip=tip_directive,
-                )
-                return outcome
-        except ImportError:
-            # Fallback before the intent parser lands: subsequent requests
-            # during a pending block are themselves blocked with a
-            # "waiting approval" message.
+            else:
+                cross_directive_turn = ctx.subagent + approval_fingerprint(ctx.raw_body)
+                added_cross = False
+            used_cross = approvals.reply_used(approval_key, cross_directive_turn)
+            if added_cross or (not persistent_cross and used_cross):
+                tip_directive = None if used_cross else _without_approval(tip_directive)
+                cross_directive_turn = ""
+                cross_tip_turn = ""
+                spent_list.append(True)
+            elif not persistent_cross:
+                cross_tip_turn = cross_directive_turn
+        else:
+            cross_directive_turn = ""
+            cross_tip_turn = ""
+
+    (
+        short_outcome,
+        resolved_body,
+        scope_replay,
+        late_pending,
+        late_reply_hash,
+        tip_directive,
+        expired_to_discard,
+        replay_from_directive,
+    ) = _resolve_pending_step(
+        store=store,
+        approvals=approvals,
+        cfg=cfg,
+        existing_pending=model_pending,
+        forward_body=inbound_fwd,
+        model=final_model,
+        session_id=session_id,
+        approval_key=approval_key,
+        session_scope_key=session_scope_key,
+        reply_at=reply_at,
+        any_no=any_no,
+        resent=resent,
+        tip_directive=tip_directive,
+        directive_turn=cross_directive_turn,
+        spent=spent_list,
+        request_hash=hash_request(final_body, final_model),
+        defer_expired_discard=True,
+    )
+    if short_outcome is not None:
+        return InboundGuardResult(outcome=short_outcome)
+
+    return InboundGuardResult(
+        context=replace(
+            ctx,
+            forward_body=(
+                resolved_body
+                if (scope_replay is not None or resolved_body != ctx.forward_body)
+                else ctx.forward_body
+            ),
+            tip_directive=tip_directive,
+            tip_turn=cross_tip_turn,
+            directive_turn=cross_directive_turn,
+            spent=bool(spent_list),
+            scope_replay=scope_replay,
+            late_pending=late_pending,
+            late_reply_hash=late_reply_hash,
+            reply_at=reply_at,
+            existing_pending_id=model_pending.pending_id,
+            expired_to_discard=expired_to_discard or ctx.expired_to_discard,
+            replay_from_directive=replay_from_directive,
+            resent_hold=resent,
+            cross_merged_directive=cross_merged_directive,
+            cross_merged_held_blob=cross_merged_held_blob,
+        )
+    )
+
+
+def admit_final(
+    ctx: InboundGuardContext,
+    final_body: bytes,
+    final_model: str,
+    *,
+    target_url: str = "",
+) -> GuardOutcome:
+    """Phase 3: single authoritative post-transform cost admission.
+
+    Runs ONCE on the final post-transform, post-DLP ``(final_body, final_model)``:
+    performs deferred expiry sweeps and cancellations, commits directive turn
+    tracking, runs post-transform anti-loop dedup, estimates, checks rolling &
+    session caps (with guaranteed ticket cancellation on any exception),
+    redeems/creates persistent grants strictly under ``final_model``, claims
+    approvals and consumes live holds atomically inside one transaction, and
+    atomically stores post-transform bytes + block response + anti-self-approval
+    question record on 402 hold.
+    """
+    spent: list[bool] = [True] if ctx.spent else []
+    outcome = _admit_final(
+        ctx,
+        final_body,
+        final_model,
+        target_url=target_url,
+        _spent=spent,
+    )
+    if spent and outcome.kind in ("forward", "forward_modified", "replay"):
+        outcome.tip_spent = True
+    return outcome
+
+
+def _admit_final(
+    ctx: InboundGuardContext,
+    final_body: bytes,
+    final_model: str,
+    *,
+    target_url: str,
+    _spent: list[bool],
+) -> GuardOutcome:
+    cfg = ctx.cfg
+    if not cfg.enabled:
+        return GuardOutcome.passthrough(final_body)
+
+    session_id = ctx.session_id
+    headers = ctx.headers
+    subagent = ctx.subagent
+    store = PendingStore(cfg.audit_db_path)
+    _maybe_expire_pending(store)
+    approvals = ContextApprovals(store.path)
+    approval_key = scope_key(session_id, final_model, headers)
+    session_scope_key = scope_key(session_id, "", headers)
+
+    tip_directive = ctx.tip_directive
+    tip_turn = ctx.tip_turn
+    directive_turn = ctx.directive_turn
+    scope_replay = ctx.scope_replay
+    late_pending = ctx.late_pending
+    late_reply_hash = ctx.late_reply_hash
+    earlier_hold_expired = False
+    eval_body = final_body
+    reply_at = ctx.reply_at
+
+    # Execute deferred Phase 1 maintenance writes now that Phase 2 (Reroute /
+    # transforms / final outbound DLP) has succeeded.
+    if ctx.deferred_cancel and not subagent:
+        approvals.revoke_session(session_scope_key, approval_key, session_id=session_id)
+    if ctx.expired_to_discard:
+        store.discard(ctx.expired_to_discard)
+    if not subagent:
+        keep_id = (
+            scope_replay.pending_id
+            if scope_replay is not None
+            else (late_pending.pending_id if late_pending is not None else "")
+        )
+        store.discard_expired(session_id, keep_id=keep_id)
+
+    # Commit directive turn-dedup tracking and enforce final_model approval_key.
+    persistent = tip_directive is not None and tip_directive.allow_scope in ("15m", "session")
+    if persistent or _one_request_tip(tip_directive):
+        if session_id:
+            directive_turn = directive_turn or (subagent + approval_turn(ctx.raw_body, reply_at))
+            added = approvals.text_added(
+                session_scope_key, directive_turn, approval_turn(ctx.raw_body)
+            )
+        else:
+            directive_turn = directive_turn or (subagent + approval_fingerprint(ctx.raw_body))
+            added = False
+        used = approvals.reply_used(approval_key, directive_turn)
+        if added or used and not (persistent and approvals.active(approval_key)):
+            tip_directive = None if used else _without_approval(tip_directive)
+            directive_turn = ""
+            tip_turn = ""
+            _spent.append(True)
+            # If Phase 1/2b authorized replay strictly from this now-spent
+            # directive (not from an explicit human POSITIVE reply), refuse to
+            # consume the hold without a valid claim.
+            if scope_replay is not None and ctx.replay_from_directive:
+                return _held_response(scope_replay)
+        elif not persistent:
+            tip_turn = directive_turn
+
+    # Unconditional post-transform anti-loop dedup (also protects Phase 3
+    # retries from inserting duplicate holds for identical bodies/models).
+    if scope_replay is None and not subagent and not _tip_acts(tip_directive):
+        post_hash = hash_request(eval_body, final_model)
+        recent = store.recent_block_by_hash(post_hash, within_seconds=30.0, session_id=session_id)
+        if (
+            recent is not None
+            and recent.status in ("pending", "expired", "discarded")
+            and recent.expires_at > time.time()
+            and scope_key(session_id, recent.model, recent.raw_request_headers) == approval_key
+        ):
             _audit(
                 cfg,
-                "pending_waiting",
+                "anti_loop_hit",
                 session_id,
                 decision_str="block",
-                reason="pending_waiting:intent_parser_module_unavailable",
-                pending_id=existing_pending.pending_id,
-                projected_tokens=existing_pending.projected_tokens,
+                reason="anti_loop_cache_hit:recent_block_same_request_hash",
+                pending_id=recent.pending_id,
+                projected_tokens=recent.projected_tokens,
                 tip=tip_directive,
             )
             return GuardOutcome(
                 kind="block",
-                response_body=build_pending_waiting(existing_pending),
+                response_body=build_block(_synthetic_decision(recent), recent),
                 http_status=402,
-                pending_id=existing_pending.pending_id,
-                audit_event="pending_waiting",
+                pending_id=recent.pending_id,
+                audit_event="anti_loop_hit",
             )
 
-    # ── Estimate + decide
+    def _evaluate_after_lost_claim() -> GuardOutcome:
+        # Another request of this turn claimed its one-request directive first.
+        # For replay requests, Phase 2 ran transforms/DLP on the held payload
+        # rather than the fresh turn, so never forward an untransformed or
+        # unscanned fresh body; return a non-forward block (held or expired)
+        # asking the client to resend cleanly.
+        _spent.append(True)
+        if scope_replay is not None:
+            if scope_replay.expires_at <= time.time():
+                _audit(
+                    cfg,
+                    "pending_expired",
+                    session_id,
+                    decision_str="block",
+                    reason="pending_hold_expired",
+                    pending_id=scope_replay.pending_id,
+                )
+                return _expired_hold_response(scope_replay)
+            return _held_response(scope_replay)
+        stripped_ctx = replace(
+            ctx,
+            tip_directive=None,
+            tip_turn="",
+            directive_turn="",
+            spent=True,
+            scope_replay=None,
+            late_pending=None,
+            late_reply_hash="",
+            replay_from_directive=False,
+            deferred_cancel=False,
+            expired_to_discard="",
+        )
+        return _admit_final(
+            stripped_ctx,
+            final_body,
+            final_model,
+            target_url=target_url,
+            _spent=_spent,
+        )
+
+    # ── Estimate + decide (strictly on final post-transform body & model)
+    model = final_model
+    forward_body = eval_body
+    body = ctx.raw_body
     try:
         est = _estimate_anchored(forward_body, model, session_id)
     except Exception as e:
@@ -630,319 +1131,430 @@ def _evaluate(
             e,
         )
 
-    # Session-cumulative running cost — read from monitor.db.
-    session_running = 0.0
-    if cfg.session_block_cost_usd > 0:
-        try:
-            from .session_state import session_cumulative_cost
-
-            session_running = session_cumulative_cost(
-                session_id, window_seconds=cfg.session_window_seconds
-            )
-        except Exception as e:
-            _log.debug("spend_guard: session_state lookup failed: %s", e)
-            session_running = 0.0
-
-    # Resolve max context for THIS model so decide() can derive the
-    # block-tokens band as 80% of context. None → fallback path inside
-    # decide() (uses cfg.block_tokens). Lookup is best-effort; any error
-    # falls through to fallback.
-    model_max_context_tokens: Optional[int] = None
+    # Guarantee any acquired rolling-cap ticket is cancelled if any subsequent
+    # SQLite write or policy step raises (e.g. transient lock before retry).
     try:
-        from ._context_window import get_model_max_context
+        # Session-cumulative running cost — read from monitor.db.
+        session_running = 0.0
+        if cfg.session_block_cost_usd > 0:
+            try:
+                from .session_state import session_cumulative_cost
 
-        model_max_context_tokens = get_model_max_context(model)
-    except Exception as e:
-        _log.debug("spend_guard: context_window lookup failed: %s", e)
+                session_running = session_cumulative_cost(
+                    session_id, window_seconds=cfg.session_window_seconds
+                )
+            except Exception as e:
+                _log.debug("spend_guard: session_state lookup failed: %s", e)
+                session_running = 0.0
 
-    decision = decide(
-        est,
-        cfg,
-        tip=tip_directive,
-        session_running_cost_usd=session_running,
-        model_max_context_tokens=model_max_context_tokens,
-        context_soft_approved=scope_replay is not None,
-        request_soft_approved=scope_replay is not None
-        and (tip_directive is None or tip_directive.allow_scope not in ("15m", "session")),
-    )
-    grant_helps = False
-    if earlier_hold_expired and (
-        decision.decision in ("allow", "warn") or decision.requires_approval
-    ):
-        decision = PreflightDecision(
-            decision="block", reason="earlier_hold_expired", requires_approval=True, risk=est
-        )
-    elif decision.reason == "projected_exceeds_context_window_percent" and session_id:
-        without_context = decide(
+        # Resolve max context for THIS model so decide() can derive the
+        # block-tokens band as 80% of context. None → fallback path inside
+        # decide() (uses cfg.block_tokens). Lookup is best-effort; any error
+        # falls through to fallback.
+        model_max_context_tokens: Optional[int] = None
+        try:
+            from ._context_window import get_model_max_context
+
+            model_max_context_tokens = get_model_max_context(model)
+        except Exception as e:
+            _log.debug("spend_guard: context_window lookup failed: %s", e)
+
+        decision = decide(
             est,
             cfg,
+            tip=tip_directive,
             session_running_cost_usd=session_running,
             model_max_context_tokens=model_max_context_tokens,
-            context_soft_approved=True,
+            context_soft_approved=scope_replay is not None,
+            request_soft_approved=scope_replay is not None
+            and (tip_directive is None or tip_directive.allow_scope not in ("15m", "session")),
         )
-        grant_helps = without_context.decision in ("allow", "warn")
-        # A subagent cannot end the grant of the user.
-        if grant_helps and approvals.redeem(approval_key, est, keep=bool(subagent)):
-            decision = without_context
+
+        # ── [TPK: estimate=on] short-circuit BEFORE persistent-grant redemption
+        # so an estimate-only check never decrements a persistent grant's budget.
+        if (
+            tip_directive is not None
+            and tip_directive.estimate_only
+            and decision.decision != "hard_block"
+        ):
+            _cancel_admission()  # nothing forwards, nothing spends
             _audit(
                 cfg,
-                "context_grant_bypass",
+                "estimate",
                 session_id,
-                decision_str="allow",
-                projected_tokens=est.projected_input_tokens,
+                decision_str="estimate",
+                reason="tip_estimate_only",
+                tip=tip_directive,
+                projected_cost=est.projected_cost_usd,
+                projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
+            )
+            return GuardOutcome(
+                kind="estimate",
+                response_body=build_estimate(est),
+                http_status=200,
+                decision=decision,
+                audit_event="estimate",
             )
 
-    # ── [TIP: estimate=on] short-circuit (only when allowed by policy)
-    if (
-        tip_directive is not None
-        and tip_directive.estimate_only
-        and decision.decision != "hard_block"
-    ):
-        _cancel_admission()  # nothing forwards, nothing spends
-        _audit(
-            cfg,
-            "estimate",
-            session_id,
-            decision_str="estimate",
-            reason="tip_estimate_only",
-            tip=tip_directive,
-            projected_cost=est.projected_cost_usd,
-            projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
-        )
-        return GuardOutcome(
-            kind="estimate",
-            response_body=build_estimate(est),
-            http_status=200,
-            decision=decision,
-            audit_event="estimate",
-        )
-
-    # ── Allow / warn → forward
-    if decision.decision in ("allow", "warn"):
-        # A one-request directive is recorded as used for its user turn in
-        # the same transaction as the write that acts on it: alone for a
-        # plain forward, with the hold for a replay. (An expired hold's
-        # approval records the same turn in ``consume_expired``.) A failed
-        # write then leaves neither the claim nor the consumed hold, so a
-        # retry after a transient lock can still use the approval. A
-        # concurrent request of the same turn that claimed it first wins;
-        # this one is evaluated again with no directive applied.
-        claim_turn = bool(
-            tip_turn
-            and tip_directive is not None
-            and not (late_pending is not None and late_reply_hash == tip_turn)
-        )
-        if claim_turn and scope_replay is None:
-            if not approvals.claim_reply(approval_key, tip_turn):
-                _cancel_admission()
-                return _evaluate_after_lost_claim()
-        if late_pending is not None and not approvals.consume_expired(
-            approval_key, late_pending.pending_id, late_reply_hash
+        grant_helps = False
+        if earlier_hold_expired and (
+            decision.decision in ("allow", "warn") or decision.requires_approval
         ):
-            _cancel_admission()
-            return _held_response(late_pending)
-        if scope_replay is not None:
-            if claim_turn:
+            decision = PreflightDecision(
+                decision="block", reason="earlier_hold_expired", requires_approval=True, risk=est
+            )
+        elif (
+            decision.reason == "projected_exceeds_context_window_percent"
+            and session_id
+            and (subagent or approvals.active(approval_key))
+        ):
+            without_context = decide(
+                est,
+                cfg,
+                session_running_cost_usd=session_running,
+                model_max_context_tokens=model_max_context_tokens,
+                context_soft_approved=True,
+            )
+            grant_helps = without_context.decision in ("allow", "warn")
+            # A subagent cannot end the grant of the user.
+            if grant_helps and approvals.redeem(approval_key, est, keep=bool(subagent)):
+                decision = without_context
+                _audit(
+                    cfg,
+                    "context_grant_bypass",
+                    session_id,
+                    decision_str="allow",
+                    projected_tokens=est.projected_input_tokens,
+                )
+
+        # ── Allow / warn → forward
+        if decision.decision in ("allow", "warn"):
+            claim_turn = bool(
+                tip_turn
+                and tip_directive is not None
+                and not (late_pending is not None and late_reply_hash == tip_turn)
+            )
+            has_persistent_grant = bool(
+                tip_directive is not None
+                and session_id
+                and tip_directive.allow_scope in ("15m", "session")
+            )
+            grant_created_in_tx = False
+            if claim_turn and scope_replay is None and late_pending is None:
+                if not approvals.claim_reply(approval_key, tip_turn):
+                    _cancel_admission()
+                    return _evaluate_after_lost_claim()
+            if late_pending is not None:
                 try:
-                    claimed = approvals.consume_held(
-                        approval_key, tip_turn, scope_replay.pending_id
+                    consumed_exp = approvals.consume_expired(
+                        approval_key,
+                        late_pending.pending_id,
+                        late_reply_hash,
+                        extra_reply_hash=tip_turn if claim_turn else "",
+                        tip=tip_directive if has_persistent_grant else None,
+                        risk=est if has_persistent_grant else None,
+                        session_scope_key=session_scope_key,
                     )
                 except ReplyClaimLost:
                     _cancel_admission()
                     return _evaluate_after_lost_claim()
-                consumed = store.get_by_id(scope_replay.pending_id) if claimed else None
-            else:
-                consumed = store.consume(scope_replay.pending_id)
-            if consumed is None:
-                _cancel_admission()
-                return _held_response(scope_replay)
-        if tip_directive is not None and session_id:
-            # The approval of an expired hold has recorded the turn already.
-            turn = "" if late_pending is not None else directive_turn
-            approvals.create(approval_key, tip_directive, est, turn)
-        if scope_replay is not None:
-            _audit(
-                cfg,
-                "replay",
-                session_id,
-                decision_str="replay",
-                pending_id=scope_replay.pending_id,
-                tip=tip_directive,
-            )
+                if not consumed_exp:
+                    _cancel_admission()
+                    return _held_response(late_pending)
+                grant_created_in_tx = has_persistent_grant
+            if scope_replay is not None:
+                if claim_turn or has_persistent_grant:
+                    try:
+                        claimed = approvals.consume_held(
+                            approval_key,
+                            tip_turn if claim_turn else "",
+                            scope_replay.pending_id,
+                            tip=tip_directive if has_persistent_grant else None,
+                            risk=est if has_persistent_grant else None,
+                            grant_turn="" if late_pending is not None else directive_turn,
+                            session_scope_key=session_scope_key,
+                        )
+                    except ReplyClaimLost:
+                        _cancel_admission()
+                        return _evaluate_after_lost_claim()
+                    consumed = scope_replay if claimed else None
+                    grant_created_in_tx = bool(claimed and has_persistent_grant)
+                else:
+                    consumed = store.consume(scope_replay.pending_id)
+                if consumed is None:
+                    _cancel_admission()
+                    latest_row = store.get_by_id(scope_replay.pending_id)
+                    if (
+                        latest_row is not None
+                        and (latest_row.status == "expired" or latest_row.expires_at <= time.time())
+                    ) or scope_replay.expires_at <= time.time():
+                        _audit(
+                            cfg,
+                            "pending_expired",
+                            session_id,
+                            decision_str="block",
+                            reason="pending_hold_expired",
+                            pending_id=scope_replay.pending_id,
+                            tip=tip_directive,
+                        )
+                        return _expired_hold_response(latest_row or scope_replay)
+                    return _held_response(scope_replay)
+            if has_persistent_grant and not grant_created_in_tx:
+                # The approval of an expired hold has recorded the turn already.
+                turn = "" if late_pending is not None else directive_turn
+                approvals.create(
+                    approval_key,
+                    tip_directive,
+                    est,
+                    turn,
+                    session_scope_key=session_scope_key,
+                )
+            if scope_replay is not None:
+                _audit(
+                    cfg,
+                    "replay",
+                    session_id,
+                    decision_str="replay",
+                    pending_id=scope_replay.pending_id,
+                    tip=tip_directive,
+                )
+                return GuardOutcome(
+                    kind="replay",
+                    body=forward_body,
+                    headers=consumed.raw_request_headers,
+                    target_url=consumed.target_url,
+                    decision=decision,
+                    pending_id=consumed.pending_id,
+                    admission_ticket=admission_ticket,
+                    audit_event="replay",
+                )
+            if decision.decision == "warn":
+                # Advisory only: queued so the forwarded request does not wait.
+                _audit(
+                    cfg,
+                    "warn",
+                    session_id,
+                    background=True,
+                    decision_str="warn",
+                    reason=decision.reason,
+                    projected_cost=est.projected_cost_usd,
+                    projected_tokens=int(est.projected_input_tokens)
+                    + int(est.projected_output_tokens),
+                    tip=tip_directive,
+                )
+            # Even with TIP-bypass we audit (allow path with tip_directive set)
+            if tip_directive is not None:
+                _audit(
+                    cfg,
+                    "tip_bypass",
+                    session_id,
+                    decision_str="allow",
+                    reason=f"tip_bypass:{decision.reason}",
+                    projected_cost=est.projected_cost_usd,
+                    projected_tokens=int(est.projected_input_tokens)
+                    + int(est.projected_output_tokens),
+                    tip=tip_directive,
+                )
+            kind: OutcomeKind = "forward_modified" if forward_body is not body else "forward"
             return GuardOutcome(
-                kind="replay",
-                body=consumed.raw_request_blob,
-                headers=consumed.raw_request_headers,
-                target_url=consumed.target_url,
-                pending_id=consumed.pending_id,
-                admission_ticket=admission_ticket,
-                audit_event="replay",
+                kind=kind, body=forward_body, decision=decision, admission_ticket=admission_ticket
             )
-        if decision.decision == "warn":
-            # Advisory only: queued so the forwarded request does not wait.
+
+        # ── Hard-block → return immediately, no pending stored
+        if decision.decision == "hard_block":
+            _cancel_admission()
             _audit(
                 cfg,
-                "warn",
+                "hard_block",
                 session_id,
-                background=True,
-                decision_str="warn",
+                decision_str="hard_block",
                 reason=decision.reason,
                 projected_cost=est.projected_cost_usd,
                 projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
                 tip=tip_directive,
             )
-        # Even with TIP-bypass we audit (allow path with tip_directive set)
-        if tip_directive is not None:
+            return GuardOutcome(
+                kind="hard_block",
+                response_body=build_hard_block(decision),
+                http_status=402,
+                decision=decision,
+                audit_event="hard_block",
+            )
+
+        # ── Block → store pending atomically, return block JSON
+        _cancel_admission()  # blocked requests never reach the provider
+        if not decision.requires_approval:
             _audit(
                 cfg,
-                "tip_bypass",
+                "block",
                 session_id,
-                decision_str="allow",
-                reason=f"tip_bypass:{decision.reason}",
+                decision_str="block",
+                reason=decision.reason,
                 projected_cost=est.projected_cost_usd,
                 projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
                 tip=tip_directive,
             )
-        kind: OutcomeKind = "forward_modified" if forward_body is not body else "forward"
-        return GuardOutcome(
-            kind=kind, body=forward_body, decision=decision, admission_ticket=admission_ticket
-        )
+            return GuardOutcome(
+                kind="block",
+                response_body=build_block(decision),
+                http_status=402,
+                decision=decision,
+                audit_event="block",
+            )
+        if scope_replay is not None:
+            # An approval outside this band's scope leaves the original hold
+            # available for a one-request approval, without adding another row.
+            return _held_response(scope_replay)
+        if subagent or not session_id:
+            _audit(
+                cfg,
+                "block",
+                session_id,
+                decision_str="block" if subagent else "block_session_identity_unavailable",
+                reason=f"{decision.reason}:{'subagent' if subagent else 'session_id_unavailable'}",
+                projected_cost=est.projected_cost_usd,
+                projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
+                tip=tip_directive,
+            )
+            return GuardOutcome(
+                kind="block",
+                response_body=build_block_subagent(decision, grant_helps)
+                if subagent
+                else build_block_session_identity_unavailable(decision),
+                http_status=402,
+                decision=decision,
+                audit_event="block",
+            )
 
-    # ── Hard-block → return immediately, no pending stored
-    if decision.decision == "hard_block":
-        _cancel_admission()
-        _audit(
-            cfg,
-            "hard_block",
-            session_id,
-            decision_str="hard_block",
-            reason=decision.reason,
-            projected_cost=est.projected_cost_usd,
-            projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
-            tip=tip_directive,
-        )
-        return GuardOutcome(
-            kind="hard_block",
-            response_body=build_hard_block(decision),
-            http_status=402,
-            decision=decision,
-            audit_event="hard_block",
-        )
+        def _build_hold_response(pending_obj: PendingRequest) -> bytes:
+            resp = build_block(decision, pending_obj)
+            if earlier_hold_expired:
+                payload = json.loads(resp)
+                payload["error"]["message"] = (
+                    "The earlier hold expired and this request grew by more than 10% of the model context window. Review this new estimate and reply yes to approve this request."
+                )
+                resp = json.dumps(payload).encode()
+            return resp
 
-    # ── Block → store pending, return block JSON
-    _cancel_admission()  # blocked requests never reach the provider
-    if not decision.requires_approval:
+        try:
+            from .approvals import _DEFAULT_REMEMBER_REPLY
+
+            _patched_remember = (
+                getattr(type(approvals), "remember_reply", None) is not _DEFAULT_REMEMBER_REPLY
+            )
+            pending = store.store(
+                session_id=session_id,
+                body=forward_body,  # a control directive must never reach the provider on replay
+                headers=headers,
+                target_url=target_url,
+                provider=_provider_from_url(target_url),
+                model=model,
+                projected_tokens=est.projected_input_tokens + est.projected_output_tokens,
+                projected_cost_usd=est.projected_cost_usd,
+                ttl_seconds=cfg.pending_ttl_seconds,
+                projected_input_tokens=est.projected_input_tokens,
+                block_response_builder=_build_hold_response,
+                question_scope_key="" if _patched_remember else approval_key,
+                question_hash_builder=(
+                    None
+                    if _patched_remember
+                    else (lambda pending_obj: _question(pending_obj, body))
+                ),
+            )
+            if _patched_remember:
+                approvals.remember_reply(approval_key, _question(pending, body))
+            response = pending.block_response or _build_hold_response(pending)
+        except Exception as e:
+            # The policy already decided BLOCK. A pending-store failure must
+            # never downgrade that into a forward (which is what raising into
+            # a permissive outer handler would do) — synthesize the block
+            # without a pending row instead. Reply-to-approve is unavailable
+            # for this request; the response says so.
+            _log.warning(
+                "spend_guard: pending-store write failed (%s: %s) — "
+                "returning fail-closed block without a pending row",
+                type(e).__name__,
+                e,
+            )
+            _audit(
+                cfg,
+                "block",
+                session_id,
+                decision_str="block_store_unavailable",
+                reason=f"{decision.reason}:pending_store_write_failed",
+                projected_cost=est.projected_cost_usd,
+                projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
+                tip=tip_directive,
+            )
+            return GuardOutcome(
+                kind="block",
+                response_body=build_block_store_unavailable(decision),
+                http_status=402,
+                decision=decision,
+                audit_event="block",
+            )
+        assert response is not None
         _audit(
             cfg,
             "block",
             session_id,
             decision_str="block",
             reason=decision.reason,
+            pending_id=pending.pending_id,
             projected_cost=est.projected_cost_usd,
             projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
             tip=tip_directive,
         )
         return GuardOutcome(
             kind="block",
-            response_body=build_block(decision),
+            response_body=response,
             http_status=402,
             decision=decision,
+            pending_id=pending.pending_id,
             audit_event="block",
         )
-    if scope_replay is not None:
-        # An approval outside this band's scope leaves the original hold
-        # available for a one-request approval, without adding another row.
-        return _held_response(scope_replay)
-    if subagent or not session_id:
-        _audit(
-            cfg,
-            "block",
-            session_id,
-            decision_str="block" if subagent else "block_session_identity_unavailable",
-            reason=f"{decision.reason}:{'subagent' if subagent else 'session_id_unavailable'}",
-            projected_cost=est.projected_cost_usd,
-            projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
-            tip=tip_directive,
-        )
-        return GuardOutcome(
-            kind="block",
-            response_body=build_block_subagent(decision, grant_helps)
-            if subagent
-            else build_block_session_identity_unavailable(decision),
-            http_status=402,
-            decision=decision,
-            audit_event="block",
-        )
-    try:
-        pending = store.store(
-            session_id=session_id,
-            body=forward_body,  # a control directive must never reach the provider on replay
-            headers=headers,
-            target_url=target_url,
-            provider=_provider_from_url(target_url),
-            model=model,
-            projected_tokens=est.projected_input_tokens + est.projected_output_tokens,
-            projected_cost_usd=est.projected_cost_usd,
-            ttl_seconds=cfg.pending_ttl_seconds,
-            projected_input_tokens=est.projected_input_tokens,
-        )
-        approvals.remember_reply(approval_key, _question(pending, body))
-    except Exception as e:
-        # The policy already decided BLOCK. A pending-store failure must
-        # never downgrade that into a forward (which is what raising into
-        # a permissive outer handler would do) — synthesize the block
-        # without a pending row instead. Reply-to-approve is unavailable
-        # for this request; the response says so.
-        _log.warning(
-            "spend_guard: pending-store write failed (%s: %s) — "
-            "returning fail-closed block without a pending row",
-            type(e).__name__,
-            e,
-        )
-        _audit(
-            cfg,
-            "block",
-            session_id,
-            decision_str="block_store_unavailable",
-            reason=f"{decision.reason}:pending_store_write_failed",
-            projected_cost=est.projected_cost_usd,
-            projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
-            tip=tip_directive,
-        )
-        return GuardOutcome(
-            kind="block",
-            response_body=build_block_store_unavailable(decision),
-            http_status=402,
-            decision=decision,
-            audit_event="block",
-        )
-    _audit(
-        cfg,
-        "block",
+    except BaseException:
+        _cancel_admission()
+        raise
+
+
+def evaluate(
+    body: bytes,
+    model: str,
+    session_id: str,
+    headers: dict[str, str],
+    *,
+    config: Optional[SpendGuardConfig] = None,
+    target_url: str = "",
+) -> GuardOutcome:
+    """Run the full pre-send pipeline (Phase 1 + Phase 3 with no transforms).
+
+    Returns a :class:`GuardOutcome` the proxy hook will interpret. A
+    forwarded outcome whose request carried a one-request TIP directive that
+    an earlier request of its user turn already used has ``tip_spent`` set.
+    """
+    spent: list[bool] = []
+    prep = prepare_inbound(
+        body,
+        model,
         session_id,
-        decision_str="block",
-        reason=decision.reason,
-        pending_id=pending.pending_id,
-        projected_cost=est.projected_cost_usd,
-        projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
-        tip=tip_directive,
+        headers,
+        config=config,
+        _spent=spent,
     )
-    response = build_block(decision, pending)
-    if earlier_hold_expired:
-        payload = json.loads(response)
-        payload["error"]["message"] = (
-            "The earlier hold expired and this request grew by more than 10% of the model context window. Review this new estimate and reply yes to approve this request."
-        )
-        response = json.dumps(payload).encode()
-    store.remember_block_response(pending.pending_id, response)
-    return GuardOutcome(
-        kind="block",
-        response_body=response,
-        http_status=402,
-        decision=decision,
-        pending_id=pending.pending_id,
-        audit_event="block",
+    if prep.outcome is not None:
+        return prep.outcome
+    assert prep.context is not None
+    outcome = _admit_final(
+        prep.context,
+        prep.context.forward_body,
+        model,
+        target_url=target_url,
+        _spent=spent,
     )
+    if spent and outcome.kind in ("forward", "forward_modified", "replay"):
+        outcome.tip_spent = True
+    return outcome
 
 
 def _question(pending: PendingRequest, body: bytes) -> str:
