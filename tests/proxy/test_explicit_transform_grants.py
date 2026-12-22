@@ -134,12 +134,6 @@ def _isolate_env_and_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     reset_schema_cache_for_testing()
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
 def _wait_for_receipt(proxy_srv: ProxyServer, *, timeout: float = 2.0) -> RouteExecutionReceipt:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -229,10 +223,9 @@ def _start_proxy(
     monkeypatch.setenv("TOKENPAK_GUARD_ENABLED", "1" if spend_guard_enabled else "0")
     monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "1" if spend_guard_enabled else "0")
 
-    port = _free_port()
     srv = ProxyServer(
         host="127.0.0.1",
-        port=port,
+        port=0,
         intercept_hosts={"127.0.0.1", "api.anthropic.com", "api.openai.com"},
         request_hook=request_hook,
         compilation_mode=compilation_mode,
@@ -242,19 +235,8 @@ def _start_proxy(
         "_make_client",
         lambda: httpx.Client(transport=upstream, trust_env=False),
     )
-    threading.Thread(target=srv.start, kwargs={"blocking": True}, daemon=True).start()
-
-    base_url = f"http://127.0.0.1:{port}"
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        try:
-            r = httpx.get(f"{base_url}/health", timeout=0.5, trust_env=False)
-            if r.status_code == 200:
-                return srv, base_url
-        except Exception:
-            time.sleep(0.05)
-    srv.stop()
-    pytest.fail("ProxyServer did not become healthy")
+    srv.start(blocking=False)
+    return srv, f"http://127.0.0.1:{srv.port}"
 
 
 def _route_plan_source() -> tuple[Path, str, ast.Module]:

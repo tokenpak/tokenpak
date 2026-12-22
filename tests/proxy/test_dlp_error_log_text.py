@@ -8,6 +8,7 @@ the exception class only.
 from __future__ import annotations
 
 import dataclasses
+import http.client
 import logging
 
 import httpx
@@ -23,29 +24,29 @@ _BODY = {"model": "gpt-4o", "messages": [{"role": "user", "content": "clean"}]}
 _CHANGED = {"model": "gpt-4o", "messages": [{"role": "user", "content": f"key={_SECRET}"}]}
 
 
-@pytest.mark.parametrize("may_redact", [True, False])
-@pytest.mark.parametrize("mode", ["block", "redact", "warn"])
-@pytest.mark.parametrize("stage", ["first", "after-transform"])
-def test_a_scan_error_is_logged_without_the_request_text(
-    monkeypatch, recording_proxy, caplog, stage, mode, may_redact
-):
-    if not may_redact:
-        original_plan = proxy_server.build_route_plan
-        monkeypatch.setattr(
-            proxy_server,
-            "build_route_plan",
-            lambda **kwargs: dataclasses.replace(
-                original_plan(**kwargs), allowed_transforms=frozenset({Transform.CAPSULE})
-            ),
-        )
-    changed = httpx.Request("POST", "http://127.0.0.1", json=_CHANGED).content
+def _grant_only_capsule(monkeypatch) -> None:
+    original = proxy_server.build_route_plan
+    monkeypatch.setattr(
+        proxy_server,
+        "build_route_plan",
+        lambda **kwargs: dataclasses.replace(
+            original(**kwargs), allowed_transforms=frozenset({Transform.CAPSULE})
+        ),
+    )
+
+
+def _fail_the_scan(monkeypatch, recording_proxy, stage: str, mode: str) -> list[str]:
+    """Make the scan of ``stage`` fail with the text it read. Returns the failed scans."""
+    failed: list[str] = []
     if stage == "after-transform":
+        changed = httpx.Request("POST", "http://127.0.0.1", json=_CHANGED).content
         recording_proxy.request_hook = lambda body, model, trace: (changed, 5, 5, 0)
     for name in ("scan_request_text", "_redact_request_text"):
         original = getattr(DLPScanner, name)
 
         def scan(self, text, _original=original):
             if _SECRET in text:
+                failed.append(text)
                 raise RuntimeError("cannot read " + text)
             return _original(self, text)
 
@@ -53,16 +54,77 @@ def test_a_scan_error_is_logged_without_the_request_text(
     monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
     monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
     monkeypatch.setenv("TOKENPAK_DLP_MODE", mode)
+    return failed
+
+
+def _send(recording_proxy, stage: str):
+    return recording_proxy.send(
+        "POST",
+        "https://api.openai.com/v1/chat/completions",
+        _CHANGED if stage == "first" else _BODY,
+        {"Authorization": "Bearer sk-" + "synthetic"},
+    )
+
+
+@pytest.mark.parametrize("may_redact", [True, False])
+@pytest.mark.parametrize("mode", ["block", "redact", "warn"])
+@pytest.mark.parametrize("stage", ["first", "after-transform"])
+def test_a_scan_error_is_logged_without_the_request_text(
+    monkeypatch, recording_proxy, caplog, stage, mode, may_redact
+):
+    if not may_redact:
+        _grant_only_capsule(monkeypatch)
+    failed = _fail_the_scan(monkeypatch, recording_proxy, stage, mode)
     with caplog.at_level(logging.DEBUG, logger="tokenpak.proxy.server"):
-        response = recording_proxy.send(
-            "POST",
-            "https://api.openai.com/v1/chat/completions",
-            _CHANGED if stage == "first" else _BODY,
-            {"Authorization": "Bearer sk-" + "synthetic"},
-        )
+        response = _send(recording_proxy, stage)
+    # The secret is only in the body of this stage, so its scan ran once and failed.
+    assert len(failed) == 1
+    assert caplog.text.count("scan error") == (1 if mode != "warn" or stage == "first" else 0)
+    assert ("post-transform scan error" in caplog.text) == (
+        stage == "after-transform" and mode != "warn"
+    )
     assert response.status == (200 if mode == "warn" else 403)
     assert len(recording_proxy.received) == (1 if mode == "warn" else 0)
     assert _SECRET.encode() not in response.body
     assert _SECRET not in caplog.text
     if mode != "warn":
         assert "RuntimeError" in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["headers", "body"])
+@pytest.mark.parametrize("may_redact", [True, False])
+@pytest.mark.parametrize("mode", ["block", "redact"])
+@pytest.mark.parametrize("stage", ["first", "after-transform"])
+def test_a_client_that_left_does_not_put_the_request_text_in_a_traceback(
+    monkeypatch, recording_proxy, capsys, stage, mode, may_redact, failure
+):
+    if not may_redact:
+        _grant_only_capsule(monkeypatch)
+    failed = _fail_the_scan(monkeypatch, recording_proxy, stage, mode)
+
+    class LeftClient:
+        def write(self, _data):
+            raise ConnectionResetError("client left")
+
+        flush = close = lambda self: None
+        closed = False
+
+    handler = proxy_server._ProxyHandler
+    original = handler.end_headers
+
+    def end_headers(self):
+        if failure == "body":
+            original(self)
+        self.wfile = LeftClient()
+        if failure == "headers":
+            original(self)
+
+    monkeypatch.setattr(handler, "end_headers", end_headers)
+    with pytest.raises((http.client.HTTPException, OSError)):
+        _send(recording_proxy, stage)
+    printed = capsys.readouterr()
+    assert len(failed) == 1
+    assert recording_proxy.received == []
+    assert "ConnectionResetError" in printed.err
+    assert _SECRET not in printed.err + printed.out
+    assert "cannot read" not in printed.err + printed.out
