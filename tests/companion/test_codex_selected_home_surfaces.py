@@ -431,6 +431,20 @@ def test_uninstall_refuses_live_selected_home_before_any_mutation(monkeypatch, t
         lease.release()
 
 
+def test_uninstall_refuses_a_session_in_an_unknown_state(monkeypatch, tmp_path: Path, capsys):
+    """A start goes on beside it. The removal of files does not."""
+    home = tmp_path / "shared-codex"
+    paths = select_paths("shared", selected_home=home, source_home=home)
+    lease = session_home.SessionLease.acquire(paths, session_id="maybe-running")
+    try:
+        unknown = (session_home._PROCESS_UNKNOWN, None)
+        monkeypatch.setattr(session_home, "_process_identity_evidence", lambda *_a, **_k: unknown)
+        assert uninstall._run_selected(paths=paths) == 1
+        assert "selected home is active or unsafe" in capsys.readouterr().err
+    finally:
+        lease.release()
+
+
 def test_uninstall_reprobes_after_lease_before_mutation(monkeypatch, tmp_path: Path):
     paths = select_paths(
         "workspace",
