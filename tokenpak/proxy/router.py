@@ -14,10 +14,7 @@ from typing import Collection, Dict, Mapping, Optional
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
 from tokenpak.core import shared_json
-from tokenpak.core.provider_contracts import (
-    builtin_intercept_hosts,
-    builtin_provider_urls,
-)
+from tokenpak.core.provider_contracts import builtin_intercept_hosts
 from tokenpak.models import estimate_cost
 from tokenpak.proxy.url_credentials import (
     credential_vendor_hint,
@@ -26,8 +23,17 @@ from tokenpak.proxy.url_credentials import (
     is_placeholder_credential,
 )
 
-# Provider base URLs (derived from tokenpak.core.provider_contracts)
-PROVIDER_URLS = builtin_provider_urls()
+# Provider base URLs (kept as a top-level dict literal for static AST
+# inspection without importing proxy modules; parity with
+# tokenpak.core.provider_contracts.builtin_provider_urls() is test-enforced).
+PROVIDER_URLS = {
+    "anthropic": "https://api.anthropic.com",
+    "openai": "https://api.openai.com",
+    # openai-codex: ChatGPT subscription OAuth.  Clients address the standard
+    # /v1/responses surface; TokenPak rewrites it to the ChatGPT backend path.
+    "openai-codex": "https://chatgpt.com/backend-api",
+    "google": "https://generativelanguage.googleapis.com",
+}
 
 #: Starts of paths that only Google's Gemini API has. The last one is for files.
 GOOGLE_PATHS = ("/v1beta/", "/v1alpha/", "/upload/v1")
