@@ -696,6 +696,342 @@ def _codex_draws_footer(args: list[str], surface: str) -> bool:
     return not problem
 
 
+def _strip_hook_overrides(argv: tuple[str, ...]) -> list[str]:
+    """Remove ``-c features.codex_hooks=...`` and ``-c hooks.*=...`` pairs from *argv*."""
+    out: list[str] = []
+    idx = 0
+    while idx < len(argv):
+        if argv[idx] == "-c" and idx + 1 < len(argv):
+            val = argv[idx + 1]
+            if val.startswith(("features.codex_hooks=", "hooks.")):
+                idx += 2
+                continue
+        out.append(argv[idx])
+        idx += 1
+    return out
+
+
+def _safe_launch_id(candidate: str | None, fallback: str) -> str:
+    raw = (candidate or "").strip()
+    if raw and all(ch.isalnum() or ch in "._-" for ch in raw) and raw[0].isalnum():
+        return raw[:128]
+    return fallback
+
+
+def _launch_shared_per_launch(
+    args: list[str],
+    paths: "SessionPaths",
+    *,
+    install_only: bool,
+    receipt_only: bool,
+    receipt_out: str | None,
+    run_id: str | None,
+    native: bool,
+    show_display: bool,
+    surface: str,
+) -> int:
+    """Run D2b per-launch Codex against the user's own CODEX_HOME with zero writes there."""
+    from tokenpak.core.harness import LaunchPlanRefusedError, LaunchRequest, validate_launch_plan
+    from tokenpak.harnesses.codex import CodexHarnessAdapter, find_stale_windows_bash_hooks
+    from tokenpak.status.binding import ENV as session_dir_env
+    from tokenpak.status.binding import create_launch_dir
+
+    from ..statusline import launch as display
+
+    if receipt_only:
+        assert receipt_out is not None and run_id is not None
+        receipt_setup = _receipt_only_setup_metadata()
+        receipt_setup.update({"session_mode": paths.mode, "codex_home": str(paths.home)})
+        env = paths.environment(_vanilla_receipt_env())
+        env["TOKENPAK_CODEX_RECEIPT_OUT"] = receipt_out
+        env["TOKENPAK_CODEX_RUN_ID"] = run_id
+        routed_args, proxy_routed = _with_tokenpak_proxy_route(args, session_id=run_id)
+        receipt_setup["traffic_routing"] = (
+            "tokenpak_local_proxy" if proxy_routed else "client_default"
+        )
+        codex_args = ["codex", *routed_args]
+        started_at = utc_now()
+        start_monotonic = time.monotonic()
+        try:
+            exit_code, usage = _run_codex_process(codex_args, env)
+            status = (
+                "completed" if exit_code == 0 else "interrupted" if exit_code == 130 else "failed"
+            )
+        except (OSError, RuntimeError) as exc:
+            exit_code = 1
+            usage = empty_usage()
+            status = "launch_failed"
+            print(f"tokenpak: failed to launch codex: {exc}", file=sys.stderr)
+        try:
+            _write_accounting_receipt(
+                receipt_out=receipt_out,
+                run_id=run_id,
+                codex_args=routed_args,
+                setup=receipt_setup,
+                started_at=started_at,
+                start_monotonic=start_monotonic,
+                exit_code=exit_code,
+                status=status,
+                usage=usage,
+            )
+        except OSError as exc:
+            print(f"tokenpak: failed to write accounting receipt: {exc}", file=sys.stderr)
+            return 1
+        return exit_code
+
+    config = CompanionConfig.from_env()
+    config.profile_overrides()
+    config.journal_dir.mkdir(parents=True, exist_ok=True)
+
+    from .rates_snapshot import refresh as refresh_rates
+
+    rates_path = refresh_rates()
+    print(f"tokenpak: rates snapshot refreshed ({rates_path})", file=sys.stderr)
+
+    from .mcp_config import get_env_vars
+
+    env_vars = get_env_vars(config)
+
+    stale_hooks = find_stale_windows_bash_hooks(paths.hooks)
+    if stale_hooks:
+        print(
+            f"tokenpak: {len(stale_hooks)} stale Windows bash hook(s) found in {paths.hooks}; "
+            "leaving CODEX_HOME untouched. Run `tokenpak doctor --fix` to repair them.",
+            file=sys.stderr,
+        )
+
+    setup: dict[str, object] = {
+        "setup_completed": True,
+        "launch_mode": "per_launch",
+        "profile": config.profile,
+        "budget_daily_usd": config.budget_daily_usd,
+        "session_mode": paths.mode,
+        "codex_home": str(paths.home),
+        "config_path": str(paths.config),
+        "mcp_config_path": str(paths.mcp_config),
+        "hooks_path": str(paths.hooks),
+        "agents_md_path": str(paths.agents),
+        "skills_root": str(paths.skills_root),
+        "pid_sentinel_path": str(paths.pid_sentinel),
+        "rates_snapshot_refreshed": True,
+        "mcp_registered": True,
+        "hooks_enabled": bool(config.hooks_enabled),
+        "hooks_installed": False,
+        "agents_md_installed": False,
+        "skills_installed_count": 0,
+        "skills_configured_count": 0,
+    }
+    budget_phrase = (
+        f"budget ${config.budget_daily_usd:.2f}/day"
+        if config.budget_daily_usd > 0
+        else "no budget cap"
+    )
+    print(
+        f"tokenpak: companion ready for codex per-launch ({config.profile}, {budget_phrase})",
+        file=sys.stderr,
+    )
+
+    if install_only:
+        if receipt_out and run_id:
+            try:
+                _write_accounting_receipt(
+                    receipt_out=receipt_out,
+                    run_id=run_id,
+                    codex_args=[],
+                    setup=setup,
+                    started_at=utc_now(),
+                    start_monotonic=time.monotonic(),
+                    exit_code=0,
+                    status="setup_only",
+                    missing_evidence=["codex_process_not_launched_install_only"],
+                )
+            except OSError as exc:
+                print(
+                    f"tokenpak: failed to write accounting receipt: {exc}",
+                    file=sys.stderr,
+                )
+                return 1
+        print(
+            "tokenpak: Codex uses per-launch opt-in — CODEX_HOME was not modified. "
+            "Run `tokenpak codex` to launch or `tokenpak integrate codex --default on` "
+            "to opt in globally.",
+            file=sys.stderr,
+        )
+        return 0
+
+    env = paths.environment(os.environ.copy())
+    env.update(env_vars)
+    env["TOKENPAK_COMPANION_PYTHON"] = sys.executable
+    session_dir = create_launch_dir(config.run_dir)
+    env[session_dir_env] = str(session_dir)
+    env["TOKENPAK_SESSION_DIR"] = str(session_dir)
+    if receipt_out and run_id:
+        env["TOKENPAK_CODEX_RECEIPT_OUT"] = receipt_out
+        env["TOKENPAK_CODEX_RUN_ID"] = run_id
+
+    mode, state_warning = _launcher_mode_state()
+    if state_warning:
+        print(
+            f"tokenpak WARNING: invalid launcher permission state: {state_warning}; using inherit.",
+            file=sys.stderr,
+        )
+    forwarded, mode_flags, skip_reason, effective_mode = _apply_launcher_mode(args, mode, env)
+
+    user_has_route = _has_model_route_override(forwarded)
+    proxy_routed = False
+    proxy_url_for_plan = ""
+    if not user_has_route:
+        if _local_proxy_is_healthy():
+            proxy_routed = True
+            proxy_url_for_plan = _endpoint.proxy_base_url(env)
+        else:
+            _audit_guard_bypassed_proxy_unhealthy(run_id or session_dir.name)
+
+    setup["traffic_routing"] = "tokenpak_local_proxy" if proxy_routed else "client_default"
+    env["TOKENPAK_FORECAST_PROXY"] = _tokenpak_openai_base_url()
+    env["TOKENPAK_FORECAST_ROUTING"] = "proxy" if proxy_routed else "unknown"
+
+    tpk_home = _paths.write_home()
+    launch_id = _safe_launch_id(run_id, session_dir.name)
+    is_headless = not display.interactive(forwarded, "codex")
+    require_guard = env.get("TOKENPAK_CODEX_REQUIRE_GUARD", "").strip().lower() in _TRUTHY
+    adapter = CodexHarnessAdapter(env=env, tokenpak_home=tpk_home)
+    plan_req = LaunchRequest(
+        proxy_url=proxy_url_for_plan,
+        launch_id=launch_id,
+        cwd=Path.cwd(),
+        user_argv=tuple(forwarded),
+        user_env=env,
+        headless=is_headless,
+        require_guard=require_guard,
+        tokenpak_home=tpk_home,
+    )
+    plan = adapter.launch_plan(plan_req)
+    try:
+        validate_launch_plan(plan, request=plan_req, tokenpak_home=tpk_home)
+    except LaunchPlanRefusedError as exc:
+        print(f"tokenpak: {exc}", file=sys.stderr)
+        return 2
+
+    plan_argv = (
+        list(plan.argv_additions)
+        if config.hooks_enabled
+        else _strip_hook_overrides(plan.argv_additions)
+    )
+    # Rebind the adapter's session-dir env override to this launch's TokenPak-home session_dir.
+    env.update(plan.env_additions)
+    if not config.hooks_enabled:
+        env.pop("TOKENPAK_CODEX_RULES_VIA_HOOK", None)
+    env[session_dir_env] = str(session_dir)
+    env["TOKENPAK_SESSION_DIR"] = str(session_dir)
+
+    if native:
+        env[_native_footer.SWITCH] = "1"
+        forwarded = [*_native_footer.options(), *forwarded]
+        connection = _native_footer.CONNECTION
+        if not env.get(connection, "").strip() and not _has_model_route_override(args):
+            if way := _native_footer.sign_in(binary="codex", home=paths.home, environ=env):
+                env[connection] = way
+
+    # Deduplicate MCP env overrides so session_dir points to our live launch dir and user -c wins.
+    filtered_plan_argv: list[str] = []
+    idx = 0
+    while idx < len(plan_argv):
+        if plan_argv[idx] == "-c" and idx + 1 < len(plan_argv):
+            val = plan_argv[idx + 1]
+            if val.startswith(
+                (
+                    f"mcp_servers.tokenpak-companion.env.{session_dir_env}=",
+                    "mcp_servers.tokenpak-companion.env.TOKENPAK_SESSION_DIR=",
+                    "mcp_servers.tokenpak-companion.env.TOKENPAK_PROXY_URL=",
+                    "mcp_servers.tokenpak-companion.env.TOKENPAK_HOME=",
+                )
+            ):
+                idx += 2
+                continue
+        filtered_plan_argv.append(plan_argv[idx])
+        idx += 1
+
+    mcp_opts = _mcp_env.options(
+        args,
+        env,
+        session_dir=session_dir,
+        journal_dir=env.get(_paths.COMPANION_DIR_ENV, "").strip(),
+        profile=config.profile,
+        budget=config.budget_daily_usd,
+    )
+    forwarded = [*filtered_plan_argv, *mcp_opts, *forwarded]
+
+    if proxy_routed:
+        print(
+            "tokenpak: Codex traffic routed through the healthy local TokenPak proxy",
+            file=sys.stderr,
+        )
+    else:
+        _log.warning(
+            "tokenpak: local proxy unavailable or explicitly overridden; "
+            "Codex is using its configured upstream with no guard coverage for this session"
+        )
+    banner = _launcher_mode_banner(effective_mode, mode_flags, skip_reason)
+    if banner:
+        print(banner, file=sys.stderr)
+    if (
+        display.interactive(forwarded, "codex")
+        and config.enabled
+        and _titles.title_enabled(env)
+        and not _has_terminal_title_override(forwarded)
+    ):
+        forwarded = ["-c", "tui.terminal_title=[]", *forwarded]
+        env["TOKENPAK_CODEX_TITLE_MANAGED"] = "1"
+        _titles.write_osc_title(_titles.DEFAULT_CODEX_TITLE)
+
+    codex_args = ["codex", *forwarded]
+    started_at = utc_now()
+    start_monotonic = time.monotonic()
+    writer = None
+    panel = None
+    try:
+        if (native or show_display) and config.enabled:
+            try:
+                writer = display.start_writer(env)
+                panel = None if native else display.start_panel(env)
+            except OSError:
+                pass
+            if panel is None and not native:
+                print(
+                    "tokenpak: forecast panel unavailable; use tokenpak status --line --session ID",
+                    file=sys.stderr,
+                )
+        exit_code, usage = _run_codex_process(codex_args, env)
+        status = "completed" if exit_code == 0 else "interrupted" if exit_code == 130 else "failed"
+    except (OSError, RuntimeError) as exc:
+        exit_code = 1
+        usage = empty_usage()
+        status = "launch_failed"
+        print(f"tokenpak: failed to launch codex: {exc}", file=sys.stderr)
+    finally:
+        display.stop_panel(panel, env)
+        display.stop_writer(writer)
+
+    if receipt_out and run_id:
+        try:
+            _write_accounting_receipt(
+                receipt_out=receipt_out,
+                run_id=run_id,
+                codex_args=forwarded,
+                setup=setup,
+                started_at=started_at,
+                start_monotonic=start_monotonic,
+                exit_code=exit_code,
+                status=status,
+                usage=usage,
+            )
+        except OSError as exc:
+            print(f"tokenpak: failed to write accounting receipt: {exc}", file=sys.stderr)
+            return 1
+    return exit_code
+
+
 def main(
     args: list[str] | None = None,
     *,
@@ -783,6 +1119,19 @@ def main(
         phase="pre-launch",
         preserve_home=paths.home,
     )
+
+    if paths.mode == session_home.MODE_SHARED:
+        return _launch_shared_per_launch(
+            args,
+            paths,
+            install_only=install_only,
+            receipt_only=receipt_only,
+            receipt_out=receipt_out,
+            run_id=run_id,
+            native=native,
+            show_display=show_display,
+            surface=surface,
+        )
 
     try:
         try:
@@ -995,20 +1344,10 @@ def main(
             file=sys.stderr,
         )
 
-        from .skills_installer import _configure_skills, install_skills
-
-        installed = install_skills(target_dir=paths.skills_root)
-        configured = []
-        if paths.mode != session_home.MODE_SHARED:
-            lease.assert_home_binding()
-            configured = _configure_skills(paths.config, skills_root=paths.skills_root)
-            lease.assert_home_binding()
-        if installed:
-            print(
-                f"tokenpak: {len(installed)} skills installed and "
-                f"{len(configured)} configured ({paths.skills_root})",
-                file=sys.stderr,
-            )
+        # Per-launch opt-in never writes into client-home ~/.agents/skills or removes
+        # legacy ~/.codex/skills on launch.
+        installed: list[Path] = []
+        configured: list[Path] = []
 
         setup: dict[str, object] = {
             "setup_completed": True,
