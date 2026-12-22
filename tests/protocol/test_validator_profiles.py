@@ -133,7 +133,43 @@ CASES: dict[str, tuple[dict[str, Any], str, tuple[str, str, str]]] = {
         "metadata.tags",
         ("E", "W", "W"),
     ),
-    "relative-schema-url": (_header(schema="v1.0.json"), "header.schema", ("E", "ok", "ok")),
+    "relative-schema-url": (_header(schema="v1.0.json"), "header.schema", ("E", "W", "W")),
+    "relative-block-url": (
+        _pack(blocks=[{**KNOWN, "provenance": {"url": "page.html"}}]),
+        "blocks[0].provenance.url",
+        ("E", "W", "W"),
+    ),
+    "leap-second": (_header(created="2016-12-31T23:59:60Z"), "header.created", ("E", "E", "E")),
+    "lower-case-z": (
+        _pack(metadata={"task": "t", "source": "s", "expires": "2099-01-01t00:00:00.5z"}),
+        "",
+        ("ok", "ok", "ok"),
+    ),
+    "lower-case-z-in-the-past": (
+        _pack(metadata={"task": "t", "source": "s", "expires": "2020-01-01T00:00:00z"}),
+        "metadata.expires",
+        ("W", "W", "W"),
+    ),
+    "whole-number-floats": (
+        _pack(
+            blocks=[{**KNOWN, "tokens": 2.0}],
+            state={"step_index": 1.0, "total_steps": 2.0},
+            constraints={"guardrails": {"timeout_seconds": 2.0}},
+            policies={"compaction": {"max_tokens": 2.0}},
+        ),
+        "",
+        ("ok", "ok", "ok"),
+    ),
+    "fractional-tokens": (
+        _pack(blocks=[{**KNOWN, "tokens": 2.5}]),
+        "blocks[0].tokens",
+        ("E", "E", "E"),
+    ),
+    "budget-with-whole-number-floats": (
+        _pack(policies={"budget": {"total": 1.0, "per_block_max": 2.0}}),
+        "policies.budget.per_block_max",
+        ("W", "W", "W"),
+    ),
 }
 
 
@@ -190,7 +226,7 @@ def test_reading_does_not_change_the_pack() -> None:
 
 
 @pytest.mark.parametrize("number", ["NaN", "-Infinity", "1e999"])
-def test_strict_refuses_a_non_finite_number_in_free_form_data(number: str, tmp_path: Path) -> None:
+def test_non_finite_number_in_free_form_data(number: str, tmp_path: Path) -> None:
     tool = '{"name": "t", "description": "d", "parameters": {"a": [{"b": %s}]}}' % number
     path = tmp_path / "pack.json"
     path.write_text(
@@ -199,17 +235,38 @@ def test_strict_refuses_a_non_finite_number_in_free_form_data(number: str, tmp_p
     )
     errors = TokenPakValidator(profile="strict").validate_file(path).errors
     assert [e.field for e in errors] == ["capabilities.tools[0].parameters.a[0].b"]
-    assert TokenPakValidator().validate_file(path).valid
+    for profile in ("receiver", "compat"):
+        issues = TokenPakValidator(profile=profile).validate_file(path).issues
+        assert [(i.level, i.field) for i in issues] == [("warning", errors[0].field)]
+    assert TokenPakValidator().validate_file(path).issues == []
 
 
-def test_strict_refuses_a_repeated_key(tmp_path: Path) -> None:
+def test_repeated_key(tmp_path: Path) -> None:
     path = tmp_path / "pack.json"
     path.write_text(
-        json.dumps(VALID_PACK_MINIMAL)[:-1] + ', "state": {}, "state": {}}', encoding="utf-8"
+        json.dumps(VALID_PACK_MINIMAL)[:-1]
+        + ', "state": {"resumable": true, "resumable": false}, "state": {}, "state": {"status": 5}}',
+        encoding="utf-8",
     )
     errors = TokenPakValidator(profile="strict").validate_file(path).errors
-    assert [(e.field, "repeated key 'state'" in e.message) for e in errors] == [("file", True)]
-    assert TokenPakValidator().validate_file(path).valid
+    assert [(e.field, "repeated key 'resumable'" in e.message) for e in errors] == [("file", True)]
+    for profile in ("receiver", "compat"):
+        issues = TokenPakValidator(profile=profile).validate_file(path).issues
+        assert [(i.level, i.field) for i in issues] == [
+            ("warning", "file"),
+            ("warning", "file"),
+            ("error", "state.status"),  # the last value is the one that is checked
+        ]
+        assert "'resumable'" in issues[0].message and "'state'" in issues[1].message
+    assert [i.field for i in TokenPakValidator().validate_file(path).issues] == ["state.status"]
+
+
+def test_default_mode_keeps_its_own_number_and_time_rules() -> None:
+    pack = _pack(
+        blocks=[{**KNOWN, "tokens": 2.0}],
+        metadata={"task": "t", "source": "s", "expires": "2099-01-01T00:00:00z"},
+    )
+    assert _issues(None, pack, "error") == ["metadata.expires", "blocks[0].tokens"]
 
 
 def test_strict_handles_deep_and_cyclic_free_form_data() -> None:
@@ -325,7 +382,7 @@ def test_schema_uses_only_what_the_reader_supports() -> None:
     ],
 )
 def test_date_time(value: str, valid: bool) -> None:
-    assert _block_schema.is_date_time(value) is valid
+    assert (_block_schema.parse_date_time(value) is not None) is valid
 
 
 # ── API and CLI ──────────────────────────────────────────────────────────────

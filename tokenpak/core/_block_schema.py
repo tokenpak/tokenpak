@@ -67,16 +67,16 @@ def join(path: str, key: object) -> str:
     return f"{path}.{key}" if path else f"{key}"
 
 
-def is_date_time(value: str) -> bool:
+def parse_date_time(value: str) -> datetime | None:
+    """The time in an RFC 3339 timestamp to the second, or None. A leap second gives None."""
     match = _DATE_TIME.fullmatch(value)
     if match is None:
-        return False
+        return None
     date, time, offset = match.groups()
     try:
-        datetime.fromisoformat(f"{date}T{time}{'+00:00' if offset in 'Zz' else offset}")
+        return datetime.fromisoformat(f"{date}T{time}{'+00:00' if offset in 'Zz' else offset}")
     except ValueError:
-        return False
-    return True
+        return None
 
 
 def _has_type(value: object, name: str) -> bool:
@@ -128,7 +128,7 @@ def findings(
             pattern = str(schema["pattern"])
             if not re.search(re.sub(r"\$$", r"\\Z", pattern), value, re.ASCII):
                 yield found("pattern", f"Must match {pattern}")
-        if schema.get("format") == "date-time" and not is_date_time(value):
+        if schema.get("format") == "date-time" and parse_date_time(value) is None:
             yield found("format", "Must be an RFC 3339 timestamp with a UTC offset.")
         if schema.get("format") == "uri" and not _URI.fullmatch(value):
             yield found("format-uri", "Must be an absolute URI.")

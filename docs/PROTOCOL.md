@@ -455,6 +455,9 @@ The schema is the contract for a writer. A receiver accepts more, so that it can
 | Undeclared key inside a section or a block | Error | Ignored with a warning | Ignored with a warning |
 | Unknown block type | Error | Block skipped with a warning | Block skipped with a warning |
 | Unknown transform type, or a repeated tag | Error | Warning | Warning |
+| Repeated key in one object | Error | Warning; the last value is used | Warning; the last value is used |
+| Value that is not an absolute URI in `header.schema` or a block's `provenance.url` | Error | Warning | Warning |
+| `NaN` or an infinite number under an undeclared key or in data that accepts any key | Error | Warning | Warning |
 | Missing required field, or another wrong value in a declared field | Error | Error | Error |
 | `metadata.expires` in the past | Warning | Warning | Warning |
 
@@ -521,7 +524,12 @@ tokenpak validate my_pack.json --profile receiver
 
 The command checks JSON block documents: `header`, `metadata`, `blocks` and the optional sections above. Pak files (`tokenpak pak`), signed handoffs, capability lists (`tokenpak protocol validate`) and configuration files (`tokenpak config-check`) are other formats.
 
-Without `--profile`, the command runs the basic checks of earlier releases. They ignore undeclared keys without a message, report an unknown block type as an error, and do not check every declared field. A profile adds the full v1.0 schema and the rules of one [role](#roles). In a profile, every timestamp must have a UTC offset, `true` and `false` are not numbers, and a number must be finite. `strict` also rejects a repeated key.
+Without `--profile`, the command runs the basic checks of earlier releases. They ignore undeclared keys without a message, report an unknown block type as an error, and do not check every declared field. A profile adds the full v1.0 schema and the rules of one [role](#roles). In a profile:
+
+- Every timestamp must be an RFC 3339 timestamp with a UTC offset. A leap second (`23:59:60`) is not accepted.
+- `true` and `false` are not numbers, and `2.0` is an integer.
+- A number in a declared field must be finite.
+- The program reads the schema file of the installed package, so TokenPak must be installed as files. A profile does not work when Python imports TokenPak from a zip file or directly from a wheel.
 
 | Exit code | Meaning |
 |---|---|
