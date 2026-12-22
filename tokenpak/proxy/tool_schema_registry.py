@@ -24,6 +24,7 @@ The registry is a module-level singleton, initialized on first call.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -226,19 +227,26 @@ def get_registry() -> ToolSchemaRegistry:
 # ---------------------------------------------------------------------------
 # FROZEN_TOOL_SCHEMAS — module-level accessor for acceptance criteria
 # ---------------------------------------------------------------------------
-# Returns the frozen schemas from the singleton registry.
-# The actual frozen data lives inside get_registry()._frozen_tools and is
-# updated only when tool schemas genuinely change.
+# Returns a copy of the frozen schemas from the singleton registry.
+# The actual frozen data lives inside get_registry()._frozen_tools, goes into the
+# body of each request, and is updated only when tool schemas genuinely change.
 
 
 def _get_frozen_tool_schemas() -> list[dict[str, Any]]:
-    """Return currently frozen tool schemas (or empty list if not yet initialized)."""
+    """Return an independent copy of the current frozen tool schemas.
+
+    The list is empty before the first request with tools. An edit of the copy
+    does not reach the registry or a request, and the copy does not follow later
+    changes: call again for the current schemas.
+    """
     reg = get_registry()
     with reg._lock:
-        return reg._frozen_tools or []
+        tools = reg._frozen_tools
+    # Safe without the lock: _freeze() stores a new list and never edits the old one.
+    return copy.deepcopy(tools) if tools else []
 
 
-# Module-level constant alias: call FROZEN_TOOL_SCHEMAS() to get the current frozen list.
+# Module-level constant alias: call FROZEN_TOOL_SCHEMAS() to get a copy of the frozen list.
 # Use get_registry().normalize_request(body) in the request pipeline (preferred).
 FROZEN_TOOL_SCHEMAS = _get_frozen_tool_schemas
 
