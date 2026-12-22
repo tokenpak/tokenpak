@@ -2551,6 +2551,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _write_dlp_scan_refusal(self, payload: bytes) -> None:
+        self.send_response(403)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def _write_guard_outcome(self, outcome, body: bytes, target_url: str) -> None:
         """Write a non-forward TokenPakGuard response cleanly without falling through."""
         _sg_resp = outcome.response_body or b"{}"
@@ -3255,6 +3262,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         ):
             _dlp_configured_mode = os.environ.get("TOKENPAK_DLP_MODE", "warn").strip().lower()
             _dlp = None
+            _dlp_scan_refusal = None
             try:
                 import logging as _dlp_log
 
@@ -3368,7 +3376,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _active_dlp_mode,
                         type(_dlp_exc).__name__,
                     )
-                    _dlp_err = json.dumps(
+                    _dlp_scan_refusal = json.dumps(
                         {
                             "error": {
                                 "type": "dlp_scan_error",
@@ -3381,16 +3389,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             }
                         }
                     ).encode()
-                    self.send_response(403)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(_dlp_err)))
-                    self.end_headers()
-                    self.wfile.write(_dlp_err)
-                    return
-                _dlp_log.getLogger(__name__).debug(
-                    "tokenpak.dlp: scan error (passthrough): %s",
-                    type(_dlp_exc).__name__,
-                )
+                else:
+                    _dlp_log.getLogger(__name__).debug(
+                        "tokenpak.dlp: scan error (passthrough): %s",
+                        type(_dlp_exc).__name__,
+                    )
+            # Not in the handler above: if the client has left, the traceback of
+            # the failed write would show the scanner error and the text in it.
+            if _dlp_scan_refusal is not None:
+                self._write_dlp_scan_refusal(_dlp_scan_refusal)
+                return
 
         # A replayed request, one without its TIP directive or a redacted one is another body.
         self._declare_length(body, _sg_client_body)
@@ -3795,6 +3803,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             ):
                 _post_dlp_mode = os.environ.get("TOKENPAK_DLP_MODE", "warn").strip().lower()
                 _post_dlp = None
+                _post_scan_refusal = None
                 try:
                     import logging as _post_dlp_log
 
@@ -3898,7 +3907,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             _active_post_mode,
                             type(_post_dlp_exc).__name__,
                         )
-                        _dlp_err = json.dumps(
+                        _post_scan_refusal = json.dumps(
                             {
                                 "error": {
                                     "type": "dlp_scan_error",
@@ -3910,12 +3919,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 }
                             }
                         ).encode()
-                        self.send_response(403)
-                        self.send_header("Content-Type", "application/json")
-                        self.send_header("Content-Length", str(len(_dlp_err)))
-                        self.end_headers()
-                        self.wfile.write(_dlp_err)
-                        return
+                # Outside the handler, like the refusal of the first scan.
+                if _post_scan_refusal is not None:
+                    self._write_dlp_scan_refusal(_post_scan_refusal)
+                    return
 
             # ── TokenPakGuard Phase 3: single authoritative post-transform admission ──
             if _sg_ctx is not None or _sg_custom_evaluate is not None:
