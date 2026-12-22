@@ -31,8 +31,10 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import os
 import re
+import stat
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -43,22 +45,26 @@ from typing import Any, Protocol, runtime_checkable
 
 from tokenpak.core.atomic_config_io import (
     SymlinkPolicy,
+    SymlinkRefusedError,
+    _serialize_json_object,
     atomic_write_bytes,
     atomic_write_text,
     create_owner_backup,
     external_state_dir_for,
     locked,
+    parse_json_object_bytes,
     read_json_object,
-    remove_or_empty,
     write_json_object,
 )
-from tokenpak.core.config_ownership import OwnershipRecord, OwnershipStatus
+from tokenpak.core.config_ownership import (
+    OwnershipRecord,
+    _is_valid_digest,
+    value_digest,
+)
 from tokenpak.core.managed_sections import (
     DEFAULT_MARKER_NAME,
-    is_blank,
     managed_section_state,
     merge_managed_section,
-    remove_managed_sections,
 )
 
 HARNESS_API_VERSION: int = 1
@@ -238,15 +244,341 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def detect_shared_clients(target: Path) -> tuple[str, ...]:
-    """Identify cross-client shared paths that require separate explicit consent."""
-    parts = [part.lower() for part in target.expanduser().parts]
+def _detect_shared_clients_for_path(path: Path) -> tuple[str, ...]:
+    parts = [part.lower() for part in path.parts]
     for index in range(len(parts) - 1):
         if parts[index] == ".agents" and parts[index + 1] == "skills":
             return ("codex", "claude-code", "antigravity")
         if parts[index] == ".gemini" and parts[index + 1] == "gemini.md":
             return ("gemini", "antigravity")
     return ()
+
+
+def detect_shared_clients(target: Path) -> tuple[str, ...]:
+    """Identify cross-client shared paths (including symlink targets) requiring explicit consent."""
+    expanded = target.expanduser()
+    candidates = [expanded]
+    try:
+        resolved = expanded.resolve(strict=False)
+        if resolved != expanded:
+            candidates.append(resolved)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    merged: list[str] = []
+    for candidate in candidates:
+        for client in _detect_shared_clients_for_path(candidate):
+            if client not in merged:
+                merged.append(client)
+    return tuple(merged)
+
+
+#: Lowercased JSON path segments that always denote client permission-tier settings.
+_PERMISSION_TIER_JSON_KEYS: frozenset[str] = frozenset(
+    {
+        "permissions",
+        "approval_policy",
+        "sandbox_mode",
+        "defaultmode",
+        "bypasspermissions",
+        "autoapprove",
+        "autoaccept",
+        "approvalmode",
+        "trust_level",
+        "skipdangerousmodepermissionprompt",
+    }
+)
+
+_UNICODE_ESCAPE_RE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))")
+
+
+def _decode_unicode_escapes(text: str) -> str:
+    if "\\u" not in text and "\\U" not in text:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        hex_val = match.group(1) or match.group(2)
+        cp = int(hex_val, 16)
+        if 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF):
+            return chr(cp)
+        return match.group(0)
+
+    return _UNICODE_ESCAPE_RE.sub(_repl, text)
+
+
+def _value_contains_permission_key(value: Any) -> bool:
+    stack: list[Any] = [value]
+    visited: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            obj_id = id(cur)
+            if obj_id in visited:
+                continue
+            visited.add(obj_id)
+            for k, v in cur.items():
+                if isinstance(k, str) and k.strip().lower() in _PERMISSION_TIER_JSON_KEYS:
+                    return True
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            obj_id = id(cur)
+            if obj_id in visited:
+                continue
+            visited.add(obj_id)
+            stack.extend(cur)
+    return False
+
+
+def _extract_dotted_key_segments(lhs: str) -> list[str] | None:
+    """Parse a TOML/YAML/JSON dotted key path in strict O(n) time."""
+    s = lhs.strip()
+    if not s:
+        return None
+    segments: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        while i < n and s[i] in " \t":
+            i += 1
+        if i >= n:
+            return None
+        ch = s[i]
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            buf: list[str] = []
+            closed = False
+            while i < n:
+                c = s[i]
+                if c == "\\" and quote == '"' and i + 1 < n:
+                    buf.append(s[i + 1])
+                    i += 2
+                    continue
+                if c == quote:
+                    i += 1
+                    closed = True
+                    break
+                buf.append(c)
+                i += 1
+            if not closed:
+                return None
+            segments.append("".join(buf).strip().lower())
+        else:
+            start = i
+            while i < n and (s[i].isalnum() or s[i] in "_-"):
+                i += 1
+            if i == start:
+                return None
+            segments.append(s[start:i].lower())
+        while i < n and s[i] in " \t":
+            i += 1
+        if i < n:
+            if s[i] != ".":
+                return None
+            i += 1
+            if i >= n:
+                return None
+    return segments or None
+
+
+def _strip_yaml_key_prefixes(text: str) -> str:
+    """Strip leading YAML sequence bullets, ``?``, anchors, and tags in O(n) time."""
+    n = len(text)
+    pos = 0
+    while pos < n and text[pos] in " \t\ufeff":
+        pos += 1
+    while pos < n:
+        start = pos
+        if pos + 1 < n and text[pos] in ("-", "?") and text[pos + 1] in " \t":
+            pos += 2
+            while pos < n and text[pos] in " \t":
+                pos += 1
+            continue
+        if text[pos] == "&" or (pos + 1 < n and text[pos] == "!" and text[pos + 1] == "!"):
+            idx = pos + 1
+            while idx < n and text[idx] not in " \t":
+                idx += 1
+            if idx < n and text[idx] in " \t":
+                pos = idx
+                while pos < n and text[pos] in " \t":
+                    pos += 1
+                continue
+        if pos == start:
+            break
+    return text[pos:]
+
+
+def _strip_unquoted_hash_comment(text: str) -> str:
+    """Strip a trailing unquoted ``# ...`` comment in one O(n) pass."""
+    in_quote: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if in_quote is not None:
+            if c == "\\" and in_quote == '"' and i + 1 < n:
+                i += 2
+                continue
+            if c == in_quote:
+                in_quote = None
+        elif c in ('"', "'"):
+            in_quote = c
+        elif c == "#":
+            return text[:i].rstrip(" \t")
+        i += 1
+    return text.rstrip(" \t")
+
+
+def _clause_contains_permission_key(clause: str, *, allow_table_header: bool) -> bool:
+    s = _strip_yaml_key_prefixes(clause).rstrip(" \t")
+    if not s:
+        return False
+    if allow_table_header and s.startswith("["):
+        header = _strip_unquoted_hash_comment(s)
+        if header.startswith("[[") and header.endswith("]]"):
+            inner = header[2:-2]
+        elif header.endswith("]"):
+            inner = header[1:-1]
+        else:
+            inner = ""
+        if inner:
+            segs = _extract_dotted_key_segments(inner)
+            if segs and any(seg in _PERMISSION_TIER_JSON_KEYS for seg in segs):
+                return True
+    # Find first unquoted '=' or ':' in a single O(n) pass.
+    in_quote: str | None = None
+    i = 0
+    n = len(s)
+    sep = -1
+    while i < n:
+        c = s[i]
+        if in_quote is not None:
+            if c == "\\" and in_quote == '"' and i + 1 < n:
+                i += 2
+                continue
+            if c == in_quote:
+                in_quote = None
+        elif c in ('"', "'"):
+            in_quote = c
+        elif c in ("=", ":"):
+            sep = i
+            break
+        i += 1
+    if sep > 0:
+        segs = _extract_dotted_key_segments(s[:sep])
+        if segs and any(seg in _PERMISSION_TIER_JSON_KEYS for seg in segs):
+            return True
+    return False
+
+
+def _text_has_permission_assignment(text: str) -> bool:
+    """Linear O(n) fallback scanner for permission-tier assignments in text."""
+    for raw_line in text.splitlines():
+        line = raw_line.lstrip(" \t\ufeff")
+        if not line:
+            continue
+        if _clause_contains_permission_key(line, allow_table_header=True):
+            return True
+        # Split inline flow clauses on unquoted '{', '}', ',', ';', '[' in one pass.
+        clauses: list[str] = []
+        start = 0
+        in_quote: str | None = None
+        i = 0
+        n = len(line)
+        while i < n:
+            c = line[i]
+            if in_quote is not None:
+                if c == "\\" and in_quote == '"' and i + 1 < n:
+                    i += 2
+                    continue
+                if c == in_quote:
+                    in_quote = None
+            elif c in ('"', "'"):
+                in_quote = c
+            elif c in "{},;[":
+                if i > start:
+                    clauses.append(line[start:i])
+                start = i + 1
+            i += 1
+        if start > 0 and start < n:
+            clauses.append(line[start:])
+        for clause in clauses:
+            if _clause_contains_permission_key(clause, allow_table_header=False):
+                return True
+    return False
+
+
+def _yaml_contains_permission_key(text: str) -> bool:
+    """Check multi-document YAML keys via ``compose_all`` without alias expansion."""
+    with contextlib.suppress(Exception, RecursionError):
+        import yaml
+
+        for root in yaml.compose_all(text, Loader=yaml.SafeLoader):
+            if root is None:
+                continue
+            visited: set[int] = set()
+            stack: list[Any] = [root]
+            while stack:
+                node = stack.pop()
+                node_id = id(node)
+                if node_id in visited:
+                    continue
+                visited.add(node_id)
+                if isinstance(node, yaml.MappingNode):
+                    for key_node, val_node in node.value:
+                        if (
+                            isinstance(key_node, yaml.ScalarNode)
+                            and isinstance(key_node.value, str)
+                            and key_node.value.strip().lower() in _PERMISSION_TIER_JSON_KEYS
+                        ):
+                            return True
+                        stack.append(key_node)
+                        stack.append(val_node)
+                elif isinstance(node, yaml.SequenceNode):
+                    stack.extend(node.value)
+    return False
+
+
+def _parse_toml_docs(text: str) -> list[Any]:
+    """Best-effort structured TOML parse (``tomllib`` with Python 3.10 ``tomli`` fallback)."""
+    parsed_docs: list[Any] = []
+    with contextlib.suppress(Exception, RecursionError):
+        try:
+            import tomllib  # type: ignore[import-not-found]
+        except ImportError:
+            try:
+                import tomli as tomllib  # type: ignore[import-not-found]
+            except ImportError:
+                tomllib = None
+        if tomllib is not None:
+            parsed_docs.append(tomllib.loads(text))
+    return parsed_docs
+
+
+def _op_touches_permission_tier(op: EditOp) -> bool:
+    if op.touches_permission_tier:
+        return True
+    if op.kind in (EditOpKind.JSON_SET_PATH, EditOpKind.JSON_DELETE_PATH):
+        for seg in op.json_path:
+            if isinstance(seg, str) and seg.strip().lower() in _PERMISSION_TIER_JSON_KEYS:
+                return True
+        if op.kind is EditOpKind.JSON_SET_PATH and _value_contains_permission_key(op.value):
+            return True
+    elif op.kind in (EditOpKind.TEXT_FILE, EditOpKind.MANAGED_SECTION):
+        if isinstance(op.content, str):
+            raw_content = op.content.lstrip("\ufeff")
+            with contextlib.suppress(ValueError, RecursionError):
+                parsed = json.loads(raw_content)
+                if _value_contains_permission_key(parsed):
+                    return True
+            for structured in _parse_toml_docs(raw_content):
+                if _value_contains_permission_key(structured):
+                    return True
+            if _yaml_contains_permission_key(raw_content):
+                return True
+            normalized = _decode_unicode_escapes(raw_content).lstrip("\ufeff")
+            if _text_has_permission_assignment(normalized):
+                return True
+    return False
 
 
 class IntegrationMode(str, Enum):
@@ -488,7 +820,7 @@ class EditPlan:
     @property
     def touches_permission_tier(self) -> bool:
         """True if any operation attempts to modify a permission tier."""
-        return any(op.touches_permission_tier for op in self.operations)
+        return any(_op_touches_permission_tier(op) for op in self.operations)
 
 
 @dataclass(frozen=True)
@@ -518,7 +850,9 @@ class RevertedTargetOutcome:
     """Outcome for one target handled during :func:`revert_adapter_state`."""
 
     target: Path
-    status: str  # "restored_exact" | "deleted" | "surgical_reverted" | "preserved" | "already_absent" | "preview"
+    status: (
+        str  # "restored_exact" | "deleted" | "preserved" | "failed" | "already_absent" | "preview"
+    )
     detail: str = ""
 
 
@@ -818,31 +1152,388 @@ def materialize_launch_plan(
 # ---------------------------------------------------------------------------
 
 
+def _abs_path(path: Path) -> Path:
+    return path.expanduser().resolve(strict=False)
+
+
+def _checked_manifest_dirs(
+    *,
+    manifest_dir: Path | None = None,
+    tokenpak_home: Path | None = None,
+) -> tuple[Path, Path]:
+    """Validate symlink safety on raw manifest/backup paths and return resolved dirs."""
+    if manifest_dir is not None:
+        raw_manifest_dir = manifest_dir.expanduser()
+        if raw_manifest_dir.parent.is_symlink():
+            raise HarnessError(
+                f"Refusing symlinked harness state directory: {raw_manifest_dir.parent}"
+            )
+        if raw_manifest_dir.is_symlink():
+            raise HarnessError(f"Refusing symlinked harness manifest directory: {raw_manifest_dir}")
+        resolved_manifest_dir = _abs_path(raw_manifest_dir)
+        raw_backup_root = resolved_manifest_dir.parent / "backups"
+    else:
+        raw_state_root = _harness_state_root(tokenpak_home).expanduser()
+        if raw_state_root.is_symlink():
+            raise HarnessError(f"Refusing symlinked harness state directory: {raw_state_root}")
+        raw_manifest_dir = raw_state_root / "applied"
+        if raw_manifest_dir.is_symlink():
+            raise HarnessError(f"Refusing symlinked harness manifest directory: {raw_manifest_dir}")
+        raw_backup_root = raw_state_root / "backups"
+        resolved_manifest_dir = _abs_path(raw_manifest_dir)
+    if raw_backup_root.is_symlink():
+        raise HarnessError(f"Refusing symlinked harness backup directory: {raw_backup_root}")
+    return resolved_manifest_dir, _abs_path(raw_backup_root)
+
+
 def _manifest_path_for(adapter_name: str, *, manifest_dir: Path | None = None) -> Path:
-    root = manifest_dir if manifest_dir is not None else _harness_state_root() / "applied"
+    root, _ = _checked_manifest_dirs(manifest_dir=manifest_dir)
     return root / f"{adapter_name}.json"
 
 
-def _backup_dir_for(target: Path, *, manifest_dir: Path | None = None) -> Path:
-    base = (
-        manifest_dir.parent / "backups"
-        if manifest_dir is not None
-        else _harness_state_root() / "backups"
+def _backup_root_for(*, manifest_dir: Path | None = None) -> Path:
+    _, backup_root = _checked_manifest_dirs(manifest_dir=manifest_dir)
+    return backup_root
+
+
+def _preserved_targets_path(manifest_dir: Path | None = None) -> Path:
+    manifest_root, _ = _checked_manifest_dirs(manifest_dir=manifest_dir)
+    preserved_path = manifest_root.parent / "preserved.json"
+    if _is_symlink_or_junction(preserved_path):
+        raise HarnessError(f"Refusing symlinked harness preserved state file: {preserved_path}")
+    return preserved_path
+
+
+def list_preserved_harness_entries(
+    *,
+    manifest_dir: Path | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """Return ``(adapter_name, target_path)`` pairs previously reported as ``preserved``.
+
+    Fails closed (:class:`HarnessError`) if the preserved-state file is a symlink,
+    unreadable, or corrupt so ``uninstall`` never loses preservation protection on retry.
+    """
+    path = _preserved_targets_path(manifest_dir=manifest_dir)
+    if not path.exists():
+        return ()
+    if not path.is_file():
+        raise HarnessError(f"Corrupt harness preserved state {path}: must be a regular file")
+    try:
+        parsed = read_json_object(path, reject_unencodable=True)
+    except (OSError, ValueError) as exc:
+        raise HarnessError(f"Corrupt harness preserved state {path}: {exc}") from exc
+    if type(parsed.get("version")) is not int or parsed.get("version") != _MANIFEST_VERSION:
+        raise HarnessError(f"Corrupt harness preserved state {path}: unsupported version")
+    entries = parsed.get("entries")
+    if not isinstance(entries, list):
+        raise HarnessError(
+            f"Corrupt harness preserved state {path}: 'entries' must be a list of objects"
+        )
+    result: list[tuple[str, str]] = []
+    for idx, item in enumerate(entries):
+        if not isinstance(item, dict):
+            raise HarnessError(
+                f"Corrupt harness preserved state {path}: entries[{idx}] must be an object"
+            )
+        adapter = item.get("adapter")
+        target = item.get("target")
+        if not isinstance(adapter, str) or "\x00" in adapter:
+            raise HarnessError(
+                f"Corrupt harness preserved state {path}: entries[{idx}].adapter is invalid"
+            )
+        try:
+            validate_harness_name(adapter)
+        except ValueError as exc:
+            raise HarnessError(
+                f"Corrupt harness preserved state {path}: entries[{idx}].adapter invalid: {exc}"
+            ) from exc
+        if (
+            not isinstance(target, str)
+            or not target.strip()
+            or "\x00" in target
+            or not Path(target).is_absolute()
+        ):
+            raise HarnessError(
+                f"Corrupt harness preserved state {path}: entries[{idx}].target must be a clean absolute path"
+            )
+        result.append((adapter, target))
+    return tuple(result)
+
+
+def list_preserved_harness_targets(
+    *,
+    manifest_dir: Path | None = None,
+) -> tuple[str, ...]:
+    """Return canonical paths of client files previously reported as ``preserved``."""
+    seen: dict[str, str] = {}
+    for _, target in list_preserved_harness_entries(manifest_dir=manifest_dir):
+        seen[_target_identity_key(Path(target))] = target
+    return tuple(sorted(seen.values()))
+
+
+def _update_preserved_targets(
+    *,
+    adapter_name: str,
+    manifest_dir: Path | None = None,
+    add: Iterable[Path] = (),
+    remove: Iterable[Path] = (),
+) -> None:
+    """Persist or clear per-adapter preserved client target paths cleanly."""
+    add_list = list(add)
+    remove_list = list(remove)
+    if not add_list and not remove_list:
+        return
+    path = _preserved_targets_path(manifest_dir=manifest_dir)
+    if not add_list and not path.exists():
+        return
+    lock_dir = external_state_dir_for(path)
+    with locked(path, state_dir=lock_dir, symlink_policy=SymlinkPolicy.REFUSE):
+        existing = list(list_preserved_harness_entries(manifest_dir=manifest_dir))
+        by_key: dict[tuple[str, str], tuple[str, str]] = {
+            (adp, _target_identity_key(Path(t))): (adp, t) for adp, t in existing
+        }
+        for rem in remove_list:
+            by_key.pop((adapter_name, _target_identity_key(rem)), None)
+        for added in add_list:
+            canon = _canonical_non_symlink_path(added)
+            by_key[(adapter_name, _target_identity_key(canon))] = (adapter_name, str(canon))
+        if by_key:
+            serialized = [
+                {"adapter": adp, "target": tgt}
+                for _, (adp, tgt) in sorted(by_key.items(), key=lambda kv: (kv[1][0], kv[1][1]))
+            ]
+            write_json_object(
+                path,
+                {"version": _MANIFEST_VERSION, "entries": serialized},
+                mode=0o600,
+                symlink_policy=SymlinkPolicy.REFUSE,
+            )
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+
+
+def list_applied_harness_adapters(
+    *,
+    manifest_dir: Path | None = None,
+    tokenpak_home: Path | None = None,
+) -> tuple[str, ...]:
+    """Return sorted adapter names with recorded ``--default on`` manifests.
+
+    Fails closed (:class:`HarnessError`) if any manifest file under ``applied/``
+    is a symlink, unreadable, or corrupt so callers (such as ``uninstall``)
+    never silently skip or purge recovery state.
+    """
+    root, backup_root = _checked_manifest_dirs(
+        manifest_dir=manifest_dir,
+        tokenpak_home=tokenpak_home,
     )
+    if not root.exists():
+        return ()
+    if not root.is_dir():
+        raise HarnessError(f"Harness manifest path is not a directory: {root}")
+    names: list[str] = []
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        if entry.suffix != ".json":
+            continue
+        stem = entry.stem
+        try:
+            validate_harness_name(stem)
+        except ValueError as exc:
+            raise HarnessError(f"Corrupt harness manifest filename {entry.name!r}: {exc}") from exc
+        manifest = _load_applied_manifest(
+            entry,
+            expected_adapter_name=stem,
+            backup_root=backup_root,
+        )
+        targets = manifest.get("targets", [])
+        if targets:
+            names.append(stem)
+    return tuple(names)
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
+def _backup_dir_for(target: Path, *, manifest_dir: Path | None = None) -> Path:
+    base = _backup_root_for(manifest_dir=manifest_dir)
     parent_key = str(target.parent.resolve(strict=False))
     bucket = hashlib.sha256(parent_key.encode("utf-8", "surrogatepass")).hexdigest()[:16]
     return base / bucket
 
 
-def _load_applied_manifest(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
+def _path_is_within(candidate: Path, root: Path) -> bool:
     try:
-        parsed = read_json_object(path)
-    except ValueError:
+        cand_resolved = candidate.resolve(strict=False)
+        root_resolved = root.resolve(strict=False)
+        cand_resolved.relative_to(root_resolved)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _load_applied_manifest(
+    path: Path,
+    *,
+    expected_adapter_name: str | None = None,
+    backup_root: Path | None = None,
+) -> dict[str, Any]:
+    """Load and strictly validate a recorded ``--default on`` manifest.
+
+    - A missing manifest returns ``{}`` (clean no-op).
+    - An existing symlink, directory, malformed JSON file, version mismatch,
+      mismatched adapter name, contradictory ownership metadata, or invalid
+      target entry raises :class:`HarnessError` so callers fail safe without
+      touching client files.
+    """
+    if path.parent.is_symlink():
+        raise HarnessError(f"Refusing symlinked harness manifest directory: {path.parent}")
+    if not path.exists() and not path.is_symlink():
         return {}
+    if path.is_symlink() or not path.is_file():
+        raise HarnessError(f"Corrupt harness manifest {path}: must be a regular file")
+    try:
+        parsed = read_json_object(path, reject_unencodable=True)
+    except (OSError, ValueError) as exc:
+        raise HarnessError(f"Corrupt harness manifest {path}: {exc}") from exc
     if type(parsed.get("version")) is not int or parsed.get("version") != _MANIFEST_VERSION:
-        return {}
+        raise HarnessError(
+            f"Corrupt harness manifest {path}: unsupported version {parsed.get('version')!r}"
+        )
+    adapter_name = parsed.get("adapter_name")
+    if not isinstance(adapter_name, str):
+        raise HarnessError(f"Corrupt harness manifest {path}: missing string 'adapter_name'")
+    try:
+        validate_harness_name(adapter_name)
+    except ValueError as exc:
+        raise HarnessError(f"Corrupt harness manifest {path}: {exc}") from exc
+    if expected_adapter_name is not None and adapter_name != expected_adapter_name:
+        raise HarnessError(
+            f"Corrupt harness manifest {path}: adapter_name {adapter_name!r} does not match "
+            f"expected {expected_adapter_name!r}"
+        )
+    targets = parsed.get("targets")
+    if not isinstance(targets, list):
+        raise HarnessError(f"Corrupt harness manifest {path}: 'targets' must be a list")
+    valid_kinds = {kind.value for kind in EditOpKind}
+    valid_policies = {SymlinkPolicy.REFUSE.value, SymlinkPolicy.PRESERVE_WRITE_TARGET.value}
+    for idx, entry in enumerate(targets):
+        if not isinstance(entry, dict):
+            raise HarnessError(f"Corrupt harness manifest {path}: targets[{idx}] must be an object")
+        target_str = entry.get("target")
+        if not isinstance(target_str, str) or not target_str.strip():
+            raise HarnessError(
+                f"Corrupt harness manifest {path}: targets[{idx}].target must be a non-empty string"
+            )
+        if not Path(target_str).is_absolute():
+            raise HarnessError(
+                f"Corrupt harness manifest {path}: targets[{idx}].target must be an absolute path"
+            )
+        if type(entry.get("existed_before")) is not bool:
+            raise HarnessError(
+                f"Corrupt harness manifest {path}: targets[{idx}].existed_before must be a boolean"
+            )
+        existed_before = entry["existed_before"] is True
+        policy_raw = entry.get("symlink_policy")
+        if policy_raw is not None and (
+            not isinstance(policy_raw, str) or policy_raw not in valid_policies
+        ):
+            raise HarnessError(
+                f"Corrupt harness manifest {path}: targets[{idx}].symlink_policy is invalid"
+            )
+        backup_raw = entry.get("backup_path")
+        if backup_raw is not None and (not isinstance(backup_raw, str) or not backup_raw.strip()):
+            raise HarnessError(
+                f"Corrupt harness manifest {path}: targets[{idx}].backup_path must be a string or null"
+            )
+        pre_sha256 = entry.get("pre_sha256")
+        post_sha256 = entry.get("post_sha256")
+        pending_post_sha256 = entry.get("pending_post_sha256")
+        for digest_field, digest_val in (
+            ("pre_sha256", pre_sha256),
+            ("post_sha256", post_sha256),
+            ("pending_post_sha256", pending_post_sha256),
+        ):
+            if digest_val is not None and not _is_sha256_hex(digest_val):
+                raise HarnessError(
+                    f"Corrupt harness manifest {path}: targets[{idx}].{digest_field} must be a SHA-256 hex digest or null"
+                )
+        if not existed_before and (backup_raw is not None or pre_sha256 is not None):
+            raise HarnessError(
+                f"Corrupt harness manifest {path}: targets[{idx}] cannot have backup_path/pre_sha256 when existed_before is false"
+            )
+        if backup_raw is not None:
+            if not isinstance(pre_sha256, str):
+                raise HarnessError(
+                    f"Corrupt harness manifest {path}: targets[{idx}] has backup_path without pre_sha256"
+                )
+            bpath = Path(backup_raw)
+            if not bpath.is_absolute():
+                raise HarnessError(
+                    f"Corrupt harness manifest {path}: targets[{idx}].backup_path must be absolute"
+                )
+            if backup_root is not None and not _path_is_within(bpath, backup_root):
+                raise HarnessError(
+                    f"Corrupt harness manifest {path}: targets[{idx}].backup_path escapes harness backups directory"
+                )
+        exact_allowed = entry.get("exact_restore_allowed")
+        if exact_allowed is not None and type(exact_allowed) is not bool:
+            raise HarnessError(
+                f"Corrupt harness manifest {path}: targets[{idx}].exact_restore_allowed must be a boolean"
+            )
+        file_mode = entry.get("file_mode")
+        if file_mode is not None and (type(file_mode) is not int or not (0 <= file_mode <= 0o7777)):
+            raise HarnessError(
+                f"Corrupt harness manifest {path}: targets[{idx}].file_mode is invalid"
+            )
+        null_containers = entry.get("null_containers")
+        if null_containers is not None and (
+            not isinstance(null_containers, list)
+            or not all(isinstance(item, str) and bool(item) for item in null_containers)
+        ):
+            raise HarnessError(
+                f"Corrupt harness manifest {path}: targets[{idx}].null_containers must be a list of non-empty strings"
+            )
+
+        def _validate_manifest_ops(raw_ops: Any, field_name: str) -> None:
+            if not isinstance(raw_ops, list):
+                raise HarnessError(
+                    f"Corrupt harness manifest {path}: targets[{idx}].{field_name} must be a list"
+                )
+            for op_idx, op in enumerate(raw_ops):
+                if not isinstance(op, dict):
+                    raise HarnessError(
+                        f"Corrupt harness manifest {path}: targets[{idx}].{field_name}[{op_idx}] must be an object"
+                    )
+                op_kind = op.get("kind")
+                if not isinstance(op_kind, str) or op_kind not in valid_kinds:
+                    raise HarnessError(
+                        f"Corrupt harness manifest {path}: targets[{idx}].{field_name}[{op_idx}] has invalid kind"
+                    )
+                if op_kind in (EditOpKind.JSON_SET_PATH.value, EditOpKind.JSON_DELETE_PATH.value):
+                    jpath = op.get("json_path")
+                    if (
+                        not isinstance(jpath, list)
+                        or not jpath
+                        or not all(isinstance(seg, str) and seg for seg in jpath)
+                    ):
+                        raise HarnessError(
+                            f"Corrupt harness manifest {path}: targets[{idx}].{field_name}[{op_idx}].json_path must be a non-empty list of strings"
+                        )
+                val_sha = op.get("value_sha256")
+                if val_sha is not None and not _is_sha256_hex(val_sha):
+                    raise HarnessError(
+                        f"Corrupt harness manifest {path}: targets[{idx}].{field_name}[{op_idx}].value_sha256 must be a SHA-256 hex digest"
+                    )
+
+        _validate_manifest_ops(entry.get("ops"), "ops")
+        if entry.get("pending_ops") is not None:
+            _validate_manifest_ops(entry.get("pending_ops"), "pending_ops")
     return parsed
 
 
@@ -855,31 +1546,51 @@ def _json_get_nested(data: dict[str, Any], path: tuple[str, ...]) -> tuple[bool,
     return True, current
 
 
+def _json_ownership_key(path: Iterable[str]) -> str:
+    """Injective RFC 6901 JSON Pointer key avoiding ``('a/b',)`` vs ``('a', 'b')`` collisions."""
+    return "/".join(seg.replace("~", "~0").replace("/", "~1") for seg in path)
+
+
+def _json_container_key(path: Iterable[str]) -> str:
+    """Container name for ``record.created``/``null_containers`` avoiding ``file``/``eol`` clash."""
+    key = _json_ownership_key(path)
+    return f"/{key}" if key in ("file", "eol") else key
+
+
 def _json_set_nested(
     data: dict[str, Any],
     path: tuple[str, ...],
     value: Any,
-) -> list[str]:
-    """Set nested JSON path, returning container paths newly created along the way."""
+) -> tuple[list[str], list[str]]:
+    """Set nested JSON path, returning ``(created_containers, null_containers)``."""
     if not path:
         raise EditPlanViolationError("JSON edit op requires a non-empty json_path")
     created_containers: list[str] = []
+    null_containers: list[str] = []
     current: dict[str, Any] = data
     for index, key in enumerate(path[:-1]):
-        existing = current.get(key)
-        if existing is None:
+        if key not in current:
             next_obj: dict[str, Any] = {}
             current[key] = next_obj
-            created_containers.append("/".join(path[: index + 1]))
+            created_containers.append(_json_container_key(path[: index + 1]))
             current = next_obj
-        elif isinstance(existing, dict):
-            current = existing
         else:
-            raise EditPlanViolationError(
-                f"Cannot traverse non-object JSON segment {'/'.join(path[: index + 1])!r}"
-            )
+            existing = current[key]
+            if existing is None:
+                # Key already existed in the user's JSON with value null; record it
+                # so nested deletion restores null cleanly.
+                next_obj = {}
+                current[key] = next_obj
+                null_containers.append(_json_container_key(path[: index + 1]))
+                current = next_obj
+            elif isinstance(existing, dict):
+                current = existing
+            else:
+                raise EditPlanViolationError(
+                    f"Cannot traverse non-object JSON segment {'/'.join(path[: index + 1])!r}"
+                )
     current[path[-1]] = value
-    return created_containers
+    return created_containers, null_containers
 
 
 def _json_delete_nested(
@@ -887,8 +1598,9 @@ def _json_delete_nested(
     path: tuple[str, ...],
     *,
     created_containers: set[str],
+    null_containers: set[str] | None = None,
 ) -> bool:
-    """Delete nested leaf key and prune empty containers only if TokenPak created them."""
+    """Delete nested leaf key, pruning TokenPak-created containers and restoring prior nulls."""
     if not path:
         return False
     chain: list[tuple[dict[str, Any], str]] = []
@@ -903,10 +1615,18 @@ def _json_delete_nested(
     del current[path[-1]]
     for depth in range(len(chain) - 1, -1, -1):
         parent_dict, key = chain[depth]
-        container_name = "/".join(path[: depth + 1])
+        container_name = _json_container_key(path[: depth + 1])
         if container_name in created_containers and parent_dict.get(key) == {}:
             del parent_dict[key]
             created_containers.discard(container_name)
+        elif (
+            null_containers is not None
+            and container_name in null_containers
+            and parent_dict.get(key) == {}
+        ):
+            parent_dict[key] = None
+            null_containers.discard(container_name)
+            break
         else:
             break
     return True
@@ -938,22 +1658,364 @@ def validate_edit_plan(
             f"explicit consent: {targets}"
         )
     for op in plan.operations:
-        if op.kind in (EditOpKind.JSON_SET_PATH, EditOpKind.JSON_DELETE_PATH) and not op.json_path:
+        expanded_target = op.target.expanduser()
+        if not expanded_target.is_absolute():
             raise EditPlanViolationError(
-                f"EditOp {op.kind.value} for {op.target} requires a non-empty json_path"
+                f"EditOp target for {plan.adapter_name} must be an absolute path: {op.target}"
+            )
+        if op.kind in (EditOpKind.JSON_SET_PATH, EditOpKind.JSON_DELETE_PATH):
+            if (
+                not isinstance(op.json_path, tuple)
+                or not op.json_path
+                or not all(isinstance(seg, str) and bool(seg) for seg in op.json_path)
+            ):
+                raise EditPlanViolationError(
+                    f"EditOp {op.kind.value} for {op.target} requires a non-empty tuple of non-empty string json_path segments"
+                )
+    for target_path, ops in _group_ops_by_target(plan.operations):
+        kinds = {op.kind for op in ops}
+        is_json = kinds <= {EditOpKind.JSON_SET_PATH, EditOpKind.JSON_DELETE_PATH}
+        is_managed = kinds == {EditOpKind.MANAGED_SECTION}
+        is_text = kinds == {EditOpKind.TEXT_FILE}
+        if not (is_json or is_managed or is_text):
+            raise EditPlanViolationError(
+                f"Cannot mix incompatible edit kinds on the same target: {target_path}"
+            )
+        if is_text and len(ops) > 1:
+            raise EditPlanViolationError(
+                f"Multiple TEXT_FILE operations on the same target are not supported: {target_path}"
             )
 
 
+def _inspect_ownership_record(path: Path) -> tuple[bool, bool]:
+    """Return ``(exists_on_disk, is_valid_v1_record)`` for an ownership record path."""
+    if _is_symlink_or_junction(path):
+        return True, False
+    if not path.exists():
+        return False, False
+    if not path.is_file():
+        return True, False
+    try:
+        parsed = parse_json_object_bytes(
+            path.read_bytes(), path, allow_empty=False, reject_unencodable=True
+        )
+    except (OSError, ValueError, RecursionError):
+        return True, False
+    if type(parsed.get("version")) is not int or parsed.get("version") != 1:
+        return True, False
+    owned = parsed.get("owned")
+    if not isinstance(owned, dict):
+        return True, False
+    for key, digests in owned.items():
+        if (
+            not isinstance(key, str)
+            or not key
+            or not isinstance(digests, list)
+            or not digests
+            or not all(_is_valid_digest(d) for d in digests)
+        ):
+            return True, False
+    created = parsed.get("created", [])
+    if not isinstance(created, list) or not all(isinstance(c, str) and c for c in created):
+        return True, False
+    shapes = parsed.get("shapes", {})
+    if not isinstance(shapes, dict) or not all(
+        isinstance(k, str) and k and _is_valid_digest(v) for k, v in shapes.items()
+    ):
+        return True, False
+    if not owned and not created:
+        return True, False
+    return True, True
+
+
+def _tracked_ownership_keys(ops: list[Any]) -> set[str]:
+    """Return active owned key names (JSON pointer, ``'file'``, or ``'managed_section'``)."""
+    keys: set[str] = set()
+    for item in ops:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        if kind == EditOpKind.JSON_SET_PATH.value:
+            jpath = item.get("json_path", [])
+            if isinstance(jpath, list) and all(isinstance(seg, str) and seg for seg in jpath):
+                keys.add(_json_ownership_key(jpath))
+        elif kind == EditOpKind.TEXT_FILE.value:
+            keys.add("file")
+        elif kind == EditOpKind.MANAGED_SECTION.value:
+            keys.add("managed_section")
+    return keys
+
+
+def _expected_ownership_spec(
+    ops: list[Any], *, existed_before: bool
+) -> tuple[dict[str, list[str | None]], set[str], bool]:
+    """Return ``(expected_owned_digests_list, allowed_created_names, delete_ops_valid)``."""
+    expected_digests: dict[str, list[str | None]] = {}
+    allowed_created: set[str] = set()
+    delete_ops_valid = True
+    if not existed_before:
+        allowed_created.add("file")
+    for item in ops:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        raw_sha = item.get("value_sha256")
+        val_sha = raw_sha if isinstance(raw_sha, str) else None
+        if kind == EditOpKind.JSON_SET_PATH.value:
+            jpath = item.get("json_path", [])
+            if isinstance(jpath, list) and all(isinstance(seg, str) and seg for seg in jpath):
+                expected_digests.setdefault(_json_ownership_key(jpath), []).append(val_sha)
+                for depth in range(1, len(jpath)):
+                    allowed_created.add(_json_container_key(jpath[:depth]))
+        elif kind == EditOpKind.JSON_DELETE_PATH.value:
+            if raw_sha is not None:
+                delete_ops_valid = False
+            jpath = item.get("json_path", [])
+            if isinstance(jpath, list) and all(isinstance(seg, str) and seg for seg in jpath):
+                for depth in range(1, len(jpath)):
+                    allowed_created.add(_json_container_key(jpath[:depth]))
+        elif kind == EditOpKind.TEXT_FILE.value:
+            expected_digests.setdefault("file", []).append(val_sha)
+        elif kind == EditOpKind.MANAGED_SECTION.value:
+            expected_digests.setdefault("managed_section", []).append(val_sha)
+    return expected_digests, allowed_created, delete_ops_valid
+
+
+def _record_matches_ops(
+    record: OwnershipRecord,
+    ops: list[Any],
+    *,
+    existed_before: bool,
+) -> bool:
+    """Return True iff *record* strictly matches every op in *ops* (no foreign keys/bad digests)."""
+    expected_digests, allowed_created, delete_ops_valid = _expected_ownership_spec(
+        ops, existed_before=existed_before
+    )
+    if not delete_ops_valid:
+        return False
+    if set(record.owned.keys()) != set(expected_digests.keys()):
+        return False
+    for key, exp_shas in expected_digests.items():
+        cur_digest = record.current_digest(key)
+        for exp_sha in exp_shas:
+            if not isinstance(exp_sha, str) or not _is_valid_digest(exp_sha):
+                return False
+            if cur_digest != exp_sha:
+                return False
+    if not (record.created <= allowed_created):
+        return False
+    return True
+
+
+def _record_belongs_to_manifest_entry(record: OwnershipRecord, entry: dict[str, Any]) -> bool:
+    """Return True iff *record* strictly matches *entry*'s committed or pending ops."""
+    existed_before = entry.get("existed_before") is True
+    ops = entry.get("ops", [])
+    if (
+        isinstance(ops, list)
+        and ops
+        and _record_matches_ops(record, ops, existed_before=existed_before)
+    ):
+        return True
+    pending_ops = entry.get("pending_ops")
+    if (
+        isinstance(pending_ops, list)
+        and pending_ops
+        and _record_matches_ops(record, pending_ops, existed_before=existed_before)
+    ):
+        return True
+    return False
+
+
+def _snapshot_ancestor_ownership(
+    data: dict[str, Any],
+    op_path: tuple[str, ...],
+    recorded_ops: list[dict[str, Any]],
+    record: OwnershipRecord,
+) -> dict[tuple[str, ...], bool]:
+    """Capture which tracked ancestor JSON keys were still TokenPak-owned BEFORE *op_path* edits."""
+    op_len = len(op_path)
+    owned_before: dict[tuple[str, ...], bool] = {}
+    for item in recorded_ops:
+        if not isinstance(item, dict) or item.get("kind") != EditOpKind.JSON_SET_PATH.value:
+            continue
+        raw_path = item.get("json_path")
+        if not isinstance(raw_path, list) or not all(isinstance(s, str) and s for s in raw_path):
+            continue
+        item_path = tuple(raw_path)
+        if len(item_path) < op_len and op_path[: len(item_path)] == item_path:
+            present_anc, anc_val = _json_get_nested(data, item_path)
+            owned_before[item_path] = bool(
+                present_anc and record.owns(_json_ownership_key(item_path), anc_val)
+            )
+    return owned_before
+
+
+def _sync_nested_json_ownership(
+    data: dict[str, Any],
+    op_path: tuple[str, ...],
+    recorded_ops: list[dict[str, Any]],
+    record: OwnershipRecord,
+    *,
+    pre_anc_owned: Mapping[tuple[str, ...], bool],
+    null_containers: set[str] | None = None,
+) -> None:
+    """Keep ancestor/descendant JSON ownership digests synchronized without reclaiming user edits."""
+    op_len = len(op_path)
+    op_key = _json_ownership_key(op_path)
+    op_container = _json_container_key(op_path)
+    op_prefix = op_key + "/"
+    # Prune any superseded created-container entries underneath op_path; whole-file marker
+    # "file" is distinct from container key "/file" so both pre-existing and created files
+    # stay exact with zero collision.
+    for cname in list(record.created):
+        if cname in ("file", "eol"):
+            continue
+        if cname == op_container or cname.startswith(op_prefix):
+            record.created.discard(cname)
+    if null_containers is not None:
+        for nname in list(null_containers):
+            if nname == op_container or nname.startswith(op_prefix):
+                null_containers.discard(nname)
+    kept: list[dict[str, Any]] = []
+    for item in recorded_ops:
+        if not isinstance(item, dict):
+            kept.append(item)
+            continue
+        kind = item.get("kind")
+        if kind not in (EditOpKind.JSON_SET_PATH.value, EditOpKind.JSON_DELETE_PATH.value):
+            kept.append(item)
+            continue
+        raw_path = item.get("json_path")
+        if not isinstance(raw_path, list) or not all(isinstance(s, str) and s for s in raw_path):
+            kept.append(item)
+            continue
+        item_path = tuple(raw_path)
+        item_len = len(item_path)
+        if item_len > op_len and item_path[:op_len] == op_path:
+            # Descendant superseded by ancestor overwrite or delete.
+            record.forget(_json_ownership_key(item_path))
+            continue
+        if (
+            kind == EditOpKind.JSON_SET_PATH.value
+            and item_len < op_len
+            and op_path[:item_len] == item_path
+        ):
+            anc_key = _json_ownership_key(item_path)
+            present_anc, anc_val = _json_get_nested(data, item_path)
+            if present_anc and pre_anc_owned.get(item_path, False):
+                record.remember(anc_key, anc_val)
+                item = {**item, "value_sha256": value_digest(anc_val)}
+            else:
+                # Ancestor was user-modified (e.g. sibling added) or removed: NEVER reclaim it.
+                record.forget(anc_key)
+                continue
+        kept.append(item)
+    recorded_ops[:] = kept
+
+
+def _canonical_non_symlink_path(path: Path) -> Path:
+    """Return normalized absolute path collapsing ``..`` and ``.`` without following symlinks."""
+    return Path(os.path.normpath(os.path.abspath(str(path.expanduser()))))
+
+
+def _target_identity_key(path: Path) -> str:
+    """Platform-canonical target identity key (case-folded on Windows, case-sensitive on POSIX)."""
+    return os.path.normcase(str(_canonical_non_symlink_path(path)))
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True if *path* is a symlink or Windows directory junction."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    if _is_windows():
+        isjunction = getattr(os.path, "isjunction", None)
+        if callable(isjunction):
+            try:
+                if isjunction(path):
+                    return True
+            except OSError:
+                return True
+        try:
+            st = os.lstat(path)
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+            if getattr(st, "st_file_attributes", 0) & reparse_flag:
+                tag = getattr(st, "st_reparse_tag", 0)
+                sym_tag = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+                mnt_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+                if tag in (0, sym_tag, mnt_tag):
+                    return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+    return False
+
+
+def _assert_no_symlink_in_path(path: Path) -> Path:
+    """Unconditionally refuse any symlink/junction at *path* or any parent directory, or any loop."""
+    expanded = path.expanduser()
+    base = expanded if expanded.is_absolute() else (Path.cwd() / expanded)
+    norm = _canonical_non_symlink_path(expanded)
+    checked: set[Path] = set()
+    for candidate_root in (base, norm):
+        cur = Path(candidate_root.anchor) if candidate_root.anchor else Path(".")
+        parts = candidate_root.parts[1:] if candidate_root.anchor else candidate_root.parts
+        for part in parts:
+            if part in ("", "."):
+                continue
+            cur = cur / part
+            if cur in checked:
+                continue
+            checked.add(cur)
+            try:
+                if _is_symlink_or_junction(cur):
+                    raise SymlinkRefusedError(
+                        f"Refusing symlink or junction in config target path: {path}"
+                    )
+            except SymlinkRefusedError:
+                raise
+            except OSError as exc:
+                raise SymlinkRefusedError(
+                    f"Refusing unreadable or symlinked config target path {path}: {exc}"
+                ) from exc
+    try:
+        expanded.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SymlinkRefusedError(
+            f"Refusing symlink loop or unresolvable config target path {path}: {exc}"
+        ) from exc
+    return norm
+
+
+def _canonical_target_key(op: EditOp) -> str:
+    """Canonical batch key unifying leaf symlinks, parent symlinks, ``..``, and Windows case."""
+    expanded = op.target.expanduser()
+    try:
+        return os.path.normcase(str(expanded.resolve(strict=False)))
+    except (OSError, ValueError, RuntimeError):
+        return _target_identity_key(expanded)
+
+
 def _group_ops_by_target(operations: tuple[EditOp, ...]) -> list[tuple[Path, list[EditOp]]]:
-    grouped: dict[Path, list[EditOp]] = {}
-    order: list[Path] = []
+    grouped: dict[str, list[EditOp]] = {}
+    representative: dict[str, Path] = {}
+    order: list[str] = []
     for op in operations:
-        key = op.target.expanduser()
-        if key not in grouped:
-            grouped[key] = []
-            order.append(key)
-        grouped[key].append(op)
-    return [(target, grouped[target]) for target in order]
+        canon = _canonical_target_key(op)
+        if canon not in grouped:
+            grouped[canon] = []
+            representative[canon] = _canonical_non_symlink_path(op.target)
+            order.append(canon)
+        grouped[canon].append(op)
+    return [(representative[canon], grouped[canon]) for canon in order]
 
 
 def apply_edit_plan(
@@ -992,180 +2054,617 @@ def apply_edit_plan(
             manifest_path=None,
         )
 
-    manifest_path = _manifest_path_for(plan.adapter_name, manifest_dir=manifest_dir)
-    existing_manifest = _load_applied_manifest(manifest_path)
-    existing_entries_by_target: dict[str, dict[str, Any]] = {
-        str(entry["target"]): entry
-        for entry in existing_manifest.get("targets", [])
-        if isinstance(entry, dict) and isinstance(entry.get("target"), str)
-    }
-    updated_entries: dict[str, dict[str, Any]] = dict(existing_entries_by_target)
+    manifest_root, backup_root = _checked_manifest_dirs(manifest_dir=manifest_dir)
+    manifest_path = manifest_root / f"{plan.adapter_name}.json"
+    manifest_lock_dir = external_state_dir_for(manifest_path)
 
-    for target_path, ops in _group_ops_by_target(plan.operations):
-        policy = (
-            SymlinkPolicy.REFUSE
-            if any(op.symlink_policy is SymlinkPolicy.REFUSE for op in ops)
-            else SymlinkPolicy.PRESERVE_WRITE_TARGET
+    with locked(manifest_path, state_dir=manifest_lock_dir, symlink_policy=SymlinkPolicy.REFUSE):
+        existing_manifest = _load_applied_manifest(
+            manifest_path,
+            expected_adapter_name=plan.adapter_name,
+            backup_root=backup_root,
         )
-        lock_state_dir = (
-            ownership_state_dir
-            if ownership_state_dir is not None
-            else external_state_dir_for(target_path)
-        )
-        with locked(target_path, state_dir=lock_state_dir, symlink_policy=policy) as resolved:
-            prior_entry = existing_entries_by_target.get(str(target_path))
-            existed_before = (
-                bool(prior_entry["existed_before"])
-                if prior_entry is not None
-                else resolved.exists()
-            )
-            pre_bytes = resolved.read_bytes() if resolved.is_file() else b""
-            pre_sha256 = (
-                str(prior_entry["pre_sha256"])
-                if prior_entry is not None and prior_entry.get("pre_sha256") is not None
-                else (_sha256_bytes(pre_bytes) if resolved.is_file() else None)
-            )
-            backup_path_str: str | None = (
-                str(prior_entry["backup_path"])
-                if prior_entry is not None and prior_entry.get("backup_path")
-                else None
-            )
-            backup_path: Path | None = Path(backup_path_str) if backup_path_str else None
-            record = OwnershipRecord(resolved, state_dir=lock_state_dir)
+        existing_entries_by_target: dict[str, dict[str, Any]] = {
+            _target_identity_key(Path(entry["target"])): entry
+            for entry in existing_manifest.get("targets", [])
+            if isinstance(entry, dict) and isinstance(entry.get("target"), str)
+        }
+        updated_entries: dict[str, dict[str, Any]] = dict(existing_entries_by_target)
 
-            def _ensure_backup() -> Path | None:
-                nonlocal backup_path
-                if backup_path is None and existed_before and resolved.is_file():
-                    bdir = _backup_dir_for(resolved, manifest_dir=manifest_dir)
-                    backup_path = create_owner_backup(
-                        resolved,
-                        backup_dir=bdir,
-                        symlink_policy=policy,
+        def _persist_manifest() -> None:
+            _checked_manifest_dirs(manifest_dir=manifest_dir)
+            write_json_object(
+                manifest_path,
+                {
+                    "version": _MANIFEST_VERSION,
+                    "adapter_name": plan.adapter_name,
+                    "applied_at": _now_iso(),
+                    "targets": list(updated_entries.values()),
+                },
+                mode=0o600,
+            )
+
+        for target_path, ops in _group_ops_by_target(plan.operations):
+            # Narrow fail-closed contract: refuse any symlink/junction anywhere in any target path.
+            for op in ops:
+                _assert_no_symlink_in_path(op.target)
+            target_path = _assert_no_symlink_in_path(target_path)
+            target_key = _target_identity_key(target_path)
+            policy = SymlinkPolicy.REFUSE
+            explicit_lock_dir = (
+                _abs_path(ownership_state_dir) if ownership_state_dir is not None else None
+            )
+            with locked(
+                target_path, state_dir=explicit_lock_dir, symlink_policy=policy
+            ) as resolved:
+                legacy_record_dir = external_state_dir_for(resolved)
+                record_state_dir = (
+                    explicit_lock_dir
+                    if explicit_lock_dir is not None
+                    else legacy_record_dir / plan.adapter_name
+                )
+                prior_entry = existing_entries_by_target.get(target_key)
+                had_pre_file = resolved.is_file()
+                pre_bytes = resolved.read_bytes() if had_pre_file else b""
+                current_pre_sha256 = _sha256_bytes(pre_bytes) if had_pre_file else None
+                orig_mode = stat.S_IMODE(resolved.stat().st_mode) if had_pre_file else None
+                existed_before = (
+                    bool(prior_entry["existed_before"])
+                    if prior_entry is not None
+                    else resolved.exists()
+                )
+                saved_file_mode = (
+                    prior_entry.get("file_mode")
+                    if prior_entry is not None and prior_entry.get("file_mode") is not None
+                    else orig_mode
+                )
+
+                # Detect intervening user edits since a previous `--default on`.
+                # Once the file diverges from our prior committed post-write hash,
+                # whole-file restoration / deletion MUST be disabled permanently for
+                # this target so later `--default off` / `uninstall` cannot clobber
+                # the user's edits with a stale backup.
+                exact_restore_allowed = (
+                    (prior_entry.get("exact_restore_allowed") is True)
+                    if prior_entry is not None
+                    else True
+                )
+                diverged_from_prior = False
+                prior_post = prior_entry.get("post_sha256") if prior_entry is not None else None
+                prior_pending = (
+                    prior_entry.get("pending_post_sha256") if prior_entry is not None else None
+                )
+                if prior_entry is not None:
+                    matches_prior = (
+                        isinstance(prior_post, str) and current_pre_sha256 == prior_post
+                    ) or (isinstance(prior_pending, str) and current_pre_sha256 == prior_pending)
+                    if not exact_restore_allowed or not matches_prior:
+                        exact_restore_allowed = False
+                        diverged_from_prior = True
+
+                if exact_restore_allowed:
+                    pre_sha256: str | None = (
+                        str(prior_entry["pre_sha256"])
+                        if prior_entry is not None and prior_entry.get("pre_sha256") is not None
+                        else (current_pre_sha256 if existed_before else None)
                     )
-                return backup_path
-
-            target_changed = False
-            recorded_ops: list[dict[str, Any]] = (
-                list(prior_entry.get("ops", []))
-                if prior_entry is not None and isinstance(prior_entry.get("ops"), list)
-                else []
-            )
-
-            kinds = {op.kind for op in ops}
-            is_json_batch = kinds <= {EditOpKind.JSON_SET_PATH, EditOpKind.JSON_DELETE_PATH}
-
-            if is_json_batch:
-                data = read_json_object(resolved)
-                if not existed_before and not resolved.exists():
-                    record.created.add("file")
+                    backup_path_str: str | None = (
+                        str(prior_entry["backup_path"])
+                        if prior_entry is not None and prior_entry.get("backup_path")
+                        else None
+                    )
+                    backup_path: Path | None = Path(backup_path_str) if backup_path_str else None
                 else:
-                    record.trust_created(resolved.exists(), data)
-                json_mutated = False
-                for op in ops:
-                    key = "/".join(op.json_path)
-                    present, current_val = _json_get_nested(data, op.json_path)
-                    if op.kind is EditOpKind.JSON_SET_PATH:
-                        if present and current_val == op.value:
-                            record.remember(key, op.value)
-                            recorded_ops.append(
-                                {"kind": op.kind.value, "json_path": list(op.json_path)}
+                    pre_sha256 = None
+                    backup_path = None
+
+                # Fail closed on malformed, unrelated, or legacy flat ownership records
+                # (whether standalone or coexisting): never adopt, mutate, or trust them.
+                record_path = record_state_dir / f"{resolved.name}.owned.json"
+                if ownership_state_dir is None:
+                    legacy_path = legacy_record_dir / f"{resolved.name}.owned.json"
+                    if legacy_path != record_path and (
+                        legacy_path.exists() or _is_symlink_or_junction(legacy_path)
+                    ):
+                        raise HarnessError(
+                            f"{target_path}: legacy ownership record found; "
+                            "refusing without automatic migration"
+                        )
+                rec_exists, rec_valid = _inspect_ownership_record(record_path)
+                if rec_exists and not rec_valid:
+                    raise HarnessError(
+                        f"{target_path}: ownership record is corrupt or malformed; "
+                        "refusing to modify client file"
+                    )
+                record = OwnershipRecord(resolved, state_dir=record_state_dir)
+                if rec_exists and rec_valid:
+                    if prior_entry is None or not _record_belongs_to_manifest_entry(
+                        record, prior_entry
+                    ):
+                        raise HarnessError(
+                            f"{target_path}: unrelated ownership record found; "
+                            "refusing to adopt or modify client file"
+                        )
+                prev_record_bytes = record.path.read_bytes() if record.path.is_file() else None
+
+                def _assert_snapshot_unchanged(_target: Path | None = None) -> None:
+                    _assert_no_symlink_in_path(target_path)
+                    live_exists = resolved.is_file()
+                    if live_exists != had_pre_file or (
+                        live_exists and resolved.read_bytes() != pre_bytes
+                    ):
+                        raise HarnessError(
+                            f"{target_path} was modified concurrently before write; "
+                            "aborted without overwriting external edits"
+                        )
+
+                null_containers: set[str] = (
+                    {
+                        item
+                        for item in prior_entry.get("null_containers", [])
+                        if isinstance(item, str) and item
+                    }
+                    if prior_entry is not None
+                    and isinstance(prior_entry.get("null_containers"), list)
+                    else set()
+                )
+
+                def _ensure_backup() -> Path | None:
+                    nonlocal backup_path, pre_sha256
+                    if (
+                        exact_restore_allowed
+                        and backup_path is None
+                        and existed_before
+                        and resolved.is_file()
+                    ):
+                        bdir = _backup_dir_for(resolved, manifest_dir=manifest_dir)
+                        backup_path = create_owner_backup(
+                            resolved,
+                            backup_dir=bdir,
+                            symlink_policy=policy,
+                        )
+                        if pre_sha256 is None:
+                            pre_sha256 = _sha256_bytes(resolved.read_bytes())
+                    return backup_path
+
+                target_changed = False
+                client_write_completed = False
+                written_bytes: bytes | None = None
+                prior_ops_snapshot: list[dict[str, Any]] = (
+                    list(prior_entry.get("ops", []))
+                    if prior_entry is not None and isinstance(prior_entry.get("ops"), list)
+                    else []
+                )
+                recorded_ops: list[dict[str, Any]] = list(prior_ops_snapshot)
+                prior_markers: set[str] = {
+                    str(item.get("marker_name", DEFAULT_MARKER_NAME))
+                    for item in recorded_ops
+                    if isinstance(item, dict)
+                    and item.get("kind") == EditOpKind.MANAGED_SECTION.value
+                }
+
+                def _dedup_ops(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                    # Keep the latest entry for any identical (kind, json_path/marker_name).
+                    keyed: dict[tuple[Any, ...], dict[str, Any]] = {}
+                    order: list[tuple[Any, ...]] = []
+                    for item in items:
+                        if item.get("kind") in (
+                            EditOpKind.JSON_SET_PATH.value,
+                            EditOpKind.JSON_DELETE_PATH.value,
+                        ):
+                            ident: tuple[Any, ...] = (
+                                item.get("kind"),
+                                tuple(item.get("json_path", ())),
                             )
+                        elif item.get("kind") == EditOpKind.MANAGED_SECTION.value:
+                            ident = (item.get("kind"), item.get("marker_name", DEFAULT_MARKER_NAME))
+                        else:
+                            ident = (item.get("kind"),)
+                        if ident not in keyed:
+                            order.append(ident)
+                        keyed[ident] = item
+                    return [keyed[ident] for ident in order]
+
+                def _build_entry(
+                    post_sha: str | None,
+                    *,
+                    pending_post_sha: str | None = None,
+                    ops_override: list[dict[str, Any]] | None = None,
+                    pending_ops: list[dict[str, Any]] | None = None,
+                ) -> dict[str, Any]:
+                    entry: dict[str, Any] = {
+                        "target": str(target_path),
+                        "symlink_policy": policy.value,
+                        "existed_before": existed_before,
+                        "exact_restore_allowed": exact_restore_allowed,
+                        "backup_path": str(backup_path) if backup_path is not None else None,
+                        "pre_sha256": pre_sha256 if backup_path is not None else None,
+                        "post_sha256": post_sha,
+                        "ops": _dedup_ops(
+                            ops_override if ops_override is not None else recorded_ops
+                        ),
+                    }
+                    if pending_post_sha is not None:
+                        entry["pending_post_sha256"] = pending_post_sha
+                    if pending_ops is not None:
+                        entry["pending_ops"] = _dedup_ops(pending_ops)
+                    if saved_file_mode is not None:
+                        entry["file_mode"] = saved_file_mode
+                    if null_containers:
+                        entry["null_containers"] = sorted(null_containers)
+                    return entry
+
+                def _rollback_target(*, is_json: bool, original_exc: BaseException) -> None:
+                    # Roll back client bytes, ownership record, and manifest entry safely.
+                    # Never overwrite/delete a concurrently modified client file, and never
+                    # discard the recovery checkpoint if rollback itself cannot complete.
+                    nonlocal exact_restore_allowed, backup_path, pre_sha256
+                    if client_write_completed:
+
+                        def _assert_written_unchanged(_t: Path | None = None) -> None:
+                            _assert_no_symlink_in_path(target_path)
+                            cur_bytes = resolved.read_bytes() if resolved.is_file() else None
+                            if written_bytes is not None and cur_bytes != written_bytes:
+                                raise HarnessError(
+                                    f"Concurrent client edit detected during rollback of {target_path}"
+                                )
+
+                        try:
+                            live_bytes = resolved.read_bytes() if resolved.is_file() else None
+                        except OSError as rb_exc:
+                            raise HarnessError(
+                                f"Rollback verification failed for {target_path}; "
+                                f"retained recovery checkpoint: {rb_exc}"
+                            ) from original_exc
+                        if written_bytes is not None and live_bytes != written_bytes:
+                            exact_restore_allowed = False
+                            backup_path = None
+                            pre_sha256 = None
+                            updated_entries[target_key] = _build_entry(post_sha=None)
+                            with contextlib.suppress(Exception):
+                                _persist_manifest()
+                            raise HarnessError(
+                                f"Failed to finalize {target_path} after a concurrent client edit; "
+                                f"preserved client file and retained recovery checkpoint: {original_exc}"
+                            ) from original_exc
+                        try:
+                            if had_pre_file:
+                                atomic_write_bytes(
+                                    resolved,
+                                    pre_bytes,
+                                    mode=orig_mode,
+                                    symlink_policy=policy,
+                                    before_replace=_assert_written_unchanged,
+                                )
+                            elif resolved.exists():
+                                _assert_written_unchanged()
+                                resolved.unlink()
+                        except HarnessError:
+                            exact_restore_allowed = False
+                            backup_path = None
+                            pre_sha256 = None
+                            updated_entries[target_key] = _build_entry(post_sha=None)
+                            with contextlib.suppress(Exception):
+                                _persist_manifest()
+                            raise
+                        except OSError as rb_exc:
+                            raise HarnessError(
+                                f"Rollback of {target_path} failed; "
+                                f"retained recovery checkpoint: {rb_exc}"
+                            ) from original_exc
+                    try:
+                        if prev_record_bytes is not None:
+                            atomic_write_bytes(record.path, prev_record_bytes, mode=0o600)
+                        elif record.path.exists():
+                            record.path.unlink()
+                    except OSError as rb_exc:
+                        raise HarnessError(
+                            f"Ownership rollback for {target_path} failed; "
+                            f"retained recovery checkpoint: {rb_exc}"
+                        ) from original_exc
+                    try:
+                        if prior_entry is not None:
+                            updated_entries[target_key] = prior_entry
+                        else:
+                            updated_entries.pop(target_key, None)
+                        if updated_entries:
+                            _persist_manifest()
+                        else:
+                            manifest_path.unlink(missing_ok=True)
+                    except Exception as rb_exc:
+                        raise HarnessError(
+                            f"Manifest rollback for {target_path} failed; "
+                            f"recovery checkpoint may remain: {rb_exc}"
+                        ) from original_exc
+
+                kinds = {op.kind for op in ops}
+                is_json_batch = kinds <= {EditOpKind.JSON_SET_PATH, EditOpKind.JSON_DELETE_PATH}
+                is_managed_batch = kinds == {EditOpKind.MANAGED_SECTION}
+                is_text_batch = kinds == {EditOpKind.TEXT_FILE}
+                if not (is_json_batch or is_managed_batch or is_text_batch):
+                    raise EditPlanViolationError(
+                        f"Cannot mix incompatible edit kinds on the same target: {target_path}"
+                    )
+                prior_pending_ops = (
+                    list(prior_entry.get("pending_ops", []))
+                    if prior_entry is not None and isinstance(prior_entry.get("pending_ops"), list)
+                    else []
+                )
+                prior_kinds = {
+                    str(item.get("kind", ""))
+                    for item in (*prior_ops_snapshot, *prior_pending_ops)
+                    if isinstance(item, dict)
+                }
+                if prior_kinds:
+                    prior_family = (
+                        "json"
+                        if prior_kinds
+                        <= {
+                            EditOpKind.JSON_SET_PATH.value,
+                            EditOpKind.JSON_DELETE_PATH.value,
+                        }
+                        else (
+                            "managed"
+                            if prior_kinds == {EditOpKind.MANAGED_SECTION.value}
+                            else (
+                                "text" if prior_kinds == {EditOpKind.TEXT_FILE.value} else "other"
+                            )
+                        )
+                    )
+                    current_family = (
+                        "json" if is_json_batch else ("managed" if is_managed_batch else "text")
+                    )
+                    if prior_family != current_family:
+                        raise EditPlanViolationError(
+                            f"Cannot switch target {target_path} across edit kinds "
+                            f"({prior_family} -> {current_family})"
+                        )
+
+                if prior_entry is not None and (
+                    prior_entry.get("pending_post_sha256") is not None
+                    or prior_entry.get("pending_ops") is not None
+                ):
+                    raise HarnessError(
+                        f"{target_path}: prior interrupted --default on checkpoint is pending "
+                        f"recovery; run `tokenpak integrate {plan.adapter_name} --default off` "
+                        "before applying again"
+                    )
+
+                if is_json_batch:
+                    # Parse strictly from our initial snapshot (pre_bytes) using the same
+                    # strict finite-number, surrogate, and recursion guards as read_json_object.
+                    data = (
+                        parse_json_object_bytes(pre_bytes, resolved, reject_unencodable=True)
+                        if had_pre_file
+                        else {}
+                    )
+                    if had_pre_file:
+                        record.trust_created(True, data)
+                    json_mutated = False
+                    pending_applied_indices: list[int] = []
+                    for op in ops:
+                        key = _json_ownership_key(op.json_path)
+                        present, current_val = _json_get_nested(data, op.json_path)
+                        if op.kind is EditOpKind.JSON_SET_PATH:
+                            if present and value_digest(current_val) == value_digest(op.value):
+                                if record.owns(key, current_val):
+                                    recorded_ops.append(
+                                        {
+                                            "kind": op.kind.value,
+                                            "json_path": list(op.json_path),
+                                            "value_sha256": value_digest(op.value),
+                                        }
+                                    )
+                                    outcomes.append(
+                                        AppliedOpOutcome(
+                                            target=target_path,
+                                            kind=op.kind,
+                                            status="unchanged",
+                                            detail=f"{key} already set",
+                                            backup_path=backup_path,
+                                        )
+                                    )
+                                else:
+                                    warn = (
+                                        f"{target_path} {key} already matches planned value but is "
+                                        "user-owned; preserving without claiming ownership"
+                                    )
+                                    warnings.append(warn)
+                                    outcomes.append(
+                                        AppliedOpOutcome(
+                                            target=target_path,
+                                            kind=op.kind,
+                                            status="preserved",
+                                            detail=warn,
+                                        )
+                                    )
+                                continue
+                            if present and not record.owns(key, current_val):
+                                warn = record.warning_for(key, current_val) or (
+                                    f"{target_path} {key} is user-owned; preserving existing value"
+                                )
+                                warnings.append(warn)
+                                outcomes.append(
+                                    AppliedOpOutcome(
+                                        target=target_path,
+                                        kind=op.kind,
+                                        status="preserved",
+                                        detail=warn,
+                                    )
+                                )
+                                continue
+                            pre_anc_owned = _snapshot_ancestor_ownership(
+                                data, op.json_path, recorded_ops, record
+                            )
+                            created_containers, new_nulls = _json_set_nested(
+                                data, op.json_path, op.value
+                            )
+                            record.created.update(created_containers)
+                            null_containers.update(new_nulls)
+                            record.remember(key, op.value)
+                            recorded_ops[:] = [
+                                item
+                                for item in recorded_ops
+                                if not (
+                                    isinstance(item, dict)
+                                    and item.get("kind") == EditOpKind.JSON_DELETE_PATH.value
+                                    and isinstance(item.get("json_path"), list)
+                                    and len(item["json_path"]) <= len(op.json_path)
+                                    and tuple(item["json_path"])
+                                    == op.json_path[: len(item["json_path"])]
+                                )
+                            ]
+                            recorded_ops.append(
+                                {
+                                    "kind": op.kind.value,
+                                    "json_path": list(op.json_path),
+                                    "value_sha256": value_digest(op.value),
+                                }
+                            )
+                            _sync_nested_json_ownership(
+                                data,
+                                op.json_path,
+                                recorded_ops,
+                                record,
+                                pre_anc_owned=pre_anc_owned,
+                                null_containers=null_containers,
+                            )
+                            json_mutated = True
+                            pending_applied_indices.append(len(outcomes))
                             outcomes.append(
                                 AppliedOpOutcome(
                                     target=target_path,
                                     kind=op.kind,
-                                    status="unchanged",
-                                    detail=f"{key} already set",
+                                    status="applied",
+                                    detail=op.description,
                                     backup_path=backup_path,
                                 )
                             )
-                            continue
-                        if present and not record.owns(key, current_val):
-                            warn = record.warning_for(key, current_val) or (
-                                f"{target_path} {key} is user-owned; preserving existing value"
+                        else:  # JSON_DELETE_PATH
+                            if not present:
+                                outcomes.append(
+                                    AppliedOpOutcome(
+                                        target=target_path,
+                                        kind=op.kind,
+                                        status="unchanged",
+                                        detail=f"{key} already absent",
+                                    )
+                                )
+                                continue
+                            if not record.owns(key, current_val):
+                                warn = record.warning_for(key, current_val) or (
+                                    f"{target_path} {key} is user-owned; skipping delete"
+                                )
+                                warnings.append(warn)
+                                outcomes.append(
+                                    AppliedOpOutcome(
+                                        target=target_path,
+                                        kind=op.kind,
+                                        status="preserved",
+                                        detail=warn,
+                                    )
+                                )
+                                continue
+                            pre_anc_owned = _snapshot_ancestor_ownership(
+                                data, op.json_path, recorded_ops, record
                             )
-                            warnings.append(warn)
+                            _json_delete_nested(
+                                data,
+                                op.json_path,
+                                created_containers=record.created,
+                                null_containers=null_containers,
+                            )
+                            record.forget(key)
+                            recorded_ops[:] = [
+                                item
+                                for item in recorded_ops
+                                if not (
+                                    isinstance(item, dict)
+                                    and item.get("kind") == EditOpKind.JSON_SET_PATH.value
+                                    and item.get("json_path") == list(op.json_path)
+                                )
+                            ]
+                            recorded_ops.append(
+                                {
+                                    "kind": op.kind.value,
+                                    "json_path": list(op.json_path),
+                                }
+                            )
+                            _sync_nested_json_ownership(
+                                data,
+                                op.json_path,
+                                recorded_ops,
+                                record,
+                                pre_anc_owned=pre_anc_owned,
+                                null_containers=null_containers,
+                            )
+                            json_mutated = True
+                            pending_applied_indices.append(len(outcomes))
                             outcomes.append(
                                 AppliedOpOutcome(
                                     target=target_path,
                                     kind=op.kind,
-                                    status="preserved",
-                                    detail=warn,
+                                    status="applied",
+                                    detail=op.description,
+                                    backup_path=backup_path,
                                 )
                             )
-                            continue
+                    if json_mutated:
+                        if not existed_before and not had_pre_file:
+                            record.created.add("file")
+                        # Validate and serialize exact output bytes BEFORE creating backups
+                        # or writing a checkpoint manifest so unencodable text raises a clean
+                        # ValueError naming the JSON field without leaving artifacts behind.
+                        serialized_json = _serialize_json_object(resolved, data)
+                        written_bytes = serialized_json.encode("utf-8")
                         _ensure_backup()
-                        created_containers = _json_set_nested(data, op.json_path, op.value)
-                        record.created.update(created_containers)
-                        record.remember(key, op.value)
-                        recorded_ops.append(
-                            {"kind": op.kind.value, "json_path": list(op.json_path)}
-                        )
-                        json_mutated = True
-                        outcomes.append(
-                            AppliedOpOutcome(
-                                target=target_path,
-                                kind=op.kind,
-                                status="applied",
-                                detail=op.description,
+                        for idx in pending_applied_indices:
+                            prev_out = outcomes[idx]
+                            outcomes[idx] = AppliedOpOutcome(
+                                target=prev_out.target,
+                                kind=prev_out.kind,
+                                status=prev_out.status,
+                                detail=prev_out.detail,
                                 backup_path=backup_path,
                             )
+                        updated_entries[target_key] = _build_entry(
+                            post_sha=prior_post if isinstance(prior_post, str) else None,
+                            ops_override=prior_ops_snapshot,
+                            pending_post_sha=_sha256_bytes(written_bytes),
+                            pending_ops=recorded_ops,
                         )
-                    else:  # JSON_DELETE_PATH
-                        if not present:
-                            outcomes.append(
-                                AppliedOpOutcome(
-                                    target=target_path,
-                                    kind=op.kind,
-                                    status="unchanged",
-                                    detail=f"{key} already absent",
-                                )
-                            )
-                            continue
-                        if not record.owns(key, current_val):
-                            warn = record.warning_for(key, current_val) or (
-                                f"{target_path} {key} is user-owned; skipping delete"
-                            )
-                            warnings.append(warn)
-                            outcomes.append(
-                                AppliedOpOutcome(
-                                    target=target_path,
-                                    kind=op.kind,
-                                    status="preserved",
-                                    detail=warn,
-                                )
-                            )
-                            continue
-                        _ensure_backup()
-                        _json_delete_nested(data, op.json_path, created_containers=record.created)
-                        record.forget(key)
-                        json_mutated = True
-                        outcomes.append(
-                            AppliedOpOutcome(
-                                target=target_path,
-                                kind=op.kind,
-                                status="applied",
-                                detail=op.description,
-                                backup_path=backup_path,
-                            )
+                        _persist_manifest()
+                        file_mode = next(
+                            (op.file_mode for op in ops if op.file_mode is not None), orig_mode
                         )
-                if json_mutated:
-                    file_mode = next((op.file_mode for op in ops if op.file_mode is not None), None)
-                    write_json_object(resolved, data, mode=file_mode, symlink_policy=policy)
-                    record.wrote(data)
-                    record.save()
-                    target_changed = True
-                elif record.owned or record.created:
-                    record.wrote(data)
-                    record.save()
-            else:
-                for op in ops:
-                    if op.kind is EditOpKind.MANAGED_SECTION:
-                        existing_text = (
-                            resolved.read_bytes().decode("utf-8") if resolved.is_file() else ""
-                        )
+                        try:
+                            _assert_snapshot_unchanged()
+                            write_json_object(
+                                resolved,
+                                data,
+                                mode=file_mode,
+                                symlink_policy=policy,
+                                before_replace=_assert_snapshot_unchanged,
+                            )
+                            client_write_completed = True
+                            record.wrote(data)
+                            record.save()
+                        except Exception as exc:
+                            _rollback_target(is_json=True, original_exc=exc)
+                            raise
+                        target_changed = True
+                elif is_managed_batch:
+                    # Build the target's complete managed-section output from ONE consistent
+                    # in-memory snapshot so multiple sections targeting the same file can
+                    # never reread and absorb concurrent user edits between writes.
+                    working_text = pre_bytes.decode("utf-8") if had_pre_file else ""
+                    if had_pre_file:
+                        record.trust_created(True, working_text)
+                    section_mutated = False
+                    pending_applied_indices = []
+                    for op in ops:
                         state, detail = managed_section_state(
-                            existing_text,
+                            working_text,
                             marker_name=op.marker_name,
                         )
                         if state in ("user-edited", "ambiguous"):
@@ -1180,14 +2679,36 @@ def apply_edit_plan(
                                 )
                             )
                             continue
+                        if state != "absent" and op.marker_name not in prior_markers:
+                            warn = (
+                                f"{target_path}: existing managed section ({op.marker_name!r}) "
+                                "is owned externally; preserving without claiming ownership"
+                            )
+                            warnings.append(warn)
+                            outcomes.append(
+                                AppliedOpOutcome(
+                                    target=target_path,
+                                    kind=op.kind,
+                                    status="preserved",
+                                    detail=warn,
+                                )
+                            )
+                            continue
                         merged = merge_managed_section(
-                            existing_text,
+                            working_text,
                             op.content,
                             marker_name=op.marker_name,
                         )
-                        if merged == existing_text and resolved.is_file():
+                        if merged == working_text and (had_pre_file or section_mutated):
+                            unchanged_sha = record.current_digest(
+                                "managed_section"
+                            ) or value_digest(working_text)
                             recorded_ops.append(
-                                {"kind": op.kind.value, "marker_name": op.marker_name}
+                                {
+                                    "kind": op.kind.value,
+                                    "marker_name": op.marker_name,
+                                    "value_sha256": unchanged_sha,
+                                }
                             )
                             outcomes.append(
                                 AppliedOpOutcome(
@@ -1198,15 +2719,11 @@ def apply_edit_plan(
                                 )
                             )
                             continue
-                        _ensure_backup()
-                        atomic_write_text(
-                            resolved,
-                            merged,
-                            mode=op.file_mode,
-                            symlink_policy=policy,
-                        )
+                        working_text = merged
+                        section_mutated = True
                         recorded_ops.append({"kind": op.kind.value, "marker_name": op.marker_name})
-                        target_changed = True
+                        prior_markers.add(op.marker_name)
+                        pending_applied_indices.append(len(outcomes))
                         outcomes.append(
                             AppliedOpOutcome(
                                 target=target_path,
@@ -1216,17 +2733,76 @@ def apply_edit_plan(
                                 backup_path=backup_path,
                             )
                         )
-                    elif op.kind is EditOpKind.TEXT_FILE:
-                        existing_text = (
-                            resolved.read_bytes().decode("utf-8") if resolved.is_file() else None
+                    if section_mutated:
+                        if not existed_before and not had_pre_file:
+                            record.created.add("file")
+                        try:
+                            written_bytes = working_text.encode("utf-8")
+                        except UnicodeEncodeError:
+                            raise ValueError(
+                                f"{target_path} content cannot be encoded as UTF-8; left unchanged"
+                            ) from None
+                        final_text_digest = value_digest(working_text)
+                        recorded_ops[:] = [
+                            {**item, "value_sha256": final_text_digest}
+                            for item in recorded_ops
+                            if isinstance(item, dict)
+                            and item.get("kind") == EditOpKind.MANAGED_SECTION.value
+                        ]
+                        _ensure_backup()
+                        for idx in pending_applied_indices:
+                            prev_out = outcomes[idx]
+                            outcomes[idx] = AppliedOpOutcome(
+                                target=prev_out.target,
+                                kind=prev_out.kind,
+                                status=prev_out.status,
+                                detail=prev_out.detail,
+                                backup_path=backup_path,
+                            )
+                        updated_entries[target_key] = _build_entry(
+                            post_sha=prior_post if isinstance(prior_post, str) else None,
+                            ops_override=prior_ops_snapshot,
+                            pending_post_sha=_sha256_bytes(written_bytes),
+                            pending_ops=recorded_ops,
                         )
-                        if existing_text is not None:
-                            record.trust_created(True, existing_text)
-                            if existing_text == op.content:
-                                record.remember("file", op.content)
-                                record.wrote(op.content)
-                                record.save()
-                                recorded_ops.append({"kind": op.kind.value})
+                        _persist_manifest()
+                        file_mode = next(
+                            (op.file_mode for op in ops if op.file_mode is not None), orig_mode
+                        )
+                        try:
+                            _assert_snapshot_unchanged()
+                            atomic_write_text(
+                                resolved,
+                                working_text,
+                                mode=file_mode,
+                                symlink_policy=policy,
+                                before_replace=_assert_snapshot_unchanged,
+                            )
+                            client_write_completed = True
+                            record.remember("managed_section", working_text)
+                            record.wrote(working_text)
+                            record.save()
+                        except Exception as exc:
+                            _rollback_target(is_json=False, original_exc=exc)
+                            raise
+                        target_changed = True
+                else:  # is_text_batch
+                    if len(ops) > 1:
+                        raise EditPlanViolationError(
+                            f"Multiple TEXT_FILE operations on the same target are not supported: {target_path}"
+                        )
+                    op = ops[0]
+                    existing_text = pre_bytes.decode("utf-8") if had_pre_file else None
+                    if existing_text is not None:
+                        record.trust_created(True, existing_text)
+                        if existing_text == op.content:
+                            if record.owns("file", existing_text):
+                                recorded_ops[:] = [
+                                    {
+                                        "kind": op.kind.value,
+                                        "value_sha256": value_digest(existing_text),
+                                    }
+                                ]
                                 outcomes.append(
                                     AppliedOpOutcome(
                                         target=target_path,
@@ -1235,10 +2811,10 @@ def apply_edit_plan(
                                         detail="file already matches planned content",
                                     )
                                 )
-                                continue
-                            if not record.owns("file", existing_text):
-                                warn = record.warning_for("file", existing_text) or (
-                                    f"{target_path} is user-owned; preserving existing file"
+                            else:
+                                warn = (
+                                    f"{target_path} already matches planned content but is "
+                                    "user-owned; preserving without claiming ownership"
                                 )
                                 warnings.append(warn)
                                 outcomes.append(
@@ -1249,20 +2825,106 @@ def apply_edit_plan(
                                         detail=warn,
                                     )
                                 )
-                                continue
+                            target_changed = False
+                        elif not record.owns("file", existing_text):
+                            warn = record.warning_for("file", existing_text) or (
+                                f"{target_path} is user-owned; preserving existing file"
+                            )
+                            warnings.append(warn)
+                            outcomes.append(
+                                AppliedOpOutcome(
+                                    target=target_path,
+                                    kind=op.kind,
+                                    status="preserved",
+                                    detail=warn,
+                                )
+                            )
+                            target_changed = False
                         else:
-                            record.created.add("file")
+                            try:
+                                written_bytes = op.content.encode("utf-8")
+                            except UnicodeEncodeError:
+                                raise ValueError(
+                                    f"{target_path} content cannot be encoded as UTF-8; left unchanged"
+                                ) from None
+                            _ensure_backup()
+                            recorded_ops[:] = [
+                                {
+                                    "kind": op.kind.value,
+                                    "value_sha256": value_digest(op.content),
+                                }
+                            ]
+                            updated_entries[target_key] = _build_entry(
+                                post_sha=prior_post if isinstance(prior_post, str) else None,
+                                ops_override=prior_ops_snapshot,
+                                pending_post_sha=_sha256_bytes(written_bytes),
+                                pending_ops=recorded_ops,
+                            )
+                            _persist_manifest()
+                            try:
+                                _assert_snapshot_unchanged()
+                                atomic_write_text(
+                                    resolved,
+                                    op.content,
+                                    mode=op.file_mode if op.file_mode is not None else orig_mode,
+                                    symlink_policy=policy,
+                                    before_replace=_assert_snapshot_unchanged,
+                                )
+                                client_write_completed = True
+                                record.remember("file", op.content)
+                                record.wrote(op.content)
+                                record.save()
+                            except Exception as exc:
+                                _rollback_target(is_json=False, original_exc=exc)
+                                raise
+                            target_changed = True
+                            outcomes.append(
+                                AppliedOpOutcome(
+                                    target=target_path,
+                                    kind=op.kind,
+                                    status="applied",
+                                    detail=op.description,
+                                    backup_path=backup_path,
+                                )
+                            )
+                    else:
+                        try:
+                            written_bytes = op.content.encode("utf-8")
+                        except UnicodeEncodeError:
+                            raise ValueError(
+                                f"{target_path} content cannot be encoded as UTF-8; left unchanged"
+                            ) from None
+                        record.created.add("file")
                         _ensure_backup()
-                        atomic_write_text(
-                            resolved,
-                            op.content,
-                            mode=op.file_mode,
-                            symlink_policy=policy,
+                        recorded_ops[:] = [
+                            {
+                                "kind": op.kind.value,
+                                "value_sha256": value_digest(op.content),
+                            }
+                        ]
+                        updated_entries[target_key] = _build_entry(
+                            post_sha=prior_post if isinstance(prior_post, str) else None,
+                            ops_override=prior_ops_snapshot,
+                            pending_post_sha=_sha256_bytes(written_bytes),
+                            pending_ops=recorded_ops,
                         )
-                        record.remember("file", op.content)
-                        record.wrote(op.content)
-                        record.save()
-                        recorded_ops.append({"kind": op.kind.value})
+                        _persist_manifest()
+                        try:
+                            _assert_snapshot_unchanged()
+                            atomic_write_text(
+                                resolved,
+                                op.content,
+                                mode=op.file_mode,
+                                symlink_policy=policy,
+                                before_replace=_assert_snapshot_unchanged,
+                            )
+                            client_write_completed = True
+                            record.remember("file", op.content)
+                            record.wrote(op.content)
+                            record.save()
+                        except Exception as exc:
+                            _rollback_target(is_json=False, original_exc=exc)
+                            raise
                         target_changed = True
                         outcomes.append(
                             AppliedOpOutcome(
@@ -1273,44 +2935,54 @@ def apply_edit_plan(
                                 backup_path=backup_path,
                             )
                         )
+
+                if target_changed:
+                    # Derive post_sha256 STRICTLY from TokenPak's own serialized output.
+                    # If the live file already differs (concurrent client save), disable
+                    # exact restore permanently so revert can never clobber or delete it.
+                    expected_sha = (
+                        _sha256_bytes(written_bytes) if written_bytes is not None else None
+                    )
+                    observed_sha = (
+                        _sha256_bytes(resolved.read_bytes()) if resolved.is_file() else None
+                    )
+                    if expected_sha is not None and observed_sha != expected_sha:
+                        exact_restore_allowed = False
+                        backup_path = None
+                        pre_sha256 = None
+                        post_sha256: str | None = None
                     else:
-                        raise EditPlanViolationError(
-                            f"Cannot mix JSON and non-JSON edits on the same target: {target_path}"
-                        )
+                        post_sha256 = expected_sha if exact_restore_allowed else None
+                    updated_entries[target_key] = _build_entry(
+                        post_sha=post_sha256,
+                        pending_post_sha=None,
+                    )
+                    try:
+                        _persist_manifest()
+                    except Exception as exc:
+                        _rollback_target(is_json=is_json_batch, original_exc=exc)
+                        raise
+                elif diverged_from_prior and recorded_ops:
+                    # Persist disabled exact-restore state so subsequent `--default off`
+                    # never uses the stale backup after an intervening user edit.
+                    updated_entries[target_key] = _build_entry(post_sha=None)
+                    _persist_manifest()
+                elif recorded_ops and target_key not in updated_entries:
+                    post_sha256 = (
+                        _sha256_bytes(resolved.read_bytes())
+                        if exact_restore_allowed and resolved.is_file()
+                        else None
+                    )
+                    updated_entries[target_key] = _build_entry(post_sha=post_sha256)
+                    _persist_manifest()
 
-            if target_changed or recorded_ops:
-                # Deduplicate recorded ops while preserving order.
-                dedup_ops: list[dict[str, Any]] = []
-                for item in recorded_ops:
-                    if item not in dedup_ops:
-                        dedup_ops.append(item)
-                post_sha256 = _sha256_bytes(resolved.read_bytes()) if resolved.is_file() else None
-                updated_entries[str(target_path)] = {
-                    "target": str(target_path),
-                    "symlink_policy": policy.value,
-                    "existed_before": existed_before,
-                    "backup_path": str(backup_path) if backup_path is not None else None,
-                    "pre_sha256": pre_sha256,
-                    "post_sha256": post_sha256,
-                    "ops": dedup_ops,
-                }
-
-    if updated_entries:
-        payload = {
-            "version": _MANIFEST_VERSION,
-            "adapter_name": plan.adapter_name,
-            "applied_at": _now_iso(),
-            "targets": list(updated_entries.values()),
-        }
-        write_json_object(manifest_path, payload, mode=0o600)
-
-    return ApplyResult(
-        adapter_name=plan.adapter_name,
-        dry_run=False,
-        outcomes=tuple(outcomes),
-        warnings=tuple(warnings),
-        manifest_path=manifest_path if updated_entries else None,
-    )
+        return ApplyResult(
+            adapter_name=plan.adapter_name,
+            dry_run=False,
+            outcomes=tuple(outcomes),
+            warnings=tuple(warnings),
+            manifest_path=manifest_path if updated_entries else None,
+        )
 
 
 def revert_adapter_state(
@@ -1322,299 +2994,313 @@ def revert_adapter_state(
 ) -> RevertResult:
     """Revert global edits previously recorded for *adapter_name* without importing the adapter.
 
-    - If a file is unchanged since ``--default on``, restores exact pre-``on``
-      bytes from the owner-only backup (or deletes newly created files).
-    - If the user edited the file after ``--default on``, performs surgical
-      removal of only TokenPak-owned keys/sections and preserves user edits
-      (including :attr:`OwnershipStatus.HISTORICAL_AMBIGUOUS` warnings).
+    Enforces the narrow fail-closed contract:
+    - Restores exact pre-``on`` bytes from an owner-only pre-edit backup (or
+      removes a TokenPak-created file) ONLY when ``exact_restore_allowed`` is
+      explicitly ``True``, live bytes match TokenPak's recorded ``post_sha256``
+      (or interrupted ``pending_post_sha256``), ownership digests verify against
+      the live content, and no symlink or junction exists in the path.
+    - If a file was modified after ``--default on``, leaves it completely
+      untouched (no merge with later edits) and reports ``status="preserved"``.
+    - If any target fails verification (empty/unknown ops, symlink/junction,
+      corrupt/legacy/unrelated ownership record, missing/unsafe/permissive
+      backup, or concurrent modification), retains that target in the manifest
+      with ``status="failed"`` without modifying client files or records.
     """
     validate_harness_name(adapter_name)
-    manifest_path = _manifest_path_for(adapter_name, manifest_dir=manifest_dir)
-    manifest = _load_applied_manifest(manifest_path)
-    targets = manifest.get("targets", [])
-    if not isinstance(targets, list) or not targets:
-        return RevertResult(
-            adapter_name=adapter_name,
-            dry_run=dry_run,
-            outcomes=(),
-            warnings=(),
-        )
-
-    outcomes: list[RevertedTargetOutcome] = []
-    warnings: list[str] = []
+    manifest_root, backup_root = _checked_manifest_dirs(manifest_dir=manifest_dir)
+    manifest_path = manifest_root / f"{adapter_name}.json"
 
     if dry_run:
-        for entry in reversed(targets):
-            if not isinstance(entry, dict) or not isinstance(entry.get("target"), str):
-                continue
-            outcomes.append(
-                RevertedTargetOutcome(
-                    target=Path(entry["target"]),
-                    status="preview",
-                    detail="would revert TokenPak-owned edits",
-                )
+        manifest = _load_applied_manifest(
+            manifest_path,
+            expected_adapter_name=adapter_name,
+            backup_root=backup_root,
+        )
+        targets = manifest.get("targets", [])
+        if not isinstance(targets, list) or not targets:
+            return RevertResult(
+                adapter_name=adapter_name,
+                dry_run=True,
+                outcomes=(),
+                warnings=(),
             )
+        preview_outcomes = tuple(
+            RevertedTargetOutcome(
+                target=Path(entry["target"]),
+                status="preview",
+                detail="would revert TokenPak-owned edits",
+            )
+            for entry in reversed(targets)
+            if isinstance(entry, dict) and isinstance(entry.get("target"), str)
+        )
         return RevertResult(
             adapter_name=adapter_name,
             dry_run=True,
-            outcomes=tuple(outcomes),
-            warnings=tuple(warnings),
+            outcomes=preview_outcomes,
+            warnings=(),
         )
 
-    for entry in reversed(targets):
-        if not isinstance(entry, dict) or not isinstance(entry.get("target"), str):
-            continue
-        target_path = Path(entry["target"])
-        policy_raw = entry.get("symlink_policy", SymlinkPolicy.PRESERVE_WRITE_TARGET.value)
-        policy = (
-            SymlinkPolicy.REFUSE
-            if policy_raw == SymlinkPolicy.REFUSE.value
-            else SymlinkPolicy.PRESERVE_WRITE_TARGET
-        )
-        existed_before = bool(entry.get("existed_before", True))
-        backup_raw = entry.get("backup_path")
-        backup_path = Path(backup_raw) if isinstance(backup_raw, str) and backup_raw else None
-        post_sha256 = entry.get("post_sha256")
-        ops = entry.get("ops", [])
-        lock_state_dir = (
-            ownership_state_dir
-            if ownership_state_dir is not None
-            else external_state_dir_for(target_path)
-        )
+    manifest_lock_dir = external_state_dir_for(manifest_path)
 
-        with locked(target_path, state_dir=lock_state_dir, symlink_policy=policy) as resolved:
-            record = OwnershipRecord(resolved, state_dir=lock_state_dir)
-            if not resolved.exists():
-                record.owned.clear()
-                record.created.clear()
-                record.save()
+    with locked(manifest_path, state_dir=manifest_lock_dir, symlink_policy=SymlinkPolicy.REFUSE):
+        # Validate preserved.json BEFORE touching any client files or ownership records so a
+        # corrupt/symlinked preserved state fails closed without half-reverting a client file.
+        prior_preserved_entries = list_preserved_harness_entries(manifest_dir=manifest_dir)
+        manifest = _load_applied_manifest(
+            manifest_path,
+            expected_adapter_name=adapter_name,
+            backup_root=backup_root,
+        )
+        targets = manifest.get("targets", [])
+        if not isinstance(targets, list) or not targets:
+            # Prune any stale preserved.json entries for this adapter whose files were
+            # manually deleted by the user so future uninstalls are not blocked forever.
+            stale_absent: list[Path] = []
+            stale_outcomes: list[RevertedTargetOutcome] = []
+            for p_adp, p_tgt in prior_preserved_entries:
+                if p_adp != adapter_name:
+                    continue
+                p_path = Path(p_tgt)
+                if not p_path.exists() and not _is_symlink_or_junction(p_path):
+                    stale_absent.append(p_path)
+                    stale_outcomes.append(
+                        RevertedTargetOutcome(
+                            target=p_path,
+                            status="already_absent",
+                            detail="preserved client file no longer exists; cleared preservation marker",
+                        )
+                    )
+            if stale_absent:
+                _update_preserved_targets(
+                    adapter_name=adapter_name,
+                    manifest_dir=manifest_dir,
+                    remove=stale_absent,
+                )
+            return RevertResult(
+                adapter_name=adapter_name,
+                dry_run=False,
+                outcomes=tuple(stale_outcomes),
+                warnings=(),
+            )
+
+        outcomes: list[RevertedTargetOutcome] = []
+        warnings: list[str] = []
+        incomplete_entries: list[dict[str, Any]] = []
+        preserved_targets: list[Path] = []
+        preserved_records_to_clear: list[OwnershipRecord] = []
+        resolved_targets: list[Path] = []
+        manifest_target_keys: set[str] = {
+            _target_identity_key(Path(e["target"]))
+            for e in targets
+            if isinstance(e, dict) and isinstance(e.get("target"), str)
+        }
+
+        for entry in reversed(targets):
+            if not isinstance(entry, dict) or not isinstance(entry.get("target"), str):
+                continue
+            raw_target_path = Path(entry["target"])
+            try:
+                target_path = _assert_no_symlink_in_path(raw_target_path)
+            except SymlinkRefusedError as exc:
+                warn = f"{raw_target_path}: {exc}; retaining manifest"
+                warnings.append(warn)
+                incomplete_entries.append(entry)
                 outcomes.append(
                     RevertedTargetOutcome(
-                        target=target_path,
-                        status="already_absent",
-                        detail="file no longer exists",
+                        target=raw_target_path,
+                        status="failed",
+                        detail=warn,
                     )
                 )
                 continue
+            policy = SymlinkPolicy.REFUSE
+            existed_before = entry["existed_before"] is True
+            exact_restore_allowed = entry.get("exact_restore_allowed") is True
+            backup_raw = entry.get("backup_path")
+            backup_path = Path(backup_raw) if isinstance(backup_raw, str) and backup_raw else None
+            pre_sha256 = entry.get("pre_sha256")
+            post_sha256 = entry.get("post_sha256")
+            pending_post_sha256 = entry.get("pending_post_sha256")
+            saved_mode = entry.get("file_mode") if type(entry.get("file_mode")) is int else None
+            ops = entry.get("ops", [])
+            pending_ops = entry.get("pending_ops")
 
-            current_bytes = resolved.read_bytes()
-            current_sha256 = _sha256_bytes(current_bytes)
+            def _classify_ops(op_list: Any) -> tuple[bool, bool, bool]:
+                if not isinstance(op_list, list) or not op_list:
+                    return False, False, False
+                kinds = {str(item.get("kind", "")) for item in op_list if isinstance(item, dict)}
+                is_json = bool(kinds) and kinds <= {
+                    EditOpKind.JSON_SET_PATH.value,
+                    EditOpKind.JSON_DELETE_PATH.value,
+                }
+                is_text = kinds == {EditOpKind.TEXT_FILE.value}
+                is_managed = kinds == {EditOpKind.MANAGED_SECTION.value}
+                return is_json, is_text, is_managed
 
-            # Exact-byte fast path when nothing changed after `--default on`.
-            if isinstance(post_sha256, str) and current_sha256 == post_sha256:
-                if not existed_before:
-                    detail = remove_or_empty(resolved, target_path)
-                    record.owned.clear()
-                    record.created.clear()
-                    record.save()
-                    outcomes.append(
-                        RevertedTargetOutcome(
-                            target=target_path,
-                            status="deleted",
-                            detail=detail,
-                        )
-                    )
-                    continue
-                if backup_path is not None and backup_path.is_file():
-                    atomic_write_bytes(
-                        resolved,
-                        backup_path.read_bytes(),
-                        symlink_policy=policy,
-                    )
-                    record.owned.clear()
-                    record.created.clear()
-                    record.save()
-                    outcomes.append(
-                        RevertedTargetOutcome(
-                            target=target_path,
-                            status="restored_exact",
-                            detail=f"restored exact pre-default bytes from {backup_path.name}",
-                        )
-                    )
-                    continue
+            has_valid_ops = any(_classify_ops(ops)) or any(_classify_ops(pending_ops))
+            explicit_lock_dir = (
+                _abs_path(ownership_state_dir) if ownership_state_dir is not None else None
+            )
 
-            # Surgical revert path: user modified the file after `--default on`.
-            op_kinds = {str(item.get("kind", "")) for item in ops if isinstance(item, dict)}
-            if op_kinds <= {EditOpKind.JSON_SET_PATH.value}:
-                try:
-                    data = read_json_object(resolved)
-                except ValueError as exc:
-                    warn = f"{target_path}: skipped surgical revert ({exc})"
-                    warnings.append(warn)
-                    outcomes.append(
-                        RevertedTargetOutcome(
-                            target=target_path,
-                            status="preserved",
-                            detail=warn,
-                        )
-                    )
-                    continue
-                record.trust_created(True, data)
-                removed_any = False
-                preserved_any = False
-                for item in ops:
-                    raw_path = item.get("json_path", [])
-                    if not isinstance(raw_path, list) or not all(
-                        isinstance(seg, str) for seg in raw_path
+            with locked(
+                target_path, state_dir=explicit_lock_dir, symlink_policy=policy
+            ) as resolved:
+                legacy_record_dir = external_state_dir_for(resolved)
+                record_state_dir = (
+                    explicit_lock_dir
+                    if explicit_lock_dir is not None
+                    else legacy_record_dir / adapter_name
+                )
+                record_path = record_state_dir / f"{resolved.name}.owned.json"
+                adapter_exists, adapter_valid = _inspect_ownership_record(record_path)
+                record_corrupt = adapter_exists and not adapter_valid
+                record_existed_on_disk = adapter_valid
+                legacy_found = False
+                if ownership_state_dir is None:
+                    legacy_path = legacy_record_dir / f"{resolved.name}.owned.json"
+                    if legacy_path != record_path and (
+                        legacy_path.exists() or _is_symlink_or_junction(legacy_path)
                     ):
-                        continue
-                    jpath = tuple(raw_path)
-                    key = "/".join(jpath)
-                    present, current_val = _json_get_nested(data, jpath)
-                    if not present:
-                        record.forget(key)
-                        continue
-                    status = record.check(key, current_val)
-                    if status is OwnershipStatus.OWNED:
-                        _json_delete_nested(data, jpath, created_containers=record.created)
-                        record.forget(key)
-                        removed_any = True
-                    else:
-                        warn = record.warning_for(key, current_val) or (
-                            f"{target_path} {key} was modified by the user; preserving it"
-                        )
-                        warnings.append(warn)
-                        preserved_any = True
-                if (
-                    removed_any
-                    and not preserved_any
-                    and not existed_before
-                    and data == {}
-                    and "file" in record.created
-                ):
-                    detail = remove_or_empty(resolved, target_path)
-                    record.owned.clear()
-                    record.created.clear()
-                    record.save()
-                    outcomes.append(
-                        RevertedTargetOutcome(
-                            target=target_path,
-                            status="deleted",
-                            detail=detail,
-                        )
+                        legacy_found = True
+                record = (
+                    OwnershipRecord(resolved, state_dir=record_state_dir) if adapter_valid else None
+                )
+
+                def _clear_record_after_full_revert() -> None:
+                    if record is not None:
+                        record.owned.clear()
+                        record.created.clear()
+                        record.save()
+
+                if not has_valid_ops:
+                    warn = (
+                        f"{target_path}: manifest entry has empty or invalid operations; "
+                        "refusing to modify file and retaining manifest"
                     )
-                elif removed_any:
-                    write_json_object(resolved, data, symlink_policy=policy)
-                    record.wrote(data)
-                    record.save()
-                    outcomes.append(
-                        RevertedTargetOutcome(
-                            target=target_path,
-                            status="surgical_reverted",
-                            detail="removed TokenPak-owned JSON keys while preserving user edits",
-                        )
-                    )
-                else:
-                    outcomes.append(
-                        RevertedTargetOutcome(
-                            target=target_path,
-                            status="preserved",
-                            detail="all tracked keys were user-modified or ambiguous; preserved",
-                        )
-                    )
-            elif op_kinds <= {EditOpKind.MANAGED_SECTION.value}:
-                try:
-                    current_text = current_bytes.decode("utf-8")
-                except UnicodeDecodeError as exc:
-                    warn = f"{target_path}: not UTF-8 ({exc}); preserved"
                     warnings.append(warn)
+                    incomplete_entries.append(entry)
                     outcomes.append(
                         RevertedTargetOutcome(
                             target=target_path,
-                            status="preserved",
+                            status="failed",
                             detail=warn,
                         )
                     )
                     continue
-                updated_text = current_text
-                total_removed = 0
-                for item in ops:
-                    marker = str(item.get("marker_name", DEFAULT_MARKER_NAME))
-                    state, detail = managed_section_state(updated_text, marker_name=marker)
-                    if state in ("user-edited", "ambiguous"):
-                        warnings.append(f"{target_path}: {detail}")
-                        continue
-                    updated_text, removed = remove_managed_sections(
-                        updated_text,
-                        marker_name=marker,
+
+                if record_corrupt or legacy_found:
+                    reason = (
+                        "legacy ownership record found; refusing without automatic migration"
+                        if legacy_found
+                        else "ownership record is corrupt or unsafe"
                     )
-                    total_removed += removed
-                if total_removed > 0:
-                    if not existed_before and is_blank(updated_text):
-                        detail = remove_or_empty(resolved, target_path)
-                        outcomes.append(
-                            RevertedTargetOutcome(
-                                target=target_path,
-                                status="deleted",
-                                detail=detail,
-                            )
-                        )
-                    else:
-                        atomic_write_text(resolved, updated_text, symlink_policy=policy)
-                        outcomes.append(
-                            RevertedTargetOutcome(
-                                target=target_path,
-                                status="surgical_reverted",
-                                detail=f"removed {total_removed} TokenPak-owned section(s)",
-                            )
-                        )
-                else:
+                    warn = (
+                        f"{target_path}: {reason}; refusing to modify file and retaining manifest"
+                    )
+                    warnings.append(warn)
+                    incomplete_entries.append(entry)
                     outcomes.append(
                         RevertedTargetOutcome(
                             target=target_path,
-                            status="preserved",
-                            detail="no unmodified TokenPak-owned managed sections removed",
+                            status="failed",
+                            detail=warn,
                         )
                     )
-            else:  # TEXT_FILE
-                try:
-                    current_text = current_bytes.decode("utf-8")
-                except UnicodeDecodeError:
-                    current_text = None
-                if current_text is not None and record.owns("file", current_text):
-                    if not existed_before:
-                        detail = remove_or_empty(resolved, target_path)
-                        record.owned.clear()
-                        record.created.clear()
-                        record.save()
-                        outcomes.append(
-                            RevertedTargetOutcome(
-                                target=target_path,
-                                status="deleted",
-                                detail=detail,
-                            )
+                    continue
+
+                if (
+                    record_existed_on_disk
+                    and record is not None
+                    and not _record_belongs_to_manifest_entry(record, entry)
+                ):
+                    warn = (
+                        f"{target_path}: ownership record is unrelated to this manifest entry; "
+                        "refusing to modify file or record and retaining manifest"
+                    )
+                    warnings.append(warn)
+                    incomplete_entries.append(entry)
+                    outcomes.append(
+                        RevertedTargetOutcome(
+                            target=target_path,
+                            status="failed",
+                            detail=warn,
                         )
-                    elif backup_path is not None and backup_path.is_file():
-                        atomic_write_bytes(
-                            resolved,
-                            backup_path.read_bytes(),
-                            symlink_policy=policy,
+                    )
+                    continue
+
+                if not resolved.exists():
+                    if record_existed_on_disk:
+                        _clear_record_after_full_revert()
+                    resolved_targets.append(target_path)
+                    outcomes.append(
+                        RevertedTargetOutcome(
+                            target=target_path,
+                            status="already_absent",
+                            detail="file no longer exists",
                         )
-                        record.owned.clear()
-                        record.created.clear()
-                        record.save()
+                    )
+                    continue
+
+                current_bytes = resolved.read_bytes()
+                current_sha256 = _sha256_bytes(current_bytes)
+
+                def _assert_revert_unchanged(_t: Path | None = None) -> None:
+                    _assert_no_symlink_in_path(target_path)
+                    if not resolved.is_file() or resolved.read_bytes() != current_bytes:
+                        raise HarnessError(
+                            f"{target_path} was modified concurrently during revert; "
+                            "aborted without overwriting external edits"
+                        )
+
+                # Determine which exact digest (committed post_sha256, interrupted
+                # pending_post_sha256, or first-apply pre_sha256 before client write) matches.
+                matched_via: str | None = None
+                active_ops: list[Any] = ops if isinstance(ops, list) else []
+                if exact_restore_allowed:
+                    if isinstance(post_sha256, str) and current_sha256 == post_sha256:
+                        matched_via = "post"
+                        active_ops = ops if isinstance(ops, list) else []
+                    elif (
+                        isinstance(pending_post_sha256, str)
+                        and current_sha256 == pending_post_sha256
+                        and isinstance(pending_ops, list)
+                        and pending_ops
+                    ):
+                        matched_via = "pending"
+                        active_ops = pending_ops
+                    elif (
+                        existed_before
+                        and isinstance(pre_sha256, str)
+                        and current_sha256 == pre_sha256
+                    ):
+                        # File already holds the exact pre-edit backup bytes (either an
+                        # interrupted initial apply never wrote the file, a prior revert
+                        # restored this target before an interruption / disk-full / record-
+                        # clear failure, or the user restored exact pre-default bytes).
+                        if record_existed_on_disk:
+                            _clear_record_after_full_revert()
+                        resolved_targets.append(target_path)
                         outcomes.append(
                             RevertedTargetOutcome(
                                 target=target_path,
                                 status="restored_exact",
-                                detail=f"restored exact pre-default bytes from {backup_path.name}",
+                                detail="file already matches exact pre-default bytes; cleared checkpoint",
                             )
                         )
-                    else:
-                        outcomes.append(
-                            RevertedTargetOutcome(
-                                target=target_path,
-                                status="preserved",
-                                detail="backup unavailable; left file intact",
-                            )
-                        )
-                else:
+                        continue
+
+                # Narrow fail-closed contract: if the file changed after `--default on`,
+                # never merge with or modify later user edits — leave untouched and report.
+                if matched_via is None:
                     warn = (
-                        record.warning_for("file", current_text)
-                        if current_text is not None
-                        else None
-                    ) or f"{target_path} was modified by the user; preserving file"
+                        f"{target_path}: file was modified after --default on; "
+                        "left untouched for manual review (no automatic merge)"
+                    )
                     warnings.append(warn)
+                    if record_existed_on_disk and record is not None:
+                        preserved_records_to_clear.append(record)
+                    preserved_targets.append(target_path)
                     outcomes.append(
                         RevertedTargetOutcome(
                             target=target_path,
@@ -1622,16 +3308,510 @@ def revert_adapter_state(
                             detail=warn,
                         )
                     )
+                    continue
 
-    with contextlib.suppress(FileNotFoundError):
-        manifest_path.unlink()
+                is_json_target, is_text_target, is_managed_target = _classify_ops(active_ops)
+                if not (is_json_target or is_text_target or is_managed_target):
+                    warn = (
+                        f"{target_path}: matched manifest operations are empty or invalid; "
+                        "refusing to modify file and retaining manifest"
+                    )
+                    warnings.append(warn)
+                    incomplete_entries.append(entry)
+                    outcomes.append(
+                        RevertedTargetOutcome(
+                            target=target_path,
+                            status="failed",
+                            detail=warn,
+                        )
+                    )
+                    continue
 
-    return RevertResult(
-        adapter_name=adapter_name,
-        dry_run=False,
-        outcomes=tuple(outcomes),
-        warnings=tuple(warnings),
-    )
+                tracked_keys = _tracked_ownership_keys(active_ops)
+                # Exact digest matches TokenPak's write: verify live content digests
+                # against OwnershipRecord (and against every active_ops entry on both
+                # committed and interrupted pending recovery) strictly before exact
+                # restore or removal.
+                ownership_unverified = False
+                if matched_via == "pending":
+                    prior_tracked_keys = (
+                        _tracked_ownership_keys(ops) if isinstance(ops, list) else set()
+                    )
+                    prior_record_verified_for_pending = (
+                        record_existed_on_disk
+                        and record is not None
+                        and isinstance(ops, list)
+                        and bool(ops)
+                        and _record_matches_ops(record, ops, existed_before=existed_before)
+                        and (
+                            existed_before
+                            or (
+                                "file" in record.created
+                                and _is_valid_digest(record.shapes.get("file"))
+                            )
+                        )
+                    )
+                    prior_delete_only_verified_for_pending = (
+                        existed_before
+                        and not prior_tracked_keys
+                        and not record_existed_on_disk
+                        and not record_corrupt
+                        and not legacy_found
+                        and isinstance(ops, list)
+                        and bool(ops)
+                        and all(
+                            isinstance(o, dict)
+                            and o.get("kind") == EditOpKind.JSON_DELETE_PATH.value
+                            and o.get("value_sha256") is None
+                            for o in ops
+                        )
+                    )
+                    first_apply_interrupted_before_record = (
+                        post_sha256 is None
+                        and ops == []
+                        and not record_existed_on_disk
+                        and not record_corrupt
+                        and not legacy_found
+                    )
+                    pending_record_verified = (
+                        record_existed_on_disk
+                        and record is not None
+                        and _record_matches_ops(record, active_ops, existed_before=existed_before)
+                        and (
+                            existed_before
+                            or (
+                                "file" in record.created
+                                and _is_valid_digest(record.shapes.get("file"))
+                            )
+                        )
+                    )
+                    pending_delete_only_post_save = (
+                        existed_before
+                        and not tracked_keys
+                        and not record_existed_on_disk
+                        and not record_corrupt
+                        and not legacy_found
+                        and is_json_target
+                        and all(
+                            isinstance(o, dict)
+                            and o.get("kind") == EditOpKind.JSON_DELETE_PATH.value
+                            and o.get("value_sha256") is None
+                            for o in active_ops
+                        )
+                    )
+                    if not (
+                        prior_record_verified_for_pending
+                        or prior_delete_only_verified_for_pending
+                        or first_apply_interrupted_before_record
+                        or pending_record_verified
+                        or pending_delete_only_post_save
+                    ):
+                        ownership_unverified = True
+                    elif is_json_target:
+                        # Even during interrupted-apply recovery, EVERY active pending op MUST
+                        # verify against live content (value-writing ops carry a matching 64-hex
+                        # value_sha256; JSON_DELETE_PATH ops verify absence and no bogus digest).
+                        try:
+                            live_data = parse_json_object_bytes(
+                                current_bytes, resolved, reject_unencodable=True
+                            )
+                        except ValueError:
+                            ownership_unverified = True
+                        else:
+                            for op_item in active_ops:
+                                if not isinstance(op_item, dict):
+                                    ownership_unverified = True
+                                    break
+                                op_kind = op_item.get("kind")
+                                if op_kind == EditOpKind.JSON_SET_PATH.value:
+                                    exp_sha = op_item.get("value_sha256")
+                                    jpath = tuple(op_item.get("json_path", ()))
+                                    key = _json_ownership_key(jpath)
+                                    present, live_val = _json_get_nested(live_data, jpath)
+                                    if (
+                                        not isinstance(exp_sha, str)
+                                        or not _is_valid_digest(exp_sha)
+                                        or not present
+                                        or value_digest(live_val) != exp_sha
+                                        or (
+                                            pending_record_verified
+                                            and (record is None or not record.owns(key, live_val))
+                                        )
+                                    ):
+                                        ownership_unverified = True
+                                        break
+                                elif op_kind == EditOpKind.JSON_DELETE_PATH.value:
+                                    jpath = tuple(op_item.get("json_path", ()))
+                                    present, _ = _json_get_nested(live_data, jpath)
+                                    if op_item.get("value_sha256") is not None or present:
+                                        ownership_unverified = True
+                                        break
+                                else:
+                                    ownership_unverified = True
+                                    break
+                            if (
+                                not ownership_unverified
+                                and pending_record_verified
+                                and not existed_before
+                            ):
+                                if record is None or "file" not in record.created:
+                                    ownership_unverified = True
+                                else:
+                                    record.trust_created(True, live_data)
+                                    if "file" not in record.created:
+                                        ownership_unverified = True
+                    else:  # is_text_target or is_managed_target
+                        own_key = "managed_section" if is_managed_target else "file"
+                        try:
+                            live_text = current_bytes.decode("utf-8")
+                        except UnicodeDecodeError:
+                            ownership_unverified = True
+                        else:
+                            live_sha = value_digest(live_text)
+                            for op_item in active_ops:
+                                if not isinstance(op_item, dict):
+                                    ownership_unverified = True
+                                    break
+                                exp_sha = op_item.get("value_sha256")
+                                if (
+                                    not isinstance(exp_sha, str)
+                                    or not _is_valid_digest(exp_sha)
+                                    or live_sha != exp_sha
+                                ):
+                                    ownership_unverified = True
+                                    break
+                            if (
+                                not ownership_unverified
+                                and pending_record_verified
+                                and (record is None or not record.owns(own_key, live_text))
+                            ):
+                                ownership_unverified = True
+                            elif (
+                                not ownership_unverified
+                                and pending_record_verified
+                                and not existed_before
+                            ):
+                                if record is None or "file" not in record.created:
+                                    ownership_unverified = True
+                                else:
+                                    record.trust_created(True, live_text)
+                                    if "file" not in record.created:
+                                        ownership_unverified = True
+                elif tracked_keys or not existed_before:
+                    if not record_existed_on_disk or record is None:
+                        ownership_unverified = True
+                    elif is_json_target:
+                        try:
+                            live_data = parse_json_object_bytes(
+                                current_bytes, resolved, reject_unencodable=True
+                            )
+                        except ValueError:
+                            ownership_unverified = True
+                        else:
+                            for op_item in active_ops:
+                                if not isinstance(op_item, dict):
+                                    ownership_unverified = True
+                                    break
+                                op_kind = op_item.get("kind")
+                                if op_kind == EditOpKind.JSON_SET_PATH.value:
+                                    exp_sha = op_item.get("value_sha256")
+                                    jpath = tuple(op_item.get("json_path", ()))
+                                    key = _json_ownership_key(jpath)
+                                    present, live_val = _json_get_nested(live_data, jpath)
+                                    if (
+                                        not isinstance(exp_sha, str)
+                                        or not _is_valid_digest(exp_sha)
+                                        or not present
+                                        or value_digest(live_val) != exp_sha
+                                        or not record.owns(key, live_val)
+                                    ):
+                                        ownership_unverified = True
+                                        break
+                                elif op_kind == EditOpKind.JSON_DELETE_PATH.value:
+                                    jpath = tuple(op_item.get("json_path", ()))
+                                    present, _ = _json_get_nested(live_data, jpath)
+                                    if op_item.get("value_sha256") is not None or present:
+                                        ownership_unverified = True
+                                        break
+                                else:
+                                    ownership_unverified = True
+                                    break
+                            if not ownership_unverified and not existed_before:
+                                if "file" not in record.created:
+                                    ownership_unverified = True
+                                else:
+                                    record.trust_created(True, live_data)
+                                    if "file" not in record.created:
+                                        ownership_unverified = True
+                    else:  # is_text_target or is_managed_target
+                        own_key = "managed_section" if is_managed_target else "file"
+                        try:
+                            live_text = current_bytes.decode("utf-8")
+                        except UnicodeDecodeError:
+                            ownership_unverified = True
+                        else:
+                            live_sha = value_digest(live_text)
+                            for op_item in active_ops:
+                                if not isinstance(op_item, dict):
+                                    ownership_unverified = True
+                                    break
+                                exp_sha = op_item.get("value_sha256")
+                                if (
+                                    not isinstance(exp_sha, str)
+                                    or not _is_valid_digest(exp_sha)
+                                    or live_sha != exp_sha
+                                ):
+                                    ownership_unverified = True
+                                    break
+                            if not ownership_unverified and not record.owns(own_key, live_text):
+                                ownership_unverified = True
+                            elif not ownership_unverified and not existed_before:
+                                if "file" not in record.created:
+                                    ownership_unverified = True
+                                else:
+                                    record.trust_created(True, live_text)
+                                    if "file" not in record.created:
+                                        ownership_unverified = True
+                else:
+                    # Pre-existing file with no remaining tracked ownership keys
+                    # (delete-only JSON manifest): verify every active delete op
+                    # independently against live JSON content.
+                    if not is_json_target:
+                        ownership_unverified = True
+                    else:
+                        try:
+                            live_data = parse_json_object_bytes(
+                                current_bytes, resolved, reject_unencodable=True
+                            )
+                        except ValueError:
+                            ownership_unverified = True
+                        else:
+                            for op_item in active_ops:
+                                if (
+                                    not isinstance(op_item, dict)
+                                    or op_item.get("kind") != EditOpKind.JSON_DELETE_PATH.value
+                                ):
+                                    ownership_unverified = True
+                                    break
+                                jpath = tuple(op_item.get("json_path", ()))
+                                present, _ = _json_get_nested(live_data, jpath)
+                                if op_item.get("value_sha256") is not None or present:
+                                    ownership_unverified = True
+                                    break
+                if ownership_unverified:
+                    warn = (
+                        f"{target_path}: ownership record is missing or does not verify "
+                        "live content digests; refusing to restore/delete and retaining manifest"
+                    )
+                    warnings.append(warn)
+                    incomplete_entries.append(entry)
+                    outcomes.append(
+                        RevertedTargetOutcome(
+                            target=target_path,
+                            status="failed",
+                            detail=warn,
+                        )
+                    )
+                    continue
+
+                if not existed_before:
+                    try:
+                        _assert_revert_unchanged()
+                        resolved.unlink()
+                    except (HarnessError, OSError) as exc:
+                        warn = f"{target_path}: could not safely delete created file ({exc}); retaining manifest"
+                        warnings.append(warn)
+                        incomplete_entries.append(entry)
+                        outcomes.append(
+                            RevertedTargetOutcome(
+                                target=target_path,
+                                status="failed",
+                                detail=warn,
+                            )
+                        )
+                        continue
+                    _clear_record_after_full_revert()
+                    resolved_targets.append(target_path)
+                    outcomes.append(
+                        RevertedTargetOutcome(
+                            target=target_path,
+                            status="deleted",
+                            detail=f"deleted {target_path}",
+                        )
+                    )
+                    continue
+
+                backup_safe = False
+                if (
+                    backup_path is not None
+                    and not _is_symlink_or_junction(backup_path)
+                    and _path_is_within(backup_path, backup_root)
+                ):
+                    try:
+                        bstat = os.lstat(backup_path)
+                        is_reg = stat.S_ISREG(bstat.st_mode)
+                        mode_ok = _is_windows() or (stat.S_IMODE(bstat.st_mode) & 0o077) == 0
+                        backup_safe = is_reg and mode_ok
+                    except OSError:
+                        backup_safe = False
+                if not backup_safe or backup_path is None:
+                    warn = (
+                        f"{target_path}: pre-edit backup is missing, unsafe, or not owner-only; "
+                        "left file intact and retaining manifest"
+                    )
+                    warnings.append(warn)
+                    incomplete_entries.append(entry)
+                    outcomes.append(
+                        RevertedTargetOutcome(
+                            target=target_path,
+                            status="failed",
+                            detail=warn,
+                        )
+                    )
+                    continue
+
+                backup_bytes = backup_path.read_bytes()
+                if not isinstance(pre_sha256, str) or _sha256_bytes(backup_bytes) != pre_sha256:
+                    warn = (
+                        f"{target_path}: backup {backup_path.name} digest mismatch; "
+                        "left file intact and retaining manifest"
+                    )
+                    warnings.append(warn)
+                    incomplete_entries.append(entry)
+                    outcomes.append(
+                        RevertedTargetOutcome(
+                            target=target_path,
+                            status="failed",
+                            detail=warn,
+                        )
+                    )
+                    continue
+
+                try:
+                    _assert_revert_unchanged()
+                    atomic_write_bytes(
+                        resolved,
+                        backup_bytes,
+                        mode=saved_mode,
+                        symlink_policy=policy,
+                        before_replace=_assert_revert_unchanged,
+                    )
+                except (HarnessError, OSError) as exc:
+                    warn = (
+                        f"{target_path}: exact backup restore aborted ({exc}); retaining manifest"
+                    )
+                    warnings.append(warn)
+                    incomplete_entries.append(entry)
+                    outcomes.append(
+                        RevertedTargetOutcome(
+                            target=target_path,
+                            status="failed",
+                            detail=warn,
+                        )
+                    )
+                    continue
+                _clear_record_after_full_revert()
+                resolved_targets.append(target_path)
+                outcomes.append(
+                    RevertedTargetOutcome(
+                        target=target_path,
+                        status="restored_exact",
+                        detail=f"restored exact pre-default bytes from {backup_path.name}",
+                    )
+                )
+
+        # Prune any manually-deleted preserved entries for this adapter that are no longer
+        # in the active manifest even when other targets remain retained in incomplete_entries.
+        for p_adp, p_tgt in prior_preserved_entries:
+            if p_adp != adapter_name:
+                continue
+            p_path = Path(p_tgt)
+            if _target_identity_key(p_path) in manifest_target_keys:
+                continue
+            if not p_path.exists() and not _is_symlink_or_junction(p_path):
+                resolved_targets.append(p_path)
+                outcomes.append(
+                    RevertedTargetOutcome(
+                        target=p_path,
+                        status="already_absent",
+                        detail="preserved client file no longer exists; cleared preservation marker",
+                    )
+                )
+
+        # Crash-safe ordering:
+        # 1. Persist newly preserved targets BEFORE removing/modifying the manifest or
+        #    clearing their ownership records so an I/O failure never loses protection.
+        #    If another target in this manifest was already restored/deleted on disk before
+        #    preserved.json failed, prune ONLY those already-resolved targets from the
+        #    retained manifest so a retry never misclassifies them as preserved.
+        if preserved_targets:
+            try:
+                _update_preserved_targets(
+                    adapter_name=adapter_name,
+                    manifest_dir=manifest_dir,
+                    add=preserved_targets,
+                )
+            except Exception:
+                if resolved_targets:
+                    resolved_keys = {_target_identity_key(p) for p in resolved_targets}
+                    remaining_targets = [
+                        e
+                        for e in targets
+                        if not (
+                            isinstance(e, dict)
+                            and isinstance(e.get("target"), str)
+                            and _target_identity_key(Path(e["target"])) in resolved_keys
+                        )
+                    ]
+                    with contextlib.suppress(Exception):
+                        if remaining_targets:
+                            write_json_object(
+                                manifest_path,
+                                {
+                                    "version": _MANIFEST_VERSION,
+                                    "adapter_name": adapter_name,
+                                    "applied_at": manifest.get("applied_at") or _now_iso(),
+                                    "targets": remaining_targets,
+                                },
+                                mode=0o600,
+                            )
+                raise
+            for rec_to_clear in preserved_records_to_clear:
+                rec_to_clear.owned.clear()
+                rec_to_clear.created.clear()
+                rec_to_clear.shapes.clear()
+                rec_to_clear.save()
+
+        # 2. Update or remove the manifest.
+        if incomplete_entries:
+            write_json_object(
+                manifest_path,
+                {
+                    "version": _MANIFEST_VERSION,
+                    "adapter_name": adapter_name,
+                    "applied_at": manifest.get("applied_at") or _now_iso(),
+                    "targets": list(reversed(incomplete_entries)),
+                },
+                mode=0o600,
+            )
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                manifest_path.unlink()
+
+        # 3. Clear resolved/absent entries from preserved.json AFTER the manifest update succeeds.
+        if resolved_targets:
+            _update_preserved_targets(
+                adapter_name=adapter_name,
+                manifest_dir=manifest_dir,
+                remove=resolved_targets,
+            )
+
+        return RevertResult(
+            adapter_name=adapter_name,
+            dry_run=False,
+            outcomes=tuple(outcomes),
+            warnings=tuple(warnings),
+        )
 
 
 def revert_edit_plan(
@@ -1675,8 +3855,8 @@ class HarnessTrustStore:
         if not self.path.is_file():
             return {}
         try:
-            raw = read_json_object(self.path)
-        except ValueError:
+            raw = read_json_object(self.path, reject_unencodable=True)
+        except (OSError, ValueError):
             return {}
         if type(raw.get("version")) is not int or raw.get("version") != _TRUST_VERSION:
             return {}
@@ -1853,6 +4033,7 @@ class HarnessRegistry:
             return len(self._external_eps)
 
         self._external_eps.clear()
+        self._external_loaded.clear()
         self._shadowed_builtins.clear()
         self._discovered = True
 
@@ -1926,15 +4107,16 @@ class HarnessRegistry:
                 "is not trusted yet; approve it once before loading"
             )
 
-        if name in self._external_loaded:
-            return self._external_loaded[name]
+        cache_key = f"{name}\x00{dist_name}\x00{ep_value}"
+        if cache_key in self._external_loaded:
+            return self._external_loaded[cache_key]
 
         loaded = ep.load()
         candidate = (
             loaded() if callable(loaded) and not isinstance(loaded, HarnessAdapter) else loaded
         )
         adapter = _validate_adapter_object(candidate, expected_name=name)
-        self._external_loaded[name] = adapter
+        self._external_loaded[cache_key] = adapter
         return adapter
 
     def list_entries(self, *, discover: bool = True) -> tuple[HarnessEntry, ...]:
@@ -1961,12 +4143,17 @@ class HarnessRegistry:
             for name in sorted(self._external_eps):
                 ep, dist_name = self._external_eps[name]
                 ep_value = str(getattr(ep, "value", ""))
+                cache_key = f"{name}\x00{dist_name}\x00{ep_value}"
                 trusted = self._trust_store.is_trusted(
                     name,
                     distribution=dist_name,
                     entry_point_value=ep_value,
                 )
-                loaded_adapter = self._external_loaded.get(name)
+                if not trusted:
+                    self._external_loaded.pop(cache_key, None)
+                    loaded_adapter = None
+                else:
+                    loaded_adapter = self._external_loaded.get(cache_key)
                 entries.append(
                     HarnessEntry(
                         name=name,

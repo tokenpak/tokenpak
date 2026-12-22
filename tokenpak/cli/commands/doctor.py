@@ -2086,6 +2086,121 @@ def run_doctor(
             detail=str(_pt_e),
         )
 
+    # === Harness adapter diagnostics (read-only, no running proxy required) =====
+    harness_reports: list[dict[str, Any]] = []
+    try:
+        from tokenpak.harnesses import get_default_registry as _get_harness_registry
+
+        _h_reg = _get_harness_registry()
+        _h_entries = _h_reg.list_entries(discover=True)
+        for _shadow_name, _shadow_dist in _h_reg.shadowed_builtins:
+            _record(
+                f"harness_shadow_{_shadow_name}",
+                "warn",
+                f"Harness {_shadow_name:12s} external package '{_shadow_dist}' attempted to shadow built-in name",
+                detail=f"Ignored external harness {_shadow_name!r} from {_shadow_dist!r}.",
+            )
+        for _h_entry in _h_entries:
+            if not _h_entry.trusted:
+                _record(
+                    f"harness_trust_{_h_entry.name}",
+                    "warn",
+                    f"Harness {_h_entry.name:12s} external adapter ({_h_entry.distribution}) awaiting trust approval",
+                    detail=f"Entry point {_h_entry.entry_point_value} not loaded until approved.",
+                )
+                harness_reports.append(
+                    {
+                        "adapter_name": _h_entry.name,
+                        "source": _h_entry.source.value,
+                        "distribution": _h_entry.distribution,
+                        "trusted": False,
+                    }
+                )
+                continue
+            try:
+                _adapter = (
+                    _h_entry.adapter if _h_entry.adapter is not None else _h_reg.load(_h_entry.name)
+                )
+                _rep = _adapter.inspect()
+                _d_checks = _adapter.doctor()
+            except Exception as _h_exc:
+                _record(
+                    f"harness_{_h_entry.name}",
+                    "warn",
+                    f"Harness {_h_entry.name:12s} inspection failed ({type(_h_exc).__name__})",
+                    detail=str(_h_exc),
+                )
+                continue
+
+            _rep_status = "warn" if (_rep.legacy_leftovers or _rep.warnings) else "pass"
+            _avail = ", ".join(_rep.companion_parts_available) or "none"
+            _missing = ", ".join(_rep.companion_parts_missing) or "none"
+            _detail_parts = [
+                f"mode={_rep.requested_mode.value}",
+                f"routing={_rep.actual_routing}",
+                f"companion_available={_avail}",
+                f"companion_missing={_missing}",
+                f"hook_trust={_rep.hook_trust_state.value}",
+            ]
+            if _rep.permission_changes:
+                _detail_parts.append("permissions=" + ", ".join(_rep.permission_changes))
+            if _rep.legacy_leftovers:
+                _detail_parts.append("legacy_leftovers=" + ", ".join(_rep.legacy_leftovers))
+            _record(
+                f"harness_{_rep.adapter_name}",
+                _rep_status,
+                f"Harness {_rep.adapter_name:12s} mode={_rep.requested_mode.value} "
+                f"routing={_rep.actual_routing} trust={_rep.hook_trust_state.value}",
+                detail="; ".join(_detail_parts),
+            )
+            _check_dicts: list[dict[str, str]] = []
+            for _dc in _d_checks:
+                _mapped = {"ok": "pass", "warn": "warn", "error": "fail", "skip": "pass"}.get(
+                    _dc.status, "warn"
+                )
+                _dc_detail = _dc.detail
+                if _dc.remediation:
+                    _dc_detail = f"{_dc_detail} (fix: {_dc.remediation})"
+                _record(
+                    f"harness_{_rep.adapter_name}_{_dc.name}",
+                    _mapped,
+                    f"Harness {_rep.adapter_name:12s} {_dc.name}: {_dc.detail}",
+                    detail=_dc_detail,
+                )
+                _check_dicts.append(
+                    {
+                        "name": _dc.name,
+                        "status": _dc.status,
+                        "detail": _dc.detail,
+                        "remediation": _dc.remediation,
+                    }
+                )
+            harness_reports.append(
+                {
+                    "adapter_name": _rep.adapter_name,
+                    "label": _rep.label,
+                    "source": _h_entry.source.value,
+                    "trusted": True,
+                    "detected": _rep.detected,
+                    "requested_mode": _rep.requested_mode.value,
+                    "actual_routing": _rep.actual_routing,
+                    "companion_parts_available": list(_rep.companion_parts_available),
+                    "companion_parts_missing": list(_rep.companion_parts_missing),
+                    "hook_trust_state": _rep.hook_trust_state.value,
+                    "permission_changes": list(_rep.permission_changes),
+                    "legacy_leftovers": list(_rep.legacy_leftovers),
+                    "warnings": list(_rep.warnings),
+                    "checks": _check_dicts,
+                }
+            )
+    except Exception as _h_outer:  # pragma: no cover — diagnostics must never crash doctor
+        _record(
+            "harnesses",
+            "warn",
+            f"Harnesses           discovery error: {type(_h_outer).__name__}",
+            detail=str(_h_outer),
+        )
+
     # === Claude Code integration checks (--claude-code) =========================
     if claude_code:
         if not output_json:
@@ -2272,6 +2387,7 @@ def run_doctor(
         output = {
             "summary": counts,
             "custom_providers": custom_provider_summary,
+            "harnesses": harness_reports,
             "checks": checks,
             "exit_code": exit_code,
         }
