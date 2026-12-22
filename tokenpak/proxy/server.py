@@ -2838,7 +2838,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _sg_model = str(shared_json.read(body, "replace").get("model") or "")
                 except Exception:
                     pass
-                _sg_model = _sg_model or path_model(target_url)
+                # A model in the address (Gemini) is the one that answers.
+                _sg_model = path_model(target_url) or _sg_model
                 # Empty-string fallback: the monitor.db row for this request
                 # is written with the same resolver and an empty model
                 # fallback, so the guard-side check and the recorded row
