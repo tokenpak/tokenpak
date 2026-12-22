@@ -526,8 +526,8 @@ Without `--profile`, the command runs the basic checks of earlier releases. They
 | Exit code | Meaning |
 |---|---|
 | 0 | Valid. There can be warnings. |
-| 1 | Not valid, or the file cannot be read as JSON. |
-| 2 | Wrong command usage, or the schema in the package cannot be read. |
+| 1 | Not valid, the file cannot be read as JSON, or the schema in the package cannot be read. |
+| 2 | Wrong command usage. |
 
 ---
 

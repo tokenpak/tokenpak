@@ -27,7 +27,7 @@
  * const wire = compiled.toWire();         // → JSON string for transport
  * const json = compiled.toJSON();         // → raw object
  *
- * // Round-trip
+ * // Read the pack that was built (sections, header.created and budget: see the README)
  * const pack2 = TokenPak.fromWire(wire);
  */
 

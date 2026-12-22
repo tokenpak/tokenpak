@@ -556,7 +556,7 @@ Customize companion footer widgets and presets
 
 ### `tokenpak validate`
 
-Check a TokenPak block document: a JSON file with header, metadata and blocks. The TOKENPAK/1.0 text form, Pak files, signed handoffs and configuration files are other formats, and this command does not check them. Exit codes: 0 valid (warnings are allowed), 1 not valid or not readable, 2 usage or tool error.
+Check a TokenPak block document: a JSON file with header, metadata and blocks. The TOKENPAK/1.0 text form, Pak files, signed handoffs and configuration files are other formats, and this command does not check them. Exit codes: 0 valid (warnings are allowed), 1 not valid or not readable, 2 wrong usage.
 
 **Flags:**
 
