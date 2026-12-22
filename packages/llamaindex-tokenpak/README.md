@@ -1,5 +1,7 @@
 # llamaindex-tokenpak
 
+> **Status: Inactive / Archived.** This standalone wrapper package is no longer actively published. Use the core [`tokenpak`](https://pypi.org/project/tokenpak/) package and its local proxy / SDK routes instead.
+
 TokenPak integration for LlamaIndex — automatic context compression for RAG pipelines.
 
 Reduces token costs on retrieved nodes while preserving structure — measure your savings with `tokenpak savings`.

@@ -1162,8 +1162,22 @@ def create_async_app(proxy_server: ProxyServer) -> Starlette:
     """
     Create the Starlette ASGI app, wired to the given ProxyServer instance.
 
+    .. deprecated:: 1.38.0
+        ``tokenpak.proxy.server_async`` is quarantined and scheduled for removal
+        in a future major release. Use the synchronous proxy via ``start_proxy()`` /
+        ``tokenpak serve``.
+
     All management state is shared through the proxy_server reference.
     """
+    import warnings
+
+    warnings.warn(
+        "tokenpak.proxy.server_async.create_async_app() is deprecated and "
+        "quarantined (scheduled for removal in a future major release); use "
+        "start_proxy() / 'tokenpak serve' instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     global _proxy_server_ref
     _proxy_server_ref = proxy_server
 
@@ -1378,6 +1392,14 @@ async def run_async_proxy(
     Uses uvicorn on an internal port so CONNECT can be handled at TCP level
     without uvicorn's involvement.
     """
+    import warnings
+
+    warnings.warn(
+        "tokenpak.proxy.server_async.run_async_proxy() is deprecated and may be "
+        "removed in a future major release; use tokenpak.proxy.server.ProxyServer.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     import uvicorn
 
     # uvicorn listens on an internal port; TCP proxy bridges public port → uvicorn

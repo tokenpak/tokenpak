@@ -1,5 +1,7 @@
 # tokenpak-agents
 
+> **Status: Inactive / Archived.** This standalone wrapper package is no longer actively published. Use the core [`tokenpak`](https://pypi.org/project/tokenpak/) package and its local proxy / SDK routes instead.
+
 Unified multi-agent framework integration package for TokenPak.
 
 ## Included Integrations
