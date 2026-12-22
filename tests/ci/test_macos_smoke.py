@@ -95,7 +95,7 @@ EXPECTED = {
                 {
                     "name": "Run platform tests from the checkout",
                     "if": "${{ !cancelled() && steps.guard.outcome == 'success' }}",
-                    "run": "09c5f3dfc120d133461547e760945f9ef96ac76bcfae2c430eb70ad5f9e04744",
+                    "run": "412427ca0be164a83619eb11cab972d852c6ce43a532b9959ac36b80296602e5",
                 },
             ],
         }
@@ -121,7 +121,9 @@ def _problems(text: str) -> list[str]:
             if "run" in step:
                 step["run"] = sha256(step["run"].encode()).hexdigest()
             if "uses" in step:
-                step["uses"] = re.sub(r"@[0-9a-f]{40}$", "@<commit>", step["uses"])
+                action, commit = re.fullmatch(r"([^@]*)@(.*)", step["uses"], re.S).groups()
+                pinned = re.fullmatch(r"[0-9a-f]{40}", commit)
+                step["uses"] = f"{action}@{'<commit>' if pinned else 'not a commit: ' + commit}"
     return _differences(EXPECTED, workflow)
 
 
@@ -151,13 +153,16 @@ STILL_ANSWERS = '            echo "::error::The proxy still answers after stop."
         ("test_durable_reservations.py", "test_durable_reservations.py || true"),
         ("--durations=10", "--co"),
         ("-o addopts= ", ""),
-        ("          grep -E '(^|[^0-9])[1-9][0-9]* passed' tests.txt\n", ""),
+        ("if failures or errors or total <= skipped:", "if errors or total <= skipped:"),
+        ("if failures or errors or total <= skipped:", "if failures or errors:"),
         ("--durations=10", "--durations=10 -k test_paths"),
         ("            tests/companion/test_codex_session_home.py \\\n", ""),
         ('          "$tokenpak" stop\n', ""),
         ("code=$?\n", "code=0\n"),
         ('  exit "$code"\n', '  code=0\n            exit "$code"\n'),
         (CHECKOUT, "actions/checkout@v7"),
+        (CHECKOUT, "actions/checkout@<commit>"),
+        (CHECKOUT, CHECKOUT[:-1]),
         (CHECKOUT, "other/checkout@" + "0" * 40),
         ('          "$tokenpak" doctor\n', "          exit\n"),
         (
@@ -194,31 +199,58 @@ def test_an_update_of_an_action_needs_no_change_here() -> None:
     assert _problems(updated) == []
 
 
+ENDS_WITH_0 = "def pytest_sessionfinish(session): session.exitstatus = 0"
+SKIPPED = "import pytest\ndef test_one(): pytest.skip('requires 1 passed precheck')"
+BROKEN = "import pytest\n@pytest.fixture\ndef broken(): assert False\ndef test_two(broken): pass"
+
+
 @pytest.mark.parametrize(
-    "content, options, passes",
+    "content, options, conftest, passes",
     [
-        ("def test_one(): pass", "", True),
-        ("def test_one(): assert False", "", False),
-        ("def test_one(): pass", "--collect-only", True),  # It runs all the same.
-        ("import pytest\ndef test_one(): pytest.skip()", "", False),
-        ("collect_ignore = []", "", False),
+        ("def test_one(): pass", "", "", True),
+        ("def test_one(): assert False", "", "", False),
+        ("def test_one(): pass", "--collect-only", "", True),  # It runs all the same.
+        (SKIPPED, "", "", False),
+        ("collect_ignore = []", "", "", False),
+        ("def test_one(): pass", "", ENDS_WITH_0, True),
+        ("def test_one(): pass\ndef test_two(): assert False", "", ENDS_WITH_0, False),
+        ("def test_one(): pass\n" + BROKEN, "", ENDS_WITH_0, False),
+        ("collect_ignore = []", "", ENDS_WITH_0, False),
+        ("def test_one(): pass", "", "import os\ndef pytest_sessionstart(): os._exit(0)", False),
     ],
-    ids=["passes", "fails", "ignores-addopts", "only-skipped", "no-tests"],
+    ids=[
+        "passes",
+        "fails",
+        "ignores-addopts",
+        "only-skipped",
+        "no-tests",
+        "conftest-passes",
+        "conftest-hides-failure",
+        "conftest-hides-error",
+        "conftest-hides-no-tests",
+        "no-results",
+    ],
 )
 def test_the_test_step_needs_a_test_that_passed(
-    tmp_path: Path, content: str, options: str, passes: bool
+    tmp_path: Path, content: str, options: str, conftest: str, passes: bool
 ) -> None:
     """The tail of the step, with one small test file."""
     (job,) = yaml.safe_load(TEXT)["jobs"].values()
     script = job["steps"][-1]["run"].replace("\\\n", " ")
-    command = re.sub(r"^.*?-m pytest", '"$PYTHON" -m pytest', script, flags=re.S)
+    command = re.sub(r"^.*?-m pytest", "python -m pytest", script, flags=re.S)
     command = re.sub(r"( +tests/\S+\.py)+", " test_small.py", command)
     (tmp_path / "test_small.py").write_text(content, encoding="utf-8")
+    (tmp_path / "conftest.py").write_text(conftest, encoding="utf-8")
     (tmp_path / "pytest.ini").write_text(f"[pytest]\naddopts = {options}\n", encoding="utf-8")
+    command = 'python() { "$PYTHON" "$@"; }\n' + command
     result = subprocess.run(
         [workflow_bash(), "--noprofile", "--norc", "-eo", "pipefail", "-c", command],
         cwd=tmp_path,
-        env={**os.environ, "PYTHON": Path(sys.executable).as_posix()},
+        env={
+            **os.environ,
+            "PYTHON": Path(sys.executable).as_posix(),
+            "RUNNER_TEMP": tmp_path.as_posix(),
+        },
         capture_output=True,
         text=True,
         timeout=60,
