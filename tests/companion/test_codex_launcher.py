@@ -1449,3 +1449,121 @@ def test_explicit_route_override_does_not_write_bypass_audit_row(monkeypatch, tm
     assert routed is False
     assert args == explicit
     assert not audit_db_path.exists()
+
+
+def test_unhealthy_local_proxy_prefers_canonical_guard_audit_db_env_without_deprecation(
+    monkeypatch, tmp_path
+):
+    """Canonical TOKENPAK_GUARD_AUDIT_DB takes precedence over legacy env and emits no deprecation warning."""
+    import sys
+    import warnings
+
+    from tokenpak.proxy.tokenpak_guard.audit import query_recent
+
+    canonical_db = tmp_path / "canonical_guard.db"
+    legacy_db = tmp_path / "legacy_spend_guard.db"
+    monkeypatch.setitem(sys.modules, "tokenpak.proxy.spend_guard.audit", None)
+    monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", str(canonical_db))
+    monkeypatch.setenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", str(legacy_db))
+    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda: False)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        args, routed = launcher._with_tokenpak_proxy_route(
+            ["exec", "hello"], session_id="test-session-canonical-env"
+        )
+
+    assert routed is False
+    assert args == ["exec", "hello"]
+    dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert dep_warnings == []
+    assert not legacy_db.exists()
+    rows = query_recent(str(canonical_db), session_id="test-session-canonical-env")
+    assert len(rows) == 1
+    assert rows[0]["event_type"] == "guard_bypassed_proxy_unhealthy"
+    assert rows[0]["session_id"] == "test-session-canonical-env"
+
+
+def test_unhealthy_local_proxy_keeps_legacy_env_and_default_spend_guard_db(monkeypatch, tmp_path):
+    """Existing users with only legacy env or default spend_guard.db keep writing to the same file,
+    and launcher env resolution matches policy.load_config({}) across every env combination."""
+    from tokenpak.proxy.tokenpak_guard import audit as guard_audit
+    from tokenpak.proxy.tokenpak_guard.audit import query_recent, write_audit
+    from tokenpak.proxy.tokenpak_guard.policy import load_config
+
+    # Case 1: Only legacy TOKENPAK_SPEND_GUARD_AUDIT_DB set (canonical unset or empty string)
+    legacy_db = tmp_path / "existing_legacy_guard.db"
+    write_audit(str(legacy_db), event_type="prior_event", session_id="sess-legacy-prior")
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", str(legacy_db))
+    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda: False)
+
+    args, routed = launcher._with_tokenpak_proxy_route(
+        ["exec", "hello"], session_id="sess-legacy-only"
+    )
+    assert routed is False
+    assert args == ["exec", "hello"]
+
+    monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", "")
+    launcher._with_tokenpak_proxy_route(["exec", "hello"], session_id="sess-empty-canonical")
+
+    assert len(query_recent(str(legacy_db), session_id="sess-legacy-prior")) == 1
+    assert len(query_recent(str(legacy_db), session_id="sess-legacy-only")) == 1
+    assert len(query_recent(str(legacy_db), session_id="sess-empty-canonical")) == 1
+
+    # Case 2: Neither env var set -> appends to existing <write_home>/spend_guard.db
+    fake_home = tmp_path / "tpk_home"
+    fake_home.mkdir()
+    default_db = fake_home / "spend_guard.db"
+    write_audit(str(default_db), event_type="prior_default", session_id="sess-default-prior")
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(launcher._paths, "write_home", lambda: fake_home)
+
+    args2, routed2 = launcher._with_tokenpak_proxy_route(
+        ["exec", "hello"], session_id="sess-default-path"
+    )
+    assert routed2 is False
+    assert args2 == ["exec", "hello"]
+    assert sorted(p.name for p in fake_home.glob("*.db")) == ["spend_guard.db"]
+    assert len(query_recent(str(default_db), session_id="sess-default-prior")) == 1
+    rows2 = query_recent(str(default_db), session_id="sess-default-path")
+    assert len(rows2) == 1
+    assert rows2[0]["event_type"] == "guard_bypassed_proxy_unhealthy"
+
+    # Case 3: Both-readers parity table against policy.load_config({}) across all env combinations
+    # (including verbatim non-empty whitespace-bearing paths and empty values).
+    captured_paths: list[str] = []
+    monkeypatch.setattr(
+        guard_audit, "write_audit", lambda path, **kwargs: captured_paths.append(path)
+    )
+    cases = [
+        {},
+        {"TOKENPAK_GUARD_AUDIT_DB": str(tmp_path / "canon.db")},
+        {"TOKENPAK_SPEND_GUARD_AUDIT_DB": str(tmp_path / "legacy.db")},
+        {
+            "TOKENPAK_GUARD_AUDIT_DB": str(tmp_path / "canon.db"),
+            "TOKENPAK_SPEND_GUARD_AUDIT_DB": str(tmp_path / "legacy.db"),
+        },
+        {
+            "TOKENPAK_GUARD_AUDIT_DB": "",
+            "TOKENPAK_SPEND_GUARD_AUDIT_DB": str(tmp_path / "legacy.db"),
+        },
+        {"TOKENPAK_SPEND_GUARD_AUDIT_DB": ""},
+        {
+            "TOKENPAK_GUARD_AUDIT_DB": "   ",
+            "TOKENPAK_SPEND_GUARD_AUDIT_DB": str(tmp_path / "legacy.db"),
+        },
+        {"TOKENPAK_SPEND_GUARD_AUDIT_DB": "  "},
+        {"TOKENPAK_SPEND_GUARD_AUDIT_DB": " /x/legacy.db "},
+        {"TOKENPAK_GUARD_AUDIT_DB": "/x/canon.db "},
+    ]
+    for env_case in cases:
+        captured_paths.clear()
+        monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+        monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+        for k, v in env_case.items():
+            monkeypatch.setenv(k, v)
+        expected = load_config({}).audit_db_path
+        launcher._audit_guard_bypassed_proxy_unhealthy("sess-parity")
+        assert captured_paths == [expected], f"env_case={env_case!r}"
