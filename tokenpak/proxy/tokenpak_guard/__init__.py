@@ -243,6 +243,7 @@ def prepare_inbound(
     headers: dict[str, Any] | None = None,
     *,
     config: Any = None,
+    target_url: str = "",
 ):
     """Fail-closed Phase 1 entry point: inbound control resolution before transforms/DLP."""
 
@@ -263,6 +264,7 @@ def prepare_inbound(
             session_id,
             headers or {},
             config=config,
+            target_url=target_url,
         )
 
     result = _run_fail_closed(_call)
@@ -304,6 +306,7 @@ def admit_final(
     final_model: str,
     *,
     target_url: str = "",
+    headless: bool = False,
 ) -> "GuardOutcome":
     """Fail-closed Phase 3 entry point: single authoritative post-transform cost admission."""
 
@@ -315,6 +318,7 @@ def admit_final(
             final_body,
             final_model,
             target_url=target_url,
+            headless=headless,
         )
 
     return _run_fail_closed(_call)
@@ -327,6 +331,8 @@ def evaluate(
     headers: dict[str, Any] | None = None,
     *,
     config: Any = None,
+    target_url: str = "",
+    headless: bool = False,
 ) -> "GuardOutcome":
     """Top-level guard entry point.
 
@@ -343,7 +349,15 @@ def evaluate(
     def _call():
         from .orchestrator import evaluate as _evaluate
 
-        return _evaluate(body, model, session_id, headers or {}, config=config)
+        return _evaluate(
+            body,
+            model,
+            session_id,
+            headers or {},
+            config=config,
+            target_url=target_url,
+            headless=headless,
+        )
 
     return _run_fail_closed(_call)
 

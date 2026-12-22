@@ -198,7 +198,94 @@ def _walk_messages_body(body_json: dict[str, Any], model: str, size: InputSize) 
     size.fresh += fresh
 
 
-def measure(body_json: dict[str, Any], model: str) -> InputSize:
+def is_embedding_endpoint(target_url: str) -> bool:
+    """Return True when *target_url* names an embedding endpoint (zero generated output)."""
+    if not target_url:
+        return False
+    path = target_url.partition("?")[0].lower().rstrip("/")
+    return path.endswith("/embeddings") or ":embedcontent" in path or ":batchembedcontents" in path
+
+
+def is_non_conversational_endpoint(target_url: str) -> bool:
+    """Return True when *target_url* is a programmatic endpoint without chat turns.
+
+    Non-conversational endpoints (embeddings, batches, legacy completions, images,
+    audio) never parse input payloads as human ``Yes``/``No``/``[TPK:]`` replies
+    and never create or consume interactive pending holds.
+    """
+    if not target_url:
+        return False
+    path = target_url.partition("?")[0].lower().rstrip("/")
+    return (
+        is_embedding_endpoint(path)
+        or path.endswith("/messages/batches")
+        or path.endswith("/batches")
+        or (path.endswith("/completions") and not path.endswith("/chat/completions"))
+        or path.endswith("/images/generations")
+        or path.endswith("/audio/speech")
+        or ":batchgeneratecontent" in path
+        or ":predictlongrunning" in path
+    )
+
+
+def _positive_int_output(obj: dict[str, Any]) -> int:
+    """Return a positive integer output limit from *obj*, falling back conservatively."""
+    for key in ("max_tokens", "max_output_tokens", "max_completion_tokens"):
+        val = obj.get(key)
+        if type(val) is int and val > 0:
+            return val
+    return _DEFAULT_OUTPUT_TOKENS
+
+
+def _has_top_level_content(body_json: dict[str, Any]) -> bool:
+    """Return True when *body_json* carries normal single-request content fields."""
+    return any(
+        k in body_json
+        for k in ("messages", "contents", "content", "input", "prompt", "instructions")
+    )
+
+
+def _extract_batch_items(raw_body: dict[str, Any]) -> list[Any] | None:
+    """Return the batch item list from Anthropic or Google batch payloads, or None."""
+    if not isinstance(raw_body, dict):
+        return None
+    top_reqs = raw_body.get("requests")
+    if isinstance(top_reqs, list) and top_reqs:
+        return top_reqs
+    # Gemini :batchGenerateContent inline batch:
+    # {"batch": {"input_config" | "inputConfig": {"requests": {"requests": [{"request": {...}}]}}}}
+    batch_obj = raw_body.get("batch")
+    if isinstance(batch_obj, dict):
+        input_cfg = batch_obj.get("input_config")
+        if not isinstance(input_cfg, dict):
+            input_cfg = batch_obj.get("inputConfig")
+        if isinstance(input_cfg, dict):
+            reqs_wrap = input_cfg.get("requests")
+            if isinstance(reqs_wrap, dict):
+                nested = reqs_wrap.get("requests")
+                if isinstance(nested, list) and nested:
+                    return nested
+            elif isinstance(reqs_wrap, list) and reqs_wrap:
+                return reqs_wrap
+    return None
+
+
+def _batch_item_payload(item: Any) -> dict[str, Any] | None:
+    """Extract the inner request dict from an Anthropic or Google batch item."""
+    if not isinstance(item, dict):
+        return None
+    params = item.get("params")
+    if isinstance(params, dict):
+        return params
+    req = item.get("request")
+    if isinstance(req, dict):
+        return req
+    if "content" in item or "contents" in item:
+        return item
+    return None
+
+
+def measure(body_json: dict[str, Any], model: str, *, _in_batch: bool = False) -> InputSize:
     """Estimate the input of a request, excluding transport and output controls."""
     from ._gemini import guard_view
 
@@ -206,14 +293,31 @@ def measure(body_json: dict[str, Any], model: str) -> InputSize:
     body_json = guard_view(body_json)
     if "messages" in body_json:
         _walk_messages_body(body_json, model, size)
-        return size
-    size.cached = _content_tokens(body_json.get("instructions"), model, size, anthropic=False)
-    if body_json.get("tools"):
-        size.cached += _count_text_tokens(
-            json.dumps(body_json["tools"], ensure_ascii=False, default=str)
-        )
-    field = "input" if "input" in body_json else "prompt"
-    size.fresh = _content_tokens(body_json.get(field), model, size, anthropic=False)
+    else:
+        size.cached = _content_tokens(body_json.get("instructions"), model, size, anthropic=False)
+        if body_json.get("tools"):
+            size.cached += _count_text_tokens(
+                json.dumps(body_json["tools"], ensure_ascii=False, default=str)
+            )
+        field = "input" if "input" in body_json else "prompt"
+        size.fresh = _content_tokens(body_json.get(field), model, size, anthropic=False)
+
+    if not _in_batch:
+        batch_list = _extract_batch_items(body_json)
+        if batch_list:
+            for item in batch_list:
+                item_payload = _batch_item_payload(item)
+                if item_payload is not None:
+                    item_model = str(item_payload.get("model") or model or "")
+                    sub = measure(item_payload, item_model, _in_batch=True)
+                    size.cached += sub.cached
+                    size.fresh += sub.fresh
+                    size.unreadable += sub.unreadable
+                    size.files += sub.files
+                else:
+                    size.fresh += _count_text_tokens(
+                        json.dumps(item, ensure_ascii=False, default=str)
+                    )
     return size
 
 
@@ -236,6 +340,7 @@ def estimate(
     *,
     fallback_session_tokens: int = 0,
     projection: Projection | None = None,
+    target_url: str = "",
 ) -> RiskEstimate:
     """Project tokens + cost for a single provider-bound request.
 
@@ -255,11 +360,15 @@ def estimate(
     # Parse body
     from ._gemini import guard_view
 
+    raw_body_json: dict[str, Any] = {}
     body_json: dict[str, Any] = {}
     try:
-        body_json = shared_json.read(body, "replace")
-        body_json = guard_view(body_json) if isinstance(body_json, dict) else {}
+        parsed_raw = shared_json.read(body, "replace")
+        if isinstance(parsed_raw, dict):
+            raw_body_json = parsed_raw
+            body_json = guard_view(parsed_raw)
     except Exception:
+        raw_body_json = {}
         body_json = {}
 
     if body_json:
@@ -271,6 +380,7 @@ def estimate(
         )
         size = InputSize(fresh=_count_text_tokens(text))
 
+    is_emb = is_embedding_endpoint(target_url)
     readable = size.cached + size.fresh
     most_cached = size.cached
     unreadable = size.unreadable
@@ -283,45 +393,89 @@ def estimate(
             # has an estimate far above its count.
             most_cached = min(most_cached, projection.counted_tokens)
         readable = max(readable, projection.input_tokens)
-    if unreadable:
-        from ._context_window import get_model_max_context
+    batch_items = _extract_batch_items(raw_body_json)
+    is_pure_batch = bool(batch_items) and not _has_top_level_content(raw_body_json)
+    from ._context_window import get_model_max_context
 
+    if unreadable:
         # The provider refuses input beyond the window, so it cannot cost more.
-        unreadable = min(unreadable, get_model_max_context(model) or _LARGEST_WINDOW)
+        batch_mult = max(1, len(batch_items)) if is_pure_batch and batch_items else 1
+        unreadable = min(unreadable, (get_model_max_context(model) or _LARGEST_WINDOW) * batch_mult)
     projected_input = max(readable + unreadable, fallback_session_tokens)
     cached = min(most_cached, projected_input)
     fresh = projected_input - cached
     hit_ratio = cached / projected_input if projected_input else 0.0
-    projected_output = int(
-        body_json.get("max_tokens")
-        or body_json.get("max_output_tokens")
-        or body_json.get("max_completion_tokens")
-        or _DEFAULT_OUTPUT_TOKENS
-    )
-    projected_output *= answer_count(body_json)
+    if is_emb:
+        projected_output = 0
+    elif is_pure_batch and batch_items:
+        projected_output = 0
+        for item in batch_items:
+            params = _batch_item_payload(item)
+            if params is not None:
+                projected_output += _positive_int_output(params) * answer_count(params)
+            else:
+                projected_output += _DEFAULT_OUTPUT_TOKENS
+    else:
+        projected_output = _positive_int_output(body_json) * answer_count(body_json)
 
     # Pricing — always dynamic (per ``feedback_always_dynamic``). Some
     # models cost more per token above a prompt size.
-    try:
-        from tokenpak.models import get_rates
+    def _rates_for(target_model: str, target_input: int) -> tuple[float, float, float]:
+        try:
+            from tokenpak.models import get_rates
 
-        rates = get_rates(model, input_tokens=projected_input)
-    except Exception:
-        # Most-expensive frontier-class default if the registry is wedged.
-        # Better to over-estimate and warn than silently under-block.
-        rates = {"input": 15.0, "output": 75.0, "cached": 1.50}
+            r = get_rates(target_model, input_tokens=target_input)
+        except Exception:
+            # Most-expensive frontier-class default if the registry is wedged.
+            # Better to over-estimate and warn than silently under-block.
+            r = {"input": 15.0, "output": 75.0, "cached": 1.50}
+        in_r = max(0.0, float(r.get("input", 3.0)))
+        out_r = max(0.0, float(r.get("output", 15.0)))
+        cached_r = max(0.0, float(r.get("cached", in_r * 0.1)))
+        return in_r, out_r, cached_r
 
-    # Cost components: cached input gets the ``cached`` rate (~10% of input),
-    # fresh input gets full input rate, output gets output rate.
-    in_per_mtok = float(rates.get("input", 3.0))
-    out_per_mtok = float(rates.get("output", 15.0))
-    cached_per_mtok = float(rates.get("cached", in_per_mtok * 0.1))
+    in_per_mtok, out_per_mtok, cached_per_mtok = _rates_for(model, projected_input)
 
-    cost = (
-        cached * cached_per_mtok / 1_000_000
-        + fresh * in_per_mtok / 1_000_000
-        + projected_output * out_per_mtok / 1_000_000
-    )
+    per_item_context: list[tuple[str, int, int]] = []
+    if is_pure_batch and batch_items:
+        cost = 0.0
+        for item in batch_items:
+            params = _batch_item_payload(item)
+            if params is not None:
+                item_model = str(params.get("model") or model or "")
+                sub = measure(params, item_model, _in_batch=True)
+                item_unreadable = (
+                    min(sub.unreadable, get_model_max_context(item_model) or _LARGEST_WINDOW)
+                    if sub.unreadable
+                    else 0
+                )
+                sub_in = sub.cached + sub.fresh + item_unreadable
+                per_item_context.append((item_model, sub_in, item_unreadable))
+                sub_out = 0 if is_emb else (_positive_int_output(params) * answer_count(params))
+                i_in, i_out, i_cached = _rates_for(item_model, sub_in)
+                item_cost = (
+                    sub.cached * i_cached / 1_000_000
+                    + (sub.fresh + item_unreadable) * i_in / 1_000_000
+                    + sub_out * i_out / 1_000_000
+                )
+                cost += max(0.0, item_cost)
+            else:
+                item_tokens = _count_text_tokens(json.dumps(item, ensure_ascii=False, default=str))
+                per_item_context.append((model, item_tokens, 0))
+                item_out = 0 if is_emb else _DEFAULT_OUTPUT_TOKENS
+                item_cost = (
+                    item_tokens * in_per_mtok / 1_000_000 + item_out * out_per_mtok / 1_000_000
+                )
+                cost += max(0.0, item_cost)
+    else:
+        # Cost components: cached input gets the ``cached`` rate (~10% of input),
+        # fresh input gets full input rate, output gets output rate.
+        cost = max(
+            0.0,
+            cached * cached_per_mtok / 1_000_000
+            + fresh * in_per_mtok / 1_000_000
+            + projected_output * out_per_mtok / 1_000_000,
+        )
 
     return RiskEstimate(
         model=model,
@@ -337,4 +491,5 @@ def estimate(
             "cached": cached_per_mtok,
         },
         unreadable_input_tokens=unreadable,
+        batch_items=tuple(per_item_context),
     )

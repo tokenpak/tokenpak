@@ -37,6 +37,7 @@ EVENT_TYPES = frozenset(
         "block",  # initial block stored as pending
         "hard_block",  # immutable hard ceiling
         "warn",  # advisory warn band
+        "headless_advisory",  # headless /p/<provider>/ inherited-default soft advisory
         "allow",  # allow path with audit-worthy context (e.g. TIP bypass)
         "tip_bypass",  # TIP-authorized allow
         "approve_yes",  # POSITIVE intent → replay
