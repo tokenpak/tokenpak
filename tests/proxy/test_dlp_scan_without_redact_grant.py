@@ -11,12 +11,11 @@ from __future__ import annotations
 
 import dataclasses
 import http.client
-import http.server
 import json
-import threading
 import time
-from typing import Any, Iterator
+from typing import Any
 
+import httpx
 import pytest
 
 from tokenpak.core.route_plan import Transform
@@ -30,52 +29,34 @@ _SECRET = "AKIA" + "IOSFODNN7EXAMPLE"
 _ESCAPED_SECRET = "\\u0041" + _SECRET[1:]
 
 
-class _Upstream(http.server.BaseHTTPRequestHandler):
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        return
-
-    def do_POST(self) -> None:
-        self.server.bodies.append(  # type: ignore[attr-defined]
-            self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        )
-        answer = json.dumps(
-            {
-                "id": "r1",
-                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
-                "usage": {"prompt_tokens": 5, "completion_tokens": 1},
-            }
-        ).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(answer)))
-        self.end_headers()
-        self.wfile.write(answer)
+@pytest.fixture
+def bodies() -> list[bytes]:
+    """Bodies that reached the provider."""
+    return []
 
 
 @pytest.fixture
-def bodies(monkeypatch, tmp_path) -> Iterator[list[bytes]]:
-    """Bodies that reached a loopback provider."""
-    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("TOKENPAK_DB", str(tmp_path / "monitor.db"))
-    monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", str(tmp_path / "guard.db"))
-    monkeypatch.setenv("TOKENPAK_EXECUTION_LEDGER_DB", str(tmp_path / "ledger.db"))
-    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
-    monkeypatch.setenv("TOKENPAK_VAULT_INDEX", "0")
+def proxy(monkeypatch, tmp_path, recording_proxy, bodies):
+    """A proxy whose provider is in memory: no route it selects can open a connection."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": "r1",
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+            },
+        )
+
+    recording_proxy.answer = answer
     monkeypatch.setenv("TOKENPAK_GUARD_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", str(tmp_path / "guard.db"))
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
     monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
     monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
-    server.bodies = []  # type: ignore[attr-defined]
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    for name in ("OPENAI", "OPENAI_CODEX", "ANTHROPIC"):
-        monkeypatch.setenv(
-            f"TOKENPAK_UPSTREAM_{name}", f"http://127.0.0.1:{server.server_address[1]}"
-        )
-    yield server.bodies  # type: ignore[attr-defined]
-    server.shutdown()
-    server.server_close()
+    return recording_proxy
 
 
 @pytest.fixture
@@ -104,14 +85,6 @@ def admissions(monkeypatch) -> list[bytes]:
 
     monkeypatch.setattr(tokenpak_guard, "admit_final", spy)
     return calls
-
-
-@pytest.fixture
-def proxy(bodies) -> Iterator[ProxyServer]:
-    server = ProxyServer(host="127.0.0.1", port=0, intercept_hosts={"127.0.0.1"})
-    server.start(blocking=False)
-    yield server
-    server.stop()
 
 
 def _grant(monkeypatch, *transforms: Transform) -> None:
@@ -168,10 +141,17 @@ def test_redact_mode_refuses_a_secret_when_the_plan_may_not_redact(
     status, answer = _post(proxy, path, (template % f"key={secret}").encode())
     assert bodies == []
     assert status == 403
-    assert answer["error"]["type"] == "dlp_block_byte_exact"
+    assert answer["error"]["type"] == "dlp_block"
     assert answer["error"]["rule_ids"]
     assert _SECRET not in json.dumps(answer)
     assert admissions == []
+
+
+def test_a_byte_exact_route_keeps_its_own_error_type(monkeypatch, bodies, proxy):
+    _grant(monkeypatch)
+    status, answer = _post(proxy, "/v1/chat/completions", _chat(_SECRET))
+    assert (status, bodies) == (403, [])
+    assert answer["error"]["type"] == "dlp_block_byte_exact"
 
 
 def test_every_grant_except_redact_still_refuses(monkeypatch, bodies, proxy):

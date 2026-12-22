@@ -3291,7 +3291,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             _dlp_err = json.dumps(
                                 {
                                     "error": {
-                                        "type": "dlp_block_byte_exact",
+                                        "type": (
+                                            "dlp_block_byte_exact"
+                                            if _is_byte_preserved
+                                            else "dlp_block"
+                                        ),
                                         "message": (
                                             f"Request blocked by DLP scanner: "
                                             f"{len(_dlp_findings)} secret(s) detected on a "
@@ -3840,7 +3844,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _dlp_err = json.dumps(
                                     {
                                         "error": {
-                                            "type": "dlp_block_byte_exact",
+                                            "type": (
+                                                "dlp_block_byte_exact"
+                                                if _is_byte_preserved
+                                                else "dlp_block"
+                                            ),
                                             "message": (
                                                 "Request blocked by post-transform DLP scanner "
                                                 "on a route where redaction is disallowed."

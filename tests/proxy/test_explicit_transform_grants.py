@@ -11,7 +11,7 @@ Verifies:
    through the shipping ``ProxyServer`` handler except supported explicit user
    control directives (``[TPK:]`` / ``[TIP:]``).
 4. All six current normalized transforms are exercised through the shipping
-   ``ProxyServer`` handler against a loopback upstream, while final privacy
+   ``ProxyServer`` handler against an in-memory upstream, while final privacy
    scans run independently of ``Transform.DLP_REDACT``, approved replays do not
    reapply mutations, and existing ``RouteExecutionReceipt`` fields stay intact.
 5. Transform grant policy stays independent of proxy dispatch.
@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import ast
 import dataclasses
-import http.server
 import inspect
 import json
 import socket
@@ -162,31 +161,21 @@ def _wait_for_session_receipt(
     pytest.fail(f"ProxyServer did not publish receipt for session {session_id!r} within timeout")
 
 
-def _start_mock_upstream(
+def _mock_upstream(
     responder: Callable[[int, str, dict[str, str], bytes], tuple[int, bytes]],
-) -> tuple[http.server.ThreadingHTTPServer, int, list[dict[str, Any]]]:
+) -> tuple[httpx.MockTransport, list[dict[str, Any]]]:
+    """An in-memory provider. No route the proxy selects can open a connection."""
     captured: list[dict[str, Any]] = []
 
-    class _Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            return
+    def handle(request: httpx.Request) -> httpx.Response:
+        raw = request.read()
+        path = request.url.path
+        hdrs = {k.lower(): v for k, v in request.headers.items()}
+        captured.append({"path": path, "headers": hdrs, "body": raw})
+        status, answer = responder(len(captured), path, hdrs, raw)
+        return httpx.Response(status, content=answer, headers={"Content-Type": "application/json"})
 
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            raw = self.rfile.read(length) if length > 0 else b""
-            hdrs = {k.lower(): v for k, v in self.headers.items()}
-            captured.append({"path": self.path, "headers": hdrs, "body": raw})
-            status, resp_body = responder(len(captured), self.path, hdrs, raw)
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(resp_body)))
-            self.end_headers()
-            self.wfile.write(resp_body)
-
-    port = _free_port()
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), _Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv, port, captured
+    return httpx.MockTransport(handle), captured
 
 
 def _anthropic_ok(idx: int, _path: str, _hdrs: dict[str, str], _raw: bytes) -> tuple[int, bytes]:
@@ -230,7 +219,7 @@ def _openai_ok(idx: int, _path: str, _hdrs: dict[str, str], _raw: bytes) -> tupl
 
 def _start_proxy(
     monkeypatch: pytest.MonkeyPatch,
-    upstream_port: int,
+    upstream: httpx.MockTransport,
     *,
     request_hook: Callable[..., Any] | None = None,
     spend_guard_enabled: bool = False,
@@ -238,8 +227,6 @@ def _start_proxy(
 ) -> tuple[ProxyServer, str]:
     monkeypatch.setenv("TOKENPAK_GUARD_ENABLED", "1" if spend_guard_enabled else "0")
     monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "1" if spend_guard_enabled else "0")
-    monkeypatch.setenv("TOKENPAK_UPSTREAM_ANTHROPIC", f"http://127.0.0.1:{upstream_port}")
-    monkeypatch.setenv("TOKENPAK_UPSTREAM_OPENAI", f"http://127.0.0.1:{upstream_port}")
 
     port = _free_port()
     srv = ProxyServer(
@@ -249,6 +236,7 @@ def _start_proxy(
         request_hook=request_hook,
         compilation_mode=compilation_mode,
     )
+    srv._connection_pool._make_client = lambda: httpx.Client(transport=upstream)
     threading.Thread(target=srv.start, kwargs={"blocking": True}, daemon=True).start()
 
     base_url = f"http://127.0.0.1:{port}"
@@ -518,7 +506,7 @@ def test_all_byte_exact_triggers_grant_zero_transforms(case_name: str, kwargs: d
 
 
 def test_byte_exact_handler_preserves_outbound_bytes_bit_for_bit(monkeypatch: pytest.MonkeyPatch):
-    upstream_srv, upstream_port, captured = _start_mock_upstream(_anthropic_ok)
+    upstream, captured = _mock_upstream(_anthropic_ok)
     hook_calls = 0
     vault_calls = 0
 
@@ -538,7 +526,7 @@ def test_byte_exact_handler_preserves_outbound_bytes_bit_for_bit(monkeypatch: py
 
     proxy_srv, base_url = _start_proxy(
         monkeypatch,
-        upstream_port,
+        upstream,
         request_hook=_mutating_hook,
         spend_guard_enabled=False,
     )
@@ -598,17 +586,16 @@ def test_byte_exact_handler_preserves_outbound_bytes_bit_for_bit(monkeypatch: py
         assert vault_calls == 0
     finally:
         proxy_srv.stop()
-        upstream_srv.shutdown()
 
 
 def test_byte_exact_handler_strips_explicit_tpk_and_tip_control_directives(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    upstream_srv, upstream_port, captured = _start_mock_upstream(_anthropic_ok)
+    upstream, captured = _mock_upstream(_anthropic_ok)
     monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "0")
     proxy_srv, base_url = _start_proxy(
         monkeypatch,
-        upstream_port,
+        upstream,
         spend_guard_enabled=True,
     )
     try:
@@ -648,7 +635,6 @@ def test_byte_exact_handler_strips_explicit_tpk_and_tip_control_directives(
         assert captured[0]["body"] == captured[1]["body"]
     finally:
         proxy_srv.stop()
-        upstream_srv.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -659,7 +645,7 @@ def test_byte_exact_handler_strips_explicit_tpk_and_tip_control_directives(
 def test_handler_exercises_all_six_normalized_transforms_and_receipt_fields(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    upstream_srv, upstream_port, captured = _start_mock_upstream(_anthropic_ok)
+    upstream, captured = _mock_upstream(_anthropic_ok)
 
     def _fake_vault_inject(body_bytes: bytes, adapter: Any = None, *, request: Any = None):
         data = json.loads(body_bytes.decode("utf-8"))
@@ -684,7 +670,7 @@ def test_handler_exercises_all_six_normalized_transforms_and_receipt_fields(
 
     proxy_srv, base_url = _start_proxy(
         monkeypatch,
-        upstream_port,
+        upstream,
         request_hook=_capsule_hook,
         spend_guard_enabled=True,
     )
@@ -784,12 +770,11 @@ def test_handler_exercises_all_six_normalized_transforms_and_receipt_fields(
         assert Transform.TPK_DIRECTIVE_STRIP in rec_tip.applied_transforms
     finally:
         proxy_srv.stop()
-        upstream_srv.shutdown()
 
 
 def test_handler_respects_restricted_normalized_transform_grants(monkeypatch: pytest.MonkeyPatch):
     """A normalized RoutePlan granting only CAPSULE must skip VAULT_INJECT, TOOL_SCHEMA_NORMALIZE, and CACHE_MARKERS."""
-    upstream_srv, upstream_port, captured = _start_mock_upstream(_anthropic_ok)
+    upstream, captured = _mock_upstream(_anthropic_ok)
     vault_calls = 0
 
     def _fake_vault_inject(body_bytes: bytes, adapter: Any = None, *, request: Any = None):
@@ -819,7 +804,7 @@ def test_handler_respects_restricted_normalized_transform_grants(monkeypatch: py
 
     proxy_srv, base_url = _start_proxy(
         monkeypatch,
-        upstream_port,
+        upstream,
         request_hook=_capsule_hook,
         spend_guard_enabled=False,
     )
@@ -863,7 +848,6 @@ def test_handler_respects_restricted_normalized_transform_grants(monkeypatch: py
         ) in rec.skipped_transforms
     finally:
         proxy_srv.stop()
-        upstream_srv.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -879,11 +863,11 @@ def test_privacy_scan_blocks_on_byte_exact_route_without_dlp_redact_grant(
     dlp_mode: str,
     expected_error_type: str,
 ):
-    upstream_srv, upstream_port, captured = _start_mock_upstream(_anthropic_ok)
+    upstream, captured = _mock_upstream(_anthropic_ok)
     monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
     monkeypatch.setenv("TOKENPAK_DLP_MODE", dlp_mode)
 
-    proxy_srv, base_url = _start_proxy(monkeypatch, upstream_port, spend_guard_enabled=False)
+    proxy_srv, base_url = _start_proxy(monkeypatch, upstream, spend_guard_enabled=False)
     try:
         resp = httpx.post(
             f"{base_url}/v1/messages",
@@ -904,19 +888,15 @@ def test_privacy_scan_blocks_on_byte_exact_route_without_dlp_redact_grant(
         assert captured == []
     finally:
         proxy_srv.stop()
-        upstream_srv.shutdown()
 
 
-@pytest.mark.parametrize(
-    "dlp_mode,expected_error_type", [("block", "dlp_block"), ("redact", "dlp_block_byte_exact")]
-)
+@pytest.mark.parametrize("dlp_mode", ["block", "redact"])
 def test_final_privacy_scan_blocks_post_transform_secret_without_dlp_redact_grant(
     monkeypatch: pytest.MonkeyPatch,
     dlp_mode: str,
-    expected_error_type: str,
 ):
     """Final outbound DLP scans and fails closed even on a normalized RoutePlan lacking DLP_REDACT."""
-    upstream_srv, upstream_port, captured = _start_mock_upstream(_openai_ok)
+    upstream, captured = _mock_upstream(_openai_ok)
 
     def _secret_injecting_hook(body: bytes, model: str, trace: Any):
         data = json.loads(body.decode("utf-8"))
@@ -939,7 +919,7 @@ def test_final_privacy_scan_blocks_post_transform_secret_without_dlp_redact_gran
 
     proxy_srv, base_url = _start_proxy(
         monkeypatch,
-        upstream_port,
+        upstream,
         request_hook=_secret_injecting_hook,
         spend_guard_enabled=False,
     )
@@ -957,11 +937,10 @@ def test_final_privacy_scan_blocks_post_transform_secret_without_dlp_redact_gran
             timeout=5.0,
         )
         assert resp.status_code == 403
-        assert resp.json()["error"]["type"] == expected_error_type
+        assert resp.json()["error"]["type"] == "dlp_block"
         assert captured == []
     finally:
         proxy_srv.stop()
-        upstream_srv.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -972,7 +951,7 @@ def test_final_privacy_scan_blocks_post_transform_secret_without_dlp_redact_gran
 def test_approved_replay_does_not_reapply_mutations_and_runs_final_dlp(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    upstream_srv, upstream_port, captured = _start_mock_upstream(_openai_ok)
+    upstream, captured = _mock_upstream(_openai_ok)
     hook_calls = 0
 
     def _once_only_capsule_hook(body: bytes, model: str, trace: Any):
@@ -990,7 +969,7 @@ def test_approved_replay_does_not_reapply_mutations_and_runs_final_dlp(
 
     proxy_srv, base_url = _start_proxy(
         monkeypatch,
-        upstream_port,
+        upstream,
         request_hook=_once_only_capsule_hook,
         spend_guard_enabled=True,
     )
@@ -1088,4 +1067,3 @@ def test_approved_replay_does_not_reapply_mutations_and_runs_final_dlp(
         assert len(captured) == 1
     finally:
         proxy_srv.stop()
-        upstream_srv.shutdown()
