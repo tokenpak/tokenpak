@@ -15,7 +15,8 @@ from typing import cast
 
 # ── Schema location ──────────────────────────────────────────────────────────
 
-_SCHEMA_DIR = Path(__file__).parent.parent / "schemas"
+# A byte-identical copy of schemas/tokenpak-v1.0.json at the repository root.
+_SCHEMA_DIR = Path(__file__).parent / "schemas"
 _SCHEMA_PATH = _SCHEMA_DIR / "tokenpak-v1.0.json"
 
 
