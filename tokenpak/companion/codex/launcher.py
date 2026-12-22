@@ -911,7 +911,7 @@ def main(
             try:
                 lease.assert_home_binding()
                 lease.begin_transfer()
-                exit_code, usage = _run_codex_process(codex_args, env, on_start=lease.transfer_to)
+                exit_code, usage = _run_codex_process(codex_args, env, on_start=lease.follow)
                 status = (
                     "completed"
                     if exit_code == 0
@@ -1162,7 +1162,7 @@ def main(
                     )
             lease.assert_home_binding()
             lease.begin_transfer()
-            exit_code, usage = _run_codex_process(codex_args, env, on_start=lease.transfer_to)
+            exit_code, usage = _run_codex_process(codex_args, env, on_start=lease.follow)
             status = (
                 "completed" if exit_code == 0 else "interrupted" if exit_code == 130 else "failed"
             )

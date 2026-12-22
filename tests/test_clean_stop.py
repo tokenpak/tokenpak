@@ -433,6 +433,14 @@ def test_a_program_that_ended_and_waits_for_its_parent_is_not_alive(other, monke
     assert not process.pid_alive(other.pid)
 
 
+def test_the_process_table_names_parents_and_programs(other):
+    table = process.table()
+    assert table[other.pid][0] == os.getpid()
+    parent, name = table[os.getpid()]
+    assert parent == os.getppid()
+    assert name.lower().startswith("python")
+
+
 def test_no_second_listener_on_a_port_and_a_quick_restart(monkeypatch):
     from tokenpak.proxy.server import _ProxyHandler, _ThreadedHTTPServer
 

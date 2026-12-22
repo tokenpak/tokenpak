@@ -1184,6 +1184,106 @@ def test_shared_start_replaces_only_the_record_of_a_process_that_is_gone(
     assert _start_again(shared) == expected
 
 
+def _python(code: str = "input()") -> list[str]:
+    return [sys.executable, "-c", code]
+
+
+@pytest.mark.parametrize(
+    "codex, expected",
+    [("live", "joined"), ("dead", "replaced"), ("not-known", "refused"), ("reused", "replaced")],
+)
+def test_a_killed_wrapper_does_not_end_the_session_of_its_codex(
+    shared, program, portable, codex: str, expected: str
+) -> None:
+    """`codex` of npm is a script. Codex goes on when only the script is killed."""
+    wrapper = subprocess.Popen(_python(), stdin=subprocess.PIPE)
+    try:
+        lease = sh.SessionLease.acquire(shared, session_id="earlier")
+        lease.begin_transfer()
+        lease.transfer_to(wrapper.pid)
+        if codex != "not-known":
+            assert lease._record_codex(program.pid)
+        if codex == "reused":
+            changed = replace(lease.sentinel, codex_started="earlier")
+            _write_private_sentinel(shared.pid_sentinel, changed)
+        if lease.home_fd is not None:
+            os.close(lease.home_fd)
+        assert _start_again(shared) == "joined"
+        _end(wrapper)
+        if codex == "dead":
+            _end(program)
+        assert _start_again(shared) == expected
+    finally:
+        wrapper.kill()
+        wrapper.communicate()
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_a_launcher_that_ends_before_codex_has_a_number(shared, program, started: bool) -> None:
+    lease = sh.SessionLease.acquire(shared, pid=program.pid, session_id="earlier")
+    if started:
+        lease.begin_transfer()
+        for marker in shared.home.glob(".codex.pid.transfer.*"):
+            marker.unlink()
+    if lease.home_fd is not None:
+        os.close(lease.home_fd)
+    _end(program)
+    assert _start_again(shared) == ("refused" if started else "replaced")
+
+
+@pytest.mark.parametrize(
+    "table, settled, expected",
+    [
+        ({7: (1, "codex")}, True, 7),
+        ({7: (1, "codex")}, False, None),
+        ({7: (1, "node"), 8: (7, "codex.exe"), 9: (1, "codex")}, False, 8),
+        ({9: (8, "codex-x86_64-ap"), 8: (7, "sh"), 7: (1, "node")}, False, 9),
+        ({7: (1, "codex"), 8: (7, "codex")}, False, 8),  # A shim with the same name.
+        ({7: (1, "node"), 8: (7, "codexical")}, True, None),
+        ({8: (1, "codex")}, True, 0),
+        ({}, True, None),
+    ],
+)
+def test_codex_is_found_below_the_program_that_was_started(
+    monkeypatch: pytest.MonkeyPatch, table, settled: bool, expected
+) -> None:
+    monkeypatch.setattr(sh.process, "table", lambda: table)
+    assert sh._codex_of(7, settled=settled) == expected
+
+
+def test_the_launcher_records_codex_below_its_wrapper(
+    shared, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    child = "import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', 'input()']).pid)"
+    wrapper = subprocess.Popen(
+        _python(child + "; sys.stdout.flush(); input()"),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    codex = int(wrapper.stdout.readline())
+    table = sh.process.table
+
+    def renamed():
+        return {
+            pid: (above, "codex" if pid == codex else name)
+            for pid, (above, name) in table().items()
+        }
+
+    monkeypatch.setattr(sh.process, "table", renamed)
+    lease = sh.SessionLease.acquire(shared, session_id="earlier")
+    try:
+        lease.begin_transfer()
+        lease.follow(wrapper.pid)
+        lease._search.join(10)
+        record = sh.read_pid_sentinel(shared.pid_sentinel)
+        assert (record.pid, record.codex_pid) == (wrapper.pid, codex)
+        assert sh.sentinel_is_live(record, expected_home=shared.home)
+        assert lease.release() is True
+        assert not shared.pid_sentinel.exists()
+    finally:
+        wrapper.communicate(b"\n\n")
+
+
 @pytest.mark.parametrize("alive", [True, False])
 def test_the_absence_of_a_process_of_another_computer_proves_nothing(
     shared, program, portable, alive: bool
@@ -1232,6 +1332,7 @@ def test_version_1_37_reads_a_new_record_and_the_reverse(shared, program) -> Non
     """It knows six fields, takes each by its name and ignores the others."""
     record = _record_of(shared, program.pid)
     data = json.loads(shared.pid_sentinel.read_bytes())
+    assert set(data) == {name for name in asdict(record)}
     known = ("schema", "pid", "start_time_ticks", "session_id", "mode", "home")
     old = {key: data[key] for key in known}
     assert old["schema"] == "tokenpak.codex.pid.v1"
