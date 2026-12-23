@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import tracemalloc
 from types import SimpleNamespace
 
 import httpx
@@ -252,8 +253,19 @@ def _bodies(marker: str) -> tuple[bytes, bytes]:
         .replace("\\n", "\\u000A")
         .replace("/TP", "\\u002fTP"),
         json.dumps(inj.wrap_marker(_LINE) * 2)[1:-1],
+        json.dumps(inj.wrap_marker(_LINE))[1:-1].replace("v=1", "v\\u003d1"),
+        "\\n\\n[TP-ECON "
+        + "".join(f"\\u{ord(char):04X}" for char in inj.wrap_marker(_LINE).split("ECON ", 1)[1]),
     ],
-    ids=["as-written", "utf-8", "escaped-slash", "unicode-escapes", "twice"],
+    ids=[
+        "as-written",
+        "utf-8",
+        "escaped-slash",
+        "unicode-escapes",
+        "twice",
+        "escaped-equals-sign",
+        "all-escaped-after-the-prefix",
+    ],
 )
 def test_scrub_cuts_only_the_envelope_out_of_the_raw_bytes(marker):
     body, expected = _bodies(marker)
@@ -278,6 +290,17 @@ def test_scrub_cuts_only_the_envelope_out_of_the_raw_bytes(marker):
 def test_scrub_keeps_assistant_text_that_is_not_a_complete_envelope(text):
     body = _req([{"role": "assistant", "content": text}])
     assert inj.scrub_request_body(body) is body
+
+
+def test_scrub_of_an_unfinished_envelope_does_not_grow_with_the_text():
+    line = json.dumps("\n\n[TP-ECON v=1]\n" + 'say "x" ' * 65536)
+    body = b'{"messages":[{"role":"assistant","content":' + line.encode() + b"}]}"
+    tracemalloc.start()
+    try:
+        assert inj.scrub_request_body(body) is body
+        assert tracemalloc.get_traced_memory()[1] < 5 * len(body)
+    finally:
+        tracemalloc.stop()
 
 
 _KEY = {"x-api-key": "sk-ant-" + "api03-not-real"}
