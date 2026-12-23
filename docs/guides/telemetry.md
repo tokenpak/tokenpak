@@ -74,7 +74,7 @@ tokenpak budget set --monthly 50 --alert-at 80
 This saves a monthly target of $50 for the active profile. The 80% threshold
 corresponds to $40 of recorded spend. It does not configure provider limits,
 automatic model switching or external notifications. Review
-[Spend Guard](../spend-guard.md) separately for pre-send checks.
+[TokenPakGuard](../spend-guard.md) separately for pre-send checks.
 
 ### Check Status
 
