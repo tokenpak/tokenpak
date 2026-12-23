@@ -69,7 +69,61 @@ HTTP_REPROMPT = 402
 HTTP_ESTIMATE = 200
 
 
-def block(decision: PreflightDecision, pending: PendingRequest | None = None) -> bytes:
+def _describe_input(response: dict, risk: RiskEstimate | None, prior_count: int | None) -> None:
+    """Explain an existing projection without looking at request data or counting again."""
+    if risk is None:
+        return
+    total = risk.projected_input_tokens
+    allowance = risk.unreadable_input_tokens
+    if (
+        type(total) is not int
+        or type(allowance) is not int
+        or not 0 <= allowance <= total
+        or (not allowance and prior_count is None)
+    ):
+        return
+
+    base = total - allowance
+    # A matching provider count can already contribute to the base estimate.
+    # It is a historical reference, never another term in the sum.
+    response["input_breakdown"] = {
+        "estimated_input_without_allowance": base,
+        "allowance_tokens": allowance,
+        "prior_provider_input_tokens": prior_count,
+    }
+    if prior_count is not None:
+        response["message"] += (
+            f" The provider counted {prior_count:,} input tokens for the matching earlier request."
+        )
+    if not allowance:
+        return
+
+    unit = "token" if base == 1 else "tokens"
+    response["message"] += (
+        f" Estimated input is {base:,} {unit} before the allowance."
+        f" {allowance:,} tokens are an allowance for files, images or other input of uncertain size."
+        " A file ID or URL alone gives no verified token count."
+    )
+    if response["type"] == ERR_HARD_BLOCKED:
+        response["message"] += " The projection reaches the hard limit even without the allowance."
+    elif (
+        response["type"] == ERR_ROLLING_CAP_BLOCKED
+        or response.get("reason") == "session_cumulative_cost_exceeded"
+    ):
+        response["message"] += " The cap includes the allowance."
+    else:
+        response["message"] += (
+            " TokenPak cannot verify that the full input fits within the limit."
+            " For a document, try a shorter text extract."
+        )
+
+
+def block(
+    decision: PreflightDecision,
+    pending: PendingRequest | None = None,
+    *,
+    prior_count: int | None = None,
+) -> bytes:
     """Describe a block, offering approval only when it can release the request."""
     risk = decision.risk
     message = (
@@ -81,10 +135,10 @@ def block(decision: PreflightDecision, pending: PendingRequest | None = None) ->
         "The configured limit cannot be overridden by approval. "
         "Reduce the request or wait for usage to fall below the limit."
     )
-    if risk and risk.unreadable_input_tokens:
-        message += (
-            f" {risk.unreadable_input_tokens:,} of the projected input tokens are an allowance"
-            " for files, images or thought signatures whose size the request does not show."
+    if decision.reason == "earlier_hold_expired":
+        message = (
+            "The earlier hold expired and this request grew by more than 10% of the model "
+            "context window. Review this new estimate and reply yes to approve this request."
         )
     if decision.reason == "tip_dollar_limit_unavailable":
         message += (
@@ -113,10 +167,13 @@ def block(decision: PreflightDecision, pending: PendingRequest | None = None) ->
             else "operator_action_required",
         }
     }
+    _describe_input(payload["error"], risk, prior_count)
     return _json_output.dumps(payload).encode()
 
 
-def block_subagent(decision: PreflightDecision, grant_helps: bool) -> bytes:
+def block_subagent(
+    decision: PreflightDecision, grant_helps: bool, *, prior_count: int | None = None
+) -> bytes:
     """Describe a block of a subagent, in which nobody can answer.
 
     The main conversation gets the text as the result of the subagent. ``grant_helps``
@@ -144,11 +201,6 @@ def block_subagent(decision: PreflightDecision, grant_helps: bool) -> bytes:
         message += (
             "Raise the limit in the TokenPakGuard settings, or give the subagent a smaller task."
         )
-    if risk and risk.unreadable_input_tokens:
-        message += (
-            f" {risk.unreadable_input_tokens:,} of the projected input tokens are an allowance"
-            " for files or images whose size the request does not show."
-        )
     payload = {
         "error": {
             "type": ERR_BLOCKED,
@@ -168,10 +220,11 @@ def block_subagent(decision: PreflightDecision, grant_helps: bool) -> bytes:
             "recovery_status": "operator_action_required",
         }
     }
+    _describe_input(payload["error"], risk, prior_count)
     return _json_output.dumps(payload).encode()
 
 
-def hard_block(decision: PreflightDecision) -> bytes:
+def hard_block(decision: PreflightDecision, *, prior_count: int | None = None) -> bytes:
     """Hard-block — cannot be released by the user."""
     risk = decision.risk
     payload = {
@@ -192,10 +245,13 @@ def hard_block(decision: PreflightDecision) -> bytes:
             "recovery_status": "terminally_blocked",
         }
     }
+    _describe_input(payload["error"], risk, prior_count)
     return _json_output.dumps(payload).encode()
 
 
-def block_store_unavailable(decision: PreflightDecision) -> bytes:
+def block_store_unavailable(
+    decision: PreflightDecision, *, prior_count: int | None = None
+) -> bytes:
     """Block response for when the policy decided BLOCK but the pending
     store could not persist the held request (guard state DB unwritable).
 
@@ -227,10 +283,13 @@ def block_store_unavailable(decision: PreflightDecision) -> bytes:
             "recovery_status": "operator_action_required",
         }
     }
+    _describe_input(payload["error"], risk, prior_count)
     return _json_output.dumps(payload).encode()
 
 
-def block_session_identity_unavailable(decision: PreflightDecision) -> bytes:
+def block_session_identity_unavailable(
+    decision: PreflightDecision, *, prior_count: int | None = None
+) -> bytes:
     """Fail closed when an approvable block has no stable session key.
 
     Without a client session identifier, persisting a pending request would
@@ -262,6 +321,7 @@ def block_session_identity_unavailable(decision: PreflightDecision) -> bytes:
             "recovery_status": "client_action_required",
         }
     }
+    _describe_input(payload["error"], risk, prior_count)
     return _json_output.dumps(payload).encode()
 
 
@@ -321,7 +381,7 @@ def reprompt(pending: PendingRequest) -> bytes:
     return _json_output.dumps(payload).encode()
 
 
-def estimate_only(risk: RiskEstimate) -> bytes:
+def estimate_only(risk: RiskEstimate, *, prior_count: int | None = None) -> bytes:
     """[TIP: estimate=on] — return the risk estimate without forwarding."""
     payload = {
         "spend_guard": {
@@ -333,10 +393,13 @@ def estimate_only(risk: RiskEstimate) -> bytes:
             "estimate": asdict(risk),
         }
     }
+    _describe_input(payload["spend_guard"], risk, prior_count)
     return _json_output.dumps(payload).encode()
 
 
-def build_rolling_cap_block(breach: CapBreach) -> bytes:
+def build_rolling_cap_block(
+    breach: CapBreach, *, risk: RiskEstimate | None = None, prior_count: int | None = None
+) -> bytes:
     """Build the JSON response body for a rolling-cap block.
 
     `breach` is a :class:`rolling_caps.CapBreach` dataclass instance.
@@ -417,4 +480,5 @@ def build_rolling_cap_block(breach: CapBreach) -> bytes:
     contributing = getattr(breach, "contributing_agents", None)
     if contributing:
         payload["error"]["contributing_agents"] = contributing
+    _describe_input(payload["error"], risk, prior_count)
     return _json_output.dumps(payload, separators=(",", ":")).encode("utf-8")
