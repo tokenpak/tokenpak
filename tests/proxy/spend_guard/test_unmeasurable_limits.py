@@ -839,7 +839,9 @@ def test_guard_that_does_not_start_refuses(
     headers = {"X_TokenPak_Agent": agent} if agent else {}
     _refusal(r.post(_request(directive + "Go on."), **headers), status, kind)
     assert (len(r.sent), r.audits) == (0, ["limit_unmeasurable"])
-    assert f"{type(exc).__name__}: {exc}" in caplog.text  # The refusal points to the log.
+    # The refusal points to the log. Only the text of a database error is in it.
+    assert f"the limits that you set: {type(exc).__name__}" in caplog.text
+    assert (str(exc) in caplog.text) == isinstance(exc, sqlite3.Error)
 
 
 @pytest.mark.parametrize(

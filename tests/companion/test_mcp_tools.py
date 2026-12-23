@@ -40,6 +40,7 @@ from tokenpak.companion.mcp.tools import (
     active_tools,
 )
 from tokenpak.proxy import app_endpoints
+from tokenpak.proxy._handoff_check import handoff_name
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -696,8 +697,8 @@ def test_resolve_ctx_selective_pull_and_acl_refusal(tmp_path, monkeypatch):
 
 def test_load_pak_lists_and_resumes_saved_reroute_handoff_pak(tmp_path, monkeypatch):
     handoff_dir = tmp_path / "handoffs"
-    handoff_dir.mkdir()
-    pak_file = handoff_dir / "reroute_20261211_sess_pivot.pak.json"
+    (handoff_dir / "checked").mkdir(parents=True)
+    pak_file = handoff_dir / "checked" / handoff_name("sess-pivot")
     pak_file.write_text(
         json.dumps(
             {

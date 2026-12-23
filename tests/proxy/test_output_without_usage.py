@@ -423,8 +423,9 @@ def test_an_answer_without_an_input_count_has_all_input(name, status, end, world
     assert cached == 0, "the provider has not seen this text before"
     if status == 200 and not end:
         assert 1000 <= counted < 1100
-        rate = 3 if url == CLAUDE else 2.5
-        assert cost == pytest.approx((counted * rate + 1000 * 15) / 1e6)
+        # The model in a Gemini address decides the price.
+        rate, output_rate = {CLAUDE: (3, 15), GEMINI: (0.3, 2.5)}.get(url, (2.5, 15))
+        assert cost == pytest.approx((counted * rate + 1000 * output_rate) / 1e6)
     else:
         assert counted < 10 or name == "gemini", "the simple count of the proxy"
         assert (cost > 0) == (status == 200)

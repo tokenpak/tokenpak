@@ -42,9 +42,12 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Optional
+
+from tokenpak.proxy.safe_log import log_safely
 
 from .approvals import ContextApprovals, ReplyClaimLost, scope_key
 from .block_response import (
@@ -100,6 +103,19 @@ _log = logging.getLogger(__name__)
 # The names of limits in a refusal.
 _SESSION_CAP = "the session cap (session_block_cost_usd)"
 _ROLLING_CAPS = "the rolling caps (rolling_caps)"
+
+# While the proxy runs a replaced ``evaluate``: the body, model, session and
+# headers of the request, and the holds that the built-in one released for it.
+_REPLACED: ContextVar[tuple[tuple[bytes, str, str, dict[str, str]], list[str]] | None] = ContextVar(
+    "tokenpak_guard_replaced", default=None
+)
+
+
+def _log_failure(step: str, error: str) -> None:
+    """Log a failed best-effort step, if any. Call this outside the ``except`` block."""
+    if error:
+        log_safely(_log.debug, "spend_guard: %s failed: %s", step, error)
+
 
 # Pending-row reconciliation: crashed/abandoned sessions leave rows in
 # status='pending' forever unless someone sweeps them. The sweep piggybacks
@@ -176,12 +192,14 @@ def _maybe_expire_pending(store: "PendingStore") -> None:
         if now - _LAST_EXPIRE_SWEEP < _EXPIRE_SWEEP_INTERVAL_SEC:
             return
         _LAST_EXPIRE_SWEEP = now
+    failure = ""
     try:
         expired = store.expire_old()
         if expired:
             _log.info("spend_guard: expired %d stale pending request(s)", expired)
     except Exception as e:
-        _log.debug("spend_guard: pending expiry sweep failed: %s", e)
+        failure = type(e).__name__
+    _log_failure("pending expiry sweep", failure)
 
 
 # Provider hostnames keyed off the target_url for audit/store metadata.
@@ -463,6 +481,143 @@ def _resolve_pending_step(
         )
 
 
+def _inbound_hold(
+    store: PendingStore,
+    approvals: ContextApprovals,
+    body: bytes,
+    model: str,
+    session_id: str,
+    headers: dict[str, str],
+) -> tuple[Optional[PendingRequest], bool, Optional[TIPDirective], bytes, int]:
+    """The hold in scope, whether ``body`` resends its question, and :func:`_strip_inbound`.
+
+    An approval also finds a hold of an earlier version for another model. Such
+    a hold is never sent, but its approval gets an answer and is not forwarded.
+    """
+    subagent = _subagent(headers)
+    hold = None if subagent else store.latest_hold(session_id, model=model, headers=headers)
+    if hold is None:
+        reply = _strip_inbound(body, None, 0)
+        if not subagent and _approves(*reply):
+            hold = store.earlier_hold(session_id, headers)
+        if hold is None:
+            return None, False, *reply
+    elif approvals.reply_used(scope_key(session_id, model, headers), _question(hold, body)):
+        return hold, True, *_strip_inbound(body, hold, 0)
+    return hold, False, *_strip_inbound(body, hold, reply_start(body, hold.raw_request_blob))
+
+
+def _approves(tip: Optional[TIPDirective], stripped: bytes, reply_at: int) -> bool:
+    """Whether the reply approves a hold."""
+    if tip is not None and (tip.cancel or tip.estimate_only):
+        return False
+    intent = parse_intent(stripped, reply_at)
+    return intent == Intent.POSITIVE or (
+        intent != Intent.NEGATIVE and bool(tip and (tip.allow_scope or tip.bypass))
+    )
+
+
+def _strip_inbound(
+    body: bytes, hold: Optional[PendingRequest], reply_at: int
+) -> tuple[Optional[TIPDirective], bytes, int]:
+    """Remove the control directive. Returns it, the body without it and the reply position."""
+    tip_directive = None
+    forward_body = body
+    failure = ""
+    try:
+        from .tip_header import parse_and_strip_tip_header
+
+        tip_directive, forward_body = parse_and_strip_tip_header(body, reply_at)
+        if (
+            reply_at
+            and hold is not None
+            and hold.expires_at <= time.time()
+            and not _tip_acts(tip_directive)
+            and not (tip_directive and tip_directive.cancel)
+            and parse_intent(forward_body, reply_at) == Intent.AMBIGUOUS
+        ):
+            first, stripped = parse_and_strip_tip_header(forward_body)
+            if first is not None and not first.cancel:
+                reply_at, tip_directive, forward_body = 0, first, stripped
+    except ImportError:
+        pass
+    except Exception as e:
+        failure = type(e).__name__
+    _log_failure("TIP header parse", failure)
+    return tip_directive, forward_body, reply_at
+
+
+@dataclass(frozen=True)
+class _EvaluatorBodies:
+    """The bodies that a replaced ``evaluate`` may send instead of the scanned one."""
+
+    stripped: bytes
+    held: Optional[PendingRequest]
+    # The one that the built-in ``evaluate`` would admit for this request, or
+    # None for the scanned body. The proxy checks it before an approval is used.
+    expected: Optional[bytes]
+    audit_db_path: str
+    released: list[str] = field(default_factory=list)
+
+    def run(
+        self,
+        evaluate: Any,
+        body: bytes,
+        model: str,
+        session_id: str,
+        headers: dict[str, str],
+        **kwargs: Any,
+    ) -> Any:
+        """Call ``evaluate`` and note the holds that the built-in guard releases in it.
+
+        The built-in one decides this request, whatever a wrapper passes to it.
+        """
+        token = _REPLACED.set(((body, model, session_id, dict(headers)), self.released))
+        try:
+            return evaluate(body, model, session_id, headers, **kwargs)
+        finally:
+            _REPLACED.reset(token)
+
+    def is_approved_hold(self, chosen: bytes) -> bool:
+        """Whether ``chosen`` is the held request and the built-in guard released it."""
+        held = self.held
+        return (
+            held is not None
+            and chosen == held.raw_request_blob
+            and held.pending_id in self.released
+        )
+
+
+def _evaluator_bodies(
+    body: bytes,
+    model: str,
+    session_id: str,
+    headers: dict[str, str],
+    *,
+    config: Optional[SpendGuardConfig] = None,
+) -> _EvaluatorBodies:
+    """Find what a replaced ``evaluate`` may send, without a change to a guard row.
+
+    Uses the hold lookup and the directive removal of :func:`prepare_inbound`.
+    """
+    cfg = config or load_config()
+    if not cfg.enabled:
+        return _EvaluatorBodies(_strip_inbound(body, None, 0)[1], None, None, cfg.audit_db_path)
+    store = PendingStore(cfg.audit_db_path)
+    hold, resent, tip, stripped, reply_at = _inbound_hold(
+        store, ContextApprovals(store.path), body, model, session_id, headers
+    )
+    if hold is not None and (hold.status != "pending" or hold.expires_at <= time.time()):
+        hold = None
+    expected = None
+    if hold is None:
+        if stripped != body and not (tip and (tip.cancel or tip.estimate_only)):
+            expected = stripped
+    elif not resent and _approves(tip, stripped, reply_at):
+        expected = hold.raw_request_blob
+    return _EvaluatorBodies(stripped, hold, expected, cfg.audit_db_path)
+
+
 def prepare_inbound(
     body: bytes,
     model: str,
@@ -491,40 +646,13 @@ def prepare_inbound(
 
     store = PendingStore(cfg.audit_db_path)
     subagent = _subagent(headers)
-    existing_pending = (
-        None if subagent else store.latest_hold(session_id, model=model, headers=headers)
-    )
     approvals = ContextApprovals(store.path)
     approval_key = scope_key(session_id, model, headers)
     session_scope_key = scope_key(session_id, "", headers)
-    reply_at = reply_start(body, existing_pending.raw_request_blob) if existing_pending else 0
-    resent = existing_pending is not None and approvals.reply_used(
-        approval_key, _question(existing_pending, body)
+    existing_pending, resent, tip_directive, forward_body, reply_at = _inbound_hold(
+        store, approvals, body, model, session_id, headers
     )
-    if resent:
-        reply_at = 0
     any_no = bool(existing_pending and existing_pending.expires_at > time.time())
-
-    tip_directive = None
-    forward_body = body
-    try:
-        from .tip_header import parse_and_strip_tip_header
-
-        tip_directive, forward_body = parse_and_strip_tip_header(body, reply_at)
-        if (
-            reply_at
-            and existing_pending.expires_at <= time.time()
-            and not _tip_acts(tip_directive)
-            and not (tip_directive and tip_directive.cancel)
-            and parse_intent(forward_body, reply_at) == Intent.AMBIGUOUS
-        ):
-            first, stripped = parse_and_strip_tip_header(forward_body)
-            if first is not None and not first.cancel:
-                reply_at, tip_directive, forward_body = 0, first, stripped
-    except ImportError:
-        pass
-    except Exception as e:
-        _log.debug("spend_guard: TIP header parse failed: %s", e)
     if subagent and _tip_acts(tip_directive):
         tip_directive = _without_approval(tip_directive)
         spent.append(True)
@@ -1030,7 +1158,7 @@ def _rolling_cap_fault(
     A request goes on without the check only when no rolling cap of the user
     applies to it.
     """
-    _log.warning("spend_guard: rolling-cap check failed: %s: %s", type(exc).__name__, exc)
+    log_safely(_log.warning, "spend_guard: rolling-cap check failed: %s", type(exc).__name__)
     if not cfg.has_user_limit(tagged=bool(_agent(headers)), rolling_only=True):
         return None
     return _refuse_unmeasured(cfg, session_id, _ROLLING_CAPS, exc, est, tip)
@@ -1121,8 +1249,10 @@ def mandatory_refusal(
     if refusal is None:
         return None
     risk = est or (refusal.decision.risk if refusal.decision is not None else None)
+    # Without reservations the accounting does not read the config.
+    config = accounting.config if accounting.store is not None else load_config()
     write_audit(
-        accounting.config.audit_db_path,
+        config.audit_db_path,
         event_type=refusal.audit_event or refusal.kind,
         session_id=accounting.session_id,
         decision_str=refusal.kind,
@@ -1345,6 +1475,7 @@ def _admit_final(
     # settled by the proxy once the actual cost is recorded; any
     # non-forward exit below cancels it immediately.
     admission_ticket: Optional[str] = None
+    cap_failure: Optional[Exception] = None
 
     def _cancel_admission() -> None:
         nonlocal admission_ticket
@@ -1375,7 +1506,9 @@ def _admit_final(
         # Without a rolling cap of the user the per-session policy checks
         # below still gate the request.
         _cancel_admission()
-        fault = _rolling_cap_fault(cfg, headers, session_id, e, est, tip_directive)
+        cap_failure = e.with_traceback(None)
+    if cap_failure is not None:
+        fault = _rolling_cap_fault(cfg, headers, session_id, cap_failure, est, tip_directive)
         if fault is not None:
             return fault
 
@@ -1384,24 +1517,31 @@ def _admit_final(
     try:
         # Session-cumulative running cost — read from monitor.db.
         session_running = 0.0
+        unmeasured: Optional[Exception] = None
         if cfg.session_block_cost_usd > 0:
             try:
                 session_running = _session_spend(cfg, session_id)
             except Exception as e:
+                unmeasured = e.with_traceback(None)
+            if unmeasured is not None:
                 _cancel_admission()
-                return _refuse_unmeasured(cfg, session_id, _SESSION_CAP, e, est, tip_directive)
+                return _refuse_unmeasured(
+                    cfg, session_id, _SESSION_CAP, unmeasured, est, tip_directive
+                )
 
         # Resolve max context for THIS model so decide() can derive the
         # block-tokens band as 80% of context. None → fallback path inside
         # decide() (uses cfg.block_tokens). Lookup is best-effort; any error
         # falls through to fallback.
         model_max_context_tokens: Optional[int] = None
+        failure = ""
         try:
             from ._context_window import get_model_max_context
 
             model_max_context_tokens = get_model_max_context(model)
         except Exception as e:
-            _log.debug("spend_guard: context_window lookup failed: %s", e)
+            failure = type(e).__name__
+        _log_failure("context_window lookup", failure)
 
         decision = decide(
             est,
@@ -1658,6 +1798,7 @@ def _admit_final(
                 resp = json.dumps(payload).encode()
             return resp
 
+        store_failure = ""
         try:
             from .approvals import _DEFAULT_REMEMBER_REPLY
 
@@ -1692,11 +1833,13 @@ def _admit_final(
             # a permissive outer handler would do) — synthesize the block
             # without a pending row instead. Reply-to-approve is unavailable
             # for this request; the response says so.
-            _log.warning(
-                "spend_guard: pending-store write failed (%s: %s) — "
+            store_failure = type(e).__name__
+        if store_failure:
+            log_safely(
+                _log.warning,
+                "spend_guard: pending-store write failed (%s) — "
                 "returning fail-closed block without a pending row",
-                type(e).__name__,
-                e,
+                store_failure,
             )
             _audit(
                 cfg,
@@ -1755,6 +1898,9 @@ def evaluate(
     forwarded outcome whose request carried a one-request TIP directive that
     an earlier request of its user turn already used has ``tip_spent`` set.
     """
+    replaced = _REPLACED.get()
+    if replaced is not None:
+        body, model, session_id, headers = replaced[0]
     spent: list[bool] = []
     prep = prepare_inbound(
         body,
@@ -1776,6 +1922,8 @@ def evaluate(
     )
     if spent and outcome.kind in ("forward", "forward_modified", "replay"):
         outcome.tip_spent = True
+    if replaced is not None and outcome.kind == "replay" and outcome.pending_id:
+        replaced[1].append(outcome.pending_id)
     return outcome
 
 
@@ -1872,6 +2020,7 @@ def _audit(
 
     ``background=True`` queues the row for the audit writer thread.
     """
+    failure = ""
     try:
         from .audit import write_audit, write_audit_async
 
@@ -1881,4 +2030,5 @@ def _audit(
         # audit module not yet landed
         pass
     except Exception as e:
-        _log.debug("spend_guard: audit write failed: %s", e)
+        failure = type(e).__name__
+    _log_failure("audit write", failure)

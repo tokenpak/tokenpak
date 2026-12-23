@@ -143,7 +143,7 @@ class _Rig:
 
     @property
     def handoffs(self) -> list[Path]:
-        return list((self.dir / "handoffs").glob("*"))
+        return list((self.dir / "handoffs" / "checked").glob("*"))
 
     def close(self) -> None:
         self.proxy.stop()
@@ -363,6 +363,44 @@ def test_skip_then_yes_releases_the_hold_with_one_send(rig, monkeypatch: pytest.
     assert r.post(held).status_code == 200
     assert len(r.sent) == 1
     assert r.holds == ["consumed"]
+
+
+def _wrap_evaluate(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = guard.evaluate
+    monkeypatch.setattr(guard, "evaluate", lambda *args, **kwargs: original(*args, **kwargs))
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_replay_that_is_found_late_writes_no_handoff(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool
+):
+    """A replaced evaluate, or a transform that changes the model, finds the hold late."""
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "advise")
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    r = rig(None if wrapped else _replace_history(_CHUNK * 20, "gpt-4"))
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    held = _request()
+    assert _error(r.post(held))["type"] == SOFT
+    assert (r.holds, r.handoffs) == (["pending"], [])
+    held["messages"].append({"role": "user", "content": "yes"})
+    assert r.post(held).status_code == 200
+    assert (len(r.sent), r.holds, r.handoffs) == (1, ["consumed"], [])
+    assert json.loads(r.sent[0])["messages"][-1]["content"] != "yes"
+
+
+@pytest.mark.parametrize("last", ["Go on.", "[TPK: reroute=skip] Go on."])
+def test_a_hard_stop_answers_before_the_pause_with_a_replaced_evaluate(
+    rig, monkeypatch: pytest.MonkeyPatch, last: str
+):
+    for name, value in _HARD_STOP.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(
+        guard, "evaluate", lambda body, *_a, **_k: guard.GuardOutcome(kind="forward", body=body)
+    )
+    r = rig()
+    assert _error(r.post(_request(last)))["type"] == HARD
+    assert (r.sent, r.audits, r.holds, r.handoffs) == ([], ["hard_block"], [], [])
 
 
 _CHECK = "tokenpak.proxy.tokenpak_guard.orchestrator.mandatory_refusal"

@@ -38,7 +38,7 @@ class TestPassthroughMode:
         assert len(events) == 1
         ev = events[0]
         assert ev["event_type"] == DegradationEventType.COMPRESSION_FAILURE
-        assert "ValueError" in ev["detail"]
+        assert ev["detail"] == "ValueError"  # The text can quote the request.
         assert ev["recovered"] is True
 
     def test_passthrough_is_marked_recovered(self):

@@ -29,15 +29,15 @@ def render(request: bytes, target_url: str, notice: bytes) -> tuple[int, str, by
     A request of an unknown format gets the notice as an error, because clients
     show the message of an error.
     """
-    from tokenpak.proxy.router import path_model
+    from tokenpak.proxy.router import normal_path, request_model
 
     details = json.loads(notice)["spend_guard"]
     text = details["message"]
     try:
         parsed = json.loads(request)
-        path = urlsplit(target_url).path.rstrip("/")
+        path = normal_path(urlsplit(target_url).path)
         kind = next(kind for kind in _FORMATS if path.endswith(kind))
-        model = str(parsed.get("model") or path_model(target_url) or "unknown")
+        model = request_model(target_url, str(parsed.get("model") or "")) or "unknown"
         stream, events_wanted = streams(target_url)
         stream = stream or parsed.get("stream") is True
     except (ValueError, AttributeError, StopIteration):

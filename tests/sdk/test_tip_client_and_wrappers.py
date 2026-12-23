@@ -19,6 +19,7 @@ import httpx
 import pytest
 
 from tokenpak.orchestration.handoff import HandoffManager
+from tokenpak.proxy._handoff_check import handoff_name
 from tokenpak.proxy.server import ProxyServer
 from tokenpak.proxy.spend_guard.tip_header import DIRECTIVE_REGISTRY, parse_tip_header
 from tokenpak.sdk import (
@@ -67,8 +68,8 @@ def _free_port() -> int:
 @pytest.fixture
 def live_proxy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     handoff_dir = tmp_path / "handoffs"
-    handoff_dir.mkdir(parents=True, exist_ok=True)
-    pak_file = handoff_dir / "reroute_20261211_sess_demo.pak.json"
+    (handoff_dir / "checked").mkdir(parents=True)
+    pak_file = handoff_dir / "checked" / handoff_name("sess-demo")
     pak_file.write_text(
         json.dumps(
             {
