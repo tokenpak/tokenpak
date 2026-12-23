@@ -441,7 +441,7 @@ def read_claude_tier() -> tuple[str, str]:
         if last is not None:
             # We applied a tier; the key has since been removed externally.
             return "custom", f"(last set: {last}, modified externally)"
-        return DEFAULT_TIER, "(default; not yet applied)"
+        return DEFAULT_TIER, "(suggested only, permissions.defaultMode is unset)"
     if mode in CLAUDE_MODE_TO_TIER:
         return CLAUDE_MODE_TO_TIER[mode], ""
     if last is not None:
@@ -907,7 +907,7 @@ def doctor_rows() -> tuple[list[str], bool]:
         _row(
             "Claude Code persistent tier",
             claude_tier,
-            claude_note if claude_tier == "custom" else "",
+            claude_note,
         ),
         _row(
             "Codex persistent tier",
@@ -1024,6 +1024,12 @@ def _print_result(client: str, result: TierApplyResult) -> None:
 _PERMISSIONS_JSON_SCHEMA = "tokenpak.permissions.v1"
 
 
+def _display_settings(client: str, tier: str, note: str) -> str:
+    if client == "claude-code" and tier == DEFAULT_TIER and note:
+        return "permissions.defaultMode is unset"
+    return resolved_settings_line(client, tier)
+
+
 def _permission_snapshot() -> PermissionSnapshot:
     """Build a stable machine-readable view of tiers and launcher defaults."""
     persistent: dict[str, dict[str, object]] = {}
@@ -1038,7 +1044,7 @@ def _permission_snapshot() -> PermissionSnapshot:
         persistent[client] = {
             "tier": tier,
             "note": note or None,
-            "resolved": resolved_settings_line(client, tier),
+            "resolved": _display_settings(client, tier, note),
         }
         mode, mode_note = _get_launcher_mode_status(client)
         mode_warnings = _launcher_warning_messages(client, mode)
@@ -1091,9 +1097,9 @@ def _cmd_show(args: argparse.Namespace) -> int:
         print(f"  {row}")
     print()
     print("  Resolved client settings:")
-    claude_tier, _ = read_claude_tier()
+    claude_tier, claude_note = read_claude_tier()
     codex_tier, _ = read_codex_tier()
-    print(f"    claude-code  {resolved_settings_line('claude-code', claude_tier)}")
+    print(f"    claude-code  {_display_settings('claude-code', claude_tier, claude_note)}")
     print(f"    codex        {resolved_settings_line('codex', codex_tier)}")
     print()
     print("  Resolved launcher defaults (TokenPak launchers only):")
