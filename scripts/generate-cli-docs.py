@@ -165,6 +165,46 @@ def _format_action(action: argparse.Action) -> Optional[str]:
     return f"- {flags} — {desc}" if desc else f"- {flags}"
 
 
+# ---------------------------------------------------------------------------
+# Supplemental opt-in command reference sections (docs-only; no runtime or
+# default behavior changes). Rendered inside the matching `### tokenpak <cmd>`
+# section so `scripts/check-cli-docs.sh` stays deterministic.
+# ---------------------------------------------------------------------------
+_COMMAND_SUPPLEMENTAL_DOCS = {
+    "codex": [
+        "#### Opt-in session-only local website preview instruction (pilot example)",
+        "",
+        "This example is **opt-in and session-only**. It is not enabled by default and requires no",
+        "changes to global `AGENTS.md`, lifecycle hooks (`hooks.json`), the Codex launcher, proxy,",
+        "permissions, defaults, or background daemons. Include it in the opening task prompt of a",
+        "single `tokenpak codex` session so a later short follow-up (such as `give me the link to",
+        "preview`) inherits it even when Codex was started outside the project directory.",
+        "",
+        "We have not yet tested how reliably a real Codex model follows this text. The tests in this",
+        "repository check only the text, the example pages and their server. So check a preview",
+        "yourself before you rely on it.",
+        "",
+        "> When I ask to preview a local website, including a follow-up asking for its link, identify the intended project and current changes. Reuse a verified matching server or run the project's approved preview command on loopback with only the necessary isolated resources. Check the exact URL, an expected change and the main interaction before sharing it. Repeat those checks on later link requests. Give me a clickable URL, say how long it should work and how to stop it safely. Respect requests for a file only or no server. If you cannot verify the requested preview, explain the specific blocker and the smallest safe next step. Label any optional export clearly.",
+        ">",
+        "> Apply these limits:",
+        ">",
+        "> - A build or test alone does not authorize a persistent service. Keep a requested preview available for the agreed review window. Check survival after the command and assistant turn end. Do not promise a lifetime the environment cannot provide.",
+        "> - Identify the actual worktree and build. Confirm a visible edit or marker and an interaction such as opening the editable draft. A matching title, HTTP 200 or open port alone is insufficient.",
+        "> - Use only necessary local dependencies and sample data. Never publish, expose a parent directory, repurpose another process, kill a port owner or modify production. For a static site, serve only its intended public output if local serving is authorized.",
+        "> - If browser navigation, data setup, a budget gate or approval prevents verification, report exactly what was checked and what remains unavailable. Do not bypass the restriction or silently substitute an export. If the user requests no hooks, distinguish automatic hooks from manual tool use and disclose any inability to honor that constraint.",
+        "> - Record only the resource identifiers needed for safe cleanup, including process start time, ownership and assigned port. Stop only pilot-owned resources at the agreed end. Reused servers remain under their original owner.",
+        "",
+        "Example session launch (opt-in for one session only):",
+        "",
+        "```bash",
+        'tokenpak codex "<paste the whole quoted block above, limits included> Build and preview the local site for a 60-minute review window."',
+        "```",
+        "",
+        "Rollback: stop only the preview resources that the pilot session started, then omit the instruction in a fresh session. Normal sessions remain unchanged.",
+    ],
+}
+
+
 def _render_command(
     name: str,
     parser: argparse.ArgumentParser,
@@ -233,6 +273,11 @@ def _render_command(
             if sub_flag_lines:
                 lines.extend(sub_flag_lines)
 
+        lines.append("")
+
+    supplemental = _COMMAND_SUPPLEMENTAL_DOCS.get(name)
+    if supplemental:
+        lines.extend(supplemental)
         lines.append("")
 
 

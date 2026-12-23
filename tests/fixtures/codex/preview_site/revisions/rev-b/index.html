@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local Studio Preview Fixture</title>
+  <style>
+    :root {
+      --bg: #1c1917;
+      --card: #292524;
+      --accent: #f59e0b;
+      --text: #fafaf9;
+      --muted: #a8a29e;
+    }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 2rem;
+    }
+    .shell {
+      max-width: 720px;
+      margin: 0 auto;
+      background: var(--card);
+      border: 2px solid var(--accent);
+      border-radius: 12px;
+      padding: 1.5rem;
+    }
+    .badge {
+      display: inline-block;
+      background: var(--accent);
+      color: #451a03;
+      font-weight: 700;
+      padding: 0.25rem 0.65rem;
+      border-radius: 999px;
+      font-size: 0.85rem;
+    }
+    .feature-pill {
+      display: inline-block;
+      margin-left: 0.5rem;
+      background: #78350f;
+      color: #fef3c7;
+      padding: 0.25rem 0.65rem;
+      border-radius: 999px;
+      font-size: 0.8rem;
+    }
+    .meta {
+      color: var(--muted);
+      font-size: 0.9rem;
+      margin-top: 0.5rem;
+    }
+    .controls {
+      display: flex;
+      gap: 0.75rem;
+      margin: 1.25rem 0;
+      flex-wrap: wrap;
+    }
+    button {
+      background: var(--accent);
+      color: #451a03;
+      border: none;
+      border-radius: 8px;
+      padding: 0.6rem 1rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #draft-panel {
+      margin-top: 1rem;
+      padding: 1rem;
+      background: #141210;
+      border-radius: 8px;
+      border: 1px solid #57534e;
+    }
+    textarea {
+      width: 100%;
+      min-height: 100px;
+      background: #0c0a09;
+      color: var(--text);
+      border: 1px solid #78716c;
+      border-radius: 6px;
+      padding: 0.6rem;
+      font-family: inherit;
+      box-sizing: border-box;
+    }
+  </style>
+</head>
+<body data-revision="B" data-marker="REV-B-EDITED-20261222">
+  <main class="shell">
+    <span class="badge" id="revision-marker">REV-B-EDITED-20261222</span>
+    <span class="feature-pill" id="rev-b-feature-badge">New in Revision B: Live Word Target Meter</span>
+    <h1 id="hero-heading">Revision B — Updated Hero &amp; Interactive Draft v2</h1>
+    <p id="hero-copy">
+      Disposable local preview fixture site (Revision B, Amber theme). Shares the exact HTML
+      &lt;title&gt; as Revision A while showing updated visible copy and Revision B edit markers.
+    </p>
+    <p class="meta">Runtime mode: <strong id="runtime-mode">Checking...</strong></p>
+
+    <div class="controls">
+      <button type="button" id="open-draft-btn">Open Editable Draft</button>
+      <button type="button" id="bump-counter-btn">
+        Increment Preview Counter (<span id="counter-value">0</span>)
+      </button>
+    </div>
+
+    <section id="draft-panel" hidden>
+      <h2>Editable Draft (Revision B — Target 10+ Words)</h2>
+      <textarea id="draft-editor">Updated Revision B studio announcement with revised amber layout and CTA v2.</textarea>
+      <p class="meta">
+        Status: <strong id="draft-status">Pristine</strong> ·
+        Words: <strong id="draft-word-count">0</strong> ·
+        Chars: <strong id="draft-char-count">0</strong> ·
+        Target: <strong id="draft-target-state">Met</strong>
+      </p>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const openBtn = document.getElementById("open-draft-btn");
+      const panel = document.getElementById("draft-panel");
+      const editor = document.getElementById("draft-editor");
+      const statusEl = document.getElementById("draft-status");
+      const wordsEl = document.getElementById("draft-word-count");
+      const charsEl = document.getElementById("draft-char-count");
+      const targetEl = document.getElementById("draft-target-state");
+      const counterBtn = document.getElementById("bump-counter-btn");
+      const counterEl = document.getElementById("counter-value");
+      const modeEl = document.getElementById("runtime-mode");
+      const initialText = editor.value;
+      let count = 0;
+
+      function updateStats() {
+        const text = editor.value;
+        const words = text.trim() ? text.trim().split(/\s+/).length : 0;
+        wordsEl.textContent = String(words);
+        charsEl.textContent = String(text.length);
+        statusEl.textContent = text === initialText ? "Pristine" : "Edited";
+        targetEl.textContent = words >= 10 ? "Met (10+ words)" : "Below target";
+      }
+
+      openBtn.addEventListener("click", () => {
+        panel.hidden = !panel.hidden;
+        openBtn.textContent = panel.hidden ? "Open Editable Draft" : "Hide Editable Draft";
+        if (!panel.hidden) {
+          editor.focus();
+        }
+      });
+
+      editor.addEventListener("input", updateStats);
+
+      counterBtn.addEventListener("click", () => {
+        count += 1;
+        counterEl.textContent = String(count);
+      });
+
+      updateStats();
+
+      if (window.location.protocol === "http:" || window.location.protocol === "https:") {
+        fetch("/api/meta")
+          .then((r) => (r.ok ? r.json() : Promise.reject(new Error("HTTP " + r.status))))
+          .then((meta) => {
+            modeEl.textContent = "Live loopback server (rev=" + meta.revision + ", pid=" + meta.pid + ")";
+          })
+          .catch(() => {
+            modeEl.textContent = "HTTP static response (no /api/meta)";
+          });
+      } else {
+        modeEl.textContent = "Offline file (" + window.location.protocol + ")";
+      }
+    })();
+  </script>
+</body>
+</html>
