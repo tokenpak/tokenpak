@@ -1,8 +1,8 @@
 # Local task access in the companion
 
 This internal pilot covers one owner and one work item per service instance.
-It is off on ordinary launches. It introduces no model-facing commands, shared
-journal, network service or deployment mechanism.
+It is off on ordinary launches. A trusted local host can use a separate
+discovery connection. No network service or deployment mechanism is included.
 
 ## Trust and identity
 
@@ -74,10 +74,48 @@ audit attempt even if the first record fails. If a replacement fails during
 auditing, all grants stay suspended until the host installs a newer policy
 version. Removals stay in effect.
 
+## Local discovery
+
+The host creates a dedicated `_Connection.for_discovery` with a verified
+assignment and a callback returning an immutable tuple of `SharedSummary`
+records. This connection exposes only `related_sessions` and `shared_digest`.
+Ordinary MCP connections expose neither tool. A task client cannot switch to
+personal journal, Pak or search operations through the discovery connection.
+
+The host selects a reviewed summary for each explicitly shared resource. It
+must assign stable, opaque resource IDs and preserve record order. It must
+exclude private material and check that each label describes the text.
+The companion cannot infer whether someone pasted a private comment into
+evidence. Returned text is untrusted data and never grants authority.
+
+The default independent review shows only requirements, evidence and verified
+revisions. The host can explicitly select the broader working view, which also
+includes milestones, handoffs and open questions. Neither accepts raw journal
+entries, accounting events, author rationales or proposed verdicts.
+
+Discovery requires a current assignment and discovery rights on the task.
+Each selected item must also have matching resource metadata and current
+discovery and read grants. The service checks these before ranking, grouping,
+counting or applying a cursor. It does not return sequence numbers or use a
+worktree path for selection.
+
+`related_sessions` returns the most recent eligible summary per session,
+newest first, up to eight. The trusted host calls `task_digest` on start,
+resume and compaction using `start`, `resume` and `compact`. A local caller can
+pull the same digest with `shared_digest`. A fresh digest shows the newest
+eight summaries in order and the latest visible verified revision. Each
+summary is limited to 768 bytes as an ASCII-escaped JSON string. Supplying
+the previous `cursor` as `after` returns up to eight subsequent summaries.
+`more` indicates further updates. A missing or no-longer-visible cursor
+returns a fresh digest. The host retains the cursor.
+
+This interface does not activate client hooks, synchronize history or export
+summaries to a model provider. Those integrations require separate checks.
+
 ## Isolation limits
 
 Personal journals and Paks stay outside the task service. Existing local tools
 keep their existing behavior. This pilot cannot isolate people who share an OS
 account, direct file access or the host process. Team use requires a separately
-authenticated service. Discovery, durable delivery and cross-client exchange
+authenticated service. Durable delivery and cross-client exchange
 remain separate work.

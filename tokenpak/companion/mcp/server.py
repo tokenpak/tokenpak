@@ -28,7 +28,10 @@ import tokenpak
 from .tools import TOOLS, CompanionState, active_tools, current_session_id
 
 if _TYPE_CHECKING:
+    from collections.abc import Callable
+
     from tokenpak.companion._task_access import Actor, Task, TaskService, TaskSession
+    from tokenpak.companion._task_discovery import SharedSummary, TaskDiscovery
     from tokenpak.companion.codex._statusline import CodexFooter
 
 _NO_METHOD = -32601
@@ -166,6 +169,7 @@ class _Connection:
         from tokenpak.status.binding import ENV
 
         self._state = state
+        self._discovery: TaskDiscovery | None = None
         self._closed = False
         self._aborted = False
         self._launch_dir = os.environ.get(ENV, "")
@@ -199,6 +203,60 @@ class _Connection:
             return actor.session if live else ""
 
         return service.bind(task, actor, version, current_session=current_session)
+
+    @classmethod
+    def for_discovery(
+        cls,
+        state: CompanionState,
+        service: TaskService,
+        task: Task,
+        actor: Actor,
+        version: int,
+        source: Callable[[], tuple[SharedSummary, ...]],
+        *,
+        independent_review: bool = True,
+    ) -> _Connection:
+        """A dedicated local connection with no access to any personal tool."""
+        from tokenpak.companion._task_discovery import TaskDiscovery
+
+        connection = cls(state)
+        session = connection.bind_task(service, task, actor, version)
+        connection._discovery = TaskDiscovery(session, source, independent_review)
+        return connection
+
+    def task_digest(self, boundary: str, *, after: str | None = None) -> dict:
+        """Called by the trusted host at start, resume or compaction."""
+        if self._discovery is None:
+            raise PermissionError("Task discovery is unavailable")
+        return self._discovery.digest(boundary, after=after)
+
+    def _answer_discovery(self, req_id: int | str, method: str, params: dict[str, Any]) -> None:
+        from tokenpak.companion._task_discovery import TOOLS as discovery_tools
+
+        if method == "initialize":
+            _handle_initialize(req_id, params, False)
+        elif method == "ping":
+            _reply(req_id, {})
+        elif method == "tools/list":
+            _reply(req_id, {"tools": list(discovery_tools)})
+        elif method == "tools/call" and self._discovery is not None:
+            name = params.get("name")
+            args = params.get("arguments", {})
+            if not isinstance(name, str) or name not in {tool["name"] for tool in discovery_tools}:
+                _refuse(req_id, _NO_METHOD, "Unknown task tool")
+                return
+            if not isinstance(args, dict):
+                _refuse(req_id, _BAD_PARAMS, "Invalid task arguments")
+                return
+            try:
+                text = json.dumps(self._discovery.call(name, args))
+            except Exception:
+                # Never reflect data, internal paths or audit errors to a client.
+                _refuse(req_id, _INTERNAL_ERROR, "Task context unavailable")
+                return
+            _reply(req_id, {"content": [{"type": "text", "text": text}]})
+        else:
+            _refuse(req_id, _NO_METHOD, "Unknown task method")
 
     def receive(self, line: bytes | str) -> None:
         """Handle one line of stdin. A wrong line never ends the server."""
@@ -254,6 +312,9 @@ class _Connection:
                 pass
 
     def _answer(self, req_id: int | str, method: str, params: dict[str, Any]) -> None:
+        if self._discovery is not None:
+            self._answer_discovery(req_id, method, params)
+            return
         if method == "initialize":
             client = params.get("clientInfo")
             name = client.get("name") if isinstance(client, dict) else None

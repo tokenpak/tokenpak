@@ -183,6 +183,41 @@ class TaskSession:
         """Only this operation can return information after reassignment."""
         return self.__service._pointer(self.__binding)
 
+    def discover(
+        self,
+        source: Callable[[], Iterator[tuple[Resource, _T]]],
+        projection: Callable[[list[_T]], dict],
+    ) -> dict:
+        """Project shared summaries while one version of the grants is current."""
+        service = self.__service
+        binding = self.__binding
+        actor = binding.assignment.actor
+        with service._locked():
+            now = service._now()
+            root = service._resources.get(service._policy.task.task_id)
+            allowed = (
+                binding.version == service._policy.version
+                and service._current(binding, now)
+                and root is not None
+                and not root.artifact
+                and service._permits(actor, root, Right.DISCOVER, now)
+            )
+            service._check(
+                now, actor, "related_sessions", root, allowed, binding_version=binding.version
+            )
+            visible = []
+            for item, summary in source():
+                if (
+                    type(item) is Resource
+                    and not item.artifact
+                    and service._resources.get(item.resource_id) == item
+                    and service._permits(actor, item, Right.DISCOVER, now)
+                    and service._permits(actor, item, Right.READ, now)
+                ):
+                    service._check(now, actor, "read", item, True, binding_version=binding.version)
+                    visible.append(summary)
+            return projection(visible)
+
     def run(
         self,
         right: Right,
