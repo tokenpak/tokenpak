@@ -1,5 +1,7 @@
 # FAQ & Troubleshooting
 
+Local command checks used TokenPak 1.37.1, CPython 3.12.11 and Windows build 10.0.26300.0.
+
 ---
 
 ## General
@@ -42,19 +44,23 @@ Claude Code request bodies retain their byte-preserved route policy.
 
 ### Does TokenPak send my data anywhere?
 
-No. TokenPak runs entirely locally. Your prompts, responses, API keys, and metadata never leave your machine. The proxy intercepts requests between your client and the provider, compresses them locally, and forwards them. There's no TokenPak cloud service involved.
+The proxy runs locally and forwards model requests to your provider. Review
+[local storage and optional exports](telemetry.md) before sharing diagnostics.
 
 ### How does TokenPak affect my API key?
 
-It doesn't. Your API key is in the `Authorization` header and is passed through to the provider unchanged. TokenPak never reads or stores it — it's opaque to the proxy.
+Your client manages its sign-in. The proxy handles the credentials needed for
+the selected route. Keep keys and request headers out of bug reports.
 
 ### Can I use TokenPak with multiple providers at once?
 
-Yes. TokenPak detects the provider from the `Authorization` header format and routes accordingly. You can use Anthropic and OpenAI simultaneously through the same proxy port.
+Yes. Review each client's routing with `tokenpak integrate`. Anthropic and
+OpenAI clients can use the same proxy port.
 
 ### What's the performance overhead?
 
-Minimal. Compression adds 10–50ms to requests that benefit from it (typically those over 1,500 tokens). Small requests are passed through with near-zero overhead. Cold start overhead is under 100ms.
+Latency varies with the request and provider. Use `tokenpak last --verbose`
+to inspect time to first byte. That figure includes upstream time.
 
 ---
 
@@ -66,10 +72,10 @@ TokenPak requires Python 3.10+. Check your version:
 
 ```bash
 python --version
-# If < 3.10:
-pip install "tokenpak>=0.1.0" --python-version 3.10
-# Or use pyenv to install Python 3.10
 ```
+
+If the interpreter is older, create a virtual environment with a supported
+Python version. Run `python -m pip install tokenpak` in that environment.
 
 ### `tokenpak: command not found` after install
 
@@ -104,12 +110,12 @@ pip install tokenpak
 # Check what's on 8766
 lsof -i :8766
 
-# Use a different port
+# Use a different port if you need a new proxy
 tokenpak serve --port 8767
-
-# Kill the existing process
-tokenpak stop
 ```
+
+If the existing proxy serves this project, use its port. Otherwise, point
+the client at the new port and leave unrelated processes running.
 
 ### My LLM client gets connection refused
 
@@ -134,35 +140,27 @@ The proxy might be waiting on the provider. Check provider connectivity:
 tokenpak doctor
 ```
 
-If compression is adding too much latency on small requests:
-
-```bash
-tokenpak config set mode strict
-tokenpak restart
-# Strict mode disables compression.
-```
+Check the provider's status and the client's timeout. If you use a custom
+compression hook, measure its latency separately.
 
 ### I'm getting 401 Unauthorized errors
 
-Your API key isn't reaching the provider. Debug:
+Check the client's sign-in, selected provider and proxy authentication
+settings. Inspect recent logs locally and remove identifying details before
+sharing them.
 
 ```bash
-tokenpak debug on --requests 1
-# Make a request...
-tokenpak debug off
-tokenpak trace --last
-# Check that Authorization header is present and unchanged
+tokenpak logs --lines 25
 ```
 
 ### Stats footer shows wrong costs
 
-The cost calculation is based on a built-in pricing catalog (`tokenpak/telemetry/data/pricing_catalog.json`). If you're using a model not in the catalog, TokenPak uses a default rate.
+Local cost estimates depend on the recorded usage and [available pricing](workload-pricing.md).
 
 Check which model is being detected:
 
 ```bash
-tokenpak trace --last
-# Look for "model" field in the output
+tokenpak last --verbose
 ```
 
 ---
@@ -216,23 +214,26 @@ The prices are part of TokenPak, so a new version can have newer ones:
 tokenpak update
 ```
 
-### How do I reset cost history?
+### How do I review old cost records?
+
+Preview what cleanup would remove. Read the [retention rules](telemetry.md#data-retention)
+before applying changes. The current month's requests stay in the ledger.
 
 ```bash
-tokenpak prune --older-than 0d # delete all history
-# or
-rm ~/.tokenpak/stats.db # nuclear option
+tokenpak cleanup --older-than 90d
 ```
 
 ### Where is my data stored?
+
+A new install uses `~/.tpk`. Existing installations can use `~/.tokenpak`.
+Check `tokenpak home path` and any `TOKENPAK_HOME` override first.
 
 | Data | Location |
 |------|----------|
 | Configuration | `~/.tpk/config.yaml` (`tokenpak config path` shows the file in effect) |
 | Session database | `~/.tpk/monitor.db` (`TOKENPAK_HOME` selects another folder) |
-| Vault index | `.tokenpak/registry.db` |
-| Calibration profile | `~/.tokenpak/calibration.json` |
-| Recipes | `~/.tokenpak/recipes/` |
+| Vault index | Check the database path with `tokenpak index --status` |
+| Custom recipes | `recipes/` in the active home |
 
 ---
 
@@ -249,25 +250,31 @@ tokenpak index ~/vault --auto-workers
 
 ### Vault search returns irrelevant results
 
-Re-index your vault:
+Re-index your vault and try a narrower query. Replace the example with
+terms from your files.
 
 ```bash
-tokenpak index ~/vault --force
+tokenpak index ~/vault
+tokenpak search "violet checkerboard" --top-k 3 --budget 256
 ```
 
 ### Index is using too much disk space
 
+Check which database and source folder you are using. Indexing a smaller
+directory in a separate database can help narrow the scope.
+
 ```bash
-tokenpak vault blocks --stale
-tokenpak prune --older-than 30d
+tokenpak index --status
 ```
 
 ### Registry DB is corrupt or missing
 
+Keep the original file. Rebuild from your source directory in a new database
+and verify it before switching.
+
 ```bash
-# Rebuild from scratch
-rm -f ~/.tokenpak/registry.db
-tokenpak index ./knowledge-base
+tokenpak --db review.db index ./knowledge-base
+tokenpak --db review.db index --status
 ```
 
 ---
@@ -277,30 +284,27 @@ tokenpak index ./knowledge-base
 ### How do I set a monthly budget?
 
 ```bash
-tokenpak budget set --monthly 50
-tokenpak budget alert --at 80 # alert at 80% of budget
+tokenpak budget set --monthly 50 --alert-at 80
 ```
 
 ### Budget alert isn't triggering
 
 ```bash
 tokenpak budget status
-# Verify amount and percentage are set correctly
-tokenpak budget set --monthly 50
-tokenpak budget alert --at 80
+tokenpak budget history --month --limit 10
 ```
+
+Check recorded spend against the target and threshold. A saved percentage
+alone does not configure external notifications or [pre-send checks](spend-guard.md).
 
 ---
 
 ## Reading Logs
 
-### Proxy startup (expected output)
+### Proxy startup
 
-```
-[INFO] TokenPak proxy starting on :8766
-[INFO] Telemetry: active → ~/.tokenpak/telemetry.db
-[INFO] Ready.
-```
+Use `tokenpak status` to check the running proxy and `tokenpak last` to
+confirm that the selected home contains a recent request.
 
 ### Per-request trace from an explicitly enabled reduction hook
 
@@ -325,7 +329,7 @@ journalctl --user -u tokenpak -p err # errors only
 
 ```bash
 tokenpak doctor # comprehensive self-diagnosis
-tokenpak logs --errors # recent errors
+tokenpak logs --lines 25 # recent log lines
 tokenpak --version # version info for bug reports
 ```
 
