@@ -274,6 +274,7 @@ class ApplyResult:
     backup_path: Optional[str] = None  # where the old config was preserved
     error: Optional[str] = None  # populated when ok=False
     rollback_cmd: Optional[str] = None  # if ok=True but user wants to revert
+    permission_warning: str = ""  # only relevant when retaining the current mode
 
 
 def _instr_claude_code(proxy_url: str) -> str:
@@ -480,6 +481,7 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
             _backup_settings,
             _check_claude_gateway,
             _load_settings_for_update,
+            _route_mode_note,
             _route_stamp,
             _settings_path,
             _valid_mode_stamp,
@@ -558,6 +560,7 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
                 ok=True,
                 summary="Claude Code already configured — no changes.",
                 backup_path=str(bak) if bak else None,
+                permission_warning=_route_mode_note(settings),
             )
 
         rollback = f"cp {bak} {settings_p}" if bak else f"edit {settings_p} manually"
@@ -567,6 +570,7 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
             changes=changes,
             backup_path=str(bak) if bak else None,
             rollback_cmd=rollback,
+            permission_warning=_route_mode_note(settings),
         )
     except Exception as exc:
         return ApplyResult(
@@ -1909,13 +1913,17 @@ def _render_one(integration: Integration, proxy_url: str) -> str:
     return "\n".join(lines)
 
 
-def _render_apply(integration: Integration, result: ApplyResult) -> str:
+def _render_apply(
+    integration: Integration, result: ApplyResult, *, tier: Optional[str] = None
+) -> str:
     """Format an ApplyResult for human display."""
     lines: list[str] = [""]
     lines.append(f"  TOKENPAK integrate — {integration.label}  (--apply)")
     lines.append("  " + "─" * 40)
     badge = "✅ Applied" if result.ok else "✖ Failed"
     lines.append(f"  {badge}: {result.summary}")
+    if result.permission_warning and (not tier or tier == "fleet"):
+        lines.append(f"  {result.permission_warning}")
     if result.changes:
         lines.append("")
         lines.append("  Changes:")
@@ -2442,7 +2450,7 @@ def run_integrate(args: argparse.Namespace) -> int:
                 summary="applier raised unexpectedly",
                 error=str(exc),
             )
-        print(_render_apply(integration, result))
+        print(_render_apply(integration, result, tier=tier))
         if not result.ok:
             return 1
         if tier:
