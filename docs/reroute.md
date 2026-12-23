@@ -141,6 +141,12 @@ TokenPak writes and reads checked files only in `<home>/paks/handoffs/checked/`,
 - `X-TokenPak-Reroute-Break-Even-Turns`: first turn where cold-starting beats continuing
 - `X-TokenPak-Reroute-Handoff-Path`: local path to the generated TIP Handoff Pak (when written)
 
+### Approving a held request in `enforce` mode
+
+If TokenPakGuard already holds a request, it checks the current reroute policy on the stored request before sending it. This includes holds found after a model change. A plain `yes` approves the spending question alone. If a new reroute pause also applies, the original request stays pending.
+
+Reply `[TPK: allow=once reroute=skip] continue` to proceed once, or `no` to cancel. This combined reply deliberately requires a single-use approval. Neither `allow=15m` nor `allow=session` resolves this pause or grants ongoing approval through it. Mandatory limits still apply.
+
 ### Inline Bypass in `enforce` Mode
 
 When `reroute.mode: enforce` pauses a request with HTTP `402`, either start a fresh session using the returned `seed_prompt`, or prepend `[TIP: reroute=skip]` (or `[TIP: allow=once]`) to the latest user message to continue the current session. This works the same for Messages, Chat Completions and Responses requests, including a Responses `input` string. TokenPak strips the `[TIP: ...]` prefix before forwarding upstream. Claude Code merges your next message into the one that was paused; the directive also works there, but the model then sees its text.
