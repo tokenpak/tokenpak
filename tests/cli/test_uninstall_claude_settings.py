@@ -103,15 +103,47 @@ def test_later_tier_starts_over_after_user_change(settings_path):
     assert install._load_settings_for_update()["permissions"] == {"defaultMode": "plan"}
 
 
-def test_unreadable_mode_backup_does_not_guess(settings_path):
+@pytest.mark.parametrize("damage", ["unreadable", "unavailable"])
+def test_unreadable_mode_backup_does_not_guess(settings_path, damage):
+    install._atomic_write_settings({"permissions": {"defaultMode": "plan"}})
+    _apply_tier("auto")
+    backup = install._latest_settings_backup()
+    recoverable = backup.read_bytes()
+    if damage == "unreadable":
+        backup.write_bytes(b"{")
+    else:
+        backup.unlink()
+    before = settings_path.read_bytes()
+    assert damage in uninstall._routing_status()[1]
+    assert settings_path.read_bytes() == before
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 1
+    live = install._load_settings_for_update()
+    assert live["permissions"] == {"defaultMode": "bypassPermissions"}
+    assert install._INSTALLED_MODE_KEY in live["env"]
+    assert "ANTHROPIC_BASE_URL" not in live["env"]
+    backup.write_bytes(recoverable)
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    restored = install._load_settings_for_update()
+    assert restored["permissions"] == {"defaultMode": "plan"}
+    assert install._INSTALLED_MODE_KEY not in restored["env"]
+
+
+def test_hard_uninstall_keeps_recovery_command_on_missing_backup(
+    settings_path, capsys, monkeypatch
+):
     install._atomic_write_settings({"permissions": {"defaultMode": "plan"}})
     _apply_tier("strict")
-    install._latest_settings_backup().write_bytes(b"{")
-    before = settings_path.read_bytes()
-    assert "unreadable" in uninstall._routing_status()[1]
-    assert settings_path.read_bytes() == before
-    assert "unreadable" in uninstall._unroute_settings()[1]
-    assert install._load_settings_for_update()["permissions"] == {"defaultMode": "default"}
+    install._latest_settings_backup().unlink()
+    monkeypatch.setattr(
+        uninstall, "_remove_package", lambda *_: pytest.fail("removed recovery command")
+    )
+    capsys.readouterr()
+    assert uninstall.run_uninstall(hard=True, yes=True, output_json=True) == 1
+    receipt = json.loads(capsys.readouterr().out)
+    package = next(op for op in receipt["operations"] if op["phase"] == "package")
+    assert package["outcome"] == "skip"
+    assert "retry" in package["detail"]
+    assert install._INSTALLED_MODE_KEY in install._load_settings_for_update()["env"]
 
 
 @pytest.mark.parametrize("backup_kind", ["timestamped", "legacy"])

@@ -322,7 +322,16 @@ def _unroute_settings() -> "tuple[str, str]":
 
     env = data.get("env")
     changes, note = _unroute_changes(env, settings_path)
-    mode_note = install._undo_integrated_mode(data)
+    outcome = _OUTCOME_DONE
+    try:
+        mode_note = install._undo_integrated_mode(data)
+    except install._ModeRecoveryError as exc:
+        # Detach the client before the proxy stops, but keep the mode record
+        # and a failing exit status so restoration is safely retryable.
+        if not changes:
+            return _OUTCOME_FAIL, str(exc)
+        mode_note = str(exc)
+        outcome = _OUTCOME_FAIL
     if not changes and not mode_note:
         detail = f"already un-routed ({settings_path})"
         return _OUTCOME_NOOP, f"{detail}; {note}" if note else detail
@@ -338,7 +347,7 @@ def _unroute_settings() -> "tuple[str, str]":
         return _OUTCOME_FAIL, f"could not write {settings_path}: {exc}"
     detail = f"removed TokenPak routing ({settings_path})"
     note = "; ".join(part for part in (note, mode_note) if part)
-    return _OUTCOME_DONE, f"{detail}; {note}" if note else detail
+    return outcome, f"{detail}; {note}" if note else detail
 
 
 def _routing_status() -> "tuple[str, str]":
@@ -355,7 +364,10 @@ def _routing_status() -> "tuple[str, str]":
     except _install.ClaudeSettingsError as exc:
         return "unreadable → left unchanged", str(exc)
     changes, note = _unroute_changes(data.get("env"), _install._settings_path())
-    mode_note = _install._undo_integrated_mode(data)
+    try:
+        mode_note = _install._undo_integrated_mode(data)
+    except _install._ModeRecoveryError as exc:
+        return "permission recovery incomplete", str(exc)
     if changes or mode_note:
         return "active → un-route", "; ".join(part for part in (note, mode_note) if part)
     return "not routed (idempotent)", note
@@ -1207,6 +1219,7 @@ def run_uninstall(
     proxy_skip_detail = "not deleted: the proxy still runs"
     harness_revert_failed = False
     harness_list_failed = False
+    claude_recovery_failed = False
     _protected_recovery_paths = frozenset(
         {
             home / "companion",
@@ -1303,6 +1316,8 @@ def run_uninstall(
             outcome, detail = op.run()
         if op.run in (_stop_proxy, _check_no_proxy) and outcome == _OUTCOME_FAIL:
             proxy_runs = True
+        if op.run is _unroute_settings and outcome == _OUTCOME_FAIL:
+            claude_recovery_failed = True
         if op.harness_op and outcome == _OUTCOME_FAIL:
             harness_revert_failed = True
             if op.describe == "List applied harness --default on manifests":
@@ -1311,7 +1326,10 @@ def run_uninstall(
 
     # ── Package removal LAST (after all home purging) ───────────────────────
     if package:
-        if harness_revert_failed or harness_state["has_preserved"]:
+        if claude_recovery_failed:
+            detail = "Claude Code settings recovery failed. Keeping TokenPak installed for retry."
+            _record_package(receipt, package.text or _STAYS, _OUTCOME_SKIP, detail)
+        elif harness_revert_failed or harness_state["has_preserved"]:
             detail = (
                 "harness --default on revert failed or preserved modified client files; "
                 "keeping the package installed so recovery commands remain available"

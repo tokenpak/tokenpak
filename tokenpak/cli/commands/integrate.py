@@ -479,6 +479,7 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
             _backup_settings,
             _load_settings_for_update,
             _settings_path,
+            _valid_mode_stamp,
             auto_detect_mode,
         )
     except Exception as exc:  # pragma: no cover — import failure
@@ -513,6 +514,12 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
         # An empty snapshot keeps uninstall and revert within this routing cycle.
         record_missing = not settings_p.exists()
         bak = _backup_settings(settings_p, record_missing=record_missing)
+        if (bak is None and not record_missing) or (
+            bak is not None and (not _valid_mode_stamp(bak.suffix[1:]) or bak.suffix == ".0")
+        ):
+            return ApplyResult(
+                ok=False, summary="Missing or invalid settings backup. No changes made."
+            )
         try:
             _atomic_write_settings(settings, settings_p)
         except BaseException:
@@ -1281,18 +1288,17 @@ def _surgical_revert_aider(target: Path, bak: Path) -> ApplyResult:
 def _surgical_revert_claude_code(target: Path, bak: Path) -> Optional[ApplyResult]:
     """Surgically revert TokenPak keys in Claude Code settings when TokenPak-managed.
 
-    Returns ``None`` to fall back to whole-file restore when *target* does not
-    carry TokenPak's installed marker (e.g. a wiped or synthetic file).
+    Whole-file recovery remains available for an empty file or a legacy
+    fixed-name backup without routing or permission settings.
     """
     from tokenpak.cli.commands.install import _INSTALLED_BASE_URL_KEY, _undo_integrated_mode
 
-    try:
-        current = _load_json_dict(target)
-        original = _load_json_dict(bak)
-    except Exception:
-        return None
-    cur_env = current.get("env")
-    if not isinstance(cur_env, dict) or _INSTALLED_BASE_URL_KEY not in cur_env:
+    current = _load_json_dict(target)
+    original = _load_json_dict(bak)
+    if not current or (
+        bak.suffix == ".bak"
+        and not {"env", "permissions"}.intersection(current.keys() | original.keys())
+    ):
         return None
 
     orig_env = original.get("env") if isinstance(original.get("env"), dict) else {}
@@ -1300,6 +1306,16 @@ def _surgical_revert_claude_code(target: Path, bak: Path) -> Optional[ApplyResul
     mode_note = _undo_integrated_mode(current, original)
     if mode_note:
         changes.append(mode_note)
+    cur_env = current.get("env")
+    if not isinstance(cur_env, dict) or _INSTALLED_BASE_URL_KEY not in cur_env:
+        if mode_note:
+            _atomic_write_text(target, json.dumps(current, indent=2) + "\n")
+        return ApplyResult(
+            ok=True,
+            summary="Kept settings without a TokenPak routing record.",
+            changes=changes,
+            backup_path=str(bak),
+        )
     for key in ("ANTHROPIC_BASE_URL", _INSTALLED_BASE_URL_KEY, "TOKENPAK_PROFILE"):
         if key in orig_env:
             if cur_env.get(key) != orig_env[key]:
@@ -1592,7 +1608,7 @@ def _apply_tier_and_render(client_key: str, tier: str, backup_path: Optional[str
             # Pin the exact pre-route snapshot. A new settings file had no predecessor.
             stamp = Path(backup_path).suffix[1:] if backup_path else "0"
             return _perms._apply_claude_tier(selected, backup=False, integration_stamp=stamp)
-        return _perms.apply_tier(client_key, selected)
+        return _perms.apply_tier(client_key, selected, backup=True)
 
     if tier == "fleet":
         # Fleet never persists into client config. It is a compatibility alias

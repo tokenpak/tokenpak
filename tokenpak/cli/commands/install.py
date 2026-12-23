@@ -162,6 +162,14 @@ def _latest_settings_backup(path: Optional[Path] = None) -> Optional[Path]:
     )
 
 
+class _ModeRecoveryError(ValueError):
+    """The pinned permission backup needs repair before a retry."""
+
+
+def _valid_mode_stamp(stamp: str) -> bool:
+    return stamp.isascii() and stamp.isdigit() and len(stamp) <= 20
+
+
 def _mode_record(settings: Dict[str, Any]) -> tuple[str, str] | None:
     """Return only an installed mode and the numeric ID of the pre-install backup."""
     from .permissions import CLAUDE_MODE_TO_TIER
@@ -171,7 +179,7 @@ def _mode_record(settings: Dict[str, Any]) -> tuple[str, str] | None:
     if not isinstance(raw, str):
         return None
     mode, _, stamp = raw.partition(":")
-    if mode in CLAUDE_MODE_TO_TIER and stamp.isascii() and stamp.isdigit() and len(stamp) <= 20:
+    if mode in CLAUDE_MODE_TO_TIER and _valid_mode_stamp(stamp):
         return mode, stamp
     return None
 
@@ -190,15 +198,29 @@ def _undo_integrated_mode(
 ) -> str:
     """Undo the latest apply for --revert, or the whole integration for uninstall."""
     record = _mode_record(settings)
+    env = settings.get("env")
+    perms = settings.get("permissions")
     if not record:
+        if (
+            isinstance(env, dict)
+            and _INSTALLED_BASE_URL_KEY in env
+            and isinstance(perms, dict)
+            and "defaultMode" in perms
+        ):
+            # A backup and a tier name alone cannot distinguish an older
+            # integration from a later independent user choice.
+            return (
+                "kept permissions.defaultMode because ownership is unknown. "
+                "Compare it with your pre-install settings backup before changing it."
+            )
         return ""
     mode, stamp = record
-    env = settings["env"]
-    del env[_INSTALLED_MODE_KEY]
-    perms = settings.get("permissions")
+    assert isinstance(env, dict)
     if not isinstance(perms, dict) or perms.get("defaultMode") != mode:
+        del env[_INSTALLED_MODE_KEY]
         return "kept the user's later permission setting"
 
+    reverting = original is not None
     if original is None:
         original = {}
         if stamp != "0":
@@ -206,11 +228,19 @@ def _undo_integrated_mode(
             backup = path.with_name(f"{path.name}.bak.{stamp}")
             try:
                 if not backup.is_file() or backup.is_symlink():
-                    return "kept permissions.defaultMode because its backup is unavailable"
-                original = _load_settings_for_update(backup)
-            except ClaudeSettingsError:
-                return "kept permissions.defaultMode because its backup is unreadable"
-    elif _mode_record(original):
+                    raise _ModeRecoveryError(
+                        f"permissions.defaultMode unchanged. Restore unavailable {backup.name} and retry uninstall."
+                    )
+                # Missing files must never be interpreted as empty backups.
+                original = json.loads(backup.read_bytes())
+                if not isinstance(original, dict):
+                    raise TypeError("invalid settings backup")
+            except (OSError, TypeError, json.JSONDecodeError, UnicodeError) as exc:
+                raise _ModeRecoveryError(
+                    f"permissions.defaultMode unchanged. Repair unreadable {backup.name} and retry uninstall."
+                ) from exc
+    del env[_INSTALLED_MODE_KEY]
+    if reverting and _mode_record(original):
         # Reverting one apply leaves an earlier integration in place.
         env[_INSTALLED_MODE_KEY] = original["env"][_INSTALLED_MODE_KEY]
 
