@@ -165,6 +165,11 @@ def main() -> None:
             conn.request(item.get("method", "POST"), fill(item["path"]), body=body, headers=headers)
             response = conn.getresponse()
             return response.status, response.read().decode("utf-8", "replace")
+        except (ConnectionAbortedError, ConnectionResetError) as error:
+            # The proxy refuses some requests before it reads the body. If the
+            # body arrives later, Windows can drop the answer. No test takes 0
+            # as an answer; what reached a provider is still recorded.
+            return 0, repr(error)
         finally:
             conn.close()
 
@@ -208,6 +213,9 @@ def main() -> None:
                 if held is not None:
                     HELD.pop(name).set()
                     held.join(40)
+            # The client has its answer before the proxy records the outcome of
+            # the provider, so the next request waits for the end of this one.
+            assert proxy.shutdown.wait_for_drain(30), "the request did not end"
             row = receipt = None
             deadline = time.monotonic() + (3.0 if SENT and method == "POST" else 0.3)
             while time.monotonic() < deadline and (row is None or receipt is None):
