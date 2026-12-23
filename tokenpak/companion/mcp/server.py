@@ -34,6 +34,7 @@ if _TYPE_CHECKING:
 
     from tokenpak.companion._task_access import Actor, Task, TaskService, TaskSession
     from tokenpak.companion._task_discovery import SharedSummary, TaskDiscovery
+    from tokenpak.companion._task_evidence import TaskEvidence
     from tokenpak.companion._task_messages import TaskMessages
     from tokenpak.companion.codex._statusline import CodexFooter
 
@@ -244,6 +245,7 @@ class _Connection:
         path: Path,
         recipients: Mapping[str, Actor],
         presentation: Callable[[str], bool] | None = None,
+        evidence: TaskEvidence | None = None,
         independent_review: bool = True,
     ) -> _Connection:
         """Only the host can create this dedicated local task connection."""
@@ -260,6 +262,7 @@ class _Connection:
             recipients=recipients,
             current_session=connection._session_check(actor),
             presentation=presentation,
+            evidence=evidence,
         )
         connection._discovery = TaskDiscovery(messages.mailbox.session, source, independent_review)
         connection._messages = messages
@@ -284,9 +287,7 @@ class _Connection:
 
         tools = list(discovery_tools)
         if self._messages is not None:
-            from tokenpak.companion._task_messages import TOOLS as message_tools
-
-            tools.extend(message_tools)
+            tools.extend(self._messages.tools)
 
         if method == "initialize":
             _handle_initialize(req_id, params, False)
