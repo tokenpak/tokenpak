@@ -7,6 +7,14 @@ from dataclasses import dataclass
 
 from .policy import _coerce_bool_strict, merged_guard_config_section, resolve_guard_env
 
+__all__ = [
+    "ServingBasis",
+    "capture_serving_basis",
+    "check_environment",
+    "check_policy",
+    "explicitly_disabled",
+]
+
 _BASIS_CANONICAL_ENV = "TOKENPAK_GUARD_ACCOUNTING_BASIS"
 _BASIS_LEGACY_ENV = "TOKENPAK_SPEND_GUARD_ACCOUNTING_BASIS"
 _SWITCH_PAIRS: tuple[tuple[str, str], ...] = (

@@ -47,6 +47,22 @@ from tokenpak import _paths
 
 from .contracts import PreflightDecision, RiskEstimate, TIPDirective
 
+# The helpers that merge the old and new setting names stay out of the public API.
+__all__ = [
+    "DEFAULT_BASIS_CONTEXT_WINDOW_PERCENT",
+    "DEFAULT_BASIS_DOLLAR",
+    "DEFAULT_BLOCK_RATIO",
+    "PreflightDecision",
+    "RiskEstimate",
+    "SpendGuardConfig",
+    "TIPDirective",
+    "TokenPakGuardConfig",
+    "decide",
+    "derive_block_threshold",
+    "load_config",
+    "validate_accounting_basis",
+]
+
 # Default fraction of a model's max context above which a request is held
 # under the LEGACY token-band fallback (used when ``default_basis`` is set
 # to ``"context_window_tokens"`` for backward compat; or when explicitly
