@@ -274,7 +274,7 @@ _INPUT_COMMANDS: dict[str, dict[str, str]] = {
     "index": {"label": "Directory to index:", "placeholder": "e.g. ~/projects/myapp"},
     "search": {"label": "Search query:", "placeholder": "e.g. authentication middleware"},
     "calibrate": {"label": "Directory to calibrate:", "placeholder": "e.g. ~/projects/myapp"},
-    "validate": {"label": "File to validate:", "placeholder": "e.g. ./output.tokpak"},
+    "validate": {"label": "File to validate:", "placeholder": "e.g. ./my_pack.json"},
     "config-check": {
         "label": "Config file to check:",
         "placeholder": "e.g. ~/.tpk/config.yaml",
@@ -796,7 +796,7 @@ _POLISHED_LABELS: dict[str, str] = {
     "trigger": "Manage event triggers",
     "macro": "Manage macros",
     "config-check": "Validate config file",
-    "validate": "Validate JSON file",
+    "validate": "Check a TokenPak block document",
     "diff": "Show context changes",
     "serve": "Start proxy server",
     "replay": "Replay captured sessions",

@@ -10,13 +10,25 @@ import json
 import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import cast
 
+from tokenpak.core import _block_schema
+
 # ── Schema location ──────────────────────────────────────────────────────────
 
-_SCHEMA_DIR = Path(__file__).parent.parent / "schemas"
+# A byte-identical copy of schemas/tokenpak-v1.0.json at the repository root.
+_SCHEMA_DIR = Path(__file__).parent / "schemas"
 _SCHEMA_PATH = _SCHEMA_DIR / "tokenpak-v1.0.json"
+
+
+@lru_cache(maxsize=1)
+def _load_schema() -> dict[str, object]:
+    try:
+        return cast("dict[str, object]", json.loads(_SCHEMA_PATH.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"Cannot read the packaged schema {_SCHEMA_PATH.name}: {e}") from e
 
 
 # ── Result types ─────────────────────────────────────────────────────────────
@@ -81,11 +93,64 @@ class ValidationResult:
         }
 
 
+# ── Values of an unexpected type ──────────────────────────────────────────────
+
+
+def _is_known(value: object, allowed: set[str]) -> bool:
+    """Whether *value* is in *allowed*. A list or object never is."""
+    try:
+        return value in allowed
+    except TypeError:
+        return False
+
+
+def _is_hashable(value: object) -> bool:
+    try:
+        hash(value)
+    except TypeError:
+        return False
+    return True
+
+
+def _text(value: object) -> str:
+    """*value* for a message, also when it is too large or too deep to print."""
+    try:
+        return f"{value}"
+    except (RecursionError, ValueError):
+        return f"<{type(value).__name__}>"
+
+
+def _repeated_keys(pairs: list[tuple[str, object]]) -> list[str]:
+    seen: set[str] = set()
+    repeated: list[str] = []
+    for key, _ in pairs:
+        if key in seen:
+            repeated.append(key)
+        seen.add(key)
+    return repeated
+
+
 # ── Validator ─────────────────────────────────────────────────────────────────
 
 
 class TokenPakValidator:
-    """Validates TokenPak packs against the v1.0 protocol spec."""
+    """Validates TokenPak packs against the v1.0 protocol spec.
+
+    Without a profile, the checks are the ones that every earlier release made.
+    A profile adds the full v1.0 schema and the rules of one role:
+
+    - ``strict``: a writer. Only declared keys, version ``1.0`` and finite
+      numbers; :meth:`validate_file` also refuses a repeated key.
+    - ``receiver``: a reader of any 1.x pack. Undeclared keys and blocks of an
+      unknown type are ignored with a warning. A repeated key gives a warning,
+      and its last value counts. It is an error when that leaves
+      no block, or drops a block with priority ``critical``.
+    - ``compat``: ``receiver`` for annotated packs. A root ``_comment`` string
+      is ignored with a warning; any other undeclared root key is an error.
+    """
+
+    PROFILES = ("strict", "receiver", "compat")
+    profile: str | None = None
 
     SUPPORTED_VERSIONS = {"1.0"}
     BLOCK_TYPES = {
@@ -104,9 +169,16 @@ class TokenPakValidator:
     WORKFLOW_STATUSES = {"not_started", "in_progress", "done", "failed"}
     BLOCK_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_\-\.]+$")
 
+    def __init__(self, profile: str | None = None) -> None:
+        if profile is not None and profile not in self.PROFILES:
+            raise ValueError(f"Unknown profile {profile!r}. Valid: {', '.join(self.PROFILES)}")
+        self.profile = profile
+
     def validate(self, pack: Mapping[str, object], verbose: bool = False) -> ValidationResult:
         """Validate a parsed pack dict. Returns a ValidationResult."""
         result = ValidationResult()
+        if not hasattr(pack, "get"):  # not a mapping: every required section is missing
+            pack = {}
         self._check_header(pack, result)
         self._check_metadata(pack, result)
         self._check_blocks(pack, result)
@@ -122,6 +194,8 @@ class TokenPakValidator:
             self._check_policies(pack["policies"], result)
         if "embeddings" in pack:
             self._check_embeddings(pack, result)
+        if self.profile is not None:
+            self._check_profile(pack, result)
         if verbose:
             self._check_quality_hints(pack, result)
         return result
@@ -130,19 +204,47 @@ class TokenPakValidator:
         """Load and validate a JSON file."""
         result = ValidationResult()
         path = Path(path)
-        if not path.exists():
-            result.error("file", f"File not found: {path}")
-            return result
+        repeated: dict[str, None] = {}  # in the order of the file
+
+        def read_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            keys = _repeated_keys(pairs)
+            if keys and self.profile == "strict":
+                raise ValueError(f"repeated key {keys[0]!r}")
+            repeated.update(dict.fromkeys(keys))
+            return dict(pairs)
+
         try:
+            if not path.exists():
+                result.error("file", f"File not found: {path}")
+                return result
             with open(path, encoding="utf-8") as f:
-                decoded: object = json.load(f)
+                decoded: object = json.load(
+                    f,
+                    object_pairs_hook=None if self.profile is None else read_object,
+                )
         except json.JSONDecodeError as e:
+            result.error("file", f"Invalid JSON: {e}")
+            return result
+        except UnicodeDecodeError as e:
+            result.error("file", f"Not a UTF-8 file: {e}")
+            return result
+        except RecursionError:
+            result.error("file", "Invalid JSON: too many nested arrays or objects.")
+            return result
+        except OSError as e:
+            result.error("file", f"Cannot read the file: {e.strerror or e}")
+            return result
+        except ValueError as e:  # a number with too many digits, or a repeated key
             result.error("file", f"Invalid JSON: {e}")
             return result
         if not isinstance(decoded, dict) or not all(isinstance(key, str) for key in decoded):
             result.error("file", "Pack root must be a JSON object with string keys.")
             return result
-        return self.validate(cast(dict[str, object], decoded), verbose=verbose)
+        for key in repeated:
+            result.warning("file", f"Repeated key {key!r}. The last value is used.")
+        checked = self.validate(cast(dict[str, object], decoded), verbose=verbose)
+        checked.issues[:0] = result.issues
+        return checked
 
     # ── Section checkers ─────────────────────────────────────────────────────
 
@@ -218,6 +320,8 @@ class TokenPakValidator:
         if "tags" in m:
             if not isinstance(m["tags"], list):
                 result.error("metadata.tags", "Must be an array.")
+            elif not all(_is_hashable(tag) for tag in m["tags"]):
+                result.error("metadata.tags", "Each tag must be a string.")
             elif len(set(m["tags"])) != len(m["tags"]):
                 result.warning("metadata.tags", "Duplicate tags found.")
 
@@ -234,6 +338,7 @@ class TokenPakValidator:
             return
 
         seen_ids = set()
+        usable = skipped = 0
         for i, block in enumerate(blocks):
             prefix = f"blocks[{i}]"
             if not isinstance(block, dict):
@@ -243,10 +348,15 @@ class TokenPakValidator:
             # type
             if "type" not in block:
                 result.error(f"{prefix}.type", "Missing required field 'type'.")
-            elif block["type"] not in self.BLOCK_TYPES:
+            elif _is_known(block["type"], self.BLOCK_TYPES):
+                usable += 1
+            elif self.profile in ("receiver", "compat") and isinstance(block["type"], str):
+                skipped += 1
+                self._skip_block(prefix, block, result)
+            else:
                 result.error(
                     f"{prefix}.type",
-                    f"Unknown block type '{block['type']}'. Valid: {sorted(self.BLOCK_TYPES)}",
+                    f"Unknown block type '{_text(block['type'])}'. Valid: {sorted(self.BLOCK_TYPES)}",
                 )
 
             # id
@@ -255,7 +365,9 @@ class TokenPakValidator:
             else:
                 bid = block["id"]
                 if not isinstance(bid, str) or not self.BLOCK_ID_PATTERN.match(bid):
-                    result.error(f"{prefix}.id", f"Invalid id '{bid}'. Must match [a-zA-Z0-9_\\-.]")
+                    result.error(
+                        f"{prefix}.id", f"Invalid id '{_text(bid)}'. Must match [a-zA-Z0-9_\\-.]"
+                    )
                 elif bid in seen_ids:
                     result.error(f"{prefix}.id", f"Duplicate block id '{bid}'.")
                 else:
@@ -268,10 +380,10 @@ class TokenPakValidator:
                 result.error(f"{prefix}.content", "Must be a string.")
 
             # optional fields
-            if "priority" in block and block["priority"] not in self.PRIORITY_VALUES:
+            if "priority" in block and not _is_known(block["priority"], self.PRIORITY_VALUES):
                 result.error(
                     f"{prefix}.priority",
-                    f"Unknown priority '{block['priority']}'. Valid: {sorted(self.PRIORITY_VALUES)}",
+                    f"Unknown priority '{_text(block['priority'])}'. Valid: {sorted(self.PRIORITY_VALUES)}",
                 )
 
             if "quality" in block:
@@ -280,8 +392,23 @@ class TokenPakValidator:
                     result.error(f"{prefix}.quality", "Must be a float between 0.0 and 1.0.")
 
             if "tokens" in block:
-                if not isinstance(block["tokens"], int) or block["tokens"] < 0:
+                if not self._is_integer(block["tokens"]) or block["tokens"] < 0:
                     result.error(f"{prefix}.tokens", "Must be a non-negative integer.")
+
+        if skipped and not usable:
+            result.error("blocks", "No usable block is left: every block type is unknown.")
+
+    def _skip_block(self, prefix: str, block: dict[str, object], result: ValidationResult) -> None:
+        if block.get("priority") == "critical":
+            result.error(
+                f"{prefix}.type",
+                f"Unknown block type '{block['type']}' has priority 'critical', "
+                "so the block cannot be skipped.",
+            )
+        else:
+            result.warning(
+                f"{prefix}.type", f"Unknown block type '{block['type']}'. The block is skipped."
+            )
 
     def _check_capabilities(self, caps: object, result: ValidationResult) -> None:
         if not isinstance(caps, dict):
@@ -322,7 +449,7 @@ class TokenPakValidator:
             if "max_cost_usd" in g and not isinstance(g["max_cost_usd"], (int, float)):
                 result.error("constraints.guardrails.max_cost_usd", "Must be a number.")
             if "timeout_seconds" in g and (
-                not isinstance(g["timeout_seconds"], int) or g["timeout_seconds"] < 1
+                not self._is_integer(g["timeout_seconds"]) or g["timeout_seconds"] < 1
             ):
                 result.error(
                     "constraints.guardrails.timeout_seconds", "Must be a positive integer."
@@ -332,13 +459,13 @@ class TokenPakValidator:
         if not isinstance(state, dict):
             result.error("state", "Must be an object.")
             return
-        if "status" in state and state["status"] not in self.WORKFLOW_STATUSES:
+        if "status" in state and not _is_known(state["status"], self.WORKFLOW_STATUSES):
             result.error(
                 "state.status",
-                f"Unknown status '{state['status']}'. Valid: {sorted(self.WORKFLOW_STATUSES)}",
+                f"Unknown status '{_text(state['status'])}'. Valid: {sorted(self.WORKFLOW_STATUSES)}",
             )
         if "step_index" in state and (
-            not isinstance(state["step_index"], int) or state["step_index"] < 0
+            not self._is_integer(state["step_index"]) or state["step_index"] < 0
         ):
             result.error("state.step_index", "Must be a non-negative integer.")
 
@@ -346,10 +473,10 @@ class TokenPakValidator:
         if not isinstance(prov, dict):
             result.error("provenance", "Must be an object.")
             return
-        if "trust_level" in prov and prov["trust_level"] not in self.TRUST_LEVELS:
+        if "trust_level" in prov and not _is_known(prov["trust_level"], self.TRUST_LEVELS):
             result.error(
                 "provenance.trust_level",
-                f"Unknown trust level '{prov['trust_level']}'. Valid: {sorted(self.TRUST_LEVELS)}",
+                f"Unknown trust level '{_text(prov['trust_level'])}'. Valid: {sorted(self.TRUST_LEVELS)}",
             )
         transforms = prov.get("transforms")
         if isinstance(transforms, list):
@@ -361,9 +488,12 @@ class TokenPakValidator:
                     result.error(
                         f"provenance.transforms[{i}].type", "Missing required field 'type'."
                     )
+                elif not _is_hashable(t["type"]):
+                    result.error(f"provenance.transforms[{i}].type", "Must be a string.")
                 elif t["type"] not in self.TRANSFORM_TYPES:
                     result.warning(
-                        f"provenance.transforms[{i}].type", f"Unknown transform type '{t['type']}'."
+                        f"provenance.transforms[{i}].type",
+                        f"Unknown transform type '{_text(t['type'])}'.",
                     )
 
     def _check_policies(self, policies: object, result: ValidationResult) -> None:
@@ -375,12 +505,12 @@ class TokenPakValidator:
             if not isinstance(c, dict):
                 result.error("policies.compaction", "Must be an object.")
                 c = {}
-            if "mode" in c and c["mode"] not in self.COMPACTION_MODES:
+            if "mode" in c and not _is_known(c["mode"], self.COMPACTION_MODES):
                 result.error(
                     "policies.compaction.mode",
-                    f"Unknown mode '{c['mode']}'. Valid: {sorted(self.COMPACTION_MODES)}",
+                    f"Unknown mode '{_text(c['mode'])}'. Valid: {sorted(self.COMPACTION_MODES)}",
                 )
-            if "max_tokens" in c and (not isinstance(c["max_tokens"], int) or c["max_tokens"] < 1):
+            if "max_tokens" in c and (not self._is_integer(c["max_tokens"]) or c["max_tokens"] < 1):
                 result.error("policies.compaction.max_tokens", "Must be a positive integer.")
         if "budget" in policies:
             b = policies["budget"]
@@ -388,7 +518,7 @@ class TokenPakValidator:
                 result.error("policies.budget", "Must be an object.")
                 return
             if "total" in b and "per_block_max" in b:
-                if isinstance(b["total"], int) and isinstance(b["per_block_max"], int):
+                if self._is_integer(b["total"]) and self._is_integer(b["per_block_max"]):
                     if b["per_block_max"] > b["total"]:
                         result.warning(
                             "policies.budget.per_block_max", "per_block_max exceeds total budget."
@@ -402,7 +532,9 @@ class TokenPakValidator:
         if "block_vectors" in emb:
             raw_blocks = pack.get("blocks", [])
             blocks = raw_blocks if isinstance(raw_blocks, list) else []
-            block_ids = {b.get("id") for b in blocks if isinstance(b, dict)}
+            block_ids = {
+                b.get("id") for b in blocks if isinstance(b, dict) and _is_hashable(b.get("id"))
+            }
             block_vectors = emb["block_vectors"]
             if not isinstance(block_vectors, dict):
                 result.error("embeddings.block_vectors", "Must be an object.")
@@ -413,6 +545,59 @@ class TokenPakValidator:
                         f"embeddings.block_vectors.{vid}",
                         f"Vector references unknown block id '{vid}'.",
                     )
+
+    def _check_profile(self, pack: Mapping[str, object], result: ValidationResult) -> None:
+        """Add the schema and the rules of the profile to the default checks."""
+        strict = self.profile == "strict"
+        errors = {issue.field for issue in result.errors}
+        warnings = {issue.field for issue in result.warnings}
+        found: list[tuple[str, str]] = []
+
+        for finding in _block_schema.findings(dict(pack), _load_schema()):
+            field, message = finding.field, finding.message
+            if field in errors or (
+                finding.keyword == "required" and _block_schema.join(field, finding.key) in errors
+            ):
+                continue  # a default check already reports it
+            if strict:
+                found.append((field, message))
+            elif finding.keyword == "additionalProperties":
+                at_root = field == finding.key
+                if self.profile == "compat" and at_root and field != "_comment":
+                    found.append((field, message))
+                elif self.profile == "compat" and at_root and not isinstance(pack[field], str):
+                    found.append((field, "A root '_comment' must be a string."))
+                else:
+                    result.warning(field, f"{message} It is ignored.")
+            elif finding.keyword == "format-uri":
+                result.warning(field, message)  # still readable
+            elif finding.keyword in ("enum", "uniqueItems") and field in warnings:
+                pass  # a default check or the skip rule already gives a warning
+            else:
+                found.append((field, message))
+
+        reported = errors | {field for field, _ in found}
+        for field in _block_schema.non_finite_paths(dict(pack)):
+            if field in reported:
+                continue
+            if strict:
+                found.append((field, "Must be a finite number."))
+            else:  # in free-form data or under an undeclared key
+                result.warning(field, "Not a finite number, which JSON does not allow.")
+        if strict and "header.version" not in reported:
+            header = pack.get("header")
+            version = header.get("version") if isinstance(header, dict) else None
+            if isinstance(version, str) and version != "1.0":
+                found.append(("header.version", f"Must be '1.0', not {version!r}."))
+        # An error replaces the warning that a default check gave for the same field.
+        replaced = {field for field, _ in found}
+        result.issues = [
+            issue
+            for issue in result.issues
+            if issue.level != "warning" or issue.field not in replaced
+        ]
+        for field, message in found:
+            result.error(field, message)
 
     def _check_quality_hints(self, pack: Mapping[str, object], result: ValidationResult) -> None:
         """Non-fatal quality checks shown in verbose mode."""
@@ -446,6 +631,12 @@ class TokenPakValidator:
 
     # ── Helpers ──────────────────────────────────────────────────────────────
 
+    def _is_integer(self, value: object) -> bool:
+        """In a profile, 2.0 is an integer, as it is in JSON Schema."""
+        if self.profile is not None and isinstance(value, float):
+            return value.is_integer()
+        return isinstance(value, int)
+
     def _check_iso8601(
         self,
         field: str,
@@ -457,10 +648,17 @@ class TokenPakValidator:
             result.error(field, "Must be an ISO 8601 string.")
             return
         try:
-            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            # A profile reads each RFC 3339 form, also a lower-case "z".
+            dt = _block_schema.parse_date_time(value) if self.profile is not None else None
+            if dt is None:
+                dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
             if check_future:
                 now = datetime.now(timezone.utc)
-                if dt < now:
+                if dt.utcoffset() is None:
+                    result.error(
+                        field, f"Timestamp '{value}' has no UTC offset. Add 'Z' or '+HH:MM'."
+                    )
+                elif dt < now:
                     result.warning(
                         field, f"Timestamp '{value}' is in the past. Pack may be expired."
                     )

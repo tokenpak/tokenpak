@@ -6,8 +6,8 @@
   "type": "array",
   "items": {
     "type": "string",
-    "pattern": "^(tip|ext)\\.[a-z0-9._-]+$",
-    "description": "TIP capability label in format tip.<group>.<feature> or ext.<vendor>.<feature>"
+    "pattern": "^(tip|tpk|ext)\\.[a-z0-9._-]+$",
+    "description": "TIP capability label in format tip.<group>.<feature>, tpk.<group>.<feature> or ext.<vendor>.<feature>"
   },
   "uniqueItems": true,
   "examples": [

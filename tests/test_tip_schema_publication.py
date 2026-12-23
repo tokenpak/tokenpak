@@ -17,7 +17,9 @@ expected list below only ever grows.
 
 from __future__ import annotations
 
+import argparse
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -89,3 +91,36 @@ def test_docs_index_cites_every_schema(schemas):
         assert canonical_id(name) in index_text, (
             f"docs index does not cite the canonical $id for {name}"
         )
+
+
+@pytest.mark.parametrize("name", V1_SCHEMA_FILENAMES)
+def test_protocol_package_ships_the_same_schema(name):
+    copy = REPO_ROOT / "tokenpak" / "protocol" / "schemas" / name
+    assert copy.read_bytes() == (SCHEMA_DIR / name).read_bytes()
+
+
+@pytest.mark.parametrize("with_jsonschema", [True, False])
+@pytest.mark.parametrize(
+    ("label", "code"),
+    [
+        ("tpk.compression.v1", 0),
+        ("tip.cache.proxy-managed", 0),
+        ("ext.acme.custom", 0),
+        ("invalid.label", 1),
+        ("TPK.UPPER", 1),
+        ("tpkx.compression", 1),
+    ],
+)
+def test_a_label_gets_the_same_result_alone_and_in_a_file(
+    label, code, with_jsonschema, tmp_path, monkeypatch, capsys
+):
+    from tokenpak.cli.commands.protocol import cmd_protocol_validate
+
+    if not with_jsonschema:
+        monkeypatch.setitem(sys.modules, "jsonschema", None)
+    path = tmp_path / "caps.json"
+    path.write_text(json.dumps([label]), encoding="utf-8")
+    for ref, schema in ((label, None), (str(path), "tip-capabilities.v1")):
+        args = argparse.Namespace(ref=ref, schema=schema, json=True)
+        assert cmd_protocol_validate(args) == code, ref
+    capsys.readouterr()

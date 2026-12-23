@@ -25,6 +25,8 @@ REQUIRED_PACKAGE_DATA = {
     # CLI command registry: help.py silently degrades to an empty command list
     # ("all 0 commands") on any wheel that omits this file.
     "tokenpak/core/registry/commands.json",
+    # Block document schema: `tokenpak validate --profile` reads it at run time.
+    "tokenpak/core/schemas/tokenpak-v1.0.json",
 }
 # Dispatch v0.1-alpha registry/schema package data declared in pyproject.toml
 # [tool.setuptools.package-data]. The registry/routes/overlays directories are

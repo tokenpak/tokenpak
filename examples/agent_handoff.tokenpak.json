@@ -1,5 +1,4 @@
 {
-  "_comment": "Agent-to-agent handoff example: research agent → writing agent",
   "header": {
     "version": "1.0",
     "id": "pak_handoff_research01",
@@ -10,8 +9,7 @@
     "task": "write_technical_blog_post_on_mcp",
     "source": "agent:research_agent",
     "target": "agent:writing_agent",
-    "tags": ["handoff", "research", "blog", "mcp", "technical-writing"],
-    "expires": "2026-03-07T17:00:00Z"
+    "tags": ["handoff", "research", "blog", "mcp", "technical-writing"]
   },
   "blocks": [
     {

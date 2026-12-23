@@ -1,5 +1,4 @@
 {
-  "_comment": "RAG pipeline output: retrieval results packaged for generation agent",
   "header": {
     "version": "1.0",
     "id": "pak_rag_output_001",
@@ -10,8 +9,7 @@
     "task": "answer_question_about_company_policy",
     "source": "agent:rag_retrieval_agent",
     "target": "agent:generation_agent",
-    "tags": ["rag", "retrieval", "policy", "qa", "enterprise"],
-    "expires": "2026-03-07T11:00:00Z"
+    "tags": ["rag", "retrieval", "policy", "qa", "enterprise"]
   },
   "blocks": [
     {
