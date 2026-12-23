@@ -3007,8 +3007,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _cand = ps.router._detect_provider(self.path, dict(self.headers), body)
             if _cand and _cand != "unknown":
                 _detected_provider = _cand
+        # The configured provider that owns this address: scheme, host and port.
+        # Everything below that keeps state per provider uses this name, because
+        # two providers can be on one host. It is None for a built-in provider,
+        # also when an embedder gave that provider another address.
+        _address_owner = ps.router._custom_provider_for_request(target_url, self.headers)
+        _custom_name = (
+            _address_owner if _address_owner and _address_owner.startswith("custom-") else None
+        )
+        # A built-in provider has its hostname as key, which never has a colon.
+        _custom_state = _custom_name and _custom_name.replace("custom-", "custom:", 1)
         _plan_provider = (
-            ps.router._custom_provider_for_request(target_url, self.headers)
+            _address_owner
             or _host_provider
             or _detected_provider
             or provider_from_url(target_url)
@@ -3793,7 +3803,22 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             source_platform=_source_platform,
                             session_id=_rsiJ(self.headers, model),
                         )
-                        _adapter = _detect_adapter(target_url, dict(self.headers), body)
+                        # The detection reads the headers before the path. The key or
+                        # version header of another API must not decide the format of
+                        # these two calls to a configured provider.
+                        _openai_api = next(
+                            (
+                                api
+                                for api in ("/chat/completions", "/responses")
+                                if _custom_name and parsed.path.rstrip("/").endswith(api)
+                            ),
+                            None,
+                        )
+                        _adapter = (
+                            _detect_adapter(f"/v1{_openai_api}", {})
+                            if _openai_api
+                            else _detect_adapter(target_url, dict(self.headers), body)
+                        )
                         _prj, _vstage = stage_vault_injection(_prj, _policy, adapter=_adapter)
                         body = _prj.body
                         if body != _body_before_vault:
@@ -4358,7 +4383,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # ── Circuit breaker check ──────────────────────────────────────────
         # Fast-fail immediately if the target provider's circuit is OPEN.
         if should_log and is_model_request:
-            _cb_provider = provider_from_url(target_url)
+            _cb_provider = _custom_state or provider_from_url(target_url)
             _cb_registry = get_circuit_breaker_registry()
             # With an owner, the end of the request frees the test of a half-open
             # circuit, also when the proxy refuses the request or the client leaves.
@@ -4720,7 +4745,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # TOKENPAK_UPSTREAM_CONCURRENCY requests in flight, its next request
         # waits here for up to TOKENPAK_UPSTREAM_ACQUIRE_TIMEOUT seconds,
         # then gets a 503.
-        _sem_provider = _upstream_provider or provider_from_url(target_url)
+        _sem_provider = _custom_state or _upstream_provider
         if (
             should_log
             and is_model_request
