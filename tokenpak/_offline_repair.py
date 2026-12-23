@@ -10,11 +10,12 @@ import os
 import re
 import stat
 import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
 from ._repair_inventory import inventory as _inventory
-from ._repair_routes import installed, restore
+from ._repair_routes import has_managed_route, installed, restore
 
 _CLIENTS = {"aider": ".aider.conf.yml", "continue": ".continue/config.json"}
 _LOCAL = re.compile(r"https?://(?:localhost|127\.0\.0\.1|\[::1\]):([0-9]{1,5})/?", re.I)
@@ -92,7 +93,9 @@ def _lock(client: str):
         os.close(fd)
 
 
-def _replace(path: Path, data: bytes, previous: bytes | None) -> None:
+def _replace(
+    path: Path, data: bytes, previous: bytes | None, validate: Callable[[], None] | None = None
+) -> None:
     """Flush a protected same-directory replacement and compare again at commit."""
     _bounded(data)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".tokenpak-repair-")
@@ -101,6 +104,8 @@ def _replace(path: Path, data: bytes, previous: bytes | None) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        if validate is not None:
+            validate()
         if (_read(path) if _plain(path) else None) != previous:
             raise ValueError("input changed")
         os.replace(name, path)
@@ -157,6 +162,28 @@ def _route_input(client: str) -> tuple[bytes | None, bytes | None]:
     return before, raw
 
 
+def _check_proof(
+    target: Path,
+    receipt: Path,
+    staged: bytes | None,
+    record: dict | None,
+    expected: bytes | None = None,
+) -> None:
+    """Revalidate related files after flushing the staged replacement."""
+    if record is not None:
+        _original_backup(target, record)
+    if (_read(receipt) if _plain(receipt) else None) != staged:
+        raise ValueError("recovery record changed")
+    if expected is not None and _read(target) != expected:
+        raise ValueError("settings changed during verification")
+
+
+def _rollback_hint(client: str, proxy_url: str) -> str:
+    if _LOCAL.fullmatch(proxy_url):
+        return f"tokenpak-repair --client {client}"
+    return "Review custom routing manually. Preserve any later changes."
+
+
 def _write_route(
     client: str,
     target: Path,
@@ -188,7 +215,7 @@ def _write_route(
             if installed(client, before or b"", proxy_url) != result:
                 raise ValueError("unrecognized installation")
             if prior_record is None:
-                _replace(target, result, before)
+                _replace(target, result, before, lambda: _check_proof(target, receipt, None, None))
                 return
             record = {"state": "superseded", "client": client}
         if previous is not None:
@@ -201,15 +228,17 @@ def _write_route(
         # of a completed install. Leave it for explicit manual reconciliation.
         serialized = _json(dict(record, state="preparing"))
         _replace(receipt, serialized, prior_record)
+        proof = record if local else (previous[0] if previous else None)
         try:
-            if local:
-                _original_backup(target, record)
-            elif previous is not None:
-                _original_backup(target, previous[0])
-            if _read(receipt) != serialized:
-                raise ValueError("recovery record changed during installation")
-            _replace(target, result, before)
-            _replace(receipt, _json(record), serialized)
+            _replace(
+                target, result, before, lambda: _check_proof(target, receipt, serialized, proof)
+            )
+            _replace(
+                receipt,
+                _json(record),
+                serialized,
+                lambda: _check_proof(target, receipt, serialized, proof, result),
+            )
         except BaseException:
             if (
                 _read(receipt) == serialized
@@ -334,10 +363,9 @@ def _inspect(client: str, confirmation: str | None = None) -> dict:
         pending = _json(repairing)
         _replace(receipt, pending, raw)
         if result != current:
-            _original_backup(target, repairing)
-            if _read(receipt) != pending:
-                raise ValueError("recovery record changed during repair")
-            _replace(target, result, current)
+            _replace(
+                target, result, current, lambda: _check_proof(target, receipt, pending, repairing)
+            )
         if _read(target) != result:
             raise OSError("verification failed")
         done = _json(
@@ -347,7 +375,12 @@ def _inspect(client: str, confirmation: str | None = None) -> dict:
                 "current": _hash(result),
             }
         )
-        _replace(receipt, done, pending)
+        _replace(
+            receipt,
+            done,
+            pending,
+            lambda: _check_proof(target, receipt, pending, repairing, result),
+        )
     return {
         "client": client,
         "status": "partial" if unresolved else "restored",
@@ -358,9 +391,11 @@ def _inspect(client: str, confirmation: str | None = None) -> dict:
 
 def _revert_owned(client: str) -> bool | None:
     """Use verified evidence for an explicit, single-client integrate --revert."""
-    _, receipt = _paths(client)
+    target, receipt = _paths(client)
     if not _plain(receipt):
-        return None  # Legacy install, with no receipt contract.
+        if _plain(target) and has_managed_route(client, _read(target)):
+            return False
+        return None
     report = _inspect(client)
     if report["status"] == "preview":
         report = _inspect(client, report["confirmation"])
