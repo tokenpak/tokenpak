@@ -197,8 +197,9 @@ class TaskSession:
         binding = self.__binding
         actor = binding.assignment.actor
         with service._locked():
-            now = service._now()
             resource = service._resources.get(resource_id) if type(resource_id) is str else None
+            action = right.value if type(right) is Right else "invalid"
+            now = service._access_time(actor, action, resource, binding_version=binding.version)
             allowed = (
                 type(right) is Right
                 and right is not Right.DISCOVER
@@ -211,7 +212,7 @@ class TaskSession:
             service._check(
                 now,
                 actor,
-                right.value if type(right) is Right else "invalid",
+                action,
                 resource,
                 allowed,
                 recipient=recipient if allowed else None,
@@ -237,10 +238,17 @@ class TaskService:
         self._thread = local()
         self._audit = audit
         self._clock = clock
+        self._last_now: float = 0
         self._members: dict[Actor, object] = {}
         self._assignments: dict[Actor, Assignment] = {}
         with self._locked():
-            now = self._now()
+            try:
+                now = self._now()
+            except PermissionError:
+                self._audit(
+                    Decision(None, policy.task, policy.version, None, "install", None, False)
+                )
+                raise
             self._install(policy, now)
             self._audit_policy(now, True, ())
 
@@ -260,11 +268,28 @@ class TaskService:
     def _now(self) -> float:
         try:
             now = self._clock()
-            if type(now) in (int, float) and isfinite(now) and now >= 0:
+            # All callers hold the service lock. A backwards jump is an outage
+            # until this clock reaches the last time we used for a decision.
+            if type(now) in (int, float) and isfinite(now) and now >= self._last_now:
+                self._last_now = now
                 return now
         except Exception as error:
             raise PermissionError("Task clock unavailable") from error
         raise PermissionError("Task clock unavailable")
+
+    def _access_time(
+        self,
+        actor: Actor | None,
+        action: str,
+        resource: Resource | None,
+        *,
+        binding_version: int | None,
+    ) -> float:
+        try:
+            return self._now()
+        except PermissionError:
+            self._check(None, actor, action, resource, False, binding_version=binding_version)
+            raise
 
     def _install(self, policy: Policy, now: float) -> None:
         members = {}
@@ -302,22 +327,24 @@ class TaskService:
         """Serialize a policy change against use. Revocation survives an audit failure."""
         with self._locked():
             old = self._policy
+            try:
+                now = self._now()
+            except PermissionError:
+                now = None
             if (
                 type(policy) is not Policy
                 or policy.version <= old.version
                 or replace(old.task, task_id=policy.task.task_id) != policy.task
             ):
-                self._audit_policy(self._now(), False, ())
+                self._audit_policy(now, False, ())
                 raise ValueError("Policy must advance the same work item")
-            try:
-                now = self._now()
-            except PermissionError:
+            if now is None:
                 # A failed revocation must not resurrect old grants once time
                 # recovers. Keep the previous version so the host can retry.
                 removed = tuple(self._assignments)
                 self._suspend()
                 self._audit_policy(None, False, removed)
-                raise
+                raise PermissionError("Task clock unavailable")
             previous = self._assignments
             self._install(policy, now)
             removed = tuple(actor for actor in previous if actor not in self._assignments)
@@ -334,8 +361,10 @@ class TaskService:
     ) -> TaskSession:
         """Called only with identity verified by the host, never client-supplied fields."""
         with self._locked():
-            now = self._now()
-            assignment = self._assignments.get(actor) if type(actor) is Actor else None
+            identity = actor if type(actor) is Actor else None
+            requested = version if type(version) is int and version > 0 else None
+            now = self._access_time(identity, "bind", None, binding_version=requested)
+            assignment = self._assignments.get(actor) if identity is not None else None
             allowed = (
                 type(version) is int
                 and version == self._policy.version
@@ -345,14 +374,7 @@ class TaskService:
                 and assignment.expires_at > now
                 and current_session() == actor.session
             )
-            self._check(
-                now,
-                actor if type(actor) is Actor else None,
-                "bind",
-                None,
-                allowed,
-                binding_version=version if type(version) is int and version > 0 else None,
-            )
+            self._check(now, identity, "bind", None, allowed, binding_version=requested)
             binding = _Binding(
                 self._assignments[actor], version, self._members[actor], current_session
             )
@@ -360,7 +382,7 @@ class TaskService:
 
     def _check(
         self,
-        now: float,
+        now: float | None,
         actor: Actor | None,
         action: str,
         resource: Resource | None,
@@ -396,10 +418,12 @@ class TaskService:
 
     def _pointer(self, binding: _Binding) -> tuple[str, int]:
         with self._locked():
-            now = self._now()
             task_id = self._policy.task.task_id
             root = self._resources.get(task_id)
             actor = binding.assignment.actor
+            now = self._access_time(
+                actor, Right.DISCOVER.value, root, binding_version=binding.version
+            )
             allowed = (
                 self._current(binding, now)
                 and root is not None

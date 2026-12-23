@@ -167,6 +167,7 @@ class _Connection:
 
         self._state = state
         self._closed = False
+        self._aborted = False
         self._launch_dir = os.environ.get(ENV, "")
         self._footer_on = _footer_offered("")
         self._footer: CodexFooter | None = None
@@ -235,12 +236,22 @@ class _Connection:
             )
             _refuse(req_id, _INTERNAL_ERROR, "Internal error")
 
-    def close(self) -> None:
-        """Wait for the calls that the client sent before it closed stdin."""
+    def close(self, *, wait: bool = True) -> None:
+        """Drain calls at EOF. A broken or interrupted input must not block shutdown."""
         self._closed = True
-        if self._worker is not None:
+        if self._worker is None:
+            return
+        if wait:
             self._calls.put(None)
             self._worker.join()
+        else:
+            # Wake an idle daemon. A full queue already wakes it, and the
+            # worker will exit before handling the next call.
+            self._aborted = True
+            try:
+                self._calls.put_nowait(None)
+            except queue.Full:
+                pass
 
     def _answer(self, req_id: int | str, method: str, params: dict[str, Any]) -> None:
         if method == "initialize":
@@ -282,6 +293,8 @@ class _Connection:
 
     def _run_calls(self) -> None:
         while (call := self._calls.get()) is not None:
+            if self._aborted:
+                return
             req_id, params = call
             try:
                 _handle_tools_call(req_id, params, self._state)
@@ -317,8 +330,10 @@ def main() -> None:
         for line in getattr(sys.stdin, "buffer", sys.stdin):
             if line.strip():
                 connection.receive(line)
-    finally:
-        connection.close()
+    except BaseException:
+        connection.close(wait=False)
+        raise
+    connection.close()
 
 
 if __name__ == "__main__":

@@ -15,11 +15,15 @@ by calling `_Connection.bind_task` directly. No JSON-RPC method can do this.
 The connection requires a live session marker under its original launch
 directory at binding and on each use. The shared marker and the session ID
 cached for ordinary journal tools are insufficient. An observed mismatch or
-missing marker invalidates that binding. Closing stdin ends access before
-already queued tools finish.
+missing marker invalidates that binding. Normal end of input ends task access
+before queued tools finish. An interrupted read or broken input also ends
+task access and discards queued calls without waiting for a running tool.
 
 The host owns the clock and supplies short-lived assignments. Expiration is
-exclusive and expressed in Unix seconds. Each replacement policy advances the
+exclusive and expressed in Unix seconds. If the clock goes backwards, the
+service denies access until the clock reaches its last observed time. Access
+denials and rejected policy changes use an unavailable timestamp when the
+clock fails or moves backwards. Each replacement policy advances the
 assignment version for the whole work item. The host must supply current policy
 when restarting. This in-memory pilot has no persistent grant cache.
 
