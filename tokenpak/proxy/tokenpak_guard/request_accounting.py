@@ -7,9 +7,8 @@ import json
 import logging
 from dataclasses import asdict, replace
 
-import httpx
-
 from tokenpak.core import shared_json
+from tokenpak.proxy._failed_send import was_not_processed as _was_not_processed
 
 from .contracts import GuardOutcome
 from .reservation import (
@@ -21,9 +20,6 @@ from .reservation import (
 from .rolling_caps import RollingCapsConfig
 
 _log = logging.getLogger(__name__)
-
-# The request did not leave this host, so the provider cannot charge for it.
-_NOT_REACHED = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
 def _request_config(intent=None):
@@ -286,6 +282,9 @@ class RequestAccounting:
         return None
 
     def before_send(self, *, body=None, url=None, headers=None) -> None:
+        # A request is sent again only after sends that did not reach the provider
+        # or that it refused (see UpstreamRetryPolicy).
+        self.unreached = self.attempts
         from .serving_basis import check_environment
 
         check_environment(self.serving_basis)
@@ -313,13 +312,16 @@ class RequestAccounting:
                 self.store.record_tokens(self.coverage_id, self.tokens)
         self.attempts += 1
 
-    def send_failed(self, exc: BaseException) -> None:
-        """Count an attempt that ended before the provider got the request."""
-        if isinstance(exc, _NOT_REACHED):
+    def send_failed(self, exc: BaseException, answer=None) -> None:
+        """Count an attempt for which the provider certainly did no work.
+
+        *answer* is the answer to this attempt that had begun.
+        """
+        if _was_not_processed(exc, answer):
             self.unreached += 1
 
     def release_unsent_ticket(self) -> None:
-        """Drop the in-flight spend of a request that the provider never got.
+        """Drop the in-flight spend of a request that the provider never took.
 
         After any other attempt the provider may have charged the request. Its
         ticket then waits for the usage row, or for the time limit.

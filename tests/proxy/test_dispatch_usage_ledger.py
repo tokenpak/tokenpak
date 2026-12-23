@@ -1045,13 +1045,13 @@ def test_real_proxy_serves_zero_length_body_request_without_spurious_failure(
     breaker_calls: dict[str, list[str]] = {"success": [], "failure": []}
     real_success, real_failure = registry.record_success, registry.record_failure
 
-    def spy_success(provider):
+    def spy_success(provider, **kwargs):
         breaker_calls["success"].append(provider)
-        return real_success(provider)
+        return real_success(provider, **kwargs)
 
-    def spy_failure(provider):
+    def spy_failure(provider, **kwargs):
         breaker_calls["failure"].append(provider)
-        return real_failure(provider)
+        return real_failure(provider, **kwargs)
 
     monkeypatch.setattr(registry, "record_success", spy_success)
     monkeypatch.setattr(registry, "record_failure", spy_failure)

@@ -293,15 +293,23 @@ def test_the_proxy_still_repeats_a_429_of_another_target(exchange, target):
 
 
 def test_the_proxy_still_repeats_other_errors_of_codex(exchange):
-    errors = [(status, {}, b"unavailable") for status in (502, 503, 504)]
-    for kind in (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadTimeout):
-        errors.append(kind("fixture transport failure"))
+    errors = [(503, {}, b"unavailable"), httpx.ConnectError("fixture transport failure")]
     for stream, error in product(STREAMS, errors):
         result = exchange(error, (200, {}, DONE), stream=stream)
         assert (result.tried, result.body) == ((200, 2, [0.2]), DONE), error
     for stream in STREAMS:
-        result = exchange(httpx.ReadError("fixture transport failure"), stream=stream)
+        result = exchange(httpx.ConnectError("fixture transport failure"), stream=stream)
         assert result.tried == (502, 3, [0.2, 0.4])
+        assert json.loads(result.body)["error"]["recovery_status"] == "terminally_failed"
+
+
+def test_the_proxy_never_repeats_a_request_with_an_unknown_outcome(exchange):
+    for stream, status in product(STREAMS, (502, 504)):
+        result = exchange((status, {}, b"unavailable"), (200, {}, DONE), stream=stream)
+        assert result.tried == (status, 1, [])
+    for stream, kind in product(STREAMS, (httpx.RemoteProtocolError, httpx.ReadTimeout)):
+        result = exchange(kind("fixture transport failure"), (200, {}, DONE), stream=stream)
+        assert result.tried == (502, 1, [])
         assert json.loads(result.body)["error"]["recovery_status"] == "terminally_failed"
 
 
@@ -567,7 +575,7 @@ def test_resolved_codex_target_returns_only_rate_limits_directly(target):
     policy = UpstreamRetryPolicy.from_env(target_url=target)
     for status in (200, 400, 401, 403, 404, 500, 502, 503, 504):
         decision = policy.retry_for_response(status, {}, 0, stream_started=False)
-        assert decision.should_retry == (status in {502, 503, 504})
+        assert decision.should_retry == (status == 503)
     assert not policy.retry_for_response(
         429, {"Retry-After": "60"}, 0, stream_started=False
     ).should_retry

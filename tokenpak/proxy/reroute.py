@@ -219,10 +219,6 @@ def _iter_file_paths(text: str) -> Iterator[str]:
 
 _IDENT_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b|\b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*\b")
 _WORD_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{2,}")
-_REROUTE_SKIP_RE = re.compile(
-    r"^\s*\[(?:TPK|TIP):[^\]]*\b(?:reroute\s*=\s*(?:skip|off|no)|allow\s*=\s*(?:once|15m|session|on|true|1)|bypass(?:\s*=\s*(?:on|true|1|yes))?)\b[^\]]*\]",
-    re.IGNORECASE,
-)
 
 
 @dataclass(frozen=True)
@@ -499,6 +495,23 @@ def _message_text(msg: Any) -> str:
     return str(content) if content else ""
 
 
+def _turn_directives(body: Mapping[str, Any]) -> list[Any]:
+    """The directives at the start of the latest user turn, as TokenPakGuard reads them."""
+    from tokenpak.proxy.tokenpak_guard.directive import parse_directive
+    from tokenpak.proxy.tokenpak_guard.intent import human_block
+
+    for msg in reversed(request_messages(body)):
+        if isinstance(msg, Mapping) and msg.get("role") == "user":
+            content = msg.get("content")
+            if isinstance(content, list):
+                blocks = human_block(content), human_block(content, 1)
+                texts = [str(block["text"]) for block in blocks if block]
+            else:
+                texts = [_message_text(msg)]
+            return [found for text in texts if (found := parse_directive(text)[0])]
+    return []
+
+
 def has_reroute_skip_directive(body: Mapping[str, Any]) -> bool:
     """Return True if the latest user turn starts with ``[TIP: reroute=skip]`` / ``allow=once``.
 
@@ -507,16 +520,17 @@ def has_reroute_skip_directive(body: Mapping[str, Any]) -> bool:
     The last text block counts too, because Claude Code merges the next message of the
     user into the one that was paused.
     """
-    from tokenpak.proxy.tokenpak_guard.intent import human_block
+    return any(d.reroute_skip or d.allow_scope or d.bypass for d in _turn_directives(body))
 
-    for msg in reversed(request_messages(body)):
-        if isinstance(msg, Mapping) and msg.get("role") == "user":
-            content = msg.get("content")
-            if isinstance(content, list):
-                blocks = human_block(content), human_block(content, 1)
-                return any(b and _REROUTE_SKIP_RE.match(str(b["text"])) for b in blocks)
-            return bool(_REROUTE_SKIP_RE.match(_message_text(msg)))
-    return False
+
+def _approved_once(body: Mapping[str, Any]) -> bool:
+    """Whether the latest user turn starts with an approval for one request.
+
+    As in TokenPakGuard, ``bypass`` is one, unless a lasting ``allow`` is beside it.
+    """
+    return any(
+        d.allow_scope == "once" or (d.bypass and not d.allow_scope) for d in _turn_directives(body)
+    )
 
 
 def _extract_terms_and_files(text: str) -> tuple[set[str], set[str], set[str]]:
