@@ -130,6 +130,21 @@ def test_processes_use_one_hold_once(tmp_path, reply, owner, name):
     assert not {"forward", "forward_modified"} & set(kinds)
 
 
+def test_the_same_turn_of_another_process_is_no_added_text(tmp_path, monkeypatch):
+    """The other process records the turn between the two reads of this one."""
+    store, other = (ContextApprovals(str(tmp_path / "guard.db")) for _ in range(2))
+    read = store.reply_used
+
+    def read_then_other_writes(key, reply_hash):
+        found = read(key, reply_hash)
+        other.text_added(key, "turn", "whole")
+        return found
+
+    monkeypatch.setattr(store, "reply_used", read_then_other_writes)
+    assert not store.text_added_readonly("key", "turn", "whole")
+    assert store.text_added_readonly("key", "turn", "whole and more")
+
+
 def _killed_inside_the_approval(reached, db):
     # The hold is already marked in the open transaction when the grant is saved.
     ContextApprovals._insert_grant_in_tx = lambda *a, **k: stop_here(reached)
