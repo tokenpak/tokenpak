@@ -93,8 +93,9 @@ def get_rates(
     models cost more per token above a size. Leave it out for a sum of requests.
     Scalar calls return sonnet-class defaults for unknown models. Context-aware
     calls reject ambiguous band definitions. An explicit ``as_of`` must be a
-    datetime (naive means UTC) or an ISO timestamp with a timezone. Malformed
-    and date-only strings raise ValueError even for scalar calls.
+    datetime (naive means UTC) or a timestamp with a timezone. Strings that
+    the pricing parser rejects, including date-only values, raise ValueError
+    even for scalar calls.
     """
     _validate_as_of(as_of)
     if not model:
@@ -174,7 +175,8 @@ def estimate_cost(
         cache_write_multiple: Price of a cache write as a multiple of the input price.
             It depends on the lifetime of the cache. Without it, the catalog price counts.
         as_of: Optional datetime (naive means UTC) or ISO timestamp with a timezone.
-            Malformed and date-only strings raise ValueError, even for scalar rates.
+            Strings that the pricing parser rejects, including date-only values,
+            raise ValueError even for scalar rates.
 
     Returns:
         Estimated cost in dollars
