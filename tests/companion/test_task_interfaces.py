@@ -409,7 +409,7 @@ def test_standalone_cli_cannot_construct_a_binding_from_local_settings(tmp_path)
         TOKENPAK_TASK_VERSION="1",
     )
     result = subprocess.run(
-        [sys.executable, "-B", "-m", "tokenpak.cli.commands.task", "send"],
+        [sys.executable, "-B", "-m", "tokenpak.companion.task_cli", "send"],
         input=json.dumps(SEND),
         text=True,
         capture_output=True,
