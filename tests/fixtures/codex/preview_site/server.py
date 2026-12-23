@@ -77,6 +77,11 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
 
+class PreviewServer(ThreadingHTTPServer):
+    # On Windows, address reuse lets two servers have the same port at the same time.
+    allow_reuse_address = os.name != "nt"
+
+
 def create_server(
     revision: str = "B",
     *,
@@ -110,7 +115,7 @@ def create_server(
     }
 
     handler_cls = functools.partial(PreviewHandler, directory=str(rev_dir), meta=meta)
-    server = ThreadingHTTPServer(("127.0.0.1", port), handler_cls)
+    server = PreviewServer(("127.0.0.1", port), handler_cls)
     bound_port = int(server.server_address[1])
     meta["port"] = bound_port
     meta["url"] = f"http://127.0.0.1:{bound_port}/"
