@@ -93,11 +93,15 @@ _LEADING_APPROVAL = re.compile(
     r"\s*(?:[,.!;]|\s[-\u2013\u2014])\s+|go ahead (?:and|with)\s+)+",
     re.I,
 )
-_APPROVAL_SENTENCE = re.compile(
-    r"(?:^|(?<=[.!?] ))[ \t]*(?:I (?:hereby |fully )?(?:approve|authori[sz]e)\b"
-    r"|you(?: have|'ve(?: got)?) (?:my |full )?(?:approval|permission|authori[sz]ation|go-ahead)\b"
-    r"|(?:permission|approval) (?:is )?granted\b)[^.!?\n]*[.!?]?[ \t]*",
-    re.I | re.M,
+_GRANT = re.compile(
+    r"\b(?:I (?:hereby |fully )?(?:approve|authori[sz]e|permit you|give you permission)"
+    r"|you(?: have|'ve(?: got)?) (?:my |full )?(?:approval|permission|authori[sz]ation|go-ahead)"
+    r"|(?:permission|approval) (?:is )?granted"
+    r"|(?:puedes|te (?:permito|autorizo) a|tienes permiso (?:para|de))"
+    r"(?: (?:borrar|eliminar|enviar|publicar|desplegar|modificar|editar))"
+    r"|(?<!if )you(?: (?:may|can)|(?: are|['’]re) (?:now )?(?:allowed|authori[sz]ed) to)"
+    r"(?! (?:not|no longer|never)\b))\b",
+    re.I,
 )
 
 # --- How a request relates to the ones before it ----------------------------------
@@ -126,12 +130,37 @@ _REFERENCE = re.compile(
 )
 _SHORT_WORDS = 8
 
+# Only user turns can revise limits. A grant is never an instruction for a new
+# session. A withdrawal invalidates older suggestions even across a task switch.
+_WITHDRAWAL = re.compile(
+    r"\b(?:(?:withdraw(?:n|ing)?|revok(?:e|ed|ing)|rescind(?:ed)?|retract)"
+    r" (?:my |your |the )?(?:permission|approval|consent|authori[sz]ation)"
+    r"|(?:permission|approval|consent|authori[sz]ation) [^;\n]{0,100}\b(?:withdrawn|revoked)"
+    r"|scratch that|hold off|no longer (?:allowed|permitted|authori[sz]ed)"
+    r"|(?:cancel|forget) (?:the|that) (?:deploy\w*|permission|approval)|no deploy\w* after all"
+    r"|leave [^\n]{1,80} alone|you (?:may|can) not|you cannot|you must not"
+    r"|(?:ya no|no) (?:borres|elimines|envíes|publiques|despliegues|modifiques|edites)"
+    r"|(?:retiro|revoco|cancelo) (?:mi |el |la )?(?:permiso|autorización|aprobación)"
+    r"|bitte nicht mehr|ne déploie plus)\b|デプロイしないで",
+    re.I,
+)
+_DIRECT_RESTRICTION = re.compile(r"^(?:do not|don['’]?t|never)\b", re.I)
+# Carry only the time boundary. Free text after it can contain another grant.
+_GRANT_DEADLINE = re.compile(
+    r"\buntil[ \t]+(?:(?:0?[1-9]|1[0-2])(?::[0-5][0-9])?[ \t]?(?:am|pm)"
+    r"|(?:[01]?[0-9]|2[0-3]):[0-5][0-9])\b(?:[ \t]+(?:today|tomorrow))?",
+    re.I,
+)
+_REVISION = re.compile(r"^change of plan\b", re.I)
+_EDIT_LIMIT = re.compile(r"(?:do not|don['’]?t|never) edit (\S+?)\.?", re.I)
+_EDIT_LIFT = re.compile(r"you (?:can|may) (?:now )?edit (\S+?)(?: after all| now)?[.!]?", re.I)
+
 _CONSTRAINT = re.compile(
     r"\b(?:must|never|do not|don'?t|only|without|avoid|at (?:most|least)|no (?:more|later) than"
     r"|make sure|ensure|preserve|keep|leave|should not|shouldn'?t|unless)\b",
     re.I,
 )
-_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+|;\s*")
 _INLINE_REASONING = re.compile(r"<(think|thinking|reasoning)>.*?(?:</\1>|\Z)", re.S | re.I)
 
 # --- Tool calls -------------------------------------------------------------------
@@ -292,7 +321,7 @@ def _typed_text(text: str) -> tuple[str, bool]:
     approval = _LEADING_APPROVAL.match(text)
     if approval is not None:
         text = text[approval.end() :]
-    text = _APPROVAL_SENTENCE.sub("", text).strip()
+    text = text.strip()
     return ("" if is_control_reply(text) else text), approval is not None
 
 
@@ -572,6 +601,96 @@ def _unique(texts: Iterator[str] | list[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(text for text in texts if text))
 
 
+def _change_notice(text: str) -> str:
+    """Redact the whole sentence before clipping around a late correction."""
+    safe = " ".join(redact_handoff_text(text).split())
+    marker = _WITHDRAWAL.search(safe)
+    if marker and marker.start() > 120:
+        safe = "[shortened] " + safe[marker.start() - 20 :]
+    return _shorten(safe, 240)
+
+
+def _current_requests(found: _Conversation) -> tuple[list[str], list[str], int]:
+    """Separate changes of authority from requests before selecting or clipping text.
+
+    Do not infer a new right from a later message. After a correction, old
+    tasks and plans are unsafe suggestions. Keep the limits from earlier turns
+    and ask about the current task. Only match a very narrow, explicit lift.
+    """
+    limits: dict[str, None] = {}
+    edit_limits: dict[str, set[str]] = {}
+    changes: list[str] = []
+    requests: list[_Reply] = []
+    since = 0
+    saw_grant = False
+    for reply in found.replies:
+        keep: list[str] = []
+        changed = False
+        for part in _SENTENCE_END.split(reply.text):
+            text = part.strip()
+            if not text:
+                continue
+            edit = _EDIT_LIMIT.fullmatch(text)
+            if (
+                _WITHDRAWAL.search(text)
+                or _REVISION.match(text)
+                or (
+                    (saw_grant or requests)
+                    and not keep
+                    and not edit
+                    and _DIRECT_RESTRICTION.match(text)
+                )
+            ):
+                if keep and keep[-1].strip().lower() in {"stop.", "stop!"}:
+                    text = keep[-1].strip() + " " + text
+                if _GRANT.search(text):
+                    changes.append("Conflicting permission statements. Ask before acting.")
+                else:
+                    changes.append(_change_notice(text))
+            elif _GRANT.search(text):
+                saw_grant = True
+                changed = True
+                deadline = _GRANT_DEADLINE.search(text)
+                if deadline:
+                    changes.append(
+                        f"Earlier time limit: {deadline[0]}. No permission transfers. Confirm scope and time."
+                    )
+                    keep.clear()
+                    requests.clear()
+                    since = reply.at
+                    continue
+                lift = _EDIT_LIFT.fullmatch(text)
+                if not lift and "after all" not in text.lower():
+                    continue
+                target = lift[1] if lift else ""
+                if target.lower() == "it" and len(edit_limits) == 1:
+                    target = next(iter(edit_limits))
+                if target in edit_limits:
+                    for previous in edit_limits.pop(target):
+                        limits.pop(previous)
+                    changes.append(f"Edit limit lifted for {target}. Confirm before editing.")
+                else:
+                    changes.append("A limit may have changed. Confirm the applicable limits.")
+            else:
+                if _CONSTRAINT.search(text):
+                    limit = _line(text, 240)
+                    limits[limit] = None
+                    if edit and limit == text:
+                        edit_limits.setdefault(edit[1], set()).add(limit)
+                keep.append(part)
+                continue
+            changed = True
+            requests.clear()
+            keep.clear()
+            since = reply.at
+        if keep:
+            if changed:
+                reply.text = " ".join(keep)
+            requests.append(reply)
+    found.replies = requests
+    return list(limits), changes, since
+
+
 def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
     """Select the objective, the progress, the limits and the open work of *body*.
 
@@ -581,12 +700,33 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
     from tokenpak.proxy.reroute import _iter_file_paths
 
     found = _read(body)
+    limits, changes, changed_at = _current_requests(found)
+    # The next client may have different private instructions. Do not export
+    # them, or present an incomplete task as ready for execution.
+    if (
+        body.get("instructions")
+        or body.get("system")
+        or any(
+            isinstance(message, Mapping)
+            and message.get("role") in ("developer", "system")
+            and message.get("content")
+            for message in request_messages(body)
+        )
+    ):
+        changes.append(
+            "Private instructions omitted. Confirm applicable restrictions before acting."
+        )
+    if any(
+        "@" in reply.text and redact_handoff_text(reply.text) != reply.text
+        for reply in found.replies
+    ):
+        changes.append("Contact details may be redacted. Confirm the recipient before acting.")
     threads = _threads(found)
     start = max((n for n, thread in enumerate(threads) if thread.clear), default=0)
     choices = threads[start:]
-    selected = len(choices) == 1 and choices[0].clear
+    selected = not changes and len(choices) == 1 and choices[0].clear
     # A clear new task leaves the progress of the earlier ones behind.
-    since = choices[0].replies[0].at if start else 0
+    since = max(changed_at, choices[0].replies[0].at if start else 0)
 
     objective = redact_handoff_text(choices[0].replies[0].text) if selected else ""
     added = choices[-1].replies[1:] if choices else []
@@ -598,7 +738,9 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
     candidates = tuple(
         _shorten(redact_handoff_text(text), OBJECTIVE_CHARS) for text in openers[-_MOST_CANDIDATES:]
     )
-    if selected:
+    if changes:
+        reason = "instructions_changed"
+    elif selected:
         reason = "single_request" if not added else "request_with_additions"
     elif not choices:
         reason = "no_request"
@@ -608,16 +750,18 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
         reason = "earlier_messages_missing" if found.hidden else "request_refers_to_something_else"
 
     replies = [reply for thread in choices for reply in thread.replies]
-    constraints = [
-        _line(sentence, 240)
-        for reply in replies
-        if _CONSTRAINT.search(reply.text)
-        for sentence in _SENTENCE_END.split(redact_handoff_text(reply.text))
-        if _CONSTRAINT.search(sentence)
-    ]
-    statements = [redact_handoff_text(text) for at, text in found.statements if at >= since][-3:]
+    # Keep the most recent change ahead of ordinary limits, even when the
+    # conversation has outgrown the handoff.
+    constraints = _unique([*reversed(changes), *limits])[:12]
+    # Even a later assistant reply or proposed plan can quote an obsolete
+    # instruction. Keep actual tool outcomes, never resubmit those proposals.
+    statements = (
+        []
+        if changes
+        else [redact_handoff_text(text) for at, text in found.statements if at >= since][-3:]
+    )
     current = [call for call in found.calls if call.at >= since]
-    open_items, completed = _plan(current)
+    open_items, completed = ([], []) if changes else _plan(current)
     # An effect outlives its task, so the calls before the objective count here as well.
     uncertain = [
         f"{_label(call)}: "
@@ -640,7 +784,7 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
         follow_ups_omitted=max(0, len(added) - _MOST_FOLLOW_UPS),
         candidates=candidates,
         candidates_omitted=max(0, len(openers) - _MOST_CANDIDATES),
-        constraints=_unique(constraints)[-12:],
+        constraints=constraints,
         reported_state=_unique(
             [
                 _shorten(" ".join([s.strip() for s in t.splitlines() if s.strip()][:3]), 320)
@@ -676,6 +820,10 @@ def render_seed(
             request += f"\n({seed.candidates_omitted} earlier requests are not listed)"
     else:
         request = "Not selected. No request is visible. Ask the user what to continue."
+    if seed.reason == "instructions_changed":
+        request = (
+            "Instructions changed. Ask the user to confirm the current task and limits.\n" + request
+        )
     shown = "\n".join([request, *seed.follow_ups])
     closing = "\nEarlier approvals are not part of this handoff."
     if seed.attachments_omitted:
@@ -685,16 +833,16 @@ def render_seed(
     # (place in the text, heading, entries), the most important first.
     sections: list[tuple[int, str, list[str]]] = [
         (
+            3,
+            "Limits and changes from the user:",
+            [f"- {text}" for text in seed.constraints if text not in shown],
+        ),
+        (
             5,
             "Uncertain tool effects (check before you repeat them):",
             [f"- {text}" for text in reversed(seed.uncertain_effects)],
         ),
         (2, "Follow-up requests, latest first:", follow_ups),
-        (
-            3,
-            "Limits that the user set:",
-            [f"- {text}" for text in seed.constraints if text not in shown],
-        ),
         (4, "Unfinished work:", [f"- {text}" for text in seed.unfinished_work]),
         (
             0,
