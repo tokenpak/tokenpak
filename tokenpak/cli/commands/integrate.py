@@ -614,15 +614,6 @@ _CURSOR_MANAGED_KEYS: tuple[str, ...] = (
     "cursor.general.openaiBaseUrl",
     "cursor.general.anthropicBaseUrl",
 )
-_AIDER_MANAGED_KEYS: tuple[str, ...] = (
-    "openai-api-base",
-    "anthropic-api-base",
-)
-_CONTINUE_MANAGED_TITLES: tuple[str, ...] = (
-    "tokenpak-sonnet",
-    "tokenpak-opus",
-    "tokenpak-gpt4o",
-)
 
 
 def _latest_file_backup(path: Path) -> Optional[Path]:
@@ -658,6 +649,9 @@ def _create_timestamped_backup(path: Path) -> Optional[Path]:
             if suffix.isascii() and suffix.isdigit():
                 timestamp = max(timestamp, int(suffix) + 1)
     while True:
+        # The offline verifier recognizes a timestamp of at most 20 digits.
+        if not 0 <= timestamp < 10**20:
+            raise ValueError("unusable backup timestamp")
         bak = path.with_name(f"{path.name}.bak.{timestamp}")
         try:
             fd = os.open(bak, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -817,7 +811,9 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
 
     bak: Optional[Path] = None
     try:
-        original = conf.read_bytes() if conf.exists() else None
+        from tokenpak._offline_repair import _bounded, _route_input, _write_route
+
+        original, receipt = _route_input("aider")
         existing = (original or b"").decode("utf-8")
 
         newline = "\r\n" if "\r\n" in existing else "\n"
@@ -856,11 +852,9 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
                 backup_path=str(existing_bak) if existing_bak else None,
             )
 
-        new_text = newline.join(lines) + newline
+        result = _bounded((newline.join(lines) + newline).encode())
         bak = _create_timestamped_backup(conf)
-        from tokenpak._offline_repair import _write_route
-
-        _write_route("aider", conf, bak, proxy_url, new_text, original)
+        _write_route("aider", conf, bak, proxy_url, result, original, receipt)
 
         rollback = (
             f"cp {bak} {conf}"
@@ -907,8 +901,9 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
 
     bak: Optional[Path] = None
     try:
-        continue_dir.mkdir(parents=True, exist_ok=True)
-        original = config_json.read_bytes() if config_json.exists() else None
+        from tokenpak._offline_repair import _bounded, _route_input, _write_route
+
+        original, receipt = _route_input("continue")
         if original is not None:
             try:
                 config = json.loads(original)
@@ -979,12 +974,10 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
                 backup_path=str(existing_bak) if existing_bak else None,
             )
 
+        result = _bounded((json.dumps(config, indent=2) + "\n").encode())
+        continue_dir.mkdir(parents=True, exist_ok=True)
         bak = _create_timestamped_backup(config_json)
-        from tokenpak._offline_repair import _write_route
-
-        _write_route(
-            "continue", config_json, bak, proxy_url, json.dumps(config, indent=2) + "\n", original
-        )
+        _write_route("continue", config_json, bak, proxy_url, result, original, receipt)
 
         rollback = (
             f"cp {bak} {config_json}"
@@ -1213,112 +1206,6 @@ def _surgical_revert_cursor(target: Path, bak: Path) -> ApplyResult:
     )
 
 
-def _surgical_revert_continue(target: Path, bak: Path) -> ApplyResult:
-    """Restore only TokenPak-managed Continue.dev model entries, preserving user edits."""
-    try:
-        current = _load_json_dict(target)
-    except Exception as exc:
-        return ApplyResult(
-            ok=False,
-            summary=f"Could not parse current {target} for safe revert — left unchanged.",
-            error=str(exc),
-            backup_path=str(bak),
-            rollback_cmd=f"cp {bak} {target}",
-        )
-    original = _load_json_dict(bak)
-    orig_models = original.get("models")
-    orig_managed: dict[str, dict[str, Any]] = {}
-    if isinstance(orig_models, list):
-        for item in orig_models:
-            if isinstance(item, dict) and item.get("title") in _CONTINUE_MANAGED_TITLES:
-                orig_managed[str(item["title"])] = item
-
-    cur_models = current.get("models")
-    changes: list[str] = []
-    if isinstance(cur_models, list):
-        new_models: list[Any] = []
-        restored_titles: set[str] = set()
-        for item in cur_models:
-            if isinstance(item, dict) and item.get("title") in _CONTINUE_MANAGED_TITLES:
-                title = str(item["title"])
-                if title in orig_managed and title not in restored_titles:
-                    new_models.append(orig_managed[title])
-                    restored_titles.add(title)
-                    if item != orig_managed[title]:
-                        changes.append(f"restored model: {title}")
-                else:
-                    changes.append(f"removed model: {title}")
-            else:
-                new_models.append(item)
-        for title, orig_item in orig_managed.items():
-            if title not in restored_titles:
-                new_models.append(orig_item)
-                changes.append(f"restored model: {title}")
-        if "models" not in original and not new_models:
-            current.pop("models", None)
-        else:
-            current["models"] = new_models
-
-    _atomic_write_text(target, json.dumps(current, indent=2) + "\n")
-    return ApplyResult(
-        ok=True,
-        summary=f"Reverted TokenPak models in {target} from {bak.name} (other edits preserved).",
-        changes=changes or [f"verified TokenPak models in {target} match {bak.name}"],
-        backup_path=str(bak),
-    )
-
-
-def _surgical_revert_aider(target: Path, bak: Path) -> ApplyResult:
-    """Restore only TokenPak-managed Aider base-URL keys, preserving user lines."""
-    current_text = target.read_bytes().decode("utf-8")
-    orig_text = bak.read_bytes().decode("utf-8")
-    newline = "\r\n" if "\r\n" in current_text else "\n"
-
-    orig_lines: dict[str, str] = {}
-    for line in orig_text.splitlines():
-        if line != line.lstrip():
-            continue
-        for key in _AIDER_MANAGED_KEYS:
-            if line.startswith(f"{key}:"):
-                orig_lines[key] = line
-                break
-
-    out_lines: list[str] = []
-    restored: set[str] = set()
-    changes: list[str] = []
-    for line in current_text.splitlines():
-        matched_key: Optional[str] = None
-        if line == line.lstrip():
-            for key in _AIDER_MANAGED_KEYS:
-                if line.startswith(f"{key}:"):
-                    matched_key = key
-                    break
-        if matched_key is None:
-            out_lines.append(line)
-            continue
-        if matched_key in orig_lines and matched_key not in restored:
-            if line != orig_lines[matched_key]:
-                changes.append(f"restored {matched_key}")
-            out_lines.append(orig_lines[matched_key])
-            restored.add(matched_key)
-        else:
-            changes.append(f"removed {matched_key}")
-
-    for key, orig_line in orig_lines.items():
-        if key not in restored:
-            out_lines.append(orig_line)
-            changes.append(f"restored {key}")
-
-    rendered = (newline.join(out_lines) + newline) if out_lines else ""
-    _atomic_write_text(target, rendered)
-    return ApplyResult(
-        ok=True,
-        summary=f"Reverted TokenPak settings in {target} from {bak.name} (other edits preserved).",
-        changes=changes or [f"verified TokenPak keys in {target} match {bak.name}"],
-        backup_path=str(bak),
-    )
-
-
 def _surgical_revert_claude_code(target: Path, bak: Optional[Path]) -> Optional[ApplyResult]:
     """Use this apply's snapshot, even if a later or older backup is present."""
     from tokenpak.cli.commands.install import (
@@ -1421,14 +1308,20 @@ def _revert_integration(integration: Integration) -> ApplyResult:
             restored = _revert_owned(integration.key)
         except (OSError, ValueError, RecursionError):
             restored = False
-        if restored is not None:
-            if restored:
-                return ApplyResult(ok=True, summary=f"Reverted owned {integration.label} settings.")
+        if restored:
+            return ApplyResult(ok=True, summary=f"Reverted owned {integration.label} settings.")
+        # These installers snapshot the input *before* attempting a write.
+        # Even the most recent backup may belong to a rejected installation.
+        if restored is False or integration.backup_locator() is not None:
             return ApplyResult(
                 ok=False,
                 summary="Partial revert. Inspect the client with tokenpak-repair before continuing.",
                 error="manual_review",
             )
+        return ApplyResult(
+            ok=True,
+            summary=f"Nothing to revert — no backup found for {integration.label}.",
+        )
     bak = integration.backup_locator()
     if bak is None:
         if integration.key == "claude-code":
@@ -1455,10 +1348,6 @@ def _revert_integration(integration: Integration) -> ApplyResult:
         if target.is_file():
             if integration.key == "cursor":
                 return _surgical_revert_cursor(target, bak)
-            if integration.key == "continue":
-                return _surgical_revert_continue(target, bak)
-            if integration.key == "aider":
-                return _surgical_revert_aider(target, bak)
             if integration.key == "claude-code":
                 surgical = _surgical_revert_claude_code(target, bak)
                 if surgical is not None:

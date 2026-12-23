@@ -17,4 +17,6 @@ Replace PREVIEW_ID with the current confirmation for that client. Recheck after 
 
 If settings have changed since the last local installation, a new route may be refused. Keep the current receipt and backup. Preview recovery and check the affected settings before changing the route again. A custom address has no automatic recovery. An unknown receipt or an interrupted installation requires manual review.
 
+`tokenpak integrate aider --revert` and `tokenpak integrate continue --revert` also check the receipt. An unsuccessful installation can leave a backup, so a backup alone cannot authorize a revert. These tools decline settings or proposed replacements over 8 MiB. If recovery needs manual review, preserve your current settings and compare them with the original backup before editing.
+
 The inventory reports counts for known locations. A skipped store is an unknown. Exit status 1 means a partial or unverified operation. A success for a selected client says nothing about other clients. Verify every dependent client and its settings independently before any decision to stop a proxy.

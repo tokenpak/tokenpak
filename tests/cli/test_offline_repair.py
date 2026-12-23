@@ -307,3 +307,199 @@ def test_modified_active_record_cannot_be_overwritten(home, client):
     assert target.read_bytes() == original and receipt.read_bytes() == extra
     with pytest.raises(ValueError):
         repair._inspect(client)
+
+
+@pytest.mark.parametrize("client", CALLS)
+@pytest.mark.parametrize("address", ["https://localhost:65535", "https://custom.invalid/second"])
+@pytest.mark.parametrize("updating", [False, True])
+def test_growing_past_read_limit_refuses_before_backup_or_replacement(
+    home, monkeypatch, client, address, updating
+):
+    target, _ = repair._paths(client)
+    padding = b"x" * 2048
+    target.write_bytes(
+        b"#" + padding + b"\n" if client == "aider" else b'{"note":"' + padding + b'"}\n'
+    )
+    if updating:
+        assert CALLS[client]("http://localhost:1").ok
+    before = snapshot(home)
+    monkeypatch.setattr(repair, "_LIMIT", len(before[target]))
+    assert len(repair.installed(client, before[target], address)) > repair._LIMIT
+    assert not CALLS[client](address).ok
+    assert snapshot(home) == before
+    if updating:
+        assert repair._inspect(client)["status"] == "preview"
+
+
+@pytest.mark.parametrize("client", CALLS)
+def test_oversized_repair_result_cannot_be_confirmed(home, monkeypatch, client):
+    target, receipt = repair._paths(client)
+    old = b"https://prior.invalid/" + b"x" * 1800
+    target.write_bytes(
+        b"openai-api-base: " + old + b"\n"
+        if client == "aider"
+        else b'{"models":[{"title":"tokenpak-opus","apiBase":"' + old + b'"}]}\n'
+    )
+    applied = CALLS[client](URL)
+    assert applied.ok
+    target.write_bytes(target.read_bytes() + b" " * 2048)
+    old_token = repair._inspect(client)["confirmation"]
+    before = snapshot(home)
+    monkeypatch.setattr(repair, "_LIMIT", max(map(len, before.values())))
+    with pytest.raises(ValueError):
+        repair._inspect(client, old_token)
+    assert target.read_bytes() == before[target] and receipt.read_bytes() == before[receipt]
+    with pytest.raises(ValueError):
+        repair._inspect(client)
+
+
+@pytest.mark.parametrize("client", CALLS)
+@pytest.mark.parametrize("failure", ["write", "changed_during_backup"])
+def test_failed_first_apply_does_not_grant_revert_authority(home, monkeypatch, client, failure):
+    target, receipt = repair._paths(client)
+    later = (
+        b"openai-api-base: https://later.invalid/v1\n"
+        if client == "aider"
+        else b'{"models":[{"title":"tokenpak-sonnet","apiBase":"https://later.invalid"}]}\n'
+    )
+    original_write = repair._replace
+    original_backup = integrate._create_timestamped_backup
+
+    def fail_write(path, data, previous):
+        if path == target:
+            raise OSError("settings unavailable")
+        original_write(path, data, previous)
+
+    def edit_during_backup(path):
+        backup = original_backup(path)
+        path.write_bytes(later)
+        return backup
+
+    with monkeypatch.context() as m:
+        if failure == "write":
+            m.setattr(repair, "_replace", fail_write)
+        else:
+            m.setattr(integrate, "_create_timestamped_backup", edit_during_backup)
+        assert not CALLS[client](URL).ok
+    if failure == "write":
+        assert target.read_bytes() == FILES[client]
+        target.write_bytes(later)
+    assert target.read_bytes() == later and not receipt.exists()
+    before = snapshot(home)
+    assert repair._inspect(client)["status"] == "unverified"
+    assert not integrate._revert_integration(integrate._find(client)).ok
+    assert snapshot(home) == before
+
+
+@pytest.mark.parametrize("client", CALLS)
+@pytest.mark.parametrize("suffix", [".bak", ".bak.1"])
+@pytest.mark.parametrize("missing", [False, True])
+def test_backup_alone_cannot_authorize_a_revert(home, client, suffix, missing):
+    target, _ = repair._paths(client)
+    target.with_name(target.name + suffix).write_bytes(FILES[client])
+    if missing:
+        target.unlink()
+    else:
+        target.write_bytes(repair.installed(client, FILES[client], URL))
+    before = snapshot(home)
+    result = integrate._revert_integration(integrate._find(client))
+    assert not result.ok and result.error == "manual_review"
+    assert snapshot(home) == before
+
+
+@pytest.mark.parametrize("client", CALLS)
+def test_owned_revert_uses_verified_original_despite_newer_backup(home, client):
+    target, _ = repair._paths(client)
+    first = CALLS[client](URL)
+    assert first.ok and CALLS[client]("https://localhost:65535").ok
+    newer = integrate._latest_file_backup(target)
+    assert newer != Path(first.backup_path)
+    unrelated = newer.read_bytes()
+    assert integrate._revert_integration(integrate._find(client)).ok
+    assert target.read_bytes() == FILES[client]
+    assert newer.read_bytes() == unrelated
+
+
+@pytest.mark.parametrize("client", CALLS)
+def test_failed_final_receipt_cannot_be_reported_as_success_by_noop(home, monkeypatch, client):
+    _, receipt = repair._paths(client)
+    assert CALLS[client](URL).ok
+    original = repair._replace
+
+    def fail_last_write(path, data, old):
+        if path == receipt and json.loads(data)["state"] == "installed":
+            raise OSError("receipt unavailable")
+        original(path, data, old)
+
+    with monkeypatch.context() as m:
+        m.setattr(repair, "_replace", fail_last_write)
+        assert not CALLS[client]("https://localhost:65535").ok
+    assert json.loads(receipt.read_bytes())["state"] == "preparing"
+    before = snapshot(home)
+    assert not CALLS[client]("https://localhost:65535").ok
+    assert not integrate._revert_integration(integrate._find(client)).ok
+    assert snapshot(home) == before
+
+
+@pytest.mark.parametrize("client", CALLS)
+def test_generated_backup_must_be_recognizable_by_repair(home, client):
+    target, receipt = repair._paths(client)
+    target.with_name(target.name + ".bak." + "9" * 20).write_bytes(b"unrelated")
+    result = CALLS[client](URL)
+    if result.ok:
+        assert repair._inspect(client)["status"] == "preview"
+    else:
+        assert target.read_bytes() == FILES[client] and not receipt.exists()
+
+
+@pytest.mark.parametrize("client", CALLS)
+def test_update_refuses_when_receipt_disappears_during_backup(home, client, monkeypatch):
+    target, receipt = repair._paths(client)
+    assert CALLS[client](URL).ok
+    previous = target.read_bytes()
+    backup = integrate._create_timestamped_backup
+
+    def lose_receipt(path):
+        saved = backup(path)
+        receipt.unlink()
+        return saved
+
+    monkeypatch.setattr(integrate, "_create_timestamped_backup", lose_receipt)
+    assert not CALLS[client]("https://localhost:65535").ok
+    assert not receipt.exists() and target.read_bytes() == previous
+
+
+@pytest.mark.parametrize("client", CALLS)
+@pytest.mark.parametrize("stage", ["preparing", "repairing"])
+def test_changed_original_backup_after_staging_cannot_authorize_a_write(
+    home, client, stage, monkeypatch
+):
+    target, receipt = repair._paths(client)
+    first = CALLS[client](URL)
+    assert first.ok
+    before = target.read_bytes()
+    evidence = receipt.read_bytes()
+    token = repair._inspect(client)["confirmation"]
+    original = repair._replace
+
+    def after_stage(path, data, previous):
+        original(path, data, previous)
+        if path == receipt and json.loads(data)["state"] == stage:
+            Path(first.backup_path).write_bytes(b"changed")
+
+    monkeypatch.setattr(repair, "_replace", after_stage)
+    if stage == "preparing":
+        assert not CALLS[client]("https://localhost:65535").ok
+        assert receipt.read_bytes() == evidence
+    else:
+        with pytest.raises(ValueError):
+            repair._inspect(client, token)
+    assert target.read_bytes() == before
+
+
+@pytest.mark.parametrize("client", CALLS)
+def test_no_backup_and_no_receipt_is_still_a_noop(home, client):
+    before = snapshot(home)
+    result = integrate._revert_integration(integrate._find(client))
+    assert result.ok and "Nothing to revert" in result.summary
+    assert snapshot(home) == before
