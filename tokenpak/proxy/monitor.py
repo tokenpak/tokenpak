@@ -18,12 +18,15 @@ __all__ = (
     "get_dropped_row_count",
 )
 
+import logging
 import os
+import re
 import sqlite3
 import sys
 import threading
 import time
 import uuid
+from collections import defaultdict, deque
 from datetime import datetime
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -82,8 +85,10 @@ BUDGET_ALERT_THRESHOLD_PCT: float = float(_os.environ.get("TOKENPAK_BUDGET_ALERT
 # SQLite write queue — async background writes, <0.1ms enqueue cost
 # ---------------------------------------------------------------------------
 
+_log = logging.getLogger(__name__)
 _DB_CONNECTION: sqlite3.Connection | None = None
 _DB_CONNECTION_PATH: str | None = None
+_DB_CONNECTION_FILE: tuple[int, int] | None = None  # Device and inode of the open file.
 _DB_LOCK = threading.Lock()
 _DB_WRITE_QUEUE: Queue[DbWorkItem | None] | None = None
 _DB_QUEUE_LOCK = threading.Lock()
@@ -128,6 +133,11 @@ _DB_WRITE_RETRY_BACKOFF_S = 0.05
 _DB_DROPPED_ROWS = 0
 _DB_LAST_DROP: float | None = None
 _DB_DROPPED_ROWS_LOCK = threading.Lock()
+
+# The last error of each ledger that did not take a row, and the rows to write again.
+_DB_FAULTS: dict[str, Exception] = {}
+_DB_LOST_ROWS: defaultdict[str, deque[tuple]] = defaultdict(deque)
+_DB_RETRY_LOCK = threading.Lock()
 
 # Single source of truth for the requests INSERT column list. Both the async
 # writer and the synchronous fallback build their statement from this tuple so
@@ -226,6 +236,48 @@ def seconds_since_dropped_row() -> float | None:
         return None if _DB_LAST_DROP is None else time.monotonic() - _DB_LAST_DROP
 
 
+def _lose_row(reason: str, exc: Exception, row: tuple) -> None:
+    """Count a row that could not be written, and keep it for :func:`recording_fault`."""
+    path = os.fspath(row[0])
+    with _DB_LOCK:
+        _close_db_connection()  # It can hold a part of the row, or be read-only.
+    if len(_DB_LOST_ROWS[path]) < _DB_QUEUE_MAX_SIZE:
+        _DB_LOST_ROWS[path].append(row)
+    _DB_FAULTS[path] = exc
+    _record_dropped_row(reason, exc)
+
+
+def recording_fault(db_path: DbPath) -> Exception | None:
+    """Why the ledger does not take rows, or None.
+
+    After a failed write this writes the lost rows again. So the fault ends when
+    the ledger works, also while every request is refused because of it. It stays
+    until the last lost row is written, because the recorded spend is too low before.
+    """
+    path = os.fspath(db_path)
+    lost = _DB_LOST_ROWS.get(path)
+    if lost and _DB_RETRY_LOCK.acquire(blocking=False):
+        try:
+            while lost:
+                _save_row(*lost[0], attempts=1)
+                lost.popleft()
+            _DB_FAULTS.pop(path, None)
+        except (OSError, sqlite3.Error) as exc:
+            _DB_FAULTS[path] = exc
+            with _DB_LOCK:
+                _close_db_connection()
+        except Exception as exc:  # The row itself is bad and never fits.
+            lost.popleft()
+            if not lost:
+                _DB_FAULTS.pop(path, None)
+            return exc
+        finally:
+            _DB_RETRY_LOCK.release()
+    if lost:  # A new row can be lost at the moment when the others are written.
+        return _DB_FAULTS.get(path) or sqlite3.OperationalError("lost rows wait to be written")
+    return _DB_FAULTS.get(path)
+
+
 def _is_transient_lock_error(exc: BaseException) -> bool:
     """True for SQLite errors worth retrying (lock/busy contention)."""
     if not isinstance(exc, sqlite3.OperationalError):
@@ -234,7 +286,16 @@ def _is_transient_lock_error(exc: BaseException) -> bool:
     return "locked" in msg or "busy" in msg
 
 
-def _write_row(db_path: DbPath, insert_params: InsertParams) -> None:
+def _save_row(db_path, insert_params, admission_ticket, reservation_ref, **options) -> None:
+    """Write one row, then tell the guard that its spend is recorded."""
+    _write_row(db_path, insert_params, **options)
+    _notify_spend_guard_commit(admission_ticket)
+    _notify_durable_guard_commit(db_path, insert_params, reservation_ref)
+
+
+def _write_row(
+    db_path: DbPath, insert_params: InsertParams, attempts: int = _DB_WRITE_RETRY_ATTEMPTS
+) -> None:
     """Write one telemetry row through the guarded shared connection.
 
     All writes (async worker and synchronous fallback) come through here so
@@ -245,18 +306,25 @@ def _write_row(db_path: DbPath, insert_params: InsertParams) -> None:
     can count the drop.
     """
     last_exc: sqlite3.OperationalError | None = None
-    for attempt in range(_DB_WRITE_RETRY_ATTEMPTS):
+    for attempt in range(attempts):
         conn: sqlite3.Connection | None = None
         try:
             with _DB_LOCK:
                 conn = _get_db_connection(db_path)
                 conn.execute(_request_insert_sql(), insert_params)
                 conn.commit()
+            if not _DB_LOST_ROWS.get(os.fspath(db_path)):
+                _DB_FAULTS.pop(os.fspath(db_path), None)
             return
         except sqlite3.OperationalError as exc:
+            if attempt == 0 and re.search("no such table: requests|has no column", str(exc)):
+                with _DB_LOCK:  # The next attempt opens the file again and updates it.
+                    _close_db_connection()
+                last_exc = exc
+                continue
             if not _is_transient_lock_error(exc):
                 raise
-            last_exc = exc
+            last_exc = _DB_FAULTS[os.fspath(db_path)] = exc
             # A commit-time (as opposed to execute-time) lock error leaves the
             # just-executed INSERT staged on this connection's still-open
             # transaction. Retrying without clearing it re-executes on top of
@@ -269,7 +337,7 @@ def _write_row(db_path: DbPath, insert_params: InsertParams) -> None:
                         conn.rollback()
                 except sqlite3.OperationalError:
                     pass  # best-effort; the next attempt still gets a clean statement
-            if attempt < _DB_WRITE_RETRY_ATTEMPTS - 1:
+            if attempt < attempts - 1:
                 time.sleep(_DB_WRITE_RETRY_BACKOFF_S * (attempt + 1))
     if last_exc is not None:
         raise last_exc
@@ -309,21 +377,12 @@ def _db_writer_worker(queue: Queue[DbWorkItem | None], stop_event: threading.Eve
             if work_item is None:  # Poison pill to stop
                 return
 
-            admission_ticket = None
-            reservation_ref = None
-            if len(work_item) == 2:
-                db_path, insert_params = work_item
-            elif len(work_item) == 4:
-                db_path, insert_params, admission_ticket, reservation_ref = work_item
-            else:
-                db_path, insert_params, admission_ticket = work_item
+            db_path, insert_params, *guard = work_item
+            row = (db_path, insert_params, *guard, None, None)[:4]
             try:
-                _write_row(db_path, insert_params)
+                _save_row(*row)
             except Exception as e:
-                _record_dropped_row("async-writer", e)
-            else:
-                _notify_spend_guard_commit(admission_ticket)
-                _notify_durable_guard_commit(db_path, insert_params, reservation_ref)
+                _lose_row("async-writer", e, row)
         except Exception as e:
             print(f"[TokenPak] DB worker error: {e}", file=sys.stderr)
         finally:
@@ -431,9 +490,13 @@ def _get_db_connection(db_path: DbPath) -> sqlite3.Connection:
     monitor database.  Production normally has one monitor path, while tests,
     embedders, and recovery tooling may legitimately interleave several.
     """
-    global _DB_CONNECTION, _DB_CONNECTION_PATH
+    global _DB_CONNECTION, _DB_CONNECTION_FILE, _DB_CONNECTION_PATH
     requested_path = os.path.abspath(os.path.expanduser(os.fspath(db_path)))
-    if _DB_CONNECTION is not None and _DB_CONNECTION_PATH != requested_path:
+    if _DB_CONNECTION is not None and (
+        _DB_CONNECTION_PATH != requested_path
+        # The file was removed or replaced. Rows would go to a file without a name.
+        or _DB_CONNECTION_FILE != _file_identity(requested_path)
+    ):
         _DB_CONNECTION.close()
         _DB_CONNECTION = None
         _DB_CONNECTION_PATH = None
@@ -452,7 +515,46 @@ def _get_db_connection(db_path: DbPath) -> sqlite3.Connection:
         _DB_CONNECTION.execute("PRAGMA synchronous=NORMAL")
         _DB_CONNECTION.execute("PRAGMA busy_timeout=5000")
         _DB_CONNECTION_PATH = requested_path
+        _DB_CONNECTION_FILE = _file_identity(requested_path)
+        _create_missing_tables(_DB_CONNECTION, requested_path)
     return _DB_CONNECTION
+
+
+def _file_identity(path: str) -> tuple[int, int] | None:
+    try:
+        found = os.stat(path)
+    except OSError:
+        return None
+    return found.st_dev, found.st_ino
+
+
+def _create_missing_tables(conn: sqlite3.Connection, path: str) -> None:
+    """Create or update the request table of a file, as a start of the proxy does."""
+    try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
+        if columns.issuperset(_REQUEST_INSERT_COLUMNS):
+            return
+        if not columns:
+            _log.warning(
+                "The request ledger %s was removed or has no request table. A new table is "
+                "created, and the recorded spend starts again at zero.",
+                path,
+            )
+        Monitor._build_schema(conn)
+    except BaseException:
+        _close_db_connection()
+        raise
+
+
+def _close_db_connection() -> None:
+    """Close the shared writer connection. The caller holds ``_DB_LOCK``."""
+    global _DB_CONNECTION, _DB_CONNECTION_PATH
+    conn, _DB_CONNECTION, _DB_CONNECTION_PATH = _DB_CONNECTION, None, None
+    if conn is not None:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -735,6 +837,24 @@ class Monitor:
     def _init_db(self) -> None:
         conn = sqlite3.connect(str(self.db_path))
         self._schema_init_connection = conn
+        self._build_schema(conn)
+        conn.close()
+        # Reset the shared writer connection under the writer lock so a
+        # concurrent write can't race the swap, and close the old handle
+        # instead of leaking it.
+        global _DB_CONNECTION, _DB_CONNECTION_PATH
+        with _DB_LOCK:
+            if _DB_CONNECTION is not None:
+                try:
+                    _DB_CONNECTION.close()
+                except Exception:
+                    pass
+            _DB_CONNECTION = None  # reset so next call reopens fresh
+            _DB_CONNECTION_PATH = None
+
+    @staticmethod
+    def _build_schema(conn: sqlite3.Connection) -> None:
+        """Create or update the tables of the ledger behind ``conn``."""
         # Wait out short lock contention instead of failing migrations at
         # startup (a raced ALTER would otherwise surface as 'database is
         # locked' and abort schema setup).
@@ -908,20 +1028,6 @@ class Monitor:
         except NameError:
             pass
 
-        conn.close()
-        # Reset the shared writer connection under the writer lock so a
-        # concurrent write can't race the swap, and close the old handle
-        # instead of leaking it.
-        global _DB_CONNECTION, _DB_CONNECTION_PATH
-        with _DB_LOCK:
-            if _DB_CONNECTION is not None:
-                try:
-                    _DB_CONNECTION.close()
-                except Exception:
-                    pass
-            _DB_CONNECTION = None  # reset so next call reopens fresh
-            _DB_CONNECTION_PATH = None
-
     def log(
         self,
         model: str,
@@ -1091,13 +1197,11 @@ class Monitor:
             # the SAME guarded path the async writer uses (persistent
             # WAL + busy_timeout connection, _DB_LOCK, shared INSERT builder,
             # bounded retry) instead of a fresh unguarded connection.
+            row = (self.db_path, insert_params, admission_ticket, reservation_ref)
             try:
-                _write_row(self.db_path, insert_params)
+                _save_row(*row)
             except Exception as exc:
-                _record_dropped_row("sync-fallback", exc)
-            else:
-                _notify_spend_guard_commit(admission_ticket)
-                _notify_durable_guard_commit(self.db_path, insert_params, reservation_ref)
+                _lose_row("sync-fallback", exc, row)
         try:
             # When queued async, cost not yet in DB — pass it as current_cost.
             # When written synchronously (fallback), cost already in DB — pass 0.
