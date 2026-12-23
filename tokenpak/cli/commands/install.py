@@ -18,6 +18,7 @@ PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", _DEFAULT_CLAUDE_PROXY_URL)
 # Records the ANTHROPIC_BASE_URL value TokenPak wrote, so uninstall can tell it
 # apart from a gateway the user points Claude Code at afterwards.
 _INSTALLED_BASE_URL_KEY = "TOKENPAK_INSTALLED_BASE_URL"
+_INSTALLED_MODE_KEY = "TOKENPAK_INSTALLED_CLAUDE_MODE"
 
 MODE_PROFILE_MAP: Dict[str, str] = {
     "cli": "balanced",
@@ -159,6 +160,68 @@ def _latest_settings_backup(path: Optional[Path] = None) -> Optional[Path]:
         key=lambda candidate: int(candidate.suffix[1:]),
         default=legacy if legacy.is_file() else None,
     )
+
+
+def _mode_record(settings: Dict[str, Any]) -> tuple[str, str] | None:
+    """Return only an installed mode and the numeric ID of the pre-install backup."""
+    from .permissions import CLAUDE_MODE_TO_TIER
+
+    env = settings.get("env")
+    raw = env.get(_INSTALLED_MODE_KEY) if isinstance(env, dict) else None
+    if not isinstance(raw, str):
+        return None
+    mode, _, stamp = raw.partition(":")
+    if mode in CLAUDE_MODE_TO_TIER and stamp.isascii() and stamp.isdigit() and len(stamp) <= 20:
+        return mode, stamp
+    return None
+
+
+def _record_integrated_mode(settings: Dict[str, Any], mode: str, stamp: str) -> None:
+    """Save the ownership marker in the same atomic write as the new mode."""
+    record = _mode_record(settings)
+    if record and settings["permissions"].get("defaultMode") == record[0]:
+        # Repeated explicit installs still undo to the user's original mode.
+        stamp = record[1]
+    settings["env"][_INSTALLED_MODE_KEY] = f"{mode}:{stamp}"
+
+
+def _undo_integrated_mode(
+    settings: Dict[str, Any], original: Optional[Dict[str, Any]] = None
+) -> str:
+    """Undo the latest apply for --revert, or the whole integration for uninstall."""
+    record = _mode_record(settings)
+    if not record:
+        return ""
+    mode, stamp = record
+    env = settings["env"]
+    del env[_INSTALLED_MODE_KEY]
+    perms = settings.get("permissions")
+    if not isinstance(perms, dict) or perms.get("defaultMode") != mode:
+        return "kept the user's later permission setting"
+
+    if original is None:
+        original = {}
+        if stamp != "0":
+            path = _settings_path()
+            backup = path.with_name(f"{path.name}.bak.{stamp}")
+            try:
+                if not backup.is_file() or backup.is_symlink():
+                    return "kept permissions.defaultMode because its backup is unavailable"
+                original = _load_settings_for_update(backup)
+            except ClaudeSettingsError:
+                return "kept permissions.defaultMode because its backup is unreadable"
+    elif _mode_record(original):
+        # Reverting one apply leaves an earlier integration in place.
+        env[_INSTALLED_MODE_KEY] = original["env"][_INSTALLED_MODE_KEY]
+
+    previous = original.get("permissions")
+    if isinstance(previous, dict) and "defaultMode" in previous:
+        perms["defaultMode"] = previous["defaultMode"]
+        return "restored permissions.defaultMode"
+    del perms["defaultMode"]
+    if not perms and "permissions" not in original:
+        del settings["permissions"]
+    return "removed permissions.defaultMode"
 
 
 def restore_backup(bak: Optional[Path]) -> bool:

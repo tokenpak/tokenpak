@@ -595,7 +595,6 @@ _CONTINUE_MANAGED_TITLES: tuple[str, ...] = (
     "tokenpak-opus",
     "tokenpak-gpt4o",
 )
-_CLAUDE_TIER_DEFAULT_MODES: frozenset[str] = frozenset({"plan", "acceptEdits", "bypassPermissions"})
 
 
 def _latest_file_backup(path: Path) -> Optional[Path]:
@@ -1285,7 +1284,7 @@ def _surgical_revert_claude_code(target: Path, bak: Path) -> Optional[ApplyResul
     Returns ``None`` to fall back to whole-file restore when *target* does not
     carry TokenPak's installed marker (e.g. a wiped or synthetic file).
     """
-    from tokenpak.cli.commands.install import _INSTALLED_BASE_URL_KEY
+    from tokenpak.cli.commands.install import _INSTALLED_BASE_URL_KEY, _undo_integrated_mode
 
     try:
         current = _load_json_dict(target)
@@ -1298,6 +1297,9 @@ def _surgical_revert_claude_code(target: Path, bak: Path) -> Optional[ApplyResul
 
     orig_env = original.get("env") if isinstance(original.get("env"), dict) else {}
     changes: list[str] = []
+    mode_note = _undo_integrated_mode(current, original)
+    if mode_note:
+        changes.append(mode_note)
     for key in ("ANTHROPIC_BASE_URL", _INSTALLED_BASE_URL_KEY, "TOKENPAK_PROFILE"):
         if key in orig_env:
             if cur_env.get(key) != orig_env[key]:
@@ -1308,20 +1310,6 @@ def _surgical_revert_claude_code(target: Path, bak: Path) -> Optional[ApplyResul
             changes.append(f"removed env.{key}")
     if not cur_env and "env" not in original:
         current.pop("env", None)
-
-    cur_perms = current.get("permissions")
-    orig_perms = original.get("permissions")
-    if isinstance(cur_perms, dict) and cur_perms.get("defaultMode") in _CLAUDE_TIER_DEFAULT_MODES:
-        orig_has_mode = isinstance(orig_perms, dict) and "defaultMode" in orig_perms
-        if orig_has_mode:
-            if cur_perms.get("defaultMode") != orig_perms["defaultMode"]:
-                cur_perms["defaultMode"] = orig_perms["defaultMode"]
-                changes.append(f"restored permissions.defaultMode from {bak.name}")
-        else:
-            cur_perms.pop("defaultMode", None)
-            changes.append("removed permissions.defaultMode")
-            if not cur_perms and "permissions" not in original:
-                current.pop("permissions", None)
 
     _atomic_write_text(target, json.dumps(current, indent=2) + "\n")
     return ApplyResult(
@@ -1489,29 +1477,28 @@ def _run_guided_form(integration: Integration, proxy_url: str) -> int:
 # ---------------------------------------------------------------------------
 
 _TIER_CLIENTS: frozenset[str] = frozenset({"claude-code", "codex"})
+_KEEP_TIER = ""
 
 
 def _prompt_tier() -> Optional[str]:
     """Interactive tier picker (TTY path). Returns None on cancel."""
     from tokenpak.cli.commands.permissions import (
         ALL_TIERS,
-        DEFAULT_TIER,
         TIER_DESCRIPTIONS,
     )
 
     print()
     print("  Permission tier:")
     for i, t in enumerate(ALL_TIERS, 1):
-        marker = " (default)" if t == DEFAULT_TIER else ""
-        print(f"    {i}. {t:<8}{marker} — {TIER_DESCRIPTIONS[t]}")
-    sys.stdout.write(f"  Choose [1-{len(ALL_TIERS)}] (Enter = {DEFAULT_TIER}): ")
+        print(f"    {i}. {t:<8} — {TIER_DESCRIPTIONS[t]}")
+    sys.stdout.write(f"  Choose [1-{len(ALL_TIERS)}] (Enter keeps your current permissions): ")
     sys.stdout.flush()
     try:
         line = sys.stdin.readline().strip().lower()
     except (EOFError, KeyboardInterrupt):
         return None
     if not line:
-        return DEFAULT_TIER
+        return _KEEP_TIER
     if line in ALL_TIERS:
         return line
     if line.isdigit() and 1 <= int(line) <= len(ALL_TIERS):
@@ -1523,8 +1510,8 @@ def _prompt_tier() -> Optional[str]:
 def _resolve_apply_tier(args: argparse.Namespace, client_key: str) -> Optional[str]:
     """Resolve the tier for an --apply run. Returns None when aborted.
 
-    Flag wins; otherwise prompt on a TTY; otherwise silently default to
-    ``standard``. The tier ``auto`` and the legacy ``fleet`` alias always
+    Flag wins, otherwise prompt on a TTY. No choice keeps existing permissions.
+    The tier ``auto`` and the legacy ``fleet`` alias always
     require explicit confirmation (TTY prompt or --yes) and print a warning
     first.
     """
@@ -1542,7 +1529,7 @@ def _resolve_apply_tier(args: argparse.Namespace, client_key: str) -> Optional[s
             if tier is None:
                 return None
         else:
-            tier = "standard"
+            return _KEEP_TIER
     if tier == "fleet":
         from tokenpak.cli.commands.permissions import (
             _FLEET_WARNING,
@@ -1596,9 +1583,16 @@ def _render_tier_result(client_key: str, title: str, result: Any) -> str:
     return "\n".join(lines)
 
 
-def _apply_tier_and_render(client_key: str, tier: str, backup: bool) -> int:
+def _apply_tier_and_render(client_key: str, tier: str, backup_path: Optional[str] = None) -> int:
     """Apply a tier, or the legacy full-bypass launcher alias, and print outcome."""
     from tokenpak.cli.commands import permissions as _perms
+
+    def apply(selected: str) -> Any:
+        if client_key == "claude-code":
+            # Pin the exact pre-route snapshot. A new settings file had no predecessor.
+            stamp = Path(backup_path).suffix[1:] if backup_path else "0"
+            return _perms._apply_claude_tier(selected, backup=False, integration_stamp=stamp)
+        return _perms.apply_tier(client_key, selected)
 
     if tier == "fleet":
         # Fleet never persists into client config. It is a compatibility alias
@@ -1607,7 +1601,7 @@ def _apply_tier_and_render(client_key: str, tier: str, backup: bool) -> int:
         # the default tier is applied so the client has a defined baseline.
         applied = _perms.applied_tier(client_key)
         if applied is None:
-            result = _perms.apply_tier(client_key, _perms.DEFAULT_TIER, backup=backup)
+            result = apply(_perms.DEFAULT_TIER)
             print(_render_tier_result(client_key, f"persistent: {_perms.DEFAULT_TIER}", result))
             if not result.ok:
                 return 1
@@ -1621,7 +1615,7 @@ def _apply_tier_and_render(client_key: str, tier: str, backup: bool) -> int:
         )
         return 0
 
-    result = _perms.apply_tier(client_key, tier, backup=backup)
+    result = apply(tier)
     print(_render_tier_result(client_key, f"tier: {tier}", result))
     return 0 if result.ok else 1
 
@@ -2324,10 +2318,10 @@ def run_integrate(args: argparse.Namespace) -> int:
                 return 1
 
         if integration.applier is None:
-            if tier_engaged and tier is not None:
+            if tier:
                 # No base-config applier (codex): apply the tier, then print
                 # the manual base-URL instructions.
-                rc = _apply_tier_and_render(integration.key, tier, backup=True)
+                rc = _apply_tier_and_render(integration.key, tier)
                 print(_render_one(integration, proxy_url))
                 return rc
             # Graceful fallback — print instructions + a note that auto-apply
@@ -2353,11 +2347,11 @@ def run_integrate(args: argparse.Namespace) -> int:
         print(_render_apply(integration, result))
         if not result.ok:
             return 1
-        if tier_engaged and tier is not None:
+        if tier:
             # Claude Code backups use unique numeric timestamp suffixes.
             # Skip a post-apply backup for the tier write so --revert still
             # selects the original pre-apply snapshot.
-            return _apply_tier_and_render(integration.key, tier, backup=False)
+            return _apply_tier_and_render(integration.key, tier, result.backup_path)
         return 0
 
     # Default path — no flags.

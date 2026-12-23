@@ -4,7 +4,7 @@
 Covers:
   - --tier writes the per-client mapping additively (backup first,
     unrelated keys untouched)
-  - non-interactive --apply with no --tier defaults to the standard tier
+  - --apply leaves permissions alone unless the user chooses a tier
   - --tier auto prints a warning and requires explicit opt-in
   - --tier fleet prints a warning, requires explicit opt-in (--yes when
     non-interactive), sets launcher state, and never persists bypass
@@ -128,13 +128,45 @@ def test_auto_from_the_list_is_also_a_question(tmp_home, monkeypatch, capsys, an
     assert {path: path.read_bytes() for path in tmp_home.rglob("*") if path.is_file()} == files
 
 
-def test_apply_no_tier_non_tty_defaults_standard(tmp_home):
-    """Non-interactive --apply with no --tier silently uses standard."""
+@pytest.mark.parametrize("terminal", [False, True])
+@pytest.mark.parametrize("prior", [None, "plan"])
+def test_apply_no_tier_preserves_mode(tmp_home, monkeypatch, terminal, prior):
     p = _seed_claude(tmp_home)
-    rc = run_integrate(_args(tier=None))
-    assert rc == 0
+    original = json.loads(p.read_bytes())
+    if prior:
+        original["permissions"]["defaultMode"] = prior
+        p.write_text(json.dumps(original))
+    monkeypatch.setattr("tokenpak.cli.commands.integrate._is_interactive", lambda: terminal)
+    for name in ("CI", "TOKENPAK_NONINTERACTIVE", "TERM"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("sys.stdin.readline", lambda: "\n" if terminal else pytest.fail("prompt"))
+    assert run_integrate(_args(tier=None, yes=True)) == 0
     data = json.loads(p.read_text())
-    assert data["permissions"]["defaultMode"] == "acceptEdits"
+    assert data["permissions"] == original["permissions"]
+    assert data["env"]["ANTHROPIC_BASE_URL"] == PROXY
+    assert perms.get_last_set_tier("claude-code") is None
+
+
+def test_codex_without_tier_preserves_file(tmp_home, monkeypatch):
+    p = _seed_codex(tmp_home)
+    before = p.read_bytes()
+    monkeypatch.setattr("tokenpak.cli.commands.integrate._is_interactive", lambda: False)
+    assert run_integrate(_args(client="codex", tier=None)) == 0
+    assert p.read_bytes() == before
+    assert perms.get_last_set_tier("codex") is None
+
+
+def test_interactive_tier_choice_applies_and_reverts(tmp_home, monkeypatch):
+    p = _seed_claude(tmp_home)
+    original = json.loads(p.read_bytes())
+    monkeypatch.setattr("tokenpak.cli.commands.integrate._is_interactive", lambda: True)
+    for name in ("CI", "TOKENPAK_NONINTERACTIVE", "TERM"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("sys.stdin.readline", lambda: "1\n")
+    assert run_integrate(_args()) == 0
+    assert json.loads(p.read_bytes())["permissions"]["defaultMode"] == "default"
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    assert json.loads(p.read_bytes()) == original
 
 
 def test_legacy_namespace_without_tier_attr_writes_no_tier(tmp_home):

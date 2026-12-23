@@ -842,7 +842,7 @@ Examples:
 - `--proxy-url` — Override the configured proxy URL in client instructions
 - `--apply` — Auto-write config files for the given client (headless / scripted path)
 - `--revert` — Restore the most recent backup for the given client (undoes --apply)
-- `--tier` — Permission tier to apply with --apply (claude-code / codex only; default: standard). 'fleet' is the legacy full-bypass alias for both TokenPak launchers and never persists into client config. — choices: `strict`, `standard`, `auto`, `fleet`
+- `--tier` — Permission tier to apply with --apply (claude-code / codex only; default: keep current permissions). 'fleet' is the legacy full-bypass alias for both TokenPak launchers and never persists into client config. — choices: `strict`, `standard`, `auto`, `fleet`
 - `--yes` — Confirm `--tier auto`, or the legacy `--tier fleet`, without a question
 - `--default` — Manage global client default routing via registered HarnessAdapter plugins (on | off | status; built-in legacy clients support status fallback until per-client adapters register); cannot be combined with --apply, --revert, --tier, or --all — choices: `on`, `off`, `status`
 - `--allow-shared-writes` — Explicitly consent to writing shared cross-client files (such as ~/.agents/skills or ~/.gemini/GEMINI.md) with --default on
