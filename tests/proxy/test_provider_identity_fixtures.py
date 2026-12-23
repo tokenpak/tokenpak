@@ -518,3 +518,12 @@ def test_path_without_a_known_api_uses_the_configured_format(tmp_path: Path) -> 
     assert "[VAULT-CTX]" in bodies["chat"]["messages"][0]["content"]
     # Not the API of the configured format, so its body stays as it is.
     assert bodies["thread"] == note
+
+
+def test_names_that_differ_only_in_case_stay_apart_in_receipt_and_ledger(tmp_path: Path) -> None:
+    config = _config("alpha", "beta").replace("acme_alpha", "Acme").replace("beta_gate", "acme")
+    results = _run(tmp_path, config, [{"label": "A", **TO_ALPHA}, {"label": "B", **TO_BETA}])
+    for result, upstream, name in zip(results, ("alpha", "beta"), ("custom-Acme", "custom-acme")):
+        assert result["sent"][0]["upstream"] == upstream
+        assert result["plan_provider"] == name
+        assert result["row"]["provider_usage_provider"] == name

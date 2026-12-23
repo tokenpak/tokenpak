@@ -180,8 +180,13 @@ def build_route_plan(
         allowed = _NORMALIZED_ROUTE_TRANSFORMS
         policy_reason = f"normalized_route:{route or ROUTE_DEFAULT}"
 
+    # Names of configured providers can differ only in case, so they stay as they are.
+    name = (provider or "").strip()
+    if not name.startswith("custom-"):
+        name = name.lower()
+
     return _RoutePlan(
-        provider=(provider or "unknown").strip().lower() or "unknown",
+        provider=name or "unknown",
         destination=_without_credentials(target_url),
         credential_class=conn_class,
         billing_mode=billing_mode,
