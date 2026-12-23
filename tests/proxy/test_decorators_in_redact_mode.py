@@ -46,7 +46,16 @@ def test_code_with_decorators_is_sent_unchanged(recording_proxy, route, code):
     assert json.loads(request.content)["messages"][0]["content"] == code
 
 
-@pytest.mark.parametrize("text", ["jane@example.com", "a\njane@example.com", "+jane@example.com"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "jane@example.com",
+        "a\njane@example.com",
+        "+jane@example.com",
+        "jane-@example.com",
+        "jane.b_@example.com",
+    ],
+)
 @pytest.mark.parametrize("route", list(_ROUTES))
 def test_a_real_address_does_not_leave(recording_proxy, route, text):
     response = recording_proxy.send("POST", _URL, _body(text), _ROUTES[route])
