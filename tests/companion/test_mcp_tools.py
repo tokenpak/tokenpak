@@ -574,11 +574,19 @@ def test_journal_read_write_round_trip(tmp_path):
     assert "second note" in contents
 
 
-def test_journal_read_no_session_lists_sessions(tmp_path):
-    """journal_read with no session_id returns sessions list."""
-    state = _make_state(tmp_path, session_id="")
-    result = json.loads(_handle_journal_read(state, {}))
-    assert "sessions" in result
+@pytest.mark.parametrize("args", [{}, {"session_id": ""}])
+@pytest.mark.parametrize("session", ["", "active"])
+def test_journal_read_defaults_to_current_session_or_lists_when_unbound(tmp_path, session, args):
+    state = _make_state(tmp_path, session_id=session)
+    result = json.loads(_handle_journal_read(state, args))
+    if session:
+        assert result == {"session_id": session, "entries": []}
+    else:
+        assert result == {"sessions": []}
+    other = json.loads(_handle_journal_read(state, {"session_id": "named"}))
+    assert other["session_id"] == "named"
+    description = next(t.description for t in TOOLS if t.name == "journal_read")
+    assert "current session" in description and "when no session is bound" in description
 
 
 def test_journal_read_entry_type_filter(tmp_path):
