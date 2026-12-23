@@ -332,7 +332,7 @@ jq -s 'group_by(.endpoint) | map({endpoint: .[0].endpoint, count: length})' ~/.t
 
 - Request IDs are auto-generated (UUID v4) if not provided
 - All log lines for one request share the same request_id
-- Return X-Request-ID header to clients for correlation
+- Match `X-TokenPak-Request-ID` to the local request log. A provider can supply its own `X-Request-ID`.
 
 ### Large log files
 
@@ -345,7 +345,7 @@ jq -s 'group_by(.endpoint) | map({endpoint: .[0].endpoint, count: length})' ~/.t
 1. **Privacy**: Never log request/response bodies (set to false)
 2. **Retention**: Keep 30 days of logs for incident investigation
 3. **Aggregation**: Use JSON format for cloud logging integration
-4. **Request IDs**: Always propagate X-Request-ID for correlation
+4. **Request IDs**. Use `X-TokenPak-Request-ID` for local correlation. Keep the provider request ID separately when available.
 5. **Performance**: Use async logging to avoid blocking requests
 
 ## Future Enhancements
