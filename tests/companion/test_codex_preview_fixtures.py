@@ -185,7 +185,8 @@ def _probe_loopback_preview(
     _validate_loopback_http_url(url)
     _require_utf8_str(expected_title, "expected_title")
     _require_utf8_str(expected_marker, "expected_marker")
-    checked_at = time.monotonic()
+    # time.monotonic() has steps of 16 ms on Windows, too large to order two checks.
+    checked_at = time.perf_counter()
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             status = int(resp.status)
@@ -702,13 +703,15 @@ def test_preview_server_subprocess_loopback_isolation_and_clean_shutdown(tmp_pat
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("signal_name", ["SIGINT", "SIGTERM"])
 def test_preview_server_exits_on_stop_signal(signal_name: str) -> None:
-    # raise_signal runs the handler on the serving thread, as Ctrl+C does.
+    # The serving loop sends the signal to itself, so the handlers are in place, and they
+    # run on the serving thread, as with Ctrl+C.
     code = (
-        "import signal, sys, threading\n"
+        "import signal, sys\n"
         "sys.path.insert(0, sys.argv[1])\n"
         "import server\n"
         "signum = getattr(signal, sys.argv[2])\n"
-        "threading.Timer(0.5, signal.raise_signal, [signum]).start()\n"
+        "stop = lambda self: signal.raise_signal(signum)\n"
+        "server.PreviewServer.service_actions = stop\n"
         "raise SystemExit(server.main(['--port', '0']))\n"
     )
     proc = subprocess.Popen(
