@@ -13,8 +13,10 @@ def read_files(home: Path) -> dict[Path, bytes]:
     that was read before.
     """
     for _ in range(50):
+        # The whole list first: a log that goes after the first read must raise.
+        paths = [path for path in home.rglob("*") if path.is_file()]
         try:
-            return {path: path.read_bytes() for path in home.rglob("*") if path.is_file()}
+            return {path: path.read_bytes() for path in paths}
         except FileNotFoundError:
             continue
     raise AssertionError("files kept disappearing while they were read")
