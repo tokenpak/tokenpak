@@ -2,7 +2,8 @@
 
 This internal pilot covers one owner and one work item per service instance.
 It is off on ordinary launches. A trusted local host can use a separate
-discovery connection. No network service or deployment mechanism is included.
+discovery connection and a [local mailbox](companion-task-events.md).
+No network service or deployment mechanism is included.
 
 ## Trust and identity
 
@@ -25,7 +26,8 @@ service denies access until the clock reaches its last observed time. Access
 denials and rejected policy changes use an unavailable timestamp when the
 clock fails or moves backwards. Each replacement policy advances the
 assignment version for the whole work item. The host must supply current policy
-when restarting. This in-memory pilot has no persistent grant cache.
+when restarting. The service keeps grant decisions in memory. The mailbox
+does not persist grants alongside messages.
 
 ## Grant checks
 
@@ -117,5 +119,5 @@ summaries to a model provider. Those integrations require separate checks.
 Personal journals and Paks stay outside the task service. Existing local tools
 keep their existing behavior. This pilot cannot isolate people who share an OS
 account, direct file access or the host process. Team use requires a separately
-authenticated service. Durable delivery and cross-client exchange
-remain separate work.
+authenticated service. The local mailbox persists accepted messages.
+Cross-machine transport and client notifications remain separate work.

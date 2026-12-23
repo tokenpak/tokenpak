@@ -303,6 +303,31 @@ def test_expiry_reassignment_and_offline_retries_recheck_rights(path):
     assert {a.allowed for a in audit} == {True, False}
 
 
+def test_rollback_after_expiry_blocks_mailbox_work_before_opening_store(path):
+    clock, audit = [100], []
+    service = TaskService(policy(), audit=audit.append, clock=lambda: clock[0])
+    sender = mailbox(path, A, service=service)
+    reader = mailbox(path, B, service=service)
+    clock[0] = 200
+    with pytest.raises(PermissionError):
+        reader.inbox()
+    audit.clear()
+    clock[0] = 150
+    for action in (
+        lambda: sender.send(FIRST),
+        reader.inbox,
+        lambda: reader.ack(FIRST.event_id),
+        lambda: reader.sync("desktop"),
+        lambda: reader.confirm_sync("desktop", (FIRST.event_id,)),
+    ):
+        with pytest.raises(PermissionError):
+            action()
+    assert not path.exists()
+    assert [event.action for event in audit] == ["send", "read", "read", "read", "read"]
+    assert all(event.time is None and not event.allowed for event in audit)
+    assert FIRST.body not in repr(audit)
+
+
 def test_wrong_identity_session_and_send_denial_open_no_store(path):
     marker = [A.session]
     service = authority()

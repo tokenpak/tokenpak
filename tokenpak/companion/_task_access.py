@@ -193,8 +193,10 @@ class TaskSession:
         binding = self.__binding
         actor = binding.assignment.actor
         with service._locked():
-            now = service._now()
             root = service._resources.get(service._policy.task.task_id)
+            now = service._access_time(
+                actor, "related_sessions", root, binding_version=binding.version
+            )
             allowed = (
                 binding.version == service._policy.version
                 and service._current(binding, now)

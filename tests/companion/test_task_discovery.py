@@ -178,6 +178,44 @@ def test_unavailable_binding_never_opens_summary_source(local, stop):
     assert "error" in request("related_sessions")
 
 
+@pytest.mark.parametrize("invalid", [199, None, float("nan"), 10**400])
+def test_expired_discovery_stays_closed_and_audited_during_clock_failure(local, invalid):
+    def source():
+        pytest.fail("expired discovery opened the summary source")
+
+    conn, request, _, _, records, now = local([], source=source)
+    now[0] = 200
+    with pytest.raises(PermissionError):
+        conn.task_digest("resume")
+    assert records[-1].time == 200 and not records[-1].allowed
+    records.clear()
+    now[0] = invalid
+    assert "error" in request("related_sessions")
+    assert "error" in request("shared_digest", {"boundary": "compact"})
+    with pytest.raises(PermissionError):
+        conn.task_digest("start")
+    assert len(records) == 3
+    for event in records:
+        assert event.action == "related_sessions" and event.actor == ACTOR
+        assert event.resource_id == ROOT.resource_id and event.binding_version == 1
+        assert not event.allowed and event.time is None
+
+
+def test_clock_recovery_cannot_restore_expired_summary(local):
+    row = replace(
+        _row(1, "evidence"), resource=replace(ROOT, resource_id="shared-1", expires_at=150)
+    )
+    conn, request, _, _, records, now = local([row])
+    assert _call(request)["sessions"] == [row.render()]
+    now[0] = 150
+    assert conn.task_digest("resume")["entries"] == []
+    now[0] = 149
+    assert "error" in request("related_sessions")
+    assert records[-1].time is None and not records[-1].allowed
+    now[0] = 150
+    assert _call(request)["sessions"] == []
+
+
 def test_bounded_digest_refreshes_and_pages_without_disclosing_private_sequences(local):
     rows = [_row(1, "verified_revision")]
     all_rows = [_row(i, "evidence", f"source-{i}", "x" * 766) for i in range(2, 21)]
