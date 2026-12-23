@@ -15,7 +15,9 @@ import pytest
 from tests.proxy._proxy_subprocess import free_port
 from tokenpak.proxy import monitor as monitor_module
 from tokenpak.proxy import server as server_module
+from tokenpak.proxy.guard_snapshot_endpoint import _effective_policy
 from tokenpak.proxy.spend_guard import rolling_caps as caps
+from tokenpak.proxy.tokenpak_guard.policy import load_config
 
 
 @pytest.fixture(autouse=True)
@@ -332,3 +334,14 @@ def test_snapshot_uses_only_read_sql_and_preserves_wal_commits(tmp_path, monkeyp
     monkeypatch.setattr(caps.sqlite3, "connect", observed_connect)
     assert _snapshot(db)["recorded_usage"]["fleet_cost_usd"] == 8
     assert attempts == []
+
+
+def test_only_the_values_of_the_settings_make_the_policy():
+    """The proxy and a command can have the same limit, one written and one built in."""
+    built_in, written, other = (
+        load_config(raw_config={"tokenpak_guard": {"rolling_caps": {"per_agent": caps_set}}})
+        for caps_set in ({}, {"max_cost_usd": 20.0}, {"max_cost_usd": 19.0})
+    )
+    assert written.explicit_limits and not built_in.explicit_limits
+    assert _effective_policy(written) == _effective_policy(built_in)
+    assert _effective_policy(other)[1] != _effective_policy(built_in)[1]

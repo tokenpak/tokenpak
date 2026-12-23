@@ -80,6 +80,9 @@ def _effective_config() -> SpendGuardConfig:
 
 def _effective_policy(config=None) -> tuple[dict[str, Any], str]:
     resolved = asdict(config if config is not None else _effective_config())
+    # Which values the user wrote is no part of the policy: the proxy and a command can
+    # have the same limits from different places.
+    del resolved["explicit_limits"]
     digest = hashlib.sha256(
         json.dumps(resolved, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     ).hexdigest()
