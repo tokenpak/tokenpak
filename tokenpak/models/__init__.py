@@ -21,10 +21,17 @@ Usage::
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from ._pricing import PricingContext, RateBand
-from ._quote import PricingQuote, PricingQuoteUnavailable, quote_workload
+from ._pricing import parse_pricing_timestamp as _parse_pricing_timestamp
+from ._quote import (
+    PricingQuote,
+    PricingQuoteUnavailable,
+    _call_with_as_of,
+    _rate_band_for_quote,
+    quote_workload,
+)
 from ._registry import ModelInfo, ModelRegistry, get_registry
 
 __all__ = [
@@ -52,6 +59,27 @@ __all__ = [
 ]
 
 
+def _validate_as_of(as_of: str | datetime | None) -> None:
+    """Validate explicit API input before any scalar or cache-rate fallback.
+
+    Monitor rows have a separate, lenient timestamp reader. A caller-supplied
+    time must survive conversion to UTC even when this model has no dated bands.
+    """
+    if as_of is None:
+        return
+    try:
+        # fromisoformat accepts even a lone surrogate as the date/time separator.
+        if isinstance(as_of, str):
+            as_of.encode("utf-8")
+        instant = as_of if isinstance(as_of, datetime) else _parse_pricing_timestamp(as_of)
+        if instant.tzinfo is not None:
+            if instant.utcoffset() is None:
+                raise ValueError("pricing timestamp has no UTC offset")
+            instant.astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid as_of: {exc}") from exc
+
+
 def get_rates(
     model: str | None = None,
     *,
@@ -63,13 +91,16 @@ def get_rates(
 
     ``input_tokens`` is the size of one prompt, cached tokens included. Some
     models cost more per token above a size. Leave it out for a sum of requests.
-    Scalar calls never raise and return sonnet-class defaults for unknown
-    models. Context-aware calls reject ambiguous band definitions.
+    Scalar calls return sonnet-class defaults for unknown models. Context-aware
+    calls reject ambiguous band definitions. An explicit ``as_of`` must be a
+    datetime (naive means UTC) or an ISO timestamp with a timezone. Malformed
+    and date-only strings raise ValueError even for scalar calls.
     """
+    _validate_as_of(as_of)
     if not model:
         return {"input": 3.0, "output": 15.0, "cached": 0.30}
-    info = get_registry().resolve(model).for_prompt(input_tokens, as_of=as_of)
-    band = info.rate_band_for(context, as_of=as_of)
+    info = _call_with_as_of(get_registry().resolve(model).for_prompt, input_tokens, as_of)
+    band = _rate_band_for_quote(info, context, as_of)
     input_rate = band.input_per_mtok if band is not None else info.input_per_mtok
     output_rate = band.output_per_mtok if band is not None else info.output_per_mtok
     cache_read_rate = band.cache_read_per_mtok if band is not None else info.cache_read_per_mtok
@@ -96,9 +127,10 @@ def get_model_costs(
     input_tokens: int | None = None,
     as_of: str | datetime | None = None,
 ) -> dict[str, float]:
-    """Return ``{"input": X, "output": Y}`` — simplified form for fast-path callers."""
-    info = get_registry().resolve(model).for_prompt(input_tokens, as_of=as_of)
-    band = info.rate_band_for(context, as_of=as_of)
+    """Return ``{"input": X, "output": Y}`` with the same timestamp rules as get_rates."""
+    _validate_as_of(as_of)
+    info = _call_with_as_of(get_registry().resolve(model).for_prompt, input_tokens, as_of)
+    band = _rate_band_for_quote(info, context, as_of)
     if band is not None:
         return {"input": band.input_per_mtok, "output": band.output_per_mtok}
     return {"input": info.input_per_mtok, "output": info.output_per_mtok}
@@ -141,14 +173,20 @@ def estimate_cost(
         cache_creation_tokens: Tokens written to cache
         cache_write_multiple: Price of a cache write as a multiple of the input price.
             It depends on the lifetime of the cache. Without it, the catalog price counts.
-        as_of: Optional timestamp for dated rate-band selection.
+        as_of: Optional datetime (naive means UTC) or ISO timestamp with a timezone.
+            Malformed and date-only strings raise ValueError, even for scalar rates.
 
     Returns:
         Estimated cost in dollars
     """
+    _validate_as_of(as_of)
     # Resolve the same catalog entry for input, output, and cache prices.
     raw_pricing = get_pricing(model) if model else None
-    pricing = raw_pricing.for_prompt(input_tokens, as_of=as_of) if raw_pricing is not None else None
+    pricing = (
+        _call_with_as_of(raw_pricing.for_prompt, input_tokens, as_of)
+        if raw_pricing is not None
+        else None
+    )
     input_rate = pricing.input_per_mtok if pricing is not None else _DEFAULT_INPUT_RATE
     output_rate = pricing.output_per_mtok if pricing is not None else _DEFAULT_OUTPUT_RATE
     # An explicit cache price takes precedence, including an explicit zero.
