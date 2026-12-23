@@ -977,6 +977,23 @@ def _is_valid_monitor_db(p: Path) -> bool:
         return False
 
 
+def _is_unreadable_monitor_db(p: Path) -> bool:
+    """Whether *p* has content that SQLite cannot read, or that nobody may look at.
+
+    A file below the size of the SQLite header never held a request.
+    """
+    try:
+        if p.stat().st_size < 100 and p.is_file():
+            return False
+        with closing(sqlite3.connect(str(p), timeout=2)) as conn:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return False
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, sqlite3.Error):
+        return True
+
+
 def _monitor_db_candidates() -> list[Path]:
     """Ordered candidate paths for the monitor DB (read resolution order).
 
@@ -1017,18 +1034,39 @@ def monitor_db(mode: str = "read") -> Optional[Path]:
                   ``~/.tpk/monitor.db`` (never the legacy dir, even when
                   the legacy dir is the resolved home). Creates the
                   parent directory if needed, but does NOT create the DB
-                  file itself.
+                  file itself. See :func:`_doubtful_monitor_db`.
     """
+    if mode == "write":
+        target = _monitor_db_target()
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return target
     for candidate in _monitor_db_candidates():
         if _is_valid_monitor_db(candidate):
             return candidate
-    if mode == "write":
-        if os.environ.get(ENV_VAR, "").strip():
-            target = home() / "monitor.db"
-        else:
-            target = Path.home() / CANONICAL_DIRNAME / "monitor.db"
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        return target
+    return None
+
+
+def _monitor_db_target() -> Path:
+    """The DB that a proxy writes, without creating anything."""
+    for candidate in _monitor_db_candidates():
+        if _is_valid_monitor_db(candidate):
+            return candidate
+    if os.environ.get(ENV_VAR, "").strip():
+        return home() / "monitor.db"
+    return Path.home() / CANONICAL_DIRNAME / "monitor.db"
+
+
+def _doubtful_monitor_db() -> Optional[Path]:
+    """A DB that nobody can read and that comes before the first valid one.
+
+    It can hold the current spend, so a limit of the user is not measured in
+    another file while it is there.
+    """
+    for candidate in _monitor_db_candidates():
+        if _is_valid_monitor_db(candidate):
+            return None
+        if _is_unreadable_monitor_db(candidate):
+            return candidate
     return None
 
 

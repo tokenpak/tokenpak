@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING
 from tokenpak import _json_output
 
 from .contracts import PendingRequest, PreflightDecision, RiskEstimate
+from .session_state import LEDGER_ADVICE
 
 if TYPE_CHECKING:
     from .rolling_caps import CapBreach
@@ -380,8 +381,7 @@ def build_rolling_cap_block(breach: CapBreach) -> bytes:
         message = (
             "TokenPakGuard blocked this request: rolling_cap_unmeasurable. "
             f"{attribution} "
-            "Operator action required: repair (or remove) the usage database "
-            "so rolling usage can be measured again. "
+            f"{LEDGER_ADVICE} "
             "Approval cannot override this block."
         )
     else:
