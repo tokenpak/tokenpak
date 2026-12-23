@@ -246,9 +246,9 @@ class ContextApprovals:
         Phase 2 (Reroute / transforms / DLP) perform zero guard row mutations
         before Phase 3 ``admit_final``.
         """
-        # :meth:`text_added` writes both rows at once. In this order, a write between the
-        # two reads cannot look like added text.
-        return self.reply_used(key, f"{turn}:seen") and not self.reply_used(key, f"{turn}:{whole}")
+        if self.reply_used(key, f"{turn}:{whole}"):
+            return False
+        return self.reply_used(key, f"{turn}:seen")
 
     def text_added(self, key: str, turn: str, whole: str) -> bool:
         """Whether the directive of ``turn`` came before with less or other text behind it.

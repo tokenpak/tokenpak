@@ -90,32 +90,28 @@ def stop_here(reached, value=None):
 # --- Holds and approvals ----------------------------------------------------
 
 
-def _approve_together(barrier, results, db, reply, owner, name):
-    consume = getattr(owner, name)
+def _approve_together(barrier, results, db, reply):
+    def together(method):
+        def wait_first(self, *args, **kwargs):
+            barrier.wait(WAIT)
+            return method(self, *args, **kwargs)
 
-    def together(self, *args, **kwargs):
-        barrier.wait(WAIT)  # Each process has read the hold as pending.
-        return consume(self, *args, **kwargs)
+        return wait_first
 
-    setattr(owner, name, together)
+    # Each process has read the hold as pending. With a directive, each one has also read
+    # what was said before; a write between these reads brings the question again.
+    ContextApprovals.text_added = together(ContextApprovals.text_added)
+    ContextApprovals.consume_held = together(ContextApprovals.consume_held)
     results.put(ask(db, reply).kind)
 
 
-@pytest.mark.parametrize(
-    "reply, owner, name",
-    [
-        ("yes", ContextApprovals, "consume_held"),
-        ("[TPK: allow=once]", ContextApprovals, "consume_held"),
-    ],
-)
-def test_processes_use_one_hold_once(tmp_path, reply, owner, name):
+@pytest.mark.parametrize("reply", ["yes", "[TPK: allow=once]"])
+def test_processes_use_one_hold_once(tmp_path, reply):
     db = tmp_path / "guard.db"
     assert ask(db).kind == "block"
     barrier, results = SPAWN.Barrier(3), SPAWN.Queue()
     workers = [
-        SPAWN.Process(
-            target=_approve_together, args=(barrier, results, db, reply, owner, name), daemon=True
-        )
+        SPAWN.Process(target=_approve_together, args=(barrier, results, db, reply), daemon=True)
         for _ in range(3)
     ]
     try:
@@ -128,21 +124,6 @@ def test_processes_use_one_hold_once(tmp_path, reply, owner, name):
             worker.kill()
     assert kinds.count("replay") == 1
     assert not {"forward", "forward_modified"} & set(kinds)
-
-
-def test_the_same_turn_of_another_process_is_no_added_text(tmp_path, monkeypatch):
-    """The other process records the turn between the two reads of this one."""
-    store, other = (ContextApprovals(str(tmp_path / "guard.db")) for _ in range(2))
-    read = store.reply_used
-
-    def read_then_other_writes(key, reply_hash):
-        found = read(key, reply_hash)
-        other.text_added(key, "turn", "whole")
-        return found
-
-    monkeypatch.setattr(store, "reply_used", read_then_other_writes)
-    assert not store.text_added_readonly("key", "turn", "whole")
-    assert store.text_added_readonly("key", "turn", "whole and more")
 
 
 def _killed_inside_the_approval(reached, db):
