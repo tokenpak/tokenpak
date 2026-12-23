@@ -389,3 +389,61 @@ def test_mismatched_install_is_rejected(tmp_path, monkeypatch, failure):
 def test_offline_smoke_does_not_start_clients_or_contact_services(event):
     with pytest.raises(OSError):
         worker._offline(event, ())
+
+
+def test_offline_commands_require_both_source_modules_and_exact_names():
+    assert gate._expected_scripts({}) == gate.SCRIPTS
+    for path in gate.OFFLINE_MODULES:
+        with pytest.raises(ValueError, match="incomplete"):
+            gate._expected_scripts([path])
+    assert gate._expected_scripts(gate.OFFLINE_MODULES) == {
+        **gate.SCRIPTS,
+        "tokenpak-repair": "tokenpak._offline_repair:main",
+        "tokenpak-history": "tokenpak._offline_history:main",
+    }
+
+
+def test_offline_guide_requires_client_and_record_previews():
+    guide = "\n".join(
+        [
+            "tokenpak-repair --client aider",
+            "tokenpak-repair --client continue",
+            "tokenpak-repair --client aider --confirm PREVIEW_ID",
+            "tokenpak-repair --client continue --confirm PREVIEW_ID",
+            "tokenpak-history --store canonical",
+            "tokenpak-history --store canonical --record PENDING_ID --confirm PREVIEW_ID",
+        ]
+    )
+    assert gate._offline_guide(guide) == []
+    assert gate._offline_guide(guide.replace("--record PENDING_ID", "--all"))
+    assert gate._offline_guide(guide.replace("tokenpak-repair --client aider\n", ""))
+    assert gate._offline_guide(guide + "\nRun " + chr(96) + "tokenpak-repair --force" + chr(96))
+
+
+@pytest.mark.parametrize("broken", ["proxy", "retention", "removed", "new_file", "ok"])
+def test_offline_entry_points_cannot_modify_an_empty_home(tmp_path, monkeypatch, broken):
+    def call(name, *args):
+        if name == "history":
+            assert args == ("--store", "canonical")
+            if broken == "new_file":
+                (tmp_path / "should-not-exist").write_bytes(b"")
+            return json.dumps(
+                {"status": "preview", "eligible": {}, "removed": int(broken == "removed")}
+            )
+        assert name == "repair" and args == ()
+        data = {
+            "proxy": "untouched",
+            "retention": "untouched",
+            "routes": [{"client": n, "status": "absent"} for n in ("aider", "continue")],
+        }
+        if broken in ("proxy", "retention"):
+            data[broken] = "changed"
+        return json.dumps(data)
+
+    monkeypatch.setattr(worker, "_call", call)
+    scripts = {"tokenpak-repair": "repair", "tokenpak-history": "history"}
+    if broken == "ok":
+        worker._empty_previews(scripts, tmp_path)
+    else:
+        with pytest.raises(ValueError, match="offline previews"):
+            worker._empty_previews(scripts, tmp_path)
