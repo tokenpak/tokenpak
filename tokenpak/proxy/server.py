@@ -158,6 +158,7 @@ from .execution_ledger import (
 )
 from .headers import (
     CLAUDE_CODE_HEADER_ALLOWLIST,
+    _merge_repeated_header_items,
     filter_anthropic_headers,
     forward_headers,
 )
@@ -1585,6 +1586,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             del self.headers["Content-Length"]
             self.headers["Content-Length"] = str(len(body))
 
+    def _headers_for_hold(self) -> dict[str, str]:
+        """The headers that a hold stores: the first value of each name, but all beta flags."""
+        beta = "anthropic-beta"
+        headers = {k: v for k, v in dict(self.headers).items() if k.lower() != beta}
+        merged = _merge_repeated_header_items(self.headers)
+        return {**headers, **{k: v for k, v in merged if k.lower() == beta}}
+
     def _admit_request(self) -> bool:
         """Run the proxy auth gate, the request-target policy (TPK-001), then check the
         token of the dashboard and the body size."""
@@ -2857,7 +2865,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     # never record a fabricated model name.
                     _sg_model,
                     _sg_session,
-                    dict(self.headers),
+                    self._headers_for_hold(),
                     **(
                         {"config": self._guard_accounting.preflight_config}
                         if _durable_guard
@@ -2895,6 +2903,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             _replay_hdrs = {}
                         for _hk, _hv in _replay_hdrs.items():
                             try:
+                                # Setting a header adds a line. The held value replaces the
+                                # one of the approving request.
+                                del self.headers[_hk]
                                 self.headers[_hk] = _hv
                             except Exception:
                                 pass
