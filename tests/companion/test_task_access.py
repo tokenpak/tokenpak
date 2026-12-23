@@ -347,6 +347,112 @@ def test_unavailable_clock_cannot_authorize_a_cached_grant(local, bad):
         session.pointer()
 
 
+def test_clock_rollback_never_reopens_expired_resource(local):
+    service, records, now = local
+    session = _bind(service, TASK, BUILDER, 1)
+    now[0] = 150
+    with pytest.raises(PermissionError):
+        session.run(Right.ARTIFACT, "file", lambda: pytest.fail("artifact expired"))
+    now[0] = 149
+    with pytest.raises(PermissionError):
+        session.run(Right.ARTIFACT, "file", lambda: pytest.fail("artifact revived"))
+    assert records[-1].time is None and not records[-1].allowed
+    now[0] = 150
+    assert session.pointer() == ("task-1", 1)
+
+
+def test_clock_rollback_never_reopens_expired_assignment(local):
+    service, records, now = local
+    session = _bind(service, TASK, BUILDER, 1)
+    now[0] = 180
+    with pytest.raises(PermissionError):
+        session.pointer()
+    now[0] = 150
+    with pytest.raises(PermissionError):
+        session.pointer()
+    with pytest.raises(PermissionError):
+        session.run(Right.READ, "task-1", lambda: pytest.fail("assignment revived"))
+    with pytest.raises(PermissionError):
+        _bind(service, TASK, BUILDER, 1)
+    assert [(event.action, event.allowed, event.time) for event in records[-3:]] == [
+        ("discover", False, None),
+        ("read", False, None),
+        ("bind", False, None),
+    ]
+
+
+def test_rollback_during_replacement_suspends_expired_membership(local):
+    service, records, now = local
+    session = _bind(service, TASK, BUILDER, 1)
+    now[0] = 180
+    with pytest.raises(PermissionError):
+        session.pointer()
+    updated = replace(POLICY, version=2, assignments=(Assignment(BUILDER, 199, ALL),))
+    now[0] = 150
+    with pytest.raises(PermissionError):
+        service.replace(updated)
+    assert records[-3].action == "install" and not records[-3].allowed
+    assert {r.actor for r in records[-2:] if r.action == "revoke"} == {BUILDER, REVIEWER}
+    now[0] = 180
+    with pytest.raises(PermissionError):
+        _bind(service, TASK, REVIEWER, 1)
+    service.replace(updated)
+    with pytest.raises(PermissionError):
+        session.pointer()
+    assert _bind(service, TASK, BUILDER, 2).pointer() == ("task-1", 2)
+
+
+@pytest.mark.parametrize("bad", [None, 10**400, OSError(SECRET), float("nan"), False, -1, [], {}])
+def test_clock_failure_audits_each_denial_without_disclosing_data(bad):
+    records = []
+    reading = [100]
+
+    def clock():
+        if isinstance(reading[0], Exception):
+            raise reading[0]
+        return reading[0]
+
+    service = TaskService(POLICY, audit=records.append, clock=clock)
+    session = _bind(service, TASK, BUILDER, 1)
+    reading[0] = bad
+    records.clear()
+    with pytest.raises(PermissionError):
+        _bind(service, TASK, BUILDER, 1)
+    with pytest.raises(PermissionError):
+        session.pointer()
+    with pytest.raises(PermissionError):
+        session.run(Right.READ, SECRET, lambda: pytest.fail("no clock"))
+    with pytest.raises(PermissionError):
+        session.run(Right.SEND, "task-1", lambda: pytest.fail("no clock"), recipient=REVIEWER)
+    assert [(r.action, r.resource_id) for r in records] == [
+        ("bind", None),
+        ("discover", "task-1"),
+        ("read", None),
+        ("send", "task-1"),
+    ]
+    assert all(r.actor == BUILDER and r.binding_version == 1 for r in records)
+    assert all(r.recipient is None and r.destination is None for r in records)
+    with pytest.raises(ValueError, match="Policy must advance"):
+        service.replace(POLICY)
+    assert records[-1].action == "install" and len(records) == 5
+    assert all(not r.allowed and r.time is None and r.version == 1 for r in records)
+    assert SECRET not in repr(records)
+    reading[0] = 100
+    assert session.pointer() == ("task-1", 1)
+
+
+def test_clock_outage_does_not_mask_invalid_policy_or_leave_install_unaudited(local):
+    service, records, now = local
+    now[0] = None
+    with pytest.raises(ValueError, match="Policy must advance"):
+        service.replace(POLICY)
+    assert not records[-1].allowed and records[-1].time is None
+    with pytest.raises(PermissionError):
+        TaskService(POLICY, audit=records.append, clock=lambda: None)
+    assert len(records) == 3
+    assert records[-1].action == "install" and not records[-1].allowed and records[-1].time is None
+
+
 def test_reject_mutable_ambiguous_or_missing_authority():
     with pytest.raises(ValueError):
         replace(POLICY, resources=(ROOT, ROOT))
@@ -567,6 +673,86 @@ def test_cached_id_and_shared_home_are_insufficient_for_task_binding(local, tmp_
     monkeypatch.delenv(binding.ENV)
     with pytest.raises(PermissionError):
         session.pointer()
+
+
+def test_lost_launch_marker_invalidates_binding_despite_shared_and_cached_ids(
+    local, tmp_path, monkeypatch
+):
+    service, _, _ = local
+    monkeypatch.delenv(binding.ENV, raising=False)
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    binding.write_session(BUILDER.session)
+    shared = binding.run_dir() / "current-session"
+    launch = tmp_path / "launch"
+    monkeypatch.setenv(binding.ENV, str(launch))
+    binding.write_session(BUILDER.session)
+    state = server.CompanionState(
+        config=CompanionConfig(journal_dir=tmp_path), session_id=BUILDER.session
+    )
+    connection = server._Connection(state)
+    session = connection.bind_task(service, TASK, BUILDER, 1)
+    assert session.pointer() == ("task-1", 1)
+    (launch / "current-session").unlink()
+    assert shared.read_text() == state.session_id == BUILDER.session
+    with pytest.raises(PermissionError):
+        session.pointer()
+    with pytest.raises(PermissionError):
+        connection.bind_task(service, TASK, BUILDER, 1)
+    binding.write_session(BUILDER.session)
+    with pytest.raises(PermissionError):
+        session.run(Right.READ, "task-1", lambda: pytest.fail("marker returned"))
+    assert connection.bind_task(service, TASK, BUILDER, 1).pointer() == ("task-1", 1)
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, OSError])
+@pytest.mark.parametrize("queued", [False, True])
+def test_interrupted_input_revokes_without_draining_calls(
+    local, tmp_path, monkeypatch, error, queued
+):
+    service, _, _ = local
+    monkeypatch.setenv(binding.ENV, str(tmp_path))
+    binding.write_session(BUILDER.session)
+    monkeypatch.setattr(server, "_MAX_WAITING_CALLS", 1)
+    connection = server._Connection(
+        server.CompanionState(config=CompanionConfig(journal_dir=tmp_path))
+    )
+    session = connection.bind_task(service, TASK, BUILDER, 1)
+    entered, finish, interrupted = Event(), Event(), Event()
+    calls = []
+
+    def handler(req_id, params, state):
+        calls.append(req_id)
+        entered.set()
+        finish.wait(5)
+
+    def stdin():
+        yield b'{"id":1,"method":"tools/call","params":{"name":"slow"}}'
+        assert entered.wait(5)
+        assert connection._worker.daemon
+        if queued:
+            yield b'{"id":2,"method":"tools/call","params":{"name":"slow"}}'
+            assert connection._calls.full()
+        interrupted.set()
+        raise error()
+
+    monkeypatch.setattr(server, "_Connection", lambda state: connection)
+    monkeypatch.setattr(server, "_handle_tools_call", handler)
+    monkeypatch.setattr(server.sys, "stdin", stdin())
+    with ThreadPoolExecutor(1) as pool:
+        finished = pool.submit(server.main)
+        try:
+            assert interrupted.wait(5)
+            with pytest.raises(error):
+                finished.result(timeout=1)
+            assert finished.done() and not finish.is_set()
+            with pytest.raises(PermissionError):
+                session.pointer()
+        finally:
+            finish.set()
+            if connection._worker is not None:
+                connection._worker.join(timeout=5)
+    assert not connection._worker.is_alive()
+    assert calls == [1]
 
 
 def test_stdio_read_error_closes_task_bindings(local, tmp_path, monkeypatch):
