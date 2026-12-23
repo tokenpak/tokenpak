@@ -811,7 +811,7 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
 
     bak: Optional[Path] = None
     try:
-        from tokenpak._offline_repair import _bounded, _route_input, _write_route
+        from tokenpak._offline_repair import _bounded, _rollback_hint, _route_input, _write_route
 
         original, receipt = _route_input("aider")
         existing = (original or b"").decode("utf-8")
@@ -856,11 +856,7 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
         bak = _create_timestamped_backup(conf)
         _write_route("aider", conf, bak, proxy_url, result, original, receipt)
 
-        rollback = (
-            f"cp {bak} {conf}"
-            if bak
-            else f"remove openai-api-base / anthropic-api-base from {conf}"
-        )
+        rollback = _rollback_hint("aider", proxy_url)
         return ApplyResult(
             ok=True,
             summary=f"Updated {conf} ({len(changes)} change{'s' if len(changes) != 1 else ''}). "
@@ -901,7 +897,7 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
 
     bak: Optional[Path] = None
     try:
-        from tokenpak._offline_repair import _bounded, _route_input, _write_route
+        from tokenpak._offline_repair import _bounded, _rollback_hint, _route_input, _write_route
 
         original, receipt = _route_input("continue")
         if original is not None:
@@ -979,11 +975,7 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
         bak = _create_timestamped_backup(config_json)
         _write_route("continue", config_json, bak, proxy_url, result, original, receipt)
 
-        rollback = (
-            f"cp {bak} {config_json}"
-            if bak
-            else f"remove the tokenpak-* entries from {config_json}"
-        )
+        rollback = _rollback_hint("continue", proxy_url)
         return ApplyResult(
             ok=True,
             summary=f"Updated {config_json} ({len(changes)} change{'s' if len(changes) != 1 else ''}).",
@@ -1459,7 +1451,7 @@ def _run_guided_form(integration: Integration, proxy_url: str) -> int:
     else:
         print("  Verify     run  tokenpak status  to confirm proxy traffic is flowing")
 
-    if result.backup_path:
+    if result.backup_path and integration.key not in ("aider", "continue"):
         print()
         print(f"  To revert:  tokenpak integrate {integration.key} --revert")
 
@@ -2250,6 +2242,12 @@ def run_integrate(args: argparse.Namespace) -> int:
             print(f"integrate: unknown client '{client}'. Known clients: {known}")
             return 2
         result = _revert_integration(integration)
+        if integration.key in ("aider", "continue"):
+            # The receipt check already verified the restoration. The apply
+            # verifier checks for an active proxy, which is the opposite goal.
+            print(f"  TOKENPAK integrate — {integration.label}  (--revert)")
+            print(f"  {result.summary}")
+            return 0 if result.ok else 1
         print(_render_apply(integration, result))
         if result.ok and integration.verify_fn:
             ok, msg = integration.verify_fn(proxy_url)

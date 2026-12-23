@@ -91,6 +91,15 @@ def _continue(raw: bytes) -> tuple[dict, dict[str, int]]:
     return data, titles
 
 
+def has_managed_route(client: str, raw: bytes) -> bool:
+    """Recognize possible routes without inferring who installed them."""
+    if client == "aider":
+        return bool({_OPENAI, _ANTHROPIC}.intersection(_aider(raw)[1]))
+    if client != "continue":
+        raise ValueError("Unknown route client")
+    return bool(_MODELS.keys() & _continue(raw)[1].keys())
+
+
 def installed(client: str, prior: bytes, proxy_url: str) -> bytes:
     """Predict the existing installer's output without reading client files."""
     try:

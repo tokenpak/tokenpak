@@ -7,6 +7,7 @@ import json
 import os
 import socket
 import subprocess
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
@@ -151,10 +152,10 @@ def test_edited_item_remains_partial_after_recovery(home, monkeypatch):
     token = repair._inspect("aider")["confirmation"]
     original = repair._replace
 
-    def interrupted(path, data, old):
+    def interrupted(path, data, old, *checks):
         if path == receipt and json.loads(data)["state"] == "partial":
             raise OSError("interrupted")
-        original(path, data, old)
+        original(path, data, old, *checks)
 
     with monkeypatch.context() as m:
         m.setattr(repair, "_replace", interrupted)
@@ -195,12 +196,12 @@ def test_install_interrupted_never_creates_active_evidence(
     original = repair._replace
     planned = repair.installed(client, FILES[client], URL)
 
-    def crash(p, data, previous):
+    def crash(p, data, previous, *checks):
         if p == path:
             if stage == "after":
-                original(p, data, previous)
+                original(p, data, previous, *checks)
             raise OSError("interrupted")
-        return original(p, data, previous)
+        return original(p, data, previous, *checks)
 
     with monkeypatch.context() as m:
         m.setattr(repair, "_replace", crash)
@@ -285,10 +286,10 @@ def test_failed_route_write_keeps_original_install_repairable(home, monkeypatch,
     before = target.read_bytes(), receipt.read_bytes()
     original = repair._replace
 
-    def fail_settings(path, data, previous):
+    def fail_settings(path, data, previous, *checks):
         if path == target:
             raise OSError("cannot write settings")
-        original(path, data, previous)
+        original(path, data, previous, *checks)
 
     monkeypatch.setattr(repair, "_replace", fail_settings)
     assert not CALLS[client](address).ok
@@ -365,10 +366,10 @@ def test_failed_first_apply_does_not_grant_revert_authority(home, monkeypatch, c
     original_write = repair._replace
     original_backup = integrate._create_timestamped_backup
 
-    def fail_write(path, data, previous):
+    def fail_write(path, data, previous, *checks):
         if path == target:
             raise OSError("settings unavailable")
-        original_write(path, data, previous)
+        original_write(path, data, previous, *checks)
 
     def edit_during_backup(path):
         backup = original_backup(path)
@@ -426,10 +427,10 @@ def test_failed_final_receipt_cannot_be_reported_as_success_by_noop(home, monkey
     assert CALLS[client](URL).ok
     original = repair._replace
 
-    def fail_last_write(path, data, old):
+    def fail_last_write(path, data, old, *checks):
         if path == receipt and json.loads(data)["state"] == "installed":
             raise OSError("receipt unavailable")
-        original(path, data, old)
+        original(path, data, old, *checks)
 
     with monkeypatch.context() as m:
         m.setattr(repair, "_replace", fail_last_write)
@@ -482,8 +483,8 @@ def test_changed_original_backup_after_staging_cannot_authorize_a_write(
     token = repair._inspect(client)["confirmation"]
     original = repair._replace
 
-    def after_stage(path, data, previous):
-        original(path, data, previous)
+    def after_stage(path, data, previous, *checks):
+        original(path, data, previous, *checks)
         if path == receipt and json.loads(data)["state"] == stage:
             Path(first.backup_path).write_bytes(b"changed")
 
@@ -503,3 +504,74 @@ def test_no_backup_and_no_receipt_is_still_a_noop(home, client):
     result = integrate._revert_integration(integrate._find(client))
     assert result.ok and "Nothing to revert" in result.summary
     assert snapshot(home) == before
+
+
+@pytest.mark.parametrize("client", CALLS)
+@pytest.mark.parametrize("route", [URL, "https://custom.invalid"])
+def test_unverified_route_without_backup_is_not_reported_as_reverted(home, client, route, capsys):
+    target, _ = repair._paths(client)
+    target.write_bytes(repair.installed(client, b"", route))
+    before = snapshot(home)
+    args = Namespace(client=client, apply=False, all=False, revert=True, proxy_url=route)
+    assert integrate.run_integrate(args) == 1
+    text = capsys.readouterr().out
+    assert (
+        "Partial" in text and "Nothing to revert" not in text and "proxy route active" not in text
+    )
+    assert snapshot(home) == before
+
+
+@pytest.mark.parametrize("client", CALLS)
+def test_guided_custom_address_requires_manual_review(home, client, monkeypatch, capsys):
+    monkeypatch.setattr(integrate, "_tty_confirm", lambda *a, **kw: True)
+    assert integrate._run_guided_form(integrate._find(client), "https://custom.invalid") == 0
+    output = capsys.readouterr().out
+    assert "--revert" not in output and "cp " not in output
+    assert "manual" in output.lower()
+
+
+@pytest.mark.parametrize("client", CALLS)
+def test_revert_reports_recovery_not_installation(home, client, capsys):
+    assert CALLS[client](URL).ok
+    change = CALLS[client]("http://localhost:55331")
+    assert change.ok and change.rollback_cmd == f"tokenpak-repair --client {client}"
+    args = Namespace(client=client, apply=False, all=False, revert=True, proxy_url=URL)
+    assert integrate.run_integrate(args) == 0
+    text = capsys.readouterr().out
+    assert "(--revert)" in text and "Reverted" in text
+    assert "Verify " not in text and "(--apply)" not in text and "proxy route active" not in text
+    assert repair._paths(client)[0].read_bytes() == FILES[client]
+
+
+@pytest.mark.parametrize("client", CALLS)
+@pytest.mark.parametrize("change", ["receipt", "backup"])
+@pytest.mark.parametrize("operation", ["update", "restore", "custom"])
+def test_evidence_rechecked_after_settings_flush(home, client, monkeypatch, operation, change):
+    assert CALLS[client](URL).ok
+    target, receipt = repair._paths(client)
+    before = target.read_bytes()
+    token = repair._inspect(client)["confirmation"]
+    to_edit = (
+        receipt
+        if change == "receipt"
+        else target.with_name(json.loads(receipt.read_bytes())["backup"])
+    )
+    fsync = os.fsync
+    count = 0
+
+    def edit(fd):
+        nonlocal count
+        fsync(fd)
+        count += 1
+        if count == 2:
+            to_edit.write_bytes(b"unrelated edit")
+
+    monkeypatch.setattr(repair.os, "fsync", edit)
+    if operation == "restore":
+        with pytest.raises(ValueError):
+            repair._inspect(client, token)
+    else:
+        address = "https://custom.invalid" if operation == "custom" else "http://localhost:55331"
+        assert not CALLS[client](address).ok
+    assert count >= 2 and target.read_bytes() == before
+    assert to_edit.read_bytes() == b"unrelated edit"

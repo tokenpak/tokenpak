@@ -19,4 +19,6 @@ If settings have changed since the last local installation, a new route may be r
 
 `tokenpak integrate aider --revert` and `tokenpak integrate continue --revert` also check the receipt. An unsuccessful installation can leave a backup, so a backup alone cannot authorize a revert. These tools decline settings or proposed replacements over 8 MiB. If recovery needs manual review, preserve your current settings and compare them with the original backup before editing.
 
+Keep the client and other settings editors closed throughout repair. The command checks the backup and receipt again immediately before replacing settings. The advisory lock coordinates TokenPak processes only. If another program changes these files, recheck all of them before continuing. Avoid copying an intermediate backup over your current settings. It can point to an earlier proxy.
+
 The inventory reports counts for known locations. A skipped store is an unknown. Exit status 1 means a partial or unverified operation. A success for a selected client says nothing about other clients. Verify every dependent client and its settings independently before any decision to stop a proxy.
