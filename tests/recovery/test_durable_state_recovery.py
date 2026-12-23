@@ -104,7 +104,7 @@ def _approve_together(barrier, results, db, reply, owner, name):
 @pytest.mark.parametrize(
     "reply, owner, name",
     [
-        ("yes", PendingStore, "consume"),
+        ("yes", ContextApprovals, "consume_held"),
         ("[TPK: allow=once]", ContextApprovals, "consume_held"),
     ],
 )
