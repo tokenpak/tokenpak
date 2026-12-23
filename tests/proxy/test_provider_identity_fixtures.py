@@ -489,35 +489,72 @@ def test_client_header_does_not_change_the_body_format(
     assert "[VAULT-CTX]" in json.loads(results[1]["sent"][0]["body"])["instructions"]
 
 
-def test_path_without_a_known_api_uses_the_configured_format(tmp_path: Path) -> None:
-    def ask(label: str, port: str, path: str, body: dict[str, Any], **headers: str) -> dict:
-        host = f"127.0.0.1:{port}"
-        return {
-            "label": label,
-            "path": f"http://{host}{path}",
-            "body": body,
-            "headers": {"Host": host, **headers},
-        }
-
-    note = {"role": "user", "content": "explain tracing"}
-    results = _run(
+def test_model_name_and_query_do_not_change_the_body_format(tmp_path: Path) -> None:
+    grok = {**CHAT, "model": "grok-4"}
+    path = "/gateway/chat/completions?routing_key=blue"
+    (result,) = _run(
         tmp_path,
-        _config("alpha", "beta"),
+        _config("alpha"),
         [
-            ask("messages", "{B}", "/gateway/messages", MESSAGES, **VERSION),
-            ask("messages_plain", "{B}", "/gateway/messages", MESSAGES),
-            ask("chat", "{A}", "/gateway/chat/completions", CHAT, **VERSION),
-            ask("thread", "{A}", "/v1/threads/t1/messages", note),
+            {
+                "label": "chat",
+                "path": "http://127.0.0.1:{A}" + path,
+                "body": grok,
+                "headers": {"Host": "127.0.0.1:{A}", **VERSION},
+            }
         ],
     )
-    bodies = {r["label"]: json.loads(r["sent"][0]["body"]) for r in results}
-    for label in ("messages", "messages_plain"):
-        assert "[VAULT-CTX]" in json.dumps(bodies[label]["system"])
-        assert [m["role"] for m in bodies[label]["messages"]] == ["user"]
-    assert "system" not in bodies["chat"]
-    assert "[VAULT-CTX]" in bodies["chat"]["messages"][0]["content"]
-    # Not the API of the configured format, so its body stays as it is.
-    assert bodies["thread"] == note
+    (sent,) = result["sent"]
+    assert sent["path"] == path
+    assert result["adapters"] == ["openai-chat"]
+    body = json.loads(sent["body"])
+    assert "system" not in body
+    assert [m["role"] for m in body["messages"]] == ["system", "user"]
+
+
+def test_other_paths_of_a_custom_provider_keep_their_vault_format(tmp_path: Path) -> None:
+    """The results of v1.37.0: headers and body take part in the detection."""
+    config = _config("beta") + ENTRIES["alpha"].replace("format: openai", "format: google")
+    contents = {"contents": [{"role": "user", "parts": [{"text": "explain tracing"}]}]}
+    note = {"role": "user", "content": "explain tracing"}
+    google = {"x-goog-api-key": "gate-token-fixture"}
+    cases = [
+        ("{B}", "/gateway/messages", MESSAGES, VERSION, "system"),
+        ("{B}", "/gateway/messages?routing_key=blue", MESSAGES, VERSION, "system"),
+        ("{B}", "/gateway/messages", {**MESSAGES, "model": "grok-4"}, VERSION, "system"),
+        ("{A}", "/gateway/gemini-2.5-pro:generateContent", contents, google, "systemInstruction"),
+        (
+            "{A}",
+            "/gateway/models/m:streamGenerateContent/?alt=sse",
+            contents,
+            google,
+            "systemInstruction",
+        ),
+        ("{B}", "/gateway/messages", MESSAGES, {}, None),
+        ("{B}", "/v1/threads/t1/messages", note, {}, None),
+    ]
+    results = _run(
+        tmp_path,
+        config,
+        [
+            {
+                "label": path,
+                "path": f"http://127.0.0.1:{port}{path}",
+                "body": body,
+                "headers": {"Host": f"127.0.0.1:{port}", **headers},
+            }
+            for port, path, body, headers, _field in cases
+        ],
+    )
+    for result, (_port, path, body, _headers, field) in zip(results, cases):
+        assert result["status"] == 200, (path, result["response"])
+        sent = json.loads(result["sent"][0]["body"])
+        with_context = [name for name in sent if "[VAULT-CTX]" in json.dumps(sent[name])]
+        assert with_context == ([field] if field else []), path
+        for name in ("messages", "contents"):
+            assert [m["role"] for m in sent.get(name, [])] == [
+                m["role"] for m in body.get(name, [])
+            ]
 
 
 def test_names_that_differ_only_in_case_stay_apart_in_receipt_and_ledger(tmp_path: Path) -> None:

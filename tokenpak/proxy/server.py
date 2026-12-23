@@ -3801,20 +3801,22 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             source_platform=_source_platform,
                             session_id=_rsiJ(self.headers, model),
                         )
-                        # A key or version header of one provider does not show the
-                        # format of a configured one: a gateway can take any header.
-                        _adapter = _detect_adapter(
-                            target_url, {} if _custom_name else dict(self.headers), body
+                        # The detection reads the headers before the path. The key or
+                        # version header of another API must not decide the format of
+                        # these two calls to a configured provider.
+                        _openai_api = next(
+                            (
+                                api
+                                for api in ("/chat/completions", "/responses")
+                                if _custom_name and parsed.path.rstrip("/").endswith(api)
+                            ),
+                            None,
                         )
-                        if _custom_name and _adapter.source_format == "passthrough":
-                            from tokenpak.proxy.custom_providers import _configured_adapter
-
-                            _adapter = (
-                                _configured_adapter(
-                                    ps._custom_provider_credentials.get(_custom_name), target_url
-                                )
-                                or _adapter
-                            )
+                        _adapter = (
+                            _detect_adapter(f"/v1{_openai_api}", {})
+                            if _openai_api
+                            else _detect_adapter(target_url, dict(self.headers), body)
+                        )
                         _prj, _vstage = stage_vault_injection(_prj, _policy, adapter=_adapter)
                         body = _prj.body
                         if body != _body_before_vault:
