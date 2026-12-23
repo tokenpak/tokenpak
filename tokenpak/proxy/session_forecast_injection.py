@@ -30,7 +30,6 @@ import os
 import re
 import uuid
 from collections.abc import Iterator
-from itertools import count
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -176,13 +175,41 @@ def maybe_decorate_response(
 # ---------------------------------------------------------------------------
 
 
-# The envelope as it is written inside a JSON string, whichever escapes the
-# client uses. Group 1 keeps escaped backslashes that stand before it.
-_NEWLINE = r"\\(?:n|u000[aA])"
-_WRITTEN_MARKER = re.compile(
-    rf"(?<!\\)((?:\\\\)*){_NEWLINE}{_NEWLINE}\[TP-ECON v=1\]{_NEWLINE}"
-    rf'(?:(?!{_NEWLINE})(?:[^"\\]|\\.))*{_NEWLINE}\[(?:\\?/|\\u002[fF])TP-ECON\]'
-)
+def _written(text: str) -> str:
+    """A pattern for ``text`` inside a JSON string: each character plain or as an escape."""
+    plain = {"\n": r"\\n", "/": r"\\?/"}
+    return "".join(
+        rf"(?:{plain.get(char, re.escape(char))}|\\u00"
+        + "".join(f"[{digit}{digit.upper()}]" for digit in f"{ord(char):02x}")
+        + ")"
+        for char in text
+    )
+
+
+_BLANK_LINE = re.compile(_written("\n\n") + r"\Z")
+_OPENING = re.compile(re.escape(MARKER_OPEN_PREFIX) + _written(f"{MARKER_VERSION}]\n"))
+_LINE_END = re.compile(rf'(?<!\\)(?:\\\\)*({_written(chr(10))}|")')
+_CLOSING = re.compile(_written(f"\n{MARKER_CLOSE}"))
+
+
+def _written_markers(text: str) -> Iterator[tuple[int, int]]:
+    """The (start, end) of each complete envelope in raw JSON text."""
+    at = 0
+    while (at := text.find(MARKER_OPEN_PREFIX, at)) >= 0:
+        before = _BLANK_LINE.search(text, max(0, at - 12), at)
+        opening = _OPENING.match(text, at)
+        at += len(MARKER_OPEN_PREFIX)
+        if not before or not opening:
+            continue
+        start = run = before.start()
+        while text[run - 1] == "\\":
+            run -= 1
+        line_end = _LINE_END.search(text, opening.end())
+        closing = line_end and _CLOSING.match(text, line_end.start(1))
+        # After an odd number of backslashes the first "\n" is not a new line.
+        if closing and (start - run) % 2 == 0:
+            at = closing.end()
+            yield start, at
 
 
 def _assistant_texts(data: Any) -> Iterator[str]:
@@ -211,16 +238,21 @@ def scrub_request_body(body: bytes) -> bytes:
         return body
     try:
         text = body.decode("utf-8", "surrogatepass")
+        markers = list(_written_markers(text))
+        if not markers:
+            return body
+        starts, ends = zip(*markers)
+        first, *rest = (text[a:b] for a, b in zip((0, *ends), (*starts, None)))
         # Number each envelope, read the JSON, and see which numbers are in
         # an assistant text. Only those are cut.
-        tag, number = uuid.uuid4().hex, count()
-        numbered = _WRITTEN_MARKER.sub(lambda m: f"{m[1]}<{tag}:{next(number)}>", text)
-        data = json.loads(numbered.encode("utf-8", "surrogatepass"), object_pairs_hook=tuple)
+        tag = uuid.uuid4().hex
+        numbered = first + "".join(f"<{tag}:{i}>{part}" for i, part in enumerate(rest))
+        data = json.loads(numbered.removeprefix("\ufeff"), object_pairs_hook=tuple)
         ours = set(re.findall(rf"<{tag}:(\d+)>", "".join(_assistant_texts(data))))
         if not ours:
             return body
-        number = count()
-        cut = _WRITTEN_MARKER.sub(lambda m: m[1] if str(next(number)) in ours else m[0], text)
+        kept = ("" if str(i) in ours else text[a:b] for i, (a, b) in enumerate(markers))
+        cut = first + "".join(marker + part for marker, part in zip(kept, rest))
         return cut.encode("utf-8", "surrogatepass")
     except Exception:
         return body
