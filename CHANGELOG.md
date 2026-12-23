@@ -13,7 +13,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 - Prevent Codex AGENTS.md merge and uninstall from deleting trailing or user-edited content. An existing file is replaced in one step where the system allows it. ([#889](https://github.com/tokenpak/tokenpak/pull/889))
 - Requests of Claude Code and of a Claude subscription reach the provider byte for byte and keep their 1-hour prompt cache. Exception: a compressed request that Spend Guard held goes out uncompressed after your approval. ([#900](https://github.com/tokenpak/tokenpak/pull/900))
 - `TOKENPAK_UPSTREAM_*` addresses that you set now work for normal HTTP requests, except those for Google with an API key, see Known issues. ([#900](https://github.com/tokenpak/tokenpak/pull/900), [#908](https://github.com/tokenpak/tokenpak/pull/908))
-- Spend Guard prices a Gemini request by the model in its address, which is the model that answers. Before, another model name in the body gave the price, also when a held request was approved. Reservations and the ledger still use the model in the body, see Known issues.
+- Spend Guard prices a Gemini request by the model in its address, which is the model that answers. Before, another model name in the body gave the price, also when a held request was approved. The ledger and the reservations, which count the expected cost of requests that still run (off by default), still use the model in the body, see Known issues.
 - A request that you approve after a hold goes out with its own headers, each one time, and with all `anthropic-beta` flags of the client. If 1.37.0 held a request with two `anthropic-beta` lines, only the first one is left. A header that is only in the request with your "yes" goes out too.
 - The secret scan no longer takes a decorator in a diff, such as `+@pytest.fixture`, for an e-mail address.
 
@@ -24,7 +24,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ### Compatibility
 
-- Before an upgrade or a way back, answer each open approval question of Spend Guard with "yes" or "no", or wait until the questions have expired (10 minutes by default). See Known issues.
+- Before an upgrade or a way back, answer each open approval question of Spend Guard with "yes" or "no", or wait until the questions have expired (10 minutes by default). If you used `[TIP: allow=session]`, `[TIP: allow=on]` or `[TIP: allow=15m]`, also send `[TIP: cancel]` in the same conversation, once for each model that you used it with, or do not use that conversation again. The release log has the complete step.
 - The proxy refuses a request with a key that clearly belongs to another provider, or with the same key header more than once (HTTP 400). It closes a WebSocket connection with code 1008 instead. It refuses an HTTP request with more than one `Content-Encoding` value (HTTP 415). ([#873](https://github.com/tokenpak/tokenpak/pull/873), [#908](https://github.com/tokenpak/tokenpak/pull/908))
 - In DLP mode `redact`, a request that must reach the provider unchanged, such as one of Claude Code, gets HTTP 403 if it contains a secret, an e-mail address or a phone number. With `TOKENPAK_MODE=transparent` this applies to every client. Before, the proxy changed the request and sent it. ([#900](https://github.com/tokenpak/tokenpak/pull/900))
 
@@ -39,15 +39,15 @@ This project follows [Semantic Versioning](https://semver.org/).
 - The proxy recognizes the provider of a key only if the key has a known form. If you remove a provider from the configuration, also remove its key from the clients that used it: a key without a known form can still go to OpenAI or Anthropic.
 - If you set a session cap (`session_block_cost_usd`) and the proxy cannot read or write its usage database `monitor.db`, requests go past the cap. The cap is off by default.
 - On macOS and Windows, `tokenpak codex` can refuse to start after a crash, with "process evidence; refusing unsafe replacement", although no Codex runs. The release log says how to check and rename the `codex.pid` file. A later version starts beside such a file.
-- If two Gemini requests, each with one model in the address and another in the body, wait for an approval while you change the version, a "yes" to one can send the other one. Answer all open questions before an upgrade and before a way back.
-- Long conversations need more time in the proxy if the text contains a JSON escape, such as a line break: for 1,000 messages about 40 to 60 ms more for each request on our test PC, in the DLP modes `warn` (the default) and `block`.
+- If two Gemini requests, each with one model in the address and another in the body, wait for an approval while you change the version, a "yes" to one can send the other one. An approval for a session or for 15 minutes that you gave for a cheap model can then let a request to an expensive model through without a question. Settle all approvals before an upgrade and before a way back, see Compatibility.
+- Long conversations need more time in the proxy if the text contains a JSON escape, such as a line break: on our test PC up to about 60 ms more for a request with 1,000 messages of 400 characters, and up to about 115 ms more with 4,000 characters, in the DLP modes `warn` (the default) and `block`.
 - Spend Guard cannot read the model of a request with invalid JSON. It then checks only the fixed token limits (by default 500,000 and 1,000,000) and the dollar limits that you set, not the context window of the model.
 - If a Gemini request names one model in its address and another in its body, the ledger and the reservations (`reservations_enabled`, off by default) use the model in the body and its price. So a request to an expensive model can pass a limit. Name the same model in both places, or only in the address.
 - A "yes" after a hold of Spend Guard has expired usually still sends the request. It is held again only if it grew by more than 10% of the context window of the model, or if TokenPak does not know that window. If you do not want the request, answer "no".
 - An approved request goes to the address that the approval was sent to. Send your "yes" to the address of the held request.
 - A wrong on/off value, such as `TOKENPAK_SPEND_GUARD_ENABLED=treu`, switches Spend Guard off without a message. Use `1` or `0`.
 - With vault notes on (`TOKENPAK_VAULT_INJECTION=1`, off by default), a custom provider with the OpenAI format gets the note in the Anthropic format if the client sends `x-api-key` or `anthropic-version`. Send the key as `Authorization: Bearer`, without these two headers.
-- Two custom providers on the same host name share one circuit breaker: if one fails, the proxy can also refuse requests to the other one.
+- Two custom providers on the same host name share one circuit breaker, the switch that stops requests to a failing provider for a while: if one fails, the proxy can also refuse requests to the other one.
 - If you start the WebSocket server in your own code (`start_ws_server`; `tokenpak start` does not start it), a `Content-Type` in the handshake can go to Anthropic twice, and with a Claude subscription also an `Anthropic-Version` that is not in small letters. 1.37.0 sent each one time.
 
 ### Security
