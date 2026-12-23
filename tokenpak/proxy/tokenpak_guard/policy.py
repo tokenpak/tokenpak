@@ -1129,11 +1129,9 @@ def decide(
     #    the hard stop; then an allowance asks at the hard stop.
     if pct_block_tokens is not None and pct_hard_stop_tokens is not None and allowance:
         pct_block_tokens = min(pct_block_tokens, pct_hard_stop_tokens)
-    if (
-        pct_block_tokens is not None
-        and input_tokens >= pct_block_tokens
-        and not (context_scope or context_soft_approved or request_soft_approved)
-    ):
+    over = pct_block_tokens is not None and input_tokens >= pct_block_tokens
+    approved = over
+    if over and not (context_scope or context_soft_approved or request_soft_approved):
         return PreflightDecision(
             decision="block",
             reason="projected_exceeds_context_window_percent",
@@ -1147,11 +1145,9 @@ def decide(
         )
 
     # 5a'. The hard dollar stop, reached only with the allowance.
-    if (
-        cfg.hard_block_cost_usd > 0
-        and cost >= cfg.hard_block_cost_usd
-        and not request_soft_approved
-    ):
+    over = cfg.hard_block_cost_usd > 0 and cost >= cfg.hard_block_cost_usd
+    approved = approved or over
+    if over and not request_soft_approved:
         return PreflightDecision(
             decision="block",
             reason="projected_cost_exceeded",
@@ -1161,7 +1157,9 @@ def decide(
         )
 
     # 5b. Legacy dollar block band (opt-in).
-    if cfg.block_cost_usd > 0 and cost >= cfg.block_cost_usd and not request_soft_approved:
+    over = cfg.block_cost_usd > 0 and cost >= cfg.block_cost_usd
+    approved = approved or over
+    if over and not request_soft_approved:
         return PreflightDecision(
             decision="block",
             reason="projected_cost_exceeded",
@@ -1173,7 +1171,9 @@ def decide(
     # 5c. Legacy token-band block — advisory fallback. Engaged only when
     #     the context-window-% basis didn't have a known max-context to
     #     denominate against (otherwise pct_block_tokens above handles it).
-    if pct_block_tokens is None and tokens >= effective_block_tokens and not request_soft_approved:
+    over = pct_block_tokens is None and tokens >= effective_block_tokens
+    approved = approved or over
+    if over and not request_soft_approved:
         return PreflightDecision(
             decision="block",
             reason="projected_tokens_exceeded",
@@ -1192,6 +1192,7 @@ def decide(
             requires_approval=False,
             threshold_hit="tip_directive",
             risk=estimate,
+            approved=approved,
         )
 
     # 6. Warn band — advisory only.
@@ -1204,6 +1205,7 @@ def decide(
             requires_approval=False,
             threshold_hit="warn_band",
             risk=estimate,
+            approved=approved,
         )
 
     # 7. Allow
@@ -1213,4 +1215,5 @@ def decide(
         requires_approval=False,
         threshold_hit=None,
         risk=estimate,
+        approved=approved,
     )

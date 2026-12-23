@@ -589,8 +589,14 @@ class ReservationStore:
         projection: Projection,
         caps: RollingCapsConfig,
         ttl_seconds: int = 600,
+        preview: bool = False,
     ) -> tuple[ReservationRef | None, ReservationBreach | None]:
-        """Resolve, check and reserve under the same cross-process write lock."""
+        """Resolve, check and reserve under the same cross-process write lock.
+
+        A ``preview`` does the same and rolls the transaction back, so it reserves
+        nothing. The first use of a store still creates its tables and binds it
+        to the ledger, as an admission does.
+        """
         _identity(session_id, "session_id", empty=True)
         agent_id = _identity(agent_id, "agent_id", empty=True).lower()
         _identity(owner_instance_id, "owner_instance_id")
@@ -686,6 +692,9 @@ class ReservationStore:
                     ),
                 )
                 _generation_changed(conn, self.ledger_key)
+                if preview:
+                    conn.rollback()
+                    return None, None
                 conn.commit()
             except BaseException:
                 conn.rollback()

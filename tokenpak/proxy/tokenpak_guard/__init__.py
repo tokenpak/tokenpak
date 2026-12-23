@@ -275,6 +275,8 @@ def resolve_cross_model_hold(
     ctx: Any,
     final_model: str,
     final_body: bytes,
+    *,
+    later: Any = None,
 ):
     """Fail-closed Phase 2b entry point: cross-model hold lookup before final DLP.
 
@@ -290,7 +292,7 @@ def resolve_cross_model_hold(
     def _call():
         from .orchestrator import resolve_cross_model_hold as _resolve_cross
 
-        return _resolve_cross(ctx, final_model, final_body)
+        return _resolve_cross(ctx, final_model, final_body, later=later)
 
     result = _run_fail_closed(_call)
     if isinstance(result, GuardOutcome):
