@@ -235,6 +235,7 @@ Changelog = "https://github.com/tokenpak/tokenpak/blob/main/CHANGELOG.md"
 [project.scripts]
 tokenpak = "tokenpak.cli:main"
 tokenpak-main = "tokenpak.cli.main:main"
+tokenpak-repair = "tokenpak._offline_repair:main"
 
 [tool.setuptools.packages.find]
 where = [
