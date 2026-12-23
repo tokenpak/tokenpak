@@ -14,10 +14,14 @@ homes and client-supplied fields confer no authority. The trusted host opts in
 by calling `_Connection.bind_task` directly. No JSON-RPC method can do this.
 The connection requires a live session marker under its original launch
 directory at binding and on each use. The shared marker and the session ID
-cached for ordinary journal tools are insufficient. An observed mismatch or
-missing marker invalidates that binding. Normal end of input ends task access
-before queued tools finish. An interrupted read or broken input also ends
-task access and discards queued calls without waiting for a running tool.
+cached for ordinary journal tools are insufficient. A mismatched marker,
+missing marker or failed session lookup invalidates that binding. The service
+audits a denial without exposing the lookup error. The host can bind again
+after verifying the session.
+
+Normal end of input ends task access before queued tools finish. An
+interrupted read or broken input also ends task access and discards queued
+calls without waiting for a running tool.
 
 The host owns the clock and supplies short-lived assignments. Expiration is
 exclusive and expressed in Unix seconds. If the clock goes backwards, the
@@ -69,8 +73,9 @@ The trusted audit sink receives time, scope, policy version, binding version
 where applicable, actor, action, known resource ID and outcome. Authorized
 deliveries also name the recipient and destination. It receives no message
 bodies, unknown resource names or callback results. Policy installation,
-rejected replacements and removals are recorded. Each removed actor gets an
-audit attempt even if the first record fails. If a replacement fails during
+rejected replacements and removals are recorded. The service attempts to
+audit every removal even if a callback fails. It propagates the first
+interruption after those attempts. If a replacement fails during
 auditing, all grants stay suspended until the host installs a newer policy
 version. Removals stay in effect.
 
