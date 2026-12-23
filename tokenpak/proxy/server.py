@@ -4202,6 +4202,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # A replaced evaluate may still find a hold on the final model.
             # Look it up once, without spending an approval. A reply can
             # release or cancel that hold even if its own history is costly.
+            _replay_advice: dict[str, str] = {}
             _sg_wrapped_hold = False
             _sg_evaluate_body = body
             if _sg_custom_evaluate is not None:
@@ -4275,7 +4276,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         if _sg_refusal is None:
                             if _sg_bodies.held is not None and _sg_bodies.expected is not None:
                                 _pause = held_route._replay_pause(
-                                    _sg_bodies.held, _sg_bodies.expected, _sg_bodies.tip
+                                    _sg_bodies.held,
+                                    _sg_bodies.expected,
+                                    _sg_bodies.tip,
+                                    _replay_advice,
                                 )
                                 if _pause is not None:
                                     _limit = self._mandatory_refusal(
@@ -4298,7 +4302,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     else:
                         if _sg_ctx.scope_replay is not None:
                             _pause = held_route._replay_pause(
-                                _sg_ctx.scope_replay, body, _sg_ctx.tip_directive
+                                _sg_ctx.scope_replay, body, _sg_ctx.tip_directive, _replay_advice
                             )
                             if _pause is not None:
                                 _limit = self._mandatory_refusal(_sg_ctx, body, _sg_guard_model)
@@ -4382,7 +4386,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 )
                                 if _sg_held is not None:
                                     _is_guard_replay = True
-                                    _reroute_response_headers = {}
                                     _reroute_handoff = None
                                     _client_markers = _replay_client_markers(_sg_held, body)
                                     _applied_transforms.clear()
@@ -4430,6 +4433,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 return
                             if _ci_record is not None:
                                 _ci_record()
+                        if _is_guard_replay:
+                            _reroute_response_headers = _replay_advice
                         if _sg_outcome.kind == "replay" or getattr(
                             _sg_outcome, "approved_once", False
                         ):

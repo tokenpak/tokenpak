@@ -849,9 +849,12 @@ def test_a_replay_that_is_found_late_writes_no_handoff(
     assert _error(r.post(held))["type"] == SOFT
     assert (r.holds, r.handoffs) == (["pending"], [])
     held["messages"].append({"role": "user", "content": "yes"})
-    assert r.post(held).status_code == 200
+    result = r.post(held)
+    assert result.status_code == 200
     assert (len(r.sent), r.holds, r.handoffs) == (1, ["consumed"], [])
     assert json.loads(r.sent[0])["messages"][-1]["content"] != "yes"
+    assert result.headers["X-TokenPak-Reroute"] == "reroute"
+    assert "X-TokenPak-Reroute-Handoff-Path" not in result.headers
 
 
 @pytest.mark.parametrize("last", ["Go on.", "[TPK: reroute=skip] Go on."])
@@ -1409,3 +1412,37 @@ def test_reservation_that_a_failed_cleanup_left_ends_at_its_time_limit(
         conn.execute("UPDATE budget_reservations SET expires_at = ?", (time.time() - 1,))
         conn.commit()
     assert r.post(_request()).status_code == 200
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("reservations", ["0", "1"])
+@pytest.mark.parametrize("mode", ["advise", "off", "unavailable"])
+def test_replay_advice_uses_held_request(rig, monkeypatch, wrapped, reservations, mode):
+    """A short reply must not supply the forecast for the longer approved request."""
+    from tokenpak.proxy import reroute
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off" if mode == "off" else "advise")
+    if mode == "unavailable":
+
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("forecast unavailable")
+
+        monkeypatch.setattr(reroute, "evaluate_reroute", unavailable)
+    approval = _request(messages=[{"role": "user", "content": "yes"}])
+    result = r.post(approval)
+    assert result.status_code == 200
+    assert (r.holds, r.sent, r.handoffs) == (["consumed"], [stored], [])
+    if mode == "advise":
+        assert result.headers["X-TokenPak-Reroute"] == "reroute"
+        assert result.headers["X-TokenPak-Reroute-Mode"] == "advise"
+        assert "X-TokenPak-Reroute-Handoff-Path" not in result.headers
+    else:
+        assert not any(name.lower().startswith("x-tokenpak-reroute") for name in result.headers)
