@@ -82,6 +82,7 @@ import logging
 import os
 import signal
 import socket
+import socketserver
 import sys
 import threading
 import time
@@ -1191,7 +1192,10 @@ class _ThreadedHTTPServer(HTTPServer):
     def server_bind(self) -> None:
         if os.name == "nt":
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
+        # ``HTTPServer`` looks up the name of the address between bind and listen.
+        # Where this computer's name does not resolve, that takes 35 seconds on macOS.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = str(self.server_address[0]), self.server_address[1]
 
     def _peek_request_head(self, request: socket.socket) -> bytes:
         """Peek the request head without consuming bytes, under explicit bounds.

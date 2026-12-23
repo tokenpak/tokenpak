@@ -28,13 +28,13 @@ import socket
 import sys
 import threading
 import time
-from http.server import HTTPServer
 from pathlib import Path
 from typing import Tuple
 from unittest.mock import patch
 
 import pytest
 
+from tests._loopback_server import LoopbackHTTPServer
 from tokenpak.proxy.bootstrap import SESSION
 
 # ---------------------------------------------------------------------------
@@ -107,7 +107,7 @@ def live_proxy():
     # `_proxy_ready` or `_active_request_count`. `_shutdown_event` is
     # safe — only `.set()`/`.clear()` are called on it, not reassignment.
     global _proxy_ready
-    server = HTTPServer(("127.0.0.1", 0), ForwardProxyHandler)
+    server = LoopbackHTTPServer(("127.0.0.1", 0), ForwardProxyHandler)
     port = server.server_address[1]
     proxy = ProxyServer(host="127.0.0.1", port=port)
     server.proxy_server = proxy
@@ -239,7 +239,7 @@ class TestShutdown:
         """After server.shutdown(), nothing should be listening on the port."""
         # Python scope fix (see live_proxy fixture).
         global _proxy_ready
-        server = HTTPServer(("127.0.0.1", proxy_port), ForwardProxyHandler)
+        server = LoopbackHTTPServer(("127.0.0.1", proxy_port), ForwardProxyHandler)
         _proxy_ready = True
         _shutdown_event.clear()
         t = threading.Thread(

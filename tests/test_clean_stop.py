@@ -13,11 +13,12 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
 
+from tests._loopback_server import ThreadingLoopbackHTTPServer
 from tests.proxy._proxy_subprocess import ProxyProc
 from tokenpak import _cli_core as cli
 from tokenpak.cli.commands import menu, uninstall
@@ -66,8 +67,8 @@ class _SlowAnswer(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def provider() -> Iterator[ThreadingHTTPServer]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowAnswer)
+def provider() -> Iterator[ThreadingLoopbackHTTPServer]:
+    server = ThreadingLoopbackHTTPServer(("127.0.0.1", 0), _SlowAnswer)
     server.began, server.go_on = threading.Event(), threading.Event()  # type: ignore[attr-defined]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server
@@ -77,7 +78,7 @@ def provider() -> Iterator[ThreadingHTTPServer]:
 
 
 @pytest.fixture
-def proxy(provider: ThreadingHTTPServer, monkeypatch) -> Iterator[ProxyProc]:
+def proxy(provider: ThreadingLoopbackHTTPServer, monkeypatch) -> Iterator[ProxyProc]:
     """A proxy with a PID file, as after `tokenpak start`."""
     running = ProxyProc(f"http://127.0.0.1:{provider.server_address[1]}")
     try:
@@ -444,6 +445,31 @@ def test_no_second_listener_on_a_port_and_a_quick_restart(monkeypatch):
     _ThreadedHTTPServer(address, _ProxyHandler).server_close()
 
 
+@pytest.mark.parametrize("which", ["proxy", "monitor"])
+@pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0"])
+def test_a_server_listens_without_a_name_lookup(monkeypatch, which, host):
+    """The lookup took 35 seconds on macOS, and `tokenpak start` waits for 15."""
+    from tokenpak.proxy.server import _ProxyHandler, _ThreadedHTTPServer
+    from tokenpak.telemetry.monitoring.server import MonitorHandler, ThreadedHTTPServer
+
+    def refuse(*_):
+        pytest.fail("looked up a name")
+
+    for lookup in ("getfqdn", "gethostbyaddr", "gethostbyname", "getnameinfo"):
+        monkeypatch.setattr(socket, lookup, refuse)
+    server_class, handler = {
+        "proxy": (_ThreadedHTTPServer, _ProxyHandler),
+        "monitor": (ThreadedHTTPServer, MonitorHandler),
+    }[which]
+    server = server_class((host, 0), handler)
+    try:
+        port = server.server_address[1]
+        assert (server.server_name, server.server_port) == (host, port)
+        socket.create_connection(("127.0.0.1", port), timeout=5).close()
+    finally:
+        server.server_close()
+
+
 def test_no_second_listener_on_the_address_of_all_networks():
     """On Windows, this needs an option of its own, or local requests could reach either proxy."""
     from tokenpak.proxy.server import _ProxyHandler, _ThreadedHTTPServer
@@ -451,10 +477,26 @@ def test_no_second_listener_on_the_address_of_all_networks():
     first = _ThreadedHTTPServer(("127.0.0.1", 0), _ProxyHandler)
     address = ("0.0.0.0", first.server_address[1])
     second = _ThreadedHTTPServer(address, _ProxyHandler, bind_and_activate=False)
-    with pytest.raises(OSError):
+    try:
+        if not process.is_macos():
+            with pytest.raises(OSError):
+                second.server_bind()
+            return
+        # macOS allows it, and gives a local request to the more exact address.
         second.server_bind()
-    first.server_close()
-    second.server_close()
+        second.server_activate()
+        first.socket.settimeout(5)
+        second.socket.settimeout(0.2)
+        for _ in range(3):
+            with socket.create_connection(first.server_address, timeout=5) as request:
+                accepted, source = first.socket.accept()
+                accepted.close()
+                assert source == request.getsockname()
+        with pytest.raises(socket.timeout):
+            second.socket.accept()
+    finally:
+        first.server_close()
+        second.server_close()
 
 
 def test_a_background_program_has_no_part_in_the_terminal(monkeypatch):
