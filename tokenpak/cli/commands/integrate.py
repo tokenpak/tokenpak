@@ -479,6 +479,7 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
             _atomic_write_settings,
             _backup_settings,
             _load_settings_for_update,
+            _route_stamp,
             _settings_path,
             _valid_mode_stamp,
             auto_detect_mode,
@@ -504,6 +505,7 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
         env = settings.setdefault("env", {})
         prev_base = env.get("ANTHROPIC_BASE_URL")
         prev_profile = env.get("TOKENPAK_PROFILE")
+        previous_marker = env.get(_INSTALLED_BASE_URL_KEY)
 
         mode = auto_detect_mode()
         profile = MODE_PROFILE_MAP.get(mode, "balanced")
@@ -521,7 +523,14 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
             return ApplyResult(
                 ok=False, summary="Missing or invalid settings backup. No changes made."
             )
-        _advance_route_record(settings, bak)
+        # An identical route-only reapply has no new change to undo.
+        if (
+            _route_stamp(settings) is None
+            or prev_profile != profile
+            or prev_base != proxy_url
+            or previous_marker != proxy_url
+        ):
+            _advance_route_record(settings, bak, integrating=True)
         try:
             _atomic_write_settings(settings, settings_p)
         except BaseException:
@@ -1291,15 +1300,18 @@ def _surgical_revert_claude_code(target: Path, bak: Optional[Path]) -> Optional[
     """Use this apply's snapshot, even if a later or older backup is present."""
     from tokenpak.cli.commands.install import (
         _INSTALLED_BASE_URL_KEY,
+        _INSTALLED_MODE_KEY,
+        MODE_PROFILE_MAP,
         _mode_record,
+        _route_stamp,
         _undo_integrated_mode,
     )
     from tokenpak.cli.commands.uninstall import _owns_base_url
 
     current = _load_json_dict(target)
     record = _mode_record(current)
-    if record:
-        stamp = record[2]
+    stamp = record[2] if record else _route_stamp(current)
+    if stamp is not None:
         if stamp == "0":
             # First apply created the file. Preserve any later user keys.
             bak = None
@@ -1320,12 +1332,15 @@ def _surgical_revert_claude_code(target: Path, bak: Optional[Path]) -> Optional[
         return None
 
     orig_env = original.get("env") if isinstance(original.get("env"), dict) else {}
+    route_keys = {"ANTHROPIC_BASE_URL", _INSTALLED_BASE_URL_KEY, "TOKENPAK_PROFILE"}
+    if _route_stamp(original) is not None:
+        route_keys.add(_INSTALLED_MODE_KEY)
     # Retain legacy recovery for a routing-only reinstall. Never restore
     # permissions or unrelated user settings into a deliberately cleared file.
     if (
         not current
         and set(original) == {"env"}
-        and set(orig_env) == {"ANTHROPIC_BASE_URL", _INSTALLED_BASE_URL_KEY, "TOKENPAK_PROFILE"}
+        and set(orig_env) == route_keys
         and _owns_base_url(orig_env)
     ):
         return None
@@ -1335,7 +1350,7 @@ def _surgical_revert_claude_code(target: Path, bak: Optional[Path]) -> Optional[
         changes.append(mode_note)
     cur_env = current.get("env")
     if not isinstance(cur_env, dict) or _INSTALLED_BASE_URL_KEY not in cur_env:
-        if mode_note:
+        if stamp is not None:
             _atomic_write_text(target, json.dumps(current, indent=2) + "\n")
         return ApplyResult(
             ok=True,
@@ -1346,6 +1361,8 @@ def _surgical_revert_claude_code(target: Path, bak: Optional[Path]) -> Optional[
     owned = _owns_base_url(cur_env)
     for key in ("ANTHROPIC_BASE_URL", _INSTALLED_BASE_URL_KEY, "TOKENPAK_PROFILE"):
         if key == "ANTHROPIC_BASE_URL" and not owned:
+            continue
+        if key == "TOKENPAK_PROFILE" and cur_env.get(key) not in MODE_PROFILE_MAP.values():
             continue
         if key in orig_env:
             if cur_env.get(key) != orig_env[key]:
@@ -1361,7 +1378,7 @@ def _surgical_revert_claude_code(target: Path, bak: Optional[Path]) -> Optional[
     return ApplyResult(
         ok=True,
         summary=f"Reverted TokenPak settings in {target} from {source} (other edits preserved).",
-        changes=changes or [f"verified TokenPak keys in {target} match {bak.name}"],
+        changes=changes or [f"verified TokenPak keys in {target} match {source}"],
         backup_path=str(bak) if bak else None,
     )
 
@@ -1394,6 +1411,8 @@ def _revert_integration(integration: Integration) -> ApplyResult:
     from tokenpak.cli.commands.install import _atomic_replacement
 
     target = _target_from_backup(bak)
+    if integration.key == "claude-code" and not target.exists():
+        return ApplyResult(ok=True, summary="Kept the user's removed Claude Code settings file.")
     try:
         if target.is_file():
             if integration.key == "cursor":
@@ -1652,18 +1671,8 @@ def _apply_tier_and_render(client_key: str, tier: str, backup_path: Optional[str
         return _perms.apply_tier(client_key, selected, backup=True)
 
     if tier == "fleet":
-        # Fleet never persists into client config. It is a compatibility alias
-        # for full-bypass on both launchers. The persistent tier is
-        # left exactly as-is when one is already applied; on a fresh config
-        # the default tier is applied so the client has a defined baseline.
-        applied = _perms.applied_tier(client_key)
-        if applied is None:
-            result = apply(_perms.DEFAULT_TIER)
-            print(_render_tier_result(client_key, f"persistent: {_perms.DEFAULT_TIER}", result))
-            if not result.ok:
-                return 1
-        else:
-            print(f"\n  Persistent tier unchanged ({applied}) — fleet never persists.")
+        # This explicit launcher choice does not select a persistent client tier.
+        print("\n  Persistent tier unchanged — fleet never persists.")
         _perms.set_fleet_mode(True, f"tokenpak integrate {client_key} --apply --tier fleet")
         print("  ✅ Legacy fleet mode: enabled (full-bypass for both launchers).")
         print(

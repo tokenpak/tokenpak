@@ -494,9 +494,10 @@ def _apply_claude_tier(
         prev = perms.get("defaultMode")
         new = CLAUDE_TIER_TO_MODE[tier]
         changes: list[str] = []
-        if integration_stamp is None and _mode_record(settings):
+        record = _mode_record(settings)
+        if integration_stamp is None and record:
             # A later explicit 'permissions set' owns the value, even on a same-tier set.
-            del settings["env"][_INSTALLED_MODE_KEY]
+            settings["env"][_INSTALLED_MODE_KEY] = f"route:{record[2]}"
             changes.append("cleared the integration's permission record")
         if prev != new:
             if integration_stamp is not None:
