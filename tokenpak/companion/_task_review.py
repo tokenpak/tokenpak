@@ -1,0 +1,323 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Private review rehearsal. No public verdict writer, execution callback or release token."""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import sqlite3
+from collections.abc import Callable
+from dataclasses import astuple, dataclass, field
+from hashlib import sha256
+
+from ._task_access import Actor, Task, _positive
+from ._task_events import TaskMailbox, _event_id, _key, _transaction
+
+__all__: list[str] = []
+_MAX_AGE_SECONDS = 5
+
+
+def _require(condition: bool) -> None:
+    if not condition:
+        raise PermissionError("Private review unavailable")
+
+
+def _digest(value: tuple) -> str:
+    return sha256(json.dumps(value, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def _scope(task: Task) -> str:
+    # A PR, replacement task or source revision can change within this work item.
+    return _digest(astuple(task)[:-1])
+
+
+@dataclass(frozen=True)
+class Candidate:
+    task: Task
+    version: int
+    pull_request: int | None
+    head: str
+    artifact_sha256: str | None
+    recipe_sha256: str | None
+    result_sha256: str | None
+
+    def __post_init__(self) -> None:
+        _require(type(self.task) is Task)
+        _positive(self.version)
+        if self.pull_request is not None:
+            _positive(self.pull_request)
+        _require(
+            type(self.head) is str
+            and bool(re.fullmatch("[a-f0-9]{40}(?:[a-f0-9]{24})?", self.head))
+        )
+        for digest in (self.artifact_sha256, self.recipe_sha256, self.result_sha256):
+            if digest is not None:
+                _event_id(digest)
+
+
+@dataclass(frozen=True)
+class Approval:
+    """One effective GitHub approval from the host's current authoritative view."""
+
+    account: int
+    organization: str
+    repository: str
+    pull_request: int
+    head: str
+
+
+@dataclass(frozen=True)
+class Reproduction:
+    """Trusted synthetic observation of a run. The pilot never executes a recipe."""
+
+    candidate: Candidate
+    account: int
+    finding: str | None
+    passed: bool
+    completed_at: int
+    expires_at: int
+    artifact: bytes = field(repr=False)
+    recipe: bytes = field(repr=False)
+    result: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
+class Authority:
+    """A fresh host observation. Account numbers are authenticated identities."""
+
+    challenge: str
+    observed_at: int
+    current: Candidate
+    reviewer: Actor
+    account: int
+    authors: frozenset[int]
+    eligible: frozenset[int]
+    required: int
+    approvals: tuple[Approval, ...]
+    github_clear: bool
+    required_checks_passed: bool
+    human_release_approved: bool
+    reproduction: Reproduction | None
+
+    def independent(self, account: int) -> bool:
+        return type(account) is int and account in self.eligible and account not in self.authors
+
+    def verify(self, finding: str | None) -> int:
+        proof = self.reproduction
+        _require(
+            type(proof) is Reproduction
+            and type(proof.candidate) is Candidate
+            and proof.candidate == self.current
+            and proof.passed is True
+            and proof.finding == finding
+            and self.independent(proof.account)
+            and (finding is None or proof.account == self.account)
+            and type(proof.completed_at) is int
+            and type(proof.expires_at) is int
+            and 0 < proof.completed_at <= self.observed_at < proof.expires_at
+        )
+        for content, digest in (
+            (proof.artifact, self.current.artifact_sha256),
+            (proof.recipe, self.current.recipe_sha256),
+            (proof.result, self.current.result_sha256),
+        ):
+            _require(
+                type(content) is bytes and bool(content) and sha256(content).hexdigest() == digest
+            )
+        return proof.expires_at
+
+    def check_public(self) -> int:
+        target = self.current
+        _positive(self.required)
+        _require(
+            target.pull_request is not None
+            and self.github_clear is True
+            and self.required_checks_passed is True
+            and self.human_release_approved is True
+            and type(self.approvals) is tuple
+        )
+        accounts = set()
+        for approval in self.approvals:
+            _require(type(approval) is Approval)
+            _positive(approval.pull_request)
+            if (
+                self.independent(approval.account)
+                and approval.organization == target.task.organization
+                and approval.repository == target.task.repository
+                and approval.pull_request == target.pull_request
+                and approval.head == target.head
+            ):
+                accounts.add(approval.account)
+        _require(len(accounts) >= self.required)
+        return self.verify(None)
+
+
+@dataclass(frozen=True)
+class Rehearsal:
+    checks_satisfied: bool
+    action_authorized: bool = field(default=False, init=False)
+    external_merge_enforced: bool = field(default=False, init=False)
+
+    def __bool__(self) -> bool:
+        raise TypeError("A rehearsal cannot authorize an action")
+
+
+def _checkpoint(db: sqlite3.Connection, scope: str) -> str:
+    row = db.execute("SELECT identity FROM task_review_books WHERE scope=?", (scope,)).fetchone()
+    _require(row is not None)
+    holds = db.execute(
+        """SELECT event_id,head,holder,verified_candidate,verifier,verified_until
+           FROM task_review_holds WHERE scope=? ORDER BY event_id""",
+        (scope,),
+    )
+    return _digest((scope, row[0], tuple(tuple(r) for r in holds)))
+
+
+class ReviewBook:
+    """One host-owned checkpoint per work item. Retain it separately across restarts."""
+
+    def __init__(self, checkpoint: str, observe: Callable[[str], Authority]) -> None:
+        _event_id(checkpoint)
+        self._checkpoint = checkpoint
+        self._observe = observe
+
+    @property
+    def checkpoint(self) -> str:
+        return self._checkpoint
+
+    @classmethod
+    def create(cls, mailbox: TaskMailbox, observe: Callable[[str], Authority]) -> ReviewBook:
+        """Explicit first enrollment only. Reopening never creates a fresh review."""
+        scope = _scope(mailbox._task)
+
+        def create(check: Callable[[], float]) -> ReviewBook:
+            with _transaction(mailbox._path) as db:
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS task_review_books (
+                       scope TEXT PRIMARY KEY, identity TEXT NOT NULL)"""
+                )
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS task_review_holds (
+                       scope TEXT NOT NULL, event_id TEXT NOT NULL, head TEXT NOT NULL,
+                       holder INTEGER NOT NULL, verified_candidate TEXT, verifier INTEGER,
+                       verified_until INTEGER,
+                       PRIMARY KEY(scope,event_id))"""
+                )
+                db.execute(
+                    "INSERT INTO task_review_books VALUES(?,?)", (scope, secrets.token_hex(32))
+                )
+                result = cls(_checkpoint(db, scope), observe)
+                check()
+            return result
+
+        return mailbox.session._review(create)
+
+    def hold(self, mailbox: TaskMailbox, target: Candidate, event_id: str) -> None:
+        """Promote one's own accepted finding by an explicit authorized operation."""
+        _event_id(event_id)
+        self._inspect(mailbox, target, "hold", event_id)
+
+    def verify(self, mailbox: TaskMailbox, target: Candidate, event_id: str) -> None:
+        """Record independent reproduction for this finding and this exact candidate."""
+        _event_id(event_id)
+        self._inspect(mailbox, target, "verify", event_id)
+
+    def rehearse(self, mailbox: TaskMailbox, target: Candidate) -> Rehearsal:
+        """Evaluate a private local rehearsal. No result can be consumed as a grant."""
+        try:
+            self._inspect(mailbox, target, "rehearse", None)
+        except Exception:
+            return Rehearsal(False)
+        return Rehearsal(True)
+
+    def _inspect(
+        self,
+        mailbox: TaskMailbox,
+        target: Candidate,
+        operation: str,
+        event_id: str | None,
+    ) -> None:
+        _require(
+            type(target) is Candidate
+            and (target.task, target.version) == (mailbox._task, mailbox._version)
+            and mailbox._path.is_file()
+        )
+        scope = _scope(target.task)
+        candidate = _digest(astuple(target))
+
+        def observe() -> Authority:
+            challenge = secrets.token_hex(32)
+            state = self._observe(challenge)
+            _require(
+                type(state) is Authority
+                and state.challenge == challenge
+                and type(state.observed_at) is int
+                and type(state.current) is Candidate
+                and state.current == target
+                and state.reviewer == mailbox._actor
+                and type(state.authors) is frozenset
+                and bool(state.authors)
+                and type(state.eligible) is frozenset
+                and all(
+                    type(i) is int and i > 0
+                    for group in (state.authors, state.eligible)
+                    for i in group
+                )
+                and state.independent(state.account)
+            )
+            return state
+
+        # The preflight can race a new hold. Always re-read the private record
+        # and public authority inside the serialized decision below.
+        mailbox.session._review(lambda _: None)
+        initial = observe()
+
+        def inspect(check: Callable[[], float]) -> None:
+            with _transaction(mailbox._path) as db:
+                _require(_checkpoint(db, scope) == self._checkpoint)
+                state = observe()
+                _require(initial.account == state.account)
+                valid_until = None
+                if operation == "hold":
+                    row = db.execute(
+                        """SELECT 1 FROM task_events
+                           WHERE scope=? AND event_id=? AND sender=? AND kind='finding'
+                           AND revision=? AND version=? AND linked_at IS NOT NULL""",
+                        (
+                            mailbox._scope,
+                            event_id,
+                            _key(mailbox._actor),
+                            target.head,
+                            str(target.version),
+                        ),
+                    ).fetchone()
+                    _require(row is not None)
+                    db.execute(
+                        """INSERT INTO task_review_holds(scope,event_id,head,holder)
+                           VALUES(?,?,?,?) ON CONFLICT(scope,event_id) DO NOTHING""",
+                        (scope, event_id, target.head, state.account),
+                    )
+                elif operation == "verify":
+                    valid_until = state.verify(event_id)
+                    updated = db.execute(
+                        """UPDATE task_review_holds SET verified_candidate=?,verifier=?,verified_until=?
+                           WHERE scope=? AND event_id=?""",
+                        (candidate, state.account, valid_until, scope, event_id),
+                    )
+                    _require(updated.rowcount == 1)
+                else:
+                    valid_until = state.check_public()
+                    for verified, verifier, expiry in db.execute(
+                        "SELECT verified_candidate,verifier,verified_until FROM task_review_holds WHERE scope=?",
+                        (scope,),
+                    ):
+                        _require(verified == candidate and state.independent(verifier))
+                        valid_until = min(valid_until, expiry)
+                checkpoint = _checkpoint(db, scope)
+                now = check()
+                _require(now - _MAX_AGE_SECONDS <= initial.observed_at <= state.observed_at <= now)
+                _require(valid_until is None or now < valid_until)
+            self._checkpoint = checkpoint
+
+        mailbox.session._review(inspect)

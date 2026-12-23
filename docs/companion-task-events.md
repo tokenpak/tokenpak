@@ -155,6 +155,56 @@ restarts from the first authorized page. Confirming a position never clears
 unread items. A message, receipt or reply cannot resolve a finding, authorize
 a send to a provider or change a release decision.
 
+## Private review rehearsal
+
+The separate host-only `ReviewBook` rehearses checks against synthetic
+observations. It exposes no CLI, MCP, hook, merge, release or deployment
+operation. GitHub owns public verdicts. The pilot sends nothing to GitHub,
+including the existence or timing of a private hold. External merges and
+merge queues remain outside local enforcement.
+
+The trusted host enrolls a work item once in its private mailbox database.
+The organization, workspace, project, repository and work item identify
+this record across PR creation, replacement task IDs and rebases. Retain
+the book's latest checkpoint independently after enrollment and each
+accepted transition. On restart supply that checkpoint to `ReviewBook`.
+Missing records, failed transactions and mismatched checkpoints block a
+successful rehearsal. Never enroll again as recovery. The pilot cannot
+detect rollback of both the trusted checkpoint and the database together.
+
+Each operation requires current read and review rights from the existing
+task service. The host supplies the verified actor's numeric account, the
+author accounts and the set of eligible independent reviewers. Only the
+original reviewer can explicitly place a hold on an accepted, linked
+finding at the current revision. A build can still be pending. A retry of
+the same event is idempotent. A new finding has its own ID. Acknowledging,
+reading or replying to a finding never changes the review record.
+
+An authorized independent reviewer must reproduce a fix for the exact
+finding and candidate. The host attests the successful run and supplies
+the observed artifact, test recipe and result bytes. The pilot matches
+their SHA-256 digests to the candidate, without running the recipe or
+storing its contents in the review record. A changed candidate, withdrawn
+reviewer or expired verification requires fresh verification.
+
+The host supplies a fresh in-memory observation for each challenge. The
+second observation and private record check share the review transaction.
+The local rehearsal allows at most five seconds of observation age and
+checks session and grant expiry again before commit. The host owns the
+current effective GitHub approvals, required count, open-review status,
+required checks, human release approval and evidence lifetime. Distinct
+authenticated, eligible non-author accounts must approve the exact
+organization, repository, PR and full source commit. A passing observation
+also requires fresh reproduction of the release artifact and every hold
+verified for this candidate, regardless of unread state.
+
+A rehearsal can report only whether those checks passed at that instant.
+`action_authorized` and `external_merge_enforced` are always false.
+The host must discard the result after inspection. No check can prevent
+a later change to an external authority or stand in for live qualification.
+
+## Local storage
+
 The database stores message text locally in plain text. Treat it as private
 and treat received text as untrusted. The host must protect the file and its
 SQLite side files. Direct file access or a shared OS account defeats this
