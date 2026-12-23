@@ -22,6 +22,7 @@ Acceptance criteria coverage:
 from __future__ import annotations
 
 import http.client
+import importlib.util
 import json
 import os
 import socket
@@ -35,7 +36,7 @@ from unittest.mock import patch
 import pytest
 
 from tests._loopback_server import LoopbackHTTPServer
-from tokenpak.proxy.bootstrap import SESSION
+from tokenpak.proxy import bootstrap
 
 # ---------------------------------------------------------------------------
 # Modular imports (migrated from proxy monolith)
@@ -305,11 +306,20 @@ class TestKillRecovery:
             pytest.fail("Pre-flight should not exit on stale PID file")
 
     def test_session_resets_on_module_load(self):
-        """SESSION['start_time'] should be a recent timestamp (module init)."""
-        start = SESSION["start_time"]
+        """A fresh bootstrap starts a new session, however long collection took."""
+        # Reloading in place would replace the session used by other tests.
+        spec = bootstrap.__spec__
+        assert spec is not None and spec.loader is not None
+        fresh = importlib.util.module_from_spec(spec)
+        before = time.time()
+        spec.loader.exec_module(fresh)
+        after = time.time()
+
+        assert fresh.SESSION is not bootstrap.SESSION
+        assert fresh.SESSION["requests"] == 0
+        start = fresh.SESSION["start_time"]
         assert isinstance(start, float)
-        # Should be within the last hour (this test runs soon after import)
-        assert time.time() - start < 3600, "SESSION start_time looks stale"
+        assert before <= start <= after
 
     def test_active_count_zero_at_start(self):
         """_active_request_count must be 0 on fresh module state."""
