@@ -27,6 +27,7 @@ Modes (mirrors TokenPakGuard):
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import itertools
 import json
@@ -35,13 +36,26 @@ import re
 import sqlite3
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Literal, Mapping, Optional, Union
 
 from tokenpak import _json_output, _paths
 from tokenpak.core._ledger_time import request_epoch
+from tokenpak.proxy._handoff_check import (
+    OMITTED_REASON,
+    HandoffOmitted,
+    check_json,
+    handoff_name,
+    is_from_live_request,
+    is_live,
+    omission_record,
+    remove_stale_files,
+    remove_unchanged,
+    saved_bytes,
+    write_private_text,
+)
 from tokenpak.proxy._monitor_usage import answered as _answered
 from tokenpak.proxy._monitor_usage import count as _count
 from tokenpak.proxy._monitor_usage import history_select as _history_select
@@ -54,6 +68,8 @@ DriftLabel = Literal["on_topic", "partial_shift", "topic_pivot"]
 
 ERR_REROUTE_RECOMMENDED = "tokenpak_reroute_recommended"
 HTTP_REROUTE = 402
+#: The reason for an omission that could not take the older handoff of the session away.
+NOT_REPLACED_REASON = "older_handoff_could_not_be_replaced"
 
 _STOPWORDS: frozenset[str] = frozenset(
     {
@@ -229,9 +245,10 @@ class RerouteConfig:
     handoff_dir: str = ""
 
     def resolved_handoff_dir(self) -> Path:
+        """The folder of the checked files. Versions up to 1.37.0 wrote into the one above."""
         if self.handoff_dir:
-            return Path(self.handoff_dir)
-        return _paths.write_under("paks", "handoffs")
+            return Path(self.handoff_dir) / "checked"
+        return _paths.write_under("paks", "handoffs") / "checked"
 
 
 def _parse_bool(val: Any, default: bool) -> bool:
@@ -821,6 +838,10 @@ def _usd(tokens: float, rate_per_mtok: float) -> float:
 # ---------------------------------------------------------------------------
 
 
+def _check_request(body: Mapping[str, Any], text: Optional[str], findings: Any = None) -> None:
+    check_json(text or json.dumps(body, ensure_ascii=False, default=str), found=findings)
+
+
 def build_reroute_handoff_pak(
     body: Mapping[str, Any],
     *,
@@ -830,8 +851,31 @@ def build_reroute_handoff_pak(
     tokens_shed: int,
     savings_usd: float,
     max_summary_chars: int = 2400,
+    request_text: Optional[str] = None,
+    request_findings: Any = None,
 ) -> tuple[dict[str, Any], str]:
-    """Build a local-only TIP-1.x ``handoff`` Pak and concise seed prompt for cold-starting."""
+    """Build a local-only TIP-1.x ``handoff`` Pak and concise seed prompt for cold-starting.
+
+    Raises ``HandoffOmitted`` if the request or the finished handoff holds a credential.
+    *request_text* is the JSON as it came in: it also has directives and repeated fields.
+    """
+    _check_request(body, request_text, request_findings)
+    pak, seed = _handoff_parts(
+        body, session_id, model, topic_drift, tokens_shed, savings_usd, max_summary_chars
+    )
+    check_json(_handoff_text(pak, seed))
+    return pak, seed
+
+
+def _handoff_parts(
+    body: Mapping[str, Any],
+    session_id: str,
+    model: str,
+    topic_drift: TopicDriftResult,
+    tokens_shed: int,
+    savings_usd: float,
+    max_summary_chars: int = 2400,
+) -> tuple[dict[str, Any], str]:
     from tokenpak.tip.pak import (
         Pak,
         PakAuthority,
@@ -934,13 +978,8 @@ def build_reroute_handoff_pak(
     return pak_dict, seed_prompt
 
 
-def _is_from_live_request(path: Path, session_id: str) -> bool:
-    """Whether *path* holds what a real request of this session handed off."""
-    try:
-        metadata = json.loads(path.read_text(encoding="utf-8"))["pak"]["reroute_metadata"]
-        return bool(metadata["live_request"] and metadata["source_session_id"] == session_id)
-    except (OSError, ValueError, LookupError, TypeError, RecursionError):
-        return False
+def _handoff_text(pak_dict: dict[str, Any], seed_prompt: str) -> str:
+    return json.dumps({"pak": pak_dict, "seed_prompt": seed_prompt}, indent=2)
 
 
 def persist_handoff_pak(
@@ -951,24 +990,48 @@ def persist_handoff_pak(
     *,
     keep_live: bool = False,
 ) -> Optional[str]:
-    """Write a TIP Handoff Pak to ``<tokenpak_home>/paks/handoffs/`` best-effort.
+    """Write a TIP Handoff Pak to ``<tokenpak_home>/paks/handoffs/checked/`` best-effort.
+
+    On POSIX only the owner can read the file. On Windows the folder decides. If the
+    check refuses the Pak, the call raises, and the file gets the record of an omission.
 
     With *keep_live*, a file that a real request of this session wrote stays.
     """
     if not cfg.write_handoff_pak:
         return None
     try:
-        out_dir = cfg.resolved_handoff_dir()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        safe_sid = re.sub(r"[^a-zA-Z0-9_.-]+", "_", session_id or "default")[:48]
-        out_path = out_dir / f"reroute_{safe_sid}.pak.json"
-        if keep_live and session_id and _is_from_live_request(out_path, session_id):
-            return None
-        payload = {"pak": pak_dict, "seed_prompt": seed_prompt}
-        out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        return str(out_path)
+        text = _handoff_text(pak_dict, seed_prompt)
+        check_json(text)
     except Exception:
+        if not _write_omission(cfg, session_id, is_live(pak_dict), keep_live):
+            raise HandoffOmitted(NOT_REPLACED_REASON) from None
+        raise
+    with contextlib.suppress(Exception):
+        return _write_text(text, cfg, session_id, keep_live)
+    return None
+
+
+def _write_text(text: str, cfg: RerouteConfig, session_id: str, keep_live: bool) -> Optional[str]:
+    """Write the text that the check has read, or a record. ``None`` if the old file stays."""
+    out_path = cfg.resolved_handoff_dir() / handoff_name(session_id)
+    out_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if keep_live and session_id and is_from_live_request(out_path):
         return None
+    remove_stale_files(out_path.parent)
+    write_private_text(out_path, text)
+    return str(out_path)
+
+
+def _write_omission(cfg: RerouteConfig, session_id: str, live: bool, keep_live: bool) -> bool:
+    """Take the older handoff of the session away. ``False`` if a file is still there."""
+    path = cfg.resolved_handoff_dir() / handoff_name(session_id)
+    before = saved_bytes(path)
+    try:
+        record = _handoff_text(omission_record(live_request=live), "")
+        _write_text(record, cfg, session_id, keep_live)
+    except Exception:
+        return remove_unchanged(path, before)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -992,12 +1055,16 @@ def evaluate_reroute(
     now_epoch: Optional[float] = None,
     include_handoff: bool = True,
     live_request: bool = False,
+    request_text: Optional[str] = None,
 ) -> RerouteDecision:
     """Compute continue-vs-cold-start economics, topic drift, and reroute recommendation.
 
     Works both on live ``/v1/messages`` proxy requests (with optional ``monitor.db``
     session history) and offline simulations (via ``*_override`` parameters).
     *live_request* is for a request that goes to the provider, not a question about one.
+
+    Without *include_handoff*, the decision has had no credential check. Use
+    ``checked_decision`` before its names go into an answer.
     """
     cfg = config or load_reroute_config()
     model = str(body.get("model") or "")
@@ -1195,33 +1262,7 @@ def evaluate_reroute(
         else:
             reasons.append("continuing_warm_cache_remains_cheaper")
 
-    # Build TIP Handoff Pak when recommending reroute (or when explicitly requested via include_handoff)
-    pak_dict: Optional[dict[str, Any]] = None
-    seed_prompt: Optional[str] = None
-    handoff_path: Optional[str] = None
-    if include_handoff and action in ("reroute", "warn_reroute"):
-        pak_dict, seed_prompt = build_reroute_handoff_pak(
-            body,
-            session_id=session_id,
-            model=model,
-            topic_drift=drift,
-            tokens_shed=tokens_shed,
-            savings_usd=savings_usd,
-        )
-        if live_request:
-            pak_dict["reroute_metadata"]["live_request"] = True
-        if action == "reroute":
-            # A question without the earlier messages knows less than the last real
-            # request of the session, so it does not replace what that request wrote.
-            handoff_path = persist_handoff_pak(
-                pak_dict,
-                seed_prompt,
-                cfg,
-                session_id,
-                keep_live=not (live_request or has_earlier_messages),
-            )
-
-    return RerouteDecision(
+    decision = RerouteDecision(
         action=action,
         model=model,
         session_id=session_id,
@@ -1248,25 +1289,98 @@ def evaluate_reroute(
         topic_drift=drift,
         reasons=tuple(reasons),
         turn_curve=tuple(curve),
-        handoff_pak_path=handoff_path,
-        seed_prompt=seed_prompt,
-        tip_handoff_pak=pak_dict,
         bypassed=bypassed,
+    )
+    if not include_handoff:
+        return decision
+    # A handoff goes with a recommendation. A live request with only a warning has none.
+    # A question without the earlier messages knows less than the last real request of
+    # the session, so it does not replace what that request wrote.
+    return checked_decision(
+        decision,
+        body,
+        build=action == "reroute" or (action == "warn_reroute" and not live_request),
+        live_request=live_request,
+        request_text=request_text,
+        save_to=cfg if action == "reroute" and cfg.write_handoff_pak else None,
+        keep_live=not (live_request or has_earlier_messages),
+    )
+
+
+def checked_decision(
+    decision: RerouteDecision,
+    body: Mapping[str, Any],
+    *,
+    build: bool = True,
+    live_request: bool = False,
+    request_text: Optional[str] = None,
+    request_findings: Any = None,
+    save_to: Optional[RerouteConfig] = None,
+    keep_live: bool = False,
+) -> RerouteDecision:
+    """*decision*, with a Handoff Pak of *body* if *build* is set, and its file (*save_to*).
+
+    After a finding or any failure it has no handoff and no text of the request, but
+    ``OMITTED_REASON``. The recommendation stays the same.
+    """
+    omitted = replace(
+        decision,
+        model="",
+        session_id="",
+        topic_drift=replace(decision.topic_drift, new_files=(), history_files=()),
+        reasons=(*decision.reasons, OMITTED_REASON),
+        handoff_pak_path=None,
+        seed_prompt=None,
+        tip_handoff_pak=None,
+    )
+    try:
+        _check_request(body, request_text, request_findings)
+        if not build:
+            check_json(json.dumps([decision.model, decision.session_id]))
+            return decision
+        pak_dict, seed_prompt = _handoff_parts(
+            body,
+            decision.session_id,
+            decision.model,
+            decision.topic_drift,
+            decision.tokens_shed,
+            decision.savings_usd,
+        )
+        if live_request:
+            pak_dict["reroute_metadata"]["live_request"] = True
+        text = _handoff_text(pak_dict, seed_prompt)
+        check_json(text)
+    except Exception:
+        if save_to and not _write_omission(save_to, decision.session_id, live_request, keep_live):
+            return replace(omitted, reasons=(*omitted.reasons, NOT_REPLACED_REASON))
+        return omitted
+    path = None
+    if save_to:
+        with contextlib.suppress(Exception):
+            path = _write_text(text, save_to, decision.session_id, keep_live)
+    return replace(
+        decision, handoff_pak_path=path, seed_prompt=seed_prompt, tip_handoff_pak=pak_dict
     )
 
 
 def build_reroute_block_response(decision: RerouteDecision) -> bytes:
     """Build structured HTTP 402 JSON response for ``reroute.mode == 'enforce'``."""
+    if decision.seed_prompt:
+        fresh = "a fresh session with the generated TIP Handoff Pak"
+        start = "Start a new session with the seed_prompt below"
+    else:
+        fresh = "a fresh session"
+        start = "Start a new session (no seed_prompt: a credential check left it out)"
     payload = {
         "error": {
             "type": ERR_REROUTE_RECOMMENDED,
             "message": (
                 f"TIP Session Reroute paused this request before provider send: "
-                f"starting a fresh session with the generated TIP Handoff Pak saves "
+                f"starting {fresh} saves "
                 f"~${decision.savings_usd:.4f} ({decision.savings_pct:.1f}%) over the next "
                 f"{decision.horizon_turns} turns (break-even: turn {decision.break_even_turns}, "
                 f"cache={decision.cache_state}, drift={decision.topic_drift.label}). "
-                f"Start a new session with the seed_prompt below, or prepend "
+                f"{start}, or prepend "
                 f"'[TIP: reroute=skip]' / '[TIP: allow=once]' to continue this session anyway."
             ),
             "action": decision.action,

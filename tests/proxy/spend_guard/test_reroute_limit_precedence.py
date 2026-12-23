@@ -143,7 +143,7 @@ class _Rig:
 
     @property
     def handoffs(self) -> list[Path]:
-        return list((self.dir / "handoffs").glob("*"))
+        return list((self.dir / "handoffs" / "checked").glob("*"))
 
     def close(self) -> None:
         self.proxy.stop()

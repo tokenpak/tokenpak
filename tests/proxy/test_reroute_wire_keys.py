@@ -11,6 +11,7 @@ import pytest
 
 from tokenpak.companion.mcp import tools
 from tokenpak.proxy import monitor
+from tokenpak.proxy._handoff_check import handoff_name
 
 ROUTE = "/v1/messages/reroute"
 #: Large enough that a new session is cheaper, which writes a handoff file.
@@ -41,7 +42,7 @@ def handoffs(tmp_path: Path) -> list[str]:
 def test_the_default_writes_a_handoff(ask, tmp_path):
     status, answer = ask()
     assert (status, answer["action"]) == (200, "reroute")
-    assert answer["tip_handoff_pak"] and handoffs(tmp_path) == ["reroute_default.pak.json"]
+    assert answer["tip_handoff_pak"] and handoffs(tmp_path) == [handoff_name("")]
 
 
 @pytest.mark.parametrize(
@@ -129,7 +130,7 @@ def test_the_session_of_the_header_or_of_the_body_counts(ask, tmp_path, headers,
     assert (status, answer["session_id"]) == (200, session)
     assert answer["cache_state"] == ("warm" if session else "cold")
     ask({**more, "cache_state": "expired"}, headers)
-    assert handoffs(tmp_path) == [f"reroute_{session or 'default'}.pak.json"]
+    assert handoffs(tmp_path) == [handoff_name(session)]
 
 
 @pytest.mark.parametrize(
@@ -148,7 +149,7 @@ def test_a_session_names_only_a_file_in_the_folder(ask, tmp_path, session):
     status, answer = ask({"session_id": session})
     assert status == 200
     path = Path(answer["handoff_pak_path"])
-    assert path.parent == tmp_path / "home" / "paks" / "handoffs" and path.is_file()
+    assert path.parent == tmp_path / "home" / "paks" / "handoffs" / "checked" and path.is_file()
     assert [path.name] == handoffs(tmp_path)
 
 
@@ -201,7 +202,7 @@ def test_a_question_without_the_messages_keeps_the_handoff_of_the_session(live, 
     """The tool adds the session by itself, and knows none of its messages."""
     path = live(LONG)
     before = path.read_text(encoding="utf-8")
-    assert path.name == "reroute_mine.pak.json" and "infra/ingress.yaml" in before
+    assert path.name == handoff_name("mine") and "infra/ingress.yaml" in before
     for more in ({}, {"prompt": "Something else"}):
         told = ask_tool(session_id="mine", cache_warmth="cold", **more)
         assert told["action"] == "reroute" and told["handoff_pak_path"] is None
@@ -218,24 +219,23 @@ def test_a_live_request_always_replaces_the_handoff_of_its_session(live):
     assert "docs/b.md" in path.read_text(encoding="utf-8")
 
 
-def test_a_question_replaces_a_file_that_no_live_request_of_the_session_wrote(
-    recording_proxy, live
-):
-    """The names of two sessions can give the same file name."""
+def test_a_question_replaces_only_what_no_live_request_of_its_session_wrote(recording_proxy, live):
+    """In the names of earlier versions, these two sessions had the same file."""
     path = live(LONG, "a b")
-    assert path.name == "reroute_a_b.pak.json"
+    before = path.read_text(encoding="utf-8")
     for text in ("one", "two"):
         messages = [{"role": "user", "content": f"Task {text}"}]
         asked = {**LARGE, "session_id": "a_b", "messages": messages}
         answer = json.loads(recording_proxy.send("POST", ROUTE, asked).body)
-        assert answer["handoff_pak_path"] == str(path)
-        assert f"Task {text}" in path.read_text(encoding="utf-8")
+        own = Path(answer["handoff_pak_path"])
+        assert own != path and f"Task {text}" in own.read_text(encoding="utf-8")
+    assert path.read_text(encoding="utf-8") == before
 
 
 def test_a_question_without_a_session_gets_its_file(recording_proxy, live):
-    """``reroute_default`` is the file of everybody, so nobody keeps it."""
+    """All requests without a session have one file, so nobody keeps it."""
     path = live(LONG, "")
-    assert path.name == "reroute_default.pak.json"
+    assert path.name == handoff_name("")
     answer = json.loads(recording_proxy.send("POST", ROUTE, LARGE).body)
     assert answer["handoff_pak_path"] == str(path)
     assert "Unrelated Kubernetes task" in path.read_text(encoding="utf-8")
@@ -291,4 +291,4 @@ def test_the_mcp_tool_gets_what_it_asks_for(recording_proxy, tmp_path, monkeypat
     answer = json.loads(text)
     assert (answer["session_id"], answer["cache_state"]) == ("mine", "expired"), text
     assert answer["action"] == "reroute" and bool(answer["tip_handoff_pak"]) == emit
-    assert handoffs(tmp_path) == (["reroute_mine.pak.json"] if emit else [])
+    assert handoffs(tmp_path) == ([handoff_name("mine")] if emit else [])
