@@ -160,6 +160,9 @@ class GuardOutcome:
     # What a local refusal after this admission tells the user, when the admission
     # used up a one-request approval or a hold.
     approval_used: str = ""
+    # True on a forward outcome that used up an approval for one request. The
+    # proxy handles each ``replay`` outcome, which used up a hold, the same way.
+    approved_once: bool = False
 
     @classmethod
     def passthrough(cls, body: bytes) -> "GuardOutcome":

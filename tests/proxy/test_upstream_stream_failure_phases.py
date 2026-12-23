@@ -38,6 +38,8 @@ class _MockPool:
         self.attempts += 1
         status, chunks = next(self.responses)
         if status is None:
+            raise httpx.ConnectError("mock-upstream-error-detail")
+        if status == 0:
             raise httpx.ReadError("mock-upstream-error-detail")
         response = httpx.Response(
             status,
@@ -62,6 +64,7 @@ class _MockPool:
             ["before_response_headers", "before_response_headers"],
             502,
         ),
+        ([(0, ())], ["before_response_headers"], 502),
         (
             [(None, ()), (200, (b"",))],
             ["before_response_headers", "before_first_body_chunk"],
@@ -74,7 +77,13 @@ class _MockPool:
             200,
         ),
     ],
-    ids=["before-headers", "after-empty-chunk", "after-body-chunk", "retry-drain"],
+    ids=[
+        "before-headers",
+        "unknown-outcome",
+        "after-empty-chunk",
+        "after-body-chunk",
+        "retry-drain",
+    ],
 )
 def test_upstream_stream_failure_phases(monkeypatch, tmp_path, responses, phases, status):
     registry = CircuitBreakerRegistry()
@@ -98,7 +107,7 @@ def test_upstream_stream_failure_phases(monkeypatch, tmp_path, responses, phases
         )
         response = conn.getresponse()
         assert response.status == status
-        assert response.read().startswith(_BODY_CHUNK) == (len(responses) == 1)
+        assert response.read().startswith(_BODY_CHUNK) == (responses[0][0] == 200)
         assert pool.attempts == len(responses)
 
         conn.request("GET", "/trace/last")

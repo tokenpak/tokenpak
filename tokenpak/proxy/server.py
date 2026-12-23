@@ -134,6 +134,7 @@ from . import _compliance_route
 from ._cache_attribution import cache_markers, cache_origin, price_request, whole_prompt
 from ._dashboard_access import is_from_web_page as _is_from_web_page
 from ._dashboard_access import refusal as _dashboard_refusal
+from ._failed_send import Send, connection_ended, origin
 from .capsule_integration import RequestHook
 from .circuit_breaker import (
     get_circuit_breaker_registry,
@@ -221,8 +222,12 @@ from .streaming import (
     stream_has_error,
 )
 from .upstream_retry import (
+    _CHARGE_NOTE,
     UpstreamRetryPolicy,
     UpstreamTruncatedJSONError,
+    _failure_message,
+    _refusal_before,
+    _with_charge_note,
     build_terminal_recovery_payload,
     client_headers,
     extract_tip_plan_id,
@@ -3037,12 +3042,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             body=body,
             headers=dict(self.headers),
             target_url=target_url,
+            method=method,
         )
         _tip_plan_id = extract_tip_plan_id(dict(self.headers), body, _req_id)
         # The plan id can come from the client, so the exit safety net below
         # only fails a plan this request began and did not complete.
         _tip_plan_begun = False
         _tip_plan_completed = False
+        _tip_plan_failure = "handler_exit_unrecorded"
 
         # Durable-ledger ingress check: if a previous proxy process died
         # mid-request for this exact tip_plan_id, the startup recovery pass
@@ -3061,10 +3068,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     tip_plan_id=_tip_plan_id,
                     error_type="proxy_restart_detected",
                     message=(
-                        "TokenPak proxy restarted while this request was in "
-                        "flight. The original outcome is unknown and it was "
-                        "not retried automatically; please resend the "
-                        "request."
+                        f"TokenPak proxy restarted while this request was in flight. {_CHARGE_NOTE}"
                     ),
                     stream_started=bool(_recovered.get("stream_started")),
                 )
@@ -3393,6 +3397,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _resolve_session_id as _rr_resolve_session,
                 )
                 from tokenpak.proxy.reroute import (
+                    _approved_once as _rr_approved_once,
+                )
+                from tokenpak.proxy.reroute import (
                     evaluate_reroute as _rr_evaluate,
                 )
                 from tokenpak.proxy.reroute import (
@@ -3415,9 +3422,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _rr_pre_json = shared_json.read(_reroute_pre_sg_body, "replace")
                                 if isinstance(_rr_pre_json, dict):
                                     _rr_pre_bypass = _rr_has_skip(_rr_pre_json)
+                                    if _rr_cfg.mode == "enforce" and _rr_approved_once(
+                                        _rr_pre_json
+                                    ):
+                                        _retry_policy.approved_once = True
                             except Exception:
                                 pass
                         _rr_body_has_skip = _rr_has_skip(_rr_payload)
+                        if _rr_cfg.mode == "enforce" and _rr_approved_once(_rr_payload):
+                            _retry_policy.approved_once = True
                         if _rr_body_has_skip:
                             # TokenPakGuard was disabled or did not strip the leading
                             # [TIP: reroute=skip] directive; strip it before upstream send.
@@ -4309,11 +4322,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 sent_input_tokens = _estimate_tokens_from_body(body)
                                 input_tokens = sent_input_tokens + _removed_tokens
                                 is_streaming = _url_is_streaming or _body_requests_stream(body)
+                                _approved_once = _retry_policy.approved_once
                                 _retry_policy = UpstreamRetryPolicy.from_env(
                                     body=body,
                                     headers=dict(self.headers),
                                     target_url=target_url,
+                                    method=method,
                                 )
+                                _retry_policy.approved_once = _approved_once
+                        if _sg_outcome.kind == "replay" or getattr(
+                            _sg_outcome, "approved_once", False
+                        ):
+                            _retry_policy.approved_once = True
                         _sg_anchor_body = body
                         _sg_admit_model = _sg_guard_model
                         model = _logged_model
@@ -4686,11 +4706,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # that run at the same time never share a connection.
         _session_key = _upstream_session_key(self.headers)
         # A provider can end an idle connection at the moment a request is sent
-        # on it. A retry hides that, so a request that is sent only once gets a
-        # new connection. Spend reservations count as that: with two sends the
-        # usage of the first one is unknown, so the guard snapshot has no
-        # complete evidence. A retry after a failed send also gets a new
-        # connection, because the other idle connections can be dead too.
+        # on it. The pool drops a connection whose end has arrived or that was
+        # idle for too long. What remains is a short race, and nothing proves
+        # that the provider did not read the request. The client then gets a
+        # 502, and no second send. A request with one send, such as one that the
+        # user approved, gets a new connection, and so does one with a spend
+        # reservation. A retry gets a new connection too, because the other idle
+        # connections can be dead.
         _new_connection = _retry_policy.sends_once or self._guard_accounting.store is not None
 
         # ── Outbound concurrency gate ────────────────────────────────────
@@ -4767,6 +4789,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         _slot_at = time.perf_counter()
         _last_upstream_attempt = 0
+        _send = Send()
         try:
             if (
                 _reroute_handoff is not None
@@ -4827,10 +4850,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if is_streaming:
                 # ── Streaming (SSE) path ──────────────────────────────────
                 # Use pool.stream() so the connection is kept alive after SSE ends.
-                # Retry transient upstream failures BEFORE any bytes are written
-                # to the client — once the SSE stream has started flowing to the
-                # CLI it's no longer safe to retry (would cause `Unterminated
-                # string` JSON parse errors in the client's SSE reader).
+                # Retry a send that the provider did not get or that it refused
+                # BEFORE any bytes are written to the client — once the SSE
+                # stream has started flowing to the CLI it's no longer safe to
+                # retry (would cause `Unterminated string` JSON parse errors in
+                # the client's SSE reader).
                 sse_buffer = b""
                 # Error responses and empty streams have no SSE telemetry copy.
                 # Keep their ordinary request accounting reachable as well.
@@ -4841,6 +4865,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _stream_retry = False
                     _stream_request_started = False
                     _stream_response: httpx.Response | None = None
+                    _send = Send()
                     try:
                         _acct_headers = fwd_headers
                         if _restored_raw_encoding:
@@ -4865,6 +4890,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             headers=fwd_headers,
                             session_key=_session_key,
                             new_connection=_new_connection,
+                            send=_send,
                         ) as resp:
                             _stream_response = resp
                             _final_upstream_status = resp.status_code
@@ -4875,12 +4901,21 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 stream_started=_stream_wrote_to_client,
                             )
                             if _retry_decision.should_retry:
-                                # Drain body to release the pooled connection, then retry
+                                # Drain body to release the pooled connection, then retry.
+                                # The provider refused, also when this body breaks off.
+                                _stream_retry = True
                                 for _ in resp.iter_bytes(chunk_size=4096):
                                     pass
-                                _stream_retry = True
                             elif resp.status_code >= 400:
-                                _raw_err = b"".join(resp.iter_bytes(chunk_size=4096))
+                                _err_headers = resp.headers
+                                try:
+                                    _raw_err = b"".join(resp.iter_bytes(chunk_size=4096))
+                                except httpx.HTTPError as _body_exc:
+                                    _refusal = _refusal_before(resp)
+                                    if _refusal is None:
+                                        raise
+                                    _send.handled_error = _body_exc
+                                    _raw_err, _err_headers = _refusal.content, _refusal.headers
                                 _preserve_rate_limit = _retry_policy.preserve_rate_limit_response(
                                     resp.status_code
                                 )
@@ -4891,6 +4926,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                         resp.status_code, _raw_err, provider_from_url(target_url)
                                     )
                                 )
+                                if _new_err_body and _retry_policy.status_outcome_unknown(
+                                    resp.status_code
+                                ):
+                                    _new_err_body = _with_charge_note(_new_err_body)
                                 _event_transform_applied = _new_err_body is not None
                                 _stream_wrote_to_client = True
                                 _client_headers_sent = True
@@ -4909,7 +4948,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     _record_upstream_limit(_cb_provider, body, self.headers)
                                 self.send_response(resp.status_code)
                                 self._send_provider_headers(
-                                    resp.headers, new_body=_new_err_body is not None
+                                    _err_headers, new_body=_new_err_body is not None
                                 )
                                 _err_body = _raw_err if _new_err_body is None else _new_err_body
                                 self.send_header("Content-Length", str(len(_err_body)))
@@ -4988,7 +5027,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                         (time.time() - _stream_first_byte_time) * 1000
                                     )
                     except Exception as _stream_exc:
-                        self._guard_accounting.send_failed(_stream_exc)
+                        _send.answer = _stream_response
+                        self._guard_accounting.send_failed(_stream_exc, _send.answer)
                         _stream_failure_traced = (
                             trace is not None
                             and _stream_request_started
@@ -5014,15 +5054,24 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             )
                         # Once we've committed to writing to the client, can't retry —
                         # the CLI's SSE parser would see a truncated-then-restarted stream.
-                        if _retry_policy.is_retryable_exception(_stream_exc):
+                        # The client has the refusal. Only closing the connection failed.
+                        _refusal_sent = (
+                            _stream_wrote_to_client
+                            and isinstance(_stream_exc, httpx.CloseError)
+                            and _refusal_before(_send.answer) is not None
+                        )
+                        if not isinstance(_stream_exc, _retry_policy.retryable_exceptions):
+                            _stream_retry = False
+                        elif not _stream_retry:
                             _retry_decision = _retry_policy.retry_for_exception(
                                 _stream_exc,
                                 _ustream_attempt,
                                 stream_started=_stream_wrote_to_client,
+                                answer=_send.answer,
                             )
                             _stream_retry = _retry_decision.should_retry
-                            _new_connection = True
-                        if not _stream_retry:
+                        _new_connection = True
+                        if not _stream_retry and not _refusal_sent:
                             if _stream_failure_traced and trace is not None:
                                 trace.model = model
                                 trace.duration_ms = (time.time() - t0) * 1000
@@ -5062,11 +5111,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     )
             else:
                 # ── Non-streaming path ────────────────────────────────────
-                # Retry on transient upstream failures (RemoteProtocolError,
-                # Server disconnected, 502/503/504). Safe because the client
-                # has not yet received any bytes at this point.
+                # Retry a send that the provider did not get or that it refused.
+                # After any other failure the provider can have processed the
+                # request, so the client gets the error (see UpstreamRetryPolicy).
                 resp = None
                 for _ustream_attempt in range(_retry_policy.max_attempts):
+                    _send = Send()
                     try:
                         _acct_headers = fwd_headers
                         if _restored_raw_encoding:
@@ -5090,6 +5140,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             headers=fwd_headers,
                             session_key=_session_key,
                             new_connection=_new_connection,
+                            send=_send,
                         )
                         _retry_decision = _retry_policy.retry_for_response(
                             resp.status_code,
@@ -5125,14 +5176,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             )
                         break
                     except _retry_policy.retryable_exceptions as _nonstream_exc:
-                        self._guard_accounting.send_failed(_nonstream_exc)
+                        self._guard_accounting.send_failed(_nonstream_exc, _send.answer)
                         _retry_decision = _retry_policy.retry_for_exception(
                             _nonstream_exc,
                             _ustream_attempt,
                             stream_started=False,
+                            answer=_send.answer,
                         )
                         if not _retry_decision.should_retry:
-                            raise
+                            resp = _refusal_before(_send.answer)
+                            if resp is None:
+                                raise
+                            break
                         _new_connection = True
                         time.sleep(_retry_decision.delay_seconds)
                         continue
@@ -5163,6 +5218,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _new_err_body = replacement_for_error(
                         resp.status_code, resp_body, provider_from_url(target_url)
                     )
+                    if _new_err_body and _retry_policy.status_outcome_unknown(resp.status_code):
+                        _new_err_body = _with_charge_note(_new_err_body)
                 if _new_err_body is not None:
                     resp_body = _new_err_body
                     _event_transform_applied = True
@@ -5264,6 +5321,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # recording an unbroken success streak (and keeping /status
             # green while every request fails).
             _cb_success = not _cb_status_is_provider_failure(_final_upstream_status)
+            # A gateway error leaves the charge open, as a lost connection does.
+            # The spend that this request held stays until its time limit, and the
+            # plan does not end as completed.
+            _charge_unknown = _retry_policy.status_outcome_unknown(_final_upstream_status)
+            if _charge_unknown:
+                _tip_plan_failure = "upstream_outcome_unknown"
 
             # ── Request logging ───────────────────────────────────────────
             try:
@@ -5302,12 +5365,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 pass  # logging must never break the proxy
 
             if should_log and is_model_request:
-                self._guard_accounting.record_response(
-                    sse_observation_buffer if is_streaming else body_for_metrics,
-                    streaming=is_streaming,
-                    complete=_guard_response_complete,
-                    status=_resp_status,
-                )
+                if not _charge_unknown:
+                    self._guard_accounting.record_response(
+                        sse_observation_buffer if is_streaming else body_for_metrics,
+                        streaming=is_streaming,
+                        complete=_guard_response_complete,
+                        status=_resp_status,
+                    )
                 _provider_usage = _safe_provider_usage_observation(
                     _usage_parser_provider,
                     provider_usage_object,
@@ -5431,7 +5495,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # process, so it is no longer a restart-recovery candidate.
                 # A failed completion write leaves the plan to the exit
                 # safety net below, which records it as failed.
-                _tip_plan_completed = _execution_ledger_complete_plan(_tip_plan_id) is not False
+                if not _charge_unknown:
+                    _tip_plan_completed = _execution_ledger_complete_plan(_tip_plan_id) is not False
 
                 if _client_markers is None and _sent_markers:
                     _cache_origin = "unknown"
@@ -5521,7 +5586,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     ) or ""
                 except Exception:
                     _mon_attribution_source = ""
-                if ps.monitor is not None:
+                # Accounting by provider tokens accepts no row without its counts.
+                if ps.monitor is not None and not (
+                    _charge_unknown
+                    and self._guard_accounting.config.accounting_basis == "provider_tokens"
+                ):
                     try:
                         ps.monitor.log(
                             model=_effective_log_model,
@@ -5604,8 +5673,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             started_at=datetime.fromtimestamp(t0, tz=timezone.utc).isoformat(),
                             ttfb_ms=_ttfb_ms,
                             stream_duration_ms=_stream_duration_ms,
-                            admission_ticket=_sg_admission_ticket,
-                            reservation_ref=self._guard_accounting.ref,
+                            # A row with these would end the holds.
+                            admission_ticket=None if _charge_unknown else _sg_admission_ticket,
+                            reservation_ref=(
+                                None if _charge_unknown else self._guard_accounting.ref
+                            ),
                             guard_price_json=(
                                 self._guard_accounting.price.to_json()
                                 if self._guard_accounting.price is not None
@@ -5826,20 +5898,29 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # ── Circuit breaker: record outcome ───────────────────────────
             if _cb_registry is not None and _cb_provider is not None:
                 if _cb_success:
-                    _cb_registry.record_success(_cb_provider)
+                    _cb_registry.record_success(_cb_provider, host=origin(target_url))
                 else:
                     # Provider-side 5xx that exhausted retries: the exchange
                     # completed, but it is a provider failure for breaker
                     # accounting.
-                    _cb_registry.record_failure(_cb_provider)
+                    _cb_registry.record_failure(_cb_provider, host=origin(target_url))
 
         except Exception as exc:
             # A raw socket error here means the downstream client disappeared
             # while we were writing its response. No HTTP 502 was delivered,
-            # and the provider request did not fail. Record that transport
-            # outcome separately, then leave the generic proxy-error path
-            # untouched for genuine upstream/internal failures.
+            # and the transport did not fail. Record that transport outcome
+            # separately, then leave the generic proxy-error path untouched for
+            # genuine upstream/internal failures. The status of the provider still
+            # counts.
             if _is_client_disconnect_error(exc):
+                if _retry_policy.status_outcome_unknown(_final_upstream_status):
+                    _tip_plan_failure = "upstream_outcome_unknown"
+                if (
+                    _cb_registry is not None
+                    and _cb_provider is not None
+                    and _cb_status_is_provider_failure(_final_upstream_status)
+                ):
+                    _cb_registry.record_failure(_cb_provider, host=origin(target_url))
                 latency_ms = int((time.time() - t0) * 1000)
                 try:
                     log_request(
@@ -5877,7 +5958,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # Raw downstream disconnects returned above. Every exception that
             # reaches this point is still an upstream or internal failure.
             if _cb_registry is not None and _cb_provider is not None:
-                _cb_registry.record_failure(_cb_provider)
+                _cb_registry.record_failure(
+                    _cb_provider,
+                    ended_host=origin(target_url) if connection_ended(exc) else None,
+                )
 
             with ps._session_lock:
                 ps.session["errors"] += 1
@@ -5916,10 +6000,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 )
             except Exception:
                 pass  # logging must never break the proxy
+            _outcome_unknown = _last_upstream_attempt > 0 and _retry_policy.outcome_unknown(
+                exc, _send.answer
+            )
+            if _outcome_unknown:
+                _tip_plan_failure = "upstream_outcome_unknown"
             # Build an actionable error message depending on the exception type
             _is_retry_boundary_error = (
                 _retry_policy.is_retryable_exception(exc)
                 or isinstance(exc, UpstreamTruncatedJSONError)
+                or _outcome_unknown
                 or (_client_headers_sent and is_streaming)
             )
             _recovery_record_path = None
@@ -5936,7 +6026,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     error_type=exc_type,
                     error_message=exc_msg,
                 )
-            if "timeout" in exc_type.lower() or isinstance(exc, TimeoutError):
+            if _outcome_unknown:
+                user_detail = _failure_message(exc, True)
+            elif "timeout" in exc_type.lower() or isinstance(exc, TimeoutError):
                 user_detail = (
                     "The upstream LLM provider did not respond in time. "
                     "Check your internet connection or try again in a moment."
@@ -5963,6 +6055,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             print(
                 f"  ✖ Proxy error [{method} {urlparse(target_url).hostname}]: {exc_type} | {latency_ms}ms\n"
                 f"    → {user_detail}"
+                + (
+                    f"\n    → Recovery record: {_recovery_record_path}"
+                    if _recovery_record_path
+                    else ""
+                )
             )
             try:
                 if _client_headers_sent:
@@ -5970,7 +6067,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     # For SSE streams, emit a synthetic `event: error` (Anthropic's
                     # canonical mid-stream error signal) so the CLI's SSE reader
                     # sees a well-formed frame instead of raw HTTP bytes.
-                    if is_streaming:
+                    # A compressed stream only ends: plain text would damage it.
+                    if is_streaming and sse_content_encoding in ("", "identity"):
                         try:
                             # Prepend `\n\n` to terminate any partial SSE frame
                             # that was in flight when upstream disconnected. Without
@@ -5987,13 +6085,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     "Upstream connection dropped mid-stream "
                                     f"({exc_type}). The stream was not replayed "
                                     "because client-visible output had already started."
+                                    + (f" {_CHARGE_NOTE}" if _outcome_unknown else "")
                                 ),
                                 stream_started=True,
-                                recovery_record=(
-                                    str(_recovery_record_path)
-                                    if _recovery_record_path is not None
-                                    else None
-                                ),
                             )
                             _sse_err = (
                                 "\n\n"
@@ -6021,23 +6115,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             error_type="upstream_terminal_failure",
                             message=user_detail,
                             stream_started=False,
-                            recovery_record=(
-                                str(_recovery_record_path)
-                                if _recovery_record_path is not None
-                                else None
-                            ),
                         )
-                        err_payload["error"]["detail"] = exc_msg
                         err_payload["error"]["hint"] = (
-                            "Retry later or use a future explicit recovery command; "
-                            "TokenPak did not hide a replay."
+                            "Check whether the provider did the work before you send the request again."
+                            if _outcome_unknown
+                            else "You can send the request again later."
                         )
                     else:
                         err_payload = {
                             "error": {
                                 "type": "proxy_error",
                                 "message": user_detail,
-                                "detail": exc_msg,
                                 "hint": (
                                     "Run `tokenpak doctor` for diagnostics or "
                                     "`tokenpak status` for recent errors."
@@ -6082,7 +6170,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # a client-supplied plan id could name another request's plan.
             if _tip_plan_begun and not _tip_plan_completed:
                 try:
-                    _execution_ledger_fail_plan(_tip_plan_id, reason="handler_exit_unrecorded")
+                    _execution_ledger_fail_plan(_tip_plan_id, reason=_tip_plan_failure)
                 except Exception:
                     pass
             # Registration is facts-only and finish() is idempotent. Keep the
