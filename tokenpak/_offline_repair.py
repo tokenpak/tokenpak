@@ -43,14 +43,18 @@ def _plain(path: Path) -> bool:
     return True
 
 
+def _bounded(data: bytes) -> bytes:
+    """Never publish data that the verifier would refuse to read back."""
+    if len(data) > _LIMIT:
+        raise ValueError("oversized file")
+    return data
+
+
 def _read(path: Path) -> bytes:
     if not _plain(path):
         raise FileNotFoundError
     with path.open("rb") as stream:
-        data = stream.read(_LIMIT + 1)
-    if len(data) > _LIMIT:
-        raise ValueError("oversized file")
-    return data
+        return _bounded(stream.read(_LIMIT + 1))
 
 
 def _paths(client: str) -> tuple[Path, Path]:
@@ -90,6 +94,7 @@ def _lock(client: str):
 
 def _replace(path: Path, data: bytes, previous: bytes | None) -> None:
     """Flush a protected same-directory replacement and compare again at commit."""
+    _bounded(data)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".tokenpak-repair-")
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -124,15 +129,45 @@ def _entry(client: str, backup: Path | None, proxy_url: str, result: bytes) -> d
     }
 
 
+def _prior_install(
+    client: str, before: bytes | None, raw: bytes | None
+) -> tuple[dict, bytes] | None:
+    """Require a complete, recognizable receipt before updating an owned route."""
+    if raw is None or raw == _json({"state": "superseded", "client": client}):
+        return None
+    if before is not None and raw == _json(
+        {"state": "restored", "client": client, "current": _hash(before)}
+    ):
+        return None
+    old = json.loads(raw)
+    if not isinstance(old, dict) or old.get("state") != "installed" or _json(old) != raw:
+        raise ValueError("unrecognized or unfinished recovery record")
+    _, first, applied = _verified(client, old)
+    if before != applied:
+        raise ValueError("settings changed since installation; review offline repair first")
+    return old, first
+
+
+def _route_input(client: str) -> tuple[bytes | None, bytes | None]:
+    """Check before creating a backup or reporting an unchanged route as ready."""
+    target, receipt = _paths(client)
+    before = _read(target) if _plain(target) else None
+    raw = _read(receipt) if _plain(receipt) else None
+    _prior_install(client, before, raw)
+    return before, raw
+
+
 def _write_route(
     client: str,
     target: Path,
     backup: Path | None,
     proxy_url: str,
-    text: str,
+    result: bytes,
     original: bytes | None,
+    original_record: bytes | None,
 ) -> None:
     """Check both the input snapshot and the existing proof before replacing either."""
+    _bounded(result)
     expected, receipt = _paths(client)
     if target != expected:
         raise ValueError("unexpected client file")
@@ -141,8 +176,9 @@ def _write_route(
         if original != before or (_read(target) if _plain(target) else None) != before:
             raise ValueError("settings changed during installation")
         prior_record = _read(receipt) if _plain(receipt) else None
-        result = text.encode()
-        superseded = {"state": "superseded", "client": client}
+        if prior_record != original_record:
+            raise ValueError("recovery record changed during installation")
+        previous = _prior_install(client, before, prior_record)
         local = bool(_LOCAL.fullmatch(proxy_url))
         if local:
             record = _entry(client, backup, proxy_url, result)
@@ -154,29 +190,24 @@ def _write_route(
             if prior_record is None:
                 _replace(target, result, before)
                 return
-            record = superseded
-        if prior_record is not None and prior_record != _json(superseded):
-            restored = {"state": "restored", "client": client, "current": _hash(before or b"")}
-            if before is None or prior_record != _json(restored):
-                old = json.loads(prior_record)
-                if (
-                    not isinstance(old, dict)
-                    or old.get("state") != "installed"
-                    or _json(old) != prior_record
-                ):
-                    raise ValueError("unrecognized or unfinished recovery record")
-                _, first, applied = _verified(client, old)
-                if before != applied or installed(client, first, proxy_url) != result:
-                    raise ValueError(
-                        "settings changed since installation; review offline repair first"
-                    )
-                if local:
-                    record["backup"], record["before"] = old["backup"], old["before"]
+            record = {"state": "superseded", "client": client}
+        if previous is not None:
+            old, first = previous
+            if installed(client, first, proxy_url) != result:
+                raise ValueError("settings changed since installation; review offline repair first")
+            if local:
+                record["backup"], record["before"] = old["backup"], old["before"]
         # A crash on either side of the settings replacement is not evidence
         # of a completed install. Leave it for explicit manual reconciliation.
         serialized = _json(dict(record, state="preparing"))
         _replace(receipt, serialized, prior_record)
         try:
+            if local:
+                _original_backup(target, record)
+            elif previous is not None:
+                _original_backup(target, previous[0])
+            if _read(receipt) != serialized:
+                raise ValueError("recovery record changed during installation")
             _replace(target, result, before)
             _replace(receipt, _json(record), serialized)
         except BaseException:
@@ -191,8 +222,8 @@ def _write_route(
             raise
 
 
-def _verified(client: str, record: dict) -> tuple[Path, bytes, bytes]:
-    target, _ = _paths(client)
+def _original_backup(target: Path, record: dict) -> tuple[Path | None, bytes]:
+    """Check the first installation's evidence again after staging a change."""
     name = record.get("backup")
     backup = None
     if name is not None:
@@ -202,6 +233,14 @@ def _verified(client: str, record: dict) -> tuple[Path, bytes, bytes]:
             raise ValueError("unrecognized backup")
         backup = target.with_name(name)
     prior = _read(backup) if backup else b""
+    if _hash(prior) != record.get("before"):
+        raise ValueError("changed original backup")
+    return backup, prior
+
+
+def _verified(client: str, record: dict) -> tuple[Path, bytes, bytes]:
+    target, _ = _paths(client)
+    backup, prior = _original_backup(target, record)
     proxy = record.get("proxy")
     if not isinstance(proxy, str) or not _LOCAL.fullmatch(proxy):
         raise ValueError("invalid record")
@@ -240,6 +279,7 @@ def _plan(client: str):
         result, count, unresolved = restore(client, prior, applied, current)
         if client == "continue" and not result:
             result = b"{}\n"
+        _bounded(result)
         if not count or result == current:
             raise ValueError("nothing safely repairable")
         if record["state"] == "repairing" and (
@@ -283,18 +323,20 @@ def _inspect(client: str, confirmation: str | None = None) -> dict:
     with _lock(client):
         if _plan(client)[0] != confirmation:
             raise ValueError("client changed")
-        pending = _json(
-            dict(
-                json.loads(raw),
-                state="repairing",
-                input=_hash(current),
-                result=_hash(result),
-                changes=count,
-                unresolved=unresolved,
-            )
+        repairing = dict(
+            json.loads(raw),
+            state="repairing",
+            input=_hash(current),
+            result=_hash(result),
+            changes=count,
+            unresolved=unresolved,
         )
+        pending = _json(repairing)
         _replace(receipt, pending, raw)
         if result != current:
+            _original_backup(target, repairing)
+            if _read(receipt) != pending:
+                raise ValueError("recovery record changed during repair")
             _replace(target, result, current)
         if _read(target) != result:
             raise OSError("verification failed")
