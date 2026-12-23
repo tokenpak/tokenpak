@@ -1,0 +1,442 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Local checks of trusted TokenPak archives against their source and guides.
+
+Install the wheel and sdist directly in two separate clean virtual environments
+first. Supply independent SHA-256 pins and the last public wheel. This offline
+check cannot establish recency, download provenance or promotion approval.
+Only fixed smoke cases execute installed code, in disposable homes. The checked
+Markdown examples are data. The output must be a new path.
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+from email.parser import BytesParser
+from pathlib import Path
+
+GUIDES = (
+    "README.md",
+    "docs/quickstart.md",
+    "docs/DEPLOYMENT.md",
+    "docs/faq.md",
+    "docs/guides/proxy-setup.md",
+    "docs/onboarding.md",
+    "docs/telemetry.md",
+    "docs/guides/telemetry.md",
+    "docs/teacher-pack-builder.md",
+)
+SCRIPTS = {"tokenpak": "tokenpak.cli:main", "tokenpak-main": "tokenpak.cli.main:main"}
+VERSION = r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}"
+SHA = r"[a-f0-9]{40}"
+
+
+def _require(ok, detail):
+    if not ok:
+        raise ValueError(detail)
+
+
+def _git(*args):
+    return subprocess.check_output(["git", "--no-replace-objects", *args], timeout=60)
+
+
+def _digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _pin(path, expected):
+    _require(re.fullmatch(r"[a-f0-9]{64}", expected), f"invalid pin for {path.name}")
+    _require(_digest(path.read_bytes()) == expected, f"SHA-256 mismatch for {path.name}")
+    return {"filename": path.name, "sha256": expected}
+
+
+def _metadata(data, version):
+    msg = BytesParser().parsebytes(data)
+    _require(
+        msg.get_all("Name") == ["tokenpak"] and msg.get_all("Version") == [version],
+        "incorrect package or version metadata",
+    )
+    return msg
+
+
+def _published(path):
+    match = re.fullmatch(rf"tokenpak-({VERSION})-py3-none-any\.whl", path.name)
+    _require(match, "invalid baseline wheel name")
+    version = match[1]
+    with zipfile.ZipFile(path) as archive:
+        header = f"tokenpak-{version}.dist-info/METADATA"
+        _require(archive.namelist().count(header) == 1, "invalid baseline metadata")
+        _metadata(archive.read(header), version)
+    return version
+
+
+def _source(revision, filename, data, tracked):
+    if filename == "tokenpak/telemetry/data/pricing_catalog.json":
+        # setup.py materializes this one Git symlink from its canonical target.
+        _require(
+            _git("show", f"{revision}:{filename}") == b"../../models/data/seed_catalog.json",
+            "pricing catalog alias changed",
+        )
+        filename = "tokenpak/models/data/seed_catalog.json"
+    git_blob = hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+    _require(tracked.get(filename) == git_blob, f"source mismatch for {filename}")
+
+
+def _archives(wheel, sdist, revision, release):
+    version = release["tokenpak_version"]
+    base = f"tokenpak-{version}"
+    _require(
+        wheel.name == f"{base}-py3-none-any.whl" and sdist.name == f"{base}.tar.gz",
+        "artifact names differ from source version",
+    )
+    tracked = {}
+    for record in _git("ls-tree", "-rz", revision).split(b"\0"):
+        if record:
+            header, filename = record.decode().split("\t", 1)
+            tracked[filename] = header.split()[2]
+    payload = {}
+    with zipfile.ZipFile(wheel) as archive:
+        names = archive.namelist()
+        _require(len(set(names)) == len(names), "duplicate wheel member")
+        meta = f"{base}.dist-info/"
+        msg = _metadata(archive.read(meta + "METADATA"), version)
+        _require(msg.get_all("Requires-Python") == [">=3.10"], "review Python support")
+        entries = configparser.ConfigParser(interpolation=None)
+        entries.read_string(archive.read(meta + "entry_points.txt").decode())
+        _require(dict(entries["console_scripts"]) == SCRIPTS, "console names or aliases changed")
+        for name in names:
+            _require(
+                name.startswith(("tokenpak/", meta))
+                and ".." not in name.split("/")
+                and "\\" not in name,
+                f"unexpected wheel member {name}",
+            )
+            if name.startswith("tokenpak/") and not name.endswith("/"):
+                data = archive.read(name)
+                _source(revision, name, data, tracked)
+                payload[name] = _digest(data)
+        _require(
+            json.loads(archive.read("tokenpak/version.json")) == release
+            and "tokenpak/__init__.py" in payload,
+            "wheel version receipt differs from source",
+        )
+
+    seen = set()
+    with tarfile.open(sdist, "r|gz") as archive:
+        for item in archive:
+            if item.isdir():
+                continue
+            root, _, name = item.name.partition("/")
+            _require(
+                item.isfile()
+                and root == base
+                and name
+                and name not in seen
+                and ".." not in name.split("/")
+                and "\\" not in name
+                and not name.startswith("/"),
+                f"unexpected source archive member {item.name}",
+            )
+            seen.add(name)
+            if name == "PKG-INFO":
+                _metadata(archive.extractfile(item).read(), version)
+            elif name.startswith("tokenpak/"):
+                _require(
+                    _digest(archive.extractfile(item).read()) == payload.get(name),
+                    f"source archive differs from wheel for {name}",
+                )
+            elif name in {"pyproject.toml", "setup.py", "README.md"}:
+                _source(revision, name, archive.extractfile(item).read(), tracked)
+    _require(
+        set(payload) | {"PKG-INFO", "pyproject.toml", "setup.py", "README.md"} <= seen,
+        "incomplete source archive",
+    )
+    return payload
+
+
+def _examples(path, text, adapters):
+    """Extract command lines and inline examples. Never evaluate Markdown."""
+    examples, errors = [], []
+    cleaned = removal = False
+    pending = ""
+    for number, original in enumerate(text.splitlines(), 1):
+        if not pending:
+            location = f"{path}:{number}"
+        line = pending + original.strip()
+        pending = ""
+        if line.endswith("\\"):
+            pending = line[:-1] + " "
+            continue
+        if line.startswith(("~~~", "\x60\x60\x60")):
+            cleaned = False
+        if line.startswith("#"):
+            continue
+        direct = re.sub(r"^(?:\$\s+)?(?:sudo\s+)?", "", line)
+        prefix = r"(?:python(?:3)? -m pip|pip[3x]?|uv|npm|tokenpak(?:-main)?)\s+"
+        if re.match(prefix, direct):
+            commands = [direct]
+        else:
+            commands = re.findall(r"\x60(" + prefix + r"[^\x60]+)\x60", line)
+        for command in commands:
+            try:
+                words = shlex.split(command, comments=True)
+            except ValueError:
+                errors.append(f"{location} malformed command")
+                continue
+            if words[:2] in (["python", "-m"], ["python3", "-m"]):
+                words = words[2:]
+            if words[:2] == ["uv", "pip"]:
+                words = words[1:]
+            tool, *args = words
+            if tool in SCRIPTS and args:
+                if any(re.search(r"[;|&]", arg) for arg in args):
+                    errors.append(f"{location} compound example needs review")
+                    continue
+                # A plain trailing redirection is a shell operation, not a CLI argument.
+                if len(args) >= 3 and args[-2] in {">", ">>"} and not args[-1].startswith("-"):
+                    args = args[:-2]
+                examples.append((location, args))
+                if command == direct and args == ["uninstall", "--soft"]:
+                    cleaned = True
+            elif tool in {"pip", "pip3", "pipx", "uv", "npm"}:
+                if "uninstall" in args and "tokenpak" in args:
+                    removal = True
+                    if not cleaned:
+                        errors.append(f"{location} undo routing before package removal")
+                    cleaned = False
+                if "install" in args:
+                    packages = {"tokenpak"} if tool == "npm" else set(adapters)
+                    if any(re.split(r"[@=<>\[]", arg)[0] in packages for arg in args):
+                        errors.append(f"{location} installation claims a source-only package")
+        if not cleaned and re.search(r"\bsystemctl\s+stop\s+tokenpak\b", direct):
+            errors.append(f"{location} undo routing before stopping the proxy")
+    if pending:
+        errors.append(f"{path} unfinished continuation")
+    if path == "docs/DEPLOYMENT.md" and not removal:
+        errors.append(f"{path} no package removal example to verify")
+    if not examples:
+        errors.append(f"{path} no CLI examples checked")
+    return examples, errors
+
+
+def _probe(python, artifact, pin, version, payload, examples):
+    helper = Path(__file__).resolve().with_name("_installed_claims.py")
+    with tempfile.TemporaryDirectory(prefix="tp-qualify-") as directory:
+        env = {
+            key: directory
+            for key in (
+                "HOME",
+                "USERPROFILE",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "TEMP",
+                "TMP",
+                "TMPDIR",
+                "XDG_DATA_HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_CACHE_HOME",
+            )
+        }
+        if "SYSTEMROOT" in os.environ:
+            env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+        env["PATH"] = str(python.absolute().parent)
+        request = {
+            "artifact": str(artifact.resolve()),
+            "sha256": pin["sha256"],
+            "version": version,
+            "payload": payload,
+            "scripts": SCRIPTS,
+            "examples": [args for _, args in examples],
+        }
+        raw = subprocess.check_output(
+            [str(python.absolute()), "-I", "-B", str(helper)],
+            env=env,
+            cwd=directory,
+            input=json.dumps(request).encode(),
+            timeout=180,
+        )
+    report = json.loads(raw)
+    _require(isinstance(report, dict), "missing installed report")
+    prefix = Path(report.pop("prefix")).resolve()
+    unsupported = report.pop("unsupported")
+    count = report["examples_checked"]
+    python_version = report["python"]
+    _require(
+        prefix == python.absolute().parent.parent.resolve()
+        and isinstance(python_version, str)
+        and re.fullmatch(r"3\.1[0-3]\.[0-9]+", python_version)
+        and isinstance(report["system"], str)
+        and report["system"].isascii()
+        and report["system"]
+        and report["guard_flat_low_to_high"]
+        in (
+            ["spend_guard", "tip_spend_guard"],
+            ["spend_guard", "tip_spend_guard", "tokenpak_guard"],
+        )
+        and type(count) is int
+        and count == len(examples)
+        and isinstance(unsupported, list)
+        and all(type(i) is int and 0 <= i < len(examples) for i in unsupported)
+        and isinstance(report["errors"], list),
+        "invalid installed probe response",
+    )
+    return report, unsupported
+
+
+def verify(args):
+    revision = args.revision
+    _require(re.fullmatch(SHA, revision), "requires a full source commit")
+    _require(
+        _git("rev-parse", f"{revision}^{{commit}}").decode().strip() == revision, "invalid commit"
+    )
+    pins = {
+        role: _pin(getattr(args, role), getattr(args, role + "_sha256"))
+        for role in ("wheel", "sdist", "published_wheel")
+    }
+    published = _published(args.published_wheel)
+    line = published.rsplit(".", 1)[0] + ".x"
+    _require(
+        args.wheel_python.absolute().parent.parent.resolve()
+        != args.sdist_python.absolute().parent.parent.resolve(),
+        "install the archives in separate environments",
+    )
+    hashes = {}
+
+    def read(path):
+        data = _git("show", f"{revision}:{path}")
+        hashes[path] = _digest(data)
+        return data.decode()
+
+    release = json.loads(read("version.json"))
+    version = release["tokenpak_version"]
+    _require(isinstance(version, str) and re.fullmatch(VERSION, version), "invalid source version")
+    docs = release["pinned_docs_revision"]
+    _require(
+        isinstance(docs, str) and re.fullmatch(rf"v{VERSION}-docs@{SHA}", docs),
+        "invalid pinned docs revision",
+    )
+    tag = "v" + version
+    local = _git("tag", "--list", tag).decode().strip()
+    tagged = _git("rev-parse", f"refs/tags/{tag}^{{commit}}").decode().strip() if local else None
+    errors = (
+        [] if tagged == revision else [f"{tag} missing locally or points to a different commit"]
+    )
+    payload = _archives(args.wheel, args.sdist, revision, release)
+    workflow = read(".github/workflows/release.yml")
+    matrix = re.search(r"(?m)^\s*python-version:\s*(\[.*\])", workflow)
+    _require(
+        matrix
+        and json.loads(matrix[1]) == ["3.10", "3.11", "3.12", "3.13"]
+        and re.search(r"(?m)^\s*shape:\s*\[slim, dev, full\]\s*$", workflow),
+        "review test matrix",
+    )
+    adapters = sorted(
+        re.findall(
+            r"(?m)^\| \*\*\[([\w-]+)\].*In-repo \(not yet published to PyPI\)",
+            read("packages/README.md"),
+        )
+    )
+    _require(len(set(adapters)) == 5, "review source-only adapters")
+    npm = {}
+    for location in ("sdk", "packages/tokenpak-js"):
+        package = json.loads(read(location + "/package.json"))
+        _require(package["name"] == "tokenpak" and package["private"] is True, "review npm scope")
+        npm[location] = package["name"]
+    supported = re.findall(r"(?m)^\|\s*([\d.]+x)\b[^|]*\|\s*✅", read("SECURITY.md"))
+    if supported != [line]:
+        errors.append(f"SECURITY.md expected only {line} per supplied public wheel")
+    examples = []
+    for path in GUIDES:
+        parsed, issues = _examples(path, read(path), adapters)
+        examples.extend(parsed)
+        errors.extend(issues)
+    installations = {}
+    for role in ("wheel", "sdist"):
+        report, unsupported = _probe(
+            getattr(args, role + "_python"),
+            getattr(args, role),
+            pins[role],
+            version,
+            payload,
+            examples,
+        )
+        installations[role] = report
+        report["unsupported_examples"] = [
+            f"{examples[i][0]} tokenpak {shlex.join(examples[i][1])}" for i in unsupported
+        ]
+        if report["errors"] or unsupported:
+            errors.append(f"{role} failed installed checks or documentation examples")
+    return {
+        "schema": 1,
+        "scope": "local only, no publication or promotion evidence",
+        "tag": tag,
+        "local_tag_revision": tagged,
+        "revision": revision,
+        "version": version,
+        "artifacts": pins,
+        "caller_supplied_public_version": published,
+        "supported_minor": line,
+        "release_python_matrix": json.loads(matrix[1]),
+        "release_install_shapes": ["slim", "dev", "full"],
+        "requires_python": ">=3.10",
+        "installed": installations,
+        "distribution": "tokenpak",
+        "scripts": SCRIPTS,
+        "source_only": {"python": adapters, "npm": npm},
+        "general_home_precedence": ["TOKENPAK_HOME", "populated ~/.tpk", "populated ~/.tokenpak"],
+        "general_read_fallback": ["existing ~/.tpk", "existing ~/.tokenpak", "~/.tpk"],
+        "synthetic_cases": [
+            "home precedence",
+            "migration preview and apply",
+            "Claude routing preview and soft removal",
+        ],
+        "new_install": "~/.tpk",
+        "docs_revision": docs,
+        "source_sha256": hashes,
+        "examples_checked_per_install": len(examples),
+        "errors": errors,
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--revision", required=True)
+    for role in ("published-wheel", "wheel", "sdist"):
+        parser.add_argument("--" + role, type=Path, required=True)
+        parser.add_argument("--" + role + "-sha256", required=True)
+    for role in ("wheel", "sdist"):
+        parser.add_argument("--" + role + "-python", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args(argv)
+    try:
+        report = verify(args)
+        with args.output.open("x", encoding="utf-8") as stream:
+            json.dump(report, stream, sort_keys=True, indent=2)
+            stream.write("\n")
+        return 1 if report["errors"] else 0
+    except (
+        ValueError,
+        KeyError,
+        TypeError,
+        OSError,
+        subprocess.SubprocessError,
+        tarfile.TarError,
+        zipfile.BadZipFile,
+        configparser.Error,
+    ) as exc:
+        print(f"artifact qualification unavailable: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,391 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Local, synthetic archive pairs. No package installation or client processes."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import subprocess
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from scripts.release import _installed_claims as worker
+from scripts.release import verify_artifact_docs as gate
+
+REVISION = "1" * 40
+DOCS = "v1.18.5-docs@" + "2" * 40
+RELEASE = {"tokenpak_version": "1.37.1", "pinned_docs_revision": DOCS}
+BASE = "tokenpak-1.37.1"
+META = b"Name: tokenpak\nVersion: 1.37.1\nRequires-Python: >=3.10\n"
+SCRIPTS = b"[console_scripts]\ntokenpak=tokenpak.cli:main\ntokenpak-main=tokenpak.cli.main:main\n"
+GUIDE = "tokenpak doctor\n"
+REMOVE = "tokenpak uninstall --soft\npython -m pip uninstall tokenpak\n"
+BAD = [None, [], {}, "", "unknown", True, -1, 0.5, 10**400, float("nan"), float("inf"), "\ud800"]
+
+
+def _fixture(tmp_path, monkeypatch, *, wheel_delta=None, sdist_delta=None):
+    wheel = tmp_path / f"{BASE}-py3-none-any.whl"
+    sdist = tmp_path / f"{BASE}.tar.gz"
+    baseline = tmp_path / "tokenpak-1.37.0-py3-none-any.whl"
+    payload = {
+        "tokenpak/__init__.py": b"# fixture\n",
+        "tokenpak/version.json": json.dumps(RELEASE).encode(),
+    }
+    source = {**payload, "pyproject.toml": b"", "setup.py": b"", "README.md": GUIDE.encode()}
+    metadata = f"{BASE}.dist-info/"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        files = {**payload, metadata + "METADATA": META, metadata + "entry_points.txt": SCRIPTS}
+        for name, data in {**files, **(wheel_delta or {})}.items():
+            if data is not None:
+                archive.writestr(name, data)
+    with zipfile.ZipFile(baseline, "w") as archive:
+        archive.writestr("tokenpak-1.37.0.dist-info/METADATA", META.replace(b"1.37.1", b"1.37.0"))
+    with tarfile.open(sdist, "w:gz") as archive:
+        for name, data in {**source, "PKG-INFO": META, **(sdist_delta or {})}.items():
+            if data is not None:
+                member = tarfile.TarInfo(f"{BASE}/{name}")
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+    tree = b""
+    for name, data in source.items():
+        blob = hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+        tree += f"100644 blob {blob}\t{name}\0".encode()
+    npm = '{"name":"tokenpak", "private":true}'
+    files = {
+        **dict.fromkeys(gate.GUIDES, GUIDE),
+        "docs/DEPLOYMENT.md": REMOVE,
+        "version.json": json.dumps(RELEASE),
+        ".github/workflows/release.yml": ' shape: [slim, dev, full]\n python-version: ["3.10", "3.11", "3.12", "3.13"]',
+        "packages/README.md": "".join(
+            f"| **[adapter{i}] | In-repo (not yet published to PyPI) |\n" for i in range(5)
+        ),
+        "sdk/package.json": npm,
+        "packages/tokenpak-js/package.json": npm,
+        "SECURITY.md": "| 1.37.x (latest minor) | ✅ Security fixes |\n",
+        "tag": REVISION,
+    }
+
+    def git(command, *args):
+        if command == "rev-parse":
+            return (files["tag"] if args[0].startswith("refs/tags/") else REVISION).encode()
+        if command == "tag":
+            return b"v1.37.1" if files["tag"] else b""
+        if command == "ls-tree":
+            return tree
+        assert command == "show"
+        assert args[0].startswith(REVISION + ":")
+        return files[args[0].split(":")[1]].encode()
+
+    monkeypatch.setattr(gate, "_git", git)
+    monkeypatch.setattr(gate, "_probe", lambda *args: ({"errors": []}, []))
+    out = tmp_path / "receipt.json"
+    argv = ["--revision", REVISION, "--output", str(out)]
+    for role, path in (("wheel", wheel), ("sdist", sdist), ("published-wheel", baseline)):
+        argv.extend(
+            [
+                "--" + role,
+                str(path),
+                "--" + role + "-sha256",
+                hashlib.sha256(path.read_bytes()).hexdigest(),
+            ]
+        )
+        if role != "published-wheel":
+            argv.extend(["--" + role + "-python", str(tmp_path / role / "bin/python")])
+    return argv, files, out
+
+
+def test_local_pair_and_scoped_claims(tmp_path, monkeypatch):
+    argv, _, out = _fixture(tmp_path, monkeypatch)
+    assert gate.main(argv) == 0
+    report = json.loads(out.read_bytes())
+    assert report["revision"] == report["local_tag_revision"] == REVISION
+    assert report["docs_revision"] == DOCS
+    assert report["caller_supplied_public_version"] == "1.37.0"
+    assert report["version"] == "1.37.1" and report["supported_minor"] == "1.37.x"
+    assert report["scripts"] == gate.SCRIPTS
+    assert report["source_only"]["npm"]["sdk"] == "tokenpak"
+    assert len(report["source_only"]["python"]) == 5
+    assert set(report["installed"]) == {"wheel", "sdist"}
+    assert set(gate.GUIDES) <= set(report["source_sha256"])
+    assert report["examples_checked_per_install"] == len(gate.GUIDES)
+    assert report["errors"] == []
+    assert "promotion" in report["scope"]
+    # No silent reuse of yesterday's good output.
+    assert gate.main(argv) == 2
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "revision",
+        "wheel-sha256",
+        "sdist-sha256",
+        "published-wheel-sha256",
+        "sdist-python",
+        "output",
+    ],
+)
+def test_failed_checks_do_not_write_a_valid_receipt(tmp_path, monkeypatch, option):
+    argv, _, out = _fixture(tmp_path, monkeypatch)
+    replacement = {"sdist-python": argv[argv.index("--wheel-python") + 1], "output": str(tmp_path)}
+    argv[argv.index("--" + option) + 1] = replacement.get(option, "0" * 64)
+    assert gate.main(argv) == 2
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "delta",
+    [
+        {"wheel_delta": {"tokenpak/__init__.py": b"changed under same version"}},
+        {"wheel_delta": {"tokenpak/../unrelated": b""}},
+        {"wheel_delta": {f"{BASE}.dist-info/METADATA": META + b"Name: tokenpak\n"}},
+        {
+            "wheel_delta": {
+                f"{BASE}.dist-info/entry_points.txt": SCRIPTS.replace(b"tokenpak-main", b"other")
+            }
+        },
+        {"sdist_delta": {"tokenpak/__init__.py": b"different code"}},
+        {"sdist_delta": {"tokenpak/version.json": None}},
+        {"sdist_delta": {"PKG-INFO": META.replace(b"1.37.1", b"1.37.0")}},
+        {"sdist_delta": {"setup.py": b"different build"}},
+        {"sdist_delta": {"../bad": b""}},
+    ],
+)
+def test_same_name_or_new_pin_does_not_hide_an_archive_mismatch(tmp_path, monkeypatch, delta):
+    argv, _, out = _fixture(tmp_path, monkeypatch, **delta)
+    assert gate.main(argv) == 2
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("field", ["tokenpak_version", "pinned_docs_revision"])
+@pytest.mark.parametrize("bad", BAD)
+def test_source_receipt_needs_exact_text_fields(tmp_path, monkeypatch, field, bad):
+    argv, files, out = _fixture(tmp_path, monkeypatch)
+    files["version.json"] = json.dumps({**RELEASE, field: bad})
+    assert gate.main(argv) == 2
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("key", "claim"),
+    [
+        ("SECURITY.md", "| 1.30.x (latest minor) | ✅ Security fixes |\n"),
+        ("SECURITY.md", ""),
+        ("tag", ""),
+        ("tag", "7" * 40),
+        ("docs/DEPLOYMENT.md", "pip uninstall tokenpak\ntokenpak uninstall --soft"),
+        ("docs/DEPLOYMENT.md", "tokenpak uninstall --soft --dry-run\npip uninstall tokenpak"),
+        ("docs/DEPLOYMENT.md", "systemctl stop tokenpak\n" + REMOVE),
+        ("docs/DEPLOYMENT.md", "tokenpak uninstall --soft\n\x60\x60\x60\npip uninstall tokenpak"),
+        ("docs/DEPLOYMENT.md", GUIDE),
+        ("README.md", GUIDE + "npm install tokenpak"),
+        ("docs/quickstart.md", GUIDE + "pip install adapter1>=0.1"),
+        ("docs/faq.md", ""),
+        ("docs/faq.md", GUIDE + "tokenpak trace --last || true"),
+        ("docs/faq.md", GUIDE + "tokenpak trace --last; exit 0"),
+        ("docs/faq.md", GUIDE + 'tokenpak trace "bad'),
+    ],
+)
+def test_stale_or_missing_claims_leave_a_failing_review_receipt(tmp_path, monkeypatch, key, claim):
+    argv, files, out = _fixture(tmp_path, monkeypatch)
+    files[key] = claim
+    assert gate.main(argv) == 1
+    assert json.loads(out.read_bytes())["errors"]
+
+
+def test_missing_guide_cannot_pass(tmp_path, monkeypatch):
+    argv, files, out = _fixture(tmp_path, monkeypatch)
+    del files["docs/faq.md"]
+    assert gate.main(argv) == 2 and not out.exists()
+
+
+def test_one_install_disagrees(tmp_path, monkeypatch):
+    argv, _, out = _fixture(tmp_path, monkeypatch)
+
+    def probe(python, *args):
+        return {"errors": []}, [0] if python.parent.parent.name == "sdist" else []
+
+    monkeypatch.setattr(gate, "_probe", probe)
+    assert gate.main(argv) == 1
+    report = json.loads(out.read_bytes())
+    assert report["installed"]["sdist"]["unsupported_examples"] == ["README.md:1 tokenpak doctor"]
+    assert not report["installed"]["wheel"]["unsupported_examples"]
+
+
+def test_direct_examples_inline_examples_and_shell_syntax():
+    source = (
+        "$ tokenpak serve \\\n --port 1234 # comment\n"
+        "Use \x60tokenpak trace --last\x60 and \x60tokenpak teacher generate\x60.\n"
+        "tokenpak doctor --json > report.json\n"
+    )
+    found, errors = gate._examples("guide", source, [])
+    assert found == [
+        ("guide:1", ["serve", "--port", "1234"]),
+        ("guide:3", ["trace", "--last"]),
+        ("guide:3", ["teacher", "generate"]),
+        ("guide:4", ["doctor", "--json"]),
+    ]
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    ("words", "accepted"),
+    [
+        ("--version", True),
+        ("--version --obsolete", False),
+        ("doctor --help", True),
+        ("doctor --help --obsolete", False),
+        ("doctor --obsolete --help", False),
+        ("doctor --bogus", False),
+        ("doctor --json", True),
+        ("doctor extra", False),
+        ("trace --last", False),
+        ("service install", False),
+        ("teacher generate", False),
+    ],
+)
+def test_examples_use_installed_parser_without_dispatch(words, accepted):
+    parser = argparse.ArgumentParser()
+    doctor = parser.add_subparsers().add_parser("doctor")
+    doctor.add_argument("--json", action="store_true")
+    doctor.set_defaults(func=lambda _: pytest.fail("executed a guide"))
+    assert worker._accepts(parser, words.split()) is accepted
+
+
+def _probe(tmp_path, monkeypatch, changes):
+    venv = tmp_path / "install"
+    python = venv / "bin/python"
+    archive = tmp_path / "archive"
+    monkeypatch.setenv("TOKENPAK_HOME", "must not escape")
+    monkeypatch.setenv("PYTHONPATH", "must not import checkout")
+    monkeypatch.setenv("SYNTHETIC_SECRET", "never forward")
+
+    def child(cmd, *, env, cwd, input, timeout):
+        assert cmd[:3] == [str(python), "-I", "-B"]
+        assert Path(cwd).is_dir() and not list(Path(cwd).iterdir())
+        assert cwd == env["HOME"] == env["USERPROFILE"]
+        assert env["PATH"] == str(python.parent)
+        assert not (env.keys() & {"SYNTHETIC_SECRET", "TOKENPAK_HOME", "PYTHONPATH"})
+        assert json.loads(input)["examples"] == [["doctor"]]
+        assert timeout > 0
+        return json.dumps(
+            {
+                "prefix": str(venv),
+                "python": "3.12.11",
+                "system": "Windows",
+                "guard_flat_low_to_high": ["spend_guard", "tip_spend_guard"],
+                "examples_checked": 1,
+                "unsupported": [],
+                "errors": [],
+                **changes,
+            }
+        ).encode()
+
+    monkeypatch.setattr(subprocess, "check_output", child)
+    return gate._probe(
+        python, archive, {"sha256": "1" * 64}, "1.37.1", {}, [("guide:1", ["doctor"])]
+    )
+
+
+def test_subprocess_has_nothing_from_operator_env(tmp_path, monkeypatch):
+    assert _probe(tmp_path, monkeypatch, {})[1] == []
+
+
+@pytest.mark.parametrize("bad", BAD)
+@pytest.mark.parametrize("field", ["examples_checked", "python", "guard_flat_low_to_high"])
+def test_malformed_or_skipped_evidence(tmp_path, monkeypatch, bad, field):
+    with pytest.raises(ValueError, match="installed probe"):
+        _probe(tmp_path, monkeypatch, {field: bad})
+
+
+@pytest.mark.parametrize("bad", [[-1], [False], [1], [1.5], None, {}])
+def test_invalid_example_indices(tmp_path, monkeypatch, bad):
+    with pytest.raises(ValueError, match="installed probe"):
+        _probe(tmp_path, monkeypatch, {"unsupported": bad})
+
+
+def test_failed_probe_aborts_receipt(tmp_path, monkeypatch):
+    argv, _, out = _fixture(tmp_path, monkeypatch)
+
+    def unavailable(*args):
+        raise subprocess.CalledProcessError(1, "fixture")
+
+    monkeypatch.setattr(gate, "_probe", unavailable)
+    assert gate.main(argv) == 2 and not out.exists()
+
+
+def test_unavailable_disposable_home_aborts(tmp_path, monkeypatch):
+    def unavailable(**kwargs):
+        raise PermissionError("no scratch space")
+
+    monkeypatch.setattr(gate.tempfile, "TemporaryDirectory", unavailable)
+    with pytest.raises(PermissionError, match="scratch space"):
+        _probe(tmp_path, monkeypatch, {})
+
+
+@pytest.mark.parametrize(
+    "failure", ["version", "archive", "hash", "payload", "duplicate", "import"]
+)
+def test_mismatched_install_is_rejected(tmp_path, monkeypatch, failure):
+    root = tmp_path / "tokenpak"
+    root.mkdir()
+    init = root / "__init__.py"
+    init.write_bytes(b"" if failure != "payload" else b"# modified")
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setitem(
+        sys.modules,
+        "tokenpak",
+        SimpleNamespace(
+            __file__=str(init), __version__="1.37.0" if failure == "import" else "1.37.1"
+        ),
+    )
+    archive = tmp_path / "release.whl"
+    url = (tmp_path / "other.whl" if failure == "archive" else archive).as_uri()
+    info = {"hash": "sha256=" + "2" * 64} if failure == "hash" else {}
+    entries = [
+        SimpleNamespace(group="console_scripts", name=name, value=value)
+        for name, value in gate.SCRIPTS.items()
+    ]
+    if failure == "duplicate":
+        entries.append(entries[0])
+    dist = SimpleNamespace(
+        version="1.37.0" if failure == "version" else "1.37.1",
+        read_text=lambda _: json.dumps({"url": url, "archive_info": info}),
+        locate_file=lambda _: root,
+        entry_points=entries,
+    )
+    monkeypatch.setattr(worker.importlib.metadata, "distribution", lambda _: dist)
+    with pytest.raises(ValueError, match="differ|direct local"):
+        worker._installed(
+            {
+                "version": "1.37.1",
+                "artifact": str(archive),
+                "sha256": "1" * 64,
+                "payload": {"tokenpak/__init__.py": hashlib.sha256(b"").hexdigest()},
+                "scripts": gate.SCRIPTS,
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        "subprocess.Popen",
+        "os.exec",
+        "os.posix_spawn",
+        "socket.connect",
+        "socket.getaddrinfo",
+        "os.system",
+        "os.kill",
+    ],
+)
+def test_offline_smoke_does_not_start_clients_or_contact_services(event):
+    with pytest.raises(OSError):
+        worker._offline(event, ())
