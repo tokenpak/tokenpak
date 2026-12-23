@@ -1016,3 +1016,89 @@ def test_stdio_read_error_closes_task_bindings(local, tmp_path, monkeypatch):
         server.main()
     with pytest.raises(PermissionError):
         session.pointer()
+
+
+@pytest.mark.parametrize("signal_type", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("action", ["install", "bind", "read", "discover", "replace", "invalid"])
+@pytest.mark.parametrize("sink_fails", [False, True])
+def test_clock_interruption_audits_denials_preserves_signal_and_suspends_valid_replacements(
+    signal_type, action, sink_fails
+):
+    signal = signal_type()
+    interrupted = False
+    attempts = []
+
+    def clock():
+        if interrupted:
+            raise signal
+        return 100
+
+    def audit(event):
+        attempts.append(event)
+        if interrupted and sink_fails:
+            raise SystemExit("later interruption")
+
+    service = TaskService(POLICY, audit=audit, clock=clock)
+    old = _bind(service, TASK, BUILDER, 1)
+    attempts.clear()
+    replacement = replace(POLICY, version=2, assignments=())
+    interrupted = True
+    with pytest.raises(signal_type) as error:
+        if action == "install":
+            TaskService(POLICY, audit=audit, clock=clock)
+        elif action == "bind":
+            _bind(service, TASK, BUILDER, 1)
+        elif action == "read":
+            old.run(Right.READ, "task-1", lambda: pytest.fail("unavailable clock"))
+        elif action == "discover":
+            old.pointer()
+        else:
+            service.replace(POLICY if action == "invalid" else replacement)
+    assert error.value is signal
+    interrupted = False
+    expected = "install" if action in {"replace", "invalid"} else action
+    assert attempts and attempts[0].action == expected and not attempts[0].allowed
+    assert all(e.time is None for e in attempts)
+    if action == "replace":
+        assert [e.actor for e in attempts if e.action == "revoke"] == [BUILDER, REVIEWER]
+        with pytest.raises(PermissionError):
+            old.run(Right.READ, "task-1", lambda: pytest.fail("old grant survived"))
+        with pytest.raises(PermissionError):
+            _bind(service, TASK, BUILDER, 1)
+        service.replace(replacement)
+    else:
+        assert len(attempts) == 1
+        assert old.pointer() == ("task-1", 1)
+
+
+@pytest.mark.parametrize("fail_at", ["install", "revoke"])
+@pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
+def test_failed_policy_never_becomes_the_removal_audit_snapshot(fail_at, failure):
+    records = []
+
+    def audit(event):
+        if event.version == 2 and event.action == fail_at and event.allowed:
+            raise failure()
+        records.append(event)
+
+    service = TaskService(POLICY, audit=audit, clock=lambda: 100)
+    never_live = replace(REVIEWER, session="unbound")
+    second = replace(
+        POLICY, version=2, assignments=(POLICY.assignments[0], Assignment(never_live, 190, ALL))
+    )
+    with pytest.raises(failure):
+        service.replace(second)
+    with pytest.raises(ValueError):
+        service.replace(second)
+    with pytest.raises(PermissionError):
+        _bind(service, TASK, never_live, 2)
+    records.clear()
+    service.replace(replace(POLICY, version=3, assignments=()))
+    assert [(e.action, e.actor, e.version) for e in records] == [
+        ("install", None, 3),
+        ("revoke", BUILDER, 3),
+        ("revoke", REVIEWER, 3),
+    ]
+    records.clear()
+    service.replace(replace(POLICY, version=4, assignments=()))
+    assert [e.action for e in records] == ["install"]
