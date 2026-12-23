@@ -135,11 +135,16 @@ def _usable_task(pak: Mapping[str, Any], scope: Scope) -> bool:
     source = pak.get("source", {})
     if not isinstance(source, Mapping):
         return False
+
+    def complete(task: Any) -> bool:
+        # A partially clipped follow-up is still counted as present and does
+        # not set objective_shortened. Its trailing conditions can be missing.
+        return type(task) is str and bool(task.strip()) and "[shortened]" not in task
+
     if "reroute_metadata" not in pak:
         if source.get("platform") == "tokenpak_reroute":
             return False
-        task = pak.get("next_task")
-        return type(task) is str and bool(task.strip())
+        return complete(pak.get("next_task"))
     data = pak["reroute_metadata"]
     if not isinstance(data, Mapping):
         return False
@@ -148,8 +153,7 @@ def _usable_task(pak: Mapping[str, Any], scope: Scope) -> bool:
         data.get("source_session_id") == scope.source_session
         and data.get("objective_status") == "selected"
         and data.get("objective_shortened") is False
-        and type(task) is str
-        and bool(task.strip())
+        and complete(task)
         and data.get("uncertain_effects") == []
         and all(
             type(data.get(key)) is int and data[key] == 0
