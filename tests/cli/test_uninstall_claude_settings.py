@@ -5,11 +5,12 @@ import json
 import os
 import subprocess
 import sys
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
 
-from tokenpak.cli.commands import doctor, install, integrate, setup, uninstall
+from tokenpak.cli.commands import doctor, install, integrate, permissions, setup, uninstall
 
 DEFAULT_PROXY = "http://127.0.0.1:8766"
 
@@ -27,6 +28,90 @@ def settings_path(tmp_path, monkeypatch):
     path = install._settings_path()
     path.parent.mkdir()
     return path
+
+
+def _apply_tier(tier):
+    args = Namespace(
+        proxy_url=DEFAULT_PROXY,
+        apply=True,
+        revert=False,
+        client="claude-code",
+        all=False,
+        tier=tier,
+        yes=True,
+    )
+    assert integrate.run_integrate(args) == 0
+
+
+@pytest.mark.parametrize("tier", ["strict", "standard", "auto"])
+@pytest.mark.parametrize("prior", [None, "plan"])
+def test_soft_uninstall_restores_only_installed_mode(settings_path, prior, tier):
+    original = {"env": {"KEEP": "yes"}}
+    if prior:
+        original["permissions"] = {"defaultMode": prior}
+    install._atomic_write_settings(original)
+    _apply_tier(tier)
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert install._load_settings_for_update() == original
+
+
+def test_soft_uninstall_preserves_new_rules_and_removes_only_mode(settings_path):
+    _apply_tier("standard")
+    live = install._load_settings_for_update()
+    live["permissions"]["deny"] = ["WebFetch"]
+    install._atomic_write_settings(live)
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert install._load_settings_for_update()["permissions"] == {"deny": ["WebFetch"]}
+
+
+@pytest.mark.parametrize("newer", ["default", "plan", None])
+def test_soft_uninstall_preserves_user_mode_change(settings_path, newer):
+    install._atomic_write_settings({"permissions": {"defaultMode": "custom"}})
+    _apply_tier("standard")
+    live = install._load_settings_for_update()
+    live["permissions"] = {"defaultMode": newer} if newer else {}
+    install._atomic_write_settings(live)
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert install._load_settings_for_update()["permissions"] == live["permissions"]
+
+
+def test_repeated_apply_restores_pre_install_mode(settings_path):
+    install._atomic_write_settings({"permissions": {"defaultMode": "plan"}})
+    _apply_tier("strict")
+    _apply_tier("standard")
+    _apply_tier("standard")
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert install._load_settings_for_update()["permissions"] == {"defaultMode": "plan"}
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert install._load_settings_for_update()["permissions"] == {"defaultMode": "plan"}
+
+
+def test_new_explicit_choice_after_apply_belongs_to_user(settings_path):
+    _apply_tier("strict")
+    assert permissions.apply_claude_tier("strict").ok
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert install._load_settings_for_update()["permissions"] == {"defaultMode": "default"}
+
+
+def test_later_tier_starts_over_after_user_change(settings_path):
+    _apply_tier("standard")
+    current = install._load_settings_for_update()
+    current["permissions"]["defaultMode"] = "plan"
+    install._atomic_write_settings(current)
+    _apply_tier("strict")
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert install._load_settings_for_update()["permissions"] == {"defaultMode": "plan"}
+
+
+def test_unreadable_mode_backup_does_not_guess(settings_path):
+    install._atomic_write_settings({"permissions": {"defaultMode": "plan"}})
+    _apply_tier("strict")
+    install._latest_settings_backup().write_bytes(b"{")
+    before = settings_path.read_bytes()
+    assert "unreadable" in uninstall._routing_status()[1]
+    assert settings_path.read_bytes() == before
+    assert "unreadable" in uninstall._unroute_settings()[1]
+    assert install._load_settings_for_update()["permissions"] == {"defaultMode": "default"}
 
 
 @pytest.mark.parametrize("backup_kind", ["timestamped", "legacy"])
