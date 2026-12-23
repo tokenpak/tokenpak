@@ -41,8 +41,10 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, Optional
+from functools import partial
+from typing import TYPE_CHECKING, Any, Optional
 
 from .approvals import ContextApprovals, ReplyClaimLost, scope_key
 from .block_response import (
@@ -75,12 +77,23 @@ from .block_response import (
 from .block_response import (
     reprompt as build_reprompt,
 )
-from .contracts import GuardOutcome, OutcomeKind, PendingRequest, PreflightDecision, TIPDirective
+from .contracts import (
+    GuardOutcome,
+    OutcomeKind,
+    PendingRequest,
+    PreflightDecision,
+    RiskEstimate,
+    TIPDirective,
+)
 from .estimator import estimate as run_estimate
 from .intent import Intent, approval_fingerprint, approval_turn, has_human_text, parse_intent
 from .pending import PendingStore, hash_request
 from .policy import SpendGuardConfig, decide, load_config
 from .usage_anchor import project_or_none, reply_start
+
+if TYPE_CHECKING:
+    from .request_accounting import RequestAccounting
+    from .rolling_caps import CapBreach
 
 _log = logging.getLogger(__name__)
 
@@ -101,6 +114,16 @@ def _estimate_anchored(body: bytes, model: str, session_id: str):
         if projection
         else run_estimate(body, model)
     )
+
+
+_APPROVAL_USED = (
+    "The request was not sent, but its approval is used up. "
+    "Send a new request and approve it again."
+)
+_HOLD_USED = (
+    "The held request was not sent and is no longer held. "
+    "Send that request itself again, not the approval."
+)
 
 
 def _held_response(pending: PendingRequest) -> GuardOutcome:
@@ -220,6 +243,7 @@ def _resolve_pending_step(
     approvals: ContextApprovals,
     cfg: SpendGuardConfig,
     existing_pending: PendingRequest,
+    raw_body: bytes,
     forward_body: bytes,
     model: str,
     session_id: str,
@@ -233,6 +257,7 @@ def _resolve_pending_step(
     spent: list[bool],
     request_hash: str,
     defer_expired_discard: bool = False,
+    later: Optional[list[Callable[[], None]]] = None,
 ) -> tuple[
     Optional[GuardOutcome],
     bytes,
@@ -299,7 +324,13 @@ def _resolve_pending_step(
                 )
             approving = False
         # The text behind a used directive ("go") is used too.
-        if approving and (spent or approvals.reply_used(approval_key, reply_hash)):
+        if approving and (
+            spent
+            or approvals.reply_used(approval_key, reply_hash)
+            or approvals.answered_another(
+                approval_key, _reply_to(existing_pending, raw_body, reply_at)
+            )
+        ):
             if not expired:
                 return (
                     _held_response(existing_pending),
@@ -370,7 +401,8 @@ def _resolve_pending_step(
         if outcome is not None:
             if outcome.kind == "cancel":
                 approvals.revoke_session(session_scope_key, approval_key, session_id=session_id)
-            _audit(
+            write = partial(
+                _audit,
                 cfg,
                 outcome.audit_event or "pending",
                 session_id,
@@ -380,6 +412,10 @@ def _resolve_pending_step(
                 projected_tokens=existing_pending.projected_tokens,
                 tip=tip_directive,
             )
+            if later is None or outcome.kind == "cancel":
+                write()
+            else:
+                later.append(write)
             return outcome, forward_body, None, None, "", tip_directive, "", False
         return (
             None,
@@ -610,6 +646,7 @@ def prepare_inbound(
             approvals=approvals,
             cfg=cfg,
             existing_pending=existing_pending,
+            raw_body=body,
             forward_body=forward_body,
             model=model,
             session_id=session_id,
@@ -657,6 +694,8 @@ def resolve_cross_model_hold(
     ctx: InboundGuardContext,
     final_model: str,
     final_body: bytes,
+    *,
+    later: Optional[list[Callable[[], None]]] = None,
 ) -> InboundGuardResult:
     """Phase 2b: cross-model hold lookup BEFORE final outbound DLP.
 
@@ -667,6 +706,9 @@ def resolve_cross_model_hold(
     replay payload BEFORE final outbound DLP guarantees:
       - outbound DLP scans the actual replayed bytes ONCE, and
       - a DLP 403 block never consumes a hold or creates a persistent grant.
+
+    With ``later``, the audit row of a question goes there. The caller writes it
+    when it answers with the question, and not when a limit answers instead.
     """
     cfg = ctx.cfg
     if (
@@ -776,6 +818,7 @@ def resolve_cross_model_hold(
         approvals=approvals,
         cfg=cfg,
         existing_pending=model_pending,
+        raw_body=ctx.raw_body,
         forward_body=inbound_fwd,
         model=final_model,
         session_id=session_id,
@@ -789,6 +832,7 @@ def resolve_cross_model_hold(
         spent=spent_list,
         request_hash=hash_request(final_body, final_model),
         defer_expired_discard=True,
+        later=later,
     )
     if short_outcome is not None:
         return InboundGuardResult(outcome=short_outcome)
@@ -817,6 +861,212 @@ def resolve_cross_model_hold(
             cross_merged_held_blob=cross_merged_held_blob,
         )
     )
+
+
+def _agent(headers: Optional[dict[str, str]]) -> str:
+    """The agent that the request names, or ""."""
+    for name, value in (headers or {}).items():
+        if str(name).lower() == "x-tokenpak-agent":
+            return str(value).strip().lower()
+    return ""
+
+
+def _rolling_cap_check(
+    cfg: SpendGuardConfig,
+    headers: Optional[dict[str, str]],
+    est: RiskEstimate,
+) -> Optional[dict[str, Any]]:
+    """Arguments of the rolling-cap check for this request, or None without a cap."""
+    from .rolling_caps import RollingCapsConfig
+
+    agent_id = _agent(headers)
+    # A request without the header has no agent to charge, so only the
+    # fleet caps can restrain it, and only those that the operator set.
+    # With durable reservations the store checks such a request itself.
+    fleet_caps = {
+        name: cfg.fleet_cap(name, tagged=bool(agent_id))
+        for name in ("max_cost_usd", "max_tokens_total", "max_cache_read_tokens")
+    }
+    if not cfg.rolling_caps_enabled or not (
+        agent_id or (not cfg.reservations_enabled and any(cap > 0 for cap in fleet_caps.values()))
+    ):
+        return None
+    return {
+        "agent_id": agent_id,
+        "projected_cost_usd": float(est.projected_cost_usd),
+        "projected_input_tokens": int(est.projected_input_tokens),
+        "projected_output_tokens": int(est.projected_output_tokens),
+        # Estimator doesn't directly project cache_read; use ratio
+        # from est.cache_hit_ratio applied to projected_input_tokens
+        # as a conservative estimate.
+        "projected_cache_read_tokens": int(
+            est.projected_input_tokens * float(getattr(est, "cache_hit_ratio", 0.0) or 0.0)
+        ),
+        "config": RollingCapsConfig(
+            enabled=cfg.rolling_caps_enabled,
+            window_seconds=cfg.rolling_caps_window_seconds,
+            per_agent_max_cost_usd=cfg.rolling_caps_per_agent_max_cost_usd,
+            per_agent_max_tokens_total=cfg.rolling_caps_per_agent_max_tokens_total,
+            per_agent_max_cache_read_tokens=cfg.rolling_caps_per_agent_max_cache_read_tokens,
+            per_fleet_max_cost_usd=fleet_caps["max_cost_usd"],
+            per_fleet_max_tokens_total=int(fleet_caps["max_tokens_total"]),
+            per_fleet_max_cache_read_tokens=int(fleet_caps["max_cache_read_tokens"]),
+        ),
+    }
+
+
+def _refuse_rolling_cap(
+    cfg: SpendGuardConfig,
+    session_id: str,
+    breach: "CapBreach",
+    est: RiskEstimate,
+    tip: Optional[TIPDirective],
+) -> GuardOutcome:
+    """Audit and return the refusal of a rolling cap."""
+    from .block_response import build_rolling_cap_block
+
+    reason = f"rolling_cap_breach:{breach.cap_dimension}"
+    _audit(
+        cfg,
+        "rolling_cap_block",
+        session_id,
+        decision_str="rolling_cap_block",
+        reason=reason,
+        projected_cost=est.projected_cost_usd,
+        projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
+        tip=tip,
+    )
+    return GuardOutcome(
+        kind="block",
+        response_body=build_rolling_cap_block(breach),
+        http_status=402,
+        decision=PreflightDecision(
+            decision="block", reason=reason, requires_approval=False, risk=est
+        ),
+        audit_event="rolling_cap_block",
+    )
+
+
+def _refuse_limit(
+    cfg: SpendGuardConfig,
+    session_id: str,
+    decision: PreflightDecision,
+    est: RiskEstimate,
+    tip: Optional[TIPDirective],
+) -> GuardOutcome:
+    """Audit and return the refusal of a hard stop or of a cap without approval."""
+    hard = decision.decision == "hard_block"
+    kind: OutcomeKind = "hard_block" if hard else "block"
+    _audit(
+        cfg,
+        kind,
+        session_id,
+        decision_str=kind,
+        reason=decision.reason,
+        projected_cost=est.projected_cost_usd,
+        projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
+        tip=tip,
+    )
+    return GuardOutcome(
+        kind=kind,
+        response_body=build_hard_block(decision) if hard else build_block(decision),
+        http_status=402,
+        decision=decision,
+        audit_event=kind,
+    )
+
+
+def _commit_cancel(ctx: InboundGuardContext, approvals: ContextApprovals, final_model: str) -> None:
+    """Carry out the ``cancel`` that Phase 1 left for the end of the request."""
+    if ctx.deferred_cancel and not ctx.subagent:
+        approvals.revoke_session(
+            scope_key(ctx.session_id, "", ctx.headers),
+            scope_key(ctx.session_id, final_model, ctx.headers),
+            session_id=ctx.session_id,
+        )
+
+
+def mandatory_refusal(
+    ctx: Optional[InboundGuardContext],
+    final_body: bytes,
+    final_model: str,
+    *,
+    accounting: "RequestAccounting",
+    headers: Any,
+    request_id: str,
+) -> Optional[GuardOutcome]:
+    """The refusal of a limit that no approval can release, or None.
+
+    Covers the hard stops, the rolling caps, the session cap and the durable
+    caps. A ``cancel`` of the request is carried out first, whatever the answer
+    is. Apart from that nothing changes while the answer is None: no spend is
+    registered or reserved, no approval, hold or session mapping is touched and
+    no audit row is written. A request that goes on still needs
+    :func:`admit_final`. A refusal is final and writes its audit row.
+    """
+    from .audit import write_audit
+
+    if ctx is not None and ctx.cfg.enabled and ctx.deferred_cancel:
+        store = PendingStore(ctx.cfg.audit_db_path)
+        _commit_cancel(ctx, ContextApprovals(store.path), final_model)
+
+    est: Optional[RiskEstimate] = None
+    decision: Optional[PreflightDecision] = None
+    if ctx is not None and ctx.cfg.enabled:
+        from ._context_window import get_model_max_context
+        from .rolling_caps import _preview_rolling_caps
+        from .session_state import session_cumulative_cost
+
+        cfg, tip = ctx.cfg, ctx.tip_directive
+        est = _estimate_anchored(final_body, final_model, ctx.session_id)
+        cap_check = _rolling_cap_check(cfg, ctx.headers, est)
+        breach = _preview_rolling_caps(ctx.session_id, **cap_check) if cap_check else None
+        if breach is not None:
+            return _refuse_rolling_cap(cfg, ctx.session_id, breach, est, tip)
+        running = 0.0
+        if cfg.session_block_cost_usd > 0:
+            running = session_cumulative_cost(
+                ctx.session_id, window_seconds=cfg.session_window_seconds
+            )
+        decision = decide(
+            est,
+            cfg,
+            tip=tip,
+            session_running_cost_usd=running,
+            model_max_context_tokens=get_model_max_context(final_model),
+        )
+        estimate_only = tip is not None and tip.estimate_only
+        if decision.decision == "hard_block" or (
+            decision.decision == "block" and not decision.requires_approval and not estimate_only
+        ):
+            return _refuse_limit(cfg, ctx.session_id, decision, est, tip)
+        if estimate_only:
+            return None  # Admission answers with the estimate and sends nothing.
+    refusal = accounting.admit(
+        final_body,
+        final_model,
+        request_id,
+        headers,
+        precomputed_estimate=est,
+        precomputed_decision=decision,
+        preview=True,
+    )
+    if refusal is None:
+        return None
+    risk = est or (refusal.decision.risk if refusal.decision is not None else None)
+    write_audit(
+        accounting.config.audit_db_path,
+        event_type=refusal.audit_event or refusal.kind,
+        session_id=accounting.session_id,
+        decision_str=refusal.kind,
+        reason=refusal.decision.reason if refusal.decision else "durable_cap_breach",
+        projected_cost=risk.projected_cost_usd if risk else None,
+        projected_tokens=(
+            int(risk.projected_input_tokens) + int(risk.projected_output_tokens) if risk else None
+        ),
+        tip=ctx.tip_directive if ctx is not None else None,
+    )
+    return refusal
 
 
 def admit_final(
@@ -883,8 +1133,7 @@ def _admit_final(
 
     # Execute deferred Phase 1 maintenance writes now that Phase 2 (Reroute /
     # transforms / final outbound DLP) has succeeded.
-    if ctx.deferred_cancel and not subagent:
-        approvals.revoke_session(session_scope_key, approval_key, session_id=session_id)
+    _commit_cancel(ctx, approvals, final_model)
     if ctx.expired_to_discard:
         store.discard(ctx.expired_to_discard)
     if not subagent:
@@ -1042,80 +1291,17 @@ def _admit_final(
             admission_ticket = None
 
     try:
-        from .block_response import build_rolling_cap_block
-        from .rolling_caps import (
-            RollingCapsConfig,
-            check_rolling_caps_and_admit,
-            record_session_agent,
-        )
+        from .rolling_caps import check_rolling_caps_and_admit, record_session_agent
 
-        # Agent attribution — case-insensitive header lookup.
-        agent_id = ""
-        for hk, hv in (headers or {}).items():
-            if str(hk).lower() == "x-tokenpak-agent":
-                agent_id = str(hv).strip().lower()
-                break
-        if agent_id and session_id:
-            record_session_agent(session_id, agent_id)
-        # A request without the header has no agent to charge, so only the
-        # fleet caps can restrain it, and only those that the operator set.
-        # With durable reservations the store checks such a request itself.
-        fleet_caps = {
-            name: cfg.fleet_cap(name, tagged=bool(agent_id))
-            for name in ("max_cost_usd", "max_tokens_total", "max_cache_read_tokens")
-        }
-        if cfg.rolling_caps_enabled and (
-            agent_id
-            or (not cfg.reservations_enabled and any(cap > 0 for cap in fleet_caps.values()))
-        ):
-            rc_cfg = RollingCapsConfig(
-                enabled=cfg.rolling_caps_enabled,
-                window_seconds=cfg.rolling_caps_window_seconds,
-                per_agent_max_cost_usd=cfg.rolling_caps_per_agent_max_cost_usd,
-                per_agent_max_tokens_total=cfg.rolling_caps_per_agent_max_tokens_total,
-                per_agent_max_cache_read_tokens=cfg.rolling_caps_per_agent_max_cache_read_tokens,
-                per_fleet_max_cost_usd=fleet_caps["max_cost_usd"],
-                per_fleet_max_tokens_total=int(fleet_caps["max_tokens_total"]),
-                per_fleet_max_cache_read_tokens=int(fleet_caps["max_cache_read_tokens"]),
-            )
-            # Estimator doesn't directly project cache_read; use ratio
-            # from est.cache_hit_ratio applied to projected_input_tokens
-            # as a conservative estimate.
-            projected_cache_read = int(
-                est.projected_input_tokens * float(getattr(est, "cache_hit_ratio", 0.0) or 0.0)
-            )
+        cap_check = _rolling_cap_check(cfg, headers, est)
+        if cap_check is None:
+            record_session_agent(session_id, _agent(headers))
+        else:
             breach, admission_ticket = check_rolling_caps_and_admit(
-                agent_id=agent_id,
-                projected_cost_usd=float(est.projected_cost_usd),
-                projected_input_tokens=int(est.projected_input_tokens),
-                projected_output_tokens=int(est.projected_output_tokens),
-                projected_cache_read_tokens=projected_cache_read,
-                config=rc_cfg,
+                **cap_check, session_id=session_id
             )
             if breach is not None:
-                _audit(
-                    cfg,
-                    "rolling_cap_block",
-                    session_id,
-                    decision_str="rolling_cap_block",
-                    reason=f"rolling_cap_breach:{breach.cap_dimension}",
-                    projected_cost=est.projected_cost_usd,
-                    projected_tokens=int(est.projected_input_tokens)
-                    + int(est.projected_output_tokens),
-                    tip=tip_directive,
-                )
-                return GuardOutcome(
-                    kind="block",
-                    response_body=build_rolling_cap_block(breach),
-                    http_status=402,
-                    decision=PreflightDecision(
-                        decision="block",
-                        reason=f"rolling_cap_breach:{breach.cap_dimension}",
-                        requires_approval=False,
-                        risk=est,
-                    ),
-                    audit_event="rolling_cap_block",
-                )
+                return _refuse_rolling_cap(cfg, session_id, breach, est, tip_directive)
     except ImportError:
         # rolling_caps module not yet installed — skip silently
         pass
@@ -1239,6 +1425,12 @@ def _admit_final(
                 and session_id
                 and tip_directive.allow_scope in ("15m", "session")
             )
+            # A directive on a request that needs no approval takes none.
+            approval_used = (
+                decision.approved
+                and not has_persistent_grant
+                and (claim_turn or late_pending is not None)
+            )
             grant_created_in_tx = False
             if claim_turn and scope_replay is None and late_pending is None:
                 if not approvals.claim_reply(approval_key, tip_turn):
@@ -1251,6 +1443,7 @@ def _admit_final(
                         late_pending.pending_id,
                         late_reply_hash,
                         extra_reply_hash=tip_turn if claim_turn else "",
+                        answer=_reply_to(late_pending, ctx.raw_body, reply_at),
                         tip=tip_directive if has_persistent_grant else None,
                         risk=est if has_persistent_grant else None,
                         session_scope_key=session_scope_key,
@@ -1263,24 +1456,22 @@ def _admit_final(
                     return _held_response(late_pending)
                 grant_created_in_tx = has_persistent_grant
             if scope_replay is not None:
-                if claim_turn or has_persistent_grant:
-                    try:
-                        claimed = approvals.consume_held(
-                            approval_key,
-                            tip_turn if claim_turn else "",
-                            scope_replay.pending_id,
-                            tip=tip_directive if has_persistent_grant else None,
-                            risk=est if has_persistent_grant else None,
-                            grant_turn="" if late_pending is not None else directive_turn,
-                            session_scope_key=session_scope_key,
-                        )
-                    except ReplyClaimLost:
-                        _cancel_admission()
-                        return _evaluate_after_lost_claim()
-                    consumed = scope_replay if claimed else None
-                    grant_created_in_tx = bool(claimed and has_persistent_grant)
-                else:
-                    consumed = store.consume(scope_replay.pending_id)
+                try:
+                    claimed = approvals.consume_held(
+                        approval_key,
+                        tip_turn if claim_turn else "",
+                        scope_replay.pending_id,
+                        answer=_reply_to(scope_replay, ctx.raw_body, reply_at),
+                        tip=tip_directive if has_persistent_grant else None,
+                        risk=est if has_persistent_grant else None,
+                        grant_turn="" if late_pending is not None else directive_turn,
+                        session_scope_key=session_scope_key,
+                    )
+                except ReplyClaimLost:
+                    _cancel_admission()
+                    return _evaluate_after_lost_claim()
+                consumed = scope_replay if claimed else None
+                grant_created_in_tx = bool(claimed and has_persistent_grant)
                 if consumed is None:
                     _cancel_admission()
                     latest_row = store.get_by_id(scope_replay.pending_id)
@@ -1327,6 +1518,7 @@ def _admit_final(
                     pending_id=consumed.pending_id,
                     admission_ticket=admission_ticket,
                     audit_event="replay",
+                    approval_used=_HOLD_USED if has_persistent_grant else _APPROVAL_USED,
                 )
             if decision.decision == "warn":
                 # Advisory only: queued so the forwarded request does not wait.
@@ -1357,50 +1549,22 @@ def _admit_final(
                 )
             kind: OutcomeKind = "forward_modified" if forward_body is not body else "forward"
             return GuardOutcome(
-                kind=kind, body=forward_body, decision=decision, admission_ticket=admission_ticket
+                kind=kind,
+                body=forward_body,
+                decision=decision,
+                admission_ticket=admission_ticket,
+                approval_used=_APPROVAL_USED if approval_used else "",
             )
 
         # ── Hard-block → return immediately, no pending stored
         if decision.decision == "hard_block":
             _cancel_admission()
-            _audit(
-                cfg,
-                "hard_block",
-                session_id,
-                decision_str="hard_block",
-                reason=decision.reason,
-                projected_cost=est.projected_cost_usd,
-                projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
-                tip=tip_directive,
-            )
-            return GuardOutcome(
-                kind="hard_block",
-                response_body=build_hard_block(decision),
-                http_status=402,
-                decision=decision,
-                audit_event="hard_block",
-            )
+            return _refuse_limit(cfg, session_id, decision, est, tip_directive)
 
         # ── Block → store pending atomically, return block JSON
         _cancel_admission()  # blocked requests never reach the provider
         if not decision.requires_approval:
-            _audit(
-                cfg,
-                "block",
-                session_id,
-                decision_str="block",
-                reason=decision.reason,
-                projected_cost=est.projected_cost_usd,
-                projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
-                tip=tip_directive,
-            )
-            return GuardOutcome(
-                kind="block",
-                response_body=build_block(decision),
-                http_status=402,
-                decision=decision,
-                audit_event="block",
-            )
+            return _refuse_limit(cfg, session_id, decision, est, tip_directive)
         if scope_replay is not None:
             # An approval outside this band's scope leaves the original hold
             # available for a one-request approval, without adding another row.
@@ -1557,6 +1721,12 @@ def evaluate(
     return outcome
 
 
+def _reply_to(pending: PendingRequest, body: bytes, reply_at: int) -> tuple[str, str]:
+    """The keys of a reply, and of that reply together with the question of a hold."""
+    reply = f"reply:{approval_turn(body, reply_at)}"
+    return reply, f"{reply}:{approval_turn(pending.raw_request_blob)}"
+
+
 def _question(pending: PendingRequest, body: bytes) -> str:
     """The key that connects a hold with the message it is for, as the client sent it."""
     return f"{pending.pending_id}:{approval_turn(body)}"
@@ -1613,8 +1783,6 @@ def _one_request_tip(tip: Optional[TIPDirective]) -> bool:
 
 def _synthetic_decision(recent: PendingRequest) -> PreflightDecision:
     """Reconstruct a minimal PreflightDecision for anti-loop block responses."""
-    from .contracts import PreflightDecision, RiskEstimate
-
     risk = RiskEstimate(
         model=recent.model,
         current_context_tokens=0,

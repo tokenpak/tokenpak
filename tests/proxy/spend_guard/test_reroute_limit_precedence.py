@@ -1,0 +1,891 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Mandatory limits go before an enforced Session Reroute.
+
+A limit that no approval can release (hard stop, rolling cap, session cap,
+durable reservation cap) must answer the request itself. The retryable reroute
+recommendation is for requests that the limits would let through.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+import pytest
+
+from tokenpak.proxy import circuit_breaker
+from tokenpak.proxy import server as server_module
+from tokenpak.proxy import tokenpak_guard as guard
+from tokenpak.proxy.monitor import Monitor
+from tokenpak.proxy.reroute import ERR_REROUTE_RECOMMENDED
+from tokenpak.proxy.server import ProxyServer
+from tokenpak.proxy.tokenpak_guard import _sqlite, orchestrator, rolling_caps, usage_anchor
+from tokenpak.proxy.tokenpak_guard.pending import reset_schema_cache_for_testing
+from tokenpak.proxy.tokenpak_guard.reservation import ReservationStore
+
+pytestmark = pytest.mark.needs_proxy
+
+HARD = "tokenpak_spend_guard_hard_blocked"
+SOFT = "tokenpak_spend_guard_blocked"
+ROLLING = "tokenpak_spend_guard_rolling_cap_blocked"
+RESERVED = "tokenpak_spend_guard_reservation_blocked"
+_CHUNK = (
+    "We are refactoring billing_ledger.py to enforce SQLite WAL transaction locks, idempotent "
+    "ledger commits and Stripe invoice reconciliation. Check reconcile_invoice() semantics. "
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    settings = {
+        "TOKENPAK_HOME": str(tmp_path / "home"),
+        "TOKENPAK_DB": str(tmp_path / "monitor.db"),
+        "TOKENPAK_MONITOR_DB": str(tmp_path / "monitor.db"),
+        "TOKENPAK_GUARD_AUDIT_DB": str(tmp_path / "guard.db"),
+        "TOKENPAK_GUARD_ENABLED": "1",
+        "TOKENPAK_GUARD_RESERVATIONS_ENABLED": "0",
+        "TOKENPAK_DLP_ENABLED": "0",
+        "TOKENPAK_VAULT_INDEX": "0",
+        "TOKENPAK_MODE": "hybrid",
+        "TOKENPAK_REROUTE_ENABLED": "1",
+        "TOKENPAK_REROUTE_MODE": "enforce",
+        "TOKENPAK_REROUTE_WRITE_HANDOFF": "1",
+        "TOKENPAK_REROUTE_HANDOFF_DIR": str(tmp_path / "handoffs"),
+    }
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("tokenpak.proxy.config.MONITOR_DB", str(tmp_path / "monitor.db"))
+
+    def reset() -> None:
+        usage_anchor.reset_for_testing()
+        reset_schema_cache_for_testing()
+        rolling_caps.reset_caches_for_testing()
+
+    reset()
+    yield
+    reset()
+
+
+class _Rig:
+    def __init__(self, tmp_path: Path, hook: Callable[..., Any] | None = None) -> None:
+        self.dir = tmp_path
+        self.sent: list[bytes] = []
+        self.status = 200
+        rig = self
+
+        class _Upstream(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                rig.sent.append(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                raw = json.dumps(
+                    {
+                        "id": "chatcmpl-1",
+                        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                        "usage": {"prompt_tokens": 500, "completion_tokens": 5},
+                    }
+                ).encode()
+                self.send_response(rig.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_args: Any) -> None:
+                pass
+
+        self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.upstream.server_address[1]}/v1/chat/completions"
+        self.proxy = ProxyServer(
+            host="127.0.0.1", port=0, intercept_hosts={"127.0.0.1"}, request_hook=hook
+        )
+        self.proxy.start(blocking=False)
+
+    def post(self, body: dict[str, Any], **headers: str) -> httpx.Response:
+        proxy = f"http://127.0.0.1:{self.proxy.port}"
+        with httpx.Client(proxy=proxy, timeout=30) as client:
+            return client.post(
+                self.url,
+                json=body,
+                headers={
+                    "Authorization": "Bearer " + "sk-" + "test",
+                    **{"X-TokenPak-Session": "sess-limits"},
+                    **{k.replace("_", "-"): v for k, v in headers.items()},
+                },
+            )
+
+    def rows(self, table: str, column: str) -> list[Any]:
+        path = self.dir / "guard.db"
+        if not path.exists():
+            return []
+        with closing(sqlite3.connect(path)) as conn:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            ).fetchone():
+                return []
+            return [row[0] for row in conn.execute(f"SELECT {column} FROM {table}")]
+
+    @property
+    def audits(self) -> list[Any]:
+        return self.rows("spend_guard_audit", "event_type")
+
+    @property
+    def holds(self) -> list[Any]:
+        return self.rows("pending_requests", "status")
+
+    @property
+    def handoffs(self) -> list[Path]:
+        return list((self.dir / "handoffs").glob("*"))
+
+    def close(self) -> None:
+        self.proxy.stop()
+        self.upstream.shutdown()
+        self.upstream.server_close()
+
+
+@pytest.fixture
+def rig(tmp_path: Path):
+    made: list[_Rig] = []
+
+    def make(hook: Callable[..., Any] | None = None) -> _Rig:
+        made.append(_Rig(tmp_path, hook))
+        return made[-1]
+
+    yield make
+    for item in made:
+        item.close()
+
+
+def _request(last: str = "Now write a haiku about autumn leaves.", **extra: Any) -> dict[str, Any]:
+    """About 25,000 input tokens of history, which Session Reroute would shed."""
+    return {
+        "model": "gpt-4o",
+        "max_tokens": 128,
+        "messages": [
+            {"role": "user", "content": "Audit billing_ledger.py."},
+            {"role": "assistant", "content": _CHUNK * 600},
+            {"role": "user", "content": last},
+        ],
+        **extra,
+    }
+
+
+def _error(resp: httpx.Response) -> dict[str, Any]:
+    assert resp.status_code == 402, resp.text[:300]
+    return resp.json()["error"]
+
+
+_HARD_STOP = {
+    "TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT": "5",
+    "TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT": "10",
+}
+_LIMITS = {
+    "context_hard_stop": (_HARD_STOP, "gpt-4o", {}, HARD, ["hard_block"]),
+    "hard_dollar_stop": (
+        {"TOKENPAK_GUARD_HARD_BLOCK_COST_USD": "0.01"},
+        "gpt-4o",
+        {},
+        HARD,
+        ["hard_block"],
+    ),
+    "hard_token_stop_unknown_window": (
+        {"TOKENPAK_GUARD_BLOCK_TOKENS": "5000", "TOKENPAK_GUARD_HARD_BLOCK_TOKENS": "10000"},
+        "acme-model-without-window",
+        {},
+        HARD,
+        ["hard_block"],
+    ),
+    "session_cap": (
+        {"TOKENPAK_GUARD_SESSION_BLOCK_COST_USD": "0.01"},
+        "gpt-4o",
+        {},
+        SOFT,
+        ["block"],
+    ),
+    "agent_dollar_cap": (
+        {"TOKENPAK_GUARD_ROLLING_PER_AGENT_COST_USD": "0.01"},
+        "gpt-4o",
+        {"X_TokenPak_Agent": "builder"},
+        ROLLING,
+        ["rolling_cap_block"],
+    ),
+    "agent_token_cap": (
+        {"TOKENPAK_GUARD_ROLLING_PER_AGENT_TOKENS": "1000"},
+        "gpt-4o",
+        {"X_TokenPak_Agent": "builder"},
+        ROLLING,
+        ["rolling_cap_block"],
+    ),
+    "explicit_fleet_dollar_cap": (
+        {"TOKENPAK_GUARD_ROLLING_PER_FLEET_COST_USD": "0.01"},
+        "gpt-4o",
+        {},
+        ROLLING,
+        ["rolling_cap_block"],
+    ),
+    "explicit_fleet_token_cap": (
+        {"TOKENPAK_GUARD_ROLLING_PER_FLEET_TOKENS": "1000"},
+        "gpt-4o",
+        {},
+        ROLLING,
+        ["rolling_cap_block"],
+    ),
+    "durable_reservation_cap": (
+        {
+            "TOKENPAK_GUARD_RESERVATIONS_ENABLED": "1",
+            "TOKENPAK_GUARD_ROLLING_PER_AGENT_COST_USD": "0.01",
+        },
+        "gpt-4o",
+        {"X_TokenPak_Agent": "builder"},
+        RESERVED,
+        ["reservation_block"],
+    ),
+}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("limit", sorted(_LIMITS))
+def test_mandatory_limit_answers_before_enforced_reroute(
+    rig, monkeypatch: pytest.MonkeyPatch, limit: str, stream: bool
+):
+    env, model, headers, error_type, audits = _LIMITS[limit]
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    r = rig()
+    error = _error(r.post(_request(model=model, stream=stream), **headers))
+    assert error["type"] == error_type
+    if error_type == SOFT:
+        assert error["reason"] == "session_cumulative_cost_exceeded"
+    assert (r.sent, r.audits, r.holds, r.handoffs) == ([], audits, [], [])
+    assert rolling_caps._INFLIGHT == {}
+    assert r.rows("budget_reservations", "status") == []
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"])
+@pytest.mark.parametrize("soft_limit", [False, True])
+def test_reroute_still_pauses_below_the_mandatory_limits(
+    rig, monkeypatch: pytest.MonkeyPatch, soft_limit: bool, reservations: str
+):
+    """The check before the pause leaves no hold, audit row, ticket or reservation."""
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    if soft_limit:
+        monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    r = rig()
+    resp = r.post(_request(), X_TokenPak_Agent="builder")
+    error = _error(resp)
+    assert error["type"] == ERR_REROUTE_RECOMMENDED
+    assert resp.headers["X-TokenPak-Reroute-Mode"] == "enforce"
+    assert [str(p) for p in r.handoffs] == [error["handoff_pak_path"]]
+    assert resp.headers["X-TokenPak-Reroute-Handoff-Path"] == error["handoff_pak_path"]
+    saved = json.loads(r.handoffs[0].read_text(encoding="utf-8"))
+    assert saved["seed_prompt"] == error["seed_prompt"]
+    assert (r.sent, r.audits, r.holds) == ([], [], [])
+    assert rolling_caps._INFLIGHT == {}
+    assert r.rows("budget_reservations", "status") == []
+
+
+def _replace_history(content: str, model: str = "gpt-4o") -> Callable[..., Any]:
+    def hook(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+        data = json.loads(body)
+        data["messages"][1]["content"] = content
+        data["model"] = model
+        return json.dumps(data).encode(), 100, 100, 0
+
+    return hook
+
+
+@pytest.mark.parametrize(
+    ("hook", "expected"),
+    [
+        (_replace_history(_CHUNK * 2400), HARD),  # Grows past the hard stop.
+        (_replace_history(_CHUNK * 600, "gpt-4"), HARD),  # Changes to a small window.
+        (_replace_history("short"), ERR_REROUTE_RECOMMENDED),  # Shrinks below it.
+    ],
+    ids=["grows", "smaller_window", "shrinks"],
+)
+def test_limits_are_checked_on_the_final_body_and_model(
+    rig, monkeypatch: pytest.MonkeyPatch, hook: Any, expected: str
+):
+    percent = "10" if expected == ERR_REROUTE_RECOMMENDED else "60"
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT", percent)
+    r = rig(hook)
+    assert _error(r.post(_request()))["type"] == expected
+    assert r.sent == []
+    assert r.audits == (["hard_block"] if expected == HARD else [])
+    assert len(r.handoffs) == (0 if expected == HARD else 1)
+
+
+def test_skip_directive_at_a_hard_stop_writes_no_handoff_file(rig, monkeypatch: pytest.MonkeyPatch):
+    for name, value in _HARD_STOP.items():
+        monkeypatch.setenv(name, value)
+    r = rig()
+    assert _error(r.post(_request("[TPK: reroute=skip] Go on.")))["type"] == HARD
+    assert (r.sent, r.audits, r.holds, r.handoffs) == ([], ["hard_block"], [], [])
+
+
+def test_skip_directive_below_the_limits_sends_once_and_keeps_the_file(rig):
+    r = rig()
+    resp = r.post(_request("[TPK: reroute=skip] Go on."))
+    assert resp.status_code == 200
+    assert resp.headers["X-TokenPak-Reroute-Bypassed"] == "true"
+    assert [str(p) for p in r.handoffs] == [resp.headers["X-TokenPak-Reroute-Handoff-Path"]]
+    assert len(r.sent) == 1
+
+
+def test_skip_then_yes_releases_the_hold_with_one_send(rig, monkeypatch: pytest.MonkeyPatch):
+    """The user skipped the reroute for this request, so ``yes`` is not paused again."""
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    r = rig()
+    held = _request("[TPK: reroute=skip] Go on.")
+    assert _error(r.post(held))["type"] == SOFT
+    assert (r.holds, r.handoffs) == (["pending"], [])
+    held["messages"].append({"role": "user", "content": "yes"})
+    assert r.post(held).status_code == 200
+    assert len(r.sent) == 1
+    assert r.holds == ["consumed"]
+
+
+_CHECK = "tokenpak.proxy.tokenpak_guard.orchestrator.mandatory_refusal"
+
+
+@pytest.mark.parametrize(
+    ("error", "status"), [(sqlite3.OperationalError("database is locked"), 503), (KeyError(), 402)]
+)
+def test_failed_limit_check_refuses_and_takes_nothing(
+    rig, monkeypatch: pytest.MonkeyPatch, error: Exception, status: int
+):
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise error
+
+    monkeypatch.setattr(guard, "_LOCK_RETRY_BACKOFF_SEC", (0.01,))
+    monkeypatch.setattr(_CHECK, fail)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    r = rig()
+    resp = r.post(_request())
+    assert resp.status_code == status
+    assert resp.json()["error"]["type"] != ERR_REROUTE_RECOMMENDED
+    assert (r.sent, r.audits, r.holds, r.handoffs) == ([], [], [], [])
+
+
+def _memory() -> tuple[Any, ...]:
+    return (
+        dict(rolling_caps._SESSION_AGENT),
+        dict(rolling_caps._USAGE_CACHE),
+        dict(rolling_caps._INFLIGHT),
+        dict(usage_anchor._ANCHORS),
+    )
+
+
+def _dump(folder: Path) -> dict[str, list[Any]]:
+    tables: dict[str, list[Any]] = {}
+    for name in ("guard.db", "monitor.db"):
+        with closing(sqlite3.connect(folder / name)) as conn:
+            found = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            for (table,) in found:
+                tables[f"{name}:{table}"] = conn.execute(f"SELECT * FROM {table}").fetchall()
+    return tables
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"])
+def test_check_before_the_pause_changes_nothing(
+    rig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reservations: str
+):
+    """The same tables and memory before and after.
+
+    Only the durable check writes, in one transaction that it rolls back.
+    """
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_SESSION_BLOCK_COST_USD", "50")
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_AGENT_COST_USD", "50")
+    rolling_caps.record_session_agent("sess-limits", "planner")
+    rolling_caps._INFLIGHT["old"] = ("planner", 1.0, 1, 1, time.time() - 5000)
+    ref = object()
+    statements: list[str] = []
+    results: list[Any] = []
+    real, connect = server_module._ProxyHandler._mandatory_refusal, sqlite3.connect
+
+    def traced(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    def no_writer(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("the check opened a write transaction")
+
+    def check(self: Any, *args: Any) -> Any:
+        self._guard_accounting.ref = ref
+        before = _dump(tmp_path), _memory()
+        with monkeypatch.context() as mp:
+            mp.setattr(sqlite3, "connect", traced)
+            mp.setattr(_sqlite, "writer", no_writer)
+            outcome = real(self, *args)
+        results.append((outcome, (_dump(tmp_path), _memory()) == before))
+        assert self._guard_accounting.ref is ref
+        self._guard_accounting.ref = None
+        return outcome
+
+    monkeypatch.setattr(server_module._ProxyHandler, "_mandatory_refusal", check)
+    r = rig()
+    error = _error(r.post(_request("[TPK: max=$5] Go on."), X_TokenPak_Agent="builder"))
+    assert error["type"] == ERR_REROUTE_RECOMMENDED
+    assert results == [(None, True)]
+    assert statements
+    reads = [text for text in statements if text.split()[0].upper() in ("SELECT", "PRAGMA")]
+    others = [text.upper() for text in statements if text not in reads]
+    if reservations == "1":
+        start = others.index("BEGIN IMMEDIATE")
+        assert others[start:].count("ROLLBACK") == 1
+        others = others[:start] + others[others.index("ROLLBACK") + 1 :]
+    assert set(others) <= {"BEGIN"}
+    assert not [text for text in reads if "=" in text[:40]]
+    assert (r.audits, r.holds) == ([], [])
+
+
+def _record(folder: Path, session: str, cost: float) -> None:
+    with closing(sqlite3.connect(folder / "monitor.db")) as conn:
+        conn.execute(
+            "INSERT INTO requests (timestamp, model, session_id, estimated_cost, input_tokens, "
+            "output_tokens, status_code) VALUES (?, 'gpt-4o', ?, ?, 10, 10, 200)",
+            (time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 60)), session, cost),
+        )
+        conn.commit()
+
+
+def test_paused_request_leaves_the_session_with_its_agent(
+    rig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The spend of one agent does not move to another agent that was only paused."""
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_AGENT_COST_USD", "1.10")
+    r = rig()
+    rolling_caps.record_session_agent("sess-limits", "agent-a")
+    _record(tmp_path, "sess-limits", 1.09)
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_AGENT_COST_USD", "50")
+    paused = _error(r.post(_request(), X_TokenPak_Agent="agent-b"))
+    assert paused["type"] == ERR_REROUTE_RECOMMENDED
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_AGENT_COST_USD", "1.10")
+    other = {"X_TokenPak_Agent": "agent-a", "X_TokenPak_Session": "sess-other"}
+    assert _error(r.post(_request(), **other))["type"] == ROLLING
+
+
+@pytest.mark.parametrize("cap,refused", [(100, False), (70, True)])
+def test_preview_counts_a_request_once_until_its_row_is_reported(
+    tmp_path: Path, cap: int, refused: bool
+):
+    """The row of a request is committed, and the report of it takes long."""
+    with closing(sqlite3.connect(tmp_path / "monitor.db")) as conn:
+        conn.execute(
+            "CREATE TABLE requests (timestamp TEXT, session_id TEXT, input_tokens INTEGER, "
+            "output_tokens INTEGER, cache_read_tokens INTEGER, estimated_cost REAL, model TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO requests VALUES (?, 's', 50, 0, 0, 0, 'gpt-4o')",
+            (time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 60)),),
+        )
+        conn.commit()
+    rolling_caps.admit_pending_spend("", 0.0, 50, 0)
+    breach = rolling_caps._preview_rolling_caps(
+        "s",
+        agent_id="",
+        projected_cost_usd=0.0,
+        projected_input_tokens=30,
+        projected_output_tokens=0,
+        projected_cache_read_tokens=0,
+        config=rolling_caps.RollingCapsConfig(per_fleet_max_tokens_total=cap),
+    )
+    assert (breach is not None) is refused
+    assert breach is None or breach.used == 50
+
+
+def test_spend_that_cannot_be_measured_refuses_before_the_pause(
+    rig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The check gives the answer of the admission, and writes no handoff file."""
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_FLEET_COST_USD", "50")
+    r = rig()
+    _record(tmp_path, "other", -1.0)
+    paused = _error(r.post(_request()))
+    skipped = _error(r.post(_request("[TPK: reroute=skip] Go on.")))
+    assert paused["reason"] == skipped["reason"] == "spend_guard_state_unavailable"
+    assert (r.sent, r.handoffs) == ([], [])
+
+
+def test_session_that_changes_its_agent_counts_at_once(tmp_path: Path):
+    """A total of the agent from before that is not used again."""
+    with closing(sqlite3.connect(tmp_path / "monitor.db")) as conn:
+        conn.execute(
+            "CREATE TABLE requests (timestamp TEXT, session_id TEXT, input_tokens INTEGER, "
+            "output_tokens INTEGER, cache_read_tokens INTEGER, estimated_cost REAL, model TEXT, "
+            "status_code INTEGER)"
+        )
+        conn.commit()
+    _record(tmp_path, "s", 1.09)
+    rolling_caps.record_session_agent("s", "planner")
+
+    def cost(agent: str) -> float:
+        usage = rolling_caps.compute_rolling_usage(agent, 3600)
+        assert usage is not None
+        return usage["agent_cost_usd"]
+
+    assert (cost("planner"), cost("builder")) == (1.09, 0.0)
+    rolling_caps.record_session_agent("s", "builder")
+    assert (cost("planner"), cost("builder")) == (0.0, 1.09)
+
+
+@pytest.mark.parametrize("chunks,expected", [(600, HARD), (30, "tokenpak_spend_guard_reprompt")])
+def test_hard_stop_answers_before_the_question_of_another_hold(
+    rig, monkeypatch: pytest.MonkeyPatch, chunks: int, expected: str
+):
+    """A transform moves the request to a model that has a waiting hold."""
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT", "60")
+    small = _request("Delete the old ledger.", model="gpt-4")
+    small["messages"][1]["content"] = _CHUNK * 20
+
+    def to_gpt_4(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+        data = json.loads(body)
+        data["model"] = "gpt-4"
+        data["messages"][1]["content"] = data["messages"][1]["content"][: len(_CHUNK) * chunks]
+        return json.dumps(data).encode(), 100, 100, 0
+
+    r = rig(to_gpt_4)
+    assert _error(r.post(small))["type"] == SOFT
+    assert r.holds == ["pending"]
+    assert _error(r.post(_request("What is next?")))["type"] == expected
+    assert (r.sent, r.holds) == ([], ["pending"])
+    assert r.audits == ["block", "hard_block" if expected == HARD else "reprompt"]
+
+
+def test_question_of_another_hold_is_judged_on_the_final_body(rig, monkeypatch: pytest.MonkeyPatch):
+    """The redaction makes the request small enough, so the question stays."""
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT", "60")
+    secret = "sk-" + "ant-api03-" + "Ab3dEf6hIj9kLm2nOp5q" * 4
+
+    def to_gpt_4(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+        data = json.loads(body)
+        data["model"] = "gpt-4"
+        text = data["messages"][1]["content"][: len(_CHUNK) * 30]
+        data["messages"][1]["content"] = text + f" {secret}" * 190
+        return json.dumps(data).encode(), 100, 100, 0
+
+    r = rig(to_gpt_4)
+    small = _request("Delete the old ledger.", model="gpt-4")
+    small["messages"][1]["content"] = _CHUNK * 20
+    assert _error(r.post(small))["type"] == SOFT
+    assert _error(r.post(_request("What is next?")))["type"] == "tokenpak_spend_guard_reprompt"
+    assert r.audits == ["block", "reprompt"]
+
+
+def test_usage_database_is_looked_up_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    calls: list[Any] = []
+    real = rolling_caps._path
+    monkeypatch.setattr(rolling_caps, "_path", lambda path: calls.append(path) or real(path))
+    assert rolling_caps.compute_rolling_usage("builder", 3600) is not None
+    assert len(calls) == 1
+
+
+def test_check_counts_the_session_of_the_request_itself(
+    rig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_AGENT_COST_USD", "1.10")
+    r = rig()
+    _record(tmp_path, "sess-limits", 1.09)
+    error = _error(r.post(_request(), X_TokenPak_Agent="builder"))
+    assert (error["type"], r.audits) == (ROLLING, ["rolling_cap_block"])
+
+
+@pytest.mark.parametrize("directive", ["", "[TPK: reroute=skip] ", "[TPK: allow=once] "])
+def test_durable_refusal_makes_no_hold_and_uses_no_approval(
+    rig, monkeypatch: pytest.MonkeyPatch, directive: str
+):
+    """No approval can release a durable cap, so the user is not asked for one."""
+    for name, value in _LIMITS["durable_reservation_cap"][0].items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    r = rig()
+    error = _error(r.post(_request(directive + "Go on."), X_TokenPak_Agent="builder"))
+    assert error["type"] == RESERVED
+    assert (r.sent, r.audits, r.holds, r.handoffs) == ([], ["reservation_block"], [], [])
+    assert r.rows("budget_reservations", "status") == []
+
+
+@pytest.mark.parametrize("limit", ["durable_reservation_cap", "context_hard_stop"])
+def test_open_circuit_does_not_replace_a_known_refusal(
+    rig, monkeypatch: pytest.MonkeyPatch, limit: str
+):
+    env, model, headers, error_type, audits = _LIMITS[limit]
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(
+        circuit_breaker.CircuitBreakerRegistry, "allow_request", lambda *_a, **_k: False
+    )
+    r = rig()
+    assert _error(r.post(_request(model=model), **headers))["type"] == error_type
+    assert r.audits == audits
+
+
+def test_cancel_in_a_refused_request_still_ends_the_grant(rig, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    r = rig()
+    grant = _request("[TPK: allow=session reroute=skip] Go on.")
+    assert r.post(grant).status_code == 200
+    assert len(r.rows("context_approvals", "scope_key")) == 1
+    monkeypatch.setenv("TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT", "10")
+    assert _error(r.post(_request("[TPK: cancel] Write a haiku instead.")))["type"] == HARD
+    assert r.rows("context_approvals", "scope_key") == []
+
+
+@pytest.mark.parametrize("answer", ["check_raises", "pause"])
+def test_cancel_counts_whatever_the_answer_is(
+    rig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str
+):
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    r = rig()
+    grant = _request("[TPK: allow=session reroute=skip] Go on.")
+    assert r.post(grant).status_code == 200
+    assert len(r.rows("context_approvals", "scope_key")) == 1
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+    text, expected = "[TPK: cancel] Write a haiku.", ERR_REROUTE_RECOMMENDED
+    if answer == "check_raises":
+        monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "1")
+        monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_FLEET_COST_USD", "50")
+        _record(tmp_path, "other", -1.0)
+        text, expected = "[TPK: cancel reroute=skip] Write a haiku.", SOFT
+    assert _error(r.post(_request(text)))["type"] == expected
+    assert r.rows("context_approvals", "scope_key") == []
+    assert len(r.sent) == 1
+
+
+def test_check_judges_the_id_of_the_request(rig, monkeypatch: pytest.MonkeyPatch):
+    """An id that the admission refuses gives no pause and no handoff file."""
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "1")
+    r = rig()
+    error = _error(r.post(_request(), X_Request_ID="a" * 513))
+    assert error["reason"] == "spend_guard_state_unavailable"
+    assert (r.sent, r.handoffs) == ([], [])
+
+
+@pytest.mark.parametrize("agent", ["builder", ""])
+def test_check_and_admission_read_the_same_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: str
+):
+    """Also when a row has left the window and the cached usage still has it."""
+    Monitor(tmp_path / "monitor.db")
+    _record(tmp_path, "s", 1.09)
+    rolling_caps.record_session_agent("s", agent)
+    config = rolling_caps.RollingCapsConfig(
+        per_agent_max_cost_usd=1.1, per_fleet_max_cost_usd=1.1, window_seconds=120
+    )
+    check = (agent, 0.06, 10, 10, 0, config)
+    names = (
+        "agent_id",
+        "projected_cost_usd",
+        "projected_input_tokens",
+        "projected_output_tokens",
+        "projected_cache_read_tokens",
+        "config",
+    )
+
+    def both() -> list[bool]:
+        first = rolling_caps._preview_rolling_caps("s", **dict(zip(names, check)))
+        second, _ = rolling_caps.check_rolling_caps_and_admit(*check)
+        return [first is not None, second is not None]
+
+    assert both() == [True, True]
+    with closing(sqlite3.connect(tmp_path / "monitor.db")) as conn:
+        conn.execute("DELETE FROM requests")
+        conn.commit()
+    assert both() == [True, True]
+    rolling_caps._USAGE_CACHE.clear()
+    assert both() == [False, False]
+
+
+def test_session_does_not_move_between_the_record_and_the_check(rig, tmp_path: Path, monkeypatch):
+    """Another agent takes the session at the worst moment. The spend still counts."""
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_AGENT_COST_USD", "1.10")
+    r = rig()
+    _record(tmp_path, "sess-limits", 1.09)
+    assert _error(r.post(_request("One."), X_TokenPak_Agent="a"))["type"] == ROLLING
+    real = rolling_caps.record_session_agent
+    other: list[threading.Thread] = []
+
+    def record(session_id: str, agent_id: str) -> None:
+        real(session_id, agent_id)
+        if agent_id == "a" and not other:
+            other.append(threading.Thread(target=real, args=(session_id, "b")))
+            other[0].start()
+            other[0].join(0.5)
+
+    monkeypatch.setattr(rolling_caps, "record_session_agent", record)
+    assert _error(r.post(_request("Two."), X_TokenPak_Agent="a"))["type"] == ROLLING
+    other[0].join(10)
+    assert (r.sent, rolling_caps._SESSION_AGENT["sess-limits"][0]) == ([], "b")
+
+
+@pytest.mark.parametrize("limit", ["session_cap", "durable_reservation_cap"])
+def test_refusal_of_a_limit_writes_only_its_audit_row(
+    rig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+):
+    env, _, headers, error_type, audits = _LIMITS[limit]
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    r = rig()
+    assert _error(r.post(_request(), **headers))["type"] == error_type
+    ignored = {"guard.db:spend_guard_audit", "guard.db:sqlite_sequence"}
+    if limit == "durable_reservation_cap":  # Each request opens its coverage row first.
+        ignored |= {
+            "guard.db:budget_guard_coverage",
+            "guard.db:budget_reservation_generation",
+        }
+
+    def rest() -> dict[str, list[Any]]:
+        return {name: rows for name, rows in _dump(tmp_path).items() if name not in ignored}
+
+    before = rest()
+    assert _error(r.post(_request("[TPK: max=$5] Go on."), **headers))["type"] == error_type
+    assert rest() == before
+    assert r.audits == audits * 2
+
+
+def test_paused_request_queues_no_cache_event(rig, monkeypatch: pytest.MonkeyPatch):
+    """No provider cache sees a paused request, so it invalidates none."""
+    queued: list[Any] = []
+    monkeypatch.setattr(
+        "tokenpak.proxy.cache_invalidator._submit_cache_invalidator_events",
+        lambda *args: queued.append(args[-1]),
+    )
+    r = rig()
+    assert r.post(_request("[TPK: reroute=skip] Go on.")).status_code == 200
+    changed = {"tool_choice": "none", "tools": [{"type": "function", "function": {"name": "a"}}]}
+    assert _error(r.post(_request(**changed)))["type"] == ERR_REROUTE_RECOMMENDED
+    assert queued == []
+    assert r.post(_request("[TPK: reroute=skip] Go on.", **changed)).status_code == 200
+    assert len(queued) == 1
+
+
+def test_paused_request_is_estimated_once(rig, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "1")
+    calls: list[int] = []
+    real = orchestrator.run_estimate
+
+    def count(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "run_estimate", count)
+    monkeypatch.setattr("tokenpak.proxy.tokenpak_guard.estimator.estimate", count)
+    r = rig()
+    assert _error(r.post(_request()))["type"] == ERR_REROUTE_RECOMMENDED
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("mode", ["off", "advise"])
+def test_other_modes_never_run_the_limit_check(rig, monkeypatch: pytest.MonkeyPatch, mode: str):
+    calls: list[Any] = []
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+    monkeypatch.setattr(
+        _CHECK,
+        lambda *args, **_kwargs: calls.append(args),
+        raising=False,
+    )
+    r = rig()
+    assert r.post(_request()).status_code == 200
+    assert (len(r.sent), calls) == (1, [])
+    assert len(r.handoffs) == (mode == "advise")
+
+
+def test_guard_disabled_still_pauses(rig, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TOKENPAK_GUARD_ENABLED", "0")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == ERR_REROUTE_RECOMMENDED
+    assert (r.sent, r.audits) == ([], [])
+
+
+def test_session_cap_counts_the_recorded_spend_before_the_reroute(
+    rig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Recorded spend of the session counts, not only the cost of this request."""
+    monkeypatch.setenv("TOKENPAK_GUARD_SESSION_BLOCK_COST_USD", "5")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == ERR_REROUTE_RECOMMENDED
+    with closing(sqlite3.connect(tmp_path / "monitor.db")) as conn:
+        conn.execute(
+            "INSERT INTO requests (timestamp, model, session_id, estimated_cost, input_tokens, "
+            "output_tokens, status_code) VALUES (?, 'gpt-4o', 'sess-limits', 4.99, 10, 10, 200)",
+            (time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 600)),),
+        )
+        conn.commit()
+    error = _error(r.post(_request()))
+    assert (error["type"], error["reason"]) == (SOFT, "session_cumulative_cost_exceeded")
+    assert (r.sent, r.audits, r.holds) == ([], ["block"], [])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_request_without_a_recommendation_keeps_its_bytes_under_enforce(
+    rig, monkeypatch: pytest.MonkeyPatch, stream: bool
+):
+    monkeypatch.setenv("TOKENPAK_MODE", "transparent")
+    body = _request(stream=stream)
+    body["messages"][1]["content"] = "short"
+    r = rig()
+    resp = r.post(body)
+    assert resp.status_code == 200
+    assert r.sent == [resp.request.content]
+    assert (r.audits, r.holds, r.handoffs) == ([], [], [])
+
+
+def test_failed_cleanup_leaves_no_reservation_of_a_paused_request(
+    rig, monkeypatch: pytest.MonkeyPatch
+):
+    """The pause comes before the reservation, so there is nothing to clean up."""
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "1")
+
+    def fail(*_args: Any) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(ReservationStore, "release_unsent", fail)
+    r = rig()
+    assert _error(r.post(_request()))["type"] == ERR_REROUTE_RECOMMENDED
+    assert r.rows("budget_reservations", "status") == []
+
+
+def test_reservation_that_a_failed_cleanup_left_ends_at_its_time_limit(
+    rig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Until then it counts against the cap; afterwards it stops no request."""
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_FLEET_COST_USD", "0.10")
+
+    class Full:
+        def acquire(self, timeout: float = 0) -> bool:
+            return False
+
+    def fail(*_args: Any) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    r = rig()
+    with monkeypatch.context() as mp:
+        mp.setattr(server_module, "_get_upstream_semaphore", lambda *_a: Full())
+        mp.setattr(ReservationStore, "release_unsent", fail)
+        assert r.post(_request()).status_code == 503
+    assert r.rows("budget_reservations", "status") == ["active"]
+    assert _error(r.post(_request()))["type"] == RESERVED
+    with closing(sqlite3.connect(tmp_path / "guard.db")) as conn:
+        conn.execute("UPDATE budget_reservations SET expires_at = ?", (time.time() - 1,))
+        conn.commit()
+    assert r.post(_request()).status_code == 200
