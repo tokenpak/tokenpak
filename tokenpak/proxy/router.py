@@ -234,6 +234,17 @@ def should_intercept(url: str, hosts: Optional[Collection[str]] = None) -> bool:
     return bool(hostname) and hostname in {normalize_hostname(host) for host in intercept_hosts}
 
 
+def normal_path(path: str) -> str:
+    """*path* in one spelling: decoded, without ``.``, ``..`` and a slash at the end."""
+    kept: list[str] = []
+    for part in unquote(path).split("/"):
+        if part == "..":
+            kept = kept[: max(1, len(kept) - 1)]
+        elif part != ".":
+            kept.append(part)
+    return "/".join(kept).rstrip("/")
+
+
 def _resolve_request_path(raw_path: str) -> str:
     """Resolve '.'/'..' segments before any path-scope decision is made.
 
@@ -385,6 +396,23 @@ class ProviderRouter:
         if explicit_port is not None:
             return self._custom_authorities.get((hostname, explicit_port))
         return self.custom_hosts.get(hostname)
+
+    def is_google_gateway(self, url: str) -> bool:
+        """Whether *url* is a Gemini request at the address configured for Google.
+
+        The host of a gateway does not show its provider. One gateway can serve
+        more providers, so the path must be one of Google too.
+        """
+        from tokenpak.proxy.circuit_breaker import KNOWN_PROVIDERS, provider_from_url
+
+        gateway = self.provider_urls["google"]
+        base, path = (normal_path(urlsplit(address).path) for address in (gateway, url))
+        return (
+            _endpoint_identity(url) == _endpoint_identity(gateway) != ""
+            and provider_from_url(url) not in KNOWN_PROVIDERS
+            and path.startswith(base + "/")
+            and _is_gemini_path(path[len(base) :])
+        )
 
     def route(
         self,
@@ -549,9 +577,7 @@ class ProviderRouter:
             return "openai-codex" if _is_codex_oauth_authorization(headers) else "openai"
         if "/chat/completions" in route_path:
             return "openai"
-        if "/models/" in route_path and (
-            "generateContent" in route_path or _gemini_operation(route_path) in _GEMINI_OPERATIONS
-        ):
+        if _is_gemini_path(route_path):
             return "google"
 
         # Anthropic-specific header detection
@@ -594,9 +620,9 @@ class ProviderRouter:
         return "anthropic"
 
     def _request_model(self, path: str, body: Optional[bytes]) -> str:
-        """The model of the body, or the one that a Gemini URL names."""
+        """The model that a Gemini, Vertex or Azure URL names, or the one of the body."""
         model = self._extract_model(body) if body else "unknown"
-        return path_model(path) or model if model == "unknown" else model
+        return request_model(path, "" if model == "unknown" else model) or "unknown"
 
     def _extract_model(self, body: bytes) -> str:
         """Extract model name from request body.
@@ -620,6 +646,13 @@ _GEMINI_OPERATIONS = frozenset(
 )
 
 
+def _is_gemini_path(route_path: str) -> bool:
+    return route_path.startswith(GOOGLE_PATHS) or (
+        "/models/" in route_path
+        and ("generateContent" in route_path or _gemini_operation(route_path) in _GEMINI_OPERATIONS)
+    )
+
+
 def _gemini_operation(route_path: str) -> str:
     """The operation of a ``/models/<model>:<operation>`` path, else ``""``."""
     segment = route_path.rsplit("/", 1)[-1]
@@ -628,8 +661,27 @@ def _gemini_operation(route_path: str) -> str:
 
 def path_model(url: str) -> str:
     """The model of a URL such as ``/v1beta/models/<model>:generateContent``, or ``""``."""
-    found = re.search(r"/models/([^/:]+):\w+$", urlsplit(url).path)
-    return unquote(found[1]) if found else ""
+    found = re.search(r"/models/([^/:]+):\w+$", normal_path(urlsplit(url).path))
+    return found[1] if found else ""
+
+
+def request_model(url: str, body_model: str) -> str:
+    """The model that the provider uses for a request to ``url``, or ``""``.
+
+    A model in the URL decides, whatever the body says. An Azure deployment can
+    have any name, so its name counts only if it is a name in the price catalog.
+    ``gpt-4o-mini-west`` can be any model. The result has no date, because a date
+    can lead to the price of another entry.
+    """
+    named = path_model(url)
+    if named:
+        return named
+    found = re.search(r"/openai/deployments/([^/]+)/", normal_path(urlsplit(url).path))
+    if found:
+        from tokenpak.models import get_registry
+
+        return get_registry()._catalog_name(found[1]) or body_model
+    return body_model
 
 
 def get_model_tier(model: str) -> str:

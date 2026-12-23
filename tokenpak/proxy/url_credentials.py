@@ -30,7 +30,19 @@ PLACEHOLDER_CREDENTIALS = frozenset(
     }
 )
 
-_BUILT_IN_VENDORS = frozenset({"anthropic", "openai", "openai-codex", "google"})
+#: The headers that carry a credential for a provider.
+CREDENTIAL_HEADERS = frozenset(
+    {
+        "api-key",
+        "anthropic-api-key",
+        "authorization",
+        "openai-api-key",
+        "x-api-key",
+        "x-goog-api-key",
+    }
+)
+
+BUILT_IN_VENDORS = frozenset({"anthropic", "openai", "openai-codex", "google"})
 
 _VENDOR_PREFIXES: tuple[tuple[str, str, int], ...] = (
     # (case-sensitive prefix or lower-matched handled below, vendor, min_len)
@@ -86,6 +98,22 @@ def credential_vendor_hint(value: object) -> str:
         if lowered.startswith(prefix) and len(token) >= min_len:
             return vendor
     return ""
+
+
+def credential_kinds(headers: Mapping[str, str], target_url: str) -> dict[str, str]:
+    """The name of each credential header, with the vendor and the kind of its value.
+
+    The token of the proxy itself is no credential of the request.
+    """
+    from tokenpak.proxy.proxy_auth import _is_proxy_credential
+
+    kinds = {}
+    for name in sorted(CREDENTIAL_HEADERS):
+        value = str(headers.get(name) or "").strip()
+        if value and not _is_proxy_credential(value):
+            kind = classify_connection_class({name: value}, target_url)
+            kinds[name] = f"{credential_vendor_hint(value)}/{kind}"
+    return kinds
 
 
 def has_duplicate_auth_headers(header_items: object) -> str | None:
@@ -149,7 +177,7 @@ def credential_vendor_mismatch(
     route. Never includes credential text in the returned message.
     """
     target = (target_provider or "").strip().lower()
-    if target not in _BUILT_IN_VENDORS:
+    if target not in BUILT_IN_VENDORS:
         return None
 
     allowed_vendors: dict[str, frozenset[str]] = {
@@ -360,16 +388,17 @@ def has_google_key(url: str) -> bool:
     return any(map(usable_key, _google_keys(url.partition("?")[2])))
 
 
-def take_google_key(url: str) -> tuple[str, str]:
+def take_google_key(url: str, *, gateway: bool = False) -> tuple[str, str]:
     """Split a Google request URL into the URL without its API key, and the key.
 
     Google accepts the key as the ``key`` parameter and as the
     ``x-goog-api-key`` header. The caller sends it as the header, so that the
     URL has no credential. Each other URL comes back as it is, with ``""``.
+    With *gateway* the URL is one of a gateway that is configured for Google.
     """
     from tokenpak.proxy.circuit_breaker import provider_from_url
 
-    if "?" not in url or provider_from_url(url) != "google":
+    if "?" not in url or not (gateway or provider_from_url(url) == "google"):
         return url, ""
     parts = urlsplit(url)
     key = next(filter(str.strip, _google_keys(parts.query)), "")

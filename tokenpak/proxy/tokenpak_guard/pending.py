@@ -25,6 +25,7 @@ import os
 import secrets
 import sqlite3
 import time
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Optional
 
@@ -53,6 +54,12 @@ _SENSITIVE_HEADERS = frozenset(
         *_OWN_KEY_HEADERS,
     }
 )
+
+
+# Where the request of this context goes. The proxy sets it, and a hold stores
+# it. The default is for a direct caller: an empty column means that an earlier
+# version stored the hold.
+HELD_ROUTE: ContextVar[str] = ContextVar("tokenpak_guard_held_route", default='["", "", {}]')
 
 
 def redact_headers(headers: dict[str, Any]) -> dict[str, Any]:
@@ -121,7 +128,11 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_pending_hash ON pending_requests(request_hash, status)"
     )
     columns = {row[1] for row in conn.execute("PRAGMA table_info(pending_requests)")}
-    for name, kind in (("projected_input_tokens", "INTEGER"), ("block_response", "BLOB")):
+    for name, kind in (
+        ("projected_input_tokens", "INTEGER"),
+        ("block_response", "BLOB"),
+        ("held_route", "TEXT NOT NULL DEFAULT ''"),
+    ):
         if name not in columns:
             conn.execute(f"ALTER TABLE pending_requests ADD COLUMN {name} {kind}")
     # One-time migration: redact credential headers from any rows written by
@@ -258,6 +269,7 @@ class PendingStore:
             target_url=target_url,
             status="pending",
             projected_input_tokens=projected_input_tokens,
+            held_route=HELD_ROUTE.get(),
         )
         block_resp: Optional[bytes] = (
             block_response_builder(pending) if block_response_builder is not None else None
@@ -285,8 +297,8 @@ class PendingStore:
                         request_hash, provider, model, projected_tokens,
                         projected_cost_usd, raw_request_blob,
                         raw_request_headers, target_url, projected_input_tokens,
-                        status, block_response)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
+                        status, block_response, held_route)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
                 (
                     pending_id,
                     session_id,
@@ -302,6 +314,7 @@ class PendingStore:
                     target_url,
                     projected_input_tokens,
                     block_resp,
+                    pending.held_route,
                 ),
             )
             if q_hash is not None:
@@ -371,6 +384,21 @@ class PendingStore:
             if row["status"] not in ("pending", "expired"):
                 return None
             return _row_to_pending(row)
+        return None
+
+    def earlier_hold(self, session_id: str, headers: dict[str, str]) -> Optional[PendingRequest]:
+        """The latest open hold of an earlier version for this principal, whatever its model."""
+        from .approvals import scope_key
+
+        key = scope_key(session_id, "", headers)
+        rows = self._query(
+            "SELECT * FROM pending_requests WHERE session_id = ? AND status = 'pending' "
+            "AND held_route = '' AND expires_at > ? ORDER BY created_at DESC, rowid DESC",
+            (session_id, time.time()),
+        )
+        for row in rows:
+            if scope_key(session_id, "", json.loads(row["raw_request_headers"])) == key:
+                return _row_to_pending(row)
         return None
 
     def discard_expired(self, session_id: str, *, keep_id: str = "") -> None:
@@ -444,12 +472,14 @@ class PendingStore:
         Atomic: only succeeds once and strictly while ``expires_at > now``.
         The UPDATE is conditioned on ``status='pending' AND expires_at > ?``
         and gated on rowcount, so of N concurrent callers at most one wins
-        the transition and an expired hold is never replayed.
+        the transition and an expired hold is never replayed. Nor is a hold
+        that an earlier version stored.
         """
         with self._write() as conn:
             cur = conn.execute(
                 "UPDATE pending_requests SET status='consumed' "
-                "WHERE pending_id = ? AND status = 'pending' AND expires_at > ?",
+                "WHERE pending_id = ? AND status = 'pending' AND expires_at > ? "
+                "AND held_route != ''",
                 (pending_id, time.time()),
             )
             if cur.rowcount != 1:
@@ -468,6 +498,19 @@ class PendingStore:
                 (pending_id,),
             )
             return cur.rowcount > 0
+
+    def retire(self, pending_id: str) -> bool:
+        """Drop a hold that can never be sent, so that its request can get a new one.
+
+        A discarded hold still answers the same request for a short time.
+        """
+        with self._write() as conn:
+            cur = conn.execute(
+                "UPDATE pending_requests SET status='retired' "
+                "WHERE pending_id = ? AND status = 'pending'",
+                (pending_id,),
+            )
+            return cur.rowcount == 1
 
     def expire_old(self) -> int:
         """Mark all pending rows past their expires_at as expired. Returns count."""
@@ -497,4 +540,5 @@ def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
         status=row["status"],
         projected_input_tokens=row["projected_input_tokens"],
         block_response=row["block_response"],
+        held_route=row["held_route"],
     )

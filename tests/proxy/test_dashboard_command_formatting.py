@@ -110,9 +110,12 @@ const context = vm.createContext({
     const results = [];
     for (const scan of input.scans) {
         context.data = {scan};
-        context.handoffs = {handoffs: [{seed_prompt: 'plain seed', source_session_id: 'source'}]};
+        context.handoffs = {handoffs: [{seed_prompt: 'plain seed', source_session_id: 'source'},
+            {omitted: 'a reason', source_session_id: 'other'}]};
         vm.runInContext('renderReroute(data, handoffs)', context, {timeout: 20000});
         const html = elements.get('reroute-radar-wrap').innerHTML;
+        const paks = elements.get('handoff-paks-wrap').innerHTML;
+        const badge = elements.get('paks-count-badge').textContent;
         const cache = vm.runInContext('cachedRerouteCmds.slice()', context, {timeout: 20000});
         const buttons = [...html.matchAll(/<button\b([^>]*)>Copy CLI<\/button>/g)];
         const clicks = [];
@@ -126,7 +129,7 @@ const context = vm.createContext({
         await context.window.__copyRrCmd(buttons.length, null);
         const extra = writes.splice(0);
         await context.window.__copySeed(0, null);
-        results.push({html, cache, clicks, extra, seed: writes.splice(0), scan: context.data.scan});
+        results.push({html, paks, badge, cache, clicks, extra, seed: writes.splice(0), scan: context.data.scan});
     }
     process.stdout.write(JSON.stringify(results));
 })().catch(error => { console.error(error); process.exitCode = 1; });
@@ -191,6 +194,8 @@ def _render(scans):
     for result in results:
         assert result["seed"] == ["plain seed"]
         assert result["extra"] == []
+        # The record of an omission is listed, but it is no saved handoff.
+        assert result["badge"] == "(1)" and "Not shown: a reason" in result["paks"]
     return results
 
 

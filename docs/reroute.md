@@ -38,7 +38,7 @@ reroute:
   min_savings_pct: 15.0        # minimum % savings over horizon
   drift_threshold: 0.72        # topic-pivot score threshold (0.0–1.0)
   cache_ttl_seconds: 300       # cache lifetime to assume when it is not known
-  write_handoff_pak: true      # save TIP-1.x Handoff Paks under <home>/paks/handoffs/
+  write_handoff_pak: true      # save TIP-1.x Handoff Paks under <home>/paks/handoffs/checked/
 ```
 
 Environment variable overrides:
@@ -113,11 +113,23 @@ Optional fields:
 | Field | Value |
 |-------|-------|
 | `cache_state` (or `cache_warmth`) | `warm`, `expired` or `cold`. Without it, the ledger decides |
-| `include_handoff` (or `emit_handoff_pak`) | `true` (default) or `false`. With `false`, or `null` as `include_handoff`, the answer has no Handoff Pak and no file is written. Another value gives HTTP 400 |
+| `include_handoff` (or `emit_handoff_pak`) | `true` (default) or `false`. With `false`, or with `null` as `include_handoff` and no value in `emit_handoff_pak`, the answer has no Handoff Pak and no file is written. Another value gives HTTP 400 |
 | `session_id` | The session that the ledger looks up: at most 256 printable characters, another value gives HTTP 400. A header that names a session, such as `X-TokenPak-Session`, wins |
 | `horizon_turns`, `drift`, `history_tokens`, `system_tokens` | Numbers that replace the ones TokenPak finds |
 
-If you send both names of a field, the first one counts. A request from a web page, or from a program with the `User-Agent` of a browser, gets an answer, but TokenPak writes no file for it. A question about a session that has only one message does not replace the Handoff Pak that a live request of this session wrote. A live request always replaces it.
+If you send both names of a field, the first one counts, unless it is `null`. A request from a web page, or from a program with the `User-Agent` of a browser, gets an answer, but TokenPak writes no file for it. A question about a session that has only one message does not replace the Handoff Pak that a live request of this session wrote. A live request always replaces it.
+
+### Credentials in a handoff
+
+A handoff repeats text of your conversation in a file, in an answer and in a seed prompt. So TokenPak makes no handoff when its credential check finds something. The check reads the whole request, not only the part that the handoff repeats: the system text, all messages, tool calls and tool results, repeated fields, and directives such as `[TPK: ...]` that TokenPak removes before it sends the request. It reads four things: the text of the request, that text without its escapes, each value of the request alone, and the finished handoff with each of its values. It uses the rules of the DLP scanner, in each `TOKENPAK_DLP_MODE` and also with `TOKENPAK_DLP_ENABLED=0`. An e-mail address or a phone number alone does not stop a handoff. The check takes less than a second for most requests of 5 MB. A request with hundreds of thousands of different values that each have a word such as `password` or `token` can take about 10 seconds.
+
+After a finding, or when the check or the build fails, there is no file and no `seed_prompt`. `reasons` has `handoff_omitted_by_credential_check`, and `model`, `session_id` and the file names in `topic_drift` are empty. The recommendation stays the same. For live requests, the proxy writes one line for each session and reason to its log, without text of the request. A small record takes the place of the older handoff file of the session, so nobody continues with an old task. If the record cannot be written, TokenPak deletes the older file, but only if its content is still the same. If it cannot delete the file, or another process has changed it, `reasons` and the log have `older_handoff_could_not_be_replaced`, and the file that is there can still be loaded. The record has a title, the reason, the time, and whether a live request made it. TokenPak checks each conversation again. While the credential is still in it, also an example key in a document or a test, there is no handoff. After you rewind or compact the conversation, or start a new session, handoffs can come again. A request that a scan or a limit refuses gives no handoff.
+
+The check reads each text alone. If a password or key is split over several messages, or over several parts of one message, the check does not find it, and the parts can be in the handoff file, in the answer and in the seed prompt. The check knows only what the scanner knows. It misses, for example, a password without a name before it, and a short key such as `X-TokenPak-Key:` with 12 characters, so keep the files private. On Linux and macOS only your user can read a file. On Windows a file has the access rights of its folder: a folder that TokenPak makes with a recent Python is private, and an older one has the rights of your TokenPak home.
+
+The name of an automatic file has a digest of the session ID, not the ID, so each session has its own file. `latest` and the session ID find a handoff. The name of its file and the ID of its Pak do not. A file that cannot be read, or that is no regular file, is listed as not readable, and no older file takes its place. `count` in the listing has only the handoffs that are shown.
+
+TokenPak writes and reads checked files only in `<home>/paks/handoffs/checked/`, or in `checked` in the folder that you set. Version 1.37.0 does not find them there. Versions up to 1.37.0 did not check a handoff and wrote into the folder above it. TokenPak does not read, change or delete their files. `GET /v1/paks/handoffs` (in `older_files`) and the companion say only how many there are and in which folder, because they can hold credentials. So `latest` and a session ID do not find a handoff of an earlier version. To use one, open the file yourself. To remove them, delete the `reroute_*.pak.json` files in `<home>/paks/handoffs/`, but not the folder `checked` (`tokenpak reroute status` shows it), and replace each credential that was in one. `TOKENPAK_REROUTE_WRITE_HANDOFF=0` stops the automatic files: TokenPak builds and checks no handoff for a file. An answer that has a `seed_prompt` still has one, and TokenPak checks what is in the answer, once. `tokenpak reroute pack --out` still writes the file that you ask for, if the check finds nothing. That file has the access rights that you or the folder gave it.
 
 ### Response Headers (live proxy & endpoint)
 

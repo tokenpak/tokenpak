@@ -342,7 +342,8 @@ class ContextApprovals:
             now = time.time()
             changed = conn.execute(
                 "UPDATE pending_requests SET status='consumed' "
-                "WHERE pending_id = ? AND status = 'pending' AND expires_at > ?",
+                "WHERE pending_id = ? AND status = 'pending' AND expires_at > ? "
+                "AND held_route != ''",
                 (pending_id, now),
             ).rowcount
             if changed != 1:
@@ -360,7 +361,7 @@ class ContextApprovals:
                 self._record_answer(conn, key, answer)
             if tip is not None and risk is not None:
                 self._insert_grant_in_tx(conn, key, tip, risk, grant_turn, session_scope_key, now)
-            return True
+        return True
 
     def consume_expired(
         self,
