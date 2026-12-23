@@ -104,7 +104,7 @@ def _assert_monitor_flushed(monitor, timeout=3):
     pytest.fail("\n".join(diagnostics), pytrace=False)
 
 
-def _log(monitor, ref, cost=4.0, complete=True):
+def _log(monitor, ref, cost=4.0, complete=True, flush_timeout=3):
     from .pricing_fixtures import synthetic_price
 
     monitor.log(
@@ -122,7 +122,7 @@ def _log(monitor, ref, cost=4.0, complete=True):
         guard_usage_complete=complete,
         guard_price_json=synthetic_price(cost).to_json(),
     )
-    _assert_monitor_flushed(monitor)
+    _assert_monitor_flushed(monitor, flush_timeout)
 
 
 def test_flush_timeout_reports_live_writer(domain, monkeypatch):
@@ -424,11 +424,12 @@ def test_preview_counts_a_hold_once_during_its_settlement(
     recorded = store._recorded
 
     def interleaved(*args, **kwargs):
+        # The preview holds the store, so the writer first waits for its lock to time out.
         if settled == "before_the_ledger_read":
-            _log(monitor, ref)
+            _log(monitor, ref, flush_timeout=30)
             return recorded(*args, **kwargs)
         usage = recorded(*args, **kwargs)
-        _log(monitor, ref)
+        _log(monitor, ref, flush_timeout=30)
         return usage
 
     monkeypatch.setattr(store, "_recorded", interleaved)
