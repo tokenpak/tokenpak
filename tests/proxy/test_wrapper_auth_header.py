@@ -13,6 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from tests.proxy._stored_files import read_files
 from tokenpak.core import config_loader
 from tokenpak.proxy import server as proxy_server
 from tokenpak.proxy.proxy_auth import PROXY_AUTH_ENV_VAR, check_proxy_auth, hash_token
@@ -229,7 +230,7 @@ def test_the_python_wrappers_reach_a_proxy_on_another_computer(remote, wrap, pat
 
 
 def stored(home: Path, text: str) -> list[str]:
-    return [p.name for p in home.rglob("*") if p.is_file() and text.encode() in p.read_bytes()]
+    return [path.name for path, content in read_files(home).items() if text.encode() in content]
 
 
 def test_no_file_holds_the_token_of_a_held_request(recording_proxy, tmp_path, monkeypatch):

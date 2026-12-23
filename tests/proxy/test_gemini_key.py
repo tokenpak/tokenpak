@@ -10,6 +10,7 @@ import time
 import httpx
 import pytest
 
+from tests.proxy._stored_files import read_files
 from tokenpak.proxy.url_credentials import error_text, take_google_key, without_credentials
 
 KEY = "AIzaTESTKEY"
@@ -55,10 +56,10 @@ def _files_with_the_key(server, tmp_path):
     while not (tmp_path / "monitor.db").exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     server.monitor.flush(timeout=5)
-    files = [path for path in tmp_path.rglob("*") if path.is_file()]
+    files = read_files(tmp_path)
     assert any(path.name == "monitor.db" for path in files)
     assert any(path.name.startswith("execution_ledger.db") for path in files)
-    return [path.name for path in files if KEY.encode() in path.read_bytes()]
+    return [path.name for path, content in files.items() if KEY.encode() in content]
 
 
 @pytest.mark.parametrize("base", [GOOGLE, ""], ids=["full-url", "path"])
