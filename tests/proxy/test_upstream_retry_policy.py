@@ -30,17 +30,22 @@ def _policy(max_attempts: int = 3) -> UpstreamRetryPolicy:
     )
 
 
-def test_dropped_pre_stream_connection_retries_safely() -> None:
+@pytest.mark.parametrize(
+    ("error", "retried", "reason"),
+    [
+        (httpx.ConnectError, True, "ConnectError"),
+        (httpx.ReadError, False, "outcome_unknown"),
+    ],
+)
+def test_dropped_pre_stream_connection_retries_only_an_unsent_request(
+    error, retried, reason
+) -> None:
     policy = _policy(max_attempts=2)
 
-    decision = policy.retry_for_exception(
-        httpx.ReadError("upstream connection dropped mid-stream"),
-        0,
-        stream_started=False,
-    )
+    decision = policy.retry_for_exception(error("dropped"), 0, stream_started=False)
 
-    assert decision.should_retry is True
-    assert decision.reason == "ReadError"
+    assert decision.should_retry is retried
+    assert decision.reason == reason
 
 
 def test_dropped_mid_stream_connection_fails_visibly_with_recovery_status() -> None:
@@ -77,7 +82,7 @@ def test_non_streaming_retry_succeeds_before_response_bytes_are_sent() -> None:
         try:
             calls += 1
             if calls == 1:
-                raise httpx.RemoteProtocolError("server disconnected")
+                raise httpx.ConnectError("connection refused")
             result = b'{"ok": true}'
             break
         except policy.retryable_exceptions as exc:

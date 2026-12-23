@@ -661,9 +661,13 @@ _RULES: List[_Rule] = [
     _Rule(
         "email",
         "Email Address",
-        # Negative lookbehind prevents matching mid-word (e.g., variable names)
+        # Negative lookbehind prevents matching mid-word (e.g., variable names).
+        # A name has at least one letter, digit or underscore. A diff marker or the letter
+        # of a JSON escape is no name, so `+@pytest.fixture` and `\n@property.setter`
+        # are no addresses.
         re.compile(
-            r"(?<![A-Za-z0-9_.\-])[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,253}\.[A-Za-z]{2,63}"
+            r"(?<![A-Za-z0-9_.\-])(?!(?<=\\)(?:[nrtbf]|u[0-9A-Fa-f]{4})[.%+\-]{0,64}@)"
+            r"(?=[.%+\-]{0,63}[A-Za-z0-9_])[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,253}\.[A-Za-z]{2,63}"
             r"(?![A-Za-z0-9_.\-])"
         ),
         "medium",
@@ -907,6 +911,8 @@ class DLPScanner:
             else:
                 pii_email = self.mode == "redact"
         self.pii_email: bool = bool(pii_email)
+        # Texts without a finding. The scans of one request can share the set.
+        self._clean: Optional[Set[str]] = None
         self._rules: List[_Rule] = [
             rule
             for rule in _RULES
@@ -970,6 +976,7 @@ class DLPScanner:
             for k, entries in parsed:
                 if k in _MCP_SERVER_LISTS and isinstance(entries, list):
                     servers.update(map(id, entries))
+        clean = set() if self._clean is None else self._clean
         stack: List[Any] = [parsed]
         while stack:
             node = stack.pop()
@@ -988,7 +995,12 @@ class DLPScanner:
                 values = list(node)
             for value in values:
                 if isinstance(value, str):
-                    for match in self.scan(value):
+                    if value in clean:
+                        continue
+                    matches = self.scan(value)
+                    if not matches:
+                        clean.add(value)
+                    for match in matches:
                         sig = (match.rule_id, match.match_text)
                         if sig not in seen:
                             seen.add(sig)

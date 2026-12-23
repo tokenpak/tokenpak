@@ -784,7 +784,6 @@ __all__ = [
     "ContextBridge",
     "HandoffMailbox",
     "ReceiverBinding",
-    "canonical_workspace_path",
     "resolve_receiver_binding",
     "workspace_digest",
     "workspace_mailbox_id",

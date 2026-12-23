@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import time
+from contextlib import closing
 from importlib import import_module
 from pathlib import Path
 
@@ -183,15 +185,28 @@ def test_a_request_of_a_web_page_for_a_provider_writes_no_file(
 
 @pytest.fixture
 def live(recording_proxy, monkeypatch):
-    """Send a request for the provider, and get the path of its handoff file."""
+    """Send a request for the provider, and get the path of its handoff file.
+
+    The proxy answers before its background writer saves the ledger row, and a
+    question about the session reads that row. So wait until the row is there.
+    """
     monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", "1")
+
+    def rows() -> int:
+        with closing(recording_proxy.monitor._read_connection()) as ledger:
+            return ledger.execute("SELECT count(*) FROM requests").fetchone()[0]
 
     def send(messages, session="mine"):
         body = {"model": LARGE["model"], "max_tokens": 5, "messages": messages}
         headers = {"x-api-key": "k", "X-Claude-Code-Session-Id": session}
         url = "https://api.anthropic.com/v1/messages"
+        before = rows()
         answer = recording_proxy.send("POST", url, body, headers)
         assert answer.getheader("X-TokenPak-Reroute") == "reroute", dict(answer.getheaders())
+        deadline = time.monotonic() + 15
+        while rows() == before:
+            assert time.monotonic() < deadline, "the ledger row of the request was not written"
+            time.sleep(0.01)
         path = answer.getheader("X-TokenPak-Reroute-Handoff-Path")
         return path and Path(path)
 
