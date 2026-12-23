@@ -784,11 +784,14 @@ def test_proxy_session_routes_compare_across_a_non_object_request(
 
     if path != "/v1/messages":
         path = f"http://127.0.0.1:{stub_upstream.server_port}{path}"
-    model = "claude-route-check"
+    # A Gemini address names the model of the request.
+    in_url = "/models/gemini-test:" in path
+    model = "gemini-test" if in_url else "claude-route-check"
     first, changed = _request(model=model), _request(model=model, system=SYSTEM_PREFIX + "after")
     headers = {session_header: "route-session"} if session_header else {}
     session = "route-session" if session_header else model
-    other_model = "claude-route-other"
+    other_model = "gemini-other" if in_url else "claude-route-other"
+    other_path = path.replace("gemini-test", other_model)
     other = _request(model=other_model)
     other_headers = {session_header: "other-session"} if session_header else {}
     other_session = "other-session" if session_header else other_model
@@ -809,7 +812,7 @@ def test_proxy_session_routes_compare_across_a_non_object_request(
             assert cache.get(key) == first_sig
         assert _post_messages(port, changed, headers, path=path) == 200
         assert cache.get(key) == changed_sig
-        assert _post_messages(port, other, other_headers, path=path) == 200
+        assert _post_messages(port, other, other_headers, path=other_path) == 200
         assert cache.get(key) is None
         assert cache.get(_key(other_session, other, other_model)) == other_sig
         assert cache.nbytes == other_sig.nbytes <= budget

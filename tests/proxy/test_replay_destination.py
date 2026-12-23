@@ -26,6 +26,7 @@ _VERTEX = (
     "/publishers/google/models/"
 )
 _AZURE = "https://example.openai.azure.com/openai/deployments/"
+_OTHER_AZURE = "https://other.openai.azure.com/openai/"
 _OPENAI = "https://api.openai.com/v1/chat/completions"
 _ANTHROPIC = "https://api.anthropic.com/v1/messages"
 _GATEWAY = "https://gw.example.com"
@@ -114,39 +115,18 @@ def _holds(tmp_path) -> list[str]:
         (
             _gemini,
             f"{_GOOGLE}{_FLASH}:generateContent",
-            f"{_GOOGLE}{_PRO}:generateContent",
-            _GOOGLE_KEY,
-            _GOOGLE_KEY,
-        ),
-        (
-            _gemini,
-            f"{_GOOGLE}{_FLASH}:streamGenerateContent?alt=sse",
-            f"{_GOOGLE}{_PRO}:streamGenerateContent?alt=sse",
-            _GOOGLE_KEY,
-            _GOOGLE_KEY,
-        ),
-        (
-            _gemini,
             f"{_VERTEX}{_FLASH}:generateContent",
-            f"{_VERTEX}{_PRO}:generateContent",
-            _BEARER,
-            _BEARER,
+            _GOOGLE_KEY,
+            _GOOGLE_KEY,
         ),
         (
             _chat,
-            f"{_AZURE}small/chat/completions?api-version=1",
-            f"{_AZURE}large/chat/completions?api-version=1",
+            f"{_AZURE}gpt-4o/chat/completions",
+            f"{_OTHER_AZURE}deployments/gpt-4o/chat/completions",
             _BEARER,
             _BEARER,
         ),
-        (
-            _gemini,
-            f"{_GOOGLE}{_FLASH}:generateContent",
-            f"{_VERTEX}{_FLASH}:generateContent",
-            _GOOGLE_KEY,
-            _GOOGLE_KEY,
-        ),
-        (_chat, _OPENAI, f"{_AZURE}large/chat/completions", _BEARER, _BEARER),
+        (_chat, _OPENAI, f"{_AZURE}gpt-4o/chat/completions", _BEARER, _BEARER),
         (_claude, _ANTHROPIC, _ANTHROPIC, _API_KEY, _OAUTH),
         (
             _chat,
@@ -193,11 +173,8 @@ def _holds(tmp_path) -> list[str]:
         ),
     ],
     ids=[
-        "gemini",
-        "gemini-stream",
-        "vertex",
-        "azure-deployment",
         "google-to-vertex",
+        "azure-to-azure",
         "openai-to-azure",
         "key-to-subscription",
         "gateway-query",
@@ -226,12 +203,39 @@ def test_an_approval_through_another_route_sends_nothing(
     assert _holds(tmp_path) == ["consumed"]
 
 
+@pytest.mark.parametrize("reply", ["yes", "[TPK: allow=session] go"])
+@pytest.mark.parametrize(
+    ("make", "url", "held_model", "other_model", "headers"),
+    [
+        (_gemini, _GOOGLE + "%s:generateContent", _FLASH, _PRO, _GOOGLE_KEY),
+        (_gemini, _GOOGLE + "%s:streamGenerateContent?alt=sse", _FLASH, _PRO, _GOOGLE_KEY),
+        (_gemini, _VERTEX + "%s:generateContent", _FLASH, _PRO, _BEARER),
+        (_chat, _AZURE + "%s/chat/completions", "gpt-4o-mini", "gpt-4o", _BEARER),
+    ],
+    ids=["gemini", "gemini-stream", "vertex", "azure"],
+)
+def test_a_reply_through_the_url_of_another_model_does_not_approve(
+    proxy, guard, tmp_path, make, url, held_model, other_model, headers, reply
+):
+    """The model in the URL is the scope of a hold, so the reply is a request of its own."""
+    held = make(_LONG)
+    _hold(proxy, url % held_model, held, headers)
+    assert _send(proxy, url % other_model, make(reply), headers)[0] == 200
+    assert len(proxy.received) == 1
+    assert json.loads(proxy.received[0].content) != held
+    assert _holds(tmp_path) == ["pending"]
+    assert _send(proxy, url % held_model, make(reply), headers)[0] == 200
+    assert json.loads(proxy.received[1].content) == held
+    assert str(proxy.received[1].url) == url % held_model
+
+
 def test_the_message_names_provider_and_host_only(proxy, guard):
     _hold(proxy, f"{_GOOGLE}{_FLASH}:generateContent?x=private", _gemini(_LONG), _GOOGLE_KEY)
     _status, error = _send(
-        proxy, f"{_GOOGLE}{_PRO}:generateContent?x=private", _gemini("yes"), _GOOGLE_KEY
+        proxy, f"{_VERTEX}{_FLASH}:generateContent?x=private", _gemini("yes"), _GOOGLE_KEY
     )
-    assert "another endpoint of google (generativelanguage.googleapis.com)" in error["message"]
+    assert "generativelanguage.googleapis.com" in error["message"]
+    assert "us-central1-aiplatform.googleapis.com" in error["message"]
     assert "private" not in json.dumps(error)
     assert "/v1" not in error["message"]
     assert "projects" not in error["message"]
@@ -255,7 +259,7 @@ def test_a_hold_that_is_found_after_a_model_change_keeps_its_route(proxy, tmp_pa
         5,
         0,
     )
-    other = f"{_AZURE}large/chat/completions"
+    other = f"{_OTHER_AZURE}v1/chat/completions"
     status, error = _send(proxy, other, _chat("yes", "gpt-4o-mini"), _BEARER)
     assert (status, len(proxy.received)) == (402, 0)
     assert error["type"] == _MISMATCH

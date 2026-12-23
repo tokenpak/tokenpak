@@ -327,6 +327,24 @@ class ModelRegistry:
             model = _GOOGLE_NAME_RE.sub("", model)
         return self._resolve(model, require_source_match=False)
 
+    def _catalog_name(self, name: str) -> str:
+        """*name* without a valid date at its end, if it is in the price catalog, or ``""``.
+
+        A name that only starts like an entry is not in it. An alias stays as it
+        is if it has a context window of its own; otherwise the id of its entry.
+        """
+        self._ensure_loaded()
+        name = _GOOGLE_NAME_RE.sub("", name)
+        with self._lock:
+            for known in (name, _snapshot_base(name)):
+                info = self._models.get(self._aliases.get(known, known))
+                if info is not None:
+                    priced = info.source == "seed" and info._has_explicit_rates
+                    if priced and self._lookup_context_window(known.lower()) is None:
+                        return info.model_id
+                    return known if priced else ""
+        return ""
+
     def _resolve(self, model: str, *, require_source_match: bool) -> ModelInfo:
         self._ensure_loaded()
 

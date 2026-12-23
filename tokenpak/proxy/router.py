@@ -620,9 +620,9 @@ class ProviderRouter:
         return "anthropic"
 
     def _request_model(self, path: str, body: Optional[bytes]) -> str:
-        """The model of the body, or the one that a Gemini URL names."""
+        """The model that a Gemini, Vertex or Azure URL names, or the one of the body."""
         model = self._extract_model(body) if body else "unknown"
-        return path_model(path) or model if model == "unknown" else model
+        return request_model(path, "" if model == "unknown" else model) or "unknown"
 
     def _extract_model(self, body: bytes) -> str:
         """Extract model name from request body.
@@ -661,8 +661,27 @@ def _gemini_operation(route_path: str) -> str:
 
 def path_model(url: str) -> str:
     """The model of a URL such as ``/v1beta/models/<model>:generateContent``, or ``""``."""
-    found = re.search(r"/models/([^/:]+):\w+$", urlsplit(url).path)
-    return unquote(found[1]) if found else ""
+    found = re.search(r"/models/([^/:]+):\w+$", normal_path(urlsplit(url).path))
+    return found[1] if found else ""
+
+
+def request_model(url: str, body_model: str) -> str:
+    """The model that the provider uses for a request to ``url``, or ``""``.
+
+    A model in the URL decides, whatever the body says. An Azure deployment can
+    have any name, so its name counts only if it is a name in the price catalog.
+    ``gpt-4o-mini-west`` can be any model. The result has no date, because a date
+    can lead to the price of another entry.
+    """
+    named = path_model(url)
+    if named:
+        return named
+    found = re.search(r"/openai/deployments/([^/]+)/", normal_path(urlsplit(url).path))
+    if found:
+        from tokenpak.models import get_registry
+
+        return get_registry()._catalog_name(found[1]) or body_model
+    return body_model
 
 
 def get_model_tier(model: str) -> str:
