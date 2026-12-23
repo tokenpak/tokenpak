@@ -539,8 +539,8 @@ def reset_claude_tier() -> TierApplyResult:
             _INSTALLED_MODE_KEY,
             _atomic_write_settings,
             _backup_settings,
+            _load_settings_for_update,
             _mode_record,
-            _read_settings,
             _settings_path,
         )
     except Exception as exc:  # pragma: no cover
@@ -557,15 +557,18 @@ def reset_claude_tier() -> TierApplyResult:
                 ok=True, summary="Claude Code settings.json absent — nothing to reset."
             )
         bak = _backup_settings()
-        settings = _read_settings()
+        settings = _load_settings_for_update()
         perms = settings.get("permissions")
         changes: list[str] = []
         if isinstance(perms, dict) and "defaultMode" in perms:
             prev = perms.pop("defaultMode", None)
-            if _mode_record(settings):
-                del settings["env"][_INSTALLED_MODE_KEY]
-            _atomic_write_settings(settings)
             changes.append(f"removed permissions.defaultMode (was: {prev})")
+        record = _mode_record(settings)
+        if record:
+            settings["env"][_INSTALLED_MODE_KEY] = f"route:{record[2]}"
+            changes.append("cleared the integration's permission record")
+        if changes:
+            _atomic_write_settings(settings)
         _clear_last_set_tier("claude-code")
         return TierApplyResult(
             ok=True,
