@@ -318,6 +318,12 @@ jobs:
             tokenpak/tests/test_tokens.py \
             tokenpak/tests/test_version_check.py \
             tests/proxy/ tests/config/ tests/services/ \
+            tests/lint/ \
+            tokenpak/tests/test_pricing_quote.py \
+            tokenpak/tests/test_pricing_catalog_integrity.py \
+            tokenpak/tests/test_cli_uninstall.py \
+            tokenpak/tests/test_model_registry.py \
+            tokenpak/tests/test_telemetry_settings.py \
             -q --tb=short \
             --continue-on-collection-errors \
             -m "not integration and not chaos and not slow and not needs_fast_host"
