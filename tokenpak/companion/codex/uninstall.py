@@ -198,8 +198,8 @@ def _run_selected(
     session_mode: str | None = None,
     workspace_dir: Path | None = None,
     remove_global_skills: bool | None = None,
-) -> int:
-    """Internal selected-home uninstall runner."""
+) -> int | None:
+    """Return None if local cleanup finished but MCP could not be checked."""
     if paths is None:
         from .session_home import InvalidSessionMode, current_paths, select_paths
 
@@ -244,6 +244,7 @@ def _run_selected(
             return 1
 
     errors: list[str] = []
+    mcp_ok = False
 
     print("tokenpak codex uninstall:")
     for label, value in paths.report_rows():
@@ -254,9 +255,9 @@ def _run_selected(
         try:
             mcp_ok = _remove_mcp(paths.home)
             print(f"  [{'ok' if mcp_ok else '—'}] MCP registration: {SERVER_NAME}")
-        except Exception as exc:
-            errors.append(f"MCP unregister: {exc}")
-            print(f"  [!!] MCP registration: {exc}")
+        except Exception:
+            errors.append("MCP unregister")
+            print("  [!!] MCP registration: unexpected error")
 
         cleaners: list[tuple[str, _Callable[[], tuple[bool, str]]]] = [
             ("hooks.json", lambda: clean_hooks_json(paths.hooks)),
@@ -300,15 +301,16 @@ def _run_selected(
     if errors:
         print(f"{len(errors)} errors during uninstall", file=sys.stderr)
         return 1
-    return 0
+    return 0 if mcp_ok else None
 
 
 def run() -> int:
     """Execute uninstall and print a report. Returns 0 on clean run."""
-    return _run_selected()
+    result = _run_selected()
+    return 0 if result is None else result
 
 
-def _run_global() -> int:
+def _run_global() -> int | None:
     """Reverse the global install as part of top-level TokenPak uninstall."""
     return _run_selected(remove_global_skills=True)
 
