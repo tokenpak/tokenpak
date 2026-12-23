@@ -17,7 +17,8 @@ directory at binding and on each use. The shared marker and the session ID
 cached for ordinary journal tools are insufficient. A mismatched marker,
 missing marker or failed session lookup invalidates that binding. The service
 audits a denial without exposing the lookup error. The host can bind again
-after verifying the session.
+after verifying the session. An interrupted lookup or a callback that
+re-enters the service also records a denial before the error propagates.
 
 Normal end of input ends task access before queued tools finish. An
 interrupted read or broken input also ends task access and discards queued
@@ -67,7 +68,7 @@ before removal takes effect. Revocation cannot recall a delivered copy.
 If the clock fails during a valid replacement, the service suspends all
 assignments and invalidates all bindings. The host must retry the replacement
 when its clock recovers. The failed installation and revoked bindings have an
-unavailable timestamp.
+unavailable timestamp. Clock exception details stay out of denial errors.
 
 The trusted audit sink receives time, scope, policy version, binding version
 where applicable, actor, action, known resource ID and outcome. Authorized
@@ -77,7 +78,8 @@ rejected replacements and removals are recorded. The service attempts to
 audit every removal even if a callback fails. It propagates the first
 interruption after those attempts. If a replacement fails during
 auditing, all grants stay suspended until the host installs a newer policy
-version. Removals stay in effect.
+version. The next installation uses the preceding policy to identify
+removals for the audit. Suspended grants and bindings remain unusable.
 
 ## Isolation limits
 
