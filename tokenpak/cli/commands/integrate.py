@@ -473,14 +473,12 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
     try:
         from tokenpak.cli.commands.install import (
             _INSTALLED_BASE_URL_KEY,
-            _INSTALLED_MODE_KEY,
             MODE_PROFILE_MAP,
             ClaudeSettingsError,
+            _advance_route_record,
             _atomic_write_settings,
             _backup_settings,
             _load_settings_for_update,
-            _mode_record,
-            _record_integrated_mode,
             _settings_path,
             _valid_mode_stamp,
             auto_detect_mode,
@@ -523,20 +521,7 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
             return ApplyResult(
                 ok=False, summary="Missing or invalid settings backup. No changes made."
             )
-        record = _mode_record(settings)
-        prior_perms = settings.get("permissions")
-        if (
-            bak is not None
-            and record
-            and isinstance(prior_perms, dict)
-            and prior_perms.get("defaultMode") == record[0]
-        ):
-            # A route-only reapply also creates a new undo step.
-            _record_integrated_mode(settings, record[0], bak.suffix[1:])
-        elif record:
-            # A user changed or removed the managed mode. The old snapshot
-            # cannot identify this new routing step.
-            env.pop(_INSTALLED_MODE_KEY, None)
+        _advance_route_record(settings, bak)
         try:
             _atomic_write_settings(settings, settings_p)
         except BaseException:

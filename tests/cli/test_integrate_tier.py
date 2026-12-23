@@ -537,3 +537,55 @@ def test_no_tier_revert_skips_spurious_legacy_note(tmp_home, capsys):
     assert run_integrate(_args(apply=False, revert=True)) == 0
     assert "ownership is unknown" not in capsys.readouterr().out
     assert json.loads(path.read_bytes()) == settings
+
+
+@pytest.mark.parametrize("action", ["tier_revert", "configure", "setup"])
+@pytest.mark.parametrize("edit", ["plan", None])
+def test_route_writers_never_revive_permission_ownership(tmp_home, action, edit):
+    from tokenpak.cli.commands import install, setup, uninstall
+
+    path = _seed_claude(tmp_home)
+    data = json.loads(path.read_bytes())
+    data["permissions"]["defaultMode"] = "bypassPermissions"
+    path.write_text(json.dumps(data))
+    assert run_integrate(_args(tier="strict")) == 0
+    data = json.loads(path.read_bytes())
+    if edit is None:
+        del data["permissions"]["defaultMode"]
+    else:
+        data["permissions"]["defaultMode"] = edit
+    path.write_text(json.dumps(data))
+    changed = "http://localhost:9999"
+    if action == "tier_revert":
+        assert run_integrate(_args(tier="standard", proxy_url=changed)) == 0
+        assert run_integrate(_args(apply=False, revert=True)) == 0
+    elif action == "configure":
+        install.configure_settings(proxy_url=changed)
+    else:
+        setup.configure_claude_code(proxy_url=changed)
+    data = json.loads(path.read_bytes())
+    assert data["permissions"].get("defaultMode") == edit
+    data["permissions"]["defaultMode"] = "default"
+    path.write_text(json.dumps(data))
+    assert uninstall._unroute_settings()[0] == "done"
+    assert json.loads(path.read_bytes())["permissions"]["defaultMode"] == "default"
+    assert install._INSTALLED_MODE_KEY not in data["env"]
+
+
+@pytest.mark.parametrize("action", ["configure", "setup"])
+def test_route_writer_updates_only_latest_undo_step(tmp_home, action):
+    from tokenpak.cli.commands import install, setup
+
+    path = _seed_claude(tmp_home)
+    assert run_integrate(_args(tier="strict")) == 0
+    changed = "http://localhost:9999"
+    if action == "configure":
+        install.configure_settings(proxy_url=changed)
+    else:
+        setup.configure_claude_code(proxy_url=changed)
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    data = json.loads(path.read_bytes())
+    assert data["permissions"]["defaultMode"] == "default"
+    assert data["env"]["ANTHROPIC_BASE_URL"] == PROXY
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    assert "defaultMode" not in json.loads(path.read_bytes())["permissions"]
