@@ -196,6 +196,20 @@ def _record_integrated_mode(settings: Dict[str, Any], mode: str, stamp: str) -> 
     settings["env"][_INSTALLED_MODE_KEY] = f"{mode}:{first}:{stamp}"
 
 
+def _advance_route_record(settings: Dict[str, Any], backup: Optional[Path]) -> None:
+    """Keep the first uninstall snapshot and pin only a still-owned mode to this step."""
+    record = _mode_record(settings)
+    if not record:
+        return
+    perms = settings.get("permissions")
+    if not isinstance(perms, dict) or perms.get("defaultMode") != record[0]:
+        settings["env"].pop(_INSTALLED_MODE_KEY, None)
+        return
+    if backup is None or not _valid_mode_stamp(backup.suffix[1:]) or backup.suffix == ".0":
+        raise _ModeRecoveryError("Cannot record a route change without a valid settings backup.")
+    _record_integrated_mode(settings, record[0], backup.suffix[1:])
+
+
 def _undo_integrated_mode(
     settings: Dict[str, Any], original: Optional[Dict[str, Any]] = None
 ) -> str:
@@ -252,7 +266,8 @@ def _undo_integrated_mode(
     ):
         raise _ModeRecoveryError("Invalid permissions in the backup. Repair it and retry.")
     del env[_INSTALLED_MODE_KEY]
-    if reverting and _mode_record(original):
+    previous_record = _mode_record(original) if reverting else None
+    if previous_record and prior_permissions.get("defaultMode") == previous_record[0]:
         # Reverting one apply leaves an earlier integration in place.
         env[_INSTALLED_MODE_KEY] = original["env"][_INSTALLED_MODE_KEY]
 
@@ -321,6 +336,7 @@ def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[st
     record_missing = not _settings_path().exists()
     backup = _backup_settings(record_missing=record_missing)
     try:
+        _advance_route_record(settings, backup)
         _atomic_write_settings(settings)
     except BaseException:
         if record_missing and backup is not None:

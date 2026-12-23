@@ -13,6 +13,7 @@ from tokenpak.cli.commands._loopback_url import same_endpoint
 from tokenpak.cli.commands.install import (
     _DEFAULT_CLAUDE_PROXY_URL,
     _INSTALLED_BASE_URL_KEY,
+    _advance_route_record,
     _atomic_write_settings,
     _backup_settings,
     _load_settings_for_update,
@@ -102,6 +103,7 @@ def configure_claude_code(
         record_missing = not settings_path.exists()
         backup = _backup_settings(settings_path, record_missing=record_missing)
         try:
+            _advance_route_record(settings, backup)
             _atomic_write_settings(settings, settings_path)
         except BaseException:
             if record_missing and backup is not None:
