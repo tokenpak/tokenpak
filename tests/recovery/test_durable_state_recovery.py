@@ -395,7 +395,12 @@ def test_a_killed_handoff_keeps_the_older_file_whole(tmp_path):
 
 # What the current code adds to a table of the prior release. Only a column with a
 # default fits, and only if the prior release names its columns when it inserts.
-ADDED = {"pending_requests": {"held_route": ("TEXT", True, "''", 0)}}
+ADDED = {
+    "pending_requests": {
+        "held_route": ("TEXT", True, "''", 0),
+        "expired_question": ("TEXT", False, None, 0),
+    }
+}
 
 
 def create_prior(path, name):

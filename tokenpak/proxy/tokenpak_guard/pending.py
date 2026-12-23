@@ -25,6 +25,7 @@ import os
 import secrets
 import sqlite3
 import time
+import zlib
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Optional
@@ -34,6 +35,7 @@ from tokenpak.proxy.proxy_auth import _OWN_KEY_HEADERS
 
 from . import _sqlite
 from .contracts import PendingRequest
+from .usage_anchor import _Question
 
 # Credential-bearing request headers are NEVER persisted to spend_guard.db.
 # The held request is replayed with the live approving request's own auth
@@ -132,6 +134,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         ("projected_input_tokens", "INTEGER"),
         ("block_response", "BLOB"),
         ("held_route", "TEXT NOT NULL DEFAULT ''"),
+        ("expired_question", "TEXT"),
     ):
         if name not in columns:
             conn.execute(f"ALTER TABLE pending_requests ADD COLUMN {name} {kind}")
@@ -157,6 +160,69 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             pass
         # With a full disk, or a reader that holds the old pages, the next start tries again.
     conn.commit()
+    # A prior release writes the same database after a downgrade. Check on
+    # each open, including when the header migration has already run.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    _expire(conn)
+    old = conn.execute(
+        "SELECT pending_id FROM pending_requests WHERE status IN "
+        "('consumed','discarded','retired','expired') AND length(raw_request_blob)>0"
+    ).fetchall()
+    for (pending_id,) in old:
+        _forget(conn, pending_id)
+    conn.commit()
+    _sqlite._truncate_wal(conn)
+
+
+def _forget(conn: sqlite3.Connection, pending_id: str) -> None:
+    """Remove replay data in the transaction that ended this hold.
+
+    Retain the two scope headers for principal fencing and grant revocation.
+    Only expired questions need a digest to identify a later merged reply.
+    Older readers can decode the empty blob and still see the terminal status.
+    """
+    status, raw_headers, payload = conn.execute(
+        "SELECT status, CAST(raw_request_headers AS BLOB), "
+        "CASE WHEN status='expired' THEN raw_request_blob END "
+        "FROM pending_requests WHERE pending_id=?",
+        (pending_id,),
+    ).fetchone()
+    try:
+        headers = json.loads(raw_headers)
+    except (ValueError, RecursionError):
+        headers = {}
+    scope = (
+        {k: v for k, v in headers.items() if k.lower() in ("x-tokenpak-agent", "x-tokenpak-fleet")}
+        if isinstance(headers, dict)
+        else {}
+    )
+    question = None
+    if status == "expired":
+        try:
+            question = _Question.from_body(gzip.decompress(payload)).encode()
+        except (OSError, ValueError, EOFError, TypeError, RecursionError, zlib.error):
+            # A damaged legacy question cannot safely support late approval.
+            status = "retired"
+    conn.execute(
+        "UPDATE pending_requests SET status=?, raw_request_blob=X'', "
+        "raw_request_headers=?, target_url='', held_route='', block_response=NULL, "
+        "expired_question=? WHERE pending_id=?",
+        (status, _json_output.dumps(scope), question, pending_id),
+    )
+
+
+def _expire(conn: sqlite3.Connection) -> int:
+    rows = conn.execute(
+        "SELECT pending_id FROM pending_requests WHERE status='pending' AND expires_at <= ?",
+        (time.time(),),
+    ).fetchall()
+    for (pending_id,) in rows:
+        conn.execute(
+            "UPDATE pending_requests SET status='expired' WHERE pending_id=?", (pending_id,)
+        )
+        _forget(conn, pending_id)
+    return len(rows)
 
 
 def _redact_existing_rows(conn: sqlite3.Connection) -> None:
@@ -328,8 +394,9 @@ class PendingStore:
     def remember_block_response(self, pending_id: str, response: bytes) -> None:
         with self._write() as conn:
             conn.execute(
-                "UPDATE pending_requests SET block_response = ? WHERE pending_id = ?",
-                (response, pending_id),
+                "UPDATE pending_requests SET block_response = ? WHERE pending_id = ? "
+                "AND status='pending' AND expires_at>?",
+                (response, pending_id, time.time()),
             )
 
     def latest_hold(
@@ -416,12 +483,18 @@ class PendingStore:
             params,
         ):
             return
-        with self._write() as conn:
-            conn.execute(
-                "UPDATE pending_requests SET status='discarded' WHERE session_id = ? "
+        with _sqlite._purge_after(self.path), self._write() as conn:
+            rows = conn.execute(
+                "SELECT pending_id FROM pending_requests WHERE session_id = ? "
                 "AND status IN ('pending', 'expired') AND expires_at <= ? AND pending_id != ?",
-                (session_id, time.time(), keep_id),
-            )
+                params,
+            ).fetchall()
+            for (pending_id,) in rows:
+                conn.execute(
+                    "UPDATE pending_requests SET status='discarded' WHERE pending_id=?",
+                    (pending_id,),
+                )
+                _forget(conn, pending_id)
 
     # -- lookup ------------------------------------------------------------
     def get_by_session(self, session_id: str) -> Optional[PendingRequest]:
@@ -475,7 +548,7 @@ class PendingStore:
         the transition and an expired hold is never replayed. Nor is a hold
         that an earlier version stored.
         """
-        with self._write() as conn:
+        with _sqlite._purge_after(self.path), self._write() as conn:
             cur = conn.execute(
                 "UPDATE pending_requests SET status='consumed' "
                 "WHERE pending_id = ? AND status = 'pending' AND expires_at > ? "
@@ -488,15 +561,20 @@ class PendingStore:
                 "SELECT * FROM pending_requests WHERE pending_id = ?",
                 (pending_id,),
             ).fetchone()
-        return _row_to_pending(row) if row else None
+            # Decode before committing so a reader failure rolls back the claim.
+            consumed = _row_to_pending(row)
+            _forget(conn, pending_id)
+        return consumed
 
     def discard(self, pending_id: str) -> bool:
-        with self._write() as conn:
+        with _sqlite._purge_after(self.path), self._write() as conn:
             cur = conn.execute(
                 "UPDATE pending_requests SET status='discarded' "
                 "WHERE pending_id = ? AND status IN ('pending', 'expired')",
                 (pending_id,),
             )
+            if cur.rowcount:
+                _forget(conn, pending_id)
             return cur.rowcount > 0
 
     def retire(self, pending_id: str) -> bool:
@@ -504,27 +582,24 @@ class PendingStore:
 
         A discarded hold still answers the same request for a short time.
         """
-        with self._write() as conn:
+        with _sqlite._purge_after(self.path), self._write() as conn:
             cur = conn.execute(
                 "UPDATE pending_requests SET status='retired' "
                 "WHERE pending_id = ? AND status = 'pending'",
                 (pending_id,),
             )
+            if cur.rowcount:
+                _forget(conn, pending_id)
             return cur.rowcount == 1
 
     def expire_old(self) -> int:
         """Mark all pending rows past their expires_at as expired. Returns count."""
-        with self._write() as conn:
-            cur = conn.execute(
-                "UPDATE pending_requests SET status='expired' "
-                "WHERE status='pending' AND expires_at < ?",
-                (time.time(),),
-            )
-            return cur.rowcount
+        with _sqlite._purge_after(self.path), self._write() as conn:
+            return _expire(conn)
 
 
 def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
-    return PendingRequest(
+    pending = PendingRequest(
         pending_id=row["pending_id"],
         session_id=row["session_id"],
         created_at=row["created_at"],
@@ -542,3 +617,6 @@ def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
         block_response=row["block_response"],
         held_route=row["held_route"],
     )
+    if pending.status == "expired" and row["expired_question"] is not None:
+        pending._expired_question = _Question.decode(row["expired_question"])
+    return pending
