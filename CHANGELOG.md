@@ -6,6 +6,63 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.37.1] — 2026-12-22
+
+### Fixed
+
+- Prevent Codex AGENTS.md merge and uninstall from deleting trailing or user-edited content. An existing file is replaced in one step where the system allows it. ([#889](https://github.com/tokenpak/tokenpak/pull/889))
+- The proxy no longer changes the content of requests of Claude Code and of a Claude subscription, and keeps their settings for the 1-hour prompt cache. Spend Guard still removes its own instructions, such as `[TIP: allow=once]`. ([#900](https://github.com/tokenpak/tokenpak/pull/900))
+- `TOKENPAK_UPSTREAM_*` addresses that you set now work for normal HTTP requests, but not for `/codex/responses` or for a request with a full address. For Google, see Known issues. ([#900](https://github.com/tokenpak/tokenpak/pull/900), [#908](https://github.com/tokenpak/tokenpak/pull/908))
+- Spend Guard prices a Gemini request by the model in its address, which is the model that answers. Before, another model name in the body gave the price, also when a held request was approved. The ledger and the reservations, which count the expected cost of requests that still run (off by default), still use the model in the body, see Known issues.
+- A request that you approve after a hold goes out with its own headers, each one time, and with all `anthropic-beta` flags of the client. The key is the one of the message with your "yes", so approve with the same account.
+- The secret scan no longer takes a decorator in a diff, such as `+@pytest.fixture`, for an e-mail address.
+
+### Changed
+
+- The proxy no longer switches on the mirror addresses `tokenpak-openrouter`, `tokenpak-litellm` and `tokenpak-vercel-ai-gateway` by itself when it starts. Set the address of such a gateway yourself; the release log shows how. ([#900](https://github.com/tokenpak/tokenpak/pull/900))
+- Vault notes are no longer added to requests of Claude Code or of a Claude subscription. ([#900](https://github.com/tokenpak/tokenpak/pull/900))
+
+### Compatibility
+
+- After an upgrade or a way back, start new conversations and do not use the old ones, if you use Gemini and Spend Guard asked you a question (answered, open or expired) or you gave it an approval, or if you ever switched on `TOKENPAK_SESSION_FORECAST_INJECTION` or `session_forecast_injection` in `config.yaml`. If your client sends its own session name, it needs a new one. If it sends both `X-Claude-Code-Session-Id` and `X-TokenPak-Session`, give both the same new name.
+- Copy your Codex guidance file (`AGENTS.md`) before an upgrade or a way back. The release log shows how to find it.
+- The proxy refuses a request to a built-in provider (Anthropic, OpenAI or Google) with a key that clearly belongs to another provider, and a request with the same key header more than once (HTTP 400). It closes a WebSocket connection with code 1008 instead. Exception: if one of two `Authorization` lines is the sign-in to the local proxy, neither line goes to the provider. It refuses an HTTP request with more than one `Content-Encoding` value (HTTP 415). ([#873](https://github.com/tokenpak/tokenpak/pull/873), [#908](https://github.com/tokenpak/tokenpak/pull/908))
+- For Claude Code, and for other clients that use a sign-in instead of an API key, the proxy now passes on all headers of the client to Anthropic, for example `X-Project-Name`, and not only a fixed list. Remove private headers before the upgrade. The release log names the headers that it still holds back. ([#900](https://github.com/tokenpak/tokenpak/pull/900))
+- In DLP mode `redact`, a request that must reach the provider unchanged, such as one of Claude Code, gets HTTP 403 if it contains a secret, an e-mail address or a phone number. With `TOKENPAK_MODE=transparent` this applies to every client. Before, the proxy changed the request and sent it. ([#900](https://github.com/tokenpak/tokenpak/pull/900))
+
+### Known issues
+
+- With `TOKENPAK_UPSTREAM_GOOGLE` or `TOKENPAK_UPSTREAM_GOOGLE_GENERATIVE_AI` set to a gateway, Gemini requests with an API key (`x-goog-api-key` or `?key=`) get HTTP 401, unless the same gateway is also a custom provider in the Google format and the key is in `x-goog-api-key`. 1.37.0 ignored both settings. Remove both from the environment of the proxy and restart it. Gemini requests then go straight to Google and not to your gateway, as in 1.37.0. While a setting is active, model lists, token counts and embeddings do go to the gateway, with your key.
+- When the connection to a provider breaks after the proxy sent a request, or the provider answers with an error such as 503, the proxy can send the same request again, by default at most three times in all. `TOKENPAK_UPSTREAM_RETRIES` changes that number. The provider may charge for each send. A one-time approval in Spend Guard is affected too: one approval can lead to more than one send. To prevent this, set `TOKENPAK_UPSTREAM_RETRIES=1` where the proxy starts, and restart the proxy. The proxy then does not repeat any request, also not after a refused connection. With or without this setting, Spend Guard records no cost for a request that ends with the answer 502 or 504, although the provider may charge for it. If the connection broke after the send, the expected cost can still count in the rolling limits for up to 10 minutes.
+- The DLP modes `redact` and `block` check only requests to a model for messages, not others such as `/v1/embeddings` and `/v1/completions`. They also miss text that is added after the scan, such as vault notes (`TOKENPAK_VAULT_INJECTION=1`, off by default), and a body in UTF-16. `redact` does not remove a secret that is the name of a JSON field, or the whole of a private key that is split over several strings; `block` stops both.
+- Google Vertex requests with `:rawPredict` or `:streamRawPredict` are not checked. The secret scan does not read them in any DLP mode, so secrets in them are sent. Spend Guard asks no question and applies no limit to them: not for a request, a session or an agent, and no rolling limit. Their cost is not recorded. 1.37.0 does the same. The same checks are skipped, in 1.37.0 too, for `:generateContent` and `:streamGenerateContent` requests that a client sends to TokenPak with a full Vertex address. A full address names the Google server itself, such as `https://us-east5-aiplatform.googleapis.com/v1/projects/...`, and not only the path. With a custom provider entry for that server, these two are checked and their cost is recorded; `:rawPredict` and `:streamRawPredict` are still not checked.
+- Write the DLP mode in small letters and without spaces. `Block` acts as `warn`: secrets are sent.
+- `redact` can stop every request of Claude Code. An e-mail address counts as a finding, and text such as `git@github.com` or `logo@2x.png` is taken for one. The proxy may not change requests of Claude Code and of a Claude subscription, so they get HTTP 403. Set `TOKENPAK_DLP_PII_EMAIL=0` to switch off the e-mail check; e-mail addresses are then sent.
+- Session Reroute can write a handoff file that contains secrets from your messages, in every DLP mode and also when the request is blocked. Set `TOKENPAK_REROUTE_WRITE_HANDOFF=0` to prevent this.
+- The proxy recognizes the provider of a key only if the key has a known form. If you remove a provider from the configuration, also remove its key from the clients that used it: a key without a known form can still go to OpenAI or Anthropic.
+- If you set a session cap (`session_block_cost_usd`) and the proxy cannot read or write its usage database `monitor.db`, requests go past the cap. The cap is off by default.
+- On macOS and Windows, `tokenpak codex` can refuse to start after a crash, with "process evidence; refusing unsafe replacement", although no Codex runs. The release log says how to check and rename the `codex.pid` file. A later version starts beside such a file.
+- On macOS, `tokenpak start` can say "Proxy did not start" after 15 seconds, although the proxy starts later, because the lookup of the computer's name is slow. 1.37.0 does the same. Do not start it again. Wait a minute and run `tokenpak status` until it says `running`.
+- After a change of version, an old approval, or a "yes" or "continue" to an old question, can let a different Gemini request to a more expensive model through. This concerns requests that name one model in the address and another in the body. See Compatibility.
+- Old cost summaries can go to the provider. This concerns you only if you ever switched on `TOKENPAK_SESSION_FORECAST_INJECTION`, or `session_forecast_injection` in `config.yaml` (off by default). Answers then get a summary with cost, tokens and budget left. 1.37.0 removes it from the next request. 1.37.1 does not remove it for Claude Code, for a Claude subscription in other clients, and for every client in transparent mode, also if the setting is off now. Start a new conversation after the upgrade, and also when you change to transparent mode or to a subscription sign-in.
+- Long conversations need more time in the proxy if the text contains a JSON escape, such as a line break: on our test PC up to about 60 ms more for a request with 1,000 messages of 400 characters, and up to about 115 ms more with 4,000 characters, in the DLP modes `warn` (the default) and `block`. In `warn`, a long coding conversation with many tool results took about 50 to 65 ms more at 1 MB, and about 220 to 400 ms more at 6 MB.
+- If a request has invalid JSON and its model is only in the body, as with Claude and OpenAI, Spend Guard checks only the fixed token limits (by default 500,000 and 1,000,000) and the dollar limits that you set, not the context window of the model.
+- If a Gemini request names one model in its address and another in its body, the ledger and the reservations (`reservations_enabled`, off by default) use the model in the body and its price. So a request to an expensive model can pass a limit. Name the same model in both places, or only in the address.
+- A "yes" after a hold of Spend Guard has expired (after 10 minutes by default, `TOKENPAK_SPEND_GUARD_PENDING_TTL`) usually still sends the request. It is held again only if it grew by more than 10% of the context window of the model, or if TokenPak does not know that window. If you do not want the request, answer "no".
+- An approved request goes to the address that the approval was sent to. Send your "yes" to the address of the held request.
+- A wrong on/off value, such as `TOKENPAK_SPEND_GUARD_ENABLED=treu`, switches Spend Guard off without a message. Use `1` or `0`.
+- With vault notes on (`TOKENPAK_VAULT_INJECTION=1`, off by default), a custom provider with the OpenAI format gets the note in the Anthropic format if the client sends `x-api-key` or `anthropic-version`. Send the key as `Authorization: Bearer`, without these two headers.
+- Two custom providers on the same host name share one circuit breaker, the switch that stops requests to a failing provider for a while: if one fails, the proxy can also refuse requests to the other one.
+- If you start the WebSocket server in your own code (`start_ws_server`): leave `Content-Type` out of the handshake and write `anthropic-version` in small letters, or Anthropic can get them twice. For Claude Code, a Claude subscription and transparent mode, the server no longer switches streaming on: send `"stream": true` yourself.
+
+### Security
+
+- Stop routing placeholder, proxy-auth, or non-OpenAI vendor credentials to ChatGPT Codex and reject clear cross-vendor API key mismatches before forwarding. ([#873](https://github.com/tokenpak/tokenpak/pull/873))
+- The check for keys of another provider is for the built-in providers. It also covers `/codex/*`, full addresses, keys in the URL and WebSocket connections. ([#908](https://github.com/tokenpak/tokenpak/pull/908))
+- In the DLP modes `redact` and `block`, a request is not sent if the scan fails. The scan also reads escaped JSON and WebSocket messages. ([#900](https://github.com/tokenpak/tokenpak/pull/900), [#908](https://github.com/tokenpak/tokenpak/pull/908))
+- The secret scan reads a compressed request that has an empty `Content-Encoding` line before the real one. Before, the request was sent without a scan.
+- The proxy no longer writes the text of a scanner error, which can quote the request, to its log or its output.
+
 ## [1.37.0] — 2026-12-20
 
 ### Added
