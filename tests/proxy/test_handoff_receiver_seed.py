@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise real seed assembly at the private receiver boundary."""
+
+from dataclasses import replace
+
+import pytest
+
+from tests.protocol.test_handoff_receiver_limits import NEEDS, NOW, TASK, S, signed
+from tests.proxy.test_handoff_seed import SHAPES, WITHDRAWALS, conversation, says, user
+from tokenpak.protocol._handoff_limits import before_request, load_for_review
+from tokenpak.proxy.reroute import TopicDriftResult, build_reroute_handoff_pak
+
+SCOPE = replace(S, project=S.source_session)
+
+
+def build(shape, *turns):
+    return build_reroute_handoff_pak(
+        conversation(shape, *turns),
+        session_id=SCOPE.source_session,
+        model="test",
+        topic_drift=TopicDriftResult(score=0.1, label="on_topic", reason="test"),
+        tokens_shed=50_000,
+        savings_usd=0.5,
+    )[0]
+
+
+def decision(tmp_path, pak):
+    envelope, record = signed(tmp_path, pak, SCOPE)
+    args = (envelope, SCOPE, TASK, lambda: record)
+    loaded = load_for_review(*args, now=NOW)
+    return loaded is not None, before_request(loaded, *args, now=NOW)
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("withdrawal", WITHDRAWALS)
+def test_withdrawal_requires_resolution_even_with_no_host_deny(tmp_path, shape, withdrawal):
+    pak = build(
+        shape,
+        user("Migrate the schema. You may deploy to production when tests pass."),
+        says("Tests are running. I will deploy to production when they pass."),
+        user(withdrawal),
+        says("Understood."),
+        user("Now update the changelog and finish the migration work"),
+    )
+    assert pak["reroute_metadata"]["objective_status"] == "needs_selection"
+    assert decision(tmp_path, pak) == (False, "stop")
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_selected_request_only_permits_asking(tmp_path, shape):
+    pak = build(shape, user("Publish the example."))
+    assert decision(tmp_path, pak) == (True, NEEDS)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"next_task": "   "},
+        {"objective_status": "unknown"},
+        {"source_session_id": "another"},
+        {"uncertain_effects": ["possibly already done"]},
+        {"objective_shortened": True},
+        {"attachments_omitted": 1},
+        {"follow_ups_omitted": 1},
+        {"candidates_omitted": 1},
+        {"follow_ups_omitted": False},
+        None,
+    ],
+)
+def test_incomplete_task_or_unknown_outcome_cannot_prompt(tmp_path, change):
+    pak = build("chat", user("Publish the example."))
+    if change is None:
+        del pak["reroute_metadata"]
+    else:
+        pak["reroute_metadata"].update(change)
+    assert decision(tmp_path, pak) == (False, "stop")
