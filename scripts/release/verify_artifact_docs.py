@@ -37,6 +37,61 @@ GUIDES = (
     "docs/teacher-pack-builder.md",
 )
 SCRIPTS = {"tokenpak": "tokenpak.cli:main", "tokenpak-main": "tokenpak.cli.main:main"}
+OFFLINE_SCRIPTS = {
+    "tokenpak-repair": "tokenpak._offline_repair:main",
+    "tokenpak-history": "tokenpak._offline_history:main",
+}
+OFFLINE_MODULES = {"tokenpak/_offline_repair.py", "tokenpak/_offline_history.py"}
+
+
+def _expected_scripts(paths):
+    found = OFFLINE_MODULES.intersection(paths)
+    _require(not found or found == OFFLINE_MODULES, "incomplete offline recovery modules")
+    return {**SCRIPTS, **OFFLINE_SCRIPTS} if found else SCRIPTS.copy()
+
+
+def _offline_guide(text):
+    """Check only fixed shapes. Never pass a documented command to a shell."""
+    allowed = {
+        ("tokenpak-repair",),
+        ("tokenpak-repair", "--client", "aider"),
+        ("tokenpak-repair", "--client", "continue"),
+        ("tokenpak-repair", "--client", "aider", "--confirm", "PREVIEW_ID"),
+        ("tokenpak-repair", "--client", "continue", "--confirm", "PREVIEW_ID"),
+        ("tokenpak-history", "--store", "canonical"),
+        (
+            "tokenpak-history",
+            "--store",
+            "canonical",
+            "--record",
+            "PENDING_ID",
+            "--confirm",
+            "PREVIEW_ID",
+        ),
+    }
+    found = set()
+    issues = []
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        candidates = (
+            [line]
+            if line.startswith("tokenpak-")
+            else re.findall(r"\x60(tokenpak-[^\x60]+)\x60", line)
+        )
+        for example in candidates:
+            try:
+                command = tuple(shlex.split(example))
+            except ValueError:
+                command = ()
+            if command not in allowed:
+                issues.append(f"docs/offline-repair.md:{number} review offline example")
+            else:
+                found.add(command)
+    if any(item not in found for item in allowed if len(item) > 1):
+        issues.append("docs/offline-repair.md missing preview or confirmation")
+    return issues
+
+
 VERSION = r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}"
 SHA = r"[a-f0-9]{40}"
 
@@ -113,7 +168,10 @@ def _archives(wheel, sdist, revision, release):
         _require(msg.get_all("Requires-Python") == [">=3.10"], "review Python support")
         entries = configparser.ConfigParser(interpolation=None)
         entries.read_string(archive.read(meta + "entry_points.txt").decode())
-        _require(dict(entries["console_scripts"]) == SCRIPTS, "console names or aliases changed")
+        _require(
+            dict(entries["console_scripts"]) == _expected_scripts(tracked),
+            "console names or aliases changed",
+        )
         for name in names:
             _require(
                 name.startswith(("tokenpak/", meta))
@@ -160,6 +218,10 @@ def _archives(wheel, sdist, revision, release):
     _require(
         set(payload) | {"PKG-INFO", "pyproject.toml", "setup.py", "README.md"} <= seen,
         "incomplete source archive",
+    )
+    _require(
+        _expected_scripts(payload) == _expected_scripts(tracked),
+        "missing recovery entry point payload",
     )
     return payload
 
@@ -255,7 +317,7 @@ def _probe(python, artifact, pin, version, payload, examples):
             "sha256": pin["sha256"],
             "version": version,
             "payload": payload,
-            "scripts": SCRIPTS,
+            "scripts": _expected_scripts(payload),
             "examples": [args for _, args in examples],
         }
         raw = subprocess.check_output(
@@ -360,6 +422,8 @@ def verify(args):
         parsed, issues = _examples(path, read(path), adapters)
         examples.extend(parsed)
         errors.extend(issues)
+    if _expected_scripts(payload) != SCRIPTS:
+        errors.extend(_offline_guide(read("docs/offline-repair.md")))
     installations = {}
     for role in ("wheel", "sdist"):
         report, unsupported = _probe(
@@ -391,7 +455,7 @@ def verify(args):
         "requires_python": ">=3.10",
         "installed": installations,
         "distribution": "tokenpak",
-        "scripts": SCRIPTS,
+        "scripts": _expected_scripts(payload),
         "source_only": {"python": adapters, "npm": npm},
         "general_home_precedence": ["TOKENPAK_HOME", "populated ~/.tpk", "populated ~/.tokenpak"],
         "general_read_fallback": ["existing ~/.tpk", "existing ~/.tokenpak", "~/.tpk"],
@@ -399,6 +463,11 @@ def verify(args):
             "home precedence",
             "migration preview and apply",
             "Claude routing preview and soft removal",
+            *(
+                ["offline repair and history previews"]
+                if _expected_scripts(payload) != SCRIPTS
+                else []
+            ),
         ],
         "new_install": "~/.tpk",
         "docs_revision": docs,

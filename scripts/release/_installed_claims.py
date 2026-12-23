@@ -179,6 +179,25 @@ def _smoke(entry, home):
     )
 
 
+def _empty_previews(scripts, home):
+    """Unrelated settings and retention must be untouched in an empty profile."""
+    if "tokenpak-repair" not in scripts:
+        return
+    before = set(home.rglob("*"))
+    client = json.loads(_call(scripts["tokenpak-repair"]))
+    history = json.loads(_call(scripts["tokenpak-history"], "--store", "canonical"))
+    _check(
+        client["proxy"] == client["retention"] == "untouched"
+        and client["routes"]
+        == [{"client": name, "status": "absent"} for name in ("aider", "continue")]
+        and history["status"] == "preview"
+        and history["eligible"] == {}
+        and history["removed"] == 0
+        and set(home.rglob("*")) == before,
+        "offline previews changed state or returned unsupported output",
+    )
+
+
 def main():
     home = Path.cwd()
     _check(
@@ -188,6 +207,7 @@ def main():
     sys.addaudithook(_offline)
     request = json.load(sys.stdin)
     scripts = _installed(request)
+    _empty_previews(scripts, home)
     from tokenpak import _cli_core
     from tokenpak.core.config_loader import GUARD_SECTIONS, guard_settings
 
