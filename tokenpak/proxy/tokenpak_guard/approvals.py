@@ -11,6 +11,7 @@ from pathlib import Path
 
 from . import _sqlite
 from .contracts import RiskEstimate, TIPDirective
+from .pending import _forget
 
 __all__: list[str] = []
 
@@ -338,7 +339,7 @@ class ContextApprovals:
         Raises :class:`ReplyClaimLost` (after rolling back) when another request
         already used ``reply_hash``.
         """
-        with self._connect() as conn:
+        with _sqlite._purge_after(self.path), self._connect() as conn:
             now = time.time()
             changed = conn.execute(
                 "UPDATE pending_requests SET status='consumed' "
@@ -348,6 +349,7 @@ class ContextApprovals:
             ).rowcount
             if changed != 1:
                 return False
+            _forget(conn, pending_id)
             if (
                 reply_hash
                 and conn.execute(
@@ -376,7 +378,7 @@ class ContextApprovals:
         answer: tuple[str, str] | None = None,
     ) -> bool:
         """Consume an expired hold, its approval(s), and optional persistent grant atomically."""
-        with self._connect() as conn:
+        with _sqlite._purge_after(self.path), self._connect() as conn:
             now = time.time()
             if conn.execute(
                 "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? AND reply_hash = ?",
@@ -398,6 +400,7 @@ class ContextApprovals:
             ).rowcount
             if changed != 1:
                 return False
+            _forget(conn, pending_id)
             conn.execute(
                 "INSERT INTO expired_approval_uses VALUES (?, ?, ?)", (key, reply_hash, now)
             )

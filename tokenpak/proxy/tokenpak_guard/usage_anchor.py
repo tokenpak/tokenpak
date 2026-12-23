@@ -139,7 +139,68 @@ def _prefixes(history: list[Any], counts: set[int]) -> dict[int, _Prefix]:
     return found
 
 
-def reply_start(body: bytes, held: bytes) -> int:
+@dataclass(frozen=True)
+class _Question:
+    """The two one-way comparisons needed to recognize a late reply."""
+
+    turn: str
+    field: str
+    count: int
+    digest: str
+
+    @classmethod
+    def from_body(cls, body: bytes) -> _Question:
+        from .intent import approval_turn
+
+        turn = approval_turn(body)
+        try:
+            field, count, digest = _question_prefix(body)
+        except ValueError:
+            return cls(turn, "", 0, "")
+        return cls(turn, field, count, digest)
+
+    def encode(self) -> str:
+        return json.dumps([self.turn, self.field, self.count, self.digest])
+
+    @classmethod
+    def decode(cls, encoded: str) -> _Question:
+        data = json.loads(encoded)
+        if isinstance(data, list) and len(data) == 4:
+            turn, field, count, digest = data
+            if (
+                isinstance(turn, str)
+                and re.fullmatch("[0-9a-f]{64}", turn)
+                and isinstance(digest, str)
+                and type(count) is int
+                and count >= 0
+                and (
+                    (field in ("messages", "input") and re.fullmatch("[0-9a-f]{64}", digest))
+                    or (field == "" and count == 0 and digest == "")
+                )
+            ):
+                return cls(*data)
+        raise ValueError("Invalid expired question digest")
+
+
+def _last_user(history: list[Any]) -> int:
+    return next(
+        (
+            i
+            for i in reversed(range(len(history)))
+            if isinstance(history[i], dict) and history[i].get("role") == "user"
+        ),
+        -1,
+    )
+
+
+def _question_prefix(body: bytes) -> tuple[str, int, str]:
+    _, field, old = _shape(body)
+    question = _prefixes(old[: _last_user(old) + 1], set())
+    count = max(question)
+    return field, count, question[count].digest.hex()
+
+
+def reply_start(body: bytes, held: bytes | _Question) -> int:
     """Where a reply starts in the user message that also has the held question.
 
     After a refused request, Claude Code merges the next message of the user into
@@ -148,30 +209,22 @@ def reply_start(body: bytes, held: bytes) -> int:
     the user typed nothing behind the question.
     """
     try:
-        (_, field, old), (_, other, new) = _shape(held), _shape(body)
+        _, other, new = _shape(body)
+        if isinstance(held, _Question):
+            field, count, digest = held.field, held.count, held.digest
+        else:
+            field, count, digest = _question_prefix(held)
     except ValueError:
         return 0
-    ends = [
-        max(
-            (
-                i
-                for i, item in enumerate(h)
-                if isinstance(item, dict) and item.get("role") == "user"
-            ),
-            default=-1,
-        )
-        for h in (old, new)
-    ]
     if field != other:
         return 0
-    question = _prefixes(old[: ends[0] + 1], set())
-    count = max(question)
-    found = _prefixes(new[: ends[1] + 1], {count}).get(count)
+    end = _last_user(new)
+    found = _prefixes(new[: end + 1], {count}).get(count)
     # The question must end inside the last message. A position in another one
     # says nothing about the last one.
-    if not count or found is None or found.item != ends[1]:
+    if not count or found is None or found.item != end:
         return 0
-    if found.digest != question[count].digest:
+    if found.digest.hex() != digest:
         return 0
     return found.block if human_block(new[found.item]["content"], found.block) else 0
 

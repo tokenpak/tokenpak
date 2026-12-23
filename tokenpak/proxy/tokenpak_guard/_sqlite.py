@@ -140,6 +140,7 @@ def _open_writer(key: str) -> sqlite3.Connection:
             if _is_transient(exc):
                 raise
         conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA secure_delete=ON")
     except BaseException:
         conn.close()
         raise
@@ -218,6 +219,33 @@ def writer(path: Path | str, schemas: Sequence[SchemaFn] = ()) -> Iterator[sqlit
             raise
     finally:
         handle.lock.release()
+
+
+def _truncate_wal(conn: sqlite3.Connection) -> None:
+    """Do not wait for a reader or turn a committed claim into a retry."""
+    try:
+        timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        try:
+            conn.execute("PRAGMA busy_timeout=0")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        finally:
+            conn.execute(f"PRAGMA busy_timeout={timeout}")
+    except sqlite3.Error:
+        # A reader can retain its snapshot. Retry on the next sweep or open.
+        pass
+
+
+@contextmanager
+def _purge_after(path: Path | str) -> Iterator[None]:
+    """After a terminal transaction commits, remove obsolete WAL frames if idle."""
+    yield
+    handle = _handle(_key(path))
+    if handle.lock.acquire(blocking=False):
+        try:
+            if handle.conn is not None:
+                _truncate_wal(handle.conn)
+        finally:
+            handle.lock.release()
 
 
 def is_writable(path: Path | str) -> bool:
