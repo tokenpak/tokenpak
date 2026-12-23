@@ -28,6 +28,9 @@ import json
 import logging
 import os
 import re
+import uuid
+from collections.abc import Iterator
+from itertools import count
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -173,47 +176,52 @@ def maybe_decorate_response(
 # ---------------------------------------------------------------------------
 
 
+# The envelope as it is written inside a JSON string, whichever escapes the
+# client uses. Group 1 keeps escaped backslashes that stand before it.
+_NEWLINE = r"\\(?:n|u000[aA])"
+_WRITTEN_MARKER = re.compile(
+    rf"(?<!\\)((?:\\\\)*){_NEWLINE}{_NEWLINE}\[TP-ECON v=1\]{_NEWLINE}"
+    rf'(?:(?!{_NEWLINE})(?:[^"\\]|\\.))*{_NEWLINE}\[(?:\\?/|\\u002[fF])TP-ECON\]'
+)
+
+
+def _assistant_texts(data: Any) -> Iterator[str]:
+    """Each text of an assistant message; ``data`` has its objects as tuples of pairs."""
+    for name, messages in data if isinstance(data, tuple) else ():
+        for message in messages if name == "messages" and isinstance(messages, list) else ():
+            if not isinstance(message, tuple) or dict(message).get("role") != "assistant":
+                continue
+            for content in (value for key, value in message if key == "content"):
+                for block in content if isinstance(content, list) else [(("text", content),)]:
+                    for key, value in block if isinstance(block, tuple) else ():
+                        if key == "text" and isinstance(value, str):
+                            yield value
+
+
 def scrub_request_body(body: bytes) -> bytes:
     """Strip any injected envelope from echoed assistant history before a
     request is forwarded upstream.
 
-    A byte-identical no-op (returns the SAME ``body`` object) whenever the
-    marker prefix is not present anywhere in the raw bytes — the
-    overwhelmingly common case, including every request while the feature
-    is disabled. Only when the marker is actually found does this parse,
-    strip, and re-serialize the JSON body. Never raises: any parse failure
-    forwards the original bytes unchanged — fail-open, and correct, since a
-    body we cannot parse cannot contain a marker we can safely remove.
+    The envelope is cut out of the raw bytes: the JSON is not written again,
+    so every other byte stays as the client sent it. Returns the SAME
+    ``body`` object when no assistant message has an envelope. Never raises:
+    a body that is not valid JSON is forwarded unchanged.
     """
     if MARKER_OPEN_PREFIX.encode() not in body:
         return body
     try:
-        data = json.loads(body)
-    except Exception:
-        return body
-    if not isinstance(data, dict):
-        return body
-    changed = False
-    for message in data.get("messages") or []:
-        if not isinstance(message, dict) or message.get("role") != "assistant":
-            continue
-        content = message.get("content")
-        if isinstance(content, str) and contains_marker(content):
-            message["content"] = strip_markers(content)
-            changed = True
-        elif isinstance(content, list):
-            for block in content:
-                if (
-                    isinstance(block, dict)
-                    and isinstance(block.get("text"), str)
-                    and contains_marker(block["text"])
-                ):
-                    block["text"] = strip_markers(block["text"])
-                    changed = True
-    if not changed:
-        return body
-    try:
-        return json.dumps(data).encode()
+        text = body.decode("utf-8", "surrogatepass")
+        # Number each envelope, read the JSON, and see which numbers are in
+        # an assistant text. Only those are cut.
+        tag, number = uuid.uuid4().hex, count()
+        numbered = _WRITTEN_MARKER.sub(lambda m: f"{m[1]}<{tag}:{next(number)}>", text)
+        data = json.loads(numbered.encode("utf-8", "surrogatepass"), object_pairs_hook=tuple)
+        ours = set(re.findall(rf"<{tag}:(\d+)>", "".join(_assistant_texts(data))))
+        if not ours:
+            return body
+        number = count()
+        cut = _WRITTEN_MARKER.sub(lambda m: m[1] if str(next(number)) in ours else m[0], text)
+        return cut.encode("utf-8", "surrogatepass")
     except Exception:
         return body
 
