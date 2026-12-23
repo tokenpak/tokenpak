@@ -167,7 +167,7 @@ class _Binding:
     assignment: Assignment
     version: int
     membership: object
-    current_session: Callable[[], str]
+    session_matches: Callable[[], bool]
 
 
 class TaskSession:
@@ -241,6 +241,7 @@ class TaskService:
         self._last_now: float = 0
         self._members: dict[Actor, object] = {}
         self._assignments: dict[Actor, Assignment] = {}
+        self._resources: dict[str, Resource] = {}
         with self._locked():
             try:
                 now = self._now()
@@ -250,7 +251,6 @@ class TaskService:
                 )
                 raise
             self._install(policy, now)
-            self._audit_policy(now, True, ())
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
@@ -292,15 +292,23 @@ class TaskService:
             raise
 
     def _install(self, policy: Policy, now: float) -> None:
+        assignments = {a.actor: a for a in policy.assignments}
+        resources = {r.resource_id: r for r in policy.resources}
+        removed = tuple(actor for actor in self._assignments if actor not in assignments)
         members = {}
         for assignment in policy.assignments:
             actor = assignment.actor
             prior = self._assignments.get(actor)
             members[actor] = self._members[actor] if prior and prior.expires_at > now else object()
+        # Keep the version once audit begins, but publish no grants until
+        # every audit callback succeeds. An interrupted sink leaves access
+        # suspended even if the host catches the interruption and continues.
+        self._suspend()
         self._policy = policy
+        self._audit_policy(now, True, removed)
         self._members = members
-        self._assignments = {a.actor: a for a in policy.assignments}
-        self._resources = {r.resource_id: r for r in policy.resources}
+        self._resources = resources
+        self._assignments = assignments
 
     def _audit_policy(self, now: float | None, installed: bool, removed: tuple[Actor, ...]) -> None:
         task, version = self._policy.task, self._policy.version
@@ -308,12 +316,16 @@ class TaskService:
         events.extend(
             Decision(now, task, version, actor, "revoke", None, True) for actor in removed
         )
-        failure = None
+        failure: BaseException | None = None
         for event in events:
             try:
                 self._audit(event)
-            except Exception as error:
-                if failure is None:
+            except BaseException as error:
+                # Attempt every removal before propagating the first interruption.
+                # An earlier ordinary sink error must not mask a shutdown signal.
+                if failure is None or (
+                    isinstance(failure, Exception) and not isinstance(error, Exception)
+                ):
                     failure = error
         if failure is not None:
             raise failure
@@ -345,21 +357,28 @@ class TaskService:
                 self._suspend()
                 self._audit_policy(None, False, removed)
                 raise PermissionError("Task clock unavailable")
-            previous = self._assignments
             self._install(policy, now)
-            removed = tuple(actor for actor in previous if actor not in self._assignments)
-            try:
-                self._audit_policy(now, True, removed)
-            except Exception:
-                # Never activate grants whose installation was not fully
-                # recorded. The new version may already be in the audit log.
-                self._suspend()
-                raise
 
     def bind(
         self, task: Task, actor: Actor, version: int, *, current_session: Callable[[], str]
     ) -> TaskSession:
         """Called only with identity verified by the host, never client-supplied fields."""
+        live = True
+
+        def session_matches() -> bool:
+            # Losing proof of identity permanently invalidates this binding.
+            # Report lookup failures through the ordinary audited denial path.
+            nonlocal live
+            if not live:
+                return False
+            live = False
+            try:
+                observed = current_session()
+            except Exception:
+                return False
+            live = type(observed) is str and observed == actor.session
+            return live
+
         with self._locked():
             identity = actor if type(actor) is Actor else None
             requested = version if type(version) is int and version > 0 else None
@@ -372,11 +391,11 @@ class TaskService:
                 and task == self._policy.task
                 and assignment is not None
                 and assignment.expires_at > now
-                and current_session() == actor.session
+                and session_matches()
             )
             self._check(now, identity, "bind", None, allowed, binding_version=requested)
             binding = _Binding(
-                self._assignments[actor], version, self._members[actor], current_session
+                self._assignments[actor], version, self._members[actor], session_matches
             )
             return TaskSession(self, binding)
 
@@ -413,7 +432,7 @@ class TaskService:
         return (
             binding.assignment.expires_at > now
             and self._members.get(binding.assignment.actor) is binding.membership
-            and binding.current_session() == binding.assignment.actor.session
+            and binding.session_matches()
         )
 
     def _pointer(self, binding: _Binding) -> tuple[str, int]:
