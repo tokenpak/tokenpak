@@ -178,7 +178,7 @@ async def _ws_handler(websocket: Any, compact_request_body: CompactRequest) -> N
 
                 from tokenpak.security.dlp import DLPScanner, _warn_findings
 
-                dlp = DLPScanner()
+                dlp = DLPScanner(dlp_configured_mode)
                 dlp_text = raw_bytes.decode("utf-8", errors="replace")
                 if dlp.mode == "warn":
                     _warn_findings(

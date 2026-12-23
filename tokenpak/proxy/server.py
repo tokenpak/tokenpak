@@ -1510,6 +1510,39 @@ def _is_session_name(value: object) -> bool:
     return isinstance(value, str) and len(value) <= 256 and value.strip().isprintable()
 
 
+# On a route that is not for model requests, the secret scan reads a text up to this size.
+_DLP_MAX_OTHER_BODY = 8 * 1024 * 1024
+
+
+def _json_encoding(body: bytes) -> str:
+    """UTF-16 or UTF-32 when ``json.loads`` reads the body as that, else UTF-8."""
+    encoding = json.detect_encoding(body)
+    if not encoding.startswith("utf-8"):
+        try:
+            if isinstance(json.loads(body), (dict, list)):
+                return encoding
+        except (ValueError, RecursionError):
+            pass
+    return "utf-8"
+
+
+def _is_scanned_text(body: bytes) -> bool:
+    """Whether the secret scan reads this body of a request that is not for a model.
+
+    It does not read a binary file: text of another length can break it, and
+    random bytes match the short form of an e-mail address.
+    """
+    if len(body) > _DLP_MAX_OTHER_BODY:
+        logger.warning("tokenpak.dlp: a body of %d bytes is too long to scan", len(body))
+        return False
+    if _json_encoding(body) != "utf-8":
+        return True
+    try:
+        return "\0" not in body.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+
+
 class _DLPResult(NamedTuple):
     mode: str
     findings: list[Any]
@@ -1531,9 +1564,9 @@ def _dlp_scan(body: bytes, *, may_redact: bool) -> _DLPResult:
     try:
         from tokenpak.security.dlp import DLPScanner
 
-        scanner = DLPScanner()
+        scanner = DLPScanner(mode)
         mode = scanner.mode
-        text = body.decode("utf-8", errors="replace")
+        text = body.decode(_json_encoding(body), errors="replace")
         if mode == "redact" and may_redact:
             new_text = scanner._redact_request_text(text)
             if new_text != text:
@@ -3454,6 +3487,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # Scans the raw request body for secrets before compression/forwarding.
         # Default: TOKENPAK_DLP_ENABLED=1, TOKENPAK_DLP_MODE=warn (log only).
         # Opt-out: TOKENPAK_DLP_ENABLED=0
+        # Other requests (embeddings, files, other hosts) get the same scan when
+        # the body is text, see _is_scanned_text.
         # Safety invariants:
         # - The scan never depends on the right to redact. When the RoutePlan
         #   does not permit DLP_REDACT (every byte-exact route, and a normalized
@@ -3462,16 +3497,28 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         #   instructions.
         # - In redact/block modes, scanner exceptions fail CLOSED (HTTP 403,
         #   0 upstream dispatches); warn mode continues to fail open.
+        _is_scanned_model = should_log and is_model_request
         if (
             os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0"
-            and should_log
-            and is_model_request
             and not _is_guard_replay
             and body
+            and (_is_scanned_model or _is_scanned_text(body))
         ):
             import logging as _dlp_log
 
-            _dlp = _dlp_scan(body, may_redact=_route_plan.permits(Transform.DLP_REDACT))
+            _may_redact = _route_plan.permits(Transform.DLP_REDACT)
+            _route_kind = "byte-exact route" if _is_byte_preserved else "no-redaction route"
+            _dlp = _dlp_scan(body, may_redact=_may_redact)
+            if (
+                _dlp.redacted is not None
+                and not _is_scanned_model
+                and _canonical_guard_model(_dlp.redacted, target_url, strict=True)[1]
+            ):
+                # JSONL, a form or a text file: the guard refuses such a body after a
+                # change, without the reason. So refuse it here, as it cannot be redacted.
+                _may_redact = False
+                _route_kind = "request that is not one JSON object"
+                _dlp = _dlp_scan(body, may_redact=False)
             if _reroute_handoff is not None and _dlp.mode != "redact":
                 _dlp_scanned = (body.decode("utf-8", errors="replace"), _dlp.findings)
             if _dlp.error:
@@ -3513,7 +3560,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         " or TOKENPAK_DLP_ENABLED=0 to disable)"
                     ),
                 )
-            elif _dlp.mode == "redact" and _route_plan.permits(Transform.DLP_REDACT):
+            elif _dlp.mode == "redact" and _may_redact:
                 # Redacts JSON string values, so the body stays valid
                 # JSON and thinking blocks keep their signatures.
                 if _dlp.redacted is not None:
@@ -3528,7 +3575,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if _dlp.findings:
                     from tokenpak.security.dlp import _warn_findings
 
-                    _route_kind = "byte-exact route" if _is_byte_preserved else "no-redaction route"
                     log_safely(
                         _warn_findings,
                         _dlp_log.getLogger(__name__),
