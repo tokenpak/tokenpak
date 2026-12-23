@@ -130,7 +130,7 @@ _TIP_RE = _DIRECTIVE_RE
 # - quoted strings ("planned refactor")
 _KV_RE = re.compile(
     r"""
-    (?P<key>[a-zA-Z_]+)
+    (?P<key>\w+(?:[^\w\s=,;"'\]]+\w+)*)
     (?:=(?:
         "(?P<qval>[^"]*)" |
         '(?P<sval>[^']*)' |
@@ -164,6 +164,8 @@ def parse_directive(text: str) -> tuple[Optional[ProtocolDirective], str]:
         handler = DIRECTIVE_REGISTRY.get(key)
         if handler is None:
             directive.unknown_keys.append(key)
+            if "cancel" in re.split(r"\W+", key):
+                directive.cancel = True  # A doubtful wish to stop is a wish to stop.
             continue
         try:
             handler[0](directive, val)

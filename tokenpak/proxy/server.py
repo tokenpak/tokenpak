@@ -1455,6 +1455,36 @@ def _record_injection_in_session(
 # ---------------------------------------------------------------------------
 
 
+# Sentences of local refusals that send the client into a retry of the same request.
+_RETRY_ADVICE = (
+    " Request will be retried automatically after a brief cooldown.",
+    " Retry shortly.",
+    " The request was blocked before provider send and is safe to retry as-is in a few seconds.",
+)
+
+
+def _note_used_approval(raw: bytes, used: str) -> bytes:
+    """Add ``used``, what to do after an approval that is used up, to a local refusal.
+
+    This replaces the advice to send the same request again.
+    """
+    if not used:
+        return raw
+    try:
+        payload = json.loads(raw)
+        error = payload["error"]
+        for advice in _RETRY_ADVICE:
+            error["message"] = error["message"].replace(advice, "")
+        error["message"] += f" {used}"
+        error.update(approval_used=True, retryable=False)
+        error.pop("retry_after_seconds", None)
+        if error.get("recovery_status") == "retry_safe":
+            error.update(recovery_status="new_approval_required", recovery_actions=[used])
+        return json.dumps(payload).encode()
+    except (KeyError, TypeError, ValueError):
+        return raw
+
+
 def _send_retry_after(handler: BaseHTTPRequestHandler, outcome: object) -> None:
     """Send ``Retry-After`` for a retryable TokenPakGuard refusal (HTTP 503)."""
     seconds = getattr(outcome, "retry_after_seconds", None)
@@ -2519,8 +2549,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if new_body:
             self.send_header("Content-Type", "application/json")
 
-    def _refuse_sign_in(self, message: str) -> None:
+    def _refuse_sign_in(self, message: str, approval_used: str = "") -> None:
         body = json.dumps({"error": {"type": "authentication_error", "message": message}}).encode()
+        body = _note_used_approval(body, approval_used)
         self.send_response(401)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -2598,6 +2629,57 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+    def _mandatory_refusal(self, guard_ctx: Any, body: bytes, model: str) -> Any:
+        """The refusal of a limit that no approval can release, or None.
+
+        None changes nothing. A check that cannot answer refuses the request.
+        """
+        from tokenpak.proxy.tokenpak_guard import _run_fail_closed
+        from tokenpak.proxy.tokenpak_guard.orchestrator import mandatory_refusal
+
+        return _run_fail_closed(
+            mandatory_refusal,
+            guard_ctx,
+            body,
+            model,
+            accounting=self._guard_accounting,
+            headers=self.headers,
+            request_id=self._tokenpak_request_id,
+        )
+
+    def _save_reroute_handoff(self, decision: Any, cfg: Any, headers: dict[str, str]) -> Any:
+        """Write the handoff file of an enforced reroute; return the decision with its path."""
+        from dataclasses import replace
+
+        from tokenpak.proxy.reroute import persist_handoff_pak
+
+        if decision.tip_handoff_pak is None or decision.seed_prompt is None:
+            return decision
+        path = persist_handoff_pak(
+            decision.tip_handoff_pak, decision.seed_prompt, cfg, decision.session_id
+        )
+        if path is None:
+            return decision
+        decision = replace(decision, handoff_pak_path=path)
+        headers.update(decision.response_headers())
+        return decision
+
+    def _write_reroute_pause(self, decision: Any, cfg: Any, headers: dict[str, str]) -> None:
+        """Refuse the request with the enforced reroute recommendation."""
+        from tokenpak.proxy.reroute import HTTP_REROUTE, build_reroute_block_response
+
+        # The client can retry at once, so nothing of this request stays held.
+        self._release_request_holds()
+        decision = self._save_reroute_handoff(decision, cfg, headers)
+        raw = build_reroute_block_response(decision)
+        self.send_response(HTTP_REROUTE)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(raw)
 
     def _write_guard_outcome(self, outcome, body: bytes, target_url: str) -> None:
         """Write a non-forward TokenPakGuard response cleanly without falling through."""
@@ -2948,6 +3030,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # the last permitted transform and after final outbound DLP succeeds.
         # See docs/architecture/post-transform-guard-admission.md.
         _sg_admission_ticket = None  # rolling-cap in-flight spend ticket
+        _sg_question: Any = None  # Question of a hold that waits for the limit check.
+        _sg_question_audit: list[Any] = []
+        _sg_approval_used = ""  # What to say when this request used up an approval or a hold.
         _sg_outcome_decision = None  # authoritative Phase 3 decision carried into durable admit
         _sg_ctx = None
         _sg_custom_evaluate = None
@@ -2964,6 +3049,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _removed_tokens = 0
         _reroute_pre_sg_body = body
         _reroute_response_headers: dict[str, str] = {}
+        # Enforced reroute that waits for the check of the mandatory limits.
+        _reroute_enforced: Any = None
+        _reroute_pause = False
+        _ci_record: Any = None  # Cache tracking that waits for the reroute decision.
+        _reroute_cfg: Any = None
         _url_is_streaming = "streamGenerateContent" in target_url or "alt=sse" in target_url
 
         _sg_inbound_malformed = False
@@ -3172,18 +3262,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # drift) beats cold-starting with a compact TIP Handoff Pak.
         # Default mode: "advise" (zero blocking; emits X-TokenPak-Reroute*
         # headers). Set reroute.mode=enforce (or TOKENPAK_REROUTE_MODE=enforce)
-        # to pause before provider send with HTTP 402 + seed_prompt.
+        # to pause before provider send with HTTP 402 + seed_prompt. The pause itself
+        # waits until the body is final, because a mandatory limit goes first.
         if should_log and is_model_request and body and not _is_guard_replay:
             try:
+                from dataclasses import replace as _rr_replace
+
                 from tokenpak.proxy.config import MONITOR_DB as _RR_DB
                 from tokenpak.proxy.request_pipeline import (
                     _resolve_session_id as _rr_resolve_session,
-                )
-                from tokenpak.proxy.reroute import (
-                    HTTP_REROUTE as _RR_HTTP_STATUS,
-                )
-                from tokenpak.proxy.reroute import (
-                    build_reroute_block_response as _rr_build_block,
                 )
                 from tokenpak.proxy.reroute import (
                     evaluate_reroute as _rr_evaluate,
@@ -3237,15 +3324,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         if (
                             _rr_transparent or _is_from_web_page(self.headers)
                         ) and _rr_cfg.write_handoff_pak:
-                            from dataclasses import replace as _rr_replace
-
                             _rr_cfg = _rr_replace(_rr_cfg, write_handoff_pak=False)
+                        _rr_eval_cfg = _rr_cfg
+                        if _rr_cfg.mode == "enforce":
+                            # The file is written later, unless a limit refuses the request.
+                            _rr_eval_cfg = _rr_replace(_rr_cfg, write_handoff_pak=False)
 
                         _rr_decision = _rr_evaluate(
                             _rr_payload,
                             db_path=_RR_DB,
                             session_id=_rr_session,
-                            config=_rr_cfg,
+                            config=_rr_eval_cfg,
                             include_handoff=(
                                 _rr_cfg.mode == "enforce" or _rr_cfg.write_handoff_pak
                             ),
@@ -3259,20 +3348,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         if _rr_bypassed:
                             _reroute_response_headers["X-TokenPak-Reroute-Bypassed"] = "true"
 
-                        if (
-                            _rr_cfg.mode == "enforce"
-                            and _rr_decision.action == "reroute"
-                            and not _rr_bypassed
-                        ):
-                            _rr_resp = _rr_build_block(_rr_decision)
-                            self.send_response(_RR_HTTP_STATUS)
-                            self.send_header("Content-Type", "application/json")
-                            self.send_header("Content-Length", str(len(_rr_resp)))
-                            for _rk, _rv in _reroute_response_headers.items():
-                                self.send_header(_rk, _rv)
-                            self.end_headers()
-                            self.wfile.write(_rr_resp)
-                            return
+                        if _rr_cfg.mode == "enforce" and _rr_decision.action == "reroute":
+                            _reroute_enforced = _rr_decision
+                            _reroute_pause = not _rr_bypassed
+                            _reroute_cfg = _rr_cfg
             except Exception as _rr_exc:
                 import logging as _rr_log
 
@@ -3485,14 +3564,24 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     # written as digests on a background thread.
                     if _ci_sig is not None:
                         _ci_key = _tracking_key(_ci_session_id, model, _ci_sig)
-                        _ci_prev_sig = _ci_cache.get(_ci_key)
-                        if _ci_prev_sig is not None:
-                            _ci_events = _diff_signatures(_ci_prev_sig, _ci_sig)
-                            if _ci_events:
-                                _submit_cache_invalidator_events(
-                                    _CI_DB, None, _ci_session_id, _ci_events
-                                )
-                        _ci_cache.put(_ci_key, _ci_sig)
+
+                        def _ci_record() -> None:
+                            try:
+                                _ci_prev_sig = _ci_cache.get(_ci_key)
+                                if _ci_prev_sig is not None:
+                                    _ci_events = _diff_signatures(_ci_prev_sig, _ci_sig)
+                                    if _ci_events:
+                                        _submit_cache_invalidator_events(
+                                            _CI_DB, None, _ci_session_id, _ci_events
+                                        )
+                                _ci_cache.put(_ci_key, _ci_sig)
+                            except Exception:
+                                pass  # fail-open: never break a request over telemetry
+
+                        # An enforced reroute can still pause this request, and then
+                        # no provider cache sees it.
+                        if _reroute_enforced is None:
+                            _ci_record()
                 except Exception:
                     pass  # fail-open: never break a request over telemetry
 
@@ -3695,10 +3784,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         resolve_cross_model_hold as _sg_resolve_cross,
                     )
 
-                    _sg_cross = _sg_resolve_cross(_sg_ctx, _sg_guard_model, body)
+                    _sg_cross = _sg_resolve_cross(
+                        _sg_ctx,
+                        _sg_guard_model,
+                        body,
+                        later=_sg_question_audit if _reroute_enforced is not None else None,
+                    )
                     if _sg_cross.outcome is not None:
-                        self._write_guard_outcome(_sg_cross.outcome, body, target_url)
-                        return
+                        if _reroute_enforced is None or _sg_cross.outcome.kind == "cancel":
+                            self._write_guard_outcome(_sg_cross.outcome, body, target_url)
+                            return
+                        # A mandatory limit goes first, and it needs the final body.
+                        _sg_question = _sg_cross.outcome
                     if _sg_cross.context is not None:
                         _sg_ctx = _sg_cross.context
                         if _sg_ctx.scope_replay is not None:
@@ -3884,6 +3981,26 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     )
                     return
 
+            # ── Enforced reroute: a mandatory limit answers first, then the pause ──
+            # A paused request goes no further, so it takes no approval or spend.
+            if _reroute_enforced is not None:
+                _limit_refusal = self._mandatory_refusal(_sg_ctx, body, _sg_guard_model)
+                if _limit_refusal is not None:
+                    self._write_accounting_block(_limit_refusal)
+                    return
+                if _sg_question is not None:
+                    for _write_audit in _sg_question_audit:
+                        _write_audit()
+                    self._write_guard_outcome(_sg_question, body, target_url)
+                    return
+                if _reroute_pause:
+                    self._write_reroute_pause(
+                        _reroute_enforced, _reroute_cfg, _reroute_response_headers
+                    )
+                    return
+                if _ci_record is not None:
+                    _ci_record()
+
             # ── TokenPakGuard Phase 3: single authoritative post-transform admission ──
             if _sg_ctx is not None or _sg_custom_evaluate is not None:
                 try:
@@ -3912,6 +4029,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         )
                     _sg_admission_ticket = getattr(_sg_outcome, "admission_ticket", None)
                     _sg_outcome_decision = getattr(_sg_outcome, "decision", None)
+                    _sg_approval_used = getattr(_sg_outcome, "approval_used", "")
                     self._guard_accounting.admission_ticket = _sg_admission_ticket
                     if _sg_outcome.kind in ("forward", "forward_modified"):
                         if _sg_outcome.body is not None:
@@ -3981,10 +4099,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         }
                     }
                 ).encode()
+                err = _note_used_approval(err, _sg_approval_used)
                 self.send_response(503)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(err)))
-                self.send_header("Retry-After", "30")
+                if not _sg_approval_used:
+                    self.send_header("Retry-After", "30")
                 self.end_headers()
                 self.wfile.write(err)
                 return
@@ -4023,10 +4143,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         }
                     }
                 ).encode()
+                err = _note_used_approval(err, _sg_approval_used)
                 self.send_response(503)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(err)))
-                self.send_header("Retry-After", "30")
+                if not _sg_approval_used:
+                    self.send_header("Retry-After", "30")
                 self.end_headers()
                 self.wfile.write(err)
                 return
@@ -4057,6 +4179,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         if not _val_result.valid and _rv.mode == "strict":
                             _err_payload = _val_result.to_error_response()
                             _err_body = json.dumps(_err_payload).encode()
+                            _err_body = _note_used_approval(_err_body, _sg_approval_used)
                             self.send_response(400)
                             self.send_header("Content-Type", "application/json")
                             self.send_header("Content-Length", str(len(_err_body)))
@@ -4206,7 +4329,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     auth_err += " A request from a browser gets no configured key."
                 elif _key_name and not _custom_provider.has_api_key:
                     auth_err += f" The key {_key_name} of this provider is not set or not valid."
-                self._refuse_sign_in(auth_err)
+                self._refuse_sign_in(auth_err, _sg_approval_used)
                 return
 
         # ── Codex OAuth credential injection (legacy default path) ───
@@ -4325,8 +4448,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
                 _admission_block = _fail_closed_outcome(exc)
             if _admission_block is not None:
+                _admission_block.response_body = _note_used_approval(
+                    _admission_block.response_body or b"{}", _sg_approval_used
+                )
+                if _sg_approval_used:
+                    _admission_block.retry_after_seconds = None
                 self._write_accounting_block(_admission_block)
                 return
+
+        if _reroute_enforced is not None:
+            # The user skipped the pause, and every limit has admitted the request.
+            self._save_reroute_handoff(_reroute_enforced, _reroute_cfg, _reroute_response_headers)
 
         _own_seconds = ps.local_work.stop(self)  # The wait for a free slot is not our work.
         _upstream_sem = _get_upstream_semaphore(_sem_provider, _session_key)
@@ -4351,10 +4483,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     }
                 }
             ).encode()
+            err_body = _note_used_approval(err_body, _sg_approval_used)
             self.send_response(503)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(err_body)))
-            self.send_header("Retry-After", "5")
+            if not _sg_approval_used:
+                self.send_header("Retry-After", "5")
             self.end_headers()
             self.wfile.write(err_body)
             return

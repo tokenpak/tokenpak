@@ -279,6 +279,33 @@ class ContextApprovals:
                 (key, reply_hash, time.time()),
             )
 
+    @staticmethod
+    def _answered_another(conn: sqlite3.Connection, key: str, answer: tuple[str, str]) -> bool:
+        found = conn.execute(
+            "SELECT reply_hash FROM expired_approval_uses "
+            "WHERE scope_key = ? AND reply_hash IN (?, ?)",
+            (key, *answer),
+        ).fetchall()
+        return [row[0] for row in found] == [answer[0]]
+
+    def answered_another(self, key: str, answer: tuple[str, str]) -> bool:
+        """True when this reply released a hold before, and that hold had another question.
+
+        ``answer`` has the key of the reply and the key of the reply with the
+        question. A client that forgets a failed exchange sends the same question
+        and the same reply again, and then the reply counts.
+        """
+        with self._connect() as conn:
+            return self._answered_another(conn, key, answer)
+
+    def _record_answer(self, conn: sqlite3.Connection, key: str, answer: tuple[str, str]) -> None:
+        if self._answered_another(conn, key, answer):
+            raise ReplyClaimLost(answer[0])
+        conn.executemany(
+            "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
+            [(key, name, time.time()) for name in answer],
+        )
+
     def claim_reply(self, key: str, reply_hash: str) -> bool:
         """Record ``reply_hash`` as used. False when another request already did."""
         with self._connect() as conn:
@@ -300,6 +327,7 @@ class ContextApprovals:
         risk: RiskEstimate | None = None,
         grant_turn: str = "",
         session_scope_key: str = "",
+        answer: tuple[str, str] | None = None,
     ) -> bool:
         """Consume a live (unexpired) hold, claim ``reply_hash``, and optionally save a grant atomically.
 
@@ -328,6 +356,8 @@ class ContextApprovals:
                 != 1
             ):
                 raise ReplyClaimLost(reply_hash)
+            if answer:
+                self._record_answer(conn, key, answer)
             if tip is not None and risk is not None:
                 self._insert_grant_in_tx(conn, key, tip, risk, grant_turn, session_scope_key, now)
             return True
@@ -342,6 +372,7 @@ class ContextApprovals:
         tip: TIPDirective | None = None,
         risk: RiskEstimate | None = None,
         session_scope_key: str = "",
+        answer: tuple[str, str] | None = None,
     ) -> bool:
         """Consume an expired hold, its approval(s), and optional persistent grant atomically."""
         with self._connect() as conn:
@@ -374,6 +405,8 @@ class ContextApprovals:
                     "INSERT INTO expired_approval_uses VALUES (?, ?, ?)",
                     (key, extra_reply_hash, now),
                 )
+            if answer:
+                self._record_answer(conn, key, answer)
             if tip is not None and risk is not None:
                 self._insert_grant_in_tx(conn, key, tip, risk, "", session_scope_key, now)
             return True

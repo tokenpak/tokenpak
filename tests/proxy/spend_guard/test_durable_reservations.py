@@ -411,6 +411,60 @@ def test_expiry_preserves_uncertainty_and_late_commit_resolves(domain):
     assert _reserve(store)[0]
 
 
+@pytest.mark.parametrize("settled", ["before_the_ledger_read", "after_the_ledger_read"])
+@pytest.mark.parametrize("cap,refused", [(10, False), (7, True)])
+def test_preview_counts_a_hold_once_during_its_settlement(
+    domain, monkeypatch, settled, cap, refused
+):
+    """A hold that settles between the two reads neither goes missing nor counts twice."""
+    store, monitor = domain
+    ref, _ = _reserve(store)
+    with closing(sqlite3.connect(store.path)) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    recorded = store._recorded
+
+    def interleaved(*args, **kwargs):
+        if settled == "before_the_ledger_read":
+            _log(monitor, ref)
+            return recorded(*args, **kwargs)
+        usage = recorded(*args, **kwargs)
+        _log(monitor, ref)
+        return usage
+
+    monkeypatch.setattr(store, "_recorded", interleaved)
+    before = _rows(store)
+    _, breach = _reserve(store, caps=_caps(per_fleet_max_cost_usd=cap), preview=True)
+    assert _rows(store) == before
+    assert (breach is not None) is refused
+    assert breach is None or breach.used == 4
+
+
+@pytest.mark.parametrize("cap", [10, 1])
+def test_preview_is_the_admission_without_a_result(domain, monkeypatch, cap):
+    """Nobody can end or add a reservation during it, and nothing stays."""
+    store, _ = domain
+    first, _ = _reserve(store)
+    recorded = store._recorded
+    tried = []
+
+    def other_process(*args, **kwargs):
+        with closing(sqlite3.connect(store.path, timeout=0, isolation_level=None)) as conn:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                conn.execute("BEGIN IMMEDIATE")
+        tried.append(1)
+        return recorded(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_recorded", other_process)
+    with closing(sqlite3.connect(store.path)) as conn:
+        before = list(conn.iterdump())
+    ref, previewed = _reserve(store, caps=_caps(per_fleet_max_cost_usd=cap), preview=True)
+    with closing(sqlite3.connect(store.path)) as conn:
+        assert list(conn.iterdump()) == before
+    assert (ref, tried) == (None, [1])
+    assert previewed == _reserve(store, caps=_caps(per_fleet_max_cost_usd=cap))[1]
+    assert (previewed is not None) is (cap == 1)
+
+
 def test_read_and_missing_settlement_never_provision(domain, tmp_path):
     store, _ = domain
     with pytest.raises(FileNotFoundError):

@@ -54,6 +54,7 @@ class PreflightDecision:
     requires_approval: bool  # True when caller can unblock with yes/[TIP]
     threshold_hit: Optional[str] = None  # the named threshold, for logging
     risk: Optional[RiskEstimate] = None
+    approved: bool = False  # Only an approval released this request.
 
 
 # ---------------------------------------------------------------------------
@@ -155,6 +156,9 @@ class GuardOutcome:
     # ``bypass`` or a ``max=`` ceiling) that an earlier request of the same
     # user turn already used. The directive authorizes nothing further.
     tip_spent: bool = False
+    # What a local refusal after this admission tells the user, when the admission
+    # used up a one-request approval or a hold.
+    approval_used: str = ""
 
     @classmethod
     def passthrough(cls, body: bytes) -> "GuardOutcome":
