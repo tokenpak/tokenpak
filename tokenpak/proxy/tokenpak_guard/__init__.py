@@ -43,6 +43,8 @@ import sqlite3
 import time
 from typing import Any
 
+from tokenpak.proxy.safe_log import log_safely
+
 from ._context_window import get_model_max_context
 from .contracts import (
     GuardOutcome,
@@ -160,7 +162,9 @@ def _unmeasured_outcome(limit: str, exc: Exception) -> "GuardOutcome":
     from .session_state import LEDGER_ADVICE
 
     detail = type(exc).__name__
-    _log.warning("tokenpak.spend_guard: could not check %s: %s: %s", limit, detail, exc)
+    # The text of a database error names the fault. Another text can quote the request.
+    text = f"{detail}: {exc}" if isinstance(exc, sqlite3.Error) else detail
+    log_safely(_log.warning, "tokenpak.spend_guard: could not check %s: %s", limit, text)
     busy = _is_transient_lock_error(exc)
     actions = ["send the same request again"]
     if busy:
@@ -309,35 +313,78 @@ def _unchecked_outcome(exc: Exception, headers: Any, body: bytes) -> "GuardOutco
 
 def _run_fail_closed(fn, *args, **kwargs) -> Any:
     """Execute a guard entry point with bounded transient-lock retries and fail-closed fallback."""
-    last_lock_exc: Exception | None = None
+    failure: Exception | None = None
     for attempt, backoff in enumerate((*_LOCK_RETRY_BACKOFF_SEC, None)):
         try:
             return fn(*args, **kwargs)
         except Exception as exc:
-            if not _is_transient_lock_error(exc):
-                _log.warning(
-                    "tokenpak.spend_guard: internal error (fail closed): %s: %s",
-                    type(exc).__name__,
-                    exc,
-                )
-                return _fail_closed_outcome(exc)
-            last_lock_exc = exc
-            if backoff is not None:
-                _log.warning(
-                    "tokenpak.spend_guard: state store busy (attempt %d, retrying in %.1fs): %s",
-                    attempt + 1,
-                    backoff,
-                    exc,
-                )
-                time.sleep(backoff)
+            failure = exc.with_traceback(None)
+        # Handled here, so that a failing log handler has no error to print.
+        if not _is_transient_lock_error(failure):
+            log_safely(
+                _log.warning,
+                "tokenpak.spend_guard: internal error (fail closed): %s",
+                type(failure).__name__,
+            )
+            return _fail_closed_outcome(failure)
+        if backoff is not None:
+            log_safely(
+                _log.warning,
+                "tokenpak.spend_guard: state store busy (attempt %d, retrying in %.1fs): %s",
+                attempt + 1,
+                backoff,
+                failure,
+            )
+            time.sleep(backoff)
 
-    assert last_lock_exc is not None
-    _log.warning(
+    assert failure is not None
+    log_safely(
+        _log.warning,
         "tokenpak.spend_guard: state store still busy after %d attempts (blocking retryable): %s",
         len(_LOCK_RETRY_BACKOFF_SEC) + 1,
-        last_lock_exc,
+        failure,
     )
-    return _state_busy_outcome(last_lock_exc, retries=len(_LOCK_RETRY_BACKOFF_SEC))
+    return _state_busy_outcome(failure, retries=len(_LOCK_RETRY_BACKOFF_SEC))
+
+
+def _evaluator_bodies(
+    body: bytes,
+    model: str,
+    session_id: str,
+    headers: dict[str, Any],
+    *,
+    config: Any = None,
+) -> Any:
+    """Fail-closed lookup of the bodies that a replaced ``evaluate`` may send."""
+
+    def _call():
+        from .orchestrator import _evaluator_bodies as _find
+
+        return _find(body, model, session_id, headers, config=config)
+
+    return _run_fail_closed(_call)
+
+
+_USED_APPROVAL_HELP = (
+    " An approval or directive in this request may be used now. For a held "
+    "request, send the original request again to get a new hold, then approve "
+    "it. A session or 15-minute approval can still be active; send "
+    "[TPK: cancel] to end it."
+)
+
+
+def _evaluator_refusal(
+    error_type: str, message: str, *, status: int = 402, evaluated: bool = True, **details: Any
+) -> "GuardOutcome":
+    """Refuse a request because of the body that a replaced ``evaluate`` would send."""
+    if evaluated:
+        message += _USED_APPROVAL_HELP
+    error = {"type": error_type, "message": message, "retryable": False, **details}
+    return GuardOutcome(
+        kind="block",
+        response_body=json.dumps({"error": error}).encode("utf-8"),
+        http_status=status,
+    )
 
 
 def prepare_inbound(

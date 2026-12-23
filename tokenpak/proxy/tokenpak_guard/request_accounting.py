@@ -125,10 +125,15 @@ class RequestAccounting:
         precomputed_decision=None,
         preview: bool = False,
     ) -> GuardOutcome | None:
-        """Reserve the projected spend; a refusal is returned. A preview reserves nothing."""
-        if self.store is None:
-            return None
-        if self.config.has_user_limit(tagged=bool(self.agent_id), rolling_only=True):
+        """Apply the hard limits to the body that is sent and reserve its cost.
+
+        Without a reservation store only the hard limits apply. The handler
+        asks for them then if a replaced ``evaluate`` decided the request.
+        A refusal is returned. A preview reserves nothing.
+        """
+        if self.store is not None and self.config.has_user_limit(
+            tagged=bool(self.agent_id), rolling_only=True
+        ):
             from . import _unmeasured_outcome
             from .session_state import require_recording
 
@@ -138,7 +143,7 @@ class RequestAccounting:
                 return _unmeasured_outcome("the rolling caps (rolling_caps)", exc)
         from tokenpak.proxy.request_pipeline import _resolve_agent_id, _resolve_session_id
 
-        if (
+        if self.store is not None and (
             _resolve_session_id(headers, "") != self.session_id
             or _resolve_agent_id(headers) != self.agent_id
         ):
@@ -147,9 +152,12 @@ class RequestAccounting:
         from ._gemini import guard_view
         from .block_response import hard_block
         from .estimator import answer_count, estimate
-        from .policy import decide
+        from .policy import decide, load_config
         from .usage_anchor import project_or_none
 
+        config = self.config if self.store is not None else load_config()
+        if not config.enabled:
+            return None
         if precomputed_estimate is not None:
             est = precomputed_estimate
         else:
@@ -163,7 +171,7 @@ class RequestAccounting:
                     else estimate(body, model)
                 )
             except Exception:
-                if self.config.accounting_basis == "provider_tokens":
+                if config.accounting_basis == "provider_tokens":
                     raise ReservationUnavailable(
                         "provider-token admission requires a measurable request"
                     ) from None
@@ -174,7 +182,7 @@ class RequestAccounting:
         if precomputed_decision is not None:
             decision = precomputed_decision
         else:
-            decision = decide(est, self.config, model_max_context_tokens=context)
+            decision = decide(est, config, model_max_context_tokens=context)
         if decision.decision == "hard_block":
             return GuardOutcome(
                 kind="hard_block",
@@ -182,6 +190,8 @@ class RequestAccounting:
                 http_status=402,
                 decision=decision,
             )
+        if self.store is None:
+            return None
         payload = guard_view(shared_json.read(body))
         declared = [
             payload[k]

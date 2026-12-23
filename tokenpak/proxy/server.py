@@ -208,6 +208,7 @@ from .router import (
     path_model,
     should_intercept,
 )
+from .safe_log import log_safely
 from .startup import format_startup_report, run_startup_checks
 from .stats import CompressionStats
 from .streaming import (
@@ -2688,6 +2689,58 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _scan_evaluator_body(self, body: bytes, *, may_redact: bool, evaluated: bool) -> Any:
+        """Scan a body that a replaced guard ``evaluate`` may send.
+
+        Such a body replaces the one that passed the final outbound DLP scan.
+        Any finding refuses it: it is never redacted, because the evaluator
+        admits exact bytes. Returns the refusal, or None.
+        """
+        if os.environ.get("TOKENPAK_DLP_ENABLED", "1") == "0":
+            return None
+        import logging as _dlp_log
+
+        from tokenpak.proxy.tokenpak_guard import _evaluator_refusal
+
+        log = _dlp_log.getLogger(__name__)
+        scan = _dlp_scan(body, may_redact=False)
+        if scan.error:
+            if scan.mode not in ("redact", "block"):
+                return None
+            log_safely(
+                log.warning,
+                "tokenpak.dlp: scan error at guard evaluation in %s mode (fail-closed): %s",
+                scan.mode,
+                scan.error,
+            )
+            return _evaluator_refusal(
+                "dlp_scan_error",
+                "Request blocked: final outbound DLP scanner failed while "
+                f"TOKENPAK_DLP_MODE={scan.mode} is active (fail-closed). Nothing was sent.",
+                status=403,
+                evaluated=evaluated,
+            )
+        from tokenpak.security.dlp import _warn_findings
+
+        if scan.mode == "warn" or not scan.findings:
+            log_safely(_warn_findings, log, scan.findings, hint=" (detected at guard evaluation)")
+            return None
+        log_safely(
+            _warn_findings,
+            log,
+            scan.findings,
+            action="detected at guard evaluation; request blocked",
+        )
+        return _evaluator_refusal(
+            "dlp_block_byte_exact" if scan.mode == "redact" and not may_redact else "dlp_block",
+            "Request blocked by final outbound DLP scanner: the request to send after "
+            "guard evaluation contains a secret. Nothing was sent. Remove the secret "
+            "and send a new request." + ("" if evaluated else " No approval was used."),
+            status=403,
+            evaluated=evaluated,
+            rule_ids=[f.rule_id for f in scan.findings],
+        )
+
     def _write_guard_outcome(self, outcome, body: bytes, target_url: str) -> None:
         """Write a non-forward TokenPakGuard response cleanly without falling through."""
         _sg_resp = outcome.response_body or b"{}"
@@ -2710,10 +2763,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
             _sg_log.getLogger(__name__).warning(
                 "tokenpak.spend_guard: failed writing %s response "
-                "to client (%s: %s) — request stays blocked",
+                "to client (%s) — request stays blocked",
                 outcome.kind,
                 type(_sg_wexc).__name__,
-                _sg_wexc,
             )
 
     def _apply_guard_replay_headers(self, stored_headers: dict[str, Any] | None) -> None:
@@ -3153,6 +3205,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         if should_log and is_model_request and body:
             _sg_received = body  # The guard takes a directive out of ``body``.
+            _sg_failure: Exception | None = None
             try:
                 from tokenpak.proxy import tokenpak_guard as _sg_mod
                 from tokenpak.proxy.request_pipeline import _resolve_session_id
@@ -3257,15 +3310,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
                     self._write_accounting_block(_fail_closed_outcome(_sg_exc))
                     return
-                if self._refuse_unchecked(_sg_exc, _sg_received):
+                _sg_failure = _sg_exc.with_traceback(None)
+            if _sg_failure is not None:
+                if self._refuse_unchecked(_sg_failure, _sg_received):
                     return
                 import logging as _sg_log
 
-                _sg_log.getLogger(__name__).warning(
+                log_safely(
+                    _sg_log.getLogger(__name__).warning,
                     "tokenpak.spend_guard: unexpected proxy-hook error — "
-                    "forwarding WITHOUT spend-guard evaluation: %s: %s",
-                    type(_sg_exc).__name__,
-                    _sg_exc,
+                    "forwarding WITHOUT spend-guard evaluation: %s",
+                    type(_sg_failure).__name__,
                 )
 
         # ── TIP Session Reroute: continue-vs-cold-start advisor & circuit breaker ──
@@ -3277,6 +3332,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # to pause before provider send with HTTP 402 + seed_prompt. The pause itself
         # waits until the body is final, because a mandatory limit goes first.
         if should_log and is_model_request and body and not _is_guard_replay:
+            _rr_failure = ""
             try:
                 from dataclasses import replace as _rr_replace
 
@@ -3360,12 +3416,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _reroute_enforced = _rr_decision
                                 _reroute_pause = not _rr_bypassed
             except Exception as _rr_exc:
+                _rr_failure = type(_rr_exc).__name__
+            if _rr_failure:
                 import logging as _rr_log
 
-                _rr_log.getLogger(__name__).debug(
-                    "tokenpak.reroute: evaluation skipped (fail-open): %s: %s",
-                    type(_rr_exc).__name__,
-                    _rr_exc,
+                log_safely(
+                    _rr_log.getLogger(__name__).debug,
+                    "tokenpak.reroute: evaluation skipped (fail-open): %s",
+                    _rr_failure,
                 )
 
         # ── DLP outbound secret scan ──────────────────────────────────────────
@@ -3394,7 +3452,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 _dlp_scanned = (body.decode("utf-8", errors="replace"), _dlp.findings)
             if _dlp.error:
                 if _dlp.mode in ("redact", "block"):
-                    _dlp_log.getLogger(__name__).warning(
+                    log_safely(
+                        _dlp_log.getLogger(__name__).warning,
                         "tokenpak.dlp: scan error in %s mode (fail-closed): %s",
                         _dlp.mode,
                         _dlp.error,
@@ -3412,14 +3471,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     )
                     return
                 _dlp_scanned = ("", False)
-                _dlp_log.getLogger(__name__).debug(
-                    "tokenpak.dlp: scan error (passthrough): %s", _dlp.error
+                log_safely(
+                    _dlp_log.getLogger(__name__).debug,
+                    "tokenpak.dlp: scan error (passthrough): %s",
+                    _dlp.error,
                 )
             elif _dlp.mode == "warn":
                 from tokenpak.security.dlp import _warn_findings
 
                 # One warning per distinct set of rules per minute.
-                _warn_findings(
+                log_safely(
+                    _warn_findings,
                     _dlp_log.getLogger(__name__),
                     _dlp.findings,
                     hint=(
@@ -3443,7 +3505,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     from tokenpak.security.dlp import _warn_findings
 
                     _route_kind = "byte-exact route" if _is_byte_preserved else "no-redaction route"
-                    _warn_findings(
+                    log_safely(
+                        _warn_findings,
                         _dlp_log.getLogger(__name__),
                         _dlp.findings,
                         action=f"detected on {_route_kind}; request blocked",
@@ -3469,7 +3532,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             elif _dlp.findings:
                 from tokenpak.security.dlp import _warn_findings
 
-                _warn_findings(
+                log_safely(
+                    _warn_findings,
                     _dlp_log.getLogger(__name__),
                     _dlp.findings,
                     action="detected; request blocked",
@@ -3486,6 +3550,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     }
                 )
                 return
+            del _dlp  # It holds the text of the findings.
 
         # A replayed request, one without its TIP directive or a redacted one is another body.
         self._declare_length(body, _sg_client_body)
@@ -3511,6 +3576,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # in observe-only mode. Trace is stashed locally for future
             # telemetry persistence.
             _optimization_trace = None
+            _opt_failure = ""
             try:
                 from tokenpak.services.optimization import run_observe_only as _opt_run
 
@@ -3540,12 +3606,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     body = _body_before_opt
             except Exception as _opt_exc:
                 # Fail-open: optimization scaffolding must never break a request.
+                _opt_failure = type(_opt_exc).__name__
+            if _opt_failure:
                 import logging as _opt_log
 
-                _opt_log.getLogger(__name__).debug(
-                    "optimization.pipeline: skipped (%s: %s)",
-                    type(_opt_exc).__name__,
-                    _opt_exc,
+                log_safely(
+                    _opt_log.getLogger(__name__).debug,
+                    "optimization.pipeline: skipped (%s)",
+                    _opt_failure,
                 )
 
             # Cache invalidator detection (log-only).
@@ -3686,6 +3754,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
             if ps.request_hook and not _is_byte_preserved and not _is_guard_replay:
                 if _route_plan.permits(Transform.CAPSULE):
+                    _hook_failure = ""
                     try:
                         from tokenpak.proxy.capsule_integration import (
                             _SKIP_TOOL_SCHEMA_NORMALIZE,
@@ -3718,22 +3787,25 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         if _compressed and sent_input_tokens:
                             _removed_tokens = max(0, input_tokens - sent_input_tokens)
                     except Exception as hook_err:
+                        _hook_failure = type(hook_err).__name__
+                    if _hook_failure:
                         # Graceful degradation: compression failed — forward original request unchanged.
                         # The user still gets a response; we log and track the event.
                         import logging as _logging
 
-                        _logging.getLogger(__name__).warning(
-                            "tokenpak: compression failed (passthrough mode active): %s: %s — "
+                        log_safely(
+                            _logging.getLogger(__name__).warning,
+                            "tokenpak: compression failed (passthrough mode active): %s — "
                             "original request will be forwarded unchanged",
-                            type(hook_err).__name__,
-                            hook_err,
+                            _hook_failure,
                         )
-                        print(
-                            f"  ⚠ Compression failed ({type(hook_err).__name__}): {hook_err}\n"
+                        log_safely(
+                            print,
+                            f"  ⚠ Compression failed ({_hook_failure})\n"
                             f"    → Forwarding original request (passthrough mode). "
-                            f"Run `tokenpak doctor` for diagnostics."
+                            f"Run `tokenpak doctor` for diagnostics.",
                         )
-                        get_degradation_tracker().record_compression_failure(hook_err)
+                        get_degradation_tracker().record_compression_failure(_hook_failure)
                         sent_input_tokens = input_tokens
                         _markers_changed = False
                         # body is unchanged (assignment failed, original value retained)
@@ -3911,7 +3983,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 _post_dlp = _dlp_scan(body, may_redact=_route_plan.permits(Transform.DLP_REDACT))
                 if _post_dlp.error:
                     if _post_dlp.mode in ("redact", "block"):
-                        _post_dlp_log.getLogger(__name__).warning(
+                        log_safely(
+                            _post_dlp_log.getLogger(__name__).warning,
                             "tokenpak.dlp: post-transform scan error in %s mode (fail-closed): %s",
                             _post_dlp.mode,
                             _post_dlp.error,
@@ -3931,7 +4004,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 elif _post_dlp.mode == "warn":
                     from tokenpak.security.dlp import _warn_findings
 
-                    _warn_findings(
+                    log_safely(
+                        _warn_findings,
                         _post_dlp_log.getLogger(__name__),
                         _post_dlp.findings,
                         hint=" (detected after outbound transform)",
@@ -3974,7 +4048,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 elif _post_dlp.findings:
                     from tokenpak.security.dlp import _warn_findings
 
-                    _warn_findings(
+                    log_safely(
+                        _warn_findings,
                         _post_dlp_log.getLogger(__name__),
                         _post_dlp.findings,
                         action="detected after transform; request blocked",
@@ -3991,6 +4066,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         }
                     )
                     return
+                del _post_dlp
 
             # ── Enforced reroute: a mandatory limit answers first, then the pause ──
             # A paused request goes no further, so it takes no approval or spend.
@@ -4012,23 +4088,46 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
             # ── TokenPakGuard Phase 3: single authoritative post-transform admission ──
             if _sg_ctx is not None or _sg_custom_evaluate is not None:
+                _sg_refusal = None
                 try:
                     from tokenpak.proxy.tokenpak_guard import (
                         admit_final as _sg_admit_final,
                     )
 
                     if _sg_custom_evaluate is not None:
-                        _sg_outcome = _sg_custom_evaluate(
-                            body,
-                            _sg_guard_model,
-                            _sg_session,
-                            dict(self.headers),
-                            **(
-                                {"config": self._guard_accounting.preflight_config}
-                                if _sg_durable_guard
-                                else {}
-                            ),
+                        from tokenpak.proxy.tokenpak_guard import (
+                            GuardOutcome,
+                            _evaluator_bodies,
                         )
+
+                        _sg_config = (
+                            {"config": self._guard_accounting.preflight_config}
+                            if _sg_durable_guard
+                            else {}
+                        )
+                        _sg_bodies = _evaluator_bodies(
+                            body, _sg_guard_model, _sg_session, dict(self.headers), **_sg_config
+                        )
+                        if isinstance(_sg_bodies, GuardOutcome):
+                            _sg_refusal = _sg_bodies  # The guard state cannot be read.
+                        elif _sg_bodies.expected is not None:
+                            # Before the evaluator can use an approval.
+                            _sg_refusal = self._scan_evaluator_body(
+                                _sg_bodies.expected,
+                                may_redact=_route_plan.permits(Transform.DLP_REDACT),
+                                evaluated=False,
+                            )
+                        if _sg_refusal is None:
+                            _sg_outcome = _sg_bodies.run(
+                                _sg_custom_evaluate,
+                                body,
+                                _sg_guard_model,
+                                _sg_session,
+                                dict(self.headers),
+                                **_sg_config,
+                            )
+                        else:
+                            _sg_outcome = _sg_refusal
                     else:
                         _sg_outcome = _sg_admit_final(
                             _sg_ctx,
@@ -4037,27 +4136,97 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             target_url=target_url,
                         )
                     _sg_admission_ticket = getattr(_sg_outcome, "admission_ticket", None)
-                    _sg_outcome_decision = getattr(_sg_outcome, "decision", None)
+                    # A replaced evaluate can report a decision for another body,
+                    # so admission measures the body that is sent and decides again.
+                    if _sg_custom_evaluate is None:
+                        _sg_outcome_decision = getattr(_sg_outcome, "decision", None)
                     _sg_approval_used = getattr(_sg_outcome, "approval_used", "")
                     self._guard_accounting.admission_ticket = _sg_admission_ticket
-                    if _sg_outcome.kind in ("forward", "forward_modified"):
-                        if _sg_outcome.body is not None:
-                            if _sg_custom_evaluate is not None and _sg_outcome.body != body:
-                                _custom_model, _custom_bad = _canonical_guard_model(
-                                    _sg_outcome.body, target_url, fallback=_sg_guard_model
+                    if _sg_refusal is not None:
+                        pass
+                    elif _sg_outcome.kind in ("forward", "forward_modified", "replay"):
+                        # ``admit_final`` returns the scanned body. A replaced
+                        # ``evaluate`` may also choose the scanned body without
+                        # its directive or, when it used the approval of a
+                        # hold, the held body. The proxy sends its own copy of
+                        # these bytes and refuses every other body.
+                        _chosen = _sg_outcome.body
+                        if _sg_custom_evaluate is not None and not (
+                            _chosen is None or _chosen == body
+                        ):
+                            _sg_held = None
+                            _sg_next = None
+                            if _sg_outcome.kind == "replay":
+                                if _sg_bodies.is_approved_hold(_chosen):
+                                    _sg_held = _sg_bodies.held
+                                    _sg_next = _sg_held.raw_request_blob
+                            elif _chosen == _sg_bodies.stripped:
+                                _sg_next = _sg_bodies.stripped
+                            _sg_next_model, _sg_next_bad = (
+                                ("", True)
+                                if _sg_next is None
+                                else _canonical_guard_model(
+                                    _sg_next, target_url, fallback=_sg_guard_model, strict=True
                                 )
-                                if not _custom_bad:
-                                    _sg_guard_model = _custom_model
-                                    _logged_model = (
-                                        _sg_guard_model or path_model(target_url) or "unknown"
-                                    )
-                            body = _sg_outcome.body
-                        _sg_anchor_body = body
-                        _sg_admit_model = _sg_guard_model
-                        model = _logged_model
-                    elif _sg_outcome.kind == "replay":
-                        if _sg_outcome.body is not None:
-                            body = _sg_outcome.body
+                            )
+                            if _sg_next is None or _sg_next_bad:
+                                import logging as _sg_log
+
+                                from tokenpak.proxy.tokenpak_guard import _evaluator_refusal
+
+                                log_safely(
+                                    _sg_log.getLogger(__name__).warning,
+                                    "tokenpak.spend_guard: refused the body that a replaced "
+                                    "evaluate returned: it is not an allowed body",
+                                )
+                                _sg_refusal = _evaluator_refusal(
+                                    "tokenpak_guard_evaluator_body_refused",
+                                    "TokenPakGuard refused this request and sent nothing: the "
+                                    "installed replacement for tokenpak_guard.evaluate returned "
+                                    "a request body that it may not send. It may return the body "
+                                    "it was given, that body without its control directive, or "
+                                    "the held request that was approved.",
+                                )
+                            elif _sg_next != _sg_bodies.expected:
+                                _sg_refusal = self._scan_evaluator_body(
+                                    _sg_next,
+                                    may_redact=_route_plan.permits(Transform.DLP_REDACT),
+                                    evaluated=True,
+                                )
+                            if _sg_refusal is None:
+                                body = _sg_next
+                                _sg_guard_model = _sg_next_model
+                                _logged_model = (
+                                    _sg_guard_model or path_model(target_url) or "unknown"
+                                )
+                                if _sg_held is not None:
+                                    _is_guard_replay = True
+                                    _client_markers = _replay_client_markers(_sg_held, body)
+                                    _applied_transforms.clear()
+                                    _skipped_transforms.clear()
+                                    _markers_changed = False
+                                    _injected_tokens = 0
+                                    _injected_sources = ""
+                                    _injection_skip_reason = "guard_replay"
+                                    _removed_tokens = 0
+                                    protected_tokens = 0
+                                    self._apply_guard_replay_headers(_sg_held.raw_request_headers)
+                                else:
+                                    _directive_stripped = True
+                                    if (
+                                        _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP)
+                                        and Transform.TPK_DIRECTIVE_STRIP not in _applied_transforms
+                                    ):
+                                        _applied_transforms.append(Transform.TPK_DIRECTIVE_STRIP)
+                                # The choices below were made for the replaced body.
+                                sent_input_tokens = _estimate_tokens_from_body(body)
+                                input_tokens = sent_input_tokens + _removed_tokens
+                                is_streaming = _url_is_streaming or _body_requests_stream(body)
+                                _retry_policy = UpstreamRetryPolicy.from_env(
+                                    body=body,
+                                    headers=dict(self.headers),
+                                    target_url=target_url,
+                                )
                         _sg_anchor_body = body
                         _sg_admit_model = _sg_guard_model
                         model = _logged_model
@@ -4067,7 +4236,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 except Exception as _sg_p3_exc:
                     from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
 
-                    self._write_accounting_block(_fail_closed_outcome(_sg_p3_exc))
+                    # Written below: the traceback of a failed write shows the handled error.
+                    _sg_refusal = _fail_closed_outcome(_sg_p3_exc)
+                if _sg_refusal is not None:
+                    self._write_accounting_block(_sg_refusal)
                     return
             else:
                 _sg_admit_model = _sg_guard_model
@@ -4437,7 +4609,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # waits here for up to TOKENPAK_UPSTREAM_ACQUIRE_TIMEOUT seconds,
         # then gets a 503.
         _sem_provider = _upstream_provider or provider_from_url(target_url)
-        if should_log and is_model_request and body and self._guard_accounting.store is not None:
+        if (
+            should_log
+            and is_model_request
+            and body
+            and (self._guard_accounting.store is not None or _sg_custom_evaluate is not None)
+        ):
             try:
                 _admission_block = self._guard_accounting.admit(
                     body,
@@ -4501,7 +4678,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _slot_at = time.perf_counter()
         _last_upstream_attempt = 0
         try:
-            if _reroute_handoff is not None and _reroute_handoff[1].write_handoff_pak:
+            if (
+                _reroute_handoff is not None
+                and _reroute_handoff[1].write_handoff_pak
+                and not _is_guard_replay
+            ):
                 # Advice, or a skipped pause. Nothing refuses the request any more.
                 self._save_reroute_handoff(*_reroute_handoff, _dlp_scanned)
             pool = self._ps._connection_pool
@@ -5627,7 +5808,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             try:
                 _err_extra: dict[str, object] = {
                     "error": exc_type,
-                    "error_message": exc_msg[:200],
+                    "error_message": exc_type,
                 }
                 _uid = getattr(self, "_tokenpak_user_id", None)
                 if _uid:
@@ -5690,7 +5871,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     "Check `tokenpak status` for recent errors or run `tokenpak doctor`."
                 )
             print(
-                f"  ✖ Proxy error [{method} {target_url[:60]}]: {exc_type}: {exc_msg} | {latency_ms}ms\n"
+                f"  ✖ Proxy error [{method} {urlparse(target_url).hostname}]: {exc_type} | {latency_ms}ms\n"
                 f"    → {user_detail}"
             )
             try:

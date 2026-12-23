@@ -360,7 +360,7 @@ class ContextApprovals:
                 self._record_answer(conn, key, answer)
             if tip is not None and risk is not None:
                 self._insert_grant_in_tx(conn, key, tip, risk, grant_turn, session_scope_key, now)
-            return True
+        return True
 
     def consume_expired(
         self,

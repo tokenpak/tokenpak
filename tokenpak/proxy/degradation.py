@@ -111,11 +111,15 @@ class DegradationTracker:
             elif event_type == DegradationEventType.VAULT_INDEX_STALE:
                 self._vault_index_load_failures += 1
 
-    def record_compression_failure(self, exc: Exception) -> None:
-        """Shortcut: record a compression/hook failure."""
+    def record_compression_failure(self, exc: Exception | str) -> None:
+        """Shortcut: record a compression/hook failure, by its class or class name.
+
+        The text of the error can quote the request, and the events are shown
+        by an endpoint, so it is not kept.
+        """
         self.record(
             DegradationEventType.COMPRESSION_FAILURE,
-            f"{type(exc).__name__}: {exc}",
+            exc if isinstance(exc, str) else type(exc).__name__,
             recovered=True,
         )
 
