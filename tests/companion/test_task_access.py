@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """A task-bound operation needs the current grant at the point of use."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from threading import Event, Thread
+from threading import Event
 
 import pytest
 
@@ -17,6 +18,8 @@ from tokenpak.companion._task_access import (
 )
 from tokenpak.companion.config import CompanionConfig
 from tokenpak.companion.mcp import server
+from tokenpak.companion.mcp.tools import ToolDef
+from tokenpak.status import binding
 
 TASK = Task("org", "workspace", "project", "repo", "issue-7", "task-1")
 BUILDER = Actor("builder", "client-a", "session-1", "implementer")
@@ -149,6 +152,9 @@ def test_reassignment_returns_only_a_permitted_pointer_and_blocks_replay(local):
     assert session.pointer() == ("task-2", 2)
     with pytest.raises(PermissionError):
         session.run(Right.SEND, "task-2", lambda: pytest.fail("stale write"), recipient=REVIEWER)
+    assert (records[-1].version, records[-1].binding_version) == (2, 1)
+    with pytest.raises(TypeError):
+        replace(session, _version=2)
     with pytest.raises(PermissionError):
         _bind(service, TASK, BUILDER, 1)
     new = _bind(service, replacement, BUILDER, 2)
@@ -218,7 +224,7 @@ def test_audit_failure_stops_delivery_and_a_failed_revocation_stays_closed():
     records = []
 
     def audit(event):
-        if event.action != "bind":
+        if event.action not in ("bind", "install"):
             raise OSError("audit unavailable")
         records.append(event)
 
@@ -233,19 +239,25 @@ def test_audit_failure_stops_delivery_and_a_failed_revocation_stays_closed():
 
 
 def test_policy_cannot_roll_back_or_move_the_service(local):
-    service, _, _ = local
+    service, records, _ = local
     with pytest.raises(ValueError):
         service.replace(POLICY)
     with pytest.raises(ValueError):
         service.replace(
             replace(POLICY, version=2, task=replace(TASK, project="different"), resources=())
         )
+    assert [(r.action, r.allowed) for r in records] == [
+        ("install", True),
+        ("install", False),
+        ("install", False),
+    ]
 
 
 def test_host_binding_is_unavailable_to_client_calls_and_follows_live_session(
     local, tmp_path, monkeypatch
 ):
     service, records, _ = local
+    monkeypatch.setenv(binding.ENV, str(tmp_path / "launch"))
     state = server.CompanionState(config=CompanionConfig(journal_dir=tmp_path))
     connection = server._Connection(state)
     answers = []
@@ -254,13 +266,13 @@ def test_host_binding_is_unavailable_to_client_calls_and_follows_live_session(
         '{"id":1,"method":"bind_task","params":{"session":"session-1","role":"reviewer"}}'
     )
     assert answers[-1]["error"]["code"] == -32601
-    assert records == []
+    assert [r.action for r in records] == ["install"]
     with pytest.raises(PermissionError):
         connection.bind_task(service, TASK, BUILDER, 1)
-    state.session_id = BUILDER.session
+    binding.write_session(BUILDER.session)
     session = connection.bind_task(service, TASK, BUILDER, 1)
     assert session.pointer() == ("task-1", 1)
-    state.session_id = REVIEWER.session
+    binding.write_session(REVIEWER.session)
     with pytest.raises(PermissionError):
         session.pointer()
     with pytest.raises(PermissionError):
@@ -269,13 +281,17 @@ def test_host_binding_is_unavailable_to_client_calls_and_follows_live_session(
         )
     reviewer = connection.bind_task(service, TASK, REVIEWER, 1)
     assert reviewer.pointer() == ("task-1", 1)
+    binding.write_session(BUILDER.session)
+    with pytest.raises(PermissionError):
+        session.pointer()
+    binding.write_session(REVIEWER.session)
     connection.close()
     with pytest.raises(PermissionError):
         reviewer.pointer()
     with pytest.raises(PermissionError):
         connection.bind_task(service, TASK, REVIEWER, 1)
     assert state._journal_store is None
-    assert list(tmp_path.iterdir()) == []
+    assert list(tmp_path.iterdir()) == [tmp_path / "launch"]
 
 
 @pytest.mark.parametrize("right", list(Right))
@@ -284,6 +300,10 @@ def test_granted_operation_works_without_an_implicit_wildcard(local, right):
     session = _bind(service, TASK, BUILDER, 1)
     if right is Right.DISCOVER:
         assert session.pointer() == ("task-1", 1)
+        return
+    if right in (Right.POLICY, Right.DEPLOY):
+        with pytest.raises(PermissionError):
+            session.run(right, "task-1", lambda: pytest.fail("not a task operation"))
         return
     name = "file" if right is Right.ARTIFACT else "task-1"
     assert session.run(right, name, lambda: "ok", **_address(right)) == "ok"
@@ -316,7 +336,9 @@ def test_unknown_or_expired_recipient_blocks_delivery(local):
             session.run(Right.SEND, "task-1", lambda: pytest.fail("expired"), recipient=recipient)
 
 
-@pytest.mark.parametrize("bad", [None, False, -1, float("nan"), float("inf"), "bad"])
+@pytest.mark.parametrize(
+    "bad", [None, False, -1, float("nan"), float("inf"), "bad", 10**400, [], {}]
+)
 def test_unavailable_clock_cannot_authorize_a_cached_grant(local, bad):
     service, _, now = local
     session = _bind(service, TASK, BUILDER, 1)
@@ -345,28 +367,225 @@ def test_reject_mutable_ambiguous_or_missing_authority():
 def test_revocation_serializes_with_a_local_operation(local):
     service, _, _ = local
     session = _bind(service, TASK, BUILDER, 1)
-    entered, finish, done = Event(), Event(), Event()
+    entered, finish, attempted = Event(), Event(), Event()
+    order = []
 
     def read():
         entered.set()
         assert finish.wait(5)
+        order.append("read")
 
     def revoke():
+        assert service._lock.locked()
+        attempted.set()
         service.replace(replace(POLICY, version=2, assignments=()))
-        done.set()
+        order.append("revoke")
 
-    first = Thread(target=session.run, args=(Right.READ, "task-1", read))
-    second = Thread(target=revoke)
-    first.start()
-    try:
-        assert entered.wait(5)
-        second.start()
-        assert not done.wait(0.05)
-    finally:
-        finish.set()
-        first.join(5)
-        if second.ident is not None:
-            second.join(5)
-    assert done.is_set()
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(session.run, Right.READ, "task-1", read)
+        try:
+            assert entered.wait(5)
+            second = pool.submit(revoke)
+            assert attempted.wait(5)
+        finally:
+            finish.set()
+        first.result(timeout=5)
+        second.result(timeout=5)
+    assert order == ["read", "revoke"]
     with pytest.raises(PermissionError):
         session.run(Right.READ, "task-1", lambda: pytest.fail("cached grant"))
+
+
+def test_new_actor_can_bind_and_expired_membership_does_not_revive(local):
+    service, records, now = local
+    old = _bind(service, TASK, BUILDER, 1)
+    actor = replace(BUILDER, session="new-session")
+    with pytest.raises(PermissionError):
+        _bind(service, TASK, actor, 1)
+    now[0] = 180
+    root = replace(ROOT, grants=GRANTS | {(actor, Right.DISCOVER)})
+    service.replace(
+        replace(
+            POLICY,
+            version=2,
+            assignments=(Assignment(BUILDER, 199, ALL), Assignment(actor, 199, ALL)),
+            resources=(root,),
+        )
+    )
+    with pytest.raises(PermissionError):
+        old.pointer()
+    for member in (BUILDER, actor):
+        assert _bind(service, TASK, member, 2).pointer() == ("task-1", 2)
+    assert any(r.action == "install" and r.allowed and r.version == 2 for r in records)
+
+
+@pytest.mark.parametrize("bad", [None, 10**400, OSError("unavailable")])
+def test_replacement_disables_old_policy_when_clock_fails(bad):
+    now = [100]
+    records = []
+
+    def clock():
+        if isinstance(now[0], Exception):
+            raise now[0]
+        return now[0]
+
+    service = TaskService(POLICY, audit=records.append, clock=clock)
+    old = _bind(service, TASK, BUILDER, 1)
+    replacement = replace(POLICY, version=2, assignments=(POLICY.assignments[1],))
+    now[0] = bad
+    with pytest.raises(PermissionError):
+        service.replace(replacement)
+    now[0] = 100
+    with pytest.raises(PermissionError):
+        old.run(Right.READ, "task-1", lambda: pytest.fail("old grant survived"))
+    with pytest.raises(PermissionError):
+        _bind(service, TASK, REVIEWER, 1)
+    with pytest.raises(PermissionError):
+        _bind(service, TASK, REVIEWER, 2)
+    service.replace(replacement)
+    assert _bind(service, TASK, REVIEWER, 2).pointer() == ("task-1", 2)
+    assert any(e.action == "install" and e.time is None and not e.allowed for e in records)
+
+
+def test_removal_audits_every_actor_even_after_the_first_failure():
+    attempted = []
+
+    def audit(event):
+        if event.action == "revoke":
+            attempted.append(event.actor)
+            raise OSError(f"failure {len(attempted)}")
+
+    service = TaskService(POLICY, audit=audit, clock=lambda: 100)
+    sessions = [_bind(service, TASK, actor, 1) for actor in (BUILDER, REVIEWER)]
+    with pytest.raises(OSError, match="failure 1"):
+        service.replace(replace(POLICY, version=2, assignments=()))
+    assert set(attempted) == {BUILDER, REVIEWER}
+    for session in sessions:
+        with pytest.raises(PermissionError):
+            session.pointer()
+
+
+def test_replacement_audit_failure_suspends_new_grants_until_another_install():
+    def audit(event):
+        if event.version == 2 and event.action == "install":
+            raise OSError("audit unavailable")
+
+    service = TaskService(POLICY, audit=audit, clock=lambda: 100)
+    old = _bind(service, TASK, BUILDER, 1)
+    with pytest.raises(OSError):
+        service.replace(replace(POLICY, version=2))
+    with pytest.raises(PermissionError):
+        _bind(service, TASK, BUILDER, 2)
+    service.replace(replace(POLICY, version=3))
+    with pytest.raises(PermissionError):
+        old.pointer()
+    assert _bind(service, TASK, BUILDER, 3).pointer() == ("task-1", 3)
+
+
+@pytest.mark.timeout(5)
+def test_reentry_from_handler_and_audit_fails_instead_of_waiting():
+    def audit(event):
+        if event.action == "read":
+            service.replace(replace(POLICY, version=2))
+
+    service = TaskService(POLICY, audit=audit, clock=lambda: 100)
+    session = _bind(service, TASK, BUILDER, 1)
+    with pytest.raises(RuntimeError, match="re-enter"):
+        session.run(Right.READ, "task-1", lambda: pytest.fail("audit failed"))
+    with pytest.raises(RuntimeError, match="re-enter"):
+        session.run(Right.ARTIFACT, "file", session.pointer)
+    assert session.pointer() == ("task-1", 1)
+
+
+def test_connection_loses_access_before_slow_worker_finishes(local, tmp_path, monkeypatch):
+    service, _, _ = local
+    monkeypatch.setenv(binding.ENV, str(tmp_path / "launch"))
+    binding.write_session(BUILDER.session)
+    state = server.CompanionState(config=CompanionConfig(journal_dir=tmp_path))
+    connection = server._Connection(state)
+    entered, finish, stopping = Event(), Event(), Event()
+    answers = []
+
+    def handler(state, args):
+        entered.set()
+        if not finish.wait(5):
+            raise RuntimeError("worker did not finish")
+        return "done"
+
+    enqueue = connection._calls.put
+
+    def queue_call(call):
+        enqueue(call)
+        if call is None:
+            stopping.set()
+
+    monkeypatch.setattr(connection._calls, "put", queue_call)
+    monkeypatch.setattr(server, "TOOLS", [ToolDef("slow", "", {}, handler)])
+    monkeypatch.setattr(server, "_send", answers.append)
+    with ThreadPoolExecutor(1) as pool:
+        connection.receive('{"id":1,"method":"tools/call","params":{"name":"slow"}}')
+        try:
+            assert entered.wait(5)
+            assert state.session_id == BUILDER.session
+            session = connection.bind_task(service, TASK, BUILDER, 1)
+            assert session.pointer() == ("task-1", 1)
+            closed = pool.submit(connection.close)
+            assert stopping.wait(5)
+            with pytest.raises(PermissionError):
+                session.pointer()
+            with pytest.raises(PermissionError):
+                session.run(Right.READ, "task-1", lambda: pytest.fail("closed"))
+            with pytest.raises(PermissionError):
+                connection.bind_task(service, TASK, BUILDER, 1)
+        finally:
+            finish.set()
+            if not stopping.is_set():
+                connection.close()
+        closed.result(timeout=5)
+    assert answers[0]["result"]["content"][0]["text"] == "done"
+    assert not connection._worker.is_alive()
+
+
+def test_cached_id_and_shared_home_are_insufficient_for_task_binding(local, tmp_path, monkeypatch):
+    service, _, _ = local
+    monkeypatch.delenv(binding.ENV, raising=False)
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    binding.write_session(BUILDER.session)
+    state = server.CompanionState(
+        config=CompanionConfig(journal_dir=tmp_path), session_id=BUILDER.session
+    )
+    connection = server._Connection(state)
+    with pytest.raises(PermissionError):
+        connection.bind_task(service, TASK, BUILDER, 1)
+    monkeypatch.setenv(binding.ENV, str(tmp_path / "launch"))
+    binding.write_session(BUILDER.session)
+    with pytest.raises(PermissionError):
+        connection.bind_task(service, TASK, BUILDER, 1)
+    scoped = server._Connection(state)
+    session = scoped.bind_task(service, TASK, BUILDER, 1)
+    assert session.pointer() == ("task-1", 1)
+    monkeypatch.delenv(binding.ENV)
+    with pytest.raises(PermissionError):
+        session.pointer()
+
+
+def test_stdio_read_error_closes_task_bindings(local, tmp_path, monkeypatch):
+    service, _, _ = local
+    monkeypatch.setenv(binding.ENV, str(tmp_path))
+    binding.write_session(BUILDER.session)
+    state = server.CompanionState(
+        config=CompanionConfig(journal_dir=tmp_path), session_id=BUILDER.session
+    )
+    connection = server._Connection(state)
+    session = connection.bind_task(service, TASK, BUILDER, 1)
+    monkeypatch.setattr(server, "_Connection", lambda state: connection)
+
+    def stdin():
+        yield b"\n"
+        raise OSError("broken pipe")
+
+    monkeypatch.setattr(server.sys, "stdin", stdin())
+    with pytest.raises(OSError, match="broken pipe"):
+        server.main()
+    with pytest.raises(PermissionError):
+        session.pointer()
