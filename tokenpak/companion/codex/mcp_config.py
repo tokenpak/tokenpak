@@ -36,6 +36,10 @@ if TYPE_CHECKING:
     from tokenpak.companion.config import CompanionConfig
 
 SERVER_NAME = "tokenpak-companion"
+_MCP_NOT_CHECKED = (
+    "Warning: Codex MCP registration not checked. "
+    "Verify the tokenpak-companion entry when Codex is available."
+)
 
 
 def _codex_env(codex_home: Path | None = None) -> dict[str, str]:
@@ -48,11 +52,11 @@ def _codex_env(codex_home: Path | None = None) -> dict[str, str]:
 
 def is_registered() -> bool:
     """Check registration using the active public Codex configuration."""
-    return _is_registered()
+    return _is_registered() is True
 
 
-def _is_registered(codex_home: Path | None = None) -> bool:
-    """Check whether the companion MCP server is already registered."""
+def _is_registered(codex_home: Path | None = None) -> bool | None:
+    """Return None if a failed check leaves registration unknown."""
     try:
         result = subprocess.run(
             ["codex", "mcp", "get", SERVER_NAME],
@@ -62,8 +66,11 @@ def _is_registered(codex_home: Path | None = None) -> bool:
             timeout=10,
         )
         return result.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except FileNotFoundError:
         return False
+    except (OSError, subprocess.TimeoutExpired):
+        print(_MCP_NOT_CHECKED, file=sys.stderr)
+        return None
 
 
 def register(
@@ -82,7 +89,10 @@ def _register(
 
     Returns True if registration succeeded (or was already registered).
     """
-    if _is_registered(codex_home):
+    registered = _is_registered(codex_home)
+    if registered is None:
+        return False
+    if registered:
         return True
 
     cmd = [
@@ -111,14 +121,15 @@ def _register(
             timeout=15,
         )
         if result.returncode != 0:
-            print(
-                f"tokenpak: failed to register MCP server: {result.stderr.strip()}",
-                file=sys.stderr,
-            )
+            # Codex diagnostics and launch exceptions can include --env values.
+            print("tokenpak: failed to register Codex MCP server", file=sys.stderr)
             return False
         return True
-    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
-        print(f"tokenpak: codex not available: {e}", file=sys.stderr)
+    except FileNotFoundError:
+        print("tokenpak: codex not available", file=sys.stderr)
+        return False
+    except (OSError, subprocess.TimeoutExpired):
+        print(_MCP_NOT_CHECKED, file=sys.stderr)
         return False
 
 
@@ -129,7 +140,10 @@ def unregister() -> bool:
 
 def _unregister(codex_home: Path | None = None) -> bool:
     """Remove the companion MCP server registration."""
-    if not _is_registered(codex_home):
+    registered = _is_registered(codex_home)
+    if registered is None:
+        return False
+    if not registered:
         return True
 
     try:
@@ -140,9 +154,12 @@ def _unregister(codex_home: Path | None = None) -> bool:
             text=True,
             timeout=10,
         )
-        return result.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return False
+        if result.returncode == 0:
+            return True
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    print(_MCP_NOT_CHECKED, file=sys.stderr)
+    return False
 
 
 def get_env_vars(config: "CompanionConfig") -> dict[str, str]:

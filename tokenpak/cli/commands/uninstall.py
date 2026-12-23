@@ -383,6 +383,7 @@ def _teardown_codex() -> "tuple[str, str]":
     idempotent. It prints its own report; we capture the return code.
     """
     try:
+        from ...companion.codex.mcp_config import _MCP_NOT_CHECKED
         from ...companion.codex.uninstall import _run_global as codex_uninstall
     except Exception as exc:
         return _OUTCOME_NOOP, f"codex companion not present ({exc.__class__.__name__})"
@@ -390,6 +391,8 @@ def _teardown_codex() -> "tuple[str, str]":
         rc = codex_uninstall()
     except Exception as exc:
         return _OUTCOME_FAIL, f"codex teardown error: {exc}"
+    if rc is None:
+        return _OUTCOME_SKIP, _MCP_NOT_CHECKED
     if rc == 0:
         return _OUTCOME_DONE, "codex companion install reversed (user data retained)"
     return _OUTCOME_FAIL, f"codex teardown reported {rc} error(s)"
