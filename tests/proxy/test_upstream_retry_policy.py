@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -324,9 +325,37 @@ def test_failed_request_metadata_persists_redacted_recovery_record(
         assert path.stat().st_mode & 0o777 == 0o600
 
 
-def test_failed_request_metadata_persists_full_body_only_when_enabled(
-    tmp_path, monkeypatch
-) -> None:
+@pytest.mark.parametrize("enabled", [None, "", "0", "true", "yes", " 1 ", "2"])
+def test_recovery_keeps_no_preview_or_echo_of_request(tmp_path, monkeypatch, enabled):
+    monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(tmp_path))
+    if enabled is None:
+        monkeypatch.delenv("TOKENPAK_RETRY_PERSIST_BODY", raising=False)
+    else:
+        monkeypatch.setenv("TOKENPAK_RETRY_PERSIST_BODY", enabled)
+    marker = "private-synthetic-request"
+    body = marker.encode() * 300
+    path = persist_failed_request_metadata(
+        request_id="minimal",
+        tip_plan_id=marker,
+        target_url=f"https://example.test/{marker}",
+        method="POST",
+        headers={"X-Note": marker, "Content-Type": "application/json; " + marker},
+        body=body,
+        stream_started=True,
+        recovery_status="terminally_failed",
+        error_type="ReadError",
+        error_message=marker,
+    )
+    assert path is not None
+    assert marker not in path.read_text()
+    data = json.loads(path.read_text())
+    assert data["body_sha256"] == hashlib.sha256(body).hexdigest()
+    assert data["body_bytes"] == len(body)
+    assert "body_preview_utf8" not in data and "body_utf8" not in data
+    assert data["supports_hidden_replay"] is False
+
+
+def test_legacy_body_recording_flag_cannot_restore_request_text(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("TOKENPAK_UPSTREAM_RECOVERY_DIR", str(tmp_path))
     monkeypatch.setenv("TOKENPAK_RETRY_PERSIST_BODY", "1")
 
@@ -345,7 +374,8 @@ def test_failed_request_metadata_persists_full_body_only_when_enabled(
 
     assert path is not None
     data = json.loads(path.read_text())
-    assert data["body_utf8"] == '{"messages":[{"role":"user","content":"continue"}]}'
+    assert "body_utf8" not in data and "body_preview_utf8" not in data
+    assert '"messages"' not in path.read_text()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires Windows filesystem ACLs")

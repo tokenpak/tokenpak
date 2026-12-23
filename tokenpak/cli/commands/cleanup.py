@@ -29,21 +29,49 @@ from tokenpak.core.runtime._storage_safety import is_link
 __all__: list[str] = []
 
 _HANDOFFS = "handoffs"
+_PREVIEW = "upstream_preview"
 _TITLES = {
     _plan.FOLDER: "Launch folders",
     _HANDOFFS: "Handoffs",
+    _PREVIEW: "Earlier failed request recordings",
     _plan.ROWS: "Old requests",
     _plan.DATABASE: "Databases",
 }
 
 
-def run_cleanup(*, apply: bool, yes: bool, older_than: Optional[str], output_json: bool) -> int:
+def run_cleanup(
+    *,
+    apply: bool,
+    yes: bool,
+    older_than: Optional[str],
+    output_json: bool,
+    recovery_records: Optional[list[str]] = None,
+) -> int:
     """Show or do the cleanup. Return the exit code."""
     try:
         first_day = _first_day(older_than)
     except (ValueError, OverflowError) as exc:
         return _refuse(str(exc), output_json)
-    targets = _look(first_day)
+    if recovery_records:
+        if older_than:
+            return _refuse("Choose either --recovery-record or --older-than.", output_json)
+        names = set(recovery_records)
+        targets = [
+            item
+            for item in _look_at_previews(_busy_proxy())
+            if isinstance(item, _Preview) and item.path.name in names
+        ]
+        if len(targets) != len(names):
+            return _refuse(
+                "A selected recovery record could not be verified. Nothing was changed.",
+                output_json,
+            )
+    else:
+        targets = _look(first_day)
+        for item in targets:
+            if isinstance(item, _Preview) and item.state == RECLAIMABLE:
+                item.state = RETAINED
+                item.reason = f"select with --recovery-record={item.path.name}"
     ready = [target for target in targets if target.state == RECLAIMABLE]
     stopped = False
     if apply and ready:
@@ -101,7 +129,7 @@ def _first_day(older_than: Optional[str]) -> Optional[str]:
 def _look(first_day: Optional[str]) -> list[Target]:
     folders = _plan.launch_folders()
     proxy = _busy_proxy()
-    targets = folders + _look_at_handoffs()
+    targets = folders + _look_at_handoffs() + _look_at_previews(proxy)
     ledger = _plan.ledger_file()
     if ledger and first_day:
         targets.append(_plan.look_at_old_rows(ledger, first_day, proxy))
@@ -127,6 +155,26 @@ def _busy(path: Path, proxy: Optional[str], folders: list[Target]) -> Optional[s
     if path.name == _plan.JOURNAL and any(map(_plan.may_have_a_client, folders)):
         return "a client can still run and write to it"
     return proxy
+
+
+class _Preview(Target):
+    # Keep the original file identity out of the public cleanup receipt.
+    def __init__(self, path: Path, identity: tuple[int, int, bytes], proxy: Optional[str]):
+        super().__init__(_PREVIEW, path, BUSY if proxy else RECLAIMABLE, proxy or "")
+        self.identity = identity
+
+
+def _look_at_previews(proxy: Optional[str]) -> list[Target]:
+    """Old failure previews are eligible only while the proxy is stopped."""
+    from tokenpak.proxy import _recovery_upgrade
+
+    try:
+        paths = _recovery_upgrade.previews()
+    except OSError:
+        return [
+            Target(_PREVIEW, Path("recovery"), UNVERIFIABLE, "cannot verify the recovery directory")
+        ]
+    return [_Preview(path, identity, proxy) for path, identity in paths.items()]
 
 
 def _look_at_handoffs() -> list[Target]:
@@ -189,6 +237,18 @@ def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) 
             continue
         if target.kind == _plan.FOLDER:
             _plan.remove_folder(target, programs)
+        elif isinstance(target, _Preview):
+            from tokenpak.proxy import _recovery_upgrade
+
+            busy = _busy_proxy()
+            if busy:
+                target.state, target.outcome, target.reason = BUSY, _plan.SKIPPED, busy
+                continue
+            try:
+                target.bytes = _recovery_upgrade.remove_preview(target.path, target.identity)
+                target.outcome = _plan.DONE
+            except OSError:
+                target.outcome, target.reason = _plan.FAILED, "could not remove the preview safely"
         elif target.kind == _HANDOFFS:
             from tokenpak.orchestration.handoff import HandoffManager
 
@@ -253,6 +313,10 @@ def _ask(ready: list[Target], first_day: Optional[str]) -> bool:
     """The end of the input is a no."""
     steps = []
     kinds = Counter(target.kind for target in ready)
+    if kinds[_PREVIEW]:
+        steps.append(
+            f"remove recorded bodies, previews and transport details from {_count(kinds[_PREVIEW], 'failed request record')}"
+        )
     if kinds[_plan.FOLDER]:
         steps.append(f"delete {_count(kinds[_plan.FOLDER], 'launch folder')}")
     for target in ready:
@@ -322,7 +386,12 @@ def _show(
         print(f"\nFreed: {_size(freed)}")
         return
     if any(target.state == RECLAIMABLE for target in targets):
-        print("\nTo do this: tokenpak cleanup --apply" + _older(older_than))
+        selected = "".join(
+            f" --recovery-record={target.path.name}"
+            for target in targets
+            if isinstance(target, _Preview) and target.state == RECLAIMABLE
+        )
+        print("\nTo do this: tokenpak cleanup --apply" + _older(older_than) + selected)
     elif targets:
         print("\nThere is nothing to do now.")
 
@@ -356,6 +425,8 @@ def _line(target: Target, first_day: Optional[str]) -> str:
         more = f" (about {_size(target.bytes)} can be freed later)" if target.bytes else ""
         return f"{target.path.name}: no change: {target.reason}{more}"
     done = target.outcome == _plan.DONE
+    if target.kind == _PREVIEW:
+        return f"{target.path.name}: {'removed' if done else 'remove'} recorded text and transport details"
     if target.kind == _HANDOFFS:
         return f"{_count(target.count, 'handoff')} {'marked' if done else 'to mark'} as expired"
     if target.kind == _plan.ROWS:
