@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import astuple, dataclass, replace
 from enum import Enum
@@ -167,7 +167,11 @@ class _Binding:
     assignment: Assignment
     version: int
     membership: object
-    session_matches: Callable[[], bool]
+    session_matches: Callable[[float, str, Resource | None], bool]
+
+
+class _ReentryError(RuntimeError):
+    """A callback tried to change or use its own locked task service."""
 
 
 class TaskSession:
@@ -204,7 +208,7 @@ class TaskSession:
                 type(right) is Right
                 and right is not Right.DISCOVER
                 and binding.version == service._policy.version
-                and service._current(binding, now)
+                and service._current(binding, now, action, resource)
                 and resource is not None
                 and service._permits(actor, resource, right, now)
                 and service._delivery(actor, resource, right, recipient, destination, now)
@@ -238,18 +242,18 @@ class TaskService:
         self._thread = local()
         self._audit = audit
         self._clock = clock
+        self._policy = policy
         self._last_now: float = 0
         self._members: dict[Actor, object] = {}
         self._assignments: dict[Actor, Assignment] = {}
         self._resources: dict[str, Resource] = {}
         with self._locked():
-            try:
-                now = self._now()
-            except PermissionError:
+            now = self._now()
+            if now is None:
                 self._audit(
                     Decision(None, policy.task, policy.version, None, "install", None, False)
                 )
-                raise
+                raise PermissionError("Task clock unavailable")
             self._install(policy, now)
 
     @contextmanager
@@ -257,7 +261,7 @@ class TaskService:
         # Invoking an operation recursively under an RLock would let the handler
         # change its grants before the original operation returns.
         if getattr(self._thread, "busy", False):
-            raise RuntimeError("A task callback cannot re-enter its service")
+            raise _ReentryError("A task callback cannot re-enter its service")
         with self._lock:
             self._thread.busy = True
             try:
@@ -265,7 +269,7 @@ class TaskService:
             finally:
                 self._thread.busy = False
 
-    def _now(self) -> float:
+    def _now(self) -> float | None:
         try:
             now = self._clock()
             # All callers hold the service lock. A backwards jump is an outage
@@ -273,9 +277,10 @@ class TaskService:
             if type(now) in (int, float) and isfinite(now) and now >= self._last_now:
                 self._last_now = now
                 return now
-        except Exception as error:
-            raise PermissionError("Task clock unavailable") from error
-        raise PermissionError("Task clock unavailable")
+        except Exception:
+            # Keep exception details out of both the denial and its context.
+            return None
+        return None
 
     def _access_time(
         self,
@@ -285,16 +290,18 @@ class TaskService:
         *,
         binding_version: int | None,
     ) -> float:
-        try:
-            return self._now()
-        except PermissionError:
+        now = self._now()
+        if now is None:
             self._check(None, actor, action, resource, False, binding_version=binding_version)
-            raise
+            raise PermissionError("Task clock unavailable")
+        return now
 
     def _install(self, policy: Policy, now: float) -> None:
         assignments = {a.actor: a for a in policy.assignments}
         resources = {r.resource_id: r for r in policy.resources}
-        removed = tuple(actor for actor in self._assignments if actor not in assignments)
+        # Audit against the previous policy even when an outage suspended all
+        # live grants. Only continuously live assignments may keep membership.
+        removed = tuple(a.actor for a in self._policy.assignments if a.actor not in assignments)
         members = {}
         for assignment in policy.assignments:
             actor = assignment.actor
@@ -316,7 +323,11 @@ class TaskService:
         events.extend(
             Decision(now, task, version, actor, "revoke", None, True) for actor in removed
         )
-        failure: BaseException | None = None
+        self._audit_events(events)
+
+    def _audit_events(
+        self, events: Iterable[Decision], failure: BaseException | None = None
+    ) -> None:
         for event in events:
             try:
                 self._audit(event)
@@ -339,10 +350,7 @@ class TaskService:
         """Serialize a policy change against use. Revocation survives an audit failure."""
         with self._locked():
             old = self._policy
-            try:
-                now = self._now()
-            except PermissionError:
-                now = None
+            now = self._now()
             if (
                 type(policy) is not Policy
                 or policy.version <= old.version
@@ -365,7 +373,7 @@ class TaskService:
         """Called only with identity verified by the host, never client-supplied fields."""
         live = True
 
-        def session_matches() -> bool:
+        def session_matches(now: float, action: str, resource: Resource | None) -> bool:
             # Losing proof of identity permanently invalidates this binding.
             # Report lookup failures through the ordinary audited denial path.
             nonlocal live
@@ -374,8 +382,23 @@ class TaskService:
             live = False
             try:
                 observed = current_session()
-            except Exception:
-                return False
+            except BaseException as failure:
+                if isinstance(failure, Exception) and not isinstance(failure, _ReentryError):
+                    return False
+                # Interruptions and re-entry must propagate, but the failed
+                # attempt still needs its ordinary denial record.
+                denial = Decision(
+                    now,
+                    self._policy.task,
+                    self._policy.version,
+                    actor,
+                    action,
+                    resource.resource_id if resource else None,
+                    False,
+                    binding_version=version,
+                )
+                self._audit_events((denial,), failure)
+                raise
             live = type(observed) is str and observed == actor.session
             return live
 
@@ -391,7 +414,7 @@ class TaskService:
                 and task == self._policy.task
                 and assignment is not None
                 and assignment.expires_at > now
-                and session_matches()
+                and session_matches(now, "bind", None)
             )
             self._check(now, identity, "bind", None, allowed, binding_version=requested)
             binding = _Binding(
@@ -428,11 +451,13 @@ class TaskService:
         if not allowed:
             raise PermissionError("Task access denied")
 
-    def _current(self, binding: _Binding, now: float) -> bool:
+    def _current(
+        self, binding: _Binding, now: float, action: str, resource: Resource | None
+    ) -> bool:
         return (
             binding.assignment.expires_at > now
             and self._members.get(binding.assignment.actor) is binding.membership
-            and binding.session_matches()
+            and binding.session_matches(now, action, resource)
         )
 
     def _pointer(self, binding: _Binding) -> tuple[str, int]:
@@ -444,7 +469,7 @@ class TaskService:
                 actor, Right.DISCOVER.value, root, binding_version=binding.version
             )
             allowed = (
-                self._current(binding, now)
+                self._current(binding, now, Right.DISCOVER.value, root)
                 and root is not None
                 and not root.artifact
                 and self._permits(actor, root, Right.DISCOVER, now)

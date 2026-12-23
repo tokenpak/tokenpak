@@ -453,6 +453,38 @@ def test_clock_outage_does_not_mask_invalid_policy_or_leave_install_unaudited(lo
     assert records[-1].action == "install" and not records[-1].allowed and records[-1].time is None
 
 
+@pytest.mark.parametrize("action", ["install", "replace", "bind", "read", "discover"])
+def test_clock_callback_error_never_reaches_denial_exception(action):
+    records = []
+    unavailable = action == "install"
+
+    def clock():
+        if unavailable:
+            raise OSError(SECRET)
+        return 100
+
+    if not unavailable:
+        service = TaskService(POLICY, audit=records.append, clock=clock)
+        session = _bind(service, TASK, BUILDER, 1)
+        records.clear()
+        unavailable = True
+    with pytest.raises(PermissionError) as denied:
+        if action == "install":
+            TaskService(POLICY, audit=records.append, clock=clock)
+        elif action == "replace":
+            service.replace(replace(POLICY, version=2))
+        elif action == "bind":
+            _bind(service, TASK, BUILDER, 1)
+        elif action == "read":
+            session.run(Right.READ, ROOT.resource_id, lambda: pytest.fail("no clock"))
+        else:
+            session.pointer()
+    assert denied.value.__context__ is denied.value.__cause__ is None
+    assert SECRET not in repr(denied.value) + repr(records)
+    assert not records[0].allowed and records[0].time is None
+    assert records[0].action == ("install" if action == "replace" else action)
+
+
 def test_reject_mutable_ambiguous_or_missing_authority():
     with pytest.raises(ValueError):
         replace(POLICY, resources=(ROOT, ROOT))
@@ -593,6 +625,42 @@ def test_replacement_audit_failure_suspends_new_grants_until_another_install(err
     assert _bind(service, TASK, BUILDER, 3).pointer() == ("task-1", 3)
 
 
+@pytest.mark.parametrize("failure", ["install", "revoke", "clock"])
+def test_removal_after_suspension_uses_previous_policy_without_reviving_bindings(failure):
+    records = []
+    now = 100
+
+    def audit(event):
+        records.append(event)
+        if event.version == 2 and event.action == failure:
+            raise OSError("offline")
+
+    service = TaskService(POLICY, audit=audit, clock=lambda: now)
+    old = [_bind(service, TASK, actor, 1) for actor in (BUILDER, REVIEWER)]
+    second = replace(POLICY, version=2)
+    if failure == "revoke":
+        second = replace(second, assignments=(POLICY.assignments[0],))
+    if failure == "clock":
+        now = None
+    with pytest.raises(PermissionError if failure == "clock" else OSError):
+        service.replace(second)
+    now = 100
+    with pytest.raises(PermissionError):
+        _bind(service, TASK, BUILDER, 2)
+    records.clear()
+    service.replace(replace(POLICY, version=3, assignments=(POLICY.assignments[1],)))
+    assert [(e.action, e.actor, e.version, e.time, e.allowed) for e in records] == [
+        ("install", None, 3, 100, True),
+        ("revoke", BUILDER, 3, 100, True),
+    ]
+    for session in old:
+        with pytest.raises(PermissionError):
+            session.pointer()
+    with pytest.raises(PermissionError):
+        _bind(service, TASK, BUILDER, 3)
+    assert _bind(service, TASK, REVIEWER, 3).pointer() == (ROOT.resource_id, 3)
+
+
 @pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit])
 @pytest.mark.parametrize("stage", ["install", "revoke", "revoke_after_error"])
 def test_interrupted_audit_suspends_grants_and_attempts_every_removal(error, stage):
@@ -679,6 +747,67 @@ def test_session_lookup_failure_is_an_audited_private_denial(
         with pytest.raises(PermissionError):
             handle.pointer()
     assert bind().pointer() == (ROOT.resource_id, 1)
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit, RuntimeError])
+@pytest.mark.parametrize("action", ["bind", "read", "discover"])
+def test_session_interrupt_or_reentry_audits_denial_then_propagates(local, error, action):
+    service, records, _ = local
+    interrupted = False
+    signal = error("interrupted")
+
+    def current():
+        if interrupted:
+            if error is RuntimeError:
+                _bind(service, TASK, BUILDER, 1)
+            raise signal
+        return BUILDER.session
+
+    if action != "bind":
+        session = service.bind(TASK, BUILDER, 1, current_session=current)
+    records.clear()
+    interrupted = True
+    with pytest.raises(error) as caught:
+        if action == "bind":
+            service.bind(TASK, BUILDER, 1, current_session=current)
+        elif action == "read":
+            session.run(Right.READ, ROOT.resource_id, lambda: pytest.fail("unverified"))
+        else:
+            session.pointer()
+    if error is RuntimeError:
+        assert "re-enter" in str(caught.value)
+    else:
+        assert caught.value is signal
+    assert len(records) == 1
+    event = records[0]
+    assert (event.actor, event.action, event.allowed) == (BUILDER, action, False)
+    assert (event.time, event.version, event.binding_version) == (100, 1, 1)
+    assert event.resource_id == (None if action == "bind" else ROOT.resource_id)
+    interrupted = False
+    if action != "bind":
+        with pytest.raises(PermissionError):
+            session.pointer()
+    assert _bind(service, TASK, BUILDER, 1).pointer() == (ROOT.resource_id, 1)
+
+
+def test_lookup_interruption_survives_a_second_failure_in_the_denial_audit():
+    signal = KeyboardInterrupt()
+    records = []
+
+    def current():
+        raise signal
+
+    def audit(event):
+        records.append(event)
+        if not event.allowed:
+            raise SystemExit("secondary failure")
+
+    service = TaskService(POLICY, audit=audit, clock=lambda: 100)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        service.bind(TASK, BUILDER, 1, current_session=current)
+    assert caught.value is signal
+    assert [(e.action, e.allowed) for e in records] == [("install", True), ("bind", False)]
 
 
 @pytest.mark.parametrize(
