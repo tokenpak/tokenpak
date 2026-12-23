@@ -54,7 +54,9 @@ def _config(*names: str) -> str:
     return "providers:\n" + "".join(ENTRIES[name] for name in names)
 
 
-def _run(home: Path, config: str, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _run(
+    home: Path, config: str, requests: list[dict[str, Any]], **settings: str
+) -> list[dict[str, Any]]:
     """Start one proxy process on *config* and return what each request did."""
     home.mkdir(parents=True, exist_ok=True)
     env = {
@@ -72,6 +74,7 @@ def _run(home: Path, config: str, requests: list[dict[str, Any]]) -> list[dict[s
         ACME_ALPHA_KEY=ALPHA_KEY,
         BETA_GATE_KEY=BETA_KEY,
         PYTHONPATH=str(Path(tokenpak.__file__).parents[1]),
+        **settings,
     )
     spec = home / "spec.json"
     out = home / "out.json"
@@ -405,3 +408,55 @@ def test_google_key_never_reaches_codex_openai_or_anthropic(tmp_path: Path) -> N
             ):
                 leaked.append(result["label"])
     assert leaked == []
+
+
+TO_ALPHA = {
+    "path": "/v1/chat/completions",
+    "body": CHAT,
+    "headers": {"Host": "127.0.0.1:{A}"},
+}
+TO_BETA = {
+    "path": "/v1/messages",
+    "body": MESSAGES,
+    "headers": {"Host": "127.0.0.1:{B}", **VERSION},
+}
+
+
+@pytest.mark.parametrize(
+    ("status", "error"), [(500, "circuit_breaker_open"), (429, "rate_limit_circuit_open")]
+)
+def test_failures_of_one_provider_do_not_stop_another_on_the_same_host(
+    tmp_path: Path, status: int, error: str
+) -> None:
+    failing = {"label": "alpha", **TO_ALPHA, "failing": {"alpha": status}}
+    results = _run(
+        tmp_path,
+        _config("alpha", "beta"),
+        [{"label": "before", **TO_BETA}, *[failing] * 6, {"label": "after", **TO_BETA}],
+    )
+    assert [r["status"] for r in results[1:-1]] == [status] * 5 + [503]
+    _assert_custom(results[0], "beta")
+    _assert_custom(results[-1], "beta")
+    refused = json.loads(results[-2]["response"])["error"]
+    assert (refused["type"], refused["provider"]) == (error, "custom-acme_alpha")
+
+
+def test_a_full_provider_does_not_stop_another_on_the_same_host(tmp_path: Path) -> None:
+    """``alpha`` holds its only slot of the session while the other request runs."""
+    held = ["alpha", TO_ALPHA]
+    to_beta, to_alpha = _run(
+        tmp_path,
+        _config("alpha", "beta"),
+        [
+            {"label": "to_beta", **TO_BETA, "while_held": held},
+            {"label": "to_alpha", **TO_ALPHA, "while_held": held},
+        ],
+        TOKENPAK_UPSTREAM_CONCURRENCY="1",
+        TOKENPAK_UPSTREAM_ACQUIRE_TIMEOUT="1",
+    )
+    assert to_beta["status"] == 200, to_beta["response"]
+    assert [s["upstream"] for s in to_beta["sent"]] == ["alpha", "beta"]
+    # The slot of ``alpha`` was taken: a second request to it gets no place.
+    assert to_alpha["status"] == 503
+    assert json.loads(to_alpha["response"])["error"]["type"] == "upstream_concurrency_exhausted"
+    assert [s["upstream"] for s in to_alpha["sent"]] == ["alpha"]

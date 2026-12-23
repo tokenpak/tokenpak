@@ -28,7 +28,8 @@ LOOPBACK = {"127.0.0.1", "localhost", "::1", None, ""}
 SENT: list[dict] = []
 BLOCKED: list[str] = []
 ADAPTERS: list[str] = []
-FAILING: set[str] = set()
+FAILING: dict[str, int] = {}
+HELD: dict[str, threading.Event] = {}
 
 
 def _fake(name: str) -> int:
@@ -46,6 +47,8 @@ def _fake(name: str) -> int:
                     "body": body.decode("utf-8", "replace"),
                 }
             )
+            if name in HELD:
+                HELD[name].wait(30)
             if "/messages" in self.path:
                 payload = {
                     "id": "msg_1",
@@ -64,7 +67,7 @@ def _fake(name: str) -> int:
                     "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150},
                 }
             raw = json.dumps(payload).encode()
-            self.send_response(500 if name in FAILING else 200)
+            self.send_response(FAILING.get(name, 200))
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
@@ -150,6 +153,21 @@ def main() -> None:
     utils._detect_adapter = detect
     vault_bridge.set_vault_index_override(_VaultIndex())
 
+    def send(item: dict, session: str) -> tuple[int, str]:
+        headers = {k: fill(v) for k, v in item.get("headers", {}).items()}
+        headers.setdefault("Host", f"127.0.0.1:{proxy_port}")
+        headers["X-TokenPak-Session"] = session
+        body = json.dumps(item["body"]).encode() if "body" in item else None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=40)
+        try:
+            conn.request(item.get("method", "POST"), fill(item["path"]), body=body, headers=headers)
+            response = conn.getresponse()
+            return response.status, response.read().decode("utf-8", "replace")
+        finally:
+            conn.close()
+
     changes: list[str] = []
 
     def hook(body, _model, _trace):
@@ -166,25 +184,30 @@ def main() -> None:
         for index, item in enumerate(spec["requests"]):
             del SENT[:], ADAPTERS[:], BLOCKED[:]
             FAILING.clear()
-            FAILING.update(item.get("failing", []))
+            FAILING.update(item.get("failing", {}))
             if "change_config" in item:
                 changes.append(item["change_config"])
             # One home can have the ledger of an earlier process, so the id is new.
             session = f"fixture-{index}-{uuid.uuid4().hex}"
-            headers = {k: fill(v) for k, v in item.get("headers", {}).items()}
-            headers.setdefault("Host", f"127.0.0.1:{proxy_port}")
-            headers["X-TokenPak-Session"] = session
             method = item.get("method", "POST")
-            body = json.dumps(item["body"]).encode() if "body" in item else None
-            if body is not None:
-                headers["Content-Type"] = "application/json"
-            conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=20)
+            held = None
+            if "while_held" in item:
+                # Another request of this session waits at its provider until
+                # the result of this one is known.
+                name, other = item["while_held"]
+                HELD[name] = threading.Event()
+                held = threading.Thread(target=send, args=(other, session), daemon=True)
+                held.start()
+                give_up = time.monotonic() + 30
+                while not SENT and time.monotonic() < give_up:
+                    time.sleep(0.01)
+                assert SENT, "the held request did not reach its provider"
             try:
-                conn.request(method, fill(item["path"]), body=body, headers=headers)
-                response = conn.getresponse()
-                status, raw = response.status, response.read().decode("utf-8", "replace")
+                status, raw = send(item, session)
             finally:
-                conn.close()
+                if held is not None:
+                    HELD.pop(name).set()
+                    held.join(40)
             row = receipt = None
             deadline = time.monotonic() + (3.0 if SENT and method == "POST" else 0.3)
             while time.monotonic() < deadline and (row is None or receipt is None):
@@ -206,7 +229,7 @@ def main() -> None:
                 {
                     "label": item["label"],
                     "status": status,
-                    "response": raw[:300],
+                    "response": raw[:1000],
                     "sent": list(SENT),
                     "blocked": list(BLOCKED),
                     "adapters": list(ADAPTERS),

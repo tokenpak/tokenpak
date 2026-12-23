@@ -3007,8 +3007,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _cand = ps.router._detect_provider(self.path, dict(self.headers), body)
             if _cand and _cand != "unknown":
                 _detected_provider = _cand
+        # The configured provider that owns this address: scheme, host and port.
+        # Everything below that keeps state per provider uses this name, because
+        # two providers can be on one host. It is None for a built-in provider,
+        # also when an embedder gave that provider another address.
+        _address_owner = ps.router._custom_provider_for_request(target_url, self.headers)
+        _custom_name = (
+            _address_owner if _address_owner and _address_owner.startswith("custom-") else None
+        )
         _plan_provider = (
-            ps.router._custom_provider_for_request(target_url, self.headers)
+            _address_owner
             or _host_provider
             or _detected_provider
             or provider_from_url(target_url)
@@ -4358,7 +4366,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # ── Circuit breaker check ──────────────────────────────────────────
         # Fast-fail immediately if the target provider's circuit is OPEN.
         if should_log and is_model_request:
-            _cb_provider = provider_from_url(target_url)
+            _cb_provider = _custom_name or provider_from_url(target_url)
             _cb_registry = get_circuit_breaker_registry()
             # With an owner, the end of the request frees the test of a half-open
             # circuit, also when the proxy refuses the request or the client leaves.
@@ -4720,7 +4728,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # TOKENPAK_UPSTREAM_CONCURRENCY requests in flight, its next request
         # waits here for up to TOKENPAK_UPSTREAM_ACQUIRE_TIMEOUT seconds,
         # then gets a 503.
-        _sem_provider = _upstream_provider or provider_from_url(target_url)
+        _sem_provider = _custom_name or _upstream_provider
         if (
             should_log
             and is_model_request
