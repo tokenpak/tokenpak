@@ -28,6 +28,7 @@ import tokenpak
 from .tools import TOOLS, CompanionState, active_tools, current_session_id
 
 if _TYPE_CHECKING:
+    from tokenpak.companion._task_access import Actor, Task, TaskService, TaskSession
     from tokenpak.companion.codex._statusline import CodexFooter
 
 _NO_METHOD = -32601
@@ -163,12 +164,24 @@ class _Connection:
 
     def __init__(self, state: CompanionState) -> None:
         self._state = state
+        self._closed = False
         self._footer_on = _footer_offered("")
         self._footer: CodexFooter | None = None
         self._calls: queue.Queue[tuple[int | str, dict[str, Any]] | None] = queue.Queue(
             _MAX_WAITING_CALLS
         )
         self._worker: threading.Thread | None = None
+
+    def bind_task(
+        self, service: TaskService, task: Task, actor: Actor, version: int
+    ) -> TaskSession:
+        """Bind a trusted service caller separately from the client's JSON-RPC methods."""
+        return service.bind(
+            task,
+            actor,
+            version,
+            current_session=lambda: "" if self._closed else self._state.session_id,
+        )
 
     def receive(self, line: bytes | str) -> None:
         """Handle one line of stdin. A wrong line never ends the server."""
@@ -211,6 +224,7 @@ class _Connection:
         if self._worker is not None:
             self._calls.put(None)
             self._worker.join()
+        self._closed = True
 
     def _answer(self, req_id: int | str, method: str, params: dict[str, Any]) -> None:
         if method == "initialize":
