@@ -612,6 +612,54 @@ def test_default_mailbox_collision_isolation_preclaim_id_check_batch_and_source_
     ]
 
 
+def test_duplicate_when_mailbox_appears_during_windows_path_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduce a parent directory appearing between Windows realpath probes."""
+    import ntpath
+
+    from tokenpak.context.bridge import _manifest_filename
+    from tokenpak.protocol.handoff_v2 import HandoffVerificationError
+
+    final_path = getattr(ntpath, "_getfinalpathname", None)
+    if final_path is None:
+        pytest.skip("Requires the Windows realpath implementation")
+
+    root = tmp_path.resolve() / "mailbox"
+    mailbox = HandoffMailbox(root, ContextBridge(ContextStore(tmp_path / "ctx.db")))
+    mid = "tpk-hv2-parent-race"
+    candidate = root / _manifest_filename(mid)
+
+    def concurrent_mkdir(path):
+        try:
+            return final_path(path)
+        except FileNotFoundError as exc:
+            # A competing publisher creates the mailbox after a missing-parent
+            # lookup (3). The same child now fails with missing-file (2).
+            if exc.winerror == 3 and Path(path) == candidate:
+                root.mkdir()
+            raise
+
+    options = dict(
+        signer=load_or_create_local_signer("agent:claude-code", tmp_path / "keys"),
+        target_harness="codex",
+        workspace_path=tmp_path,
+        scope_project="project",
+        source_session="source",
+        revision="rev-1",
+        continuation_pak=_sample_continuation_pak("project"),
+        manifest_id=mid,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(ntpath, "_getfinalpathname", concurrent_mkdir)
+        envelope, published = mailbox.publish_to_mailbox(**options)
+        with pytest.raises(HandoffVerificationError) as duplicate:
+            mailbox.publish_to_mailbox(**options)
+    assert duplicate.value.code == "manifest_exists"
+    assert published == candidate
+    assert json.loads(published.read_bytes()) == envelope.to_dict()
+
+
 def test_concurrent_publish_real_junction_malformed_trust_and_store_revocation_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
