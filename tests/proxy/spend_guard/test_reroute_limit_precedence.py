@@ -848,12 +848,26 @@ def test_a_replay_that_is_found_late_writes_no_handoff(
     held = _request()
     assert _error(r.post(held))["type"] == SOFT
     assert (r.holds, r.handoffs) == (["pending"], [])
+    from tokenpak.proxy import reroute
+
+    stored = json.loads(gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0]))
+    forecasts = []
+    evaluate = reroute.evaluate_reroute
+
+    def observe(data, **kwargs):
+        forecast = evaluate(data, **kwargs)
+        if data == stored:
+            forecasts.append(forecast.action)
+        return forecast
+
+    monkeypatch.setattr(reroute, "evaluate_reroute", observe)
     held["messages"].append({"role": "user", "content": "yes"})
     result = r.post(held)
     assert result.status_code == 200
     assert (len(r.sent), r.holds, r.handoffs) == (1, ["consumed"], [])
     assert json.loads(r.sent[0])["messages"][-1]["content"] != "yes"
-    assert result.headers["X-TokenPak-Reroute"] == "reroute"
+    assert forecasts == ["reroute" if wrapped else "continue"]
+    assert result.headers["X-TokenPak-Reroute"] == forecasts[0]
     assert "X-TokenPak-Reroute-Handoff-Path" not in result.headers
 
 
