@@ -1,0 +1,79 @@
+{
+ "spend_guard": {
+  "user_version": 2,
+  "sql": [
+   "CREATE TABLE budget_reservations (\n            reservation_id TEXT PRIMARY KEY,\n            session_id TEXT NOT NULL DEFAULT '', fleet_id TEXT NOT NULL DEFAULT '',\n            agent_id TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL,\n            expires_at REAL NOT NULL, reserved_input_tokens INTEGER NOT NULL DEFAULT 0,\n            reserved_output_tokens INTEGER NOT NULL DEFAULT 0,\n            reserved_cost_usd REAL NOT NULL DEFAULT 0.0,\n            status TEXT NOT NULL DEFAULT 'active', actual_cost_usd REAL, actual_tokens INTEGER\n        , accounting_basis TEXT, ledger_key TEXT NOT NULL DEFAULT '', owner_instance_id TEXT NOT NULL DEFAULT '', request_id TEXT NOT NULL DEFAULT '', reserved_cache_read_tokens INTEGER NOT NULL DEFAULT 0, actual_cache_read_tokens INTEGER, settled_at REAL)",
+   "CREATE TABLE budget_reservation_generation (ledger_key TEXT PRIMARY KEY, generation INTEGER NOT NULL, accounting_basis TEXT)",
+   "CREATE TABLE budget_guard_coverage (\n            coverage_id TEXT PRIMARY KEY, ledger_key TEXT NOT NULL,\n            owner_instance_id TEXT NOT NULL, session_id TEXT NOT NULL,\n            started_at REAL NOT NULL, ended_at REAL, attempts INTEGER NOT NULL DEFAULT 0,\n            reservation_id TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'preflight',\n            workload_json TEXT\n        , accounting_basis TEXT, token_observation_json TEXT)",
+   "CREATE TABLE pending_requests (\n            pending_id TEXT PRIMARY KEY,\n            session_id TEXT NOT NULL,\n            created_at REAL NOT NULL,\n            expires_at REAL NOT NULL,\n            request_hash TEXT NOT NULL,\n            provider TEXT NOT NULL DEFAULT '',\n            model TEXT NOT NULL DEFAULT '',\n            projected_tokens INTEGER NOT NULL DEFAULT 0,\n            projected_cost_usd REAL NOT NULL DEFAULT 0.0,\n            raw_request_blob BLOB NOT NULL,\n            raw_request_headers TEXT NOT NULL DEFAULT '{}',\n            target_url TEXT NOT NULL DEFAULT '',\n            status TEXT NOT NULL DEFAULT 'pending'\n        , projected_input_tokens INTEGER, block_response BLOB)",
+   "CREATE INDEX idx_reservation_scope ON budget_reservations(ledger_key, status, expires_at)",
+   "CREATE INDEX idx_guard_coverage_scope ON budget_guard_coverage(ledger_key, state, ended_at)",
+   "CREATE UNIQUE INDEX idx_guard_coverage_reservation ON budget_guard_coverage(ledger_key, reservation_id) WHERE reservation_id != ''",
+   "CREATE INDEX idx_pending_session ON pending_requests(session_id, status)",
+   "CREATE INDEX idx_pending_hash ON pending_requests(request_hash, status)",
+   "CREATE TABLE context_approvals (\n                scope_key TEXT PRIMARY KEY, expires_at REAL,\n                max_tokens INTEGER, remaining_cost REAL)",
+   "CREATE TABLE expired_approval_uses (\n                scope_key TEXT NOT NULL, reply_hash TEXT NOT NULL,\n                used_at REAL NOT NULL, PRIMARY KEY(scope_key, reply_hash))",
+   "CREATE TABLE spend_guard_audit (\n            id INTEGER PRIMARY KEY AUTOINCREMENT,\n            ts REAL NOT NULL,\n            session_id TEXT NOT NULL DEFAULT '',\n            event_type TEXT NOT NULL,\n            decision TEXT NOT NULL DEFAULT '',\n            reason TEXT NOT NULL DEFAULT '',\n            projected_tokens INTEGER NOT NULL DEFAULT 0,\n            projected_cost_usd REAL NOT NULL DEFAULT 0.0,\n            pending_id TEXT NOT NULL DEFAULT '',\n            request_hash TEXT NOT NULL DEFAULT '',\n            tip_directive_json TEXT NOT NULL DEFAULT '',\n            extra_json TEXT NOT NULL DEFAULT ''\n        )",
+   "CREATE INDEX idx_audit_session_ts ON spend_guard_audit(session_id, ts)",
+   "CREATE INDEX idx_audit_event_ts ON spend_guard_audit(event_type, ts)"
+  ]
+ },
+ "monitor": {
+  "user_version": 0,
+  "sql": [
+   "CREATE TABLE requests (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n                timestamp TEXT NOT NULL,\n                model TEXT NOT NULL,\n                request_type TEXT,\n                input_tokens INTEGER,\n                output_tokens INTEGER,\n                estimated_cost REAL,\n                latency_ms INTEGER,\n                status_code INTEGER,\n                endpoint TEXT,\n                compilation_mode TEXT,\n                protected_tokens INTEGER,\n                compressed_tokens INTEGER,\n                injected_tokens INTEGER DEFAULT 0,\n                injected_sources TEXT DEFAULT '',\n                cache_read_tokens INTEGER DEFAULT 0,\n                cache_creation_tokens INTEGER DEFAULT 0,\n                would_have_saved INTEGER DEFAULT 0,\n                cache_origin TEXT DEFAULT 'unknown',\n                user_id TEXT DEFAULT '',\n                cache_creation_ephemeral_1h_tokens INTEGER DEFAULT 0,\n                cache_creation_ephemeral_5m_tokens INTEGER DEFAULT 0,\n                ttl_attribution TEXT DEFAULT NULL,\n                session_id TEXT DEFAULT '',\n                agent_id TEXT DEFAULT '',\n                cycle_id TEXT DEFAULT '',\n                attribution_source TEXT DEFAULT '',\n                reasoning_tokens INTEGER DEFAULT NULL,\n                visible_output_tokens INTEGER DEFAULT NULL,\n                total_billable_tokens INTEGER DEFAULT NULL,\n                reasoning_effort TEXT DEFAULT '',\n                reasoning_usage_source TEXT DEFAULT '',\n                provider_usage_ref TEXT DEFAULT '',\n                provider_usage_provider TEXT DEFAULT '',\n                provider_input_tokens INTEGER DEFAULT NULL,\n                provider_output_tokens INTEGER DEFAULT NULL,\n                provider_cache_read_tokens INTEGER DEFAULT NULL,\n                provider_cache_creation_tokens INTEGER DEFAULT NULL,\n                provider_usage_source TEXT DEFAULT '',\n                provider_usage_confidence TEXT DEFAULT '',\n                reasoning_effort_source TEXT DEFAULT '',\n                reasoning_effort_raw TEXT DEFAULT '',\n                cost_basis TEXT DEFAULT '',\n                pricing_source TEXT DEFAULT '',\n                stream_mode TEXT DEFAULT '',\n                event_transform_applied INTEGER DEFAULT 0,\n                stop_reason TEXT DEFAULT '',\n                started_at TEXT DEFAULT NULL,\n                ttfb_ms INTEGER DEFAULT NULL,\n                stream_duration_ms INTEGER DEFAULT NULL\n            , guard_reservation_id TEXT NOT NULL DEFAULT '', guard_ledger_key TEXT NOT NULL DEFAULT '', guard_usage_complete INTEGER NOT NULL DEFAULT 0, guard_token_usage_complete INTEGER NOT NULL DEFAULT 0, guard_price_json TEXT, proxy_overhead_ms INTEGER DEFAULT NULL, proxy_compressed_tokens INTEGER DEFAULT NULL)",
+   "CREATE INDEX idx_ts ON requests(timestamp)",
+   "CREATE TABLE guard_accounting_domain (id INTEGER PRIMARY KEY CHECK(id=1), ledger_id TEXT NOT NULL, audit_store_sha256 TEXT)",
+   "CREATE UNIQUE INDEX idx_guard_reservation_row ON requests(guard_ledger_key, guard_reservation_id) WHERE guard_reservation_id != ''",
+   "CREATE TABLE budget_alerts (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n                timestamp TEXT NOT NULL,\n                agent_id TEXT DEFAULT \"\",\n                period TEXT DEFAULT \"daily\",\n                budget_usd REAL,\n                spent_usd REAL,\n                pct_used REAL,\n                triggered INTEGER DEFAULT 1\n            )",
+   "CREATE UNIQUE INDEX idx_budget_alerts_day_period ON budget_alerts(date(timestamp), period)",
+   "CREATE TABLE mutation_audit (\n            id                INTEGER PRIMARY KEY AUTOINCREMENT,\n            request_id        INTEGER,\n            session_id        TEXT,\n            timestamp         TEXT    NOT NULL,\n            pre_hash          TEXT,\n            post_hash         TEXT,\n            rules_applied     TEXT,\n            cache_risk        TEXT,\n            rollback_possible INTEGER,\n            mode              TEXT\n        )",
+   "CREATE INDEX idx_ma_session_id  ON mutation_audit(session_id)",
+   "CREATE INDEX idx_ma_request_id  ON mutation_audit(request_id)",
+   "CREATE TABLE cache_invalidator_events (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n                request_id INTEGER,\n                session_id TEXT,\n                timestamp TEXT NOT NULL,\n                event_type TEXT,\n                before_value TEXT,\n                after_value TEXT\n            )",
+   "CREATE INDEX idx_cie_session ON cache_invalidator_events(session_id)",
+   "CREATE INDEX idx_cie_ts ON cache_invalidator_events(timestamp)",
+   "CREATE INDEX idx_requests_session ON requests(session_id)"
+  ]
+ },
+ "execution_ledger": {
+  "user_version": 0,
+  "sql": [
+   "CREATE TABLE execution_plans (\n            tip_plan_id TEXT PRIMARY KEY,\n            request_id TEXT NOT NULL DEFAULT '',\n            request_hash TEXT NOT NULL DEFAULT '',\n            target_url TEXT NOT NULL DEFAULT '',\n            stream_started INTEGER NOT NULL DEFAULT 0,\n            status TEXT NOT NULL DEFAULT 'in_flight',\n            failure_reason TEXT NOT NULL DEFAULT '',\n            created_at REAL NOT NULL,\n            updated_at REAL NOT NULL,\n            recovered_at REAL,\n            acknowledged INTEGER NOT NULL DEFAULT 0,\n            pid INTEGER NOT NULL DEFAULT 0\n        )",
+   "CREATE INDEX idx_execution_plans_status ON execution_plans(status)"
+  ]
+ },
+ "ctx_store": {
+  "user_version": 0,
+  "sql": [
+   "CREATE TABLE ctx_objects (\n                    sha256 TEXT PRIMARY KEY,\n                    writer TEXT NOT NULL,\n                    kind TEXT NOT NULL,\n                    summary TEXT NOT NULL,\n                    recipients_json TEXT NOT NULL,\n                    body BLOB NOT NULL,\n                    bytes_len INTEGER NOT NULL,\n                    created_at REAL NOT NULL,\n                    expires_at REAL NOT NULL,\n                    revoked_at REAL\n                )",
+   "CREATE TABLE ctx_audit (\n                    seq INTEGER PRIMARY KEY AUTOINCREMENT,\n                    at REAL NOT NULL,\n                    action TEXT NOT NULL,\n                    actor TEXT NOT NULL,\n                    sha256 TEXT NOT NULL,\n                    outcome TEXT NOT NULL,\n                    prev_sha256 TEXT NOT NULL,\n                    entry_sha256 TEXT NOT NULL\n                )",
+   "CREATE INDEX ctx_objects_stored ON ctx_objects (CASE WHEN revoked_at IS NULL OR instr(recipients_json, '{\"writer\"') THEN expires_at ELSE 0 END) WHERE LENGTH(body) > 0"
+  ]
+ },
+ "runs": {
+  "user_version": 2,
+  "sql": [
+   "CREATE TABLE dispatch_jobs (\n        id TEXT PRIMARY KEY,\n        source_task_packet_id TEXT,\n        detected_intent TEXT,\n        autonomy_mode TEXT,\n        status TEXT,\n        created_at TEXT,\n        payload TEXT NOT NULL\n    )",
+   "CREATE TABLE dispatch_manifests (\n        id TEXT PRIMARY KEY,\n        job_id TEXT,\n        route_id TEXT,\n        status TEXT,\n        payload TEXT NOT NULL\n    )",
+   "CREATE TABLE dispatch_routes (\n        id TEXT PRIMARY KEY,\n        name TEXT,\n        default_risk TEXT,\n        payload TEXT NOT NULL\n    )",
+   "CREATE TABLE dispatch_runs (\n        id TEXT PRIMARY KEY,\n        job_id TEXT,\n        manifest_id TEXT,\n        route_id TEXT,\n        status TEXT,\n        started_at TEXT,\n        ended_at TEXT,\n        receipt_id TEXT,\n        payload TEXT NOT NULL\n    )",
+   "CREATE TABLE dispatch_station_runs (\n        id TEXT PRIMARY KEY,\n        run_id TEXT,\n        station_id TEXT,\n        worker_id TEXT,\n        status TEXT,\n        attempt_number INTEGER,\n        payload TEXT NOT NULL\n    )",
+   "CREATE TABLE dispatch_decisions (\n        id TEXT PRIMARY KEY,\n        job_id TEXT,\n        scope TEXT,\n        status TEXT,\n        risk_level TEXT,\n        created_at TEXT,\n        payload TEXT NOT NULL\n    )",
+   "CREATE TABLE dispatch_artifacts (\n        id TEXT PRIMARY KEY,\n        job_id TEXT,\n        station_run_id TEXT,\n        kind TEXT,\n        content_hash TEXT,\n        created_at TEXT,\n        payload TEXT NOT NULL\n    )",
+   "CREATE TABLE dispatch_receipts (\n        id TEXT PRIMARY KEY,\n        job_id TEXT,\n        run_id TEXT,\n        route_id TEXT,\n        final_status TEXT,\n        created_at TEXT,\n        payload TEXT NOT NULL\n    )",
+   "CREATE TABLE dispatch_effects (\n        id TEXT PRIMARY KEY,\n        job_id TEXT,\n        station_run_id TEXT,\n        tool_name TEXT,\n        target_type TEXT,\n        target TEXT,\n        status TEXT,\n        created_at TEXT,\n        finalized_at TEXT,\n        payload TEXT NOT NULL\n    )",
+   "CREATE TABLE late_results (\n        id TEXT PRIMARY KEY,\n        job_id TEXT,\n        station_run_id TEXT,\n        received_at TEXT,\n        payload TEXT NOT NULL\n    )",
+   "CREATE INDEX idx_manifests_job ON dispatch_manifests(job_id)",
+   "CREATE INDEX idx_runs_job ON dispatch_runs(job_id)",
+   "CREATE INDEX idx_station_runs_run ON dispatch_station_runs(run_id)",
+   "CREATE INDEX idx_decisions_job ON dispatch_decisions(job_id)",
+   "CREATE INDEX idx_artifacts_job ON dispatch_artifacts(job_id)",
+   "CREATE INDEX idx_receipts_run ON dispatch_receipts(run_id)",
+   "CREATE INDEX idx_effects_station_run ON dispatch_effects(station_run_id)",
+   "CREATE INDEX idx_effects_status ON dispatch_effects(status)",
+   "CREATE INDEX idx_late_results_job ON late_results(job_id)",
+   "CREATE TABLE dispatch_run_leases (\n        run_id TEXT PRIMARY KEY,\n        owner TEXT NOT NULL,\n        acquired_at TEXT NOT NULL\n    )"
+  ]
+ }
+}
