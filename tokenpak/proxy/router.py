@@ -234,6 +234,17 @@ def should_intercept(url: str, hosts: Optional[Collection[str]] = None) -> bool:
     return bool(hostname) and hostname in {normalize_hostname(host) for host in intercept_hosts}
 
 
+def normal_path(path: str) -> str:
+    """*path* in one spelling: decoded, without ``.``, ``..`` and a slash at the end."""
+    kept: list[str] = []
+    for part in unquote(path).split("/"):
+        if part == "..":
+            kept = kept[: max(1, len(kept) - 1)]
+        elif part != ".":
+            kept.append(part)
+    return "/".join(kept).rstrip("/")
+
+
 def _resolve_request_path(raw_path: str) -> str:
     """Resolve '.'/'..' segments before any path-scope decision is made.
 
@@ -385,6 +396,23 @@ class ProviderRouter:
         if explicit_port is not None:
             return self._custom_authorities.get((hostname, explicit_port))
         return self.custom_hosts.get(hostname)
+
+    def is_google_gateway(self, url: str) -> bool:
+        """Whether *url* is a Gemini request at the address configured for Google.
+
+        The host of a gateway does not show its provider. One gateway can serve
+        more providers, so the path must be one of Google too.
+        """
+        from tokenpak.proxy.circuit_breaker import KNOWN_PROVIDERS, provider_from_url
+
+        gateway = self.provider_urls["google"]
+        base, path = (normal_path(urlsplit(address).path) for address in (gateway, url))
+        return (
+            _endpoint_identity(url) == _endpoint_identity(gateway) != ""
+            and provider_from_url(url) not in KNOWN_PROVIDERS
+            and path.startswith(base + "/")
+            and _is_gemini_path(path[len(base) :])
+        )
 
     def route(
         self,
@@ -549,9 +577,7 @@ class ProviderRouter:
             return "openai-codex" if _is_codex_oauth_authorization(headers) else "openai"
         if "/chat/completions" in route_path:
             return "openai"
-        if "/models/" in route_path and (
-            "generateContent" in route_path or _gemini_operation(route_path) in _GEMINI_OPERATIONS
-        ):
+        if _is_gemini_path(route_path):
             return "google"
 
         # Anthropic-specific header detection
@@ -618,6 +644,13 @@ class ProviderRouter:
 _GEMINI_OPERATIONS = frozenset(
     {"streamGenerateContent", "countTokens", "embedContent", "batchEmbedContents"}
 )
+
+
+def _is_gemini_path(route_path: str) -> bool:
+    return route_path.startswith(GOOGLE_PATHS) or (
+        "/models/" in route_path
+        and ("generateContent" in route_path or _gemini_operation(route_path) in _GEMINI_OPERATIONS)
+    )
 
 
 def _gemini_operation(route_path: str) -> str:

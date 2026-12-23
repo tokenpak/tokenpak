@@ -165,6 +165,7 @@ from .execution_ledger import (
 )
 from .headers import (
     CLAUDE_CODE_HEADER_ALLOWLIST,
+    _merge_repeated_header_items,
     filter_anthropic_headers,
     forward_headers,
 )
@@ -229,6 +230,7 @@ from .upstream_retry import (
     response_has_truncated_json,
 )
 from .url_credentials import (
+    CREDENTIAL_HEADERS,
     CREDENTIAL_QUERY_KEYS,
     classify_connection_class,
     credential_vendor_mismatch,
@@ -254,17 +256,7 @@ if TYPE_CHECKING:
     from tokenpak.proxy.admission import AgentConcurrencyGate
     from tokenpak.proxy.custom_providers import CustomProvider
 
-
-_UPSTREAM_CREDENTIAL_HEADERS = frozenset(
-    {
-        "api-key",
-        "anthropic-api-key",
-        "authorization",
-        "openai-api-key",
-        "x-api-key",
-        "x-goog-api-key",
-    }
-)
+    from .tokenpak_guard.contracts import PendingRequest
 
 
 def _body_requests_stream(body: bytes) -> bool:
@@ -285,7 +277,7 @@ def _has_upstream_credential(
 ) -> bool:
     """Return whether a client credential is already bound for upstream."""
     if any(
-        str(name).lower() in _UPSTREAM_CREDENTIAL_HEADERS
+        str(name).lower() in CREDENTIAL_HEADERS
         and bool(str(value).strip())
         and (not ignore_placeholders or not is_placeholder_credential(value))
         for name, value in headers.items()
@@ -309,7 +301,7 @@ def _set_upstream_credential_header(
 ) -> None:
     """Set one credential header without leaving case-variant duplicates."""
     for existing in tuple(headers):
-        if existing.lower() in _UPSTREAM_CREDENTIAL_HEADERS:
+        if existing.lower() in CREDENTIAL_HEADERS:
             headers.pop(existing, None)
     headers[name] = value
 
@@ -2768,8 +2760,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 type(_sg_wexc).__name__,
             )
 
-    def _apply_guard_replay_headers(self, stored_headers: dict[str, Any] | None) -> None:
-        """Re-apply non-credential headers from a held request onto ``self.headers``."""
+    def _headers_for_hold(self) -> dict[str, str]:
+        """The headers that a hold stores: the first value of each name, but all beta flags."""
+        beta = "anthropic-beta"
+        headers = {k: v for k, v in dict(self.headers).items() if k.lower() != beta}
+        merged = _merge_repeated_header_items(self.headers)
+        return {**headers, **{k: v for k, v in merged if k.lower() == beta}}
+
+    def _apply_guard_replay_headers(self, held: PendingRequest) -> None:
+        """Give ``self.headers`` the headers of the held request, with the live credentials."""
+        from tokenpak.proxy.held_route import keep_held_credentials
+
+        keep_held_credentials(self.headers, held)
+        stored_headers = held.raw_request_headers
         if not stored_headers:
             return
         try:
@@ -2782,6 +2785,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if str(_hk).lower() == "x-tokenpak-held-cache-markers-eligible":
                 continue
             try:
+                # Setting a header adds a line. The held value replaces the
+                # one of the approving request.
+                del self.headers[_hk]
                 self.headers[_hk] = _hv
             except Exception:
                 pass
@@ -2869,7 +2875,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(err_body)
             return
-        target_url, _google_key = take_google_key(target_url)
+        _google_gateway = ps.router.is_google_gateway(target_url)
+        target_url, _google_key = take_google_key(target_url, gateway=_google_gateway)
         if _google_key and not self.headers.get("x-goog-api-key"):
             del self.headers["x-goog-api-key"]
             self.headers["x-goog-api-key"] = _google_key
@@ -3207,9 +3214,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _sg_received = body  # The guard takes a directive out of ``body``.
             _sg_failure: Exception | None = None
             try:
+                from tokenpak.proxy import held_route
                 from tokenpak.proxy import tokenpak_guard as _sg_mod
                 from tokenpak.proxy.request_pipeline import _resolve_session_id
+                from tokenpak.proxy.tokenpak_guard import pending as _sg_pending
 
+                # Stored with a hold, so that its approval cannot send it elsewhere.
+                _sg_route = held_route.describe(self.path, target_url, self.headers)
+                _sg_pending.HELD_ROUTE.set(_sg_route)
                 # Resolve canonical inbound model cheaply from the request body.
                 _sg_model, _sg_inbound_malformed = _canonical_guard_model(body, target_url)
                 _sg_inbound_model = _sg_model
@@ -3230,7 +3242,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 else:
                     _sg_hdrs = {
                         _k: _v
-                        for _k, _v in dict(self.headers).items()
+                        for _k, _v in self._headers_for_hold().items()
                         if str(_k).lower() != "x-tokenpak-held-cache-markers-eligible"
                     }
                     _sg_hdrs["X-TokenPak-Held-Cache-Markers-Eligible"] = (
@@ -3260,6 +3272,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     else:
                         _sg_ctx = _sg_prep.context
                         if _sg_ctx is not None and _sg_ctx.scope_replay is not None:
+                            _sg_other_route = held_route.refuse_other_route(
+                                _sg_ctx.scope_replay, _sg_route, _sg_ctx.cfg.audit_db_path
+                            )
+                            if _sg_other_route is not None:
+                                self._write_guard_outcome(_sg_other_route, body, target_url)
+                                return
                             # Held request approved for replay: restore held post-transform
                             # bytes and non-credential headers; Phase 2 skips initial DLP
                             # and mutating transforms while running final outbound DLP once
@@ -3269,9 +3287,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             body = _sg_ctx.forward_body
                             _sg_anchor_body = body
                             _client_markers = _replay_client_markers(_sg_ctx.scope_replay, body)
-                            self._apply_guard_replay_headers(
-                                _sg_ctx.scope_replay.raw_request_headers
-                            )
+                            self._apply_guard_replay_headers(_sg_ctx.scope_replay)
                         elif _sg_ctx is not None and _sg_ctx.forward_body != body:
                             _directive_stripped = True
                             if _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP):
@@ -3881,6 +3897,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     if _sg_cross.context is not None:
                         _sg_ctx = _sg_cross.context
                         if _sg_ctx.scope_replay is not None:
+                            _sg_other_route = held_route.refuse_other_route(
+                                _sg_ctx.scope_replay, _sg_route, _sg_ctx.cfg.audit_db_path
+                            )
+                            if _sg_other_route is not None:
+                                self._write_guard_outcome(_sg_other_route, body, target_url)
+                                return
                             _is_guard_replay = True
                             body = _sg_ctx.forward_body
                             _sg_anchor_body = body
@@ -3895,9 +3917,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             protected_tokens = 0
                             sent_input_tokens = 0
                             input_tokens = max(1, len(body) // 4) if body else 0
-                            self._apply_guard_replay_headers(
-                                _sg_ctx.scope_replay.raw_request_headers
-                            )
+                            self._apply_guard_replay_headers(_sg_ctx.scope_replay)
                             try:
                                 is_streaming = _url_is_streaming or _body_requests_stream(body)
                             except Exception:
@@ -4112,18 +4132,23 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             _sg_refusal = _sg_bodies  # The guard state cannot be read.
                         elif _sg_bodies.expected is not None:
                             # Before the evaluator can use an approval.
-                            _sg_refusal = self._scan_evaluator_body(
-                                _sg_bodies.expected,
-                                may_redact=_route_plan.permits(Transform.DLP_REDACT),
-                                evaluated=False,
-                            )
+                            if _sg_bodies.held is not None:
+                                _sg_refusal = held_route.refuse_other_route(
+                                    _sg_bodies.held, _sg_route, _sg_bodies.audit_db_path
+                                )
+                            if _sg_refusal is None:
+                                _sg_refusal = self._scan_evaluator_body(
+                                    _sg_bodies.expected,
+                                    may_redact=_route_plan.permits(Transform.DLP_REDACT),
+                                    evaluated=False,
+                                )
                         if _sg_refusal is None:
                             _sg_outcome = _sg_bodies.run(
                                 _sg_custom_evaluate,
                                 body,
                                 _sg_guard_model,
                                 _sg_session,
-                                dict(self.headers),
+                                self._headers_for_hold(),
                                 **_sg_config,
                             )
                         else:
@@ -4210,7 +4235,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     _injection_skip_reason = "guard_replay"
                                     _removed_tokens = 0
                                     protected_tokens = 0
-                                    self._apply_guard_replay_headers(_sg_held.raw_request_headers)
+                                    self._apply_guard_replay_headers(_sg_held)
                                 else:
                                     _directive_stripped = True
                                     if (
@@ -4375,9 +4400,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # anthropic-* / x-claude-code-* prefixes on allowlist routes, logging any
         # dropped header names (never values).
         incoming_headers = dict(self.headers)
-        client_has_auth = any(
-            name.lower() in _UPSTREAM_CREDENTIAL_HEADERS for name in incoming_headers
-        )
+        client_has_auth = any(name.lower() in CREDENTIAL_HEADERS for name in incoming_headers)
         if provider_from_url(target_url) == "anthropic":
             _route = _classify_route(self.path, self.headers)
             _allowlist = (
@@ -4487,8 +4510,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         auth_err = None
         if should_log and is_model_request and not (_custom_injected or _router_injected):
-            _google_key_fits = provider_from_url(target_url) == "google" or (
-                _custom_provider is not None and _custom_provider.format == "google-generative-ai"
+            _google_key_fits = (
+                _google_gateway
+                or provider_from_url(target_url) == "google"
+                or (
+                    _custom_provider is not None
+                    and _custom_provider.format == "google-generative-ai"
+                )
             )
             auth_err = validate_auth(
                 {
