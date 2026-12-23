@@ -45,8 +45,10 @@ _PAGE_TOKENS = {"LOW": 280, "HIGH": 1_120}
 
 def streams(url: str) -> tuple[bool, bool]:
     """Whether the answer of a URL is a stream, and whether it is one of SSE events."""
+    from tokenpak.proxy.router import normal_path
+
     parts = urlsplit(url)
-    stream = parts.path.endswith(":streamGenerateContent")
+    stream = normal_path(parts.path).endswith(":streamGenerateContent")
     return stream, stream and parse_qs(parts.query).get("alt") == ["sse"]
 
 

@@ -96,7 +96,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, cast
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, unquote, urlparse, urlsplit
 
 import httpx
 
@@ -206,7 +206,7 @@ from .router import (
     ProviderRouter,
     estimate_cost,
     normalize_hostname,
-    path_model,
+    request_model,
     should_intercept,
 )
 from .safe_log import log_safely
@@ -2896,8 +2896,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         should_log = should_intercept(
             target_url, ps._intercept_hosts if ps._intercept_hosts is not None else INTERCEPT_HOSTS
         )
+        # Only the path is decoded: an encoded address in the query is a value.
+        _endpoint_text = f"{unquote(urlsplit(target_url).path)}?{parsed.query}"
         is_model_request = any(
-            endpoint in target_url
+            endpoint in _endpoint_text
             for endpoint in (
                 "/messages",
                 "/chat/completions",
@@ -3148,7 +3150,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             try:
                 if strict:
                     if not raw_body or json.detect_encoding(raw_body) != "utf-8":
-                        return (path_model(url) or fallback), True
+                        return (request_model(url, "") or fallback), True
                     _strict_text = raw_body.decode("utf-8")
                     if b"NaN" in raw_body or b"Infinity" in raw_body:
                         json.loads(_strict_text, parse_constant=_reject_non_finite_json)
@@ -3156,20 +3158,20 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 else:
                     _p = shared_json.read(raw_body, "replace")
                 if not isinstance(_p, dict):
-                    return (path_model(url) or fallback), strict
+                    return (request_model(url, "") or fallback), strict
                 _raw_m = _p.get("model")
                 if _raw_m is None or _raw_m == "":
-                    return (path_model(url) or fallback), False
+                    return (request_model(url, "") or fallback), False
                 if isinstance(_raw_m, str):
                     try:
                         _raw_m.encode("utf-8")
                     except UnicodeEncodeError:
-                        return (path_model(url) or fallback), True
+                        return (request_model(url, "") or fallback), True
                     _stripped = _raw_m.strip()
-                    return (_stripped or path_model(url) or fallback), False
-                return (path_model(url) or fallback), True
+                    return (request_model(url, _stripped) or fallback), False
+                return (request_model(url, "") or fallback), True
             except Exception:
-                return (path_model(url) or fallback), strict
+                return (request_model(url, "") or fallback), strict
             finally:
                 _p = None
 
@@ -3409,6 +3411,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             _rr_transparent or _is_from_web_page(self.headers)
                         ) and _rr_cfg.write_handoff_pak:
                             _rr_cfg = _rr_replace(_rr_cfg, write_handoff_pak=False)
+                        _rr_body_model = _rr_payload.get("model")
+                        _rr_model = request_model(
+                            target_url, _rr_body_model if isinstance(_rr_body_model, str) else ""
+                        )
+                        if _rr_model and _rr_model != _rr_body_model:
+                            _rr_payload = {**_rr_payload, "model": _rr_model}
                         _rr_decision = _rr_evaluate(
                             _rr_payload,
                             db_path=_RR_DB,
@@ -3835,8 +3843,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _sg_guard_model = _sg_inbound_model
             _sg_model_malformed = False
             if _is_guard_replay and _sg_ctx is not None and _sg_ctx.scope_replay is not None:
-                _sg_guard_model = (_sg_ctx.scope_replay.model or "").strip() or path_model(
-                    target_url
+                _sg_guard_model = (_sg_ctx.scope_replay.model or "").strip() or request_model(
+                    target_url, ""
                 )
             elif _body_mutated_by_transform or _directive_stripped:
                 _sg_guard_model, _sg_model_malformed = _canonical_guard_model(
@@ -3847,11 +3855,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _logged_model = (
                 _sg_guard_model
                 or (model.strip() if isinstance(model, str) else "")
-                or path_model(target_url)
+                or request_model(target_url, "")
                 or "unknown"
             )
             if _body_mutated_by_transform or _directive_stripped:
-                _logged_model = _sg_guard_model or path_model(target_url) or "unknown"
+                _logged_model = _sg_guard_model or request_model(target_url, "") or "unknown"
 
             # Fail closed on malformed inbound model values or malformed transformed
             # JSON whenever TokenPakGuard is active (including patched evaluate()).
@@ -3969,7 +3977,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             _sg_guard_model, _sg_strip_bad = _canonical_guard_model(
                                 body, target_url, strict=True
                             )
-                            _logged_model = _sg_guard_model or path_model(target_url) or "unknown"
+                            _logged_model = (
+                                _sg_guard_model or request_model(target_url, "") or "unknown"
+                            )
                             if _sg_strip_bad:
                                 from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
 
@@ -4037,7 +4047,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _sg_guard_model, _sg_post_dlp_bad = _canonical_guard_model(
                         body, target_url, strict=True
                     )
-                    _logged_model = _sg_guard_model or path_model(target_url) or "unknown"
+                    _logged_model = _sg_guard_model or request_model(target_url, "") or "unknown"
                     if _sg_post_dlp_bad and (
                         _sg_ctx is not None or _sg_custom_evaluate is not None
                     ):
@@ -4222,7 +4232,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 body = _sg_next
                                 _sg_guard_model = _sg_next_model
                                 _logged_model = (
-                                    _sg_guard_model or path_model(target_url) or "unknown"
+                                    _sg_guard_model or request_model(target_url, "") or "unknown"
                                 )
                                 if _sg_held is not None:
                                     _is_guard_replay = True

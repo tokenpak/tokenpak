@@ -658,11 +658,11 @@ def test_the_form_of_a_stream():
     assert streams(PLAIN + "?alt=sse") == (False, False)
 
 
-def test_the_model_of_the_body_counts_first():
+def test_the_model_of_the_url_counts_first():
     route = ProviderRouter().route(PLAIN, {}, b'{"model": "another"}')
-    assert route.model == "another"
+    assert route.model == MODEL
 
 
-def test_the_answer_of_the_guard_has_the_model_of_the_body_first(proxy):
+def test_the_answer_of_the_guard_has_the_model_of_the_url_first(proxy):
     answer = json.loads(proxy.send(user("[TIP: estimate]"), model="another")[1])
-    assert answer["modelVersion"] == "another"
+    assert answer["modelVersion"] == MODEL
