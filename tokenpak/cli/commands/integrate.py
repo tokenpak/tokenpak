@@ -856,7 +856,9 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
 
         new_text = newline.join(lines) + newline
         bak = _create_timestamped_backup(conf)
-        _atomic_write_text(conf, new_text)
+        from tokenpak._offline_repair import _write_route
+
+        _write_route("aider", conf, bak, proxy_url, new_text)
 
         rollback = (
             f"cp {bak} {conf}"
@@ -973,7 +975,9 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
             )
 
         bak = _create_timestamped_backup(config_json)
-        _atomic_write_text(config_json, json.dumps(config, indent=2) + "\n")
+        from tokenpak._offline_repair import _write_route
+
+        _write_route("continue", config_json, bak, proxy_url, json.dumps(config, indent=2) + "\n")
 
         rollback = (
             f"cp {bak} {config_json}"
@@ -1395,6 +1399,21 @@ def _revert_integration(integration: Integration) -> ApplyResult:
             summary=f"--revert not supported for {integration.label} (no backup convention).",
             error="no_backup_locator",
         )
+    if integration.key in ("continue", "aider"):
+        from tokenpak._offline_repair import _revert_owned
+
+        try:
+            restored = _revert_owned(integration.key)
+        except (OSError, ValueError, RecursionError):
+            restored = False
+        if restored is not None:
+            if restored:
+                return ApplyResult(ok=True, summary=f"Reverted owned {integration.label} settings.")
+            return ApplyResult(
+                ok=False,
+                summary="Partial revert. Inspect the client with tokenpak-repair before continuing.",
+                error="manual_review",
+            )
     bak = integration.backup_locator()
     if bak is None:
         if integration.key == "claude-code":
