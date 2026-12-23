@@ -51,9 +51,9 @@ Uniquely identifies the pack and its schema version.
 
 | Field | Type | Required | Description |
 |----------|--------|----------|--------------------------------------|
-| version | string | ✅ | Protocol version. Always `"1.0"`. |
+| version | string | ✅ | Protocol version. A v1.0 writer always emits `"1.0"`. |
 | id | string | ✅ | Unique pack ID. Prefix `pak_` + hex. |
-| created | string | ✅ | ISO 8601 UTC creation timestamp. |
+| created | string | ✅ | ISO 8601 creation timestamp with a UTC offset (`Z`). |
 | schema | string | ❌ | JSON Schema URL for validation. |
 
 ---
@@ -80,7 +80,7 @@ Describes what the pack is for and who it's between.
 | source | string | ✅ | Creator identifier. Format: `agent:id`, `user:id`.|
 | target | string | ❌ | Intended recipient. Same format as `source`. |
 | tags | array[string] | ❌ | Searchable labels. |
-| expires | string | ❌ | ISO 8601 TTL. Recipients should reject stale packs.|
+| expires | string | ❌ | ISO 8601 TTL with a UTC offset (`Z`). Recipients should reject stale packs.|
 
 ---
 
@@ -320,6 +320,8 @@ Full lineage tracking: where did this pack come from, what was done to it, how t
 | unverified | Content not signed; treat with caution. |
 | generated | Content was AI-generated; may contain errors. |
 
+`trust_level` and `signatures` are statements by the sender. `tokenpak validate` checks their form only and does not verify a signature.
+
 ### Transform Types
 
 | Type | Description |
@@ -389,7 +391,11 @@ Pre-computed embedding vectors for semantic search and similarity-based compacti
 
 ## Wire Format
 
-Compact text format for bandwidth-efficient transport. All JSON TokenPaks can be serialized to/from wire format.
+A block document travels as JSON: UTF-8 without a byte order mark, with one object at the root. JSON is the form that the schema, `tokenpak validate` and the packages in this repository use.
+
+### Text Form (informational)
+
+A compact text form is described here for reference. TokenPak ships no reader or writer for it in v1.0, and `tokenpak validate` does not accept it.
 
 ```
 TOKENPAK/1.0
@@ -416,7 +422,7 @@ Compressed search results...
 ---END---
 ```
 
-### Wire Format Rules
+### Text Form Rules
 
 1. First line: always `TOKENPAK/1.0`
 2. Header fields: `KEY: VALUE` lines before first block
@@ -433,15 +439,47 @@ Compressed search results...
 
 - Implementations MUST reject packs with unknown major versions.
 - Implementations SHOULD warn on packs with unknown minor versions.
-- Unknown fields in optional sections MUST be ignored (forward compatibility).
+- Unknown fields in optional sections MUST be ignored by a receiver (forward compatibility).
 - Required fields (`header`, `metadata`, `blocks`) MUST be present.
+
+### Roles
+
+The schema is the contract for a writer. A receiver accepts more, so that it can read a later 1.x pack.
+
+| Input | Writer (`strict`) | Receiver (`receiver`) | Annotated packs (`compat`) |
+|---|---|---|---|
+| `header.version` other than `1.0`, major version 1 | Error | Warning | Warning |
+| Another major version, or a malformed version | Error | Error | Error |
+| Undeclared key at the root | Error | Ignored with a warning | Error |
+| Root `_comment` | Error | Ignored with a warning | Ignored with a warning if it is a string, otherwise an error |
+| Undeclared key inside a section or a block | Error | Ignored with a warning | Ignored with a warning |
+| Unknown block type | Error | Block skipped with a warning | Block skipped with a warning |
+| Unknown transform type, or a repeated tag | Error | Warning | Warning |
+| Repeated key in one object | Error | Warning; the last value is used | Warning; the last value is used |
+| Value that is not an absolute URI in `header.schema` or a block's `provenance.url` | Error | Warning | Warning |
+| `NaN` or an infinite number under an undeclared key or in data that accepts any key | Error | Warning | Warning |
+| Missing required field, or another wrong value in a declared field | Error | Error | Error |
+| `metadata.expires` in the past | Warning | Warning | Warning |
+
+`policies.compaction.per_type_limits.<type>`, the `parameters` of a tool and the `parameters_schema` of a skill accept any key in every role.
+
+A receiver MUST reject the pack, and not continue with less content, when:
+
+1. Every block has an unknown type, so no usable block is left. A receiver that builds a model prompt does not count `system` and `internal` blocks as usable.
+2. A block with an unknown type has the priority `critical`.
+3. It verifies a signature over the pack and the check fails. It verifies the bytes as received, before it ignores or removes anything.
+4. It passes the pack on and cannot keep every section, unknown field and skipped block unchanged.
+
+`tokenpak validate` applies rule 1 for unknown types, and rule 2. It does not build prompts, verify signatures or pass packs on, so the rest of rule 1 and rules 3 and 4 are for the receiving program.
+
+An ignored field or skipped block has no effect. It never grants a permission, raises a budget or runs code.
 
 ### Version Negotiation
 
 When exchanging packs between systems:
 1. Sender MUST include `header.version`.
 2. Receiver checks major version. If unsupported → reject with error.
-3. Receiver ignores unknown fields in optional sections.
+3. Receiver ignores unknown fields and skips unknown block types, within the limits in [Roles](#roles).
 
 ### Future Versions
 
@@ -449,7 +487,7 @@ When exchanging packs between systems:
 |---------------------|-------------|----------------------------------|
 | New optional field | Minor (1.x) | Backward compatible |
 | New required field | Major (x.0) | Breaking change, needs migration |
-| New block type | Minor (1.x) | Receivers ignore unknown types |
+| New block type | Minor (1.x) | Receivers skip unknown types |
 | Removed field | Major (x.0) | Breaking change |
 
 ### Migration Guide (v1.x → v2.0, future)
@@ -462,6 +500,8 @@ Future migration guides will be published at `https://tokenpak.dev/migration/v2.
 
 See `examples/full.tokenpak.json` for a complete pack using all sections.
 See `examples/minimal.tokenpak.json` for the minimum valid pack.
+
+The example packs pass the `strict` profile. They have no `expires`, so they stay valid.
 
 ---
 
@@ -476,7 +516,26 @@ tokenpak validate my_pack.json --verbose
 
 # Validate and output JSON result
 tokenpak validate my_pack.json --json
+
+# Check a pack that you write, or a 1.x pack that you read
+tokenpak validate my_pack.json --profile strict
+tokenpak validate my_pack.json --profile receiver
 ```
+
+The command checks JSON block documents: `header`, `metadata`, `blocks` and the optional sections above. Pak files (`tokenpak pak`), signed handoffs, capability lists (`tokenpak protocol validate`) and configuration files (`tokenpak config-check`) are other formats.
+
+Without `--profile`, the command runs the basic checks of earlier releases. They ignore undeclared keys without a message, report an unknown block type as an error, and do not check every declared field. A profile adds the full v1.0 schema and the rules of one [role](#roles). In a profile:
+
+- Every timestamp must be an RFC 3339 timestamp with a UTC offset. A leap second (`23:59:60`) is not accepted.
+- `true` and `false` are not numbers, and `2.0` is an integer.
+- A number in a declared field must be finite.
+- The program reads the schema file of the installed package, so TokenPak must be installed as files. A profile does not work when Python imports TokenPak from a zip file or directly from a wheel.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Valid. There can be warnings. |
+| 1 | Not valid, the file cannot be read as JSON, or the schema in the package cannot be read. |
+| 2 | Wrong command usage. |
 
 ---
 

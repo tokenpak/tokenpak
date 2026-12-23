@@ -137,13 +137,13 @@ and which content must survive untouched. The schema is closed
 ### Capability set — `tip-capabilities.v1.json`
 
 The set of capability labels a format or platform adapter declares: a unique
-array of strings matching `tip.<group>.<feature>` or `ext.<vendor>.<feature>`.
+array of strings matching `tip.<group>.<feature>`, `tpk.<group>.<feature>` or `ext.<vendor>.<feature>`.
 
 **Conformance.**
 
 - A producer must declare only capabilities it actually implements, using the
-  exact label grammar; the `tip.` namespace is reserved for labels defined by
-  the protocol, and vendor extensions must use `ext.<vendor>.<feature>`.
+  exact label grammar; the `tip.` and `tpk.` namespaces are reserved for labels
+  defined by the protocol, and vendor extensions must use `ext.<vendor>.<feature>`.
 - Labels are compared as exact strings; there is no implied hierarchy or
   wildcard matching.
 - A consumer must ignore labels it does not recognize rather than fail, and

@@ -6,7 +6,8 @@ module-level ``importorskip``, and the run still looked green. This gate runs
 ``tests/protocol`` the way CI selects tests and requires a passed call phase for
 each case below. A skip, a deselection, a rename, an ignored file, a body that
 never runs or a failure hidden by xfail leaves a case without one. The gate
-lives outside ``tests/protocol`` so that nothing there can switch it off.
+lives outside ``tests/protocol`` so that ignoring that folder, or a
+``collect_ignore`` in it, does not remove the gate too.
 """
 
 from __future__ import annotations
@@ -121,7 +122,8 @@ def _without_basetemp(addopts: str) -> str:
     return shlex.join(kept)
 
 
-# Limit: a hostile collection hook can still drop this gate; ci.yml's broad run covers those paths.
+# Limit: a collection hook in tests/protocol/conftest.py can drop this gate from a broad
+# run such as ci.yml's; a run of tests/ci alone still catches it.
 def assert_required_cases_pass(root: Path, work: Path, addopts: str | None = None) -> None:
     """Run ``root``'s protocol tests and require a pass for every case above."""
     env = os.environ.copy()
@@ -255,5 +257,6 @@ def test_gate_leaves_an_inherited_basetemp_alone(tmp_path: Path, option: str) ->
     outer = tmp_path / "outer"
     root = _copy_protocol_tests(outer / "repo")
     (outer / "kept").touch()
-    assert_required_cases_pass(root, outer / "run", addopts=option.format(outer.as_posix()))
+    addopts = option.format(shlex.quote(outer.as_posix()))
+    assert_required_cases_pass(root, outer / "run", addopts=addopts)
     assert (outer / "kept").is_file()

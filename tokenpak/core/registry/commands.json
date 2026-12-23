@@ -244,10 +244,10 @@
       "command": "validate",
       "tier": "oss",
       "category": "Control",
-      "description": "Validate a TokenPak JSON config file",
+      "description": "Check a TokenPak block document (JSON)",
       "aliases": [],
-      "usage": "/tokenpak validate <file>",
-      "detail": "Parses and validates a TokenPak JSON file against the current schema.",
+      "usage": "/tokenpak validate <file> [--profile strict|receiver|compat]",
+      "detail": "Checks a block document (header, metadata, blocks) of protocol v1.0. --profile adds the full schema and the rules for a writer, a receiver or an annotated pack.",
       "related": [
         "config",
         "doctor"

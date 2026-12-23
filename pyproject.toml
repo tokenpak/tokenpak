@@ -260,6 +260,7 @@ tokenpak = [
     "config/schema.json",
     "state_schema.json",
     "core/registry/*.json",
+    "core/schemas/*.json",
     "models/data/*.json",
     "telemetry/data/*.json",
     "protocol/schemas/*.json",

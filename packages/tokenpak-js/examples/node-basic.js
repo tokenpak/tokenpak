@@ -61,6 +61,6 @@ console.log(wire.slice(0, 200) + '...');
 const result = validate(compiled.toJSON());
 console.log('\nValidation:', result.valid ? '✅ valid' : '❌ invalid', result.errors);
 
-// 7. Round-trip
+// 7. Read the pack that was built
 const pack2 = TokenPak.fromWire(wire);
-console.log('\nRound-trip blocks:', pack2.blockCount);
+console.log('\nBlocks read:', pack2.blockCount);

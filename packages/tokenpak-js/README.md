@@ -2,21 +2,29 @@
 
 **The Context Standard for AI — JavaScript/TypeScript SDK**
 
-> A source-only TypeScript library for building, validating and serializing TokenPak context packs; it is not published to npm.
+> A source-only TypeScript library for building TokenPak context packs and writing them as JSON; it is not published to npm.
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-blue)](https://www.typescriptlang.org/)
 [![Zero dependencies](https://img.shields.io/badge/dependencies-zero-green)](package.json)
 
-Build, bundle, validate, and transmit structured AI context as [TokenPak](https://tokenpak.dev) — the open protocol for context handoffs between AI systems.
+Build structured AI context as a [TokenPak](https://tokenpak.dev) v1.0 pack with the `header`, `metadata`, `blocks` and `policies` sections. See [Protocol coverage](#protocol-coverage) for the parts of the protocol that this library does not handle.
 
 ## Features
 
 - ✅ **Full TypeScript** — complete type definitions, zero-runtime overhead
 - ✅ **Zero dependencies** — no external packages required at runtime
 - ✅ **Browser + Node.js** — works in Cloudflare Workers, Vercel Edge, Electron, React
-- ✅ **Protocol-compliant** — implements [TokenPak v1.0 schema](https://tokenpak.dev/schema/v1.0.json)
 - ✅ **Budget enforcement** — automatic block dropping by priority when over budget
-- ✅ **Round-trip safe** — serialize/deserialize without data loss
+
+## Protocol coverage
+
+This library is a pack builder. It is not a complete reader of [TokenPak v1.0](../../docs/PROTOCOL.md) packs, and it does not relay a pack without loss.
+
+- **Sections.** It builds `header`, `metadata`, `blocks` and `policies`. `TokenPak.fromJSON()` and `TokenPak.fromWire()` drop `capabilities`, `constraints`, `state`, `provenance`, `embeddings` and every undeclared key.
+- **Reading and writing a pack again.** `compile()` sets `header.version` to `1.0`, whatever the version was, and `header.created` to the current time. It also applies the token budget in the policy, which can remove blocks. To keep a pack unchanged, use `CompiledPack.fromWire()`, which stores the parsed JSON as it is.
+- **`validate()`** checks the main fields of the header, metadata and blocks, and the compaction mode. It does not check the whole schema: for example, it accepts undeclared keys, an invalid timestamp and wrong values in the sections that it does not build. It gives no warnings, so an unknown minor version passes silently. An unknown block type is an error, and a `null` block raises an exception. For a full check, use `tokenpak validate <file> --profile strict` from the Python package.
+- **`toPrompt()`** writes every block, also `system` and `internal` blocks, which the protocol keeps out of model prompts. Remove those blocks before you call it.
+- **`toWire()`** writes JSON, not the `TOKENPAK/1.0` text form.
 
 ## Install
 
@@ -57,7 +65,7 @@ pack.add(new Block({
   type: 'conversation',
   id: 'recent_history',
   content: conversationHistory,
-  priority: 'medium',     // Dropped first if over budget
+  priority: 'medium',     // Dropped before 'high' if over budget
 }));
 
 // 3. Compile (applies budget enforcement)
@@ -71,7 +79,7 @@ const json    = compiled.toJSON();     // Raw object
 // 5. Validate
 const { valid, errors } = validate(json);
 
-// 6. Round-trip
+// 6. Read the pack that you built (see Protocol coverage for other packs)
 const pack2 = TokenPak.fromWire(wire);
 ```
 
@@ -123,8 +131,8 @@ pack.blockCount                   // Number of blocks
 pack.totalTokens                  // Sum of all block tokens
 pack.remainingBudget              // budget - totalTokens
 
-TokenPak.fromJSON(obj)            // Deserialize from object
-TokenPak.fromWire(str)            // Deserialize from JSON string
+TokenPak.fromJSON(obj)            // Read header.id, metadata, blocks and policies
+TokenPak.fromWire(str)            // The same, from a JSON string
 TokenPak.merge([p1, p2], opts?)   // Merge multiple packs
 ```
 
@@ -133,7 +141,7 @@ TokenPak.merge([p1, p2], opts?)   // Merge multiple packs
 Output of `pack.compile()`.
 
 ```typescript
-compiled.toPrompt(opts?)           // Plain text for LLM
+compiled.toPrompt(opts?)           // Plain text of every block
 compiled.toWire()                  // Compact JSON string
 compiled.toWirePretty()            // Pretty-printed JSON string
 compiled.toJSON()                  // Raw wire object
@@ -141,8 +149,8 @@ compiled.id                        // Pack ID
 compiled.blockCount                // Number of blocks
 compiled.totalTokens               // Total tokens
 
-CompiledPack.fromWire(str)         // Deserialize
-CompiledPack.fromObject(obj)       // Deserialize from object
+CompiledPack.fromWire(str)         // Keep the parsed JSON as it is
+CompiledPack.fromObject(obj)       // Keep the object as it is
 ```
 
 ### `Policy`
@@ -161,7 +169,7 @@ const policy = new Policy({
 
 ### `validate(wire)`
 
-Validate against the TokenPak v1.0 schema.
+Check the main v1.0 fields. This is not the full schema; see [Protocol coverage](#protocol-coverage).
 
 ```typescript
 const { valid, errors } = validate(compiled.toJSON());
@@ -182,17 +190,19 @@ const trimmed = truncateBlock(block, 500); // truncate to ~500 tokens
 
 ## Budget Enforcement
 
-When a pack is compiled over budget, blocks are dropped by priority:
+`compile()` drops blocks while the pack is over budget: first `internal`, then `low`, `medium` and `high`. In one priority, the block that was added last goes first. It never drops `critical` blocks and does not use the compaction mode.
+
+`applyBudget()` uses the mode to decide which priorities it can drop when the blocks are over budget:
 
 | Priority   | Lossless | Balanced | Aggressive |
 |------------|----------|----------|------------|
 | `critical` | ✅ kept  | ✅ kept  | ✅ kept    |
 | `high`     | ✅ kept  | ✅ kept  | ✅ kept    |
-| `medium`   | ✅ kept  | ✅ kept  | ❌ dropped |
-| `low`      | ✅ kept  | ❌ dropped | ❌ dropped |
-| `internal` | ❌ dropped | ❌ dropped | ❌ dropped |
+| `medium`   | ✅ kept  | ✅ kept  | ❌ can be dropped |
+| `low`      | ✅ kept  | ❌ can be dropped | ❌ can be dropped |
+| `internal` | ❌ can be dropped | ❌ can be dropped | ❌ can be dropped |
 
-Within a priority tier, **larger blocks are dropped first**.
+It stops when the blocks fit, and within a priority **larger blocks are dropped first**. `semantic` works like `aggressive`. The result can still be over budget when only kept blocks are left.
 
 ## Framework Integration
 
