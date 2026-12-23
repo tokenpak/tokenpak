@@ -154,6 +154,7 @@ class RequestAccounting:
         config = self.config if self.store is not None else load_config()
         if not config.enabled:
             return None
+        prior_count = None
         if precomputed_estimate is not None:
             est = precomputed_estimate
         else:
@@ -161,6 +162,7 @@ class RequestAccounting:
                 # The same projection as the question to the user, so an approved
                 # request is not refused here for an estimate that is out of date.
                 projection = project_or_none(body, model, self.session_id)
+                prior_count = projection.counted_tokens if projection else None
                 est = (
                     estimate(body, model, projection=projection)
                     if projection
@@ -182,7 +184,7 @@ class RequestAccounting:
         if decision.decision == "hard_block":
             return GuardOutcome(
                 kind="hard_block",
-                response_body=hard_block(decision),
+                response_body=hard_block(decision, prior_count=prior_count),
                 http_status=402,
                 decision=decision,
             )

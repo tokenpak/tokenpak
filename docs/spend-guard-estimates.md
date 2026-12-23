@@ -117,6 +117,18 @@ no session ID cannot answer a hold, so it needs `[TPK: allow=once]` in the
 request itself. Google's own clients send none. Give them the header
 `X-TokenPak-Session` with an ID for each conversation.
 
+When a hold or `[TIP: estimate=on]` shows an allowance, `input_breakdown` gives
+the estimated input before the allowance and the allowance in tokens. Add those
+two numbers to get the projected input. For example, one estimated token plus a
+200,000-token allowance projects 200,001 input tokens. A file ID or URL alone
+does not establish a document's size or grant permission to retrieve it.
+TokenPak leaves the reference alone. To check a smaller request under the same
+limit, omit the file or include a shorter text extract.
+
+A matching earlier provider count appears separately as
+`prior_provider_input_tokens`. It can already contribute to the estimate. Do
+not add it again or treat it as a measurement of a new file.
+
 After the first completed answer, the provider's count replaces the allowance
 for the rest of the conversation. The allowance comes back when the history is
 rewritten with the file still in it, and after a proxy restart. Only the counts
