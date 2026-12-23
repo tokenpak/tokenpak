@@ -169,6 +169,91 @@ def test_interactive_tier_choice_applies_and_reverts(tmp_home, monkeypatch):
     assert json.loads(p.read_bytes()) == original
 
 
+@pytest.mark.parametrize("remove", ["route", "env", "replace"])
+def test_revert_never_restores_over_later_edits(tmp_home, remove):
+    path = _seed_claude(tmp_home)
+    assert run_integrate(_args(tier="standard")) == 0
+    current = json.loads(path.read_bytes())
+    if remove == "route":
+        del current["env"]["TOKENPAK_INSTALLED_BASE_URL"]
+    elif remove == "env":
+        del current["env"]
+    else:
+        current["env"] = {"USER": "new"}
+    current["theme"] = "light"
+    current["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(current))
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    after = json.loads(path.read_bytes())
+    assert after["theme"] == "light"
+    assert after["permissions"] == current["permissions"]
+    assert after.get("env", {}).get("USER") == current.get("env", {}).get("USER")
+
+
+def test_mode_uses_its_own_marker_after_route_marker_removal(tmp_home):
+    path = _seed_claude(tmp_home)
+    previous = json.loads(path.read_bytes())["permissions"]
+    assert run_integrate(_args(tier="strict")) == 0
+    current = json.loads(path.read_bytes())
+    del current["env"]["TOKENPAK_INSTALLED_BASE_URL"]
+    current["env"]["USER"] = "new"
+    path.write_text(json.dumps(current))
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    after = json.loads(path.read_bytes())
+    assert after["permissions"] == previous
+    assert after["env"]["USER"] == "new"
+
+
+@pytest.mark.parametrize("undo", ["revert", "uninstall"])
+def test_legacy_permission_ownership_is_not_inferred(tmp_home, undo, capsys):
+    from tokenpak.cli.commands import install, uninstall
+
+    # Older integrated tiers and a later manual edit have the same on-disk shape.
+    path = _seed_claude(tmp_home)
+    original = json.loads(path.read_bytes())
+    original["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(original))
+    install._backup_settings()
+    live = json.loads(path.read_bytes())
+    live["env"].update(
+        ANTHROPIC_BASE_URL=PROXY, TOKENPAK_INSTALLED_BASE_URL=PROXY, TOKENPAK_PROFILE="balanced"
+    )
+    live["permissions"]["defaultMode"] = "acceptEdits"
+    path.write_text(json.dumps(live))
+    if undo == "revert":
+        assert run_integrate(_args(apply=False, revert=True)) == 0
+        note = capsys.readouterr().out
+    else:
+        outcome, note = uninstall._unroute_settings()
+        assert outcome == "done"
+    assert "ownership" in note
+    assert "defaultMode" in note
+    assert json.loads(path.read_bytes())["permissions"]["defaultMode"] == "acceptEdits"
+
+
+@pytest.mark.parametrize("backup", ["missing", "legacy"])
+def test_bad_backup_cannot_trigger_a_tier_write(tmp_home, backup, monkeypatch):
+    from tokenpak.cli.commands import install
+
+    path = _seed_claude(tmp_home)
+    original = path.read_bytes()
+    bad = path.with_suffix(".json.bak") if backup == "legacy" else None
+    monkeypatch.setattr(install, "_backup_settings", lambda *args, **kwargs: bad)
+    assert run_integrate(_args(tier="standard")) == 1
+    assert path.read_bytes() == original
+
+
+def test_malformed_revert_backup_cannot_replace_live_settings(tmp_home):
+    from tokenpak.cli.commands import install
+
+    path = _seed_claude(tmp_home)
+    assert run_integrate(_args(tier="standard")) == 0
+    before = path.read_bytes()
+    install._latest_settings_backup().write_bytes(b"{")
+    assert run_integrate(_args(apply=False, revert=True)) == 1
+    assert path.read_bytes() == before
+
+
 def test_legacy_namespace_without_tier_attr_writes_no_tier(tmp_home):
     """Callers predating the tier flag keep the exact pre-tier behavior."""
     p = _seed_claude(tmp_home)
