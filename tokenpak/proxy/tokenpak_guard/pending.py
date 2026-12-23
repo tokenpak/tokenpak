@@ -160,23 +160,18 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             pass
         # With a full disk, or a reader that holds the old pages, the next start tries again.
     conn.commit()
-    # A prior release writes the same database after a downgrade. Check on
-    # each open, including when the header migration has already run.
+    # Only the pending -> expired transition belongs to startup. Older
+    # releases retained terminal bodies, even after a downgrade. Disposing
+    # those records requires a separate selection and confirmation.
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     _expire(conn)
-    old = conn.execute(
-        "SELECT pending_id FROM pending_requests WHERE status IN "
-        "('consumed','discarded','retired','expired') AND length(raw_request_blob)>0"
-    ).fetchall()
-    for (pending_id,) in old:
-        _forget(conn, pending_id)
     conn.commit()
     _sqlite._truncate_wal(conn)
 
 
 def _forget(conn: sqlite3.Connection, pending_id: str) -> None:
-    """Remove replay data in the transaction that ended this hold.
+    """Remove replay data at disposition or confirmed historical cleanup.
 
     Retain the two scope headers for principal fencing and grant revocation.
     Only expired questions need a digest to identify a later merged reply.
@@ -210,6 +205,34 @@ def _forget(conn: sqlite3.Connection, pending_id: str) -> None:
         "expired_question=? WHERE pending_id=?",
         (status, _json_output.dumps(scope), question, pending_id),
     )
+
+
+def _close_hold(
+    conn: sqlite3.Connection, pending_id: str, status: str, *, expired_by: float | None = None
+) -> bool:
+    """Settle a reply or cancellation under the caller's immediate transaction.
+
+    Only a previous writer can leave replay bytes on an already expired
+    hold. That old body still requires explicit historical cleanup.
+    """
+    row = conn.execute(
+        "SELECT status, length(raw_request_blob) FROM pending_requests "
+        "WHERE pending_id=? AND status IN ('pending','expired') "
+        "AND (? IS NULL OR expires_at<=?)",
+        (pending_id, expired_by, expired_by),
+    ).fetchone()
+    if row is None:
+        return False
+    if (
+        conn.execute(
+            "UPDATE pending_requests SET status=? WHERE pending_id=?", (status, pending_id)
+        ).rowcount
+        != 1
+    ):
+        return False
+    if row[0] == "pending" or row[1] == 0:
+        _forget(conn, pending_id)
+    return True
 
 
 def _expire(conn: sqlite3.Connection) -> int:
@@ -490,11 +513,7 @@ class PendingStore:
                 params,
             ).fetchall()
             for (pending_id,) in rows:
-                conn.execute(
-                    "UPDATE pending_requests SET status='discarded' WHERE pending_id=?",
-                    (pending_id,),
-                )
-                _forget(conn, pending_id)
+                _close_hold(conn, pending_id, "discarded")
 
     # -- lookup ------------------------------------------------------------
     def get_by_session(self, session_id: str) -> Optional[PendingRequest]:
@@ -568,14 +587,7 @@ class PendingStore:
 
     def discard(self, pending_id: str) -> bool:
         with _sqlite._purge_after(self.path), self._write() as conn:
-            cur = conn.execute(
-                "UPDATE pending_requests SET status='discarded' "
-                "WHERE pending_id = ? AND status IN ('pending', 'expired')",
-                (pending_id,),
-            )
-            if cur.rowcount:
-                _forget(conn, pending_id)
-            return cur.rowcount > 0
+            return _close_hold(conn, pending_id, "discarded")
 
     def retire(self, pending_id: str) -> bool:
         """Drop a hold that can never be sent, so that its request can get a new one.
