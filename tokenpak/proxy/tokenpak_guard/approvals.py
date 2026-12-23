@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import _sqlite
 from .contracts import RiskEstimate, TIPDirective
-from .pending import _forget
+from .pending import _close_hold, _forget
 
 __all__: list[str] = []
 
@@ -394,13 +394,8 @@ class ContextApprovals:
                 ).fetchone()
             ):
                 raise ReplyClaimLost(extra_reply_hash)
-            changed = conn.execute(
-                "UPDATE pending_requests SET status='consumed' WHERE pending_id = ? AND status IN ('pending', 'expired') AND expires_at <= ?",
-                (pending_id, now),
-            ).rowcount
-            if changed != 1:
+            if not _close_hold(conn, pending_id, "consumed", expired_by=now):
                 return False
-            _forget(conn, pending_id)
             conn.execute(
                 "INSERT INTO expired_approval_uses VALUES (?, ?, ?)", (key, reply_hash, now)
             )
