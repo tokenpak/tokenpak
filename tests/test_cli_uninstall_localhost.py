@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.cli.test_uninstall_claude_settings import seed_legacy_claude_route
 from tests.cli.test_uninstall_claude_settings import settings_path as settings_path
 from tokenpak.cli.commands import install, integrate, setup, uninstall
 
@@ -29,7 +30,7 @@ def test_soft_uninstall_after_repeated_localhost_integration(settings_path):
     original = {"env": {"ANTHROPIC_BASE_URL": "https://gateway.example", "USER_SETTING": "keep"}}
     settings_path.write_text(json.dumps(original), encoding="utf-8")
 
-    assert integrate._apply_claude_code(LOCALHOST).ok
+    seed_legacy_claude_route("integrate", LOCALHOST)
     second = integrate._apply_claude_code(LOCALHOST)
     assert second.ok
     assert second.backup_path is not None
