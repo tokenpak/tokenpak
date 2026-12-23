@@ -28,6 +28,8 @@ import json
 import logging
 import os
 import re
+import uuid
+from collections.abc import Iterator
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -173,47 +175,85 @@ def maybe_decorate_response(
 # ---------------------------------------------------------------------------
 
 
+def _written(text: str) -> str:
+    """A pattern for ``text`` inside a JSON string: each character plain or as an escape."""
+    plain = {"\n": r"\\n", "/": r"\\?/"}
+    return "".join(
+        rf"(?:{plain.get(char, re.escape(char))}|\\u00"
+        + "".join(f"[{digit}{digit.upper()}]" for digit in f"{ord(char):02x}")
+        + ")"
+        for char in text
+    )
+
+
+_BLANK_LINE = re.compile(_written("\n\n") + r"\Z")
+_OPENING = re.compile(re.escape(MARKER_OPEN_PREFIX) + _written(f"{MARKER_VERSION}]\n"))
+_LINE_END = re.compile(rf'(?<!\\)(?:\\\\)*({_written(chr(10))}|")')
+_CLOSING = re.compile(_written(f"\n{MARKER_CLOSE}"))
+
+
+def _written_markers(text: str) -> Iterator[tuple[int, int]]:
+    """The (start, end) of each complete envelope in raw JSON text."""
+    at = 0
+    while (at := text.find(MARKER_OPEN_PREFIX, at)) >= 0:
+        before = _BLANK_LINE.search(text, max(0, at - 12), at)
+        opening = _OPENING.match(text, at)
+        at += len(MARKER_OPEN_PREFIX)
+        if not before or not opening:
+            continue
+        start = run = before.start()
+        while text[run - 1] == "\\":
+            run -= 1
+        line_end = _LINE_END.search(text, opening.end())
+        closing = line_end and _CLOSING.match(text, line_end.start(1))
+        # After an odd number of backslashes the first "\n" is not a new line.
+        if closing and (start - run) % 2 == 0:
+            at = closing.end()
+            yield start, at
+
+
+def _assistant_texts(data: Any) -> Iterator[str]:
+    """Each text of an assistant message; ``data`` has its objects as tuples of pairs."""
+    for name, messages in data if isinstance(data, tuple) else ():
+        for message in messages if name == "messages" and isinstance(messages, list) else ():
+            if not isinstance(message, tuple) or dict(message).get("role") != "assistant":
+                continue
+            for content in (value for key, value in message if key == "content"):
+                for block in content if isinstance(content, list) else [(("text", content),)]:
+                    for key, value in block if isinstance(block, tuple) else ():
+                        if key == "text" and isinstance(value, str):
+                            yield value
+
+
 def scrub_request_body(body: bytes) -> bytes:
     """Strip any injected envelope from echoed assistant history before a
     request is forwarded upstream.
 
-    A byte-identical no-op (returns the SAME ``body`` object) whenever the
-    marker prefix is not present anywhere in the raw bytes — the
-    overwhelmingly common case, including every request while the feature
-    is disabled. Only when the marker is actually found does this parse,
-    strip, and re-serialize the JSON body. Never raises: any parse failure
-    forwards the original bytes unchanged — fail-open, and correct, since a
-    body we cannot parse cannot contain a marker we can safely remove.
+    The envelope is cut out of the raw bytes: the JSON is not written again,
+    so every other byte stays as the client sent it. Returns the SAME
+    ``body`` object when no assistant message has an envelope. Never raises:
+    a body that is not valid JSON is forwarded unchanged.
     """
     if MARKER_OPEN_PREFIX.encode() not in body:
         return body
     try:
-        data = json.loads(body)
-    except Exception:
-        return body
-    if not isinstance(data, dict):
-        return body
-    changed = False
-    for message in data.get("messages") or []:
-        if not isinstance(message, dict) or message.get("role") != "assistant":
-            continue
-        content = message.get("content")
-        if isinstance(content, str) and contains_marker(content):
-            message["content"] = strip_markers(content)
-            changed = True
-        elif isinstance(content, list):
-            for block in content:
-                if (
-                    isinstance(block, dict)
-                    and isinstance(block.get("text"), str)
-                    and contains_marker(block["text"])
-                ):
-                    block["text"] = strip_markers(block["text"])
-                    changed = True
-    if not changed:
-        return body
-    try:
-        return json.dumps(data).encode()
+        text = body.decode("utf-8", "surrogatepass")
+        markers = list(_written_markers(text))
+        if not markers:
+            return body
+        starts, ends = zip(*markers)
+        first, *rest = (text[a:b] for a, b in zip((0, *ends), (*starts, None)))
+        # Number each envelope, read the JSON, and see which numbers are in
+        # an assistant text. Only those are cut.
+        tag = uuid.uuid4().hex
+        numbered = first + "".join(f"<{tag}:{i}>{part}" for i, part in enumerate(rest))
+        data = json.loads(numbered.removeprefix("\ufeff"), object_pairs_hook=tuple)
+        ours = set(re.findall(rf"<{tag}:(\d+)>", "".join(_assistant_texts(data))))
+        if not ours:
+            return body
+        kept = ("" if str(i) in ours else text[a:b] for i, (a, b) in enumerate(markers))
+        cut = first + "".join(marker + part for marker, part in zip(kept, rest))
+        return cut.encode("utf-8", "surrogatepass")
     except Exception:
         return body
 
