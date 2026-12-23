@@ -3141,6 +3141,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sg_outcome_decision = None  # authoritative Phase 3 decision carried into durable admit
         _sg_ctx = None
         _sg_custom_evaluate = None
+        _sg_strip_after_evaluate = False
         _sg_session = ""
         _sg_durable_guard = False
         _sg_inbound_model = ""
@@ -3431,7 +3432,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _rr_body_has_skip = _rr_has_skip(_rr_payload)
                         if _rr_cfg.mode == "enforce" and _rr_approved_once(_rr_payload):
                             _retry_policy.approved_once = True
-                        if _rr_body_has_skip:
+                        # A wrapped guard parses the directive after transforms,
+                        # with the reply position of the hold. Stripping here
+                        # would lose both the approval and the explicit skip.
+                        _sg_strip_after_evaluate = (
+                            _rr_body_has_skip and _sg_custom_evaluate is not None
+                        )
+                        if _rr_body_has_skip and not _sg_strip_after_evaluate:
                             # TokenPakGuard was disabled or did not strip the leading
                             # [TIP: reroute=skip] directive; strip it before upstream send.
                             try:
@@ -4167,10 +4174,39 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 _reroute_enforced = _reroute_handoff = None
                 _reroute_response_headers = {}
 
+            # A replaced evaluate may still find a hold on the final model.
+            # Look it up once, without spending an approval. A reply can
+            # release or cancel that hold even if its own history is costly.
+            _sg_wrapped_hold = False
+            _sg_evaluate_body = body
+            if _sg_custom_evaluate is not None:
+                try:
+                    _sg_config = (
+                        {"config": self._guard_accounting.preflight_config}
+                        if _sg_durable_guard
+                        else {}
+                    )
+                    _sg_bodies = _sg_mod._evaluator_bodies(
+                        body, _sg_guard_model, _sg_session, dict(self.headers), **_sg_config
+                    )
+                    if not isinstance(_sg_bodies, _sg_mod.GuardOutcome):
+                        _sg_wrapped_hold = _sg_bodies.held is not None
+                        if _sg_strip_after_evaluate and not _sg_wrapped_hold:
+                            # Keep the stripped input of a fresh request. An
+                            # approval must reach the guard only with its hold.
+                            _sg_evaluate_body = _sg_bodies.stripped
+                except Exception as _sg_lookup_error:
+                    _sg_bodies = _sg_mod._fail_closed_outcome(_sg_lookup_error)
+                if isinstance(_sg_bodies, _sg_mod.GuardOutcome):
+                    self._write_accounting_block(_sg_bodies)
+                    return
+
             # ── Enforced reroute: a mandatory limit answers first, then the pause ──
             # A paused request goes no further, so it takes no approval or spend.
-            if _reroute_enforced is not None:
-                _limit_refusal = self._mandatory_refusal(_sg_ctx, body, _sg_guard_model)
+            if _reroute_enforced is not None and not _sg_wrapped_hold:
+                _limit_refusal = self._mandatory_refusal(
+                    _sg_ctx, _sg_evaluate_body, _sg_guard_model
+                )
                 if _limit_refusal is not None:
                     self._write_accounting_block(_limit_refusal)
                     return
@@ -4196,22 +4232,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     )
 
                     if _sg_custom_evaluate is not None:
-                        from tokenpak.proxy.tokenpak_guard import (
-                            GuardOutcome,
-                            _evaluator_bodies,
-                        )
-
-                        _sg_config = (
-                            {"config": self._guard_accounting.preflight_config}
-                            if _sg_durable_guard
-                            else {}
-                        )
-                        _sg_bodies = _evaluator_bodies(
-                            body, _sg_guard_model, _sg_session, dict(self.headers), **_sg_config
-                        )
-                        if isinstance(_sg_bodies, GuardOutcome):
-                            _sg_refusal = _sg_bodies  # The guard state cannot be read.
-                        elif _sg_bodies.expected is not None:
+                        _sg_expected = _sg_bodies.expected
+                        if _sg_evaluate_body != body:
+                            _sg_expected = _sg_evaluate_body
+                        if _sg_expected is not None:
                             # Before the evaluator can use an approval.
                             if _sg_bodies.held is not None:
                                 _sg_refusal = held_route.refuse_other_route(
@@ -4219,7 +4243,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 )
                             if _sg_refusal is None:
                                 _sg_refusal = self._scan_evaluator_body(
-                                    _sg_bodies.expected,
+                                    _sg_expected,
                                     may_redact=_route_plan.permits(Transform.DLP_REDACT),
                                     evaluated=False,
                                 )
@@ -4238,7 +4262,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 held_route._remember_skip(_sg_route, _sg_bodies.tip)
                             _sg_outcome = _sg_bodies.run(
                                 _sg_custom_evaluate,
-                                body,
+                                _sg_evaluate_body,
                                 _sg_guard_model,
                                 _sg_session,
                                 self._headers_for_hold(),
@@ -4279,6 +4303,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         # hold, the held body. The proxy sends its own copy of
                         # these bytes and refuses every other body.
                         _chosen = _sg_outcome.body
+                        if _sg_strip_after_evaluate and (_chosen is None or _chosen == body):
+                            # A passthrough evaluator may leave the directive
+                            # intact. Send only the proxy's scanned, stripped copy.
+                            _chosen = _sg_bodies.stripped
                         if _sg_custom_evaluate is not None and not (
                             _chosen is None or _chosen == body
                         ):
@@ -4315,7 +4343,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     "it was given, that body without its control directive, or "
                                     "the held request that was approved.",
                                 )
-                            elif _sg_next != _sg_bodies.expected:
+                            elif _sg_next != _sg_expected:
                                 _sg_refusal = self._scan_evaluator_body(
                                     _sg_next,
                                     may_redact=_route_plan.permits(Transform.DLP_REDACT),
@@ -4329,6 +4357,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 )
                                 if _sg_held is not None:
                                     _is_guard_replay = True
+                                    _reroute_response_headers = {}
+                                    _reroute_handoff = None
                                     _client_markers = _replay_client_markers(_sg_held, body)
                                     _applied_transforms.clear()
                                     _skipped_transforms.clear()
@@ -4358,6 +4388,23 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     method=method,
                                 )
                                 _retry_policy.approved_once = _approved_once
+                        # A custom evaluator can choose to forward the reply
+                        # itself. It still needs the reply's own checks.
+                        if (
+                            _sg_wrapped_hold
+                            and not _is_guard_replay
+                            and _sg_refusal is None
+                            and _reroute_enforced is not None
+                        ):
+                            _limit = self._mandatory_refusal(None, body, _sg_guard_model)
+                            if _limit is not None:
+                                self._write_accounting_block(_limit)
+                                return
+                            if _reroute_pause:
+                                self._write_reroute_pause(*_reroute_handoff, _dlp_scanned)
+                                return
+                            if _ci_record is not None:
+                                _ci_record()
                         if _sg_outcome.kind == "replay" or getattr(
                             _sg_outcome, "approved_once", False
                         ):

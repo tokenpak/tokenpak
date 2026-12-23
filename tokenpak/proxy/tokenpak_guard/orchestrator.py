@@ -589,6 +589,24 @@ class _EvaluatorBodies:
         )
 
 
+def _directive_usage(
+    approvals: ContextApprovals,
+    session_id: str,
+    subagent: str,
+    approval_key: str,
+    session_scope_key: str,
+    body: bytes,
+    reply_at: int,
+) -> tuple[str, bool, bool]:
+    """Return the turn, whether text was added and whether the turn was used."""
+    if session_id:
+        turn = subagent + approval_turn(body, reply_at)
+        added = approvals.text_added_readonly(session_scope_key, turn, approval_turn(body))
+    else:
+        turn, added = subagent + approval_fingerprint(body), False
+    return turn, added, approvals.reply_used(approval_key, turn)
+
+
 def _evaluator_bodies(
     body: bytes,
     model: str,
@@ -605,8 +623,9 @@ def _evaluator_bodies(
     if not cfg.enabled:
         return _EvaluatorBodies(_strip_inbound(body, None, 0)[1], None, None, cfg.audit_db_path)
     store = PendingStore(cfg.audit_db_path)
+    approvals = ContextApprovals(store.path)
     hold, resent, tip, stripped, reply_at = _inbound_hold(
-        store, ContextApprovals(store.path), body, model, session_id, headers
+        store, approvals, body, model, session_id, headers
     )
     if hold is not None and (hold.status != "pending" or hold.expires_at <= time.time()):
         hold = None
@@ -614,6 +633,20 @@ def _evaluator_bodies(
     if hold is None:
         if stripped != body and not (tip and (tip.cancel or tip.estimate_only)):
             expected = stripped
+        # A wrapped evaluator sees the stripped fresh request. Do not copy
+        # an already spent reply's explicit skip into a new hold of that turn.
+        if tip and tip.reroute_skip and _one_request_tip(tip):
+            _, added, used = _directive_usage(
+                approvals,
+                session_id,
+                _subagent(headers),
+                scope_key(session_id, model, headers),
+                scope_key(session_id, "", headers),
+                body,
+                reply_at,
+            )
+            if added or used:
+                tip = _without_approval(tip)
     elif not resent and _approves(tip, stripped, reply_at):
         expected = hold.raw_request_blob
     return _EvaluatorBodies(stripped, hold, expected, cfg.audit_db_path, tip=tip)
@@ -710,14 +743,9 @@ def prepare_inbound(
     tip_turn = directive_turn = ""
     persistent = tip_directive is not None and tip_directive.allow_scope in ("15m", "session")
     if persistent or _one_request_tip(tip_directive):
-        if session_id:
-            directive_turn = subagent + approval_turn(body, reply_at)
-            added = approvals.text_added_readonly(
-                session_scope_key, directive_turn, approval_turn(body)
-            )
-        else:
-            directive_turn, added = subagent + approval_fingerprint(body), False
-        used = approvals.reply_used(approval_key, directive_turn)
+        directive_turn, added, used = _directive_usage(
+            approvals, session_id, subagent, approval_key, session_scope_key, body, reply_at
+        )
         if added or (not persistent and used):
             tip_directive = None if used else _without_approval(tip_directive)
             directive_turn = ""
