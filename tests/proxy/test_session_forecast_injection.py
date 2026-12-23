@@ -9,7 +9,14 @@ assistant-authored content and is a no-op when the marker is absent.
 
 from __future__ import annotations
 
+import asyncio
+import gzip
 import json
+import tracemalloc
+from types import SimpleNamespace
+
+import httpx
+import pytest
 
 from tokenpak.proxy import session_forecast_injection as inj
 
@@ -211,3 +218,202 @@ def test_scrub_fails_open_on_valid_non_object_json_containing_marker_bytes():
         b'["[TP-ECON valid-json-list"]',
     ):
         assert inj.scrub_request_body(body) is body
+
+
+# The envelope is cut out of the raw bytes: nothing else in the body changes.
+
+_LINE = "cost $1.25 · burn ~3.1k/turn est ↑ rising · guard runway ~7 turns"
+_UNUSUAL = (
+    '{ "model" : "claude-sonnet-4-6",\n\t"max_tokens":32, "seed": 123456789012345678901234567890,'
+    ' "temperature": 1.0E+0, "x": 0.10000000000000000001, "x": 2,\r\n "messages": [\n'
+    '  {"role":"user","content":"I saw USERMARK \\u00e9\\/ é"},\n'
+    '  {"content":[{"type":"thinking","thinking":"a\\u000ab","signature":"Zm9v+/8="},'
+    ' {"type":"text", "cache_control":{"type":"ephemeral"}, "text":"path C:\\\\MARK" }],'
+    ' "role":"assistant"},\n'
+    '  {"role":"assistant","content":"\\ud83d\\ude00 \\"done\\"MARK tail","content":"twoMARK"},\n'
+    '  {"role":"user","content":[{"type":"tool_result","content":"USERMARK"}]}\n ] }\n'
+)
+
+
+def _bodies(marker: str) -> tuple[bytes, bytes]:
+    """The unusual request with ``marker`` in it, and the same request after the cut."""
+    kept = _UNUSUAL.replace("USERMARK", "USER" + "@")
+    return tuple(
+        kept.replace("MARK", ours).replace("USER@", marker).encode() for ours in (marker, "")
+    )
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        json.dumps(inj.wrap_marker(_LINE))[1:-1],
+        json.dumps(inj.wrap_marker(_LINE), ensure_ascii=False)[1:-1],
+        json.dumps(inj.wrap_marker(_LINE))[1:-1].replace("/TP", "\\/TP"),
+        json.dumps(inj.wrap_marker(_LINE))[1:-1]
+        .replace("\\n", "\\u000A")
+        .replace("/TP", "\\u002fTP"),
+        json.dumps(inj.wrap_marker(_LINE) * 2)[1:-1],
+        json.dumps(inj.wrap_marker(_LINE))[1:-1].replace("v=1", "v\\u003d1"),
+        "\\n\\n[TP-ECON "
+        + "".join(f"\\u{ord(char):04X}" for char in inj.wrap_marker(_LINE).split("ECON ", 1)[1]),
+    ],
+    ids=[
+        "as-written",
+        "utf-8",
+        "escaped-slash",
+        "unicode-escapes",
+        "twice",
+        "escaped-equals-sign",
+        "all-escaped-after-the-prefix",
+    ],
+)
+def test_scrub_cuts_only_the_envelope_out_of_the_raw_bytes(marker):
+    body, expected = _bodies(marker)
+    assert json.loads(body)["messages"][1]["content"][1]["text"].startswith(
+        "path C:\\\n\n[TP-ECON "
+    )
+    assert inj.scrub_request_body(body) == expected
+    assert inj.scrub_request_body(b"\xef\xbb\xbf" + body) == b"\xef\xbb\xbf" + expected
+    assert inj.scrub_request_body(expected) is expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Literal [TP-ECON prefix here",
+        "TokenPak writes [TP-ECON v=1] and [/TP-ECON].",
+        "an open one\n\n[TP-ECON v=1]\ncost $1\nmore",
+        "\\n\n[TP-ECON v=1]\ncost $1\n[/TP-ECON]",
+        "\n\n[TP-ECON v=1]\ncost $1\\n[/TP-ECON]",
+    ],
+)
+def test_scrub_keeps_assistant_text_that_is_not_a_complete_envelope(text):
+    body = _req([{"role": "assistant", "content": text}])
+    assert inj.scrub_request_body(body) is body
+
+
+def test_scrub_of_an_unfinished_envelope_does_not_grow_with_the_text():
+    line = json.dumps("\n\n[TP-ECON v=1]\n" + 'say "x" ' * 65536)
+    body = b'{"messages":[{"role":"assistant","content":' + line.encode() + b"}]}"
+    tracemalloc.start()
+    try:
+        assert inj.scrub_request_body(body) is body
+        assert tracemalloc.get_traced_memory()[1] < 5 * len(body)
+    finally:
+        tracemalloc.stop()
+
+
+_KEY = {"x-api-key": "sk-ant-" + "api03-not-real"}
+_LOGIN = {"Authorization": "Bearer sk-ant-" + "oat01-not-real"}
+_CLAUDE_CODE = {"User-Agent": "claude-cli/2.1.0 (external, cli)", "x-claude-code-session-id": "s1"}
+
+
+@pytest.mark.parametrize("setting", ["0", "1"])
+@pytest.mark.parametrize(
+    "headers, mode",
+    [
+        ({**_CLAUDE_CODE, **_LOGIN}, "hybrid"),
+        ({**_CLAUDE_CODE, **_KEY}, "hybrid"),
+        (_LOGIN, "hybrid"),
+        (_KEY, "transparent"),
+    ],
+    ids=["claude-code-login", "claude-code-key", "subscription", "transparent"],
+)
+def test_old_envelope_does_not_reach_the_provider_on_a_byte_exact_route(
+    recording_proxy, monkeypatch, headers, mode, setting
+):
+    from tokenpak.proxy import server
+    from tokenpak.security.dlp import DLPScanner
+
+    monkeypatch.setenv("TOKENPAK_SESSION_FORECAST_INJECTION", setting)
+    recording_proxy.compilation_mode = mode
+    answer = _resp("the answer")
+    recording_proxy.answer = lambda request: httpx.Response(
+        200, content=answer, headers={"Content-Type": "application/json"}
+    )
+    seen = []
+    plan_id, scan = server.extract_tip_plan_id, DLPScanner.scan_request_text
+    monkeypatch.setattr(
+        server, "extract_tip_plan_id", lambda h, body, r: seen.append(body) or plan_id(h, body, r)
+    )
+    monkeypatch.setattr(
+        DLPScanner,
+        "scan_request_text",
+        lambda self, text, *a, **k: seen.append(text.encode()) or scan(self, text, *a, **k),
+    )
+    body, expected = _bodies(json.dumps(inj.wrap_marker(_LINE))[1:-1])
+    headers = {"anthropic-version": "2023-06-01", **headers}
+
+    reply = recording_proxy.send("POST", "/v1/messages", body, headers)
+    assert reply.status == 200
+    assert reply.body == answer
+    assert recording_proxy.received[0].content == expected
+    assert recording_proxy.received[0].headers["content-length"] == str(len(expected))
+    assert len(seen) >= 2 and set(seen) == {expected}
+
+    zipped = {**headers, "Content-Encoding": "gzip"}
+    recording_proxy.send("POST", "/v1/messages", gzip.compress(body), zipped)
+    assert recording_proxy.received[1].content == expected
+    assert "content-encoding" not in recording_proxy.received[1].headers
+
+    # Without an envelope of ours the bytes are the bytes of the client.
+    recording_proxy.send("POST", "/v1/messages", expected, headers)
+    assert recording_proxy.received[2].content == expected
+    packed = gzip.compress(expected)
+    recording_proxy.send("POST", "/v1/messages", packed, zipped)
+    recorded = recording_proxy.received[3]
+    assert recorded.headers["content-encoding"] == "gzip"
+    assert b"".join(recorded.stream) == packed
+
+
+@pytest.mark.parametrize("kind", ["websocket", "async"])
+def test_old_envelope_is_cut_on_the_other_servers(monkeypatch, kind):
+    body, expected = _bodies(json.dumps(inj.wrap_marker(_LINE))[1:-1])
+    sent = []
+
+    class Stop(Exception):
+        pass
+
+    if kind == "websocket":
+        from tokenpak.proxy import websocket as ws
+
+        class Connection:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def request(self, method, path, body, headers):
+                sent.append(body)
+                raise OSError("stop here")
+
+        class Socket:
+            request = SimpleNamespace(path="/ws", headers=_LOGIN)
+
+            async def recv(self):
+                return body.decode()
+
+            async def send(self, message):
+                pass
+
+            async def close(self, *args):
+                pass
+
+        monkeypatch.setattr(ws.http.client, "HTTPSConnection", Connection)
+        asyncio.run(ws._ws_handler(Socket(), lambda b: (b, 1, 1, 0)))
+    else:
+        from tokenpak.proxy import server_async
+
+        def first_use(*, body, headers, target_url):
+            sent.append(body)
+            raise Stop
+
+        async def read():
+            return body
+
+        monkeypatch.setattr(server_async, "_ps", lambda: None)
+        monkeypatch.setattr(server_async.UpstreamRetryPolicy, "from_env", first_use)
+        request = SimpleNamespace(headers={}, body=read)
+        with pytest.raises(Stop):
+            asyncio.run(
+                server_async._forward_request(request, "https://api.anthropic.com/v1/messages")
+            )
+    assert sent == [expected]

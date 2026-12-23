@@ -134,6 +134,7 @@ from . import _compliance_route
 from .circuit_breaker import provider_from_url
 from .prompt_builder import apply_stable_cache_control, is_anthropic_messages_url
 from .router import GOOGLE_PATHS
+from .session_forecast_injection import scrub_request_body
 from .upstream_retry import (
     UpstreamRetryPolicy,
     UpstreamTruncatedJSONError,
@@ -465,7 +466,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
     is_messages = _is_messages_endpoint(target_url)
 
     # Read body
-    body = await request.body()
+    body = scrub_request_body(await request.body())
     request_id = request.headers.get("x-request-id") or str(uuid.uuid4())[:8]
     retry_policy = UpstreamRetryPolicy.from_env(
         body=body,

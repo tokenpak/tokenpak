@@ -2888,8 +2888,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self.wfile.write(err_body)
                 return
         # Route classification and authoritative immutable RoutePlan MUST be
-        # decided before scrubbing so protected routes never get re-serialized
-        # or stripped of original compression by session-economics marker scrubbing.
+        # decided from the request as the client sent it.
         _route = _classify_route(self.path, self.headers)
         _policy = get_policy(_route)
         _source_platform = _policy["platform_tag"]
@@ -2922,10 +2921,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _body_mutated_by_transform = False
         _directive_stripped = False
         _body_before_scrub = body
-        if body and not _is_byte_preserved and ps.compilation_mode != "transparent":
+        if body:
             # Scrub any previously-injected session-economics marker before
-            # this body is treated as provider-bound. A byte-identical
-            # no-op whenever the marker is absent (see module docstring).
+            # this body is treated as provider-bound, also on byte-exact routes:
+            # only the marker is cut, and without one this is a no-op.
             from tokenpak.proxy.session_forecast_injection import scrub_request_body
 
             body = scrub_request_body(body)
