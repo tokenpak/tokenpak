@@ -371,15 +371,17 @@ def test_folder_that_may_not_be_read_is_as_without_it(
     """An older folder of another account: recording works, and a cap names the remedy."""
     monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
     current = _default_homes(tmp_path, monkeypatch)
-    old, real = tmp_path / ".tokenpak", os.stat
+    old, real, locked = tmp_path / ".tokenpak", os.stat, True
 
     def stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
-        if isinstance(path, (str, os.PathLike)) and Path(path) == old / "monitor.db":
+        if locked and isinstance(path, (str, os.PathLike)) and Path(path) == old / "monitor.db":
             raise PermissionError(13, "Permission denied", str(path))
         return real(path, *args, **kwargs)
 
     with monkeypatch.context() as mp:
         mp.setattr(os, "stat", stat)
+        # Path.stat of Python 3.10 keeps the os.stat of the import.
+        mp.setattr(Path, "stat", lambda self, **kwargs: stat(self, **kwargs))
         r = rig()
         assert r.post(_request(), X_TokenPak_Agent="b").status_code == 200
         assert _ledger_rows(current.parent) == 1
@@ -387,7 +389,7 @@ def test_folder_that_may_not_be_read_is_as_without_it(
         message = _refusal(r.post(_request()), 402, BLOCKED)["message"]
         assert ".tokenpak/monitor.db cannot be read" in message
         assert "correct its permissions" in message
-        mp.setattr(os, "stat", real)
+        locked = False
         assert r.post(_request()).status_code == 200
 
 
