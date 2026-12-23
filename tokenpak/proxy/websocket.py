@@ -30,6 +30,7 @@ from tokenpak.proxy.headers import filter_anthropic_headers
 from tokenpak.proxy.passthrough import _classify_route
 from tokenpak.proxy.proxy_auth import _is_proxy_credential
 from tokenpak.proxy.route_policy import is_byte_exact_request
+from tokenpak.proxy.session_forecast_injection import scrub_request_body
 from tokenpak.proxy.url_credentials import (
     credential_vendor_mismatch,
     has_duplicate_auth_headers,
@@ -114,7 +115,7 @@ async def _ws_handler(websocket: Any, compact_request_body: CompactRequest) -> N
             await websocket.close(1008, "Receive timeout")
             return
 
-        raw_bytes: bytes = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+        raw_bytes = scrub_request_body(raw.encode("utf-8") if isinstance(raw, str) else bytes(raw))
         try:
             req_data = json.loads(raw_bytes)
         except (json.JSONDecodeError, UnicodeDecodeError):

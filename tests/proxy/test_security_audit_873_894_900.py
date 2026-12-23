@@ -1065,7 +1065,7 @@ def test_fu2_claude_908_followups_forecast_decoration_dup_json_and_semicolon_que
     assert len(DLPScanner().scan_request_text(dup_json)) >= 1
 
     # 3. With TOKENPAK_SESSION_FORECAST_INJECTION=1, byte-exact OAuth reply MUST NOT
-    # be decorated with [TP-ECON] since the next turn skips stripping on byte-exact routes.
+    # be decorated with [TP-ECON]: the answer goes back as the provider sent it.
     monkeypatch.setenv("TOKENPAK_SESSION_FORECAST_INJECTION", "1")
     upstream = _CapturedUpstream()
     called: list[int] = []
