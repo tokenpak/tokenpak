@@ -209,3 +209,43 @@ def test_warn_and_disabled_scans_still_forward(monkeypatch, bodies, proxy, enabl
     body = _chat(_SECRET)
     status, _answer = _post(proxy, "/v1/chat/completions", body)
     assert (status, bodies) == (200, [body])
+
+
+def test_the_final_scan_reads_only_the_texts_that_changed(monkeypatch, recording_proxy, caplog):
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")
+    # A synthetic value, split so that static secret scanners do not match it.
+    secret = "AKIA" + "IOSFODNN7EXAMPLE"
+    before = {"role": "user", "content": "the same\ntext"}
+    after = [before, {"role": "user", "content": f"added\n{secret}"}]
+    changed = json.dumps({"model": "gpt-4o", "messages": after}).encode()
+    recording_proxy.request_hook = lambda body, model, trace: (changed, 5, 5, 0)
+    texts: list[str] = []
+    kept: list[set[str]] = []
+    scan, scan_request = DLPScanner.scan, proxy_server._dlp_scan
+
+    def spy(body, clean, **kwargs):
+        kept.append(clean)
+        return scan_request(body, clean, **kwargs)
+
+    monkeypatch.setattr(proxy_server, "_dlp_scan", spy)
+    monkeypatch.setattr(
+        DLPScanner, "scan", lambda self, text: texts.append(text) or scan(self, text)
+    )
+
+    for _ in range(2):
+        kept.clear()
+        texts.clear()
+        response = recording_proxy.send(
+            "POST",
+            "https://api.openai.com/v1/chat/completions",
+            {"model": "gpt-4o", "messages": [before]},
+            {"Authorization": "Bearer sk-" + "synthetic"},
+        )
+        assert response.status == 200
+        assert recording_proxy.received[-1].content == changed
+        assert texts.count("the same\ntext") == 1
+        assert texts.count(f"added\n{secret}") == 1
+        # One set for both scans of the request, and empty when it goes out.
+        assert len(kept) == 2 and kept[0] is kept[1] and kept[0] == set()

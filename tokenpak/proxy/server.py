@@ -1550,7 +1550,7 @@ class _DLPResult(NamedTuple):
     error: str  # The class of the exception that stopped the scan, or "".
 
 
-def _dlp_scan(body: bytes, *, may_redact: bool) -> _DLPResult:
+def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
     """Scan or redact ``body``. The caller logs and answers.
 
     The text of a scanner error can quote the request. Python adds the error
@@ -1565,6 +1565,7 @@ def _dlp_scan(body: bytes, *, may_redact: bool) -> _DLPResult:
         from tokenpak.security.dlp import DLPScanner
 
         scanner = DLPScanner(mode)
+        scanner._clean = clean
         mode = scanner.mode
         text = body.decode(_json_encoding(body), errors="replace")
         if mode == "redact" and may_redact:
@@ -2728,7 +2729,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         from tokenpak.proxy.tokenpak_guard import _evaluator_refusal
 
         log = _dlp_log.getLogger(__name__)
-        scan = _dlp_scan(body, may_redact=False)
+        scan = _dlp_scan(body, set(), may_redact=False)
         if scan.error:
             if scan.mode not in ("redact", "block"):
                 return None
@@ -3497,6 +3498,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         #   instructions.
         # - In redact/block modes, scanner exceptions fail CLOSED (HTTP 403,
         #   0 upstream dispatches); warn mode continues to fail open.
+        _clean: set[str] = set()  # texts without a finding, for the final scan
         _is_scanned_model = should_log and is_model_request
         if (
             os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0"
@@ -3508,7 +3510,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
             _may_redact = _route_plan.permits(Transform.DLP_REDACT)
             _route_kind = "byte-exact route" if _is_byte_preserved else "no-redaction route"
-            _dlp = _dlp_scan(body, may_redact=_may_redact)
+            _dlp = _dlp_scan(body, _clean, may_redact=_may_redact)
             if (
                 _dlp.redacted is not None
                 and not _is_scanned_model
@@ -3518,7 +3520,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # change, without the reason. So refuse it here, as it cannot be redacted.
                 _may_redact = False
                 _route_kind = "request that is not one JSON object"
-                _dlp = _dlp_scan(body, may_redact=False)
+                _dlp = _dlp_scan(body, _clean, may_redact=False)
             if _reroute_handoff is not None and _dlp.mode != "redact":
                 _dlp_scanned = (body.decode("utf-8", errors="replace"), _dlp.findings)
             if _dlp.error:
@@ -4056,7 +4058,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             ):
                 import logging as _post_dlp_log
 
-                _post_dlp = _dlp_scan(body, may_redact=_route_plan.permits(Transform.DLP_REDACT))
+                _post_dlp = _dlp_scan(
+                    body, _clean, may_redact=_route_plan.permits(Transform.DLP_REDACT)
+                )
                 if _post_dlp.error:
                     if _post_dlp.mode in ("redact", "block"):
                         log_safely(
@@ -4161,6 +4165,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     return
                 if _ci_record is not None:
                     _ci_record()
+
+            _clean.clear()
 
             # ── TokenPakGuard Phase 3: single authoritative post-transform admission ──
             if _sg_ctx is not None or _sg_custom_evaluate is not None:

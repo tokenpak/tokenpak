@@ -911,6 +911,8 @@ class DLPScanner:
             else:
                 pii_email = self.mode == "redact"
         self.pii_email: bool = bool(pii_email)
+        # Texts without a finding. The scans of one request can share the set.
+        self._clean: Optional[Set[str]] = None
         self._rules: List[_Rule] = [
             rule
             for rule in _RULES
@@ -974,6 +976,7 @@ class DLPScanner:
             for k, entries in parsed:
                 if k in _MCP_SERVER_LISTS and isinstance(entries, list):
                     servers.update(map(id, entries))
+        clean = set() if self._clean is None else self._clean
         stack: List[Any] = [parsed]
         while stack:
             node = stack.pop()
@@ -992,7 +995,12 @@ class DLPScanner:
                 values = list(node)
             for value in values:
                 if isinstance(value, str):
-                    for match in self.scan(value):
+                    if value in clean:
+                        continue
+                    matches = self.scan(value)
+                    if not matches:
+                        clean.add(value)
+                    for match in matches:
                         sig = (match.rule_id, match.match_text)
                         if sig not in seen:
                             seen.add(sig)
