@@ -70,6 +70,7 @@ def local(tmp_path, monkeypatch):
             location=path,
             presentation=None,
             evidence=None,
+            updates=None,
         ):
             self.launch = tmp_path / actor.session
             self.activate()
@@ -86,6 +87,7 @@ def local(tmp_path, monkeypatch):
                 recipients=PEERS if addresses is None else addresses,
                 presentation=presentation,
                 evidence=evidence,
+                updates=updates,
             )
             assert state._journal_store is None
 
