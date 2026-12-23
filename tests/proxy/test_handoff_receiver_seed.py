@@ -7,7 +7,7 @@ import pytest
 
 from tests.protocol.test_handoff_receiver_limits import NEEDS, NOW, TASK, S, signed
 from tests.proxy.test_handoff_seed import SHAPES, WITHDRAWALS, conversation, says, user
-from tokenpak.protocol._handoff_limits import before_request, load_for_review
+from tokenpak.protocol._handoff_limits import Effect, before_request, load_for_review
 from tokenpak.proxy.reroute import TopicDriftResult, build_reroute_handoff_pak
 
 SCOPE = replace(S, project=S.source_session)
@@ -24,9 +24,10 @@ def build(shape, *turns):
     )[0]
 
 
-def decision(tmp_path, pak):
+def decision(tmp_path, pak, effect=TASK):
     envelope, record = signed(tmp_path, pak, SCOPE)
-    args = (envelope, SCOPE, TASK, lambda: record)
+    record = replace(record, effect=effect, history=(replace(record.history[0], effect=effect),))
+    args = (envelope, SCOPE, effect, lambda: record)
     loaded = load_for_review(*args, now=NOW)
     return loaded is not None, before_request(loaded, *args, now=NOW)
 
@@ -43,7 +44,7 @@ def test_withdrawal_requires_resolution_even_with_no_host_deny(tmp_path, shape, 
         user("Now update the changelog and finish the migration work"),
     )
     assert pak["reroute_metadata"]["objective_status"] == "needs_selection"
-    assert decision(tmp_path, pak) == (False, "stop")
+    assert decision(tmp_path, pak, Effect("deploy", "production")) == (False, "stop")
 
 
 @pytest.mark.parametrize("shape", SHAPES)
@@ -73,4 +74,23 @@ def test_incomplete_task_or_unknown_outcome_cannot_prompt(tmp_path, change):
         del pak["reroute_metadata"]
     else:
         pak["reroute_metadata"].update(change)
+    assert decision(tmp_path, pak) == (False, "stop")
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_partial_follow_up_cannot_drop_a_scope_limit(tmp_path, shape):
+    pak = build(
+        shape,
+        user("Publish the example."),
+        says("I will review the example."),
+        user(
+            "Also update the example description using "
+            + "ordinary words " * 50
+            + "only in staging."
+        ),
+    )
+    meta = pak["reroute_metadata"]
+    assert meta["objective_status"] == "selected"
+    assert not meta["objective_shortened"] and meta["follow_ups_omitted"] == 0
+    assert "[shortened]" in meta["next_task"] and "only in staging" not in meta["next_task"]
     assert decision(tmp_path, pak) == (False, "stop")
