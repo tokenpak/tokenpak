@@ -240,6 +240,13 @@ from .url_credentials import (
 
 logger = logging.getLogger(__name__)
 
+
+@functools.lru_cache(maxsize=1024)
+def _log_omission(session: int, reason: str) -> None:
+    """One line for each session: the cache does not run it again."""
+    logger.warning("tokenpak.reroute: no handoff was written (%s)", reason)
+
+
 _LEDGER_RETRY_S = 5
 
 if TYPE_CHECKING:
@@ -2066,9 +2073,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)})
             return
         if path == "/v1/paks/handoffs" or path.startswith("/v1/paks/handoffs?"):
+            from itertools import islice
             from urllib.parse import parse_qs as _pqs_hf
             from urllib.parse import urlparse as _up_hf
 
+            from tokenpak.proxy._handoff_check import older_files, read_saved_handoffs
             from tokenpak.proxy.reroute import load_reroute_config as _rr_cfg_load
 
             qs = _pqs_hf(_up_hf(path).query)
@@ -2078,44 +2087,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 limit_v = 20
             sess_filter = str(qs.get("session_id", [""])[0] or "").strip()
             hdir = _rr_cfg_load().resolved_handoff_dir()
-            items: list[dict[str, Any]] = []
-            if hdir.is_dir():
-                files = sorted(
-                    hdir.glob("reroute_*.pak.json"),
-                    key=lambda p: p.stat().st_mtime,
-                    reverse=True,
-                )
-                for fp in files:
-                    try:
-                        raw_obj = json.loads(fp.read_text(encoding="utf-8"))
-                        pak_obj = raw_obj.get("pak") if isinstance(raw_obj, dict) else None
-                        if not isinstance(pak_obj, dict):
-                            continue
-                        meta = pak_obj.get("reroute_metadata") or {}
-                        src_sid = str(meta.get("source_session_id") or "")
-                        if sess_filter and sess_filter not in (
-                            src_sid,
-                            fp.stem,
-                            str(pak_obj.get("pak_id") or ""),
-                        ):
-                            continue
-                        items.append(
-                            {
-                                "path": str(fp),
-                                "pak_id": pak_obj.get("pak_id"),
-                                "pak_type": pak_obj.get("pak_type"),
-                                "title": pak_obj.get("title"),
-                                "source_session_id": src_sid,
-                                "created_at": (pak_obj.get("source") or {}).get("created_at"),
-                                "seed_prompt": raw_obj.get("seed_prompt", ""),
-                                "pak": pak_obj,
-                            }
-                        )
-                        if len(items) >= limit_v:
-                            break
-                    except Exception:
-                        continue
-            self._send_json({"handoffs": items, "count": len(items), "handoff_dir": str(hdir)})
+            items = list(islice(read_saved_handoffs(hdir, sess_filter), limit_v))
+            count = sum("omitted" not in item for item in items)
+            answer = {"handoffs": items, "count": count, "handoff_dir": str(hdir)}
+            self._send_json({**answer, "older_files": older_files(hdir)})
             return
         if path == "/v1/reroute/scan" or path.startswith("/v1/reroute/scan?"):
             from urllib.parse import parse_qs as _pqs_rr
@@ -2669,30 +2644,41 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             request_id=self._tokenpak_request_id,
         )
 
-    def _save_reroute_handoff(self, decision: Any, cfg: Any, headers: dict[str, str]) -> Any:
-        """Write the handoff file of an enforced reroute; return the decision with its path."""
-        from dataclasses import replace
+    def _save_reroute_handoff(
+        self, decision: Any, cfg: Any, headers: dict[str, str], payload: Any, body: bytes, scan: Any
+    ) -> Any:
+        """Build and write the handoff of a live reroute; return the decision with both.
 
-        from tokenpak.proxy.reroute import persist_handoff_pak
+        Call it after the last check that can refuse the request. *payload* is the request
+        to hand off, and *body* is what the client sent. *scan* is the text of the
+        outbound DLP scan and what that scan found, or ``False`` if it failed.
+        """
+        from tokenpak.proxy.reroute import OMITTED_REASON, checked_decision
 
-        if decision.tip_handoff_pak is None or decision.seed_prompt is None:
-            return decision
-        path = persist_handoff_pak(
-            decision.tip_handoff_pak, decision.seed_prompt, cfg, decision.session_id
+        text = body.decode("utf-8", errors="replace")
+        session = hash(decision.session_id)
+        decision = checked_decision(
+            decision,
+            payload,
+            save_to=cfg if cfg.write_handoff_pak else None,
+            live_request=True,
+            request_text=text,
+            request_findings=scan[1] if scan[0] == text or scan[1] is False else None,
         )
-        if path is None:
-            return decision
-        decision = replace(decision, handoff_pak_path=path)
+        if OMITTED_REASON in decision.reasons:
+            _log_omission(session, decision.reasons[-1])
         headers.update(decision.response_headers())
         return decision
 
-    def _write_reroute_pause(self, decision: Any, cfg: Any, headers: dict[str, str]) -> None:
+    def _write_reroute_pause(
+        self, decision: Any, cfg: Any, headers: dict[str, str], *request: Any
+    ) -> None:
         """Refuse the request with the enforced reroute recommendation."""
         from tokenpak.proxy.reroute import HTTP_REROUTE, build_reroute_block_response
 
         # The client can retry at once, so nothing of this request stays held.
         self._release_request_holds()
-        decision = self._save_reroute_handoff(decision, cfg, headers)
+        decision = self._save_reroute_handoff(decision, cfg, headers, *request)
         raw = build_reroute_block_response(decision)
         self.send_response(HTTP_REROUTE)
         self.send_header("Content-Type", "application/json")
@@ -3073,7 +3059,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _reroute_enforced: Any = None
         _reroute_pause = False
         _ci_record: Any = None  # Cache tracking that waits for the reroute decision.
-        _reroute_cfg: Any = None
+        # What the handoff needs. It is built when nothing can refuse the request any more.
+        _reroute_handoff: Any = None
+        _dlp_scanned: tuple[str, Any] = ("", None)
         _url_is_streaming = "streamGenerateContent" in target_url or "alt=sse" in target_url
 
         _sg_inbound_malformed = False
@@ -3349,19 +3337,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             _rr_transparent or _is_from_web_page(self.headers)
                         ) and _rr_cfg.write_handoff_pak:
                             _rr_cfg = _rr_replace(_rr_cfg, write_handoff_pak=False)
-                        _rr_eval_cfg = _rr_cfg
-                        if _rr_cfg.mode == "enforce":
-                            # The file is written later, unless a limit refuses the request.
-                            _rr_eval_cfg = _rr_replace(_rr_cfg, write_handoff_pak=False)
-
                         _rr_decision = _rr_evaluate(
                             _rr_payload,
                             db_path=_RR_DB,
                             session_id=_rr_session,
-                            config=_rr_eval_cfg,
-                            include_handoff=(
-                                _rr_cfg.mode == "enforce" or _rr_cfg.write_handoff_pak
-                            ),
+                            config=_rr_cfg,
+                            include_handoff=False,  # Built later, for a request that passes.
                             live_request=True,
                         )
                         _rr_bypassed = bool(
@@ -3372,10 +3353,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         if _rr_bypassed:
                             _reroute_response_headers["X-TokenPak-Reroute-Bypassed"] = "true"
 
-                        if _rr_cfg.mode == "enforce" and _rr_decision.action == "reroute":
-                            _reroute_enforced = _rr_decision
-                            _reroute_pause = not _rr_bypassed
-                            _reroute_cfg = _rr_cfg
+                        if _rr_decision.action == "reroute":
+                            _rr_named = (_rr_decision, _rr_cfg, _reroute_response_headers)
+                            _reroute_handoff = (*_rr_named, _rr_payload, _body_before_scrub)
+                            if _rr_cfg.mode == "enforce":
+                                _reroute_enforced = _rr_decision
+                                _reroute_pause = not _rr_bypassed
             except Exception as _rr_exc:
                 import logging as _rr_log
 
@@ -3407,6 +3390,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             import logging as _dlp_log
 
             _dlp = _dlp_scan(body, may_redact=_route_plan.permits(Transform.DLP_REDACT))
+            if _reroute_handoff is not None and _dlp.mode != "redact":
+                _dlp_scanned = (body.decode("utf-8", errors="replace"), _dlp.findings)
             if _dlp.error:
                 if _dlp.mode in ("redact", "block"):
                     _dlp_log.getLogger(__name__).warning(
@@ -3426,6 +3411,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         }
                     )
                     return
+                _dlp_scanned = ("", False)
                 _dlp_log.getLogger(__name__).debug(
                     "tokenpak.dlp: scan error (passthrough): %s", _dlp.error
                 )
@@ -3941,6 +3927,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             }
                         )
                         return
+                    _dlp_scanned = ("", False)
                 elif _post_dlp.mode == "warn":
                     from tokenpak.security.dlp import _warn_findings
 
@@ -4018,9 +4005,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     self._write_guard_outcome(_sg_question, body, target_url)
                     return
                 if _reroute_pause:
-                    self._write_reroute_pause(
-                        _reroute_enforced, _reroute_cfg, _reroute_response_headers
-                    )
+                    self._write_reroute_pause(*_reroute_handoff, _dlp_scanned)
                     return
                 if _ci_record is not None:
                     _ci_record()
@@ -4516,11 +4501,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _slot_at = time.perf_counter()
         _last_upstream_attempt = 0
         try:
-            if _reroute_enforced is not None:
-                # The user skipped the pause, and nothing refuses the request any more.
-                self._save_reroute_handoff(
-                    _reroute_enforced, _reroute_cfg, _reroute_response_headers
-                )
+            if _reroute_handoff is not None and _reroute_handoff[1].write_handoff_pak:
+                # Advice, or a skipped pause. Nothing refuses the request any more.
+                self._save_reroute_handoff(*_reroute_handoff, _dlp_scanned)
             pool = self._ps._connection_pool
             _cb_success = False  # track whether request succeeded for circuit breaker
             _final_upstream_status: int | None = None
@@ -4566,7 +4549,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             )
 
             # The answer can take minutes, and the parsed body is larger than the body.
-            _rr_payload = _rr_pre_json = None
+            _rr_payload = _rr_pre_json = _reroute_handoff = None
+            _dlp_scanned = ("", None)
             shared_json.forget()
 
             if is_streaming:
@@ -5975,7 +5959,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         from tokenpak.proxy._request_text import has_request_content
         from tokenpak.proxy.config import MONITOR_DB
         from tokenpak.proxy.request_pipeline import _resolve_session_id
-        from tokenpak.proxy.reroute import evaluate_reroute, load_reroute_config
+        from tokenpak.proxy.reroute import (
+            checked_decision,
+            evaluate_reroute,
+            load_reroute_config,
+        )
         from tokenpak.proxy.token_cache import counter_name
 
         def _send_err(msg: str) -> None:
@@ -5989,7 +5977,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         try:
             content_length = int(self.headers.get("Content-Length", 0))
             body_bytes = self.rfile.read(content_length) if content_length > 0 else b""
-            payload = json.loads(body_bytes.decode("utf-8"))
+            request_text = body_bytes.decode("utf-8")
+            payload = json.loads(request_text)
         except (ValueError, OverflowError, RecursionError) as exc:
             _send_err(f"Request body is not valid JSON: {exc}")
             return
@@ -6018,6 +6007,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 _send_err("session_id must be a string of at most 256 printable characters")
                 return
             session_id = payload["session_id"].strip()
+        numbers: dict[str, Any] = {}
+        for name in ("horizon_turns", "drift", "history_tokens", "system_tokens"):
+            value, kind = payload.get(name), float if name == "drift" else int
+            try:
+                numbers[name] = None if value is None else kind(value)
+            except (TypeError, ValueError, OverflowError):
+                _send_err(f"{name} must be a number")  # The value can be anything.
+                return
 
         try:
             config = load_reroute_config()
@@ -6029,30 +6026,26 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             cache_override = _given("cache_state", "cache_warmth")
             if cache_override not in ("warm", "expired", "cold"):
                 cache_override = None
-            horizon_raw = payload.get("horizon_turns")
-            horizon_override = int(horizon_raw) if horizon_raw is not None else None
-            drift_raw = payload.get("drift")
-            drift_override = float(drift_raw) if drift_raw is not None else None
-            hist_raw = payload.get("history_tokens")
-            hist_override = int(hist_raw) if hist_raw is not None else None
-            sys_raw = payload.get("system_tokens")
-            sys_override = int(sys_raw) if sys_raw is not None else None
-
             decision = evaluate_reroute(
                 payload,
                 db_path=MONITOR_DB,
                 session_id=session_id,
                 config=config,
                 cache_state_override=cache_override,
-                horizon_turns_override=horizon_override,
-                drift_override=drift_override,
-                history_tokens_override=hist_override,
-                system_tokens_override=sys_override,
+                horizon_turns_override=numbers["horizon_turns"],
+                drift_override=numbers["drift"],
+                history_tokens_override=numbers["history_tokens"],
+                system_tokens_override=numbers["system_tokens"],
                 include_handoff=include_handoff,
+                request_text=request_text,
             )
+            if not include_handoff:
+                decision = checked_decision(
+                    decision, payload, build=False, request_text=request_text
+                )
             result = decision.to_dict()
         except Exception as exc:
-            _send_err(f"reroute evaluation error: {exc}")
+            _send_err(f"reroute evaluation error: {type(exc).__name__}")
             return
 
         resp_body = _json_output.dumps(result, separators=(",", ":")).encode()

@@ -36,9 +36,10 @@ def _default_monitor_db() -> Path:
     return Path(found) if found is not None else _paths.under("monitor.db")
 
 
-def _load_request_json(path_arg: Optional[str]) -> dict[str, Any]:
+def _load_request_json(path_arg: Optional[str]) -> tuple[dict[str, Any], str]:
+    """The request and its text, which also has the fields that are there twice."""
     if not path_arg:
-        return {}
+        return {}, "{}"
     if path_arg == "-":
         raw = sys.stdin.read()
     else:
@@ -46,7 +47,7 @@ def _load_request_json(path_arg: Optional[str]) -> dict[str, Any]:
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("Request JSON must be a JSON object.")
-    return data
+    return data, raw
 
 
 def _action_badge(action: str) -> str:
@@ -252,12 +253,13 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
 def cmd_reroute_check(args: argparse.Namespace) -> int:
     from tokenpak.proxy.reroute import (
         _read_session_cache_context,
+        checked_decision,
         evaluate_reroute,
         load_reroute_config,
     )
 
     try:
-        payload = _load_request_json(getattr(args, "request_json", None))
+        payload, raw = _load_request_json(getattr(args, "request_json", None))
     except Exception as exc:
         print(f"Error loading request JSON: {exc}", file=sys.stderr)
         return 1
@@ -290,6 +292,8 @@ def cmd_reroute_check(args: argparse.Namespace) -> int:
         payload["model"] = last_model or "claude-sonnet-4-6"
 
     cfg = load_reroute_config()
+    pack = bool(getattr(args, "pack", False))
+    text = f"[{raw},{json.dumps(payload)}]"  # The payload also has the options.
     decision = evaluate_reroute(
         payload,
         db_path=db_path,
@@ -300,8 +304,11 @@ def cmd_reroute_check(args: argparse.Namespace) -> int:
         system_tokens_override=getattr(args, "system_tokens", None),
         drift_override=getattr(args, "drift", None),
         horizon_turns_override=getattr(args, "horizon", None),
-        include_handoff=bool(getattr(args, "pack", False)),
+        include_handoff=pack,
+        request_text=text,
     )
+    if not pack:
+        decision = checked_decision(decision, payload, build=False, request_text=text)
 
     if getattr(args, "json", False):
         print(json.dumps(decision.to_dict(), indent=2))
@@ -343,13 +350,14 @@ def cmd_reroute_simulate(args: argparse.Namespace) -> int:
 
 def cmd_reroute_pack(args: argparse.Namespace) -> int:
     from tokenpak.proxy.reroute import (
-        build_reroute_handoff_pak,
+        OMITTED_REASON,
+        checked_decision,
         evaluate_reroute,
         load_reroute_config,
     )
 
     try:
-        payload = _load_request_json(args.request_json)
+        payload, raw = _load_request_json(args.request_json)
     except Exception as exc:
         print(f"Error loading request JSON: {exc}", file=sys.stderr)
         return 1
@@ -357,25 +365,27 @@ def cmd_reroute_pack(args: argparse.Namespace) -> int:
     if getattr(args, "model", None):
         payload["model"] = args.model
     session_id = getattr(args, "session", "") or "cli"
-    cfg = load_reroute_config()
+    text = f"[{raw},{json.dumps(payload)}]"  # The payload also has the options.
     decision = evaluate_reroute(
         payload,
         db_path=None,
         session_id=session_id,
-        config=cfg,
+        config=load_reroute_config(),
         include_handoff=True,
+        request_text=text,
     )
-    pak_dict = decision.tip_handoff_pak
-    seed_prompt = decision.seed_prompt
-    if pak_dict is None or seed_prompt is None:
-        pak_dict, seed_prompt = build_reroute_handoff_pak(
-            payload,
-            session_id=session_id,
-            model=decision.model,
-            topic_drift=decision.topic_drift,
-            tokens_shed=decision.tokens_shed,
-            savings_usd=decision.savings_usd,
+    if OMITTED_REASON not in decision.reasons and decision.seed_prompt is None:
+        # The session can continue, but the user asked for a handoff.
+        decision = checked_decision(decision, payload, request_text=text)
+    if OMITTED_REASON in decision.reasons:
+        print(
+            "No Handoff Pak: the request holds a credential, or the credential check failed "
+            f"({decision.reasons[-1]}).",
+            file=sys.stderr,
         )
+        return 1
+    pak_dict = decision.tip_handoff_pak or {}
+    seed_prompt = decision.seed_prompt
 
     out_path = getattr(args, "out", None)
     if out_path:

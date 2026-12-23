@@ -1376,7 +1376,8 @@
             // Saved Handoff Paks
             const items = Array.isArray(handoffs?.handoffs) ? handoffs.handoffs : [];
             const badgeEl = document.getElementById('paks-count-badge');
-            badgeEl.textContent = items.length > 0 ? `(${items.length})` : '';
+            const saved = items.filter((h) => !h.omitted).length;  // The others have no text.
+            badgeEl.textContent = saved > 0 ? `(${saved})` : '';
             cachedHandoffSeeds = items.map((h) => String(h.seed_prompt || ''));
             const paksWrap = document.getElementById('handoff-paks-wrap');
             if (!handoffs) {
@@ -1386,7 +1387,7 @@
                     '<p class="empty-state">No saved TIP Handoff Paks on disk yet. Paks are written automatically when Session Reroute triggers, or on demand via <code>tokenpak reroute pack</code>.</p>';
             } else {
                 const pRows = items.slice(0, 10).map((h, i) => {
-                    const title = String(h.title || h.pak_id || 'Handoff Pak');
+                    const title = h.omitted ? `Not shown: ${h.omitted}` : String(h.title || h.pak_id || 'Handoff Pak');
                     const sid = String(h.source_session_id || '—');
                     const btn = cachedHandoffSeeds[i]
                         ? `<button class="copy-btn" type="button" data-copy-index="${i}" aria-label="Copy Seed for ${esc(title)}" onclick="window.__copySeed(${i}, this)">Copy Seed</button>`
@@ -1401,6 +1402,7 @@
                 paksWrap.innerHTML =
                     `<table class="data-table"><thead><tr><th>Handoff Pak</th><th>Source Session</th><th>Created</th><th class="num">Resume</th></tr></thead><tbody>${pRows}</tbody></table>`;
             }
+            if (handoffs?.older_files) paksWrap.innerHTML += `<p class="empty-state">${esc(handoffs.older_files)}</p>`;
             restoreCopyFocus(previousFocus);
         }
 
