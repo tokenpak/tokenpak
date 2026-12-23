@@ -342,7 +342,8 @@ class ContextApprovals:
             now = time.time()
             changed = conn.execute(
                 "UPDATE pending_requests SET status='consumed' "
-                "WHERE pending_id = ? AND status = 'pending' AND expires_at > ?",
+                "WHERE pending_id = ? AND status = 'pending' AND expires_at > ? "
+                "AND held_route != ''",
                 (pending_id, now),
             ).rowcount
             if changed != 1:

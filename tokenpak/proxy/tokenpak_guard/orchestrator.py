@@ -488,16 +488,33 @@ def _inbound_hold(
     model: str,
     session_id: str,
     headers: dict[str, str],
-) -> tuple[Optional[PendingRequest], bool, int]:
-    """The hold in scope, whether ``body`` resends its question, and where a reply starts."""
-    if _subagent(headers):
-        return None, False, 0
-    hold = store.latest_hold(session_id, model=model, headers=headers)
+) -> tuple[Optional[PendingRequest], bool, Optional[TIPDirective], bytes, int]:
+    """The hold in scope, whether ``body`` resends its question, and :func:`_strip_inbound`.
+
+    An approval also finds a hold of an earlier version for another model. Such
+    a hold is never sent, but its approval gets an answer and is not forwarded.
+    """
+    subagent = _subagent(headers)
+    hold = None if subagent else store.latest_hold(session_id, model=model, headers=headers)
     if hold is None:
-        return None, False, 0
-    if approvals.reply_used(scope_key(session_id, model, headers), _question(hold, body)):
-        return hold, True, 0
-    return hold, False, reply_start(body, hold.raw_request_blob)
+        reply = _strip_inbound(body, None, 0)
+        if not subagent and _approves(*reply):
+            hold = store.earlier_hold(session_id, headers)
+        if hold is None:
+            return None, False, *reply
+    elif approvals.reply_used(scope_key(session_id, model, headers), _question(hold, body)):
+        return hold, True, *_strip_inbound(body, hold, 0)
+    return hold, False, *_strip_inbound(body, hold, reply_start(body, hold.raw_request_blob))
+
+
+def _approves(tip: Optional[TIPDirective], stripped: bytes, reply_at: int) -> bool:
+    """Whether the reply approves a hold."""
+    if tip is not None and (tip.cancel or tip.estimate_only):
+        return False
+    intent = parse_intent(stripped, reply_at)
+    return intent == Intent.POSITIVE or (
+        intent != Intent.NEGATIVE and bool(tip and (tip.allow_scope or tip.bypass))
+    )
 
 
 def _strip_inbound(
@@ -539,6 +556,7 @@ class _EvaluatorBodies:
     # The one that the built-in ``evaluate`` would admit for this request, or
     # None for the scanned body. The proxy checks it before an approval is used.
     expected: Optional[bytes]
+    audit_db_path: str
     released: list[str] = field(default_factory=list)
 
     def run(
@@ -584,23 +602,20 @@ def _evaluator_bodies(
     """
     cfg = config or load_config()
     if not cfg.enabled:
-        return _EvaluatorBodies(_strip_inbound(body, None, 0)[1], None, None)
+        return _EvaluatorBodies(_strip_inbound(body, None, 0)[1], None, None, cfg.audit_db_path)
     store = PendingStore(cfg.audit_db_path)
-    hold, resent, reply_at = _inbound_hold(
+    hold, resent, tip, stripped, reply_at = _inbound_hold(
         store, ContextApprovals(store.path), body, model, session_id, headers
     )
-    tip, stripped, reply_at = _strip_inbound(body, hold, reply_at)
     if hold is not None and (hold.status != "pending" or hold.expires_at <= time.time()):
         hold = None
     expected = None
-    if tip is None or not (tip.cancel or tip.estimate_only):
-        intent = parse_intent(stripped, reply_at)
-        approves = intent == Intent.POSITIVE or bool(tip and (tip.allow_scope or tip.bypass))
-        if hold is None:
-            expected = stripped if stripped != body else None
-        elif approves and not resent and intent != Intent.NEGATIVE:
-            expected = hold.raw_request_blob
-    return _EvaluatorBodies(stripped, hold, expected)
+    if hold is None:
+        if stripped != body and not (tip and (tip.cancel or tip.estimate_only)):
+            expected = stripped
+    elif not resent and _approves(tip, stripped, reply_at):
+        expected = hold.raw_request_blob
+    return _EvaluatorBodies(stripped, hold, expected, cfg.audit_db_path)
 
 
 def prepare_inbound(
@@ -634,11 +649,10 @@ def prepare_inbound(
     approvals = ContextApprovals(store.path)
     approval_key = scope_key(session_id, model, headers)
     session_scope_key = scope_key(session_id, "", headers)
-    existing_pending, resent, reply_at = _inbound_hold(
+    existing_pending, resent, tip_directive, forward_body, reply_at = _inbound_hold(
         store, approvals, body, model, session_id, headers
     )
     any_no = bool(existing_pending and existing_pending.expires_at > time.time())
-    tip_directive, forward_body, reply_at = _strip_inbound(body, existing_pending, reply_at)
     if subagent and _tip_acts(tip_directive):
         tip_directive = _without_approval(tip_directive)
         spent.append(True)
