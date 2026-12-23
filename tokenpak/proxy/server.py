@@ -2549,8 +2549,26 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     # Core forwarding
     # ------------------------------------------------------------------
 
+    def _provider_response_headers(
+        self, headers: httpx.Headers, *, decoded: bool = True
+    ) -> list[tuple[str, str]]:
+        """Keep provider IDs separate from this proxy's correlation header."""
+        sent = []
+        ids = set()
+        for name, value in client_headers(headers, decoded=decoded):
+            if name == "x-tokenpak-request-id":
+                continue  # end_headers stamps this hop's own ID.
+            if name in {"x-request-id", "request-id"}:
+                if name in ids or not value.strip():
+                    continue
+                ids.add(name)
+            sent.append((name, value))
+        if "x-request-id" not in ids:
+            sent.append(("X-Request-ID", self._response_request_id()))
+        return sent
+
     def _send_provider_headers(self, headers: httpx.Headers, *, new_body: bool) -> None:
-        for name, value in client_headers(headers):
+        for name, value in self._provider_response_headers(headers):
             if not (new_body and (name.startswith("content-") or name in _HEADERS_OF_A_BODY)):
                 self.send_header(name, value)
         if new_body:
@@ -2921,9 +2939,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.headers["x-goog-api-key"] = _google_key
         # Request ID: honour X-Request-ID from client, else generate UUID
         _req_id = _new_request_id(dict(self.headers))
-        # Adopt the forwarding request id as this request's response
-        # correlation id so X-TokenPak-Request-ID carries the same value
-        # as the X-Request-ID echoed on forwarded responses.
+        # The proxy correlation ID is independent of an upstream X-Request-ID.
         self._tokenpak_request_id = _req_id
         parsed = urlparse(target_url)
 
@@ -4977,7 +4993,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 )
                                 _err_body = _raw_err if _new_err_body is None else _new_err_body
                                 self.send_header("Content-Length", str(len(_err_body)))
-                                self.send_header("X-Request-ID", _req_id)
                                 self.end_headers()
                                 self.wfile.write(_err_body)
                             else:
@@ -4986,7 +5001,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 self.send_response(resp.status_code)
                                 has_content_type = False
                                 has_cache_control = False
-                                for h_key, h_val in client_headers(resp.headers, decoded=False):
+                                for h_key, h_val in self._provider_response_headers(
+                                    resp.headers, decoded=False
+                                ):
                                     if h_key == "content-type":
                                         has_content_type = True
                                     if h_key == "cache-control":
@@ -4999,8 +5016,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     self.send_header("Cache-Control", "no-cache")
                                 # Always disable nginx buffering for streaming
                                 self.send_header("X-Accel-Buffering", "no")
-                                # Propagate request ID to client for correlation
-                                self.send_header("X-Request-ID", _req_id)
                                 for _rk, _rv in _reroute_response_headers.items():
                                     self.send_header(_rk, _rv)
                                 self.end_headers()
@@ -5259,8 +5274,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _ph = _compute_stable_prefix_hash(body)
                     if _ph:
                         self.send_header("X-Tokenpak-Cache-Prefix-Hash", _ph)
-                # Propagate request ID to client for correlation
-                self.send_header("X-Request-ID", _req_id)
                 for _rk, _rv in _reroute_response_headers.items():
                     self.send_header(_rk, _rv)
                 self.end_headers()
@@ -6279,6 +6292,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp)))
         self.send_header("X-TokenPak-Token-Counter", counter_name())
+        self.send_header("X-TokenPak-Token-Count-Source", "local-estimate")
         self.end_headers()
         self.wfile.write(resp)
 

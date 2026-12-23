@@ -263,6 +263,18 @@ curl -v --max-time 10 https://api.anthropic.com 2>&1 | head -20
 
 See also: [TP-E501: Provider Error](errors.md#tp-e501-provider-error)
 
+### Matching a forwarded response to a proxy log
+
+Use `X-TokenPak-Request-ID` to find the request in the local proxy log.
+The synchronous proxy preserves the provider’s first nonempty
+`X-Request-ID` for support requests. If the provider omits this header,
+the proxy supplies its own correlation ID in that field.
+
+A successful local `POST /v1/messages/count_tokens` returns
+`X-TokenPak-Token-Count-Source: local-estimate`. The counter is named in
+`X-TokenPak-Token-Counter`. The `input_tokens` value is an estimate
+computed on this machine. Use provider usage data for billed counts.
+
 ### Missing upstream recovery record
 
 When the proxy saves metadata for an upstream failure, it uses the request ID
