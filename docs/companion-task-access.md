@@ -10,8 +10,13 @@ The host verifies the caller and provides an immutable policy, the current
 assignment version and an audit sink. A binding belongs to an organization,
 workspace, project, repository, work item and task. It also identifies the
 principal, client, session and role. Matching paths, project names, shared
-homes and client-supplied fields confer no authority. The connection checks its
-live session on binding and on every operation. A closed connection loses access.
+homes and client-supplied fields confer no authority. The trusted host opts in
+by calling `_Connection.bind_task` directly. No JSON-RPC method can do this.
+The connection requires a live session marker under its original launch
+directory at binding and on each use. The shared marker and the session ID
+cached for ordinary journal tools are insufficient. An observed mismatch or
+missing marker invalidates that binding. Closing stdin ends access before
+already queued tools finish.
 
 The host owns the clock and supplies short-lived assignments. Expiration is
 exclusive and expressed in Unix seconds. Each replacement policy advances the
@@ -24,7 +29,8 @@ An operation needs permission from the organization, the delegator, the live
 assignment and the resource's explicit audience. An empty grant set denies
 access. Discovery, shared reads, sending, artifact reads, forwarding, review,
 policy and deployment are separate rights. A role label confers none on its
-own. A task grant cannot authorize an external merge, policy edit or deployment.
+own. The pilot refuses policy and deployment operations even if all four grant
+sets name them. External merge decisions also remain outside this service.
 
 Only resources explicitly registered for the task are visible to this service.
 Each has an owner, audience and expiration. The task pointer uses the task ID
@@ -35,9 +41,11 @@ An external provider needs a separately approved destination ID.
 
 A trusted handler supplies the operation, right and exact resource together.
 The service runs the local operation under the same lock as policy changes.
-Handlers and the audit sink must finish promptly and avoid re-entering the
-service. Any queued work or replay needs a fresh check at delivery. A permission
-check cannot serve as a reusable ticket for later work.
+Handlers and the audit sink must finish promptly. A callback that re-enters
+the same service on its own thread raises an error. Callbacks must never wait
+on another thread that needs the service. Any queued work or replay needs a
+fresh check at delivery. A permission check cannot serve as a reusable ticket
+for later work.
 
 ## Reassignment and revocation
 
@@ -48,10 +56,19 @@ act on it. Removing an actor invalidates existing bindings even if that same
 actor is assigned again. An operation already inside the lock can finish
 before removal takes effect. Revocation cannot recall a delivered copy.
 
-The trusted audit sink receives time, scope, policy version, actor, action,
-known resource ID and outcome. Authorized deliveries also name the recipient
-and destination. It receives no message bodies, unknown resource names or
-callback results. Audit failure prevents access and leaves removals in effect.
+If the clock fails during a valid replacement, the service suspends all
+assignments and invalidates all bindings. The host must retry the replacement
+when its clock recovers. The failed installation and revoked bindings have an
+unavailable timestamp.
+
+The trusted audit sink receives time, scope, policy version, binding version
+where applicable, actor, action, known resource ID and outcome. Authorized
+deliveries also name the recipient and destination. It receives no message
+bodies, unknown resource names or callback results. Policy installation,
+rejected replacements and removals are recorded. Each removed actor gets an
+audit attempt even if the first record fails. If a replacement fails during
+auditing, all grants stay suspended until the host installs a newer policy
+version. Removals stay in effect.
 
 ## Isolation limits
 
