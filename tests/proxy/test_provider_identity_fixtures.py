@@ -438,7 +438,8 @@ def test_failures_of_one_provider_do_not_stop_another_on_the_same_host(
     _assert_custom(results[0], "beta")
     _assert_custom(results[-1], "beta")
     refused = json.loads(results[-2]["response"])["error"]
-    assert (refused["type"], refused["provider"]) == (error, "custom-acme_alpha")
+    # A colon, so that no hostname of a built-in provider can be the same.
+    assert (refused["type"], refused["provider"]) == (error, "custom:acme_alpha")
 
 
 def test_a_full_provider_does_not_stop_another_on_the_same_host(tmp_path: Path) -> None:
