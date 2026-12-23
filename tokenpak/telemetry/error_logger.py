@@ -11,6 +11,7 @@ deployments, capturing exceptions with contextual metadata for post-mortem analy
 import gzip
 import json
 import logging
+import re
 import shutil
 import threading
 import traceback
@@ -290,6 +291,18 @@ def log_error(
     get_error_logger().log_error(request_id, error, context)
 
 
+def _parse_error_timestamp(value: str) -> datetime:
+    """Read UTC timestamps with the same microsecond precision on Python 3.10."""
+    if isinstance(value, str) and value.endswith("Z"):
+        # Python 3.10 needs an explicit UTC offset and three or six fractional
+        # digits. Limit this conversion to timestamps with a time of day.
+        match = re.fullmatch(r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d)(?:\.(\d+))?Z", value)
+        if match:
+            stamp, fraction = match.groups("")
+            value = f"{stamp}.{fraction[:6].ljust(6, '0')}+00:00"
+    return datetime.fromisoformat(value)
+
+
 def get_error_logs(
     days: int = 7,
     error_type: Optional[str] = None,
@@ -300,8 +313,6 @@ def get_error_logs(
     records: list = []
     if not log_file.exists():
         return records
-    from datetime import timezone
-
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     try:
         with open(log_file, "r", encoding="utf-8") as fh:
@@ -315,10 +326,8 @@ def get_error_logs(
                     continue
                 ts_str = entry.get("timestamp", "")
                 try:
-                    ts = datetime.fromisoformat(ts_str)
+                    ts = _parse_error_timestamp(ts_str)
                     if ts.tzinfo is None:
-                        from datetime import timezone
-
                         ts = ts.replace(tzinfo=timezone.utc)
                     if ts < cutoff:
                         continue
