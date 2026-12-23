@@ -478,6 +478,8 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
             _atomic_write_settings,
             _backup_settings,
             _load_settings_for_update,
+            _mode_record,
+            _record_integrated_mode,
             _settings_path,
             _valid_mode_stamp,
             auto_detect_mode,
@@ -520,6 +522,16 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
             return ApplyResult(
                 ok=False, summary="Missing or invalid settings backup. No changes made."
             )
+        record = _mode_record(settings)
+        prior_perms = settings.get("permissions")
+        if (
+            bak is not None
+            and record
+            and isinstance(prior_perms, dict)
+            and prior_perms.get("defaultMode") == record[0]
+        ):
+            # A route-only reapply also creates a new undo step.
+            _record_integrated_mode(settings, record[0], bak.suffix[1:])
         try:
             _atomic_write_settings(settings, settings_p)
         except BaseException:
@@ -1285,23 +1297,48 @@ def _surgical_revert_aider(target: Path, bak: Path) -> ApplyResult:
     )
 
 
-def _surgical_revert_claude_code(target: Path, bak: Path) -> Optional[ApplyResult]:
-    """Surgically revert TokenPak keys in Claude Code settings when TokenPak-managed.
-
-    Whole-file recovery remains available for an empty file or a legacy
-    fixed-name backup without routing or permission settings.
-    """
-    from tokenpak.cli.commands.install import _INSTALLED_BASE_URL_KEY, _undo_integrated_mode
+def _surgical_revert_claude_code(target: Path, bak: Optional[Path]) -> Optional[ApplyResult]:
+    """Use this apply's snapshot, even if a later or older backup is present."""
+    from tokenpak.cli.commands.install import (
+        _INSTALLED_BASE_URL_KEY,
+        _mode_record,
+        _undo_integrated_mode,
+    )
+    from tokenpak.cli.commands.uninstall import _owns_base_url
 
     current = _load_json_dict(target)
-    original = _load_json_dict(bak)
-    if not current or (
-        bak.suffix == ".bak"
+    record = _mode_record(current)
+    if record:
+        stamp = record[2]
+        if stamp == "0":
+            # First apply created the file. Preserve any later user keys.
+            bak = None
+        else:
+            bak = target.with_name(f"{target.name}.bak.{stamp}")
+            if not bak.is_file() or bak.is_symlink():
+                raise ValueError(f"Restore the missing backup {bak.name} and retry.")
+    elif bak is None:
+        return None
+
+    original = _load_json_dict(bak) if bak else {}
+    source = bak.name if bak else "the initial empty settings"
+    if (
+        bak
+        and bak.suffix == ".bak"
         and not {"env", "permissions"}.intersection(current.keys() | original.keys())
     ):
         return None
 
     orig_env = original.get("env") if isinstance(original.get("env"), dict) else {}
+    # Retain legacy recovery for a routing-only reinstall. Never restore
+    # permissions or unrelated user settings into a deliberately cleared file.
+    if (
+        not current
+        and set(original) == {"env"}
+        and set(orig_env) == {"ANTHROPIC_BASE_URL", _INSTALLED_BASE_URL_KEY, "TOKENPAK_PROFILE"}
+        and _owns_base_url(orig_env)
+    ):
+        return None
     changes: list[str] = []
     mode_note = _undo_integrated_mode(current, original)
     if mode_note:
@@ -1314,13 +1351,16 @@ def _surgical_revert_claude_code(target: Path, bak: Path) -> Optional[ApplyResul
             ok=True,
             summary="Kept settings without a TokenPak routing record.",
             changes=changes,
-            backup_path=str(bak),
+            backup_path=str(bak) if bak else None,
         )
+    owned = _owns_base_url(cur_env)
     for key in ("ANTHROPIC_BASE_URL", _INSTALLED_BASE_URL_KEY, "TOKENPAK_PROFILE"):
+        if key == "ANTHROPIC_BASE_URL" and not owned:
+            continue
         if key in orig_env:
             if cur_env.get(key) != orig_env[key]:
                 cur_env[key] = orig_env[key]
-                changes.append(f"restored env.{key} from {bak.name}")
+                changes.append(f"restored env.{key} from {source}")
         elif key in cur_env:
             cur_env.pop(key, None)
             changes.append(f"removed env.{key}")
@@ -1330,9 +1370,9 @@ def _surgical_revert_claude_code(target: Path, bak: Path) -> Optional[ApplyResul
     _atomic_write_text(target, json.dumps(current, indent=2) + "\n")
     return ApplyResult(
         ok=True,
-        summary=f"Reverted TokenPak settings in {target} from {bak.name} (other edits preserved).",
+        summary=f"Reverted TokenPak settings in {target} from {source} (other edits preserved).",
         changes=changes or [f"verified TokenPak keys in {target} match {bak.name}"],
-        backup_path=str(bak),
+        backup_path=str(bak) if bak else None,
     )
 
 
@@ -1346,6 +1386,17 @@ def _revert_integration(integration: Integration) -> ApplyResult:
         )
     bak = integration.backup_locator()
     if bak is None:
+        if integration.key == "claude-code":
+            from tokenpak.cli.commands.install import _settings_path
+
+            target = _settings_path()
+            try:
+                if target.is_file():
+                    result = _surgical_revert_claude_code(target, None)
+                    if result is not None:
+                        return result
+            except (OSError, ValueError) as exc:
+                return ApplyResult(ok=False, summary="Claude Code revert failed.", error=str(exc))
         return ApplyResult(
             ok=True,
             summary=f"Nothing to revert — no backup found for {integration.label}.",

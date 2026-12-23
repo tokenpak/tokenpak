@@ -505,7 +505,10 @@ def _apply_claude_tier(
             changes.append(f"permissions.defaultMode: {prev or '(unset)'} → {new} (tier: {tier})")
         if changes:
             _atomic_write_settings(settings, settings_p)
-        _record_last_set_tier("claude-code", tier)
+        # Integration owns its mode in settings.json. Do not leave a second
+        # preference behind after the integration is reverted or removed.
+        if integration_stamp is None:
+            _record_last_set_tier("claude-code", tier)
         rollback = f"cp {bak} {settings_p}" if bak else None
         summary = (
             f"Claude Code persistent tier set to {tier}."

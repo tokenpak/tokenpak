@@ -400,3 +400,109 @@ def test_integrate_tier_preserves_allow_deny_ask(tmp_home):
     assert data["permissions"]["additionalDirectories"] == ["/srv/data"]
     assert data["hooks"] == {"SessionStart": []}
     assert data["permissions"]["defaultMode"] == "bypassPermissions"
+
+
+@pytest.mark.parametrize("tier", ["auto", "strict", "standard"])
+def test_first_apply_reverts_without_preexisting_file(tmp_home, tier):
+    path = tmp_home / ".claude" / "settings.json"
+    assert run_integrate(_args(tier=tier, yes=True)) == 0
+    live = json.loads(path.read_bytes())
+    live["theme"] = "dark"
+    path.write_text(json.dumps(live))
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    assert json.loads(path.read_bytes()) == {"theme": "dark"}
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_missing_apply_backup_refuses_unrelated_cycle(tmp_home, stale):
+    from tokenpak.cli.commands import install
+
+    path = _seed_claude(tmp_home)
+    original = json.loads(path.read_bytes())
+    original["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(original))
+    if stale:
+        path.with_suffix(".json.bak.1").write_text(
+            json.dumps({"permissions": {"defaultMode": "bypassPermissions"}})
+        )
+    assert run_integrate(_args(tier="strict")) == 0
+    current = path.read_bytes()
+    backup = install._latest_settings_backup()
+    backup.unlink()
+    assert run_integrate(_args(apply=False, revert=True)) == 1
+    assert path.read_bytes() == current
+    backup.write_text(json.dumps(original))
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    assert json.loads(path.read_bytes()) == original
+
+
+@pytest.mark.parametrize("tier", ["standard", "strict", None])
+def test_repeated_revert_uses_previous_apply_each_time(tmp_home, tier):
+    path = _seed_claude(tmp_home)
+    original = json.loads(path.read_bytes())
+    original["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(original))
+    assert run_integrate(_args(tier="strict")) == 0
+    first = json.loads(path.read_bytes())
+    assert run_integrate(_args(tier=tier, yes=True)) == 0
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    assert json.loads(path.read_bytes()) == first
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    assert json.loads(path.read_bytes()) == original
+
+
+@pytest.mark.parametrize("edit", ["clear", "replace", "remove"])
+def test_revert_preserves_user_gateway_or_cleared_settings(tmp_home, edit):
+    path = _seed_claude(tmp_home)
+    assert run_integrate(_args(tier="strict")) == 0
+    current = json.loads(path.read_bytes())
+    if edit == "replace":
+        current["env"]["ANTHROPIC_BASE_URL"] = "https://changed.invalid"
+    elif edit == "remove":
+        del current["env"]["ANTHROPIC_BASE_URL"]
+    else:
+        current = {}
+    path.write_text(json.dumps(current))
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    after = json.loads(path.read_bytes())
+    if edit == "clear":
+        assert after == {}
+    else:
+        assert after["env"].get("ANTHROPIC_BASE_URL") == current["env"].get("ANTHROPIC_BASE_URL")
+        assert "defaultMode" not in after["permissions"]
+
+
+@pytest.mark.parametrize("undo", ["revert", "uninstall"])
+def test_restoring_unset_mode_does_not_report_external_drift(tmp_home, undo):
+    from tokenpak.cli.commands import uninstall
+
+    _seed_claude(tmp_home)
+    assert run_integrate(_args(tier="strict")) == 0
+    if undo == "revert":
+        assert run_integrate(_args(apply=False, revert=True)) == 0
+    else:
+        assert uninstall._unroute_settings()[0] == "done"
+    assert perms.read_claude_tier()[0] == "standard"
+    assert perms.doctor_rows()[1] is False
+
+
+@pytest.mark.parametrize("bad", [None, [], 1, "broken", {"defaultMode": []}])
+@pytest.mark.parametrize("undo", ["revert", "uninstall"])
+def test_corrupt_nested_permissions_do_not_lose_recovery_state(tmp_home, bad, undo):
+    from tokenpak.cli.commands import install, uninstall
+
+    path = _seed_claude(tmp_home)
+    assert run_integrate(_args(tier="strict")) == 0
+    backup = install._latest_settings_backup()
+    original = backup.read_bytes()
+    backup.write_text(json.dumps({"permissions": bad}))
+    if undo == "revert":
+        assert run_integrate(_args(apply=False, revert=True)) == 1
+    else:
+        assert uninstall._unroute_settings()[0] == "fail"
+    state = json.loads(path.read_bytes())
+    assert state["permissions"]["defaultMode"] == "default"
+    assert install._INSTALLED_MODE_KEY in state["env"]
+    backup.write_bytes(original)
+    assert uninstall._unroute_settings()[0] == "done"
+    assert "defaultMode" not in json.loads(path.read_bytes())["permissions"]
