@@ -12,12 +12,12 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
 
-from tokenpak.companion.codex import launcher
+from tokenpak.companion.codex import launcher, uninstall
 from tokenpak.companion.codex import session_home as sh
 
 
@@ -33,6 +33,16 @@ def homes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
     (source / "auth.json").write_text('{"test": true}\n', encoding="utf-8")
     (source / "auth.json").chmod(0o600)
     return source, tmp_path / "tokenpak"
+
+
+@pytest.fixture(params=["absent", "reused"])
+def ended_pid(request: pytest.FixtureRequest) -> int:
+    """The number of an ended process, for a record with the start time 1."""
+    if request.param == "reused":
+        return os.getpid()
+    if not sys.platform.startswith("linux"):
+        pytest.skip("only Linux takes the absence of a process as proof")
+    return 2_000_000_000
 
 
 @pytest.mark.parametrize("mode", sh.VALID_MODES)
@@ -635,6 +645,225 @@ def test_shared_home_non_owner_lease_never_mutates_the_sentinel(
         owner.release()
 
 
+@pytest.fixture
+def leftover(homes: tuple[Path, Path]) -> tuple[sh.SessionPaths, sh.PidSentinel]:
+    """The shared home, and the record of a session whose program was killed."""
+    source, tokenpak_home = homes
+    paths = sh.select_paths("shared", tokenpak_home=tokenpak_home, source_home=source)
+    program = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    identity = sh._proc_identity(program.pid)
+    program.kill()
+    program.communicate()
+    assert identity is not None
+    return paths, sh.PidSentinel(
+        schema="tokenpak.codex.pid.v1",
+        pid=program.pid,
+        start_time_ticks=identity[1],
+        session_id="killed",
+        mode="shared",
+        home=str(paths.home.resolve()),
+    )
+
+
+def _session_files(home: Path) -> dict[str, bytes]:
+    return {path.name: path.read_bytes() for path in home.glob("*codex.pid*")}
+
+
+def _run_beside(paths: sh.SessionPaths) -> None:
+    """A whole session that must leave the files of the other one alone."""
+    before = _session_files(paths.home)
+    lease = sh.SessionLease.acquire(paths, session_id="next")
+    assert lease.owns_sentinel is False
+    lease.begin_transfer()
+    lease.transfer_to(os.getpid())
+    assert lease.release() is False
+    assert _session_files(paths.home) == before
+
+
+def test_shared_start_after_a_kill(leftover) -> None:
+    """Only Linux can prove that the session has ended. macOS refused each start."""
+    paths, record = leftover
+    _write_private_sentinel(paths.pid_sentinel, record)
+    if not sys.platform.startswith("linux"):
+        return _run_beside(paths)
+    lease = sh.SessionLease.acquire(paths, session_id="next")
+    assert lease.owns_sentinel is True
+    assert lease.release() is True
+    assert _session_files(paths.home) == {}
+
+
+def test_shared_start_beside_a_session_in_an_unknown_state(
+    leftover, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paths, record = leftover
+    _write_private_sentinel(paths.pid_sentinel, record)
+    unknown = (sh._PROCESS_UNKNOWN, None)
+    monkeypatch.setattr(sh, "_process_identity_evidence", lambda *_a, **_k: unknown)
+    _run_beside(paths)
+    (notice,) = capsys.readouterr().err.splitlines()
+    for text in (f"{paths.pid_sentinel} (PID {record.pid})", "only when no Codex uses"):
+        assert text in notice
+    with pytest.raises(sh.HomeInUseError) as refusal:
+        sh.SessionLease.acquire(paths, session_id="uninstall", join_unknown=False)
+    for text in (str(paths.pid_sentinel), f"PID {record.pid};", "only when no Codex uses"):
+        assert text in str(refusal.value)
+    assert sh.read_pid_sentinel(paths.pid_sentinel) == record
+
+
+@pytest.mark.parametrize("complete", [True, False])
+@pytest.mark.parametrize("with_record", [True, False])
+def test_shared_start_beside_an_interrupted_hand_over(
+    leftover,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    complete: bool,
+    with_record: bool,
+) -> None:
+    """Its Codex may run, and no file has the number of that process."""
+    paths, record = leftover
+    marker = paths.home / f".codex.pid.transfer.{uuid.uuid4().hex}.tmp"
+    _write_private_sentinel(marker, record)
+    if not complete:
+        marker.write_text("partial", encoding="utf-8")
+    if with_record:
+        _write_private_sentinel(paths.pid_sentinel, record)
+    dead = (sh._PROCESS_DEAD, None)
+    monkeypatch.setattr(sh, "_process_identity_evidence", lambda *_a, **_k: dead)
+    _run_beside(paths)
+    (notice,) = capsys.readouterr().err.splitlines()
+    number = f"PID {record.pid}" if complete else "no readable PID"
+    assert f"{marker} ({number})" in notice
+    with pytest.raises(sh.HomeInUseError, match="transfer sentinel.*only when no Codex uses"):
+        sh.SessionLease.acquire(paths, session_id="uninstall", join_unknown=False)
+
+
+@pytest.mark.parametrize("state", ["live", "other-start", "absent", "denied", "interrupted"])
+@pytest.mark.parametrize("real", [True, False], ids=["disk", "simulated"])
+def test_a_record_with_another_path_of_the_shared_home_is_never_replaced(
+    leftover, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], state: str, real
+) -> None:
+    """The process evidence can be wrong there: a start goes on, an uninstall does not.
+
+    On macOS, other capitals name the same directory, and the path keeps them. In a
+    container, a mount can do the same, and the PID of a live session is absent.
+    """
+    paths, record = leftover
+    other = paths.home.with_name(paths.home.name.upper() if real else "same-directory")
+    if real and (not other.exists() or other.resolve() == paths.home.resolve()):
+        pytest.skip("this system has no second path for the directory")
+    if not real:
+        monkeypatch.setattr(Path, "samefile", lambda path, _home: path == other)
+    record = replace(record, home=str(other))
+    _write_private_sentinel(paths.pid_sentinel, record)
+    if state == "interrupted":
+        marker = paths.home / f".codex.pid.transfer.{uuid.uuid4().hex}.tmp"
+        _write_private_sentinel(marker, record)
+    evidence = {
+        "live": (sh._PROCESS_OBSERVED, ("S", record.start_time_ticks)),
+        "other-start": (sh._PROCESS_OBSERVED, ("S", record.start_time_ticks + 1)),
+        "absent": (sh._PROCESS_DEAD, None),
+        "denied": (sh._PROCESS_UNKNOWN, None),
+        "interrupted": (sh._PROCESS_DEAD, None),
+    }[state]
+    monkeypatch.setattr(sh, "_process_identity_evidence", lambda *_a, **_k: evidence)
+    _run_beside(paths)
+    (notice,) = capsys.readouterr().err.splitlines()
+    assert f"{paths.pid_sentinel} (PID {record.pid})" in notice
+    before = _session_files(paths.home)
+    assert uninstall._run_selected(paths=paths) == 1
+    assert "selected home is active or unsafe" in capsys.readouterr().err
+    assert _session_files(paths.home) == before
+
+
+@pytest.mark.parametrize("own", ["sessions", "workspaces", "SESSIONS", "link", "record"])
+@pytest.mark.parametrize("hand_over", ["no", "complete", "partial"])
+def test_start_in_the_home_of_one_session_is_not_a_shared_start(
+    leftover,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    own: str,
+    hand_over: str,
+) -> None:
+    """CODEX_HOME can name a home that TokenPak made, while the mode is the default."""
+    paths, record = leftover
+    if own != "record":
+        folder = "sessions" if own == "link" else own
+        home = tmp_path / "tokenpak" / "companion" / "codex" / folder / "one"
+        home.mkdir(parents=True)
+        if own == "link":
+            link = tmp_path / "link"
+            try:
+                link.symlink_to(home, target_is_directory=True)
+            except OSError:
+                pytest.skip("this account cannot make links")
+            home = link
+        monkeypatch.setenv(sh.ENV_CODEX_HOME, str(home))
+        paths = sh.select_paths()
+        assert (paths.mode, paths.home) == (sh.MODE_SHARED, home)
+        record = replace(record, home=str(home.resolve()))
+    else:
+        record = replace(record, mode=sh.MODE_WORKSPACE)
+    _write_private_sentinel(paths.pid_sentinel, record)
+    state = sh._PROCESS_UNKNOWN
+    if hand_over != "no":
+        state = sh._PROCESS_DEAD
+        marker = paths.home / f".codex.pid.transfer.{uuid.uuid4().hex}.tmp"
+        _write_private_sentinel(marker, record)
+        if hand_over == "partial":
+            marker.write_text("partial", encoding="utf-8")
+    before = _session_files(paths.home)
+    monkeypatch.setattr(sh, "_process_identity_evidence", lambda *_a, **_k: (state, None))
+    with pytest.raises(sh.HomeInUseError, match="only when no Codex uses"):
+        sh.SessionLease.acquire(paths, session_id="next")
+    assert _session_files(paths.home) == before
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("folder", ["sessions", "workspaces", "SESSIONS"])
+@pytest.mark.parametrize("left", ["record", "marker", "both"])
+def test_a_second_path_of_the_home_of_one_session_is_not_a_shared_start(
+    leftover, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, folder: str, left: str
+) -> None:
+    """Retention sees the ended session under the first path and can delete the home."""
+    paths, record = leftover
+    first = tmp_path / "tokenpak" / "companion" / "codex" / folder / "one"
+    record = replace(record, home=str(first))
+    if left != "marker":
+        _write_private_sentinel(paths.pid_sentinel, record)
+    if left != "record":
+        marker = paths.home / f".codex.pid.transfer.{uuid.uuid4().hex}.tmp"
+        _write_private_sentinel(marker, record)
+    before = _session_files(paths.home)
+    dead = (sh._PROCESS_DEAD, None)
+    monkeypatch.setattr(sh, "_process_identity_evidence", lambda *_a, **_k: dead)
+    with pytest.raises(sh.HomeInUseError, match="only when no Codex uses"):
+        sh.SessionLease.acquire(paths, session_id="next")
+    assert _session_files(paths.home) == before
+    assert capsys.readouterr().err == ""
+
+
+def test_own_home_refuses_an_unknown_session_and_says_what_to_do(
+    homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, tokenpak_home = homes
+    paths = sh.select_paths(
+        "workspace", workspace_dir=tmp_path, tokenpak_home=tokenpak_home, source_home=source
+    )
+    sh.provision(paths)
+    first = sh.SessionLease.acquire(paths, session_id="first")
+    try:
+        unknown = (sh._PROCESS_UNKNOWN, None)
+        monkeypatch.setattr(sh, "_process_identity_evidence", lambda *_a, **_k: unknown)
+        with pytest.raises(sh.HomeInUseError) as refusal:
+            sh.SessionLease.acquire(paths, session_id="second")
+        for text in (str(paths.pid_sentinel), f"PID {os.getpid()};", "only when no Codex uses"):
+            assert text in str(refusal.value)
+        assert sh.read_pid_sentinel(paths.pid_sentinel) == first.sentinel
+    finally:
+        first.release()
+
+
 def test_live_home_lease_refuses_parallel_owner(homes: tuple[Path, Path], tmp_path: Path) -> None:
     source, tokenpak_home = homes
     paths = sh.select_paths(
@@ -696,7 +925,7 @@ def test_nonregular_or_oversized_pid_sentinel_fails_closed_without_blocking(
 
 
 def test_stale_valid_sentinel_is_reclaimed_without_signalling(
-    homes: tuple[Path, Path], tmp_path: Path
+    homes: tuple[Path, Path], tmp_path: Path, ended_pid: int
 ) -> None:
     source, tokenpak_home = homes
     paths = sh.select_paths(
@@ -709,7 +938,7 @@ def test_stale_valid_sentinel_is_reclaimed_without_signalling(
     sh.provision(paths)
     stale = sh.PidSentinel(
         schema="tokenpak.codex.pid.v1",
-        pid=2_000_000_000,
+        pid=ended_pid,
         start_time_ticks=1,
         session_id="stale",
         mode="isolated",
@@ -884,7 +1113,9 @@ def test_partial_acquire_temp_is_recovered_but_partial_transfer_fails_closed(
     assert transfer_temp.exists()
 
 
-def test_complete_stale_acquire_temp_is_reclaimed(homes: tuple[Path, Path], tmp_path: Path) -> None:
+def test_complete_stale_acquire_temp_is_reclaimed(
+    homes: tuple[Path, Path], tmp_path: Path, ended_pid: int
+) -> None:
     source, tokenpak_home = homes
     paths = sh.select_paths(
         "workspace",
@@ -895,7 +1126,7 @@ def test_complete_stale_acquire_temp_is_reclaimed(homes: tuple[Path, Path], tmp_
     sh.provision(paths)
     stale = sh.PidSentinel(
         schema="tokenpak.codex.pid.v1",
-        pid=2_000_000_000,
+        pid=ended_pid,
         start_time_ticks=1,
         session_id="crashed-acquire",
         mode="workspace",
@@ -1597,13 +1828,13 @@ def test_missing_proc_root_is_unknown_and_never_reclaimable(
 
 
 def test_retention_complete_dead_transfer_remains_protected_handoff(
-    homes: tuple[Path, Path], tmp_path: Path
+    homes: tuple[Path, Path], tmp_path: Path, ended_pid: int
 ) -> None:
     source, tokenpak_home = homes
     candidate = _retention_home(source, tokenpak_home, tmp_path, "dead-handoff")
     handoff = sh.PidSentinel(
         schema="tokenpak.codex.pid.v1",
-        pid=2_000_000_000,
+        pid=ended_pid,
         start_time_ticks=1,
         session_id="dead-handoff",
         mode="isolated",

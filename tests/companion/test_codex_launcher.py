@@ -19,10 +19,12 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -105,6 +107,10 @@ def test_shared_mode_existing_database_launches_on_every_platform(
     connection = sqlite3.connect(database)
     connection.execute("CREATE TABLE records (id INTEGER)")
     connection.close()
+    if platform_id == "linux" and not Path("/proc/self/stat").exists():
+        # This computer has no /proc: keep its own answer for this process.
+        identity = sh._proc_identity(os.getpid())
+        monkeypatch.setattr(sh, "_proc_identity", lambda *_: identity)
     monkeypatch.setattr(sys, "platform", platform_id)
 
     assert launcher.main(["--install-only"]) == 0
@@ -1264,7 +1270,9 @@ def test_json_receipt_mode_extracts_usage_without_storing_body(monkeypatch, tmp_
         def poll(self):
             return None
 
-    monkeypatch.setattr(launcher.subprocess, "Popen", _FakePopen)
+    # Only the launcher gets the fake: without /proc, ``ps`` gives the process identity.
+    fake = SimpleNamespace(**{**vars(subprocess), "Popen": _FakePopen})
+    monkeypatch.setattr(launcher, "subprocess", fake)
 
     receipt_path = tmp_path / "json-receipt.json"
     rc = launcher.main(

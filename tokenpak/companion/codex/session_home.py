@@ -83,6 +83,9 @@ _PROCESS_LIVE = "live"
 _PROCESS_DEAD = "dead-or-reused"
 _PROCESS_UNKNOWN = "unknown"
 _PROCESS_OBSERVED = "observed"
+_SAFE_TO_REMOVE = (
+    "Remove that file only when no Codex uses this home, in no container and on no other computer."
+)
 
 RETENTION_MAX_HOMES = 5
 RETENTION_MAX_AGE_S = 7 * 24 * 60 * 60
@@ -96,6 +99,15 @@ _RETENTION_RECEIPT_NAME = ".tokenpak-retention.jsonl"
 _RETENTION_QUARANTINE_PREFIX = ".tokenpak-quarantine."
 _RETENTION_QUARANTINE_RE = re.compile(rf"^{re.escape(_RETENTION_QUARANTINE_PREFIX)}[0-9a-f]{{32}}$")
 _RETENTION_MAX_RECEIPT_BYTES = 16 * 1024 * 1024
+
+
+def _print_start_beside(file: Path, pid: int | None) -> None:
+    number = "no readable PID" if pid is None else f"PID {pid}"
+    print(
+        f"tokenpak: starting Codex beside a session that may have ended: {file} ({number}). "
+        + _SAFE_TO_REMOVE,
+        file=sys.stderr,
+    )
 
 
 def _is_sentinel_temp_candidate(name: str) -> bool:
@@ -294,6 +306,13 @@ def _generated_tokenpak_root(home: Path) -> Path | None:
     ):
         return parents[3]
     return None
+
+
+def _is_home_of_one_session(home: Path) -> bool:
+    """Whether TokenPak made this home. On some disks, other capitals name the same one."""
+    return any(
+        _generated_tokenpak_root(Path(str(path).casefold())) for path in (home, home.resolve())
+    )
 
 
 def workspace_hash(workspace_dir: Path | str) -> str:
@@ -2269,8 +2288,12 @@ def _recover_sentinel_temps(
     dir_fd: int | None,
     proc_root: Path,
     shared_home: bool = False,
-) -> None:
+    join_unknown: bool = False,
+) -> bool:
     """Recover only positively identified crash artifacts under the guard.
+
+    Return whether a hand-over was interrupted, so that its Codex may still run.
+    Only with ``join_unknown``; without it, that is a refusal.
 
     ``shared_home`` marks the user's own Codex home, where concurrent sessions
     are supported.  There, an artifact belonging to a *live* process is not a
@@ -2295,6 +2318,7 @@ def _recover_sentinel_temps(
                 raise HomeInUseError("sentinel recovery artifact inventory exceeds limit")
             if _is_sentinel_temp_candidate(candidate_entry.name):
                 names.append(candidate_entry.name)
+    interrupted = False
     for name in names:
         match = _SENTINEL_TEMP_RE.fullmatch(name)
         if match is None:
@@ -2322,8 +2346,13 @@ def _recover_sentinel_temps(
         phase = match.group(1)
         if candidate is None:
             if phase == "transfer":
+                if join_unknown:
+                    _print_start_beside(path.parent / name, None)
+                    interrupted = True
+                    continue
                 raise HomeInUseError(
-                    f"partial transfer sentinel requires manual inspection: {path.parent / name}"
+                    f"partial transfer sentinel requires manual inspection: {path.parent / name}. "
+                    + _SAFE_TO_REMOVE
                 )
             os.unlink(name if dir_fd is not None else path.parent / name, dir_fd=dir_fd)
             if dir_fd is not None:
@@ -2343,22 +2372,29 @@ def _recover_sentinel_temps(
                 f"live sentinel recovery artifact claims PID {candidate.pid}: {path.parent / name}"
             )
         if liveness == _PROCESS_UNKNOWN:
-            if shared_home:
+            own_home = phase == "transfer" and _is_home_of_one_session(Path(candidate.home))
+            if shared_home and not own_home:
                 # Cannot prove the owner is gone, so leave the artifact alone
                 # rather than deleting it or blocking a supported concurrent
                 # launch on unprovable evidence.
                 continue
             raise HomeInUseError(
                 f"incomplete sentinel recovery evidence for PID {candidate.pid}: "
-                f"{path.parent / name}"
+                f"{path.parent / name}. {_SAFE_TO_REMOVE}"
             )
         if phase == "transfer":
+            if join_unknown and candidate.mode == MODE_SHARED:
+                _print_start_beside(path.parent / name, candidate.pid)
+                interrupted = True
+                continue
             raise HomeInUseError(
-                f"interrupted transfer sentinel requires manual inspection: {path.parent / name}"
+                f"interrupted transfer sentinel of PID {candidate.pid} requires manual "
+                f"inspection: {path.parent / name}. {_SAFE_TO_REMOVE}"
             )
         os.unlink(name if dir_fd is not None else path.parent / name, dir_fd=dir_fd)
         if dir_fd is not None:
             _fsync_directory(dir_fd)
+    return interrupted
 
 
 def _write_sentinel_exclusive(
@@ -2402,7 +2438,8 @@ class SessionLease:
     ever deletes it.  A shared-home launch that finds the slot already held by
     a live session therefore proceeds without owning it (``owns_sentinel`` is
     False) instead of refusing, and every mutation below is a no-op for a
-    non-owner so it can never disturb the owner's lease.
+    non-owner so it can never disturb the owner's lease.  The same holds when the
+    state of the recorded session is unknown, such as after a crash on macOS.
     """
 
     def __init__(
@@ -2467,7 +2504,16 @@ class SessionLease:
         pid: int | None = None,
         session_id: str | None = None,
         proc_root: Path = Path("/proc"),
+        join_unknown: bool = True,
     ) -> "SessionLease":
+        """Claim the home, or join the session that already uses the shared one.
+
+        ``join_unknown=False`` refuses when that session may only be a leftover.
+        """
+        # CODEX_HOME can also name a home that TokenPak made for one session.
+        join_unknown = (
+            join_unknown and paths.mode == MODE_SHARED and not _is_home_of_one_session(paths.home)
+        )
         home_fd: int | None = None
         owner_pid = pid if pid is not None else os.getpid()
         identity = _proc_identity(owner_pid, proc_root)
@@ -2487,12 +2533,23 @@ class SessionLease:
             sentinel and must not mutate it.
             """
             with _lease_guard(paths.home, home_fd=home_fd):
-                _recover_sentinel_temps(
+                may_join = join_unknown
+                if may_join and _sentinel_stat(paths.pid_sentinel, home_fd) is not None:
+                    record = read_pid_sentinel(paths.pid_sentinel, dir_fd=home_fd)
+                    # This path can be a second mount of a home that retention can delete.
+                    may_join = (
+                        record is not None
+                        and record.mode == MODE_SHARED
+                        and not _is_home_of_one_session(Path(record.home))
+                    )
+                if _recover_sentinel_temps(
                     paths.pid_sentinel,
                     dir_fd=home_fd,
                     proc_root=proc_root,
                     shared_home=paths.mode == MODE_SHARED,
-                )
+                    join_unknown=may_join,
+                ):
+                    return False
                 if _sentinel_stat(paths.pid_sentinel, home_fd) is not None:
                     existing = read_pid_sentinel(paths.pid_sentinel, dir_fd=home_fd)
                     if existing is None:
@@ -2508,6 +2565,9 @@ class SessionLease:
                         expected_home=paths.home,
                         proc_root=proc_root,
                     )
+                    if liveness == _PROCESS_UNKNOWN and may_join:
+                        _print_start_beside(paths.pid_sentinel, existing.pid)
+                        return False
                     if process_liveness == _PROCESS_LIVE and liveness != _PROCESS_LIVE:
                         raise HomeInUseError(
                             f"live {paths.pid_sentinel} is bound to another home; "
@@ -2526,8 +2586,8 @@ class SessionLease:
                         return False
                     if liveness == _PROCESS_UNKNOWN:
                         raise HomeInUseError(
-                            f"incomplete {paths.pid_sentinel} process evidence; "
-                            "refusing unsafe replacement"
+                            f"incomplete {paths.pid_sentinel} process evidence for "
+                            f"PID {existing.pid}; refusing unsafe replacement. {_SAFE_TO_REMOVE}"
                         )
                     _unlink_sentinel(paths.pid_sentinel, home_fd)
                 _write_sentinel_exclusive(paths.pid_sentinel, sentinel, dir_fd=home_fd)

@@ -148,7 +148,7 @@ def test_probe_absent_db_is_unlocked(codex_home):
 def test_probe_free_db_is_unlocked_without_sqlite_client(codex_home, tmp_path):
     _make_db(codex_home)
 
-    status = sl.probe(codex_home, proc_root=_complete_empty_proc(tmp_path))
+    status = sl.probe(codex_home, proc_root=_complete_empty_proc(tmp_path), platform_id="linux")
 
     assert status.exists is True
     assert status.locked is False
@@ -159,7 +159,7 @@ def test_probe_free_db_is_unlocked_without_sqlite_client(codex_home, tmp_path):
 def test_missing_proc_fails_closed_when_database_exists(codex_home, tmp_path):
     db = _make_db(codex_home)
 
-    status = sl.probe(codex_home, proc_root=tmp_path / "missing-proc")
+    status = sl.probe(codex_home, proc_root=tmp_path / "missing-proc", platform_id="linux")
 
     assert status.exists is True
     assert status.db_path == db
@@ -182,7 +182,7 @@ def test_unreadable_database_discovery_fails_closed(codex_home, tmp_path, monkey
 
     monkeypatch.setattr(Path, "iterdir", guarded_iterdir)
 
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
 
     assert status.exists is True
     assert status.locked is True
@@ -205,7 +205,7 @@ def test_unreadable_database_sidecar_target_fails_closed(codex_home, tmp_path, m
 
     monkeypatch.setattr(Path, "stat", guarded_stat)
 
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
 
     assert status.exists is True
     assert status.locked is True
@@ -224,7 +224,7 @@ def test_same_owner_unreadable_fd_scan_fails_closed(codex_home, tmp_path):
         with_fd_dir=False,
     )
 
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
 
     assert status.locked is True
     assert status.diagnostics_complete is False
@@ -242,7 +242,7 @@ def test_foreign_owner_unreadable_fd_scan_does_not_fail_closed(codex_home, tmp_p
         with_fd_dir=False,
     )
 
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
 
     assert status.locked is False
     assert status.diagnostics_complete is True
@@ -270,7 +270,7 @@ def test_same_owner_non_codex_unreadable_fd_is_ignored(codex_home, tmp_path, nam
     fd_dir = process / "fd"
     fd_dir.chmod(0)
     try:
-        status = sl.probe(codex_home, proc_root=proc_root)
+        status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
     finally:
         fd_dir.chmod(0o700)
 
@@ -292,7 +292,7 @@ def test_same_owner_codex_named_unreadable_fd_still_fails_closed(codex_home, tmp
     fd_dir = process / "fd"
     fd_dir.chmod(0)
     try:
-        status = sl.probe(codex_home, proc_root=proc_root)
+        status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
     finally:
         fd_dir.chmod(0o700)
 
@@ -311,7 +311,7 @@ def test_incomplete_inspection_detail_does_not_claim_lock_evidence(codex_home, t
         with_fd_dir=False,
     )
 
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
 
     assert status.locked is True
     assert status.diagnostics_complete is False
@@ -340,7 +340,7 @@ def test_same_owner_benign_process_nonpermission_fd_error_fails_closed(
         return original(path, **kwargs)
 
     monkeypatch.setattr(sl, "_bounded_directory_entries", fail_fd)
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
 
     assert status.locked is True
     assert status.diagnostics_complete is False
@@ -359,7 +359,7 @@ def test_same_owner_unreadable_wrapper_process_fails_closed(codex_home, tmp_path
         with_fd_dir=False,
     )
 
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
 
     assert status.locked is True
     assert status.diagnostics_complete is False
@@ -377,7 +377,7 @@ def test_known_dead_codex_process_does_not_make_scan_incomplete(codex_home, tmp_
         with_fd_dir=False,
     )
 
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
 
     assert status.locked is False
     assert status.diagnostics_complete is True
@@ -387,7 +387,7 @@ def test_probe_defaults_to_codex_home_env(codex_home, monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     _make_db(codex_home)
 
-    status = sl.probe(proc_root=_complete_empty_proc(tmp_path))
+    status = sl.probe(proc_root=_complete_empty_proc(tmp_path), platform_id="linux")
 
     assert status.home == codex_home
     assert status.locked is False
@@ -506,7 +506,7 @@ def test_synthetic_proc_shm_only_lock_names_holder_state(
     (process / "fdinfo" / "7").write_text(f"lock:\t{lock_row}\n")
     (proc_root / "locks").write_text(lock_row + "\n")
 
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
 
     assert status.locked is True
     assert status.db_path == db
@@ -532,7 +532,7 @@ def test_codex_pid_file_is_not_trusted_as_lock_attribution(codex_home, tmp_path)
     _make_db(codex_home)
     (codex_home / "codex.pid").write_text(f"{os.getpid()}\n")
 
-    status = sl.probe(codex_home, proc_root=_complete_empty_proc(tmp_path))
+    status = sl.probe(codex_home, proc_root=_complete_empty_proc(tmp_path), platform_id="linux")
 
     assert status.locked is False
     assert status.holder_pids == []
@@ -541,7 +541,7 @@ def test_codex_pid_file_is_not_trusted_as_lock_attribution(codex_home, tmp_path)
 def test_malformed_state_file_without_attachment_is_not_locked(codex_home, tmp_path):
     (codex_home / "state_42.sqlite").write_text("not a SQLite database")
 
-    status = sl.probe(codex_home, proc_root=_complete_empty_proc(tmp_path))
+    status = sl.probe(codex_home, proc_root=_complete_empty_proc(tmp_path), platform_id="linux")
 
     assert status.exists is True
     assert status.locked is False
@@ -643,7 +643,7 @@ def test_multiple_databases_scan_processes_once(codex_home, tmp_path, monkeypatc
         return original(*args, **kwargs)
 
     monkeypatch.setattr(sl, "_scan_fd_holders", counted)
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
 
     assert status.locked is False
     assert calls == 1
@@ -662,7 +662,7 @@ def test_target_inode_replacement_is_explicit_fail_closed(codex_home, tmp_path, 
         return result
 
     monkeypatch.setattr(sl, "_scan_fd_holders", replace_target)
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
 
     assert status.locked is True
     assert status.diagnostics_complete is False
@@ -680,7 +680,7 @@ def test_new_database_during_probe_is_explicit_fail_closed(codex_home, tmp_path,
         return result
 
     monkeypatch.setattr(sl, "_scan_fd_holders", add_database)
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
 
     assert status.locked is True
     assert "database_set_changed" in status.incomplete_reasons
@@ -710,6 +710,7 @@ def test_probe_deadline_and_database_limit_fail_closed(codex_home, tmp_path, mon
     _make_db(codex_home, "state_1.sqlite")
     status = sl.probe(
         codex_home,
+        platform_id="linux",
         proc_root=_complete_empty_proc(tmp_path),
         deadline=0,
         clock=lambda: 0,
@@ -721,7 +722,7 @@ def test_probe_deadline_and_database_limit_fail_closed(codex_home, tmp_path, mon
     _make_db(codex_home, "logs_1.sqlite")
     second = tmp_path / "second"
     second.mkdir()
-    status = sl.probe(codex_home, proc_root=_complete_empty_proc(second))
+    status = sl.probe(codex_home, proc_root=_complete_empty_proc(second), platform_id="linux")
     assert status.locked is True
     assert "database_limit" in status.incomplete_reasons
 
@@ -741,13 +742,13 @@ def test_process_and_fd_limits_are_explicit_fail_closed(codex_home, tmp_path, mo
     second.symlink_to(db)
 
     monkeypatch.setattr(sl, "_MAX_FDS_PER_PROCESS", 1)
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
     assert status.locked is True
     assert "fd_limit" in status.incomplete_reasons
 
     monkeypatch.setattr(sl, "_MAX_FDS_PER_PROCESS", 10)
     monkeypatch.setattr(sl, "_MAX_PROCESSES", 1)
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
     assert status.locked is True
     assert "process_limit" in status.incomplete_reasons
 
@@ -773,6 +774,7 @@ def test_deadline_expiring_after_snapshot_fails_closed_during_classification(
     monkeypatch.setattr(sl, "_revalidate_database_snapshot", expire_after_snapshot)
     status = sl.probe(
         codex_home,
+        platform_id="linux",
         proc_root=proc_root,
         deadline=1.0,
         clock=lambda: now[0],
@@ -813,7 +815,7 @@ def test_pid_reuse_during_unreadable_fd_scan_is_explicit_fail_closed(
 
     monkeypatch.setattr(sl, "_bounded_directory_entries", unreadable_fd)
     monkeypatch.setattr(sl, "_read_process_info", reused_pid)
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
 
     assert status.locked is True
     assert status.diagnostics_complete is False
@@ -831,7 +833,7 @@ def test_proc_lock_pid_is_attributed_without_fd_row(codex_home, tmp_path):
         f"{target.inode} {sl._SQLITE_PENDING_BYTE} {sl._SQLITE_PENDING_BYTE}\n"
     )
 
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
 
     assert status.locked is True
     assert status.diagnostics_complete is True
@@ -862,7 +864,7 @@ def test_proc_lock_pid_reuse_is_explicit_fail_closed(codex_home, tmp_path, monke
         return info
 
     monkeypatch.setattr(sl, "_read_process_info", reused)
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
 
     assert status.locked is True
     assert status.diagnostics_complete is False
@@ -900,7 +902,7 @@ def test_proc_lock_pid_reuse_during_fd_scan_is_explicit_fail_closed(
 
     monkeypatch.setattr(sl, "_read_process_info", reused_after_scan)
     monkeypatch.setattr(sl, "_scan_fd_holders", finish_scan)
-    status = sl.probe(codex_home, proc_root=proc_root)
+    status = sl.probe(codex_home, proc_root=proc_root, platform_id="linux")
 
     assert status.locked is True
     assert status.diagnostics_complete is False
