@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 from tokenpak.proxy.circuit_breaker import provider_from_url
 from tokenpak.proxy.tokenpak_guard.contracts import GuardOutcome, PendingRequest
+from tokenpak.proxy.tokenpak_guard.contracts import TIPDirective as _TIPDirective
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore
 from tokenpak.proxy.url_credentials import (
     CREDENTIAL_HEADERS,
@@ -40,6 +41,73 @@ def keep_held_credentials(headers: MutableMapping[str, str], held: PendingReques
     for name in CREDENTIAL_HEADERS.difference(names):
         if name in headers:
             del headers[name]
+
+
+def _remember_skip(route: str, tip: _TIPDirective | None) -> None:
+    """Bind the original explicit reroute choice to this one held request.
+
+    Only the host sets HELD_ROUTE. Older readers use just the address and
+    credential fields. The optional last element never goes on the wire.
+    """
+    if tip is not None and tip.reroute_skip and not tip.limit_only:
+        from tokenpak.proxy.tokenpak_guard.pending import HELD_ROUTE
+
+        HELD_ROUTE.set(json.dumps([*json.loads(route), "reroute=skip"]))
+
+
+def _replay_pause(
+    held: PendingRequest, body: bytes, tip: _TIPDirective | None
+) -> GuardOutcome | None:
+    """Recheck the current reroute policy on held bytes, before consuming the hold."""
+    from tokenpak.core import shared_json
+    from tokenpak.proxy.config import MONITOR_DB
+    from tokenpak.proxy.reroute import (
+        build_reroute_block_response,
+        evaluate_reroute,
+        load_reroute_config,
+    )
+
+    # No implicit exception for a legacy hold or an unfamiliar record.
+    if json.loads(held.held_route)[3:] == ["reroute=skip"]:
+        return None
+    if tip is not None and tip.reroute_skip and tip.allow_scope == "once":
+        return None
+    cfg = load_reroute_config()
+    if not cfg.enabled or cfg.mode != "enforce":
+        return None
+    payload = shared_json.read(body, "replace")
+    if not isinstance(payload, dict) or not (
+        isinstance(payload.get("messages"), list) or isinstance(payload.get("input"), (list, str))
+    ):
+        return None
+    decision = evaluate_reroute(
+        {**payload, "model": held.model},
+        db_path=MONITOR_DB,
+        session_id=held.session_id,
+        config=cfg,
+        include_handoff=False,
+        live_request=True,
+    )
+    if decision.action != "reroute":
+        return None
+    # A held request needs both choices. The ordinary reroute message suggests
+    # either directive alone, which cannot resolve both gates here.
+    response = json.loads(build_reroute_block_response(decision))
+    response["error"].update(
+        pending_id=held.pending_id,
+        message=(
+            "Session Reroute recommends a fresh session. TokenPakGuard still holds "
+            "the original request. Nothing was sent. Reply '[TPK: allow=once reroute=skip] "
+            "continue' to continue here once, or 'no' to cancel."
+        ),
+        bypass_directive="[TPK: allow=once reroute=skip]",
+    )
+    return GuardOutcome(
+        kind="block",
+        response_body=json.dumps(response).encode(),
+        http_status=402,
+        pending_id=held.pending_id,
+    )
 
 
 def _place(destination: str) -> str:

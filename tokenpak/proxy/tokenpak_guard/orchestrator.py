@@ -558,6 +558,7 @@ class _EvaluatorBodies:
     expected: Optional[bytes]
     audit_db_path: str
     released: list[str] = field(default_factory=list)
+    tip: Optional[TIPDirective] = None
 
     def run(
         self,
@@ -615,7 +616,7 @@ def _evaluator_bodies(
             expected = stripped
     elif not resent and _approves(tip, stripped, reply_at):
         expected = hold.raw_request_blob
-    return _EvaluatorBodies(stripped, hold, expected, cfg.audit_db_path)
+    return _EvaluatorBodies(stripped, hold, expected, cfg.audit_db_path, tip=tip)
 
 
 def prepare_inbound(
