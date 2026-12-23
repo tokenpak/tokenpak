@@ -18,6 +18,7 @@ import atexit
 import logging
 import os
 import queue
+import re
 import sqlite3
 import threading
 import time
@@ -36,6 +37,8 @@ EVENT_TYPES = frozenset(
     {
         "block",  # initial block stored as pending
         "hard_block",  # immutable hard ceiling
+        "rolling_cap_block",  # rolling cap, per agent or fleet-wide
+        "reservation_block",  # durable cap, found before the admission
         "warn",  # advisory warn band
         "allow",  # allow path with audit-worthy context (e.g. TIP bypass)
         "tip_bypass",  # TIP-authorized allow
@@ -87,6 +90,48 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     )
 
 
+# The values that a function of a directive takes. Free text is not one of them.
+_PLAIN_VALUE = re.compile(
+    r"once|15m|session|on|off|true|false|yes|no|skip|[01]|\$?[0-9]{1,12}(\.[0-9]{1,6})?[km]?_?(tokens?)?",
+    re.IGNORECASE,
+)
+
+
+def _tip_record(tip: Any) -> dict[str, Any]:
+    """The fields of a directive to store, without text that nothing has checked.
+
+    A directive is removed from the request before the secret scan reads the
+    final body. So its text is written again from the functions that TokenPak
+    knows, of unknown fields only the number is kept, and secrets in the free
+    ``reason`` are redacted.
+    """
+    from tokenpak.security.dlp import DLPScanner
+
+    from .directive import _KV_RE, DIRECTIVE_REGISTRY
+
+    fields = asdict(tip)
+    names = [f"{name}=parse_error" for name in DIRECTIVE_REGISTRY]
+    others = {name for name in tip.unknown_keys if isinstance(name, str)} - set(names)
+    fields["unknown_keys"] = [name for name in tip.unknown_keys if name not in others]
+    fields["unknown_fields"] = len(others) or None
+    if tip.raw:
+        head, _, inside = tip.raw.partition(":")
+        known, unknown = [], 0
+        for item in _KV_RE.finditer(inside.rsplit("]", 1)[0]):
+            name = item.group("key")
+            value = item.group("qval") or item.group("sval") or item.group("bval")
+            if name.lower() in DIRECTIVE_REGISTRY:
+                plain = value is not None and _PLAIN_VALUE.fullmatch(value)
+                known.append(f"{name}={value}" if plain else name)
+            else:
+                unknown += 1
+        fields["raw"] = f"{head}: {' '.join(known)}]"
+        fields["unknown_fields"] = unknown or None
+    if tip.reason:
+        fields["reason"] = DLPScanner(mode="redact").redact(tip.reason)
+    return {k: v for k, v in fields.items() if v not in (None, False, "", [])}
+
+
 def write_audit(
     audit_db_path: str,
     *,
@@ -115,9 +160,7 @@ def write_audit(
             tip_json = ""
             if tip is not None:
                 try:
-                    tip_json = _json_output.dumps(
-                        {k: v for k, v in asdict(tip).items() if v not in (None, False, "", [])}
-                    )
+                    tip_json = _json_output.dumps(_tip_record(tip))
                 except Exception:
                     tip_json = ""
             extra_json = ""

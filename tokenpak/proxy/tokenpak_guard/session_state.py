@@ -25,6 +25,7 @@ from typing import Optional
 from tokenpak import _paths
 from tokenpak.core._ledger_time import local_cutoff
 from tokenpak.core.reasoning import REASONING_EFFORTS
+from tokenpak.telemetry._sqlite_uri import readonly_uri
 
 _log = logging.getLogger(__name__)
 
@@ -191,7 +192,8 @@ def session_cumulative_cost(
         return 0.0
     cutoff_iso = local_cutoff(window_seconds)
     try:
-        conn = sqlite3.connect(str(p), timeout=5.0)
+        # Read-only: a file that goes away at this moment is not made again.
+        conn = sqlite3.connect(readonly_uri(p), uri=True, timeout=5.0)
         try:
             # "+" keeps the search on the timestamp index: the window is short
             # and a session can be long.

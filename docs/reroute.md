@@ -19,7 +19,7 @@ Prompt caching reduces repeated prefix reads by up to 90%, so continuing a warm 
 | Mode | Behavior |
 |------|----------|
 | `advise` *(default)* | Evaluates every proxied request locally with zero upstream calls, emits `X-TokenPak-Reroute*` response headers, and writes a ready-to-paste TIP Handoff Pak when cold-starting wins. Never blocks traffic. |
-| `enforce` | Pauses before provider send with HTTP `402` (`error.type = "tokenpak_reroute_recommended"`) carrying exact continue-vs-cold-start costs, break-even turns, and the generated `seed_prompt`. Prepend `[TIP: reroute=skip]` or `[TIP: allow=once]` to continue the current session anyway. |
+| `enforce` | A limit of TokenPakGuard that no approval can release (hard stop, rolling cap, session cap, reservation cap) answers first with its own refusal. Otherwise pauses before provider send with HTTP `402` (`error.type = "tokenpak_reroute_recommended"`) carrying exact continue-vs-cold-start costs, break-even turns, and the generated `seed_prompt`. Prepend `[TIP: reroute=skip]` or `[TIP: allow=once]` to continue the current session anyway. |
 | `off` | Disabled (`TOKENPAK_REROUTE_ENABLED=0` or `reroute.mode: off`). |
 
 ---

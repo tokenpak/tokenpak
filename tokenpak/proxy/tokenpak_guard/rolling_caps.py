@@ -65,7 +65,7 @@ import time
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, TypedDict
+from typing import Any, Optional, TypedDict
 
 from tokenpak import _paths
 from tokenpak.core._ledger_time import local_cutoff
@@ -288,8 +288,17 @@ def record_session_agent(session_id: str, agent_id: str) -> None:
     """
     if not session_id or not agent_id:
         return
-    with _SESSION_AGENT_LOCK:
-        _SESSION_AGENT[session_id] = (agent_id.lower(), time.time())
+    global _USAGE_GENERATION
+    agent = agent_id.lower()
+    with _ADMISSION_LOCK:  # No session moves while a cap check reads.
+        with _SESSION_AGENT_LOCK:
+            moved = _SESSION_AGENT.get(session_id, ("",))[0] != agent
+            _SESSION_AGENT[session_id] = (agent, time.time())
+        if moved:
+            # The recorded spend of the session counts for this agent from now on.
+            with _USAGE_CACHE_LOCK:
+                _USAGE_GENERATION += 1
+                _USAGE_CACHE.clear()
 
 
 def _warn_unmeasurable(message: str) -> None:
@@ -351,6 +360,20 @@ def _get_agents_for_window(window_seconds: int) -> dict[str, list[str]]:
                 continue
             out.setdefault(agent, []).append(sid)
     return out
+
+
+def _sessions_with(session_id: str, agent_id: str, window_seconds: int) -> list[str]:
+    """The sessions of ``agent_id`` if ``session_id`` were its own. Changes no mapping."""
+    cutoff = time.time() - float(window_seconds)
+    with _SESSION_AGENT_LOCK:
+        sessions = {
+            sid
+            for sid, (agent, last_seen) in _SESSION_AGENT.items()
+            if agent == agent_id.lower() and last_seen >= cutoff
+        }
+    if session_id:
+        sessions.add(session_id)
+    return sorted(sessions)
 
 
 def _all_input_sql(conn: sqlite3.Connection) -> str:
@@ -452,6 +475,16 @@ def _query_recorded_usage(
     }
 
 
+def _usage_key(agent_id: str, window_seconds: int, all_input: bool, path: Path) -> str:
+    return f"{agent_id}|{window_seconds}|{all_input}|{path}"
+
+
+def _cached_usage(key: str) -> Optional[RollingUsage]:
+    with _USAGE_CACHE_LOCK:
+        cached = _USAGE_CACHE.get(key)
+    return cached[1] if cached and cached[0] > time.time() else None
+
+
 def compute_rolling_usage(
     agent_id: str,
     window_seconds: int,
@@ -486,16 +519,29 @@ def compute_rolling_usage(
       phantom $0 during exactly the runaway/lock-contention case defeats
       the caps entirely.
     """
-    db_path = str(_path(monitor_db_path))
-    cache_key = f"{agent_id}|{window_seconds}|{all_input}|{db_path}"
+    p = _path(monitor_db_path)
+    cache_key = _usage_key(agent_id, window_seconds, all_input, p)
 
     now = time.time()
-    with _USAGE_CACHE_LOCK:
-        generation = _USAGE_GENERATION
-        cached = _USAGE_CACHE.get(cache_key)
-        if cached and cached[0] > now:
-            return cached[1]
+    generation = _USAGE_GENERATION
+    cached = _cached_usage(cache_key)
+    if cached is not None:
+        return cached
 
+    recorded = p.exists()
+    mapping = _get_agents_for_window(window_seconds) if agent_id else {}
+    usage = _read_rolling_usage(mapping.get(agent_id.lower(), []), window_seconds, p, all_input)
+    if usage is not None and recorded:
+        with _USAGE_CACHE_LOCK:
+            if generation == _USAGE_GENERATION:
+                _USAGE_CACHE[cache_key] = (now + _USAGE_CACHE_TTL_SEC, usage)
+    return usage
+
+
+def _read_rolling_usage(
+    sessions: list[str], window_seconds: int, p: Path, all_input: bool
+) -> Optional[RollingUsage]:
+    """Read the recorded usage of ``sessions`` and the fleet from the usage DB ``p``."""
     blank: RollingUsage = {
         "agent_cost_usd": 0.0,
         "agent_tokens_total": 0,
@@ -504,7 +550,6 @@ def compute_rolling_usage(
         "fleet_tokens_total": 0,
         "fleet_cache_read_tokens": 0,
     }
-    p = _path(monitor_db_path)
     if not p.exists():
         _log.info(
             "rolling_caps: usage DB %s does not exist yet (fresh install) — "
@@ -515,14 +560,8 @@ def compute_rolling_usage(
 
     cutoff_iso = local_cutoff(window_seconds)
     try:
-        mapping = _get_agents_for_window(window_seconds) if agent_id else {}
-        sessions = mapping.get(agent_id.lower(), [])
         with closing(sqlite3.connect(readonly_uri(p), uri=True, timeout=2.0)) as conn:
-            usage = _query_recorded_usage(conn, cutoff_iso, sessions, all_input=all_input)
-        with _USAGE_CACHE_LOCK:
-            if generation == _USAGE_GENERATION:
-                _USAGE_CACHE[cache_key] = (now + _USAGE_CACHE_TTL_SEC, usage)
-        return usage
+            return _query_recorded_usage(conn, cutoff_iso, sessions, all_input=all_input)
     except sqlite3.Error as e:
         _warn_unmeasurable(
             f"rolling_caps: usage DB {p} exists but could not be read "
@@ -720,6 +759,17 @@ def check_rolling_caps(
         )
 
 
+def _preview_rolling_caps(session_id: str, **check: Any) -> Optional[CapBreach]:
+    """The answer of :func:`check_rolling_caps` for ``session_id``, without any change.
+
+    Counts only the recorded spend. A request whose usage row is committed keeps
+    its in-flight entry until the monitor reports the commit, so both together
+    can count it twice. The admission counts the requests in flight and decides.
+    """
+    with _ADMISSION_LOCK:
+        return _check_rolling_caps(**check, preview_session=session_id)
+
+
 def _check_rolling_caps(
     agent_id: str,
     projected_cost_usd: float,
@@ -729,6 +779,7 @@ def _check_rolling_caps(
     config: RollingCapsConfig,
     *,
     monitor_db_path: Optional[str] = None,
+    preview_session: Optional[str] = None,
 ) -> Optional[CapBreach]:
     """Evaluate all configured rolling caps; return the FIRST breach or None.
 
@@ -749,10 +800,29 @@ def _check_rolling_caps(
     In-flight (admitted but not yet recorded) spend is ADDED to the
     DB-derived usage, so concurrent requests see each other's projected
     spend even within the usage-cache TTL.
+
+    With ``preview_session`` that session counts as one of the agent, and the
+    check changes no session mapping, usage cache or in-flight entry. It uses a
+    cached usage when the admission would.
     """
     if not config.enabled:
         return None
-    usage = compute_rolling_usage(agent_id, config.window_seconds, monitor_db_path=monitor_db_path)
+    if preview_session is None:
+        usage = compute_rolling_usage(
+            agent_id, config.window_seconds, monitor_db_path=monitor_db_path
+        )
+    else:
+        path = _path(monitor_db_path)
+        with _SESSION_AGENT_LOCK:
+            known = _SESSION_AGENT.get(preview_session, ("",))[0]
+        usage = None
+        if known == agent_id.lower() or not (agent_id and preview_session):
+            usage = _cached_usage(_usage_key(agent_id, config.window_seconds, False, path))
+        if usage is None:
+            sessions = (
+                _sessions_with(preview_session, agent_id, config.window_seconds) if agent_id else []
+            )
+            usage = _read_rolling_usage(sessions, config.window_seconds, path, False)
     if usage is None:
         # Usage DB present but unreadable — measurement failed, block.
         return CapBreach(
@@ -764,8 +834,9 @@ def _check_rolling_caps(
             projected_add=float(projected_cost_usd),
             retry_after_seconds=60,
         )
-    pending = _pending_spend_totals(agent_id)
-    if (
+    # A preview counts only the recorded spend.
+    pending = _pending_spend_totals(agent_id) if preview_session is None else None
+    if pending is not None and (
         pending["fleet_cost_usd"]
         or pending["fleet_tokens_total"]
         or pending["fleet_cache_read_tokens"]
@@ -889,6 +960,7 @@ def check_rolling_caps_and_admit(
     config: RollingCapsConfig,
     *,
     monitor_db_path: Optional[str] = None,
+    session_id: str = "",
 ) -> tuple[Optional[CapBreach], Optional[str]]:
     """Atomically check the caps and, on pass, register in-flight spend.
 
@@ -896,9 +968,11 @@ def check_rolling_caps_and_admit(
     pass against the same headroom before either registers. Returns
     ``(breach, None)`` on block, ``(None, ticket)`` on admission. The
     caller MUST eventually :func:`settle_pending_spend` the ticket (a TTL
-    backstop reclaims dropped tickets).
+    backstop reclaims dropped tickets). ``session_id`` is recorded for the
+    agent under the same lock, so its spend counts in this check.
     """
     with _ADMISSION_LOCK:
+        record_session_agent(session_id, agent_id)
         breach = check_rolling_caps(
             agent_id,
             projected_cost_usd,

@@ -123,7 +123,9 @@ class RequestAccounting:
         *,
         precomputed_estimate=None,
         precomputed_decision=None,
+        preview: bool = False,
     ) -> GuardOutcome | None:
+        """Reserve the projected spend; a refusal is returned. A preview reserves nothing."""
         if self.store is None:
             return None
         from tokenpak.proxy.request_pipeline import _resolve_agent_id, _resolve_session_id
@@ -235,7 +237,7 @@ class RequestAccounting:
                 if key.startswith("rolling_caps_per_")
             },
         )
-        self.ref, breach = self.store.reserve(
+        ref, breach = self.store.reserve(
             session_id=self.session_id,
             agent_id=self.agent_id,
             owner_instance_id=self.owner_id,
@@ -243,7 +245,10 @@ class RequestAccounting:
             projection=projection,
             caps=caps,
             ttl_seconds=self.config.reservation_ttl_seconds,
+            preview=preview,
         )
+        if not preview:
+            self.ref = ref
         if breach:
             payload = {
                 "error": {
