@@ -203,7 +203,7 @@ class TaskSession:
             )
             allowed = (
                 binding.version == service._policy.version
-                and service._current(binding, now)
+                and service._current(binding, now, "related_sessions", root)
                 and root is not None
                 and not root.artifact
                 and service._permits(actor, root, Right.DISCOVER, now)
