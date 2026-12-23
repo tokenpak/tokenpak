@@ -279,6 +279,45 @@ def _previous_route(env: Dict[str, Any], original: Optional[Dict[str, Any]]) -> 
             env[_INSTALLED_MODE_KEY] = f"route:{stamp}"
 
 
+_UNKNOWN_MODE_NOTE = (
+    "Warning: kept permissions.defaultMode because ownership is unknown. "
+    "Compare it with your pre-install settings backup before changing it."
+)
+
+
+def _route_mode_note(settings: Dict[str, Any]) -> str:
+    """Follow only this route's backups for a warning, never for permission ownership."""
+    perms = settings.get("permissions")
+    if not isinstance(perms, dict) or "defaultMode" not in perms:
+        return ""
+    path = _settings_path()
+    seen: set[str] = set()
+    while (stamp := _route_stamp(settings)) is not None:
+        if stamp == "0":
+            return ""
+        backup = path.with_name(f"{path.name}.bak.{stamp}")
+        try:
+            if stamp in seen or backup.is_symlink() or not backup.is_file():
+                return _UNKNOWN_MODE_NOTE
+            seen.add(stamp)
+            settings = _load_settings_for_update(backup)
+        except (OSError, ClaudeSettingsError, RecursionError):
+            return _UNKNOWN_MODE_NOTE
+        prior = settings.get("permissions")
+        if (
+            not isinstance(prior, dict)
+            or "defaultMode" not in prior
+            or prior["defaultMode"] != perms["defaultMode"]
+            or _mode_record(settings)
+        ):
+            # A later user edit or an explicit tier ends the legacy question.
+            return ""
+    env = settings.get("env")
+    if seen and isinstance(env, dict) and _INSTALLED_BASE_URL_KEY in env:
+        return _UNKNOWN_MODE_NOTE
+    return ""
+
+
 def _undo_integrated_mode(
     settings: Dict[str, Any], original: Optional[Dict[str, Any]] = None
 ) -> str:
@@ -289,8 +328,9 @@ def _undo_integrated_mode(
     if not record:
         if _route_stamp(settings) is not None:
             assert isinstance(env, dict)
+            note = _route_mode_note(settings)
             _previous_route(env, original)
-            return ""
+            return note
         if (
             isinstance(env, dict)
             and _INSTALLED_BASE_URL_KEY in env
@@ -303,10 +343,7 @@ def _undo_integrated_mode(
                     return ""
             # A backup and a tier name alone cannot distinguish an older
             # integration from a later independent user choice.
-            return (
-                "Warning: kept permissions.defaultMode because ownership is unknown. "
-                "Compare it with your pre-install settings backup before changing it."
-            )
+            return _UNKNOWN_MODE_NOTE
         return ""
     mode, stamp, _ = record
     assert isinstance(env, dict)

@@ -231,6 +231,110 @@ def test_legacy_permission_ownership_is_not_inferred(tmp_home, undo, capsys):
     assert json.loads(path.read_bytes())["permissions"]["defaultMode"] == "acceptEdits"
 
 
+@pytest.mark.parametrize("step", ["apply", "guided", "fleet", "preview", "uninstall", "revert"])
+@pytest.mark.parametrize("reroute", [False, True])
+def test_route_only_reapply_reports_legacy_permission_uncertainty(
+    tmp_home, capsys, monkeypatch, step, reroute
+):
+    from tokenpak.cli.commands import install, integrate, uninstall
+
+    path = _seed_claude(tmp_home)
+    data = json.loads(path.read_bytes())
+    data["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(data))
+    install._backup_settings()
+    data["permissions"]["defaultMode"] = "acceptEdits"
+    data["env"].update(
+        ANTHROPIC_BASE_URL=PROXY, TOKENPAK_INSTALLED_BASE_URL=PROXY, TOKENPAK_PROFILE="balanced"
+    )
+    path.write_text(json.dumps(data))
+    assert run_integrate(_args()) == 0
+    capsys.readouterr()
+    args = _args(proxy_url="http://localhost:9901" if reroute else PROXY)
+    if step == "guided":
+        args.apply = False
+        monkeypatch.setattr(integrate, "_is_interactive", lambda: True)
+        monkeypatch.setattr(integrate, "_is_no_tui", lambda: False)
+        monkeypatch.setattr(integrate, "_tty_confirm", lambda prompt: True)
+        monkeypatch.setattr(integrate._find("claude-code"), "detector", lambda: None)
+    elif step == "fleet":
+        args.tier, args.yes = "fleet", True
+        monkeypatch.setattr(perms, "set_fleet_mode", lambda *args: None)
+    assert run_integrate(args) == 0
+    note = capsys.readouterr().out
+    before = path.read_bytes()
+    if step == "preview":
+        note = uninstall._routing_status()[1]
+        assert path.read_bytes() == before
+    elif step == "uninstall":
+        status, note = uninstall._unroute_settings()
+        assert status == "done"
+    elif step == "revert":
+        assert run_integrate(_args(apply=False, revert=True)) == 0
+        note = capsys.readouterr().out
+    after = json.loads(path.read_bytes())
+    assert after["permissions"] == data["permissions"]
+    assert after["env"]["KEEP"] == "yes"
+    assert install._mode_record(after) is None
+    assert "permissions.defaultMode" in note and "ownership is unknown" in note
+    assert "backup" in note
+
+
+@pytest.mark.parametrize("choice", ["edit", "delete", "tier"])
+def test_legacy_reapply_respects_a_later_choice(tmp_home, choice, capsys):
+    from tokenpak.cli.commands import uninstall
+
+    path = _seed_claude(tmp_home)
+    data = json.loads(path.read_bytes())
+    data["permissions"]["defaultMode"] = "acceptEdits"
+    data["env"].update(ANTHROPIC_BASE_URL=PROXY, TOKENPAK_INSTALLED_BASE_URL=PROXY)
+    path.write_text(json.dumps(data))
+    assert run_integrate(_args()) == 0
+    capsys.readouterr()
+    if choice == "tier":
+        assert run_integrate(_args(tier="strict")) == 0
+        assert json.loads(path.read_bytes())["permissions"]["defaultMode"] == "default"
+        assert "ownership is unknown" not in capsys.readouterr().out
+    else:
+        live = json.loads(path.read_bytes())
+        if choice == "delete":
+            live["permissions"].pop("defaultMode")
+        else:
+            live["permissions"]["defaultMode"] = "plan"
+        data["permissions"] = live["permissions"]
+        path.write_text(json.dumps(live))
+    status, note = uninstall._unroute_settings()
+    assert status == "done" and "ownership is unknown" not in note
+    assert json.loads(path.read_bytes())["permissions"] == data["permissions"]
+
+
+@pytest.mark.parametrize("state", ["missing", "invalid", "cycle"])
+@pytest.mark.timeout(5)
+def test_unavailable_route_history_cannot_silently_clear_a_permission(tmp_home, state):
+    from tokenpak.cli.commands import install, uninstall
+
+    path = _seed_claude(tmp_home)
+    data = json.loads(path.read_bytes())
+    data["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(data))
+    assert run_integrate(_args()) == 0
+    stamp = install._route_stamp(json.loads(path.read_bytes()))
+    assert stamp and stamp != "0"
+    linked = path.with_name(f"{path.name}.bak.{stamp}")
+    if state == "missing":
+        linked.unlink()
+    elif state == "invalid":
+        linked.write_text("{")
+    else:
+        linked.write_bytes(path.read_bytes())
+    before = path.read_bytes()
+    assert "ownership is unknown" in uninstall._routing_status()[1]
+    assert path.read_bytes() == before
+    status, note = uninstall._unroute_settings()
+    assert status == "done" and "ownership is unknown" in note
+    assert json.loads(path.read_bytes())["permissions"] == data["permissions"]
+
+
 @pytest.mark.parametrize("backup", ["missing", "legacy"])
 def test_bad_backup_cannot_trigger_a_tier_write(tmp_home, backup, monkeypatch):
     from tokenpak.cli.commands import install
