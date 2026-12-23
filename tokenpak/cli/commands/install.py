@@ -170,27 +170,30 @@ def _valid_mode_stamp(stamp: str) -> bool:
     return stamp.isascii() and stamp.isdigit() and len(stamp) <= 20
 
 
-def _mode_record(settings: Dict[str, Any]) -> tuple[str, str] | None:
-    """Return only an installed mode and the numeric ID of the pre-install backup."""
+def _mode_record(settings: Dict[str, Any]) -> tuple[str, str, str] | None:
+    """Return installed mode, first backup for uninstall and current backup for revert."""
     from .permissions import CLAUDE_MODE_TO_TIER
 
     env = settings.get("env")
     raw = env.get(_INSTALLED_MODE_KEY) if isinstance(env, dict) else None
     if not isinstance(raw, str):
         return None
-    mode, _, stamp = raw.partition(":")
-    if mode in CLAUDE_MODE_TO_TIER and _valid_mode_stamp(stamp):
-        return mode, stamp
+    mode, _, stamps = raw.partition(":")
+    first, sep, latest = stamps.partition(":")
+    if not sep:
+        latest = first
+    if mode in CLAUDE_MODE_TO_TIER and _valid_mode_stamp(first) and _valid_mode_stamp(latest):
+        return mode, first, latest
     return None
 
 
 def _record_integrated_mode(settings: Dict[str, Any], mode: str, stamp: str) -> None:
     """Save the ownership marker in the same atomic write as the new mode."""
     record = _mode_record(settings)
+    first = stamp
     if record and settings["permissions"].get("defaultMode") == record[0]:
-        # Repeated explicit installs still undo to the user's original mode.
-        stamp = record[1]
-    settings["env"][_INSTALLED_MODE_KEY] = f"{mode}:{stamp}"
+        first = record[1]
+    settings["env"][_INSTALLED_MODE_KEY] = f"{mode}:{first}:{stamp}"
 
 
 def _undo_integrated_mode(
@@ -214,7 +217,7 @@ def _undo_integrated_mode(
                 "Compare it with your pre-install settings backup before changing it."
             )
         return ""
-    mode, stamp = record
+    mode, stamp, _ = record
     assert isinstance(env, dict)
     if not isinstance(perms, dict) or perms.get("defaultMode") != mode:
         del env[_INSTALLED_MODE_KEY]
@@ -239,6 +242,11 @@ def _undo_integrated_mode(
                 raise _ModeRecoveryError(
                     f"permissions.defaultMode unchanged. Repair unreadable {backup.name} and retry uninstall."
                 ) from exc
+    prior_permissions = original.get("permissions", {})
+    if not isinstance(prior_permissions, dict) or (
+        "defaultMode" in prior_permissions and not isinstance(prior_permissions["defaultMode"], str)
+    ):
+        raise _ModeRecoveryError("Invalid permissions in the backup. Repair it and retry.")
     del env[_INSTALLED_MODE_KEY]
     if reverting and _mode_record(original):
         # Reverting one apply leaves an earlier integration in place.
