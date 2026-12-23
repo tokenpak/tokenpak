@@ -205,25 +205,39 @@ def _record_integrated_mode(settings: Dict[str, Any], mode: str, stamp: str) -> 
     settings["env"][_INSTALLED_MODE_KEY] = f"{mode}:{first}:{stamp}"
 
 
+def _retire_stale_mode(settings: Dict[str, Any]) -> None:
+    """An observed user edit permanently ends ownership for this apply."""
+    record = _mode_record(settings)
+    perms = settings.get("permissions")
+    if record and (not isinstance(perms, dict) or perms.get("defaultMode") != record[0]):
+        settings["env"][_INSTALLED_MODE_KEY] = f"route:{record[2]}"
+
+
 def _advance_route_record(
     settings: Dict[str, Any], backup: Optional[Path], *, integrating: bool = False
 ) -> None:
-    """Keep the first uninstall snapshot and pin only a still-owned mode to this step."""
+    """Preserve the route undo chain independently of permission ownership."""
+    _retire_stale_mode(settings)
     record = _mode_record(settings)
-    if not record:
-        if integrating or _route_stamp(settings) is not None:
-            if not integrating and backup is None:
-                raise _ModeRecoveryError("Missing settings backup for a route update.")
-            stamp = backup.suffix[1:] if backup else "0"
-            settings["env"][_INSTALLED_MODE_KEY] = f"route:{stamp}"
+    if not (integrating or record or _route_stamp(settings) is not None):
         return
-    perms = settings.get("permissions")
-    if not isinstance(perms, dict) or perms.get("defaultMode") != record[0]:
-        settings["env"].pop(_INSTALLED_MODE_KEY, None)
-        return
-    if backup is None or not _valid_mode_stamp(backup.suffix[1:]) or backup.suffix == ".0":
+    stamp = backup.suffix[1:] if backup else "0"
+    if not _valid_mode_stamp(stamp) or (stamp == "0" and (backup or not integrating)):
         raise _ModeRecoveryError("Cannot record a route change without a valid settings backup.")
-    _record_integrated_mode(settings, record[0], backup.suffix[1:])
+    if record:
+        _record_integrated_mode(settings, record[0], stamp)
+    else:
+        settings["env"][_INSTALLED_MODE_KEY] = f"route:{stamp}"
+
+
+def _previous_route(env: Dict[str, Any], original: Optional[Dict[str, Any]]) -> None:
+    """Pop the current step without reviving previously relinquished permissions."""
+    env.pop(_INSTALLED_MODE_KEY, None)
+    if original is not None:
+        previous = _mode_record(original)
+        stamp = previous[2] if previous else _route_stamp(original)
+        if stamp is not None:
+            env[_INSTALLED_MODE_KEY] = f"route:{stamp}"
 
 
 def _undo_integrated_mode(
@@ -236,9 +250,7 @@ def _undo_integrated_mode(
     if not record:
         if _route_stamp(settings) is not None:
             assert isinstance(env, dict)
-            del env[_INSTALLED_MODE_KEY]
-            if original is not None and _route_stamp(original) is not None:
-                env[_INSTALLED_MODE_KEY] = original["env"][_INSTALLED_MODE_KEY]
+            _previous_route(env, original)
             return ""
         if (
             isinstance(env, dict)
@@ -260,7 +272,7 @@ def _undo_integrated_mode(
     mode, stamp, _ = record
     assert isinstance(env, dict)
     if not isinstance(perms, dict) or perms.get("defaultMode") != mode:
-        del env[_INSTALLED_MODE_KEY]
+        _previous_route(env, original)
         return "kept the user's later permission setting"
 
     reverting = original is not None
@@ -287,11 +299,9 @@ def _undo_integrated_mode(
         "defaultMode" in prior_permissions and not isinstance(prior_permissions["defaultMode"], str)
     ):
         raise _ModeRecoveryError("Invalid permissions in the backup. Repair it and retry.")
-    del env[_INSTALLED_MODE_KEY]
+    _previous_route(env, original if reverting else None)
     previous_record = _mode_record(original) if reverting else None
-    if reverting and _route_stamp(original) is not None:
-        env[_INSTALLED_MODE_KEY] = original["env"][_INSTALLED_MODE_KEY]
-    elif previous_record and prior_permissions.get("defaultMode") == previous_record[0]:
+    if previous_record and prior_permissions.get("defaultMode") == previous_record[0]:
         # Reverting one apply leaves an earlier integration in place.
         env[_INSTALLED_MODE_KEY] = original["env"][_INSTALLED_MODE_KEY]
 
