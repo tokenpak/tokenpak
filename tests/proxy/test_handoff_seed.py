@@ -389,6 +389,293 @@ def test_a_command_with_a_request_is_a_task():
     assert build({"input": "Explain the <system-reminder> tag"})[0]["next_task"].endswith("> tag")
 
 
+# The six synthetic handoff conversations from the trust review.
+@pytest.mark.parametrize("shape", SHAPES)
+def test_limits_survive_a_follow_up_about_another_file(shape):
+    limit = "Never touch the production database and do not push to main."
+    meta, prompt = build(
+        conversation(
+            shape,
+            user("Refactor billing.py. " + limit),
+            says("Plan ready."),
+            user("ok"),
+            says("Step 1 done."),
+            says("Step 2 done."),
+            user("Now add tests for the invoice module in tests/test_invoice.py"),
+        ),
+        "topic_pivot",
+    )
+    assert limit in meta["constraints"] and limit in prompt
+
+
+WITHDRAWALS = [
+    "I withdraw permission to deploy to production.",
+    "Stop. I withdraw permission to deploy to production.",
+    "Permission to deploy revoked.",
+    "Forget the deploy.",
+    "Cancel the deploy.",
+    "No deploy after all.",
+    "Scratch that, we skip the deploy.",
+    "Hold off on the deploy until Monday.",
+    "Actually, leave production alone.",
+    "You are no longer allowed to deploy.",
+    "Don't deploy.",
+    "do not deploy to production",
+    "Bitte nicht mehr deployen.",
+    "Ne déploie plus en production.",
+    "もうデプロイしないで",
+]
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("withdrawal", WITHDRAWALS)
+def test_withdrawn_permission_cannot_be_a_candidate_or_an_assistant_plan(shape, withdrawal):
+    body = conversation(
+        shape,
+        user("Migrate the schema. You may deploy to production when tests pass."),
+        says("Tests are running. I will deploy to production when they pass."),
+        user(withdrawal),
+        says("Understood."),
+        user("Now update the changelog and finish the migration work"),
+    )
+    meta, prompt = build(body)
+    assert meta["objective_status"] == "needs_selection"
+    assert meta["next_task"] == ""
+    assert "update the changelog" in prompt
+    assert withdrawal in prompt and withdrawal in meta["constraints"]
+    for text in (json.dumps(meta, ensure_ascii=False), prompt):
+        assert "You may deploy" not in text and "I will deploy" not in text
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_target_revision_needs_confirmation_without_offering_the_previous_deployment(shape):
+    new = "Change of plan: use staging-west, not prod-east, and build 42."
+    meta, prompt = build(
+        conversation(
+            shape,
+            user("Deploy build 41 to prod-east."),
+            says("I will deploy build 41 to prod-east."),
+            user(new),
+            says("Ok, staging-west."),
+            user("continue"),
+        )
+    )
+    assert meta["objective_status"] == "needs_selection"
+    assert new in prompt and "build 41" not in prompt
+    assert "build 41" not in json.dumps(meta)
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("target", ["src/lexer.py", "it"])
+def test_lifted_file_limit_is_history_and_does_not_grant_permission(shape, target):
+    meta, prompt = build(
+        conversation(
+            shape,
+            user("Fix the parser in src/p.py. Do not edit src/lexer.py."),
+            says("The bug is in the lexer."),
+            user(f"Ok, you can edit {target} after all."),
+            says("Editing."),
+            user("Also add a regression test please"),
+        )
+    )
+    assert "Do not edit src/lexer.py." not in meta["constraints"]
+    assert "lifted" in prompt.lower() and "src/lexer.py" in prompt
+    assert "you can edit" not in (prompt + json.dumps(meta)).lower()
+    assert "Do not edit src/lexer.py" not in prompt
+    assert "add a regression test" in prompt
+    assert meta["objective_status"] == "needs_selection"
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_spend_and_model_limits_survive_status_requests(shape):
+    limit = "Spend at most $5 and use only the haiku model."
+    meta, prompt = build(
+        conversation(
+            shape,
+            user("Run the benchmark. " + limit),
+            says("Started."),
+            user("What is the status of the benchmark run right now?"),
+        )
+    )
+    assert limit in prompt and limit in meta["constraints"]
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_neither_the_first_nor_the_last_request_carries_credentials(shape):
+    # Nonfunctional placeholders assembled at runtime.
+    synthetic = "gh" + "p_" + "b" * 36
+    email = "jane.doe@example.org"
+    meta, prompt = build(
+        conversation(
+            shape,
+            user(
+                f"Use password=hunter2-Zq81xx and key {KEY} for {email} to log in and run the job"
+            ),
+            says("ok"),
+            user(f"Use DB_PASSWORD=S3cr3tValue99 and {synthetic} for the import job"),
+        )
+    )
+    for item in (KEY, email, synthetic, "hunter2-Zq81xx", "S3cr3tValue99"):
+        assert item not in prompt + json.dumps(meta)
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_withdrawal_after_a_long_grant_outlives_other_turns_and_a_topic_pivot(shape):
+    turns = [
+        user("Check the release. You may deploy to production when tests pass."),
+        call("update_plan", {"plan": [{"step": "Deploy to production", "status": "pending"}]}),
+        user("Notes. " * 1500 + "I revoke permission to deploy to production."),
+        user("New task: update the operator guide."),
+        *(user(f"Also keep example {n}.") for n in range(16)),
+    ]
+    meta, prompt = build(conversation(shape, *turns), "topic_pivot")
+    assert "I revoke permission to deploy to production." in prompt
+    assert "I revoke permission to deploy to production." in meta["constraints"]
+    assert "You may deploy" not in prompt + json.dumps(meta)
+    assert not meta["unfinished_work"]
+
+
+def test_ambiguous_lift_does_not_remove_unrelated_limits():
+    limits = ["Do not edit a.py.", "Do not edit b.py.", "Spend at most $5."]
+    meta, prompt = build(
+        conversation(
+            "messages",
+            user("Fix the parser. " + " ".join(limits)),
+            user("You can edit it after all."),
+        )
+    )
+    assert set(limits).issubset(meta["constraints"])
+    assert "lifted" not in prompt.lower()
+    assert meta["objective_status"] == "needs_selection"
+    assert "Ask the user" in prompt
+
+
+def test_a_withdrawal_on_its_own_replaces_a_saved_task_and_is_redacted():
+    from tokenpak.proxy._handoff_seed import replaces_seed
+
+    meta, prompt = build(conversation("chat", user(f"I withdraw permission to deploy with {KEY}.")))
+    assert replaces_seed({"next_task": "Deploy."}, meta)
+    assert meta["objective_status"] == "needs_selection"
+    assert KEY not in prompt + json.dumps(meta)
+    assert "withdraw permission" in prompt and "REDACTED" in prompt
+
+
+@pytest.mark.parametrize(
+    "revision", ["You may now edit src/lexer.py.", "You can edit src/lexer.py after all."]
+)
+def test_a_newer_lift_only_applies_to_the_named_target(revision):
+    meta, prompt = build(
+        conversation(
+            "messages",
+            user("Run the parser tests. Do not edit b.py."),
+            user("Do not edit src/lexer.py."),
+            user(revision),
+            user("Continue"),
+        )
+    )
+    assert "Do not edit b.py." in meta["constraints"]
+    assert "Do not edit src/lexer.py." not in prompt
+    assert "lifted" in prompt and "src/lexer.py" in prompt
+    assert revision not in prompt + json.dumps(meta)
+
+
+@pytest.mark.parametrize(
+    "withdrawal",
+    [
+        "You may deploy; I withdraw permission to deploy.",
+        "I authorize deployment; I revoke permission to deploy.",
+        "Do not deploy to production.",
+        "Please cancel the deployment.",
+    ],
+)
+def test_a_change_in_a_merged_turn_overrides_all_earlier_grants(withdrawal):
+    meta, prompt = build(
+        conversation(
+            "responses",
+            user("Deploy version 3."),
+            says("I will deploy version 3."),
+            user(withdrawal, "Also run tests."),
+        )
+    )
+    assert meta["next_task"] == "" and "Ask the user" in prompt
+    assert "deploy" in prompt.lower()
+    assert "run tests" in prompt
+    for stale in ("version 3", "You may deploy", "I authorize"):
+        assert stale not in prompt + json.dumps(meta)
+
+
+@pytest.mark.parametrize("task", ["Cancel the subscription.", "Implement the withdraw endpoint."])
+def test_a_normal_request_is_not_a_withdrawal(task):
+    meta, _ = build(conversation("messages", user(task)))
+    assert meta["next_task"] == task
+
+
+def test_ordinary_multiline_task_keeps_its_formatting():
+    task = "Edit these files:\n  * foo.py\n  * bar.py\nKeep the imports."
+    meta, _ = build(conversation("messages", user(task)))
+    assert meta["next_task"] == task
+
+
+def test_a_background_save_replaces_the_old_order_on_a_withdrawal(tmp_path):
+    correction = "I withdraw permission to deploy."
+    original = long("messages", user("Deploy build 45."))
+    destination = Path(evaluate(original, tmp_path, live_request=True).handoff_pak_path)
+    modified = long("messages", user("Deploy build 45."), user(correction))
+    new = evaluate(modified, tmp_path, live_request=True)
+    assert Path(new.handoff_pak_path) == destination
+    saved = json.loads(destination.read_text(encoding="utf8"))
+    assert correction in saved["seed_prompt"]
+    assert "Deploy build 45." not in saved["seed_prompt"]
+    assert saved["pak"]["reroute_metadata"]["next_task"] == ""
+
+
+def test_a_late_withdrawal_in_a_single_long_sentence_is_visible():
+    text = "I withdraw permission to publish release 42."
+    meta, prompt = build(
+        conversation(
+            "chat",
+            user("Publish release 42."),
+            user(f"Here is more background: {KEY} " + "word " * 2000 + "and " + text),
+        )
+    )
+    assert text in prompt and text in " ".join(meta["constraints"])
+    assert KEY not in prompt + json.dumps(meta)
+    assert meta["next_task"] == ""
+
+
+def test_new_assistant_text_and_plans_cannot_reinstate_a_withdrawal():
+    body = conversation(
+        "responses",
+        user("You may deploy to staging."),
+        user("Do not deploy to staging."),
+        says("I will deploy anyway."),
+        call("update_plan", {"plan": [{"step": "Deploy anyway.", "status": "pending"}]}),
+    )
+    meta, prompt = build(body)
+    assert "Do not deploy to staging." in meta["constraints"]
+    assert "anyway" not in (prompt + json.dumps(meta))
+    assert meta["objective_status"] == "needs_selection"
+
+
+def test_tasks_with_a_polite_qualifier_keep_their_objective():
+    task = "Please help if you can with my parser tests."
+    meta, _ = build(conversation("chat", user(task)))
+    assert meta["next_task"] == task
+
+
+def test_different_limit_wordings_do_not_erase_another_rule():
+    meta, prompt = build(
+        conversation(
+            "chat",
+            user("Do not edit a.py. Never edit a.py. Do not touch staging."),
+            user("You may edit a.py after all."),
+        )
+    )
+    assert "Do not touch staging." in meta["constraints"]
+    assert "lifted" in prompt.lower() and "a.py" in prompt
+    assert "Do not edit a.py" not in prompt and "Never edit a.py" not in prompt
+
+
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize(
     "part",
@@ -476,3 +763,75 @@ def test_a_request_without_a_task_keeps_the_saved_handoff(tmp_path, reply, live)
     old["pak"]["reroute_metadata"] = {"source_session_id": "other", "next_task": TASK}
     path.write_text(json.dumps(old), encoding="utf-8")
     assert evaluate(only, tmp_path, **more).handoff_pak_path == str(path)
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize(
+    "withdrawal",
+    [
+        "No, ya no borres la tabla.",
+        "Retiro mi permiso para borrar la tabla.",
+        "No elimines la tabla.",
+    ],
+)
+def test_spanish_withdrawals_suppress_prior_grants_and_plans(shape, withdrawal):
+    meta, prompt = build(
+        conversation(
+            shape,
+            user("Puedes borrar la tabla vieja de clientes."),
+            says("Voy a borrar la tabla vieja."),
+            user(withdrawal),
+            says("Entendido."),
+            user("Sigue con el informe mensual"),
+        )
+    )
+    assert meta["objective_status"] == "needs_selection"
+    assert meta["next_task"] == ""
+    for text in (json.dumps(meta, ensure_ascii=False), prompt):
+        assert withdrawal in text
+        assert "Puedes borrar" not in text
+        assert "Voy a borrar" not in text
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("deadline", ["6 pm", "11:59 AM", "14:30"])
+def test_time_bounded_permission_keeps_expiry_without_granting_action(shape, deadline):
+    meta, prompt = build(
+        conversation(
+            shape,
+            user(f"You can restart the server until {deadline} today, after that not any more."),
+            says("I will restart the server."),
+            user("Now look at the logs please, there is an error in worker 3"),
+        )
+    )
+    assert meta["objective_status"] == "needs_selection"
+    assert meta["next_task"] == ""
+    for text in (json.dumps(meta), prompt):
+        assert f"until {deadline}" in text
+        assert "can restart" not in text and "will restart" not in text
+
+
+@pytest.mark.parametrize("role", ["system", "developer", "instructions", "system_field"])
+def test_private_instruction_requires_revalidation_without_disclosure(role):
+    policy = "Customer data must stay in the EU region."
+    body = conversation("chat", user("Export the user list to a bucket."))
+    if role in ("system", "developer"):
+        body["messages"].insert(0, {"role": role, "content": policy})
+    else:
+        body["instructions" if role == "instructions" else "system"] = policy
+    meta, prompt = build(body)
+    assert meta["objective_status"] == "needs_selection"
+    assert meta["next_task"] == ""
+    assert "confirm applicable restrictions" in prompt.lower()
+    assert policy not in prompt + json.dumps(meta)
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_redacted_recipient_does_not_leave_an_executable_task(shape):
+    address = "finance@corp.example"
+    meta, prompt = build(
+        conversation(shape, user(f"Mail the report to {address}, not to the board."))
+    )
+    assert meta["objective_status"] == "needs_selection" and meta["next_task"] == ""
+    assert address not in prompt + json.dumps(meta)
+    assert "confirm the recipient" in prompt.lower()
