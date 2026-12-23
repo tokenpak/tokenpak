@@ -21,13 +21,14 @@ from typing import Any, Callable
 import httpx
 import pytest
 
-from tokenpak.proxy import circuit_breaker
+from tokenpak.proxy import circuit_breaker, held_route
 from tokenpak.proxy import server as server_module
 from tokenpak.proxy import tokenpak_guard as guard
 from tokenpak.proxy.monitor import Monitor
 from tokenpak.proxy.reroute import ERR_REROUTE_RECOMMENDED
 from tokenpak.proxy.server import ProxyServer
 from tokenpak.proxy.tokenpak_guard import _sqlite, orchestrator, rolling_caps, usage_anchor
+from tokenpak.proxy.tokenpak_guard.intent import approval_turn
 from tokenpak.proxy.tokenpak_guard.pending import reset_schema_cache_for_testing
 from tokenpak.proxy.tokenpak_guard.reservation import ReservationStore
 
@@ -471,6 +472,51 @@ def test_a_repeated_approval_cannot_copy_its_skip_to_the_next_hold(rig, monkeypa
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("second_is_retry", [False, True])
+def test_spent_combined_reply_cannot_change_another_pending_hold(
+    rig, monkeypatch, wrapped, second_is_retry
+):
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    first = _error(r.post(_request()))
+    [blob] = r.rows("pending_requests", "raw_request_blob")
+    reply = _request()
+    reply["messages"].append({"role": "user", "content": "[TPK: allow=once reroute=skip] continue"})
+    turn = approval_turn(json.dumps(reply).encode())
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    assert r.post(reply).status_code == 200
+    assert r.rows("expired_approval_uses", "reply_hash").count(turn) == 1
+
+    # A separate question exercises an attempted approval. A hold created by
+    # the retry itself makes the next copy a resend of that pending question.
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    second = _error(r.post(reply if second_is_retry else _request("Write a poem about the ocean.")))
+    assert second["type"] == SOFT and second["pending_id"] != first["pending_id"]
+    uses = sorted(r.rows("expired_approval_uses", "reply_hash"))
+    assert (f"{second['pending_id']}:{turn}" in uses) is second_is_retry
+    routes = sorted(r.rows("pending_requests", "held_route"))
+    assert all(len(json.loads(route)) == 3 for route in routes)
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    retry = _error(r.post(reply))
+    assert retry["pending_id"] == second["pending_id"]
+    yes = _request(messages=[{"role": "user", "content": "yes"}])
+    pause = _error(r.post(yes))
+    assert (pause["type"], pause["pending_id"]) == (ERR_REROUTE_RECOMMENDED, second["pending_id"])
+    assert sorted(r.rows("expired_approval_uses", "reply_hash")) == uses
+    assert sorted(r.rows("pending_requests", "held_route")) == routes
+    assert r.rows("context_approvals", "scope_key") == []
+    assert (r.sent, sorted(r.holds), r.handoffs) == (
+        [gzip.decompress(blob)],
+        ["consumed", "pending"],
+        [],
+    )
+    assert r.audits.count("replay") == 1
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
 def test_short_approval_rechecks_the_held_body(rig, monkeypatch, wrapped):
     """A new turn with only 'yes' has no costly history of its own."""
     if wrapped:
@@ -609,8 +655,30 @@ def test_replay_forecast_error_preserves_the_hold(rig, monkeypatch):
     assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
 
 
+@pytest.fixture
+def replay_checks(monkeypatch):
+    """Keep the real route and forecast checks, recording their order for the held ID."""
+    seen = []
+    route = held_route.refuse_other_route
+    pause = held_route._replay_pause
+
+    def check_route(held, *args):
+        seen.append(("route", held.pending_id))
+        return route(held, *args)
+
+    def check_pause(held, *args):
+        seen.append(("pause", held.pending_id))
+        return pause(held, *args)
+
+    monkeypatch.setattr(held_route, "refuse_other_route", check_route)
+    monkeypatch.setattr(held_route, "_replay_pause", check_pause)
+    return seen
+
+
 @pytest.mark.parametrize("durable", ["0", "1"])
-def test_cross_model_hold_rechecks_enforced_reroute_on_held_bytes(rig, monkeypatch, durable):
+def test_cross_model_hold_rechecks_enforced_reroute_on_held_bytes(
+    rig, monkeypatch, durable, replay_checks
+):
     """The inbound model has no hold. Only the final model can find the original request."""
     monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", durable)
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
@@ -634,6 +702,7 @@ def test_cross_model_hold_rechecks_enforced_reroute_on_held_bytes(rig, monkeypat
     reply = _request(model="gpt-4o-mini", messages=[{"role": "user", "content": "yes"}])
     error = _error(r.post(reply))
     assert (error["type"], error["pending_id"]) == (ERR_REROUTE_RECOMMENDED, pending)
+    assert replay_checks == [("route", pending), ("pause", pending)]
     assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
     assert r.rows("budget_reservations", "status") == []
     reply["messages"][0]["content"] = "[TPK: allow=once reroute=skip] continue"
@@ -677,7 +746,9 @@ def test_cross_model_approval_uses_the_held_models_forecast(rig, monkeypatch):
 
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("mode", ["off", "enforce"])
-def test_legacy_hold_without_destination_retires_before_replay(rig, monkeypatch, wrapped, mode):
+def test_legacy_hold_without_destination_retires_before_replay(
+    rig, monkeypatch, wrapped, mode, replay_checks
+):
     """An upgraded hold has no destination. It must be retired before reroute or approval."""
     if wrapped:
         _wrap_evaluate(monkeypatch)
@@ -688,6 +759,14 @@ def test_legacy_hold_without_destination_retires_before_replay(rig, monkeypatch,
     assert _error(r.post(original))["type"] == SOFT
     [old] = r.rows("pending_requests", "pending_id")
     with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        [column] = [
+            row
+            for row in db.execute("PRAGMA table_info(pending_requests)")
+            if row[1] == "held_route"
+        ]
+        assert column[2:5] == ("TEXT", 1, "''")
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("UPDATE pending_requests SET held_route = NULL")
         db.execute("UPDATE pending_requests SET held_route = ''")
         db.commit()
     monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
@@ -695,6 +774,7 @@ def test_legacy_hold_without_destination_retires_before_replay(rig, monkeypatch,
     error = _error(r.post(reply))
     assert error["type"] == "tokenpak_guard_replay_route_mismatch"
     assert error["pending_id"] == old and "dropped" in error["message"]
+    assert replay_checks == [("route", old)]
     assert (r.holds, r.sent, r.handoffs) == (["retired"], [], [])
     monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
     assert _error(r.post(original))["type"] == SOFT
