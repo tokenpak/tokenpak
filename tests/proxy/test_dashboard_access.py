@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.proxy._stored_files import read_files
 from tokenpak.dashboard import DASHBOARD_DIR
 from tokenpak.proxy import _dashboard_access, app_endpoints, config, routes
 from tokenpak.proxy.server import _ProxyHandler
@@ -200,8 +201,10 @@ def test_the_token_stays_here(locked, tmp_path, session):
     (request,) = locked.received
     assert HEADER.lower() not in request.headers and TOKEN not in str(request.headers.raw)
     assert locked.monitor.flush(timeout=5)
-    files = [path for path in tmp_path.rglob("*") if path.is_file()]
-    assert [path for path in files if TOKEN.encode() in path.read_bytes()] == [locked.token_file]
+    files = read_files(tmp_path)
+    assert [path for path, content in files.items() if TOKEN.encode() in content] == [
+        locked.token_file
+    ]
 
 
 def test_without_the_setting_nothing_changes(recording_proxy):
