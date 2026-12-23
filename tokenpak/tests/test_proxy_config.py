@@ -39,11 +39,16 @@ def _reload_config(env_overrides: dict | None = None):
     if env_overrides:
         os.environ.update(env_overrides)
 
-    # Force re-import
+    # Import a second copy. Other tests hold the first one, so put that back.
     module_name = "tokenpak.proxy.config"
-    if module_name in sys.modules:
-        del sys.modules[module_name]
-    mod = importlib.import_module(module_name)
+    package = importlib.import_module("tokenpak.proxy")
+    original = importlib.import_module(module_name)
+    del sys.modules[module_name]
+    try:
+        mod = importlib.import_module(module_name)
+    finally:
+        sys.modules[module_name] = original
+        package.config = original
 
     # Restore original env
     for k in list(os.environ.keys()):
@@ -52,6 +57,17 @@ def _reload_config(env_overrides: dict | None = None):
     os.environ.update(saved)
 
     return mod
+
+
+def test_reload_leaves_the_module_of_the_other_tests():
+    import tokenpak.proxy.config as before
+
+    copy = _reload_config({"TOKENPAK_PORT": "9000"})
+
+    import tokenpak.proxy as package
+
+    assert copy is not before
+    assert sys.modules["tokenpak.proxy.config"] is package.config is before
 
 
 # ---------------------------------------------------------------------------

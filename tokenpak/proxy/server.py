@@ -95,7 +95,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import FrameType
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, cast
 from urllib.parse import parse_qsl, urlparse
 
 import httpx
@@ -1480,6 +1480,41 @@ def _is_session_name(value: object) -> bool:
     return isinstance(value, str) and len(value) <= 256 and value.strip().isprintable()
 
 
+class _DLPResult(NamedTuple):
+    mode: str
+    findings: list[Any]
+    redacted: bytes | None  # The new body, when redaction changed it.
+    error: str  # The class of the exception that stopped the scan, or "".
+
+
+def _dlp_scan(body: bytes, *, may_redact: bool) -> _DLPResult:
+    """Scan or redact ``body``. The caller logs and answers.
+
+    The text of a scanner error can quote the request. Python adds the error
+    that is being handled to the traceback of a failed write or log call, so
+    nothing but the scan happens here and only the error class leaves.
+    """
+    mode = os.environ.get("TOKENPAK_DLP_MODE", "warn").strip().lower()
+    findings: list[Any] = []
+    redacted: bytes | None = None
+    error = ""
+    try:
+        from tokenpak.security.dlp import DLPScanner
+
+        scanner = DLPScanner()
+        mode = scanner.mode
+        text = body.decode("utf-8", errors="replace")
+        if mode == "redact" and may_redact:
+            new_text = scanner._redact_request_text(text)
+            if new_text != text:
+                redacted = new_text.encode("utf-8")
+        else:
+            findings = scanner.scan_request_text(text)
+    except Exception as exc:
+        error = type(exc).__name__
+    return _DLPResult(mode, findings, redacted, error)
+
+
 class _ProxyHandler(BaseHTTPRequestHandler):
     """
     HTTP request handler for the TokenPak proxy.
@@ -2555,6 +2590,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _refuse_for_dlp(self, error: dict[str, Any]) -> None:
+        """Answer 403. Not for use in an ``except`` block, see :func:`_dlp_scan`."""
+        payload = json.dumps({"error": error}).encode()
+        self.send_response(403)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def _write_guard_outcome(self, outcome, body: bytes, target_url: str) -> None:
         """Write a non-forward TokenPakGuard response cleanly without falling through."""
         _sg_resp = outcome.response_body or b"{}"
@@ -3243,8 +3287,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # Default: TOKENPAK_DLP_ENABLED=1, TOKENPAK_DLP_MODE=warn (log only).
         # Opt-out: TOKENPAK_DLP_ENABLED=0
         # Safety invariants:
-        # - On byte-exact routes, redact mode MUST NOT rewrite body bytes; if
-        #   secrets are found, it blocks with HTTP 403 and recovery instructions.
+        # - The scan never depends on the right to redact. When the RoutePlan
+        #   does not permit DLP_REDACT (every byte-exact route, and a normalized
+        #   route without that grant), redact mode MUST NOT rewrite body bytes;
+        #   if secrets are found, it blocks with HTTP 403 and recovery
+        #   instructions.
         # - In redact/block modes, scanner exceptions fail CLOSED (HTTP 403,
         #   0 upstream dispatches); warn mode continues to fail open.
         if (
@@ -3254,140 +3301,102 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             and not _is_guard_replay
             and body
         ):
-            _dlp_configured_mode = os.environ.get("TOKENPAK_DLP_MODE", "warn").strip().lower()
-            _dlp = None
-            try:
-                import logging as _dlp_log
+            import logging as _dlp_log
 
-                from tokenpak.security.dlp import DLPScanner, _warn_findings
-
-                _dlp = DLPScanner()
-                _dlp_text = body.decode("utf-8", errors="replace")
-                if _dlp.mode == "warn":
-                    # One warning per distinct set of rules per minute.
-                    _warn_findings(
-                        _dlp_log.getLogger(__name__),
-                        _dlp.scan_request_text(_dlp_text),
-                        hint=(
-                            " (set TOKENPAK_DLP_MODE=redact to auto-redact"
-                            " or TOKENPAK_DLP_ENABLED=0 to disable)"
-                        ),
-                    )
-                elif _dlp.mode == "redact":
-                    if _is_byte_preserved:
-                        # Byte-exact route: in-place redaction is forbidden
-                        # because re-serializing would break OAuth/cache/billing
-                        # fidelity. Scan both raw and decoded JSON strings and
-                        # block with HTTP 403 and recovery steps.
-                        _dlp_findings = _dlp.scan_request_text(_dlp_text)
-                        if _dlp_findings:
-                            _warn_findings(
-                                _dlp_log.getLogger(__name__),
-                                _dlp_findings,
-                                action="detected on byte-exact route; request blocked",
-                            )
-                            _dlp_err = json.dumps(
-                                {
-                                    "error": {
-                                        "type": "dlp_block_byte_exact",
-                                        "message": (
-                                            f"Request blocked by DLP scanner: "
-                                            f"{len(_dlp_findings)} secret(s) detected on a "
-                                            "byte-exact route where body redaction is "
-                                            "prohibited. Rewind or edit your message to "
-                                            "remove secrets, start a new session, or change "
-                                            "mode (TOKENPAK_DLP_MODE=warn)."
-                                        ),
-                                        "rule_ids": [f.rule_id for f in _dlp_findings],
-                                        "recovery": [
-                                            "rewind",
-                                            "new_session",
-                                            "change_mode",
-                                        ],
-                                    }
-                                }
-                            ).encode()
-                            self.send_response(403)
-                            self.send_header("Content-Type", "application/json")
-                            self.send_header("Content-Length", str(len(_dlp_err)))
-                            self.end_headers()
-                            self.wfile.write(_dlp_err)
-                            return
-                    else:
-                        # Redacts JSON string values, so the body stays valid
-                        # JSON and thinking blocks keep their signatures.
-                        if _route_plan.permits(Transform.DLP_REDACT):
-                            _dlp_redacted = _dlp._redact_request_text(_dlp_text)
-                            if _dlp_redacted != _dlp_text:
-                                body = _dlp_redacted.encode("utf-8")
-                                _applied_transforms.append(Transform.DLP_REDACT)
-                                _body_mutated_by_transform = True
-                        else:
-                            _skipped_transforms.append(
-                                (Transform.DLP_REDACT, "disallowed_by_route_plan")
-                            )
-                elif _dlp.mode == "block":
-                    _dlp_findings = _dlp.scan_request_text(_dlp_text)
-                    if _dlp_findings:
-                        _warn_findings(
-                            _dlp_log.getLogger(__name__),
-                            _dlp_findings,
-                            action="detected; request blocked",
-                        )
-                        _dlp_err = json.dumps(
-                            {
-                                "error": {
-                                    "type": "dlp_block",
-                                    "message": (
-                                        f"Request blocked by DLP scanner: "
-                                        f"{len(_dlp_findings)} secret(s) detected in outbound "
-                                        "prompt. Remove secrets before retrying."
-                                    ),
-                                    "rule_ids": [f.rule_id for f in _dlp_findings],
-                                }
-                            }
-                        ).encode()
-                        self.send_response(403)
-                        self.send_header("Content-Type", "application/json")
-                        self.send_header("Content-Length", str(len(_dlp_err)))
-                        self.end_headers()
-                        self.wfile.write(_dlp_err)
-                        return
-            except Exception as _dlp_exc:
-                import logging as _dlp_log
-
-                _active_dlp_mode = _dlp.mode if _dlp is not None else _dlp_configured_mode
-                if _active_dlp_mode in ("redact", "block"):
+            _dlp = _dlp_scan(body, may_redact=_route_plan.permits(Transform.DLP_REDACT))
+            if _dlp.error:
+                if _dlp.mode in ("redact", "block"):
                     _dlp_log.getLogger(__name__).warning(
-                        "tokenpak.dlp: scan error in %s mode (fail-closed): %s: %s",
-                        _active_dlp_mode,
-                        type(_dlp_exc).__name__,
-                        _dlp_exc,
+                        "tokenpak.dlp: scan error in %s mode (fail-closed): %s",
+                        _dlp.mode,
+                        _dlp.error,
                     )
-                    _dlp_err = json.dumps(
+                    self._refuse_for_dlp(
                         {
-                            "error": {
-                                "type": "dlp_scan_error",
-                                "message": (
-                                    f"Request blocked: DLP scanner failed while "
-                                    f"TOKENPAK_DLP_MODE={_active_dlp_mode} is active "
-                                    "(fail-closed). Retry, inspect proxy logs, or switch "
-                                    "to TOKENPAK_DLP_MODE=warn."
-                                ),
-                            }
+                            "type": "dlp_scan_error",
+                            "message": (
+                                f"Request blocked: DLP scanner failed while "
+                                f"TOKENPAK_DLP_MODE={_dlp.mode} is active "
+                                "(fail-closed). Retry, inspect proxy logs, or switch "
+                                "to TOKENPAK_DLP_MODE=warn."
+                            ),
                         }
-                    ).encode()
-                    self.send_response(403)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(_dlp_err)))
-                    self.end_headers()
-                    self.wfile.write(_dlp_err)
+                    )
                     return
                 _dlp_log.getLogger(__name__).debug(
-                    "tokenpak.dlp: scan error (passthrough): %s: %s",
-                    type(_dlp_exc).__name__,
-                    _dlp_exc,
+                    "tokenpak.dlp: scan error (passthrough): %s", _dlp.error
                 )
+            elif _dlp.mode == "warn":
+                from tokenpak.security.dlp import _warn_findings
+
+                # One warning per distinct set of rules per minute.
+                _warn_findings(
+                    _dlp_log.getLogger(__name__),
+                    _dlp.findings,
+                    hint=(
+                        " (set TOKENPAK_DLP_MODE=redact to auto-redact"
+                        " or TOKENPAK_DLP_ENABLED=0 to disable)"
+                    ),
+                )
+            elif _dlp.mode == "redact" and _route_plan.permits(Transform.DLP_REDACT):
+                # Redacts JSON string values, so the body stays valid
+                # JSON and thinking blocks keep their signatures.
+                if _dlp.redacted is not None:
+                    body = _dlp.redacted
+                    _applied_transforms.append(Transform.DLP_REDACT)
+                    _body_mutated_by_transform = True
+            elif _dlp.mode == "redact":
+                # In-place redaction is forbidden: on a byte-exact route
+                # re-serializing would break OAuth/cache/billing
+                # fidelity. Scan both raw and decoded JSON strings and
+                # block with HTTP 403 and recovery steps.
+                if _dlp.findings:
+                    from tokenpak.security.dlp import _warn_findings
+
+                    _route_kind = "byte-exact route" if _is_byte_preserved else "no-redaction route"
+                    _warn_findings(
+                        _dlp_log.getLogger(__name__),
+                        _dlp.findings,
+                        action=f"detected on {_route_kind}; request blocked",
+                    )
+                    self._refuse_for_dlp(
+                        {
+                            "type": "dlp_block_byte_exact" if _is_byte_preserved else "dlp_block",
+                            "message": (
+                                f"Request blocked by DLP scanner: "
+                                f"{len(_dlp.findings)} secret(s) detected on a "
+                                f"{_route_kind} where body redaction is "
+                                "prohibited. Rewind or edit your message to "
+                                "remove secrets, start a new session, or change "
+                                "mode (TOKENPAK_DLP_MODE=warn)."
+                            ),
+                            "rule_ids": [f.rule_id for f in _dlp.findings],
+                            "recovery": ["rewind", "new_session", "change_mode"],
+                        }
+                    )
+                    return
+                if not _is_byte_preserved:
+                    _skipped_transforms.append((Transform.DLP_REDACT, "disallowed_by_route_plan"))
+            elif _dlp.findings:
+                from tokenpak.security.dlp import _warn_findings
+
+                _warn_findings(
+                    _dlp_log.getLogger(__name__),
+                    _dlp.findings,
+                    action="detected; request blocked",
+                )
+                self._refuse_for_dlp(
+                    {
+                        "type": "dlp_block",
+                        "message": (
+                            f"Request blocked by DLP scanner: "
+                            f"{len(_dlp.findings)} secret(s) detected in outbound "
+                            "prompt. Remove secrets before retrying."
+                        ),
+                        "rule_ids": [f.rule_id for f in _dlp.findings],
+                    }
+                )
+                return
 
         # A replayed request, one without its TIP directive or a redacted one is another body.
         self._declare_length(body, _sg_client_body)
@@ -3790,126 +3799,90 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 and os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0"
                 and body
             ):
-                _post_dlp_mode = os.environ.get("TOKENPAK_DLP_MODE", "warn").strip().lower()
-                _post_dlp = None
-                try:
-                    import logging as _post_dlp_log
+                import logging as _post_dlp_log
 
-                    from tokenpak.security.dlp import DLPScanner, _warn_findings
-
-                    _post_dlp = DLPScanner()
-                    _post_text = body.decode("utf-8", errors="replace")
-                    if _post_dlp.mode == "warn":
-                        _warn_findings(
-                            _post_dlp_log.getLogger(__name__),
-                            _post_dlp.scan_request_text(_post_text),
-                            hint=" (detected after outbound transform)",
-                        )
-                    elif _post_dlp.mode == "redact":
-                        if _route_plan.permits(Transform.DLP_REDACT):
-                            _post_redacted = _post_dlp._redact_request_text(_post_text)
-                            if _post_redacted != _post_text:
-                                body = _post_redacted.encode("utf-8")
-                                if Transform.DLP_REDACT not in _applied_transforms:
-                                    _applied_transforms.append(Transform.DLP_REDACT)
-                                _sg_guard_model, _sg_post_dlp_bad = _canonical_guard_model(
-                                    body, target_url, strict=True
-                                )
-                                _logged_model = (
-                                    _sg_guard_model or path_model(target_url) or "unknown"
-                                )
-                                if _sg_post_dlp_bad and (
-                                    _sg_ctx is not None or _sg_custom_evaluate is not None
-                                ):
-                                    from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
-
-                                    self._write_guard_outcome(
-                                        _fail_closed_outcome(
-                                            ValueError(
-                                                "post-DLP redacted body is invalid JSON or has a malformed model field"
-                                            )
-                                        ),
-                                        body,
-                                        target_url,
-                                    )
-                                    return
-                        else:
-                            _post_findings = _post_dlp.scan_request_text(_post_text)
-                            if _post_findings:
-                                _dlp_err = json.dumps(
-                                    {
-                                        "error": {
-                                            "type": "dlp_block_byte_exact",
-                                            "message": (
-                                                "Request blocked by post-transform DLP scanner "
-                                                "on a route where redaction is disallowed."
-                                            ),
-                                            "rule_ids": [f.rule_id for f in _post_findings],
-                                        }
-                                    }
-                                ).encode()
-                                self.send_response(403)
-                                self.send_header("Content-Type", "application/json")
-                                self.send_header("Content-Length", str(len(_dlp_err)))
-                                self.end_headers()
-                                self.wfile.write(_dlp_err)
-                                return
-                    elif _post_dlp.mode == "block":
-                        _post_findings = _post_dlp.scan_request_text(_post_text)
-                        if _post_findings:
-                            _warn_findings(
-                                _post_dlp_log.getLogger(__name__),
-                                _post_findings,
-                                action="detected after transform; request blocked",
-                            )
-                            _dlp_err = json.dumps(
-                                {
-                                    "error": {
-                                        "type": "dlp_block",
-                                        "message": (
-                                            f"Request blocked by final outbound DLP scanner: "
-                                            f"{len(_post_findings)} secret(s) detected after "
-                                            "context transform. Remove secrets before retrying."
-                                        ),
-                                        "rule_ids": [f.rule_id for f in _post_findings],
-                                    }
-                                }
-                            ).encode()
-                            self.send_response(403)
-                            self.send_header("Content-Type", "application/json")
-                            self.send_header("Content-Length", str(len(_dlp_err)))
-                            self.end_headers()
-                            self.wfile.write(_dlp_err)
-                            return
-                except Exception as _post_dlp_exc:
-                    import logging as _post_dlp_log
-
-                    _active_post_mode = _post_dlp.mode if _post_dlp is not None else _post_dlp_mode
-                    if _active_post_mode in ("redact", "block"):
+                _post_dlp = _dlp_scan(body, may_redact=_route_plan.permits(Transform.DLP_REDACT))
+                if _post_dlp.error:
+                    if _post_dlp.mode in ("redact", "block"):
                         _post_dlp_log.getLogger(__name__).warning(
-                            "tokenpak.dlp: post-transform scan error in %s mode (fail-closed): %s: %s",
-                            _active_post_mode,
-                            type(_post_dlp_exc).__name__,
-                            _post_dlp_exc,
+                            "tokenpak.dlp: post-transform scan error in %s mode (fail-closed): %s",
+                            _post_dlp.mode,
+                            _post_dlp.error,
                         )
-                        _dlp_err = json.dumps(
+                        self._refuse_for_dlp(
                             {
-                                "error": {
-                                    "type": "dlp_scan_error",
-                                    "message": (
-                                        f"Request blocked: final outbound DLP scanner failed "
-                                        f"while TOKENPAK_DLP_MODE={_active_post_mode} is active "
-                                        "(fail-closed)."
-                                    ),
-                                }
+                                "type": "dlp_scan_error",
+                                "message": (
+                                    f"Request blocked: final outbound DLP scanner failed "
+                                    f"while TOKENPAK_DLP_MODE={_post_dlp.mode} is active "
+                                    "(fail-closed)."
+                                ),
                             }
-                        ).encode()
-                        self.send_response(403)
-                        self.send_header("Content-Type", "application/json")
-                        self.send_header("Content-Length", str(len(_dlp_err)))
-                        self.end_headers()
-                        self.wfile.write(_dlp_err)
+                        )
                         return
+                elif _post_dlp.mode == "warn":
+                    from tokenpak.security.dlp import _warn_findings
+
+                    _warn_findings(
+                        _post_dlp_log.getLogger(__name__),
+                        _post_dlp.findings,
+                        hint=" (detected after outbound transform)",
+                    )
+                elif _post_dlp.redacted is not None:
+                    body = _post_dlp.redacted
+                    if Transform.DLP_REDACT not in _applied_transforms:
+                        _applied_transforms.append(Transform.DLP_REDACT)
+                    _sg_guard_model, _sg_post_dlp_bad = _canonical_guard_model(
+                        body, target_url, strict=True
+                    )
+                    _logged_model = _sg_guard_model or path_model(target_url) or "unknown"
+                    if _sg_post_dlp_bad and (
+                        _sg_ctx is not None or _sg_custom_evaluate is not None
+                    ):
+                        from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
+
+                        self._write_guard_outcome(
+                            _fail_closed_outcome(
+                                ValueError(
+                                    "post-DLP redacted body is invalid JSON or has a malformed model field"
+                                )
+                            ),
+                            body,
+                            target_url,
+                        )
+                        return
+                elif _post_dlp.findings and _post_dlp.mode == "redact":
+                    self._refuse_for_dlp(
+                        {
+                            "type": "dlp_block_byte_exact" if _is_byte_preserved else "dlp_block",
+                            "message": (
+                                "Request blocked by post-transform DLP scanner "
+                                "on a route where redaction is disallowed."
+                            ),
+                            "rule_ids": [f.rule_id for f in _post_dlp.findings],
+                        }
+                    )
+                    return
+                elif _post_dlp.findings:
+                    from tokenpak.security.dlp import _warn_findings
+
+                    _warn_findings(
+                        _post_dlp_log.getLogger(__name__),
+                        _post_dlp.findings,
+                        action="detected after transform; request blocked",
+                    )
+                    self._refuse_for_dlp(
+                        {
+                            "type": "dlp_block",
+                            "message": (
+                                f"Request blocked by final outbound DLP scanner: "
+                                f"{len(_post_dlp.findings)} secret(s) detected after "
+                                "context transform. Remove secrets before retrying."
+                            ),
+                            "rule_ids": [f.rule_id for f in _post_dlp.findings],
+                        }
+                    )
+                    return
 
             # ── TokenPakGuard Phase 3: single authoritative post-transform admission ──
             if _sg_ctx is not None or _sg_custom_evaluate is not None:

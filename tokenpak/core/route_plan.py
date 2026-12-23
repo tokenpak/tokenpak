@@ -84,8 +84,20 @@ class Transform(str, Enum):
     DLP_REDACT = "dlp_redact"
 
 
-#: Full transform set permitted on normalized (non-byte-exact) routes.
-NORMALIZED_ROUTE_TRANSFORMS: frozenset[Transform] = frozenset(Transform)
+#: Explicit allowlist of transforms permitted on normalized (non-byte-exact)
+#: routes. Enumerated explicitly rather than derived from ``frozenset(Transform)``
+#: so future :class:`Transform` members default to denied unless explicitly
+#: granted by a reviewed route policy decision.
+NORMALIZED_ROUTE_TRANSFORMS: frozenset[Transform] = frozenset(
+    {
+        Transform.TPK_DIRECTIVE_STRIP,
+        Transform.TOOL_SCHEMA_NORMALIZE,
+        Transform.CACHE_MARKERS,
+        Transform.CAPSULE,
+        Transform.VAULT_INJECT,
+        Transform.DLP_REDACT,
+    }
+)
 
 #: Byte-exact routes permit ZERO proxy-initiated body transforms.
 #: Explicit user-authored ``[TPK:]`` control directives are still stripped by
