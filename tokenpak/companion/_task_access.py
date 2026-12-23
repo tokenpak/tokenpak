@@ -262,6 +262,36 @@ class TaskSession:
             )
             return operation()
 
+    def _review(self, operation: Callable[[Callable[[], float]], _T]) -> _T:
+        """Keep a private review transaction under one policy, including its final check."""
+        service = self.__service
+        binding = self.__binding
+        actor = binding.assignment.actor
+        active = False
+
+        def check() -> float:
+            if not active or not getattr(service._thread, "busy", False):
+                raise PermissionError("Review transaction ended")
+            root = service._resources.get(service._policy.task.task_id)
+            now = service._access_time(actor, "review", root, binding_version=binding.version)
+            allowed = (
+                binding.version == service._policy.version
+                and service._current(binding, now, "review", root)
+                and root is not None
+                and service._permits(actor, root, Right.READ, now)
+                and service._permits(actor, root, Right.REVIEW, now)
+            )
+            service._check(now, actor, "review", root, allowed, binding_version=binding.version)
+            return now
+
+        with service._locked():
+            active = True
+            try:
+                check()
+                return operation(check)
+            finally:
+                active = False
+
     def read_evidence(
         self,
         sender: Actor,
