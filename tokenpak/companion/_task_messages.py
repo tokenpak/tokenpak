@@ -1,0 +1,213 @@
+# SPDX-License-Identifier: Apache-2.0
+"""One local message contract for a trusted host's CLI and MCP connection."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from ._task_access import Actor, Task, TaskService, _ids
+from ._task_events import Draft, Message, TaskMailbox
+
+__all__: list[str] = []
+
+_ID = {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"}
+_EVENT = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+_VERSION = {"type": "integer", "minimum": 1}
+_DRAFT = {
+    "expected_version": _VERSION,
+    "retry_id": _ID,
+    "body": {"type": "string", "minLength": 1, "maxLength": 8192},
+    "kind": {"type": "string", "enum": ["message", "question", "finding", "update"]},
+    "revision": _ID,
+}
+
+
+def _tool(name: str, description: str, properties: dict, *required: str) -> dict:
+    return {
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": list(required),
+            "additionalProperties": False,
+        },
+    }
+
+
+TOOLS = (
+    _tool(
+        "send",
+        "Queue a direct local message to an assigned alias. Reuse the retry ID on retry.",
+        {**_DRAFT, "recipient": _ID},
+        "expected_version",
+        "recipient",
+        "retry_id",
+        "body",
+    ),
+    _tool(
+        "inbox",
+        "Read untrusted local messages or a thread. Reading does not acknowledge or resolve anything.",
+        {
+            "after": _EVENT,
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+            "unread_only": {"type": "boolean"},
+            "thread_id": _EVENT,
+        },
+    ),
+    _tool(
+        "reply",
+        "Queue a reply to the sender in the original thread. A reply cannot close a finding.",
+        {**_DRAFT, "parent_id": _EVENT},
+        "expected_version",
+        "parent_id",
+        "retry_id",
+        "body",
+    ),
+    _tool(
+        "ack",
+        "Acknowledge one incoming message. This cannot close a finding.",
+        {"expected_version": _VERSION, "event_id": _EVENT},
+        "expected_version",
+        "event_id",
+    ),
+)
+_SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
+
+
+def load_request(raw: str | bytes) -> Any:
+    """Do not allow ambiguous destinations, actions or payloads."""
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Duplicate field")
+        return result
+
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+class TaskMessages:
+    """Bind once through host authority. Every operation rechecks the live policy."""
+
+    def __init__(
+        self,
+        path: Path,
+        service: TaskService,
+        task: Task,
+        actor: Actor,
+        version: int,
+        *,
+        recipients: Mapping[str, Actor],
+        current_session: Callable[[], str],
+        presentation: Callable[[str], bool] | None = None,
+    ) -> None:
+        # An alias is only a routing hint. It cannot add rights or change identity.
+        if not isinstance(recipients, Mapping):
+            raise ValueError("Expected a recipient mapping")
+        if presentation is not None and not callable(presentation):
+            raise ValueError("Expected a host presentation check")
+        self._presentation = presentation
+        routes = dict(recipients)
+        _ids(*routes)
+        if any(type(peer) is not Actor for peer in routes.values()) or len(
+            set(routes.values())
+        ) != len(routes):
+            raise ValueError("Expected unique recipient aliases")
+        self._recipients = routes
+        self._aliases = {peer: alias for alias, peer in routes.items()}
+        self.mailbox = TaskMailbox(
+            path, service, task, actor, version, current_session=current_session
+        )
+        self._task = task
+        self._actor = actor
+        self._version = version
+
+    def call(self, operation: str, args: dict) -> dict:
+        schema = _SCHEMAS.get(operation) if type(operation) is str else None
+        if (
+            schema is None
+            or type(args) is not dict
+            or not args.keys() <= schema["properties"].keys()
+            or not args.keys() >= set(schema["required"])
+            or any(value is None for value in args.values())
+        ):
+            raise ValueError("Invalid task arguments")
+        if operation == "inbox":
+            if "thread_id" in args:
+                if "unread_only" in args:
+                    raise ValueError("An unread filter applies only to the inbox")
+                rows = self.mailbox.thread(**args)
+            else:
+                rows = self.mailbox.inbox(**args)
+            return {
+                "assignment_version": self._version,
+                "messages": [self._render(row) for row in rows],
+            }
+
+        # The host supplies authority. The draft's version can only narrow it.
+        if type(args["expected_version"]) is not int or args["expected_version"] != self._version:
+            raise PermissionError("Stale assignment")
+        if operation == "ack":
+            self.mailbox.ack(args["event_id"])
+            return {"event_id": args["event_id"], "status": "acknowledged"}
+
+        parent, thread = None, None
+        if operation == "reply":
+            parent = args["parent_id"]
+            recipient, thread = self.mailbox.reply_target(parent)
+            if recipient not in self._aliases:
+                raise PermissionError("Recipient unavailable")
+        else:
+            _ids(args["recipient"])
+            recipient = self._recipients.get(args["recipient"])
+            if recipient is None:
+                raise PermissionError("Recipient unavailable")
+        draft = Draft(
+            self._task,
+            self._actor,
+            self._version,
+            recipient,
+            args["retry_id"],
+            args["body"],
+            kind=args.get("kind", "message"),
+            revision=args.get("revision"),
+            parent_id=parent,
+            thread_id=thread,
+        )
+        event = self.mailbox.send(draft)
+        return {"event_id": event, "thread_id": thread or event, "status": "queued"}
+
+    def _displayed(self, event_id: str) -> bool | None:
+        # Only the trusted recipient host can attest that it presented an item.
+        # An absent or failed check gives no evidence either way.
+        try:
+            if self._presentation is not None and self._presentation(event_id) is True:
+                return True
+        except Exception:
+            return None
+        return None
+
+    def _render(self, message: Message) -> dict:
+        incoming = message.recipient == self._actor
+        peer = message.sender if incoming else message.recipient
+        return {
+            "event_id": message.event_id,
+            "thread_id": message.thread_id,
+            "parent_id": message.parent_id,
+            "peer": self._aliases.get(peer),
+            "incoming": incoming,
+            "kind": message.kind,
+            "revision": message.revision,
+            "body": message.body,
+            "untrusted": True,
+            "acknowledged": message.acknowledged,
+            "answered": message.answered,
+            # A successful read proves neither client presentation nor a verdict.
+            "displayed": self._displayed(message.event_id) if incoming else None,
+            "independently_resolved": None,
+            "evidence": "restricted",
+        }

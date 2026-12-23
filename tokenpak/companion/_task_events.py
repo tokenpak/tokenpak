@@ -242,6 +242,27 @@ class TaskMailbox:
         right = Right.READ if recipient is None else Right.SEND
         return self._session.run(right, self._task.task_id, checked, recipient=recipient)
 
+    @property
+    def session(self) -> TaskSession:
+        """The same live binding serves discovery and local messages."""
+        return self._session
+
+    def reply_target(self, parent_id: str) -> tuple[Actor, str]:
+        """Use only a linked message addressed to this exact caller as a parent."""
+        _event_id(parent_id)
+
+        def lookup(db: sqlite3.Connection) -> tuple[Actor, str]:
+            row = db.execute(
+                """SELECT sender,thread_id FROM task_events
+                   WHERE scope=? AND recipient=? AND event_id=? AND linked_at IS NOT NULL""",
+                (self._scope, self._recipient, parent_id),
+            ).fetchone()
+            if row is None:
+                raise PermissionError("Message unavailable")
+            return Actor(*json.loads(row[0])), row[1]
+
+        return self._run(lookup)
+
     def send(self, draft: Draft) -> str:
         """Queue an original or reply. The receipt proves durable acceptance only."""
         if type(draft) is not Draft or (draft.task, draft.sender, draft.version) != (

@@ -6,6 +6,63 @@ current [task policy](companion-task-access.md) and the session check. Ordinary
 launches never create a message store. The host must supply the current policy
 again on restart.
 
+## Local interfaces
+
+The trusted host creates a dedicated `_Connection.for_messaging` with an
+absolute private store path, a verified task, actor, assignment version,
+recipient aliases and a source of approved discovery summaries. Both
+interfaces share the same live session marker and current access policy.
+A lost marker, a closed connection or a change of assignment stops future
+operations. A recipient alias selects one host-provided identity. It grants
+no access. The host must keep aliases stable within an assignment.
+
+The host can call `connection.task_cli` with one operation name and one JSON
+object on standard input. It returns a JSON result on standard output and
+a nonzero exit status on failure. Keeping the body off the command line also
+keeps it out of shell history. The unbound module cannot create authority
+from the environment. Ordinary launches have no task message connection.
+
+The dedicated MCP connection accepts the same object as `tools/call`
+arguments. It also supports the two scoped discovery tools. Neither a
+personal connection nor a discovery-only connection offers the four
+message operations. No hook, provider call or automatic delivery is enabled.
+
+| Operation | Input | Result |
+|---|---|---|
+| `send` | `recipient` alias, `retry_id`, `body`, `expected_version` | Queued event ID and thread ID |
+| `inbox` | Optional `limit` from 1 to 50 and `after` event ID. Choose either `unread_only` or `thread_id` for a filtered view. | Current assignment version and an authorized page of messages |
+| `reply` | Incoming `parent_id`, `retry_id`, `body`, `expected_version` | Queued event ID in the original thread |
+| `ack` | Incoming `event_id` and `expected_version` | Acknowledgement of that one event |
+
+The version travels with the original draft. It must match the host's current
+assignment. The host supplies the version to senders without inbox access.
+Messages and replies can include a `revision` and a `kind` of `message`,
+`question`, `finding` or `update`. The local reply operation looks up the
+parent's sender and thread from the current recipient's visible messages.
+Its caller cannot redirect the reply. The lower-level store can still link
+previously authorized offline drafts in either arrival order.
+
+An inbox read leaves the item unread. Only an affirmative check from the
+trusted recipient host sets `displayed` to true. The value stays unknown
+without proof of presentation. The next linked reply sets `answered`.
+Acknowledgements, replies, claims and author reports provide no independent
+verdict. The interfaces leave `independently_resolved` unknown.
+
+## Evidence stays restricted
+
+This pilot accepts message text and revision labels as untrusted data.
+It does not dereference paths, attachments or IDs in a body. Every message
+reports `evidence` as `restricted`. No artifact, bulk retrieval, search,
+cache, forwarding or export operation is available here.
+
+The signed handoff bridge verifies a workspace mailbox and an exact manifest.
+A future integration must also bind that manifest to the particular task,
+event and authorized recipient, verify the revision and check the artifact
+and source grants on every access. Derived summaries require the intersection
+of those grants or separate clearance. Until then, discovery sources may
+supply only separately cleared summaries. When evidence is unavailable,
+verification stays pending.
+
 ## Addressing and retries
 
 Each message has one sender and one named recipient. Both identities include
