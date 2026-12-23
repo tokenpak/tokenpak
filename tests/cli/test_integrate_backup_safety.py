@@ -380,4 +380,4 @@ def test_claude_code_revert_preserves_intervening_user_edits(tmp_home: Path) -> 
     assert after["theme"] == "light"
     assert after["model"] == "claude-opus-4-7"
     assert after["env"] == {"KEEP_ME": "1", "USER_ADDED": "hello"}
-    assert after["permissions"] == {"allow": ["Bash(git status)"]}
+    assert after["permissions"] == cur["permissions"]

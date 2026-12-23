@@ -451,6 +451,12 @@ def read_claude_tier() -> tuple[str, str]:
 
 def apply_claude_tier(tier: str, backup: bool = True) -> TierApplyResult:
     """Write the tier's defaultMode into ~/.claude/settings.json (additive)."""
+    return _apply_claude_tier(tier, backup=backup, integration_stamp=None)
+
+
+def _apply_claude_tier(
+    tier: str, *, backup: bool, integration_stamp: Optional[str]
+) -> TierApplyResult:
     if tier not in PERSISTENT_TIERS:
         return TierApplyResult(
             ok=False,
@@ -459,9 +465,12 @@ def apply_claude_tier(tier: str, backup: bool = True) -> TierApplyResult:
         )
     try:
         from tokenpak.cli.commands.install import (
+            _INSTALLED_MODE_KEY,
             _atomic_write_settings,
             _backup_settings,
             _load_settings_for_update,
+            _mode_record,
+            _record_integrated_mode,
             _settings_path,
         )
     except Exception as exc:  # pragma: no cover — import failure
@@ -485,10 +494,17 @@ def apply_claude_tier(tier: str, backup: bool = True) -> TierApplyResult:
         prev = perms.get("defaultMode")
         new = CLAUDE_TIER_TO_MODE[tier]
         changes: list[str] = []
+        if integration_stamp is None and _mode_record(settings):
+            # A later explicit 'permissions set' owns the value, even on a same-tier set.
+            del settings["env"][_INSTALLED_MODE_KEY]
+            changes.append("cleared the integration's permission record")
         if prev != new:
+            if integration_stamp is not None:
+                _record_integrated_mode(settings, new, integration_stamp)
             perms["defaultMode"] = new
-            _atomic_write_settings(settings, settings_p)
             changes.append(f"permissions.defaultMode: {prev or '(unset)'} → {new} (tier: {tier})")
+        if changes:
+            _atomic_write_settings(settings, settings_p)
         _record_last_set_tier("claude-code", tier)
         rollback = f"cp {bak} {settings_p}" if bak else None
         summary = (
@@ -513,15 +529,13 @@ def apply_claude_tier(tier: str, backup: bool = True) -> TierApplyResult:
 
 
 def reset_claude_tier() -> TierApplyResult:
-    """Scoped reset: remove ONLY permissions.defaultMode from settings.json.
-
-    Never touches allow/deny/ask arrays, env, mcpServers, hooks or any
-    other key, and never restores from a full-file backup.
-    """
+    """Remove only permissions.defaultMode and its TokenPak ownership marker."""
     try:
         from tokenpak.cli.commands.install import (
+            _INSTALLED_MODE_KEY,
             _atomic_write_settings,
             _backup_settings,
+            _mode_record,
             _read_settings,
             _settings_path,
         )
@@ -544,6 +558,8 @@ def reset_claude_tier() -> TierApplyResult:
         changes: list[str] = []
         if isinstance(perms, dict) and "defaultMode" in perms:
             prev = perms.pop("defaultMode", None)
+            if _mode_record(settings):
+                del settings["env"][_INSTALLED_MODE_KEY]
             _atomic_write_settings(settings)
             changes.append(f"removed permissions.defaultMode (was: {prev})")
         _clear_last_set_tier("claude-code")

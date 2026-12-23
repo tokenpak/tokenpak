@@ -309,7 +309,7 @@ def _unroute_changes(env: Any, settings_path: Path) -> "tuple[dict[str, Any], st
 
 
 def _unroute_settings() -> "tuple[str, str]":
-    """Update only live routing values, using backups for prior values."""
+    """Update only owned routing and permission values."""
     from . import install
 
     settings_path = install._settings_path()
@@ -322,7 +322,8 @@ def _unroute_settings() -> "tuple[str, str]":
 
     env = data.get("env")
     changes, note = _unroute_changes(env, settings_path)
-    if not changes:
+    mode_note = install._undo_integrated_mode(data)
+    if not changes and not mode_note:
         detail = f"already un-routed ({settings_path})"
         return _OUTCOME_NOOP, f"{detail}; {note}" if note else detail
 
@@ -336,6 +337,7 @@ def _unroute_settings() -> "tuple[str, str]":
     except OSError as exc:
         return _OUTCOME_FAIL, f"could not write {settings_path}: {exc}"
     detail = f"removed TokenPak routing ({settings_path})"
+    note = "; ".join(part for part in (note, mode_note) if part)
     return _OUTCOME_DONE, f"{detail}; {note}" if note else detail
 
 
@@ -349,12 +351,13 @@ def _routing_status() -> "tuple[str, str]":
     from . import install as _install
 
     try:
-        env = _install._load_settings_for_update().get("env")
+        data = _install._load_settings_for_update()
     except _install.ClaudeSettingsError as exc:
         return "unreadable → left unchanged", str(exc)
-    changes, note = _unroute_changes(env, _install._settings_path())
-    if changes:
-        return "active → un-route", note
+    changes, note = _unroute_changes(data.get("env"), _install._settings_path())
+    mode_note = _install._undo_integrated_mode(data)
+    if changes or mode_note:
+        return "active → un-route", "; ".join(part for part in (note, mode_note) if part)
     return "not routed (idempotent)", note
 
 
