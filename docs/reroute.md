@@ -141,6 +141,10 @@ TokenPak writes and reads checked files only in `<home>/paks/handoffs/checked/`,
 - `X-TokenPak-Reroute-Break-Even-Turns`: first turn where cold-starting beats continuing
 - `X-TokenPak-Reroute-Handoff-Path`: local path to the generated TIP Handoff Pak (when written)
 
+### Advisory headers on a replay
+
+In `advise` mode, a successful replay can return `X-TokenPak-Reroute` headers for the stored request. The forecast uses the held model and conversation. Replays never create a new handoff file. If the advisory forecast is unavailable, the approved request can still proceed without those headers.
+
 ### Approving a held request in `enforce` mode
 
 If TokenPakGuard already holds a request, it checks the current reroute policy on the stored request before sending it. This includes holds found after a model change. A plain `yes` approves the spending question alone. If a new reroute pause also applies, the original request stays pending.

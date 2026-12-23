@@ -56,7 +56,7 @@ def _remember_skip(route: str, tip: _TIPDirective | None) -> None:
 
 
 def _replay_pause(
-    held: PendingRequest, body: bytes, tip: _TIPDirective | None
+    held: PendingRequest, body: bytes, tip: _TIPDirective | None, advice: dict[str, str]
 ) -> GuardOutcome | None:
     """Recheck the current reroute policy on held bytes, before consuming the hold."""
     from tokenpak.core import shared_json
@@ -73,22 +73,36 @@ def _replay_pause(
     if tip is not None and tip.reroute_skip and tip.allow_scope == "once":
         return None
     cfg = load_reroute_config()
-    if not cfg.enabled or cfg.mode != "enforce":
+    if not cfg.enabled or cfg.mode not in ("advise", "enforce"):
         return None
-    payload = shared_json.read(body, "replace")
-    if not isinstance(payload, dict) or not (
-        isinstance(payload.get("messages"), list) or isinstance(payload.get("input"), (list, str))
-    ):
+
+    def forecast():
+        payload = shared_json.read(body, "replace")
+        if not isinstance(payload, dict) or not (
+            isinstance(payload.get("messages"), list)
+            or isinstance(payload.get("input"), (list, str))
+        ):
+            return None
+        return evaluate_reroute(
+            {**payload, "model": held.model},
+            db_path=MONITOR_DB,
+            session_id=held.session_id,
+            config=cfg,
+            include_handoff=False,
+            live_request=True,
+        )
+
+    if cfg.mode == "advise":
+        # Advice is optional. Attach it only if the evaluator actually selects
+        # this hold. An unavailable advisory forecast cannot block a send.
+        with suppress(Exception):
+            decision = forecast()
+            if decision is not None:
+                advice.update({**decision.response_headers(), "X-TokenPak-Reroute-Mode": "advise"})
         return None
-    decision = evaluate_reroute(
-        {**payload, "model": held.model},
-        db_path=MONITOR_DB,
-        session_id=held.session_id,
-        config=cfg,
-        include_handoff=False,
-        live_request=True,
-    )
-    if decision.action != "reroute":
+
+    decision = forecast()
+    if decision is None or decision.action != "reroute":
         return None
     # A held request needs both choices. The ordinary reroute message suggests
     # either directive alone, which cannot resolve both gates here.
