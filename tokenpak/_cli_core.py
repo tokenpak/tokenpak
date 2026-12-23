@@ -7029,6 +7029,7 @@ def cmd_cleanup(args: CommandArgs) -> int:
         yes=getattr(args, "yes", False),
         older_than=getattr(args, "older_than", None),
         output_json=getattr(args, "json", False),
+        recovery_records=getattr(args, "recovery_record", None),
     )
 
 
@@ -7409,6 +7410,12 @@ def _build_cleanup_parser(sub: Subparsers) -> None:
         ),
     )
     p.add_argument("--json", action="store_true", help="Emit a machine-readable receipt")
+    p.add_argument(
+        "--recovery-record",
+        action="append",
+        metavar="NAME.json",
+        help="Limit cleanup to this listed failed request record. Repeat to select more.",
+    )
     p.set_defaults(func=cmd_cleanup)
 
 

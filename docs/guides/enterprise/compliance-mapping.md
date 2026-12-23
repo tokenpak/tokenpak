@@ -13,14 +13,16 @@ All files are in the TokenPak home on your computer, and the index of your vault
 | File or folder | Content | Text of your requests? |
 |----------------|---------|------------------------|
 | `monitor.db` | For each request: time, provider, model, tokens, estimated cost, duration, HTTP status, session. If a client signs in with the proxy token: a hash of the token | No |
-| `spend_guard.db` | Decisions of TokenPakGuard, and each request that it held | **Yes**, the full held request without its sign-in headers. It stays after you release or cancel the request. The secret scan did not see it yet |
-| `recovery/upstream/` | One file for each request whose connection to the provider failed. Errors that a provider sends, such as 429 or 500, make no file | **Yes**, the first 2,048 bytes. With `TOKENPAK_RETRY_PERSIST_BODY=1`, all of it |
+| `spend_guard.db` | Decisions of TokenPakGuard and requests awaiting approval | **Yes**, while a request waits. The Guard removes replay content on approval, cancellation, retirement or the next expiry sweep. It keeps decisions, estimated costs, scope and hashes. |
+| `recovery/upstream/` | Request ID, failure state, time, body hash and size for connection failures | **No**. Earlier releases captured up to 2,048 bytes by default or the full body with `TOKENPAK_RETRY_PERSIST_BODY=1`. This option no longer records the body. |
 | `companion/`, `capsules/`, `paks/`, `ctx_store.db` | Journal, summaries, handoffs and shared objects of your sessions, if you use these functions | **Yes**, parts of it |
 | Vault index: `registry.db`, and `~/vault/.tokenpak` | The text of the files that you index | Text of your files |
 | `logs/proxy-<date>.log` | One line for each request, with the network address of the client. TokenPak deletes these files after 30 days | No |
 | `credentials.toml` | Provider keys that you add with `tokenpak creds add`, as normal text | No, but your keys |
 
-TokenPak does not delete rows of `monitor.db`, held requests or failed requests by itself. The other files in the home have settings, totals and caches.
+The first access to the pending store after an upgrade removes replay content from legacy terminal rows. Expiry sweeps run during Guard admission, so an idle proxy can keep expired content until it resumes. An open SQLite reader can keep an older snapshot in the database or write-ahead log until a later checkpoint. Backups, external copies and storage-level remnants are outside this cleanup.
+
+For older connection failures, `tokenpak cleanup` lists recognized recordings in the configured recovery directory. With the proxy stopped, `tokenpak cleanup --recovery-record=NAME.json --apply` asks before removing recorded text and transport details from the selected file. Repeat `--recovery-record` to select more files. This action includes earlier full-body recordings. Unselected records, unrecognized files, links and records over 1 MiB stay in place. The command does not settle outstanding charges or resend failed requests.
 
 ## What TokenPak sends
 
