@@ -182,7 +182,7 @@ tokenpak budget set --monthly 50 --alert-at 80
 
 For a $50 monthly target, 80% corresponds to $40 of recorded spend.
 This setting alone does not block requests or configure a Slack webhook.
-See [Spend Guard](spend-guard.md) for pre-send checks.
+See [TokenPakGuard](spend-guard.md) for pre-send checks.
 
 ### Verify the Threshold
 
