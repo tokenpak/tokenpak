@@ -672,6 +672,7 @@ def test_the_pool_learns_of_each_body_that_breaks_off(proxy, monkeypatch, status
     monkeypatch.setenv("TOKENPAK_UPSTREAM_RETRIES", "1")
     expected = status if status in (429, 503) else 502
     assert proxy.turn([cut(status)], stream=stream)[:2] == (expected, 1)
+    assert proxy.shutdown.wait_for_drain(timeout=30)  # A stream ends for the client first.
     metrics = proxy._connection_pool.metrics()
     assert (metrics["errors"], metrics["evicted_clients"]) == (1, 1)
 
