@@ -473,6 +473,7 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
     try:
         from tokenpak.cli.commands.install import (
             _INSTALLED_BASE_URL_KEY,
+            _INSTALLED_MODE_KEY,
             MODE_PROFILE_MAP,
             ClaudeSettingsError,
             _atomic_write_settings,
@@ -532,6 +533,10 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
         ):
             # A route-only reapply also creates a new undo step.
             _record_integrated_mode(settings, record[0], bak.suffix[1:])
+        elif record:
+            # A user changed or removed the managed mode. The old snapshot
+            # cannot identify this new routing step.
+            env.pop(_INSTALLED_MODE_KEY, None)
         try:
             _atomic_write_settings(settings, settings_p)
         except BaseException:
@@ -2400,6 +2405,8 @@ def run_integrate(args: argparse.Namespace) -> int:
                 else "Auto-apply not supported for this client yet — paste the "
                 "instructions above manually."
             )
+            if integration.key == "codex":
+                kind_note = "Kept current permissions. Follow the manual routing steps above."
             print(f"  (--apply: {kind_note})")
             print()
             return 0

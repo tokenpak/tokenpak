@@ -506,3 +506,34 @@ def test_corrupt_nested_permissions_do_not_lose_recovery_state(tmp_home, bad, un
     backup.write_bytes(original)
     assert uninstall._unroute_settings()[0] == "done"
     assert "defaultMode" not in json.loads(path.read_bytes())["permissions"]
+
+
+@pytest.mark.parametrize("delete_first", [False, True])
+def test_route_reapply_after_user_mode_edit_undoes_just_that_route(tmp_home, delete_first):
+    from tokenpak.cli.commands import install
+
+    path = _seed_claude(tmp_home)
+    assert run_integrate(_args(tier="standard")) == 0
+    first = install._latest_settings_backup()
+    data = json.loads(path.read_bytes())
+    data["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(data))
+    assert run_integrate(_args(proxy_url="http://localhost:9999", yes=True)) == 0
+    if delete_first:
+        first.unlink()
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    reverted = json.loads(path.read_bytes())
+    assert reverted["env"]["ANTHROPIC_BASE_URL"] == PROXY
+    assert reverted["permissions"]["defaultMode"] == "plan"
+    assert install._INSTALLED_MODE_KEY not in reverted["env"]
+
+
+def test_no_tier_revert_skips_spurious_legacy_note(tmp_home, capsys):
+    path = _seed_claude(tmp_home)
+    settings = json.loads(path.read_bytes())
+    settings["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(settings))
+    assert run_integrate(_args(yes=True)) == 0
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    assert "ownership is unknown" not in capsys.readouterr().out
+    assert json.loads(path.read_bytes()) == settings

@@ -210,10 +210,14 @@ def _undo_integrated_mode(
             and isinstance(perms, dict)
             and "defaultMode" in perms
         ):
+            if original is not None:
+                prior = original.get("permissions")
+                if isinstance(prior, dict) and prior.get("defaultMode") == perms["defaultMode"]:
+                    return ""
             # A backup and a tier name alone cannot distinguish an older
             # integration from a later independent user choice.
             return (
-                "kept permissions.defaultMode because ownership is unknown. "
+                "Warning: kept permissions.defaultMode because ownership is unknown. "
                 "Compare it with your pre-install settings backup before changing it."
             )
         return ""
