@@ -4161,6 +4161,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     return
                 del _post_dlp
 
+            # A late replay replaces the request on which the forecast ran.
+            # Check the held bytes below, never the approval message.
+            if _is_guard_replay:
+                _reroute_enforced = _reroute_handoff = None
+                _reroute_response_headers = {}
+
             # ── Enforced reroute: a mandatory limit answers first, then the pause ──
             # A paused request goes no further, so it takes no approval or spend.
             if _reroute_enforced is not None:
@@ -4218,6 +4224,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     evaluated=False,
                                 )
                         if _sg_refusal is None:
+                            if _sg_bodies.held is not None and _sg_bodies.expected is not None:
+                                _pause = held_route._replay_pause(
+                                    _sg_bodies.held, _sg_bodies.expected, _sg_bodies.tip
+                                )
+                                if _pause is not None:
+                                    _limit = self._mandatory_refusal(
+                                        None, _sg_bodies.expected, _sg_guard_model
+                                    )
+                                    self._write_accounting_block(_limit or _pause)
+                                    return
+                            else:
+                                held_route._remember_skip(_sg_route, _sg_bodies.tip)
                             _sg_outcome = _sg_bodies.run(
                                 _sg_custom_evaluate,
                                 body,
@@ -4229,6 +4247,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         else:
                             _sg_outcome = _sg_refusal
                     else:
+                        if _sg_ctx.scope_replay is not None:
+                            _pause = held_route._replay_pause(
+                                _sg_ctx.scope_replay, body, _sg_ctx.tip_directive
+                            )
+                            if _pause is not None:
+                                _limit = self._mandatory_refusal(_sg_ctx, body, _sg_guard_model)
+                                self._write_accounting_block(_limit or _pause)
+                                return
+                        elif not _sg_ctx.spent:
+                            held_route._remember_skip(_sg_route, _sg_ctx.tip_directive)
                         _sg_outcome = _sg_admit_final(
                             _sg_ctx,
                             body,
