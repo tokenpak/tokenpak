@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import astuple, dataclass, replace
 from enum import Enum
 from math import isfinite
-from threading import Lock
+from threading import Lock, local
 from typing import TypeVar
 
 __all__: list[str] = []
@@ -149,7 +150,7 @@ class Policy:
 
 @dataclass(frozen=True)
 class Decision:
-    time: float
+    time: float | None
     task: Task
     version: int
     actor: Actor | None
@@ -158,19 +159,29 @@ class Decision:
     allowed: bool
     recipient: Actor | None = None
     destination: str | None = None
+    binding_version: int | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class _Binding:
+    assignment: Assignment
+    version: int
+    membership: object
+    current_session: Callable[[], str]
+
+
 class TaskSession:
-    _service: TaskService
-    _assignment: Assignment
-    _version: int
-    _membership: object
-    _current_session: Callable[[], str]
+    """Opaque handle. Only the host's audited bind supplies a current binding."""
+
+    __slots__ = ("__service", "__binding")
+
+    def __init__(self, service: TaskService, binding: _Binding) -> None:
+        self.__service = service
+        self.__binding = binding
 
     def pointer(self) -> tuple[str, int]:
         """Only this operation can return information after reassignment."""
-        return self._service._pointer(self)
+        return self.__service._pointer(self.__binding)
 
     def run(
         self,
@@ -182,29 +193,30 @@ class TaskSession:
         destination: str | None = None,
     ) -> _T:
         """Run the host's operation while its exact resource and policy stay current."""
-        service = self._service
-        with service._lock:
+        service = self.__service
+        binding = self.__binding
+        actor = binding.assignment.actor
+        with service._locked():
             now = service._now()
             resource = service._resources.get(resource_id) if type(resource_id) is str else None
             allowed = (
                 type(right) is Right
                 and right is not Right.DISCOVER
-                and self._version == service._policy.version
-                and service._current(self, now)
+                and binding.version == service._policy.version
+                and service._current(binding, now)
                 and resource is not None
-                and service._permits(self._assignment.actor, resource, right, now)
-                and service._delivery(
-                    self._assignment.actor, resource, right, recipient, destination, now
-                )
+                and service._permits(actor, resource, right, now)
+                and service._delivery(actor, resource, right, recipient, destination, now)
             )
             service._check(
                 now,
-                self._assignment.actor,
+                actor,
                 right.value if type(right) is Right else "invalid",
                 resource,
                 allowed,
                 recipient=recipient if allowed else None,
                 destination=destination if allowed else None,
+                binding_version=binding.version,
             )
             return operation()
 
@@ -219,18 +231,40 @@ class TaskService:
         audit: Callable[[Decision], None],
         clock: Callable[[], float] = time.time,
     ) -> None:
+        if type(policy) is not Policy:
+            raise ValueError("Missing policy")
         self._lock = Lock()
+        self._thread = local()
         self._audit = audit
         self._clock = clock
         self._members: dict[Actor, object] = {}
         self._assignments: dict[Actor, Assignment] = {}
-        self._install(policy, self._now())
+        with self._locked():
+            now = self._now()
+            self._install(policy, now)
+            self._audit_policy(now, True, ())
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        # Invoking an operation recursively under an RLock would let the handler
+        # change its grants before the original operation returns.
+        if getattr(self._thread, "busy", False):
+            raise RuntimeError("A task callback cannot re-enter its service")
+        with self._lock:
+            self._thread.busy = True
+            try:
+                yield
+            finally:
+                self._thread.busy = False
 
     def _now(self) -> float:
-        now = self._clock()
-        if type(now) not in (int, float) or not isfinite(now) or now < 0:
-            raise PermissionError("Task clock unavailable")
-        return now
+        try:
+            now = self._clock()
+            if type(now) in (int, float) and isfinite(now) and now >= 0:
+                return now
+        except Exception as error:
+            raise PermissionError("Task clock unavailable") from error
+        raise PermissionError("Task clock unavailable")
 
     def _install(self, policy: Policy, now: float) -> None:
         members = {}
@@ -243,26 +277,63 @@ class TaskService:
         self._assignments = {a.actor: a for a in policy.assignments}
         self._resources = {r.resource_id: r for r in policy.resources}
 
+    def _audit_policy(self, now: float | None, installed: bool, removed: tuple[Actor, ...]) -> None:
+        task, version = self._policy.task, self._policy.version
+        events = [Decision(now, task, version, None, "install", None, installed)]
+        events.extend(
+            Decision(now, task, version, actor, "revoke", None, True) for actor in removed
+        )
+        failure = None
+        for event in events:
+            try:
+                self._audit(event)
+            except Exception as error:
+                if failure is None:
+                    failure = error
+        if failure is not None:
+            raise failure
+
+    def _suspend(self) -> None:
+        self._assignments.clear()
+        self._members.clear()
+        self._resources.clear()
+
     def replace(self, policy: Policy) -> None:
         """Serialize a policy change against use. Revocation survives an audit failure."""
-        with self._lock:
+        with self._locked():
             old = self._policy
             if (
-                policy.version <= old.version
+                type(policy) is not Policy
+                or policy.version <= old.version
                 or replace(old.task, task_id=policy.task.task_id) != policy.task
             ):
+                self._audit_policy(self._now(), False, ())
                 raise ValueError("Policy must advance the same work item")
-            now = self._now()
-            removed = self._assignments.keys() - {a.actor for a in policy.assignments}
+            try:
+                now = self._now()
+            except PermissionError:
+                # A failed revocation must not resurrect old grants once time
+                # recovers. Keep the previous version so the host can retry.
+                removed = tuple(self._assignments)
+                self._suspend()
+                self._audit_policy(None, False, removed)
+                raise
+            previous = self._assignments
             self._install(policy, now)
-            for actor in removed:
-                self._check(now, actor, "revoke", None, True)
+            removed = tuple(actor for actor in previous if actor not in self._assignments)
+            try:
+                self._audit_policy(now, True, removed)
+            except Exception:
+                # Never activate grants whose installation was not fully
+                # recorded. The new version may already be in the audit log.
+                self._suspend()
+                raise
 
     def bind(
         self, task: Task, actor: Actor, version: int, *, current_session: Callable[[], str]
     ) -> TaskSession:
         """Called only with identity verified by the host, never client-supplied fields."""
-        with self._lock:
+        with self._locked():
             now = self._now()
             assignment = self._assignments.get(actor) if type(actor) is Actor else None
             allowed = (
@@ -274,10 +345,18 @@ class TaskService:
                 and assignment.expires_at > now
                 and current_session() == actor.session
             )
-            self._check(now, actor if type(actor) is Actor else None, "bind", None, allowed)
-            return TaskSession(
-                self, self._assignments[actor], version, self._members[actor], current_session
+            self._check(
+                now,
+                actor if type(actor) is Actor else None,
+                "bind",
+                None,
+                allowed,
+                binding_version=version if type(version) is int and version > 0 else None,
             )
+            binding = _Binding(
+                self._assignments[actor], version, self._members[actor], current_session
+            )
+            return TaskSession(self, binding)
 
     def _check(
         self,
@@ -287,6 +366,7 @@ class TaskService:
         resource: Resource | None,
         allowed: bool,
         *,
+        binding_version: int | None,
         recipient: Actor | None = None,
         destination: str | None = None,
     ) -> None:
@@ -301,37 +381,41 @@ class TaskService:
                 allowed,
                 recipient,
                 destination,
+                binding_version,
             )
         )
         if not allowed:
             raise PermissionError("Task access denied")
 
-    def _current(self, session: TaskSession, now: float) -> bool:
+    def _current(self, binding: _Binding, now: float) -> bool:
         return (
-            session._assignment.expires_at > now
-            and self._members.get(session._assignment.actor) is session._membership
-            and session._current_session() == session._assignment.actor.session
+            binding.assignment.expires_at > now
+            and self._members.get(binding.assignment.actor) is binding.membership
+            and binding.current_session() == binding.assignment.actor.session
         )
 
-    def _pointer(self, session: TaskSession) -> tuple[str, int]:
-        with self._lock:
+    def _pointer(self, binding: _Binding) -> tuple[str, int]:
+        with self._locked():
             now = self._now()
             task_id = self._policy.task.task_id
             root = self._resources.get(task_id)
-            actor = session._assignment.actor
+            actor = binding.assignment.actor
             allowed = (
-                self._current(session, now)
+                self._current(binding, now)
                 and root is not None
                 and not root.artifact
                 and self._permits(actor, root, Right.DISCOVER, now)
             )
-            self._check(now, actor, Right.DISCOVER.value, root, allowed)
+            self._check(
+                now, actor, Right.DISCOVER.value, root, allowed, binding_version=binding.version
+            )
             return task_id, self._policy.version
 
     def _permits(self, actor: Actor, resource: Resource, right: Right, now: float) -> bool:
         assignment = self._assignments.get(actor)
         return (
             assignment is not None
+            and right not in (Right.POLICY, Right.DEPLOY)
             and now < min(assignment.expires_at, resource.expires_at)
             and right in self._policy.organization_rights
             and right in self._policy.delegated_rights

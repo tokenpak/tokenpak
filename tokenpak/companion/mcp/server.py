@@ -163,8 +163,11 @@ class _Connection:
     """
 
     def __init__(self, state: CompanionState) -> None:
+        from tokenpak.status.binding import ENV
+
         self._state = state
         self._closed = False
+        self._launch_dir = os.environ.get(ENV, "")
         self._footer_on = _footer_offered("")
         self._footer: CodexFooter | None = None
         self._calls: queue.Queue[tuple[int | str, dict[str, Any]] | None] = queue.Queue(
@@ -176,12 +179,25 @@ class _Connection:
         self, service: TaskService, task: Task, actor: Actor, version: int
     ) -> TaskSession:
         """Bind a trusted service caller separately from the client's JSON-RPC methods."""
-        return service.bind(
-            task,
-            actor,
-            version,
-            current_session=lambda: "" if self._closed else self._state.session_id,
-        )
+        from tokenpak.status.binding import ENV
+
+        # Ordinary tools also support a shared marker and cached session. A
+        # task binding requires a live marker scoped to this original launch.
+        live = True
+
+        def current_session() -> str:
+            nonlocal live
+            live = (
+                live
+                and bool(self._launch_dir)
+                and os.path.isabs(self._launch_dir)
+                and os.environ.get(ENV) == self._launch_dir
+                and current_session_id() == actor.session
+                and not self._closed
+            )
+            return actor.session if live else ""
+
+        return service.bind(task, actor, version, current_session=current_session)
 
     def receive(self, line: bytes | str) -> None:
         """Handle one line of stdin. A wrong line never ends the server."""
@@ -221,10 +237,10 @@ class _Connection:
 
     def close(self) -> None:
         """Wait for the calls that the client sent before it closed stdin."""
+        self._closed = True
         if self._worker is not None:
             self._calls.put(None)
             self._worker.join()
-        self._closed = True
 
     def _answer(self, req_id: int | str, method: str, params: dict[str, Any]) -> None:
         if method == "initialize":
@@ -294,13 +310,15 @@ class _Connection:
 def main() -> None:
     """MCP server main loop — read JSON-RPC from stdin, dispatch, respond."""
     connection = _Connection(CompanionState())
-    print(f"tokenpak-companion-mcp v{tokenpak.__version__} ready", file=sys.stderr, flush=True)
+    try:
+        print(f"tokenpak-companion-mcp v{tokenpak.__version__} ready", file=sys.stderr, flush=True)
 
-    # The protocol is UTF-8. The text mode of Windows would read it as cp1252.
-    for line in getattr(sys.stdin, "buffer", sys.stdin):
-        if line.strip():
-            connection.receive(line)
-    connection.close()
+        # The protocol is UTF-8. The text mode of Windows would read it as cp1252.
+        for line in getattr(sys.stdin, "buffer", sys.stdin):
+            if line.strip():
+                connection.receive(line)
+    finally:
+        connection.close()
 
 
 if __name__ == "__main__":
