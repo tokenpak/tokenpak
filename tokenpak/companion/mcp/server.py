@@ -269,7 +269,7 @@ class _Connection:
         self, argv: list[str], *, stdin: TextIO | None = None, stdout: TextIO | None = None
     ) -> int:
         """Run one local command under the same binding as the task tools."""
-        from tokenpak.cli.commands.task import main as task_command
+        from tokenpak.companion.task_cli import main as task_command
 
         return task_command(argv, commands=self._messages, stdin=stdin, stdout=stdout)
 

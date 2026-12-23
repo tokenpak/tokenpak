@@ -7,7 +7,7 @@ import json
 import sys
 from typing import TextIO
 
-from tokenpak.companion._task_messages import TOOLS, TaskMessages, load_request
+from ._task_messages import TOOLS, TaskMessages, load_request
 
 __all__: list[str] = []
 _MAX_REQUEST = 128 * 1024
