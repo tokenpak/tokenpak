@@ -243,16 +243,15 @@ class TaskService:
         self._audit = audit
         self._clock = clock
         self._policy = policy
+        self._audited_assignments: tuple[Assignment, ...] = ()
         self._last_now: float = 0
         self._members: dict[Actor, object] = {}
         self._assignments: dict[Actor, Assignment] = {}
         self._resources: dict[str, Resource] = {}
         with self._locked():
-            now = self._now()
+            now, signal = self._now()
             if now is None:
-                self._audit(
-                    Decision(None, policy.task, policy.version, None, "install", None, False)
-                )
+                self._audit_policy(None, False, (), signal)
                 raise PermissionError("Task clock unavailable")
             self._install(policy, now)
 
@@ -269,18 +268,22 @@ class TaskService:
             finally:
                 self._thread.busy = False
 
-    def _now(self) -> float | None:
+    def _now(self) -> tuple[float | None, BaseException | None]:
         try:
             now = self._clock()
             # All callers hold the service lock. A backwards jump is an outage
             # until this clock reaches the last time we used for a decision.
             if type(now) in (int, float) and isfinite(now) and now >= self._last_now:
                 self._last_now = now
-                return now
+                return now, None
         except Exception:
             # Keep exception details out of both the denial and its context.
-            return None
-        return None
+            return None, None
+        except BaseException as signal:
+            # Delay shutdown only long enough to suspend a valid replacement
+            # and attempt its audit, or to record the unsuccessful operation.
+            return None, signal
+        return None, None
 
     def _access_time(
         self,
@@ -290,18 +293,26 @@ class TaskService:
         *,
         binding_version: int | None,
     ) -> float:
-        now = self._now()
+        now, signal = self._now()
         if now is None:
-            self._check(None, actor, action, resource, False, binding_version=binding_version)
+            self._check(
+                None,
+                actor,
+                action,
+                resource,
+                False,
+                binding_version=binding_version,
+                failure=signal,
+            )
             raise PermissionError("Task clock unavailable")
         return now
 
     def _install(self, policy: Policy, now: float) -> None:
         assignments = {a.actor: a for a in policy.assignments}
         resources = {r.resource_id: r for r in policy.resources}
-        # Audit against the previous policy even when an outage suspended all
-        # live grants. Only continuously live assignments may keep membership.
-        removed = tuple(a.actor for a in self._policy.assignments if a.actor not in assignments)
+        # The latest attempted version prevents replay but may never have
+        # granted access. Compare with the last completely audited install.
+        removed = tuple(a.actor for a in self._audited_assignments if a.actor not in assignments)
         members = {}
         for assignment in policy.assignments:
             actor = assignment.actor
@@ -313,17 +324,24 @@ class TaskService:
         self._suspend()
         self._policy = policy
         self._audit_policy(now, True, removed)
+        self._audited_assignments = policy.assignments
         self._members = members
         self._resources = resources
         self._assignments = assignments
 
-    def _audit_policy(self, now: float | None, installed: bool, removed: tuple[Actor, ...]) -> None:
+    def _audit_policy(
+        self,
+        now: float | None,
+        installed: bool,
+        removed: tuple[Actor, ...],
+        failure: BaseException | None = None,
+    ) -> None:
         task, version = self._policy.task, self._policy.version
         events = [Decision(now, task, version, None, "install", None, installed)]
         events.extend(
             Decision(now, task, version, actor, "revoke", None, True) for actor in removed
         )
-        self._audit_events(events)
+        self._audit_events(events, failure)
 
     def _audit_events(
         self, events: Iterable[Decision], failure: BaseException | None = None
@@ -350,20 +368,20 @@ class TaskService:
         """Serialize a policy change against use. Revocation survives an audit failure."""
         with self._locked():
             old = self._policy
-            now = self._now()
+            now, signal = self._now()
             if (
                 type(policy) is not Policy
                 or policy.version <= old.version
                 or replace(old.task, task_id=policy.task.task_id) != policy.task
             ):
-                self._audit_policy(now, False, ())
+                self._audit_policy(now, False, (), signal)
                 raise ValueError("Policy must advance the same work item")
             if now is None:
                 # A failed revocation must not resurrect old grants once time
                 # recovers. Keep the previous version so the host can retry.
                 removed = tuple(self._assignments)
                 self._suspend()
-                self._audit_policy(None, False, removed)
+                self._audit_policy(None, False, removed, signal)
                 raise PermissionError("Task clock unavailable")
             self._install(policy, now)
 
@@ -433,21 +451,21 @@ class TaskService:
         binding_version: int | None,
         recipient: Actor | None = None,
         destination: str | None = None,
+        failure: BaseException | None = None,
     ) -> None:
-        self._audit(
-            Decision(
-                now,
-                self._policy.task,
-                self._policy.version,
-                actor,
-                action,
-                resource.resource_id if resource else None,
-                allowed,
-                recipient,
-                destination,
-                binding_version,
-            )
+        event = Decision(
+            now,
+            self._policy.task,
+            self._policy.version,
+            actor,
+            action,
+            resource.resource_id if resource else None,
+            allowed,
+            recipient,
+            destination,
+            binding_version,
         )
+        self._audit_events((event,), failure)
         if not allowed:
             raise PermissionError("Task access denied")
 

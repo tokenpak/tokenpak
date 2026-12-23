@@ -69,6 +69,8 @@ If the clock fails during a valid replacement, the service suspends all
 assignments and invalidates all bindings. The host must retry the replacement
 when its clock recovers. The failed installation and revoked bindings have an
 unavailable timestamp. Clock exception details stay out of denial errors.
+A clock interruption propagates after the service attempts the audit. A valid
+replacement suspends the old grants even if the host catches the interruption.
 
 The trusted audit sink receives time, scope, policy version, binding version
 where applicable, actor, action, known resource ID and outcome. Authorized
@@ -78,8 +80,10 @@ rejected replacements and removals are recorded. The service attempts to
 audit every removal even if a callback fails. It propagates the first
 interruption after those attempts. If a replacement fails during
 auditing, all grants stay suspended until the host installs a newer policy
-version. The next installation uses the preceding policy to identify
-removals for the audit. Suspended grants and bindings remain unusable.
+version. The next installation identifies removals from the last policy
+whose complete audit succeeded. A failed attempt consumes its version and
+cannot create grants. If a sink recorded part of a failed batch, it may see
+a removal again under the next version. Suspended bindings remain unusable.
 
 ## Isolation limits
 
