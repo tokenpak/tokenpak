@@ -518,3 +518,45 @@ def test_warning_state_is_bounded() -> None:
     for i in range(dlp._WARN_KEYS_MAX * 3):
         dlp._warn_findings(log, aws, action=f"action-{i}", now=1.0)
     assert len(dlp._warn_state) == dlp._WARN_KEYS_MAX
+
+
+# ---------------------------------------------------------------------------
+# Decorators are no e-mail addresses
+# ---------------------------------------------------------------------------
+
+_DECORATORS = ("@pytest.fixture", "@app.route('/x')", "@dataclasses.dataclass(frozen=True)")
+
+
+@pytest.mark.parametrize("indent", ["", " ", "    ", "\t"], ids=["none", "one", "four", "tab"])
+@pytest.mark.parametrize("marker", ["", "+", "-", " "], ids=["code", "plus", "minus", "context"])
+@pytest.mark.parametrize("before", ["", "\n", "\r\n", "x = 1\n\n", "@@ -1,2 +1,3 @@\n"])
+def test_a_decorator_is_no_email_address(before: str, marker: str, indent: str) -> None:
+    code = before + "".join(f"{marker}{indent}{name}\n" for name in _DECORATORS)
+    scanner = DLPScanner(mode="redact")
+    body = json.dumps({"content": code})
+    for text in (code, body, json.dumps({"arguments": body})):
+        assert scanner.scan_request_text(text) == []
+        assert scanner.redact(text) == text
+
+
+@pytest.mark.parametrize("indent", ["", " ", "    ", "\t"], ids=["none", "one", "four", "tab"])
+@pytest.mark.parametrize("marker", ["", "+", "-", " "], ids=["code", "plus", "minus", "context"])
+@pytest.mark.parametrize("before", ["", "\n", "\r\n", "mail ", "<", "(", "\u2500"])
+@pytest.mark.parametrize(
+    "name", ["bob", "n", "u", "jane.doe", "a+b", "x_", "7", "team-", "a.b_", "n.", "a+", "n%", "-a"]
+)
+def test_an_email_address_is_still_found(before: str, marker: str, indent: str, name: str) -> None:
+    text = f"{before}{marker}{indent}{name}@mail.example.com\n"
+    scanner = DLPScanner(mode="redact")
+    assert "email" in [found.rule_id for found in scanner.scan(text)]
+    assert "@mail.example.com" not in scanner.redact(text)
+    body = json.dumps({"content": text})
+    assert "email" in [found.rule_id for found in scanner.scan_request_text(body)]
+    assert "@mail.example.com" not in scanner._redact_request_text(body)
+
+
+@pytest.mark.parametrize("name", ["bob", "nina", "u", "u12", "n.b", "team-", "n1+", "_"])
+def test_an_email_address_after_a_backslash_is_found(name: str) -> None:
+    r"""Only a complete JSON escape such as ``\n`` is no name, not a name that starts with n."""
+    scanner = DLPScanner(mode="redact")
+    assert "@mail" not in scanner.redact(f"DOMAIN\\{name}@mail.example.com")

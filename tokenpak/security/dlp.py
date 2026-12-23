@@ -661,9 +661,13 @@ _RULES: List[_Rule] = [
     _Rule(
         "email",
         "Email Address",
-        # Negative lookbehind prevents matching mid-word (e.g., variable names)
+        # Negative lookbehind prevents matching mid-word (e.g., variable names).
+        # A name has at least one letter, digit or underscore. A diff marker or the letter
+        # of a JSON escape is no name, so `+@pytest.fixture` and `\n@property.setter`
+        # are no addresses.
         re.compile(
-            r"(?<![A-Za-z0-9_.\-])[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,253}\.[A-Za-z]{2,63}"
+            r"(?<![A-Za-z0-9_.\-])(?!(?<=\\)(?:[nrtbf]|u[0-9A-Fa-f]{4})[.%+\-]{0,64}@)"
+            r"(?=[.%+\-]{0,63}[A-Za-z0-9_])[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,253}\.[A-Za-z]{2,63}"
             r"(?![A-Za-z0-9_.\-])"
         ),
         "medium",
