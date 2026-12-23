@@ -193,6 +193,41 @@ curl -s -o /dev/null -w "%{http_code}" https://api.anthropic.com/v1/messages
 # OpenAI: https://status.openai.com
 ```
 
+### "The provider may have processed and charged the request"
+
+The connection ended, timed out or gave an incomplete answer after TokenPak sent
+the request. TokenPak does not send such a request again, because the provider
+can charge for each send. If the request goes out again, from you or from your
+client, the provider can charge it again. Claude Code and Codex repeat many
+failed requests themselves. TokenPak does not control that, and counts each
+repeat as a new request. There is no warning in a stream that your client gets
+compressed, or that TokenPak cannot decompress. If it breaks off, it only ends.
+
+HTTP 502 and 504 from the provider mean the same: **the provider may have charged
+for the request**, also when the message does not say so. A gateway sends them when
+the server behind it gave no good answer, which can be after the work. TokenPak
+passes them on at once, with their status. A JSON body is the text of the gateway:
+it stays unchanged and has no warning. If the body is empty or not JSON, such as
+an HTML page, your client gets a JSON error of TokenPak with the warning. The
+experimental async server passes on every complete body unchanged, so no 502 or
+504 of the provider has the warning there.
+
+TokenPakGuard keeps the projected spend of such a request, because no usage tells
+what the provider charged. Until the hold ends, a cap can refuse a request that
+would fit without it. The hold ends after 10 minutes or at a restart of the proxy.
+When `reservations_enabled` is on, the hold is in the database: it survives a
+restart and ends after `reservation_ttl_seconds` (default 600).
+
+TokenPak still repeats a request that did not reach the provider, and one that
+the provider refused with HTTP 429, HTTP 503 or the HTTP/2 error
+`REFUSED_STREAM`, up to `TOKENPAK_UPSTREAM_RETRIES` sends in all (default 3).
+After an approval for one request, such as `yes` or `[TPK: allow=once]`, it does
+not repeat a 503. This applies to TokenPakGuard and to a pause of Session Reroute.
+
+When a connection from an earlier request ends at once after the next send, or
+fails during the answer, the requests to that host and port get new connections
+for 5 minutes.
+
 ### Cause A: Provider is having an outage
 
 **Fix:**
@@ -243,8 +278,8 @@ case. For example, `nul.backup` is excluded on POSIX as well as Windows.
 
 On both Windows and POSIX, an unsupported ID skips the recovery write before
 TokenPak accesses the recovery directory. The upstream error is still reported.
-In structured errors, TokenPak keeps the `request_id` and omits the
-`recovery_record` field when no record was saved.
+The error for the client contains the `request_id`, not the path of the record.
+The proxy prints the path in its own output when it saved a record.
 
 ---
 

@@ -476,6 +476,10 @@ class CircuitState(str, Enum):
     HALF_OPEN = "half_open"  # Probing recovery
 
 
+# Connections to one host that end within this time can have one cause.
+_ENDED_TOGETHER_SECONDS = 1.0
+
+
 @dataclass
 class CircuitBreakerConfig:
     """Configuration for all circuit breakers."""
@@ -526,6 +530,9 @@ class CircuitBreaker:
         self._total_trips: int = 0
         self._total_successes: int = 0
         self._total_failures: int = 0
+        # Host -> monotonic time when its connections began to end, and whether the
+        # host has answered since.
+        self._ended: dict[str, tuple[float, bool]] = {}
 
     def allow_request(self, *, probe_owner: object | None = None) -> bool:
         """Return True if the request should proceed, False to fast-fail."""
@@ -578,12 +585,13 @@ class CircuitBreaker:
             self._probe_owner = None
             return True
 
-    def record_success(self) -> None:
-        """Record a successful response. Resets circuit if in HALF_OPEN."""
+    def record_success(self, *, host: str | None = None) -> None:
+        """Record a successful response, of *host* if given. Resets circuit if in HALF_OPEN."""
         with self._lock:
             now = time.monotonic()
             self._total_successes += 1
             self._success_times.append(now)
+            self._host_answered(host)
             cutoff = now - self._config.window_seconds
             while self._success_times and self._success_times[0] < cutoff:
                 self._success_times.popleft()
@@ -593,11 +601,24 @@ class CircuitBreaker:
                 self._probe_in_flight = False
                 self._probe_owner = None
 
-    def record_failure(self) -> None:
-        """Record a failed response. May trip the circuit."""
+    def _host_answered(self, host: str | None) -> None:
+        """The next lost connection of *host* has another cause. Caller holds the lock."""
+        if host in self._ended:
+            self._ended[host] = (self._ended[host][0], True)
+
+    def record_failure(self, *, host: str | None = None, ended_host: str | None = None) -> None:
+        """Record a failed response, of *host* if given. May trip the circuit.
+
+        *ended_host* is the host whose connection ended, if that is the failure.
+        A loss of the network or a restart of a gateway ends all connections at
+        once, so the ends in the first second count as one failure. Those after
+        that count one by one until this host answers again. Other failures
+        always count.
+        """
         with self._lock:
             now = time.monotonic()
             self._total_failures += 1
+            self._host_answered(host)
             if self._state == CircuitState.HALF_OPEN:
                 self._state = CircuitState.OPEN
                 self._opened_at = now
@@ -606,6 +627,12 @@ class CircuitBreaker:
                 return
             if self._state == CircuitState.OPEN:
                 return
+            if ended_host is not None:
+                first, answered = self._ended.get(ended_host, (-math.inf, True))
+                if now < first + _ENDED_TOGETHER_SECONDS:
+                    return
+                if answered:
+                    self._ended[ended_host] = (now, False)
             self._failure_times.append(now)
             cutoff = now - self._config.window_seconds
             while self._failure_times and self._failure_times[0] < cutoff:
@@ -665,6 +692,7 @@ class CircuitBreaker:
             self._probe_in_flight = False
             self._probe_owner = None
             self._opened_at = 0.0
+            self._ended.clear()
 
 
 # Known provider hostnames → canonical provider names.  Each entry matches
@@ -791,11 +819,13 @@ class CircuitBreakerRegistry:
     def release_probe(self, provider: str, owner: object) -> bool:
         return self._get_or_create(provider).release_probe(owner)
 
-    def record_success(self, provider: str) -> None:
-        self._get_or_create(provider).record_success()
+    def record_success(self, provider: str, *, host: str | None = None) -> None:
+        self._get_or_create(provider).record_success(host=host)
 
-    def record_failure(self, provider: str) -> None:
-        self._get_or_create(provider).record_failure()
+    def record_failure(
+        self, provider: str, *, host: str | None = None, ended_host: str | None = None
+    ) -> None:
+        self._get_or_create(provider).record_failure(host=host, ended_host=ended_host)
 
     def get_state(self, provider: str) -> CircuitState:
         return self._get_or_create(provider).state

@@ -1752,6 +1752,7 @@ def _admit_final(
                 decision=decision,
                 admission_ticket=admission_ticket,
                 approval_used=_APPROVAL_USED if approval_used else "",
+                approved_once=claim_turn or (late_pending is not None and not has_persistent_grant),
             )
 
         # ── Hard-block → return immediately, no pending stored

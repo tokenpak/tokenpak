@@ -110,6 +110,7 @@ __all__ = (
 import asyncio
 import gzip
 import json
+import logging
 import os
 import threading
 import time
@@ -138,6 +139,8 @@ from .session_forecast_injection import scrub_request_body
 from .upstream_retry import (
     UpstreamRetryPolicy,
     UpstreamTruncatedJSONError,
+    _failure_message,
+    _refusal_before,
     build_terminal_recovery_payload,
     client_headers,
     extract_tip_plan_id,
@@ -472,6 +475,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
         body=body,
         headers=dict(request.headers),
         target_url=target_url,
+        method=request.method,
     )
     tip_plan_id = extract_tip_plan_id(dict(request.headers), body, request_id)
 
@@ -605,6 +609,9 @@ async def _forward_request(request: Request, target_url: str) -> Response:
             headers={"Retry-After": "5"},
         )
 
+    # The answer to the current send, while it is not complete. It is no part of the
+    # exception, because an error while closing can replace the first one.
+    answer: httpx.Response | None = None
     try:
         if is_streaming:
             # ── SSE streaming path ────────────────────────────────────────
@@ -637,8 +644,11 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                         stream_cm = None
                         upstream = None
                         continue
+                    if upstream.status_code in (429, 503):
+                        await upstream.aread()
                     break
                 except retry_policy.retryable_exceptions as stream_exc:
+                    answer = upstream
                     if stream_cm is not None:
                         try:
                             await stream_cm.__aexit__(
@@ -652,9 +662,17 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                         stream_exc,
                         attempt,
                         stream_started=False,
+                        answer=answer,
                     )
                     if not retry_decision.should_retry:
-                        raise
+                        refusal = _refusal_before(answer)
+                        if refusal is None:
+                            raise
+                        return Response(
+                            content=refusal.content,
+                            status_code=refusal.status_code,
+                            headers=_client_headers(refusal.headers),
+                        )
                     await asyncio.sleep(retry_decision.delay_seconds)
                     stream_cm = None
                     upstream = None
@@ -693,10 +711,10 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                         latency_ms,
                         upstream.status_code,
                     )
-                except retry_policy.retryable_exceptions as stream_exc:
+                except httpx.HTTPError as stream_exc:
                     with ps._session_lock:
                         ps.session["errors"] += 1
-                    record_path = persist_failed_request_metadata(
+                    persist_failed_request_metadata(
                         request_id=request_id,
                         tip_plan_id=tip_plan_id,
                         target_url=target_url,
@@ -712,18 +730,25 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                         request_id=request_id,
                         tip_plan_id=tip_plan_id,
                         error_type="upstream_stream_terminal_failure",
-                        message=str(stream_exc),
+                        message=_failure_message(
+                            stream_exc, retry_policy.outcome_unknown(stream_exc, upstream)
+                        ),
                         stream_started=True,
-                        recovery_record=str(record_path) if record_path else None,
                     )
-                    yield (
-                        b"\n\nevent: error\ndata: "
-                        + json.dumps(payload, sort_keys=True).encode()
-                        + b"\n\n"
-                    )
+                    # Text behind a body that is compressed or damaged helps no client.
+                    if "content-encoding" not in resp_headers and not isinstance(
+                        stream_exc, httpx.DecodingError
+                    ):
+                        yield (
+                            b"\n\nevent: error\ndata: "
+                            + json.dumps(payload, sort_keys=True).encode()
+                            + b"\n\n"
+                        )
                 finally:
                     try:
                         await stream_cm.__aexit__(None, None, None)
+                    except httpx.HTTPError:
+                        pass  # The client has the answer or the error already.
                     finally:
                         upstream_sem.release()
                         await _async_upstream_inflight_delta(
@@ -748,14 +773,18 @@ async def _forward_request(request: Request, target_url: str) -> Response:
             # ── Non-streaming path ────────────────────────────────────────
             resp = None
             for attempt in range(retry_policy.max_attempts):
+                answer = None
                 try:
-                    resp = await client.request(
+                    # In two steps, because the status counts also when the body breaks off.
+                    async with client.stream(
                         request.method,
                         target_url,
                         content=body,
                         headers=fwd_headers,
                         timeout=HTTPX_TIMEOUT,
-                    )
+                    ) as answer:
+                        await answer.aread()
+                    resp, answer = answer, None
                     retry_decision = retry_policy.retry_for_response(
                         resp.status_code,
                         resp.headers,
@@ -788,9 +817,13 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                         nonstream_exc,
                         attempt,
                         stream_started=False,
+                        answer=answer,
                     )
                     if not retry_decision.should_retry:
-                        raise
+                        resp = _refusal_before(answer)
+                        if resp is None:
+                            raise
+                        break
                     await asyncio.sleep(retry_decision.delay_seconds)
                     continue
 
@@ -839,8 +872,9 @@ async def _forward_request(request: Request, target_url: str) -> Response:
         with ps._session_lock:
             ps.session["errors"] += 1
         exc_type, exc_text = type(exc).__name__, error_text(exc)
-        if retry_policy.is_retryable_exception(exc) or isinstance(exc, UpstreamTruncatedJSONError):
-            record_path = persist_failed_request_metadata(
+        outcome_unknown = retry_policy.outcome_unknown(exc, answer)
+        if retry_policy.is_retryable_exception(exc) or outcome_unknown:
+            persist_failed_request_metadata(
                 request_id=request_id,
                 tip_plan_id=tip_plan_id,
                 target_url=target_url,
@@ -856,18 +890,16 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                 request_id=request_id,
                 tip_plan_id=tip_plan_id,
                 error_type="upstream_terminal_failure",
-                message=exc_text,
+                message=_failure_message(exc, outcome_unknown),
                 stream_started=False,
-                recovery_record=str(record_path) if record_path else None,
             )
-            payload["error"]["detail"] = f"{exc_type}: {exc_text}"
             return JSONResponse(payload, status_code=502)
+        logging.getLogger(__name__).warning("proxy error: %s: %s", exc_type, exc_text)
         return JSONResponse(
             {
                 "error": {
                     "type": "proxy_error",
-                    "message": exc_text,
-                    "detail": f"{exc_type}: {exc_text}",
+                    "message": f"Unexpected proxy error ({exc_type}).",
                     "hint": "Run `tokenpak doctor` for diagnostics.",
                 }
             },

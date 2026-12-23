@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-21T23:50:47Z",
+  "generated_at": "2026-12-23T07:51:04Z",
   "package_version": "1.37.0",
   "symbols": [
     {
@@ -5057,11 +5057,19 @@
     },
     {
       "module": "tokenpak.context",
+      "name": "HandoffMailbox"
+    },
+    {
+      "module": "tokenpak.context",
       "name": "HybridPak"
     },
     {
       "module": "tokenpak.context",
       "name": "PlattCalibrator"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "ReceiverBinding"
     },
     {
       "module": "tokenpak.context",
@@ -5109,11 +5117,23 @@
     },
     {
       "module": "tokenpak.context",
+      "name": "resolve_receiver_binding"
+    },
+    {
+      "module": "tokenpak.context",
       "name": "scan_no_leak"
     },
     {
       "module": "tokenpak.context",
       "name": "token_efficiency_gain"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "workspace_digest"
+    },
+    {
+      "module": "tokenpak.context",
+      "name": "workspace_mailbox_id"
     },
     {
       "module": "tokenpak.context.bridge",
@@ -5126,6 +5146,26 @@
     {
       "module": "tokenpak.context.bridge",
       "name": "ContextBridge"
+    },
+    {
+      "module": "tokenpak.context.bridge",
+      "name": "HandoffMailbox"
+    },
+    {
+      "module": "tokenpak.context.bridge",
+      "name": "ReceiverBinding"
+    },
+    {
+      "module": "tokenpak.context.bridge",
+      "name": "resolve_receiver_binding"
+    },
+    {
+      "module": "tokenpak.context.bridge",
+      "name": "workspace_digest"
+    },
+    {
+      "module": "tokenpak.context.bridge",
+      "name": "workspace_mailbox_id"
     },
     {
       "module": "tokenpak.context.codec",
@@ -10288,6 +10328,54 @@
       "name": "is_legacy_subtype"
     },
     {
+      "module": "tokenpak.protocol.pak_mappings",
+      "name": "FILE_SCHEMA_VERSION"
+    },
+    {
+      "module": "tokenpak.protocol.pak_mappings",
+      "name": "HYBRID_FORMAT_VERSION"
+    },
+    {
+      "module": "tokenpak.protocol.pak_mappings",
+      "name": "HybridPakMapping"
+    },
+    {
+      "module": "tokenpak.protocol.pak_mappings",
+      "name": "PakFileProjection"
+    },
+    {
+      "module": "tokenpak.protocol.pak_mappings",
+      "name": "REROUTE_FORMAT_VERSION"
+    },
+    {
+      "module": "tokenpak.protocol.pak_mappings",
+      "name": "ReroutePakEnvelope"
+    },
+    {
+      "module": "tokenpak.protocol.pak_mappings",
+      "name": "pak_from_file_dict"
+    },
+    {
+      "module": "tokenpak.protocol.pak_mappings",
+      "name": "pak_from_hybrid_dict"
+    },
+    {
+      "module": "tokenpak.protocol.pak_mappings",
+      "name": "pak_from_reroute_dict"
+    },
+    {
+      "module": "tokenpak.protocol.pak_mappings",
+      "name": "pak_to_file_dict"
+    },
+    {
+      "module": "tokenpak.protocol.pak_mappings",
+      "name": "pak_to_hybrid_dict"
+    },
+    {
+      "module": "tokenpak.protocol.pak_mappings",
+      "name": "pak_to_reroute_dict"
+    },
+    {
       "module": "tokenpak.protocol.route_contract",
       "name": "OptimizationRouteClass"
     },
@@ -12376,6 +12464,46 @@
       "name": "sanitize_headers"
     },
     {
+      "module": "tokenpak.proxy.held_route",
+      "name": "CREDENTIAL_HEADERS"
+    },
+    {
+      "module": "tokenpak.proxy.held_route",
+      "name": "GuardOutcome"
+    },
+    {
+      "module": "tokenpak.proxy.held_route",
+      "name": "PendingRequest"
+    },
+    {
+      "module": "tokenpak.proxy.held_route",
+      "name": "PendingStore"
+    },
+    {
+      "module": "tokenpak.proxy.held_route",
+      "name": "credential_kinds"
+    },
+    {
+      "module": "tokenpak.proxy.held_route",
+      "name": "describe"
+    },
+    {
+      "module": "tokenpak.proxy.held_route",
+      "name": "keep_held_credentials"
+    },
+    {
+      "module": "tokenpak.proxy.held_route",
+      "name": "provider_from_url"
+    },
+    {
+      "module": "tokenpak.proxy.held_route",
+      "name": "refuse_other_route"
+    },
+    {
+      "module": "tokenpak.proxy.held_route",
+      "name": "without_credentials"
+    },
+    {
       "module": "tokenpak.proxy.inflight_endpoint",
       "name": "build_response"
     },
@@ -13352,6 +13480,10 @@
       "name": "ProxyRoutesMixin"
     },
     {
+      "module": "tokenpak.proxy.safe_log",
+      "name": "log_safely"
+    },
+    {
       "module": "tokenpak.proxy.server",
       "name": "CLAUDE_CODE_HEADER_ALLOWLIST"
     },
@@ -13909,6 +14041,10 @@
     },
     {
       "module": "tokenpak.proxy.spend_guard",
+      "name": "admit_final"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard",
       "name": "decide_policy"
     },
     {
@@ -13926,6 +14062,14 @@
     {
       "module": "tokenpak.proxy.spend_guard",
       "name": "get_model_max_context"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard",
+      "name": "prepare_inbound"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard",
+      "name": "resolve_cross_model_hold"
     },
     {
       "module": "tokenpak.proxy.spend_guard.audit",
@@ -14109,6 +14253,14 @@
     },
     {
       "module": "tokenpak.proxy.spend_guard.orchestrator",
+      "name": "InboundGuardContext"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard.orchestrator",
+      "name": "InboundGuardResult"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard.orchestrator",
       "name": "PendingRequest"
     },
     {
@@ -14118,6 +14270,10 @@
     {
       "module": "tokenpak.proxy.spend_guard.orchestrator",
       "name": "SpendGuardConfig"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard.orchestrator",
+      "name": "admit_final"
     },
     {
       "module": "tokenpak.proxy.spend_guard.orchestrator",
@@ -14165,7 +14321,19 @@
     },
     {
       "module": "tokenpak.proxy.spend_guard.orchestrator",
+      "name": "prepare_inbound"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard.orchestrator",
+      "name": "resolve_cross_model_hold"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard.orchestrator",
       "name": "run_estimate"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard.pending",
+      "name": "HELD_ROUTE"
     },
     {
       "module": "tokenpak.proxy.spend_guard.pending",
@@ -14230,14 +14398,6 @@
     {
       "module": "tokenpak.proxy.spend_guard.policy",
       "name": "load_config"
-    },
-    {
-      "module": "tokenpak.proxy.spend_guard.policy",
-      "name": "merged_guard_config_section"
-    },
-    {
-      "module": "tokenpak.proxy.spend_guard.policy",
-      "name": "resolve_guard_env"
     },
     {
       "module": "tokenpak.proxy.spend_guard.policy",
@@ -14442,14 +14602,6 @@
     {
       "module": "tokenpak.proxy.spend_guard.serving_basis",
       "name": "explicitly_disabled"
-    },
-    {
-      "module": "tokenpak.proxy.spend_guard.serving_basis",
-      "name": "merged_guard_config_section"
-    },
-    {
-      "module": "tokenpak.proxy.spend_guard.serving_basis",
-      "name": "resolve_guard_env"
     },
     {
       "module": "tokenpak.proxy.spend_guard.session_state",
@@ -14697,6 +14849,10 @@
     },
     {
       "module": "tokenpak.proxy.tokenpak_guard",
+      "name": "admit_final"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard",
       "name": "decide_policy"
     },
     {
@@ -14714,6 +14870,14 @@
     {
       "module": "tokenpak.proxy.tokenpak_guard",
       "name": "get_model_max_context"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard",
+      "name": "prepare_inbound"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard",
+      "name": "resolve_cross_model_hold"
     },
     {
       "module": "tokenpak.proxy.tokenpak_guard.audit",
@@ -14897,6 +15061,14 @@
     },
     {
       "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "InboundGuardContext"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "InboundGuardResult"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
       "name": "PendingRequest"
     },
     {
@@ -14906,6 +15078,10 @@
     {
       "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
       "name": "SpendGuardConfig"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "admit_final"
     },
     {
       "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
@@ -14953,7 +15129,19 @@
     },
     {
       "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "prepare_inbound"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
+      "name": "resolve_cross_model_hold"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.orchestrator",
       "name": "run_estimate"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.pending",
+      "name": "HELD_ROUTE"
     },
     {
       "module": "tokenpak.proxy.tokenpak_guard.pending",
@@ -15018,14 +15206,6 @@
     {
       "module": "tokenpak.proxy.tokenpak_guard.policy",
       "name": "load_config"
-    },
-    {
-      "module": "tokenpak.proxy.tokenpak_guard.policy",
-      "name": "merged_guard_config_section"
-    },
-    {
-      "module": "tokenpak.proxy.tokenpak_guard.policy",
-      "name": "resolve_guard_env"
     },
     {
       "module": "tokenpak.proxy.tokenpak_guard.policy",
@@ -15230,14 +15410,6 @@
     {
       "module": "tokenpak.proxy.tokenpak_guard.serving_basis",
       "name": "explicitly_disabled"
-    },
-    {
-      "module": "tokenpak.proxy.tokenpak_guard.serving_basis",
-      "name": "merged_guard_config_section"
-    },
-    {
-      "module": "tokenpak.proxy.tokenpak_guard.serving_basis",
-      "name": "resolve_guard_env"
     },
     {
       "module": "tokenpak.proxy.tokenpak_guard.session_state",
@@ -17306,6 +17478,10 @@
     {
       "module": "tokenpak.services.optimization.contract_builder",
       "name": "build_contract"
+    },
+    {
+      "module": "tokenpak.services.optimization.contract_builder",
+      "name": "build_protocol_contract"
     },
     {
       "module": "tokenpak.services.optimization.diff_view",
@@ -22266,6 +22442,42 @@
     {
       "module": "tokenpak.validation.request_validator",
       "name": "validate_request"
+    },
+    {
+      "module": "tokenpak.validator",
+      "name": "INVALID_PACK_BAD_BLOCK_TYPE"
+    },
+    {
+      "module": "tokenpak.validator",
+      "name": "INVALID_PACK_BAD_VERSION"
+    },
+    {
+      "module": "tokenpak.validator",
+      "name": "INVALID_PACK_DUPLICATE_BLOCK_IDS"
+    },
+    {
+      "module": "tokenpak.validator",
+      "name": "INVALID_PACK_MISSING_HEADER"
+    },
+    {
+      "module": "tokenpak.validator",
+      "name": "INVALID_PACK_NO_BLOCKS"
+    },
+    {
+      "module": "tokenpak.validator",
+      "name": "TokenPakValidator"
+    },
+    {
+      "module": "tokenpak.validator",
+      "name": "VALID_PACK_MINIMAL"
+    },
+    {
+      "module": "tokenpak.validator",
+      "name": "ValidationIssue"
+    },
+    {
+      "module": "tokenpak.validator",
+      "name": "ValidationResult"
     },
     {
       "module": "tokenpak.vault",

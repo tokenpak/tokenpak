@@ -1018,3 +1018,51 @@ def test_the_placeholder_has_the_name_of_the_vendor(scanner_redact):
     assert scanner_redact.redact(f"ANTHROPIC_AUTH_TOKEN={key}").endswith(
         "=[REDACTED:anthropic-api-key]"
     )
+
+
+@pytest.fixture
+def scanned(monkeypatch):
+    """The texts that were scanned, in order."""
+    texts = []
+    scan = DLPScanner.scan
+    monkeypatch.setattr(
+        DLPScanner, "scan", lambda self, text: texts.append(text) or scan(self, text)
+    )
+    return texts
+
+
+def test_a_repeated_text_of_a_request_is_scanned_once(scanner_warn, scanned):
+    key = "AKIA" + "IOSFODNN7EXAMPLE"
+    hidden = key.replace("A", "\\u0041")
+    message = f'{{"type":"text","text":"a\\nb","password":"a\\nb","name":"{hidden}"}}'
+    body = f'{{"messages":[{message},{message},{message}]}}'
+
+    findings = scanner_warn.scan_request_text(body)
+
+    assert [(f.rule_id, f.match_text, f.start) for f in findings] == [("aws-access-key", key, 0)]
+    assert scanned.count("text") == scanned.count("a\nb") == 1
+    # The scanner itself keeps no text of a request.
+    scanned.clear()
+    assert scanner_warn.scan_request_text(body) == findings
+    assert scanned.count("a\nb") == 1
+
+
+def test_scans_that_share_their_clean_texts_report_the_same_findings(scanned):
+    key = "AKIA" + "IOSFODNN7EXAMPLE"
+    first = json.dumps({"a": "one\n", "b": key + "\n", "c": "two\n"})
+    second = json.dumps({"a": "one\n", "b": key + "\n", "c": f"two\n{key}", "d": "three"})
+    expected = [DLPScanner("warn").scan_request_text(body) for body in (first, second)]
+    scanned.clear()
+
+    clean = set()
+    found = []
+    for body in (first, second):
+        scanner = DLPScanner("warn")
+        scanner._clean = clean
+        found.append(scanner.scan_request_text(body))
+
+    assert found == expected
+    assert clean == {"one\n", "two\n", "three"}
+    assert scanned.count("one\n") == 1
+    assert scanned.count(key + "\n") == 2
+    assert scanned.count(f"two\n{key}") == 1

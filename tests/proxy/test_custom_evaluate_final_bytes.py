@@ -556,14 +556,14 @@ def test_a_replay_uses_the_retry_choice_of_the_held_body(
 
     def fail(request: httpx.Request) -> httpx.Response:
         bodies.append(request.content)
-        return httpx.Response(503, json={"error": {"message": "busy"}})
+        return httpx.Response(429, json={"error": {"message": "busy"}})
 
     proxy.answer = fail
     monkeypatch.setenv("TOKENPAK_UPSTREAM_RETRIES", "3")
     monkeypatch.setenv("TOKENPAK_UPSTREAM_RETRY_BASE_WAIT", "0")
     # The short reply asks for the opposite.
     status, _answer = _post(proxy, _chat("yes", metadata={"deterministic": not deterministic}))
-    assert (status, bodies) == (503, [held] * sends)
+    assert (status, bodies) == (429, [held] * sends)
 
 
 @pytest.mark.parametrize("stream", [True, False])

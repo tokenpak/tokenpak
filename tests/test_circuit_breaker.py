@@ -20,10 +20,12 @@ import json
 import threading
 import time
 import urllib.request
+from types import SimpleNamespace
 
 import pytest
 
 from tests.proxy._proxy_subprocess import free_port
+from tokenpak.proxy import circuit_breaker
 from tokenpak.proxy.circuit_breaker import (
     CircuitBreaker,
     CircuitBreakerConfig,
@@ -540,3 +542,79 @@ class TestStatusDict:
         status = cb.status()
         assert status["total_successes"] == 2
         assert status["total_failures"] == 1
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(circuit_breaker, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    return now
+
+
+def _steady_cb(threshold=5) -> CircuitBreaker:
+    return CircuitBreaker("synthetic", CircuitBreakerConfig(failure_threshold=threshold))
+
+
+def test_connections_that_were_reset_together_count_as_one_failure(clock):
+    cb = _steady_cb()
+    for _ in range(12):
+        cb.record_failure(ended_host="a")
+        clock[0] += 0.08
+    assert cb.state is CircuitState.CLOSED
+    assert cb.status()["failures_in_window"] == 1
+    assert cb.status()["total_failures"] == 12
+    cb.record_failure(ended_host="b")
+    assert cb.status()["failures_in_window"] == 2
+
+
+def test_resets_that_go_on_open_the_circuit(clock):
+    """Also when all clients send together and wait a minute for each reset."""
+    cb = _steady_cb()
+    for _ in range(12):
+        cb.record_failure(ended_host="a")
+    clock[0] += 61
+    for number in range(5):
+        assert cb.state is CircuitState.CLOSED, number
+        cb.record_failure(ended_host="a")
+    assert cb.state is CircuitState.OPEN
+
+
+def test_an_answer_between_two_losses_of_the_network_keeps_them_apart(clock):
+    cb = _steady_cb()
+    for expected in (1, 2):
+        for _ in range(3):
+            cb.record_failure(ended_host="a")
+            cb.record_success(host="a")
+        assert cb.status()["failures_in_window"] == expected
+        clock[0] += 5
+
+
+def test_an_error_of_the_host_is_an_answer_too(clock):
+    """After an HTTP 500, connections that are lost together count once again."""
+    cb = _steady_cb()
+    cb.record_failure(ended_host="a")
+    clock[0] += 2
+    cb.record_failure(host="a")
+    for _ in range(3):
+        cb.record_failure(ended_host="a")
+    assert cb.state is CircuitState.CLOSED
+    assert cb.status()["failures_in_window"] == 3
+
+
+def test_an_answer_of_another_host_changes_nothing(clock):
+    """One circuit can cover several hosts of a provider."""
+    cb = _steady_cb()
+    cb.record_failure(ended_host="a")
+    clock[0] += 2
+    cb.record_success(host="b")
+    for _ in range(4):
+        cb.record_failure(ended_host="a")
+    assert cb.state is CircuitState.OPEN
+
+
+def test_other_failures_count_each_time(clock):
+    cb = _steady_cb()
+    for number in range(5):
+        assert cb.state is CircuitState.CLOSED, number
+        cb.record_failure()
+    assert cb.state is CircuitState.OPEN

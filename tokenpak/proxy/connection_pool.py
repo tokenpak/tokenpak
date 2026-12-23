@@ -8,7 +8,7 @@ previous per-request ``http.client.HTTPSConnection`` approach.
 
 Architecture
 ------------
-- One ``httpx.Client`` per provider netloc (e.g. ``api.anthropic.com``).
+- One ``httpx.Client`` per provider host and port (e.g. ``api.anthropic.com``).
 - Clients are created lazily and kept alive for the lifetime of the pool.
 - HTTP/2 is enabled by default (requires the ``h2`` package — graceful
   fallback to HTTP/1.1 if ``h2`` is not installed).
@@ -63,6 +63,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import ssl
 import threading
 import time
@@ -76,9 +77,20 @@ from weakref import WeakKeyDictionary
 
 import httpx
 
+from tokenpak.proxy import _failed_send
+
 logger = logging.getLogger(__name__)
 
 _CLOSE_WORKER_COUNT = 4
+
+# After a connection from an earlier request failed, the requests to its host and
+# port get new connections for this time. A failed request is not sent again, so
+# the next one must not meet the same problem.
+_NEW_CONNECTIONS_SECONDS = 300.0
+
+# The end of an idle connection reaches this side at once after the send. Later,
+# the provider had the request, and the failure is its own.
+_IDLE_END_SECONDS = 1.0
 
 # ---------------------------------------------------------------------------
 # HTTP/2 availability check
@@ -97,6 +109,13 @@ def _http2_available() -> bool:
 
 _H2_AVAILABLE: bool = _http2_available()
 
+if _H2_AVAILABLE:
+    import httpcore
+
+    from tokenpak.proxy import _early_answer
+
+    _early_answer.install(getattr(httpcore, "HTTP2Connection", None))
+
 
 # ---------------------------------------------------------------------------
 # Transport-error classification for client eviction
@@ -105,6 +124,10 @@ _H2_AVAILABLE: bool = _http2_available()
 # PoolTimeout means the local pool was saturated, not that a connection is
 # broken — evicting the whole client would discard healthy connections.
 _EVICT_EXCLUDED_ERRORS: tuple[type[BaseException], ...] = (httpx.PoolTimeout,)
+
+
+# The parameter "timeout" of a Keep-Alive header.
+_IDLE_LIMIT_RE = re.compile(r"(?:^|,)\s*timeout\s*=\s*(\d{1,9})", re.IGNORECASE)
 
 
 def _is_evictable_transport_error(exc: BaseException) -> bool:
@@ -123,16 +146,26 @@ def _no_cookies() -> CookieJar:
 
 
 class _ConnectTrace:
-    """``httpx`` trace hook that records whether a request opened a connection."""
+    """``httpx`` trace hook that records how a request used its connection.
+
+    ``opened`` tells whether the request opened it, and ``sent_at`` is the
+    monotonic time of the last progress of the send. ``stream_id`` is that of
+    HTTP/2.
+    """
 
     _OPENED = (".connect_tcp.started", ".connect_unix_socket.started")
 
     def __init__(self) -> None:
         self.opened = False
+        self.sent_at = -math.inf
+        self.stream_id: object = None
 
     def __call__(self, name: str, info: Mapping[str, object]) -> None:
         if name.endswith(self._OPENED):
             self.opened = True
+        elif ".send_request_" in name and not name.endswith(".failed"):
+            self.sent_at = time.monotonic()
+            self.stream_id = info.get("stream_id", self.stream_id)
 
 
 # ---------------------------------------------------------------------------
@@ -297,6 +330,13 @@ class ConnectionPool:
         self._network_streams: WeakKeyDictionary[httpx.Client, object] = WeakKeyDictionary()
         # Wall-clock time at which each session client became idle.
         self._idle_since: WeakKeyDictionary[httpx.Client, float] = WeakKeyDictionary()
+        # Seconds after which the provider ends an idle connection, if it says so.
+        self._idle_limits: WeakKeyDictionary[httpx.Client, float] = WeakKeyDictionary()
+        # The session that used a client last. A pool key does not tell it: "a#2"
+        # can be the second client of session "a" or the first of session "a#2".
+        self._client_sessions: WeakKeyDictionary[httpx.Client, str] = WeakKeyDictionary()
+        # origin -> monotonic time until which its requests get new connections.
+        self._new_connections_until: dict[str, float] = {}
         # Clients evicted after a transport error. They are not closed
         # immediately — other threads may still be mid-request on them —
         # but retired here and closed once the grace period has passed.
@@ -569,6 +609,8 @@ class ConnectionPool:
                     unused = unused or pool_key
                 elif self._session_client_refs.get(entry[0], 0) > 0:
                     continue
+                elif self._client_sessions.get(entry[0], session_key) != session_key:
+                    continue
                 elif (new_connection or self._connection_ended(entry[0])) and self._schedule_close(
                     entry[0]
                 ):
@@ -578,13 +620,19 @@ class ConnectionPool:
                     unused = pool_key
                     break
             assert unused is not None
-            return self._get_session_client(netloc, unused, checkout=True), unused
+            client = self._get_session_client(netloc, unused, checkout=True)
+            self._client_sessions[client] = session_key
+            return client, unused
 
     def _remember_connection(self, client: httpx.Client, response: httpx.Response) -> None:
         stream = response.extensions.get("network_stream")
-        if stream is not None:
-            with self._session_lock:
+        announced = _IDLE_LIMIT_RE.search(response.headers.get("keep-alive", ""))
+        with self._session_lock:
+            if stream is not None:
                 self._network_streams[client] = stream
+            if announced is not None:
+                # One second less, so that this side ends the connection first.
+                self._idle_limits[client] = int(announced[1]) - 1.0
 
     def _connection_ended(self, client: httpx.Client) -> bool:
         """Whether an idle client's connection is too old or has unread data.
@@ -597,7 +645,8 @@ class ConnectionPool:
         the next request would fail. Caller holds ``_session_lock``.
         """
         idle_since = self._idle_since.get(client)
-        if idle_since is not None and time.time() - idle_since > self._config.keepalive_expiry:
+        limit = min(self._config.keepalive_expiry, self._idle_limits.get(client, math.inf))
+        if idle_since is not None and time.time() - idle_since > limit:
             return True
         stream = self._network_streams.get(client)
         get_info = getattr(stream, "get_extra_info", None)
@@ -821,14 +870,67 @@ class ConnectionPool:
         evicts it exactly once. The evicted client is retired, not closed,
         so requests still in flight on it can finish; retired clients are
         closed by :meth:`_reap_retired` after the grace period.
+
+        The other idle connections of the session can be dead too, as after a
+        network change, so they are closed. The next request gets a new one.
         """
         if not self._config.evict_on_transport_error:
             return False
+        if session_key:
+            self._close_idle_of_session(netloc, self._client_sessions.get(client, session_key))
         evicted = self._detach_client(netloc, session_key, client)
         if evicted:
             with self._metrics_lock:
                 self._metrics.evicted_clients += 1
         return evicted
+
+    def _close_idle_of_session(self, netloc: str, session_key: str) -> None:
+        """Close the clients of *session_key* for this host that no request uses."""
+        with self._session_lock:
+            for (host, key), (client, _) in list(self._session_clients.items()):
+                if (
+                    host == netloc
+                    and self._client_sessions.get(client, key) == session_key
+                    and self._session_client_refs.get(client, 0) <= 0
+                    and self._schedule_close(client)
+                ):
+                    del self._session_clients[(host, key)]
+
+    def _new_connection_needed(self, origin: str) -> bool:
+        """Whether a connection from an earlier request to this host and port failed."""
+        with self._session_lock:
+            until = self._new_connections_until.get(origin, 0.0)
+        return time.monotonic() < until
+
+    def _transport_failed(
+        self,
+        netloc: str,
+        origin: str,
+        pool_key: Optional[str],
+        client: httpx.Client,
+        exc: BaseException,
+        trace: _ConnectTrace,
+        answer: Optional[httpx.Response],
+        used: bool,
+    ) -> None:
+        """Handle a transport error of a request on *client*.
+
+        *used* tells whether an earlier request had used the client.
+        """
+        if used and not trace.opened:
+            idle_connection_ended = (
+                answer is None
+                and _failed_send.connection_ended(exc)
+                and time.monotonic() - trace.sent_at < _IDLE_END_SECONDS
+            )
+            if idle_connection_ended or answer is not None:
+                now = time.monotonic()
+                with self._session_lock:
+                    for other, until in list(self._new_connections_until.items()):
+                        if until <= now:
+                            del self._new_connections_until[other]
+                    self._new_connections_until[origin] = now + _NEW_CONNECTIONS_SECONDS
+        self._evict_client(netloc, pool_key, client)
 
     def _detach_client(self, netloc: str, session_key: Optional[str], client: httpx.Client) -> bool:
         """Take *client* out of the pool and close it once its leases end."""
@@ -878,6 +980,7 @@ class ConnectionPool:
         headers: Optional[Mapping[str, str]] = None,
         session_key: Optional[str] = None,
         new_connection: bool = False,
+        send: Optional[_failed_send.Send] = None,
     ) -> httpx.Response:
         """
         Send a non-streaming HTTP request via the pool.
@@ -899,6 +1002,8 @@ class ConnectionPool:
             Groups the requests of a session, which reuse its connections.
         new_connection : bool
             Close the session's idle connections and open a new one.
+        send : Send, optional
+            The facts about this send. The pool sets ``answer`` when the send fails.
 
         Returns
         -------
@@ -906,25 +1011,33 @@ class ConnectionPool:
             Response with body content loaded in memory.
         """
         parsed = httpx.URL(url)
-        netloc = parsed.host
+        netloc = parsed.netloc.decode()
+        origin = _failed_send.origin(url)
         if session_key:
-            client, session_key = self._checkout_session_client(netloc, session_key, new_connection)
+            client, session_key = self._checkout_session_client(
+                netloc, session_key, new_connection or self._new_connection_needed(origin)
+            )
         else:
             client = self._get_client(netloc, checkout=True)
+        used = client in self._network_streams
         trace = _ConnectTrace()
+        send = send or _failed_send.Send()
+        response: Optional[httpx.Response] = None
 
         with self._metrics_lock:
             self._metrics.total_requests += 1
 
         try:
-            response = client.request(
+            # In two steps, because the status counts also when the body breaks off.
+            with client.stream(
                 method,
                 url,
                 content=content,
                 headers=headers,
                 extensions={"trace": trace},
-            )
-            self._remember_connection(client, response)
+            ) as response:
+                self._remember_connection(client, response)
+                response.read()
             with self._metrics_lock:
                 if trace.opened:
                     self._metrics.new_connections += 1
@@ -936,8 +1049,11 @@ class ConnectionPool:
                 self._metrics.errors += 1
                 if trace.opened:
                     self._metrics.new_connections += 1
+            send.answer = response
             if _is_evictable_transport_error(exc):
-                self._evict_client(netloc, session_key, client)
+                self._transport_failed(
+                    netloc, origin, session_key, client, exc, trace, response, used
+                )
             raise
         finally:
             # Release the lease on every exit path. The response body is
@@ -958,6 +1074,7 @@ class ConnectionPool:
         headers: Optional[Mapping[str, str]] = None,
         session_key: Optional[str] = None,
         new_connection: bool = False,
+        send: Optional[_failed_send.Send] = None,
     ) -> _StreamingContext:
         """
         Send a streaming HTTP request via the pool.
@@ -971,14 +1088,17 @@ class ConnectionPool:
 
         Parameters
         ----------
-        method, url, content, headers, session_key, new_connection
+        method, url, content, headers, session_key, new_connection, send
             Same as :meth:`request`.
         """
         parsed = httpx.URL(url)
-        netloc = parsed.host
+        netloc = parsed.netloc.decode()
+        origin = _failed_send.origin(url)
         pool_key = session_key
         if session_key:
-            client, pool_key = self._checkout_session_client(netloc, session_key, new_connection)
+            client, pool_key = self._checkout_session_client(
+                netloc, session_key, new_connection or self._new_connection_needed(origin)
+            )
             leased_key = pool_key
 
             def on_release() -> None:
@@ -989,6 +1109,7 @@ class ConnectionPool:
             def on_release() -> None:
                 self._release_client(client)
 
+        used = client in self._network_streams
         with self._metrics_lock:
             self._metrics.total_requests += 1
 
@@ -1001,11 +1122,14 @@ class ConnectionPool:
                 headers,
                 self._metrics,
                 self._metrics_lock,
-                on_transport_error=lambda: self._evict_client(netloc, pool_key, client),
+                on_transport_error=lambda exc, trace, answer: self._transport_failed(
+                    netloc, origin, pool_key, client, exc, trace, answer, used
+                ),
                 on_complete=((lambda: self._touch_session(netloc, pool_key)) if pool_key else None),
                 on_release=on_release,
                 on_abandoned=lambda: self._detach_client(netloc, pool_key, client),
                 on_response=lambda response: self._remember_connection(client, response),
+                send=send,
             )
         except Exception:
             # Do NOT release here: _StreamingContext.__init__ already releases
@@ -1209,12 +1333,16 @@ class _StreamingContext:
         headers: Optional[Mapping[str, str]],
         metrics: PoolMetrics,
         lock: threading.Lock,
-        on_transport_error: Optional[Callable[[], object]] = None,
+        on_transport_error: Optional[
+            Callable[[BaseException, _ConnectTrace, Optional[httpx.Response]], object]
+        ] = None,
         on_complete: Optional[Callable[[], object]] = None,
         on_release: Optional[Callable[[], object]] = None,
         on_abandoned: Optional[Callable[[], object]] = None,
         on_response: Optional[Callable[[httpx.Response], object]] = None,
+        send: Optional[_failed_send.Send] = None,
     ) -> None:
+        self._send = send or _failed_send.Send()
         self._on_release = on_release
         self._on_abandoned = on_abandoned
         self._on_response = on_response
@@ -1282,8 +1410,9 @@ class _StreamingContext:
         try:
             self._ctx.__exit__(exc_type, exc, tb)
         finally:
-            if exc is not None:
-                self._record_error(exc)
+            failure = exc or self._send.handled_error
+            if failure is not None:
+                self._record_error(failure)
             if abandoned and self._on_abandoned is not None:
                 # httpcore frees an unfinished HTTP/2 stream without resetting
                 # it, so the provider keeps sending to a reader that has gone.
@@ -1310,13 +1439,14 @@ class _StreamingContext:
         if not isinstance(exc, httpx.HTTPError) or self._error_recorded:
             return
         self._error_recorded = True
+        self._send.answer = self._response
         with self._lock:
             self._metrics.errors += 1
             if self._response is None and self._trace.opened:
                 self._metrics.new_connections += 1
         if self._on_transport_error is not None and _is_evictable_transport_error(exc):
             try:
-                self._on_transport_error()
+                self._on_transport_error(exc, self._trace, self._response)
             except Exception:
                 pass
 

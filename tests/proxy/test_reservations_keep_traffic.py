@@ -257,8 +257,13 @@ def test_a_request_without_complete_usage_still_counts(world, name):
     assert {row[0] for row in world.guard("SELECT status FROM budget_reservations")} == {"settled"}
 
 
-def test_a_lost_request_holds_its_projection_until_the_time_limit(world):
-    url, _, reply = CASES["claude, lost connection"]
+@pytest.mark.parametrize(
+    "reply",
+    [lost, answer(502, type="error"), answer(504, type="error")],
+    ids=["lost", "502", "504"],
+)
+def test_a_lost_request_holds_its_projection_until_the_time_limit(world, reply):
+    url = CLAUDE
     cap = {"rolling_caps_per_fleet_max_tokens_total": 6_000}
     assert world.send((url, claude("word " * 4_000), reply), **cap)[0] != 200
     assert world.send((CLAUDE, claude("word " * 2_000), NORMAL[2]), **cap)[0] == 402

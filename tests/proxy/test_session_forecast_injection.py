@@ -402,7 +402,7 @@ def test_old_envelope_is_cut_on_the_other_servers(monkeypatch, kind):
     else:
         from tokenpak.proxy import server_async
 
-        def first_use(*, body, headers, target_url):
+        def first_use(*, body, headers, target_url, method):
             sent.append(body)
             raise Stop
 
@@ -411,7 +411,7 @@ def test_old_envelope_is_cut_on_the_other_servers(monkeypatch, kind):
 
         monkeypatch.setattr(server_async, "_ps", lambda: None)
         monkeypatch.setattr(server_async.UpstreamRetryPolicy, "from_env", first_use)
-        request = SimpleNamespace(headers={}, body=read)
+        request = SimpleNamespace(method="POST", headers={}, body=read)
         with pytest.raises(Stop):
             asyncio.run(
                 server_async._forward_request(request, "https://api.anthropic.com/v1/messages")

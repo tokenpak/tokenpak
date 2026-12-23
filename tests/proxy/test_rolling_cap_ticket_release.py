@@ -158,6 +158,15 @@ def test_a_provider_that_was_not_reached_holds_no_spend(proxy, stream, error):
     assert not rc._INFLIGHT
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("refusal", [429, 503])
+def test_a_refusal_before_failed_connections_holds_no_spend(proxy, stream, refusal):
+    proxy._connection_pool.script = [refusal, httpx.ConnectError]
+    assert send(proxy, stream=stream)[0] == 502
+    assert proxy._connection_pool.sent == 2
+    assert not rc._INFLIGHT
+
+
 def test_traffic_continues_directly_after_an_outage(proxy):
     """Each request projects about half of the cap, so two left over would block."""
     proxy._connection_pool.script = [httpx.ConnectError] * 8
@@ -252,3 +261,18 @@ def test_only_the_reservation_store_counts_cached_input(proxy, refused, tmp_path
         store = ReservationStore(tmp_path / "guard.db", tmp_path / "monitor.db")
         recorded = store.snapshot("test-session", 3600)["recorded_usage"]
         assert recorded["fleet_tokens_total"] > 90_000
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status", [502, 504])
+def test_a_gateway_error_stays_counted_until_the_time_limit(proxy, monkeypatch, status, stream):
+    """The server behind the gateway can have done the work and charged for it."""
+    proxy._connection_pool.script = [status]
+    assert send(proxy, stream=stream)[0] == status
+    assert proxy.monitor.flush(timeout=5)
+    ((_, cost, *_),) = rc._INFLIGHT.values()
+    assert cost > 0
+    monkeypatch.setattr(rc, "_INFLIGHT_TTL_SEC", 0.0)
+    time.sleep(0.05)
+    assert not any(rc._pending_spend_totals("").values())
+    assert not rc._INFLIGHT

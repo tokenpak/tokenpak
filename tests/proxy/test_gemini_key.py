@@ -119,8 +119,10 @@ def test_an_error_about_a_header_does_not_show_its_value(proxy, tmp_path, capfd)
     proxy.answer = _refused_header
     response = proxy.send("POST", f"/v1beta{MODEL}:generateContent", GEMINI, {"x-api-key": KEY})
     assert response.status == 502
-    assert json.loads(response.body)["error"]["detail"] == "Illegal header value"
-    assert KEY not in "".join(capfd.readouterr())
+    assert KEY.encode() not in response.body
+    printed = "".join(capfd.readouterr())
+    assert "LocalProtocolError |" in printed
+    assert KEY not in printed
     assert [path for path in tmp_path.rglob("*.json") if KEY in path.read_text("utf-8")] == []
 
 

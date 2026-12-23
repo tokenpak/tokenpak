@@ -4,6 +4,10 @@
 The policy is deliberately request-boundary scoped: it may retry before any
 client-visible output, but it never restarts a stream after headers or chunks
 have been emitted.
+
+A request that the provider can have processed is never sent again, because the
+provider can charge for each send. Only these are repeated: a send that did not
+reach the provider, an explicit refusal (429, 503), and a GET or HEAD request.
 """
 
 from __future__ import annotations
@@ -43,11 +47,13 @@ import httpx
 
 from tokenpak import _paths
 from tokenpak.core import shared_json
+from tokenpak.proxy._failed_send import was_not_processed
 from tokenpak.proxy.handlers.rate_limit import RateLimitBackoff
 from tokenpak.proxy.url_credentials import without_credentials
 
 _logger = logging.getLogger(__name__)
 
+# Failures of the transport. ``was_not_processed`` names those with a known outcome.
 RETRYABLE_UPSTREAM_EXCEPTIONS: tuple[type[Exception], ...] = (
     httpx.RemoteProtocolError,
     httpx.LocalProtocolError,
@@ -56,8 +62,15 @@ RETRYABLE_UPSTREAM_EXCEPTIONS: tuple[type[Exception], ...] = (
     httpx.ConnectError,
     httpx.TimeoutException,
 )
+# A body with a bad encoding, or an error while closing. After a refusal, the
+# status decides. Alone they allow no other send, also not for a GET.
+_ANSWER_EXCEPTIONS = (httpx.DecodingError, httpx.CloseError)
 
 RETRYABLE_UPSTREAM_STATUSES = frozenset({429, 502, 503, 504})
+# A gateway got no good answer from the server behind it, which can have done the work.
+_UNKNOWN_OUTCOME_STATUSES = frozenset({502, 504})
+# The provider refused the request. This stays true when the body breaks off.
+_REFUSED_STATUSES = frozenset({429, 503})
 NON_RETRYABLE_UPSTREAM_STATUSES = frozenset({400, 401, 403, 404})
 
 _SENSITIVE_HEADERS = frozenset(
@@ -82,6 +95,49 @@ class RetryDecision:
     should_retry: bool
     delay_seconds: float = 0.0
     reason: str = ""
+
+
+_CHARGE_NOTE = (
+    "The provider may have processed and charged the request, so TokenPak did not "
+    "send it again. If you send it again, the provider can charge it again."
+)
+
+
+def _failure_message(exc: BaseException, outcome_unknown: bool) -> str:
+    """Tell the client about a failure of the transport, without the text of *exc*."""
+    if not outcome_unknown:
+        return f"The request to the provider failed ({type(exc).__name__})."
+    if isinstance(exc, httpx.TimeoutException):
+        return f"The provider did not answer in time. {_CHARGE_NOTE}"
+    return f"The provider gave no complete answer ({type(exc).__name__}). {_CHARGE_NOTE}"
+
+
+def _with_charge_note(envelope: bytes) -> bytes:
+    """Add the note to an error body that TokenPak made for a gateway error."""
+    data = json.loads(envelope)
+    data["error"]["message"] = f"{data['error']['message']} {_CHARGE_NOTE}"
+    return json.dumps(data, ensure_ascii=False).encode()
+
+
+def _refusal_before(answer: httpx.Response | None) -> httpx.Response | None:
+    """The refusal (429 or 503) that broke off, with a complete body."""
+    if answer is None or answer.status_code not in _REFUSED_STATUSES:
+        return None
+    about_body = {b"content-type", b"content-length", b"content-encoding", b"transfer-encoding"}
+    return httpx.Response(
+        answer.status_code,
+        # The bytes, because a provider can send text that is not ASCII.
+        headers=[item for item in answer.headers.raw if item[0].lower() not in about_body],
+        json={
+            "error": {
+                "type": "upstream_error",
+                "message": (
+                    f"The provider refused the request with HTTP {answer.status_code}. "
+                    "The rest of its answer did not arrive."
+                ),
+            }
+        },
+    )
 
 
 class UpstreamTruncatedJSONError(Exception):
@@ -280,6 +336,11 @@ class UpstreamRetryPolicy:
     local_request_valid: bool = True
     backoff: RateLimitBackoff | None = None
     client_handles_rate_limits: bool = False
+    # GET and HEAD: a second send has no further effect.
+    safe_method: bool = False
+    # The user approved one send. HTTP 503 does not prove that no work was done,
+    # so only a 429 or a send that did not reach the provider is repeated.
+    approved_once: bool = False
 
     @classmethod
     def from_env(
@@ -288,6 +349,7 @@ class UpstreamRetryPolicy:
         headers: Mapping[str, object] | None = None,
         *,
         target_url: str | None = None,
+        method: str | None = None,
     ) -> "UpstreamRetryPolicy":
         raw_attempts = os.environ.get("TOKENPAK_UPSTREAM_RETRIES", "3")
         try:
@@ -317,6 +379,7 @@ class UpstreamRetryPolicy:
             deterministic=deterministic,
             local_request_valid=local_valid,
             client_handles_rate_limits=client_handles_rate_limits,
+            safe_method=method in ("GET", "HEAD"),
             backoff=RateLimitBackoff(
                 base_wait=_float_env("TOKENPAK_UPSTREAM_RETRY_BASE_WAIT", 0.2),
                 max_wait=_float_env("TOKENPAK_UPSTREAM_RETRY_MAX_WAIT", 60.0),
@@ -326,15 +389,38 @@ class UpstreamRetryPolicy:
 
     @property
     def retryable_exceptions(self) -> tuple[type[Exception], ...]:
-        return RETRYABLE_UPSTREAM_EXCEPTIONS
+        """The exceptions that ``retry_for_exception`` can allow to repeat."""
+        if self.safe_method:
+            return RETRYABLE_UPSTREAM_EXCEPTIONS
+        return (*RETRYABLE_UPSTREAM_EXCEPTIONS, *_ANSWER_EXCEPTIONS)
 
     def is_retryable_exception(self, exc: Exception) -> bool:
+        """Whether *exc* is a failure of the transport. ``retry_for_exception`` decides."""
         return isinstance(exc, RETRYABLE_UPSTREAM_EXCEPTIONS)
+
+    def outcome_unknown(self, exc: BaseException, answer: httpx.Response | None = None) -> bool:
+        """Whether the provider can have processed the request that failed with *exc*.
+
+        *answer* is the answer to this send that had begun.
+        """
+        if self.safe_method:
+            return False
+        if answer is not None:
+            return answer.status_code not in _REFUSED_STATUSES
+        return isinstance(
+            exc, (*self.retryable_exceptions, UpstreamTruncatedJSONError)
+        ) and not was_not_processed(exc, answer)
+
+    def status_outcome_unknown(self, status_code: int | None) -> bool:
+        """Whether an answer leaves open that the provider processed the request."""
+        return not self.safe_method and status_code in _UNKNOWN_OUTCOME_STATUSES
 
     @property
     def sends_once(self) -> bool:
-        """Whether a failed send is never repeated for this request."""
-        return self.max_attempts <= 1 or self._blocked_reason(False) is not None
+        """Whether the request has one send, which then gets a new connection."""
+        return (
+            self.max_attempts <= 1 or self.approved_once or self._blocked_reason(False) is not None
+        )
 
     def _blocked_reason(self, stream_started: bool) -> Optional[str]:
         if self.deterministic:
@@ -357,12 +443,23 @@ class UpstreamRetryPolicy:
         attempt: int,
         *,
         stream_started: bool,
+        answer: httpx.Response | None = None,
     ) -> RetryDecision:
         blocked = self._blocked_reason(stream_started)
         if blocked:
             return RetryDecision(False, reason=blocked)
+        if (
+            answer is not None
+            and answer.status_code in _REFUSED_STATUSES
+            and isinstance(exc, self.retryable_exceptions)
+        ):
+            return self.retry_for_response(
+                answer.status_code, answer.headers, attempt, stream_started=stream_started
+            )
         if not self.is_retryable_exception(exc):
             return RetryDecision(False, reason="non_retryable_exception")
+        if self.outcome_unknown(exc, answer):
+            return RetryDecision(False, reason="outcome_unknown")
         if attempt >= self.max_attempts - 1:
             return RetryDecision(False, reason="attempts_exhausted")
         return RetryDecision(
@@ -388,6 +485,10 @@ class UpstreamRetryPolicy:
             return RetryDecision(False, reason=f"non_retryable_http_{status_code}")
         if status_code not in RETRYABLE_UPSTREAM_STATUSES:
             return RetryDecision(False, reason=f"non_retryable_http_{status_code}")
+        if self.status_outcome_unknown(status_code):
+            return RetryDecision(False, reason="outcome_unknown")
+        if self.approved_once and status_code != 429:
+            return RetryDecision(False, reason="approved_for_one_send")
         if attempt >= self.max_attempts - 1:
             return RetryDecision(False, reason="attempts_exhausted")
         retry_after = _header_get(headers, "retry-after") if status_code == 429 else None
@@ -410,6 +511,8 @@ class UpstreamRetryPolicy:
         blocked = self._blocked_reason(stream_started)
         if blocked:
             return RetryDecision(False, reason=blocked)
+        if not self.safe_method:
+            return RetryDecision(False, reason="outcome_unknown")
         if attempt >= self.max_attempts - 1:
             return RetryDecision(False, reason="attempts_exhausted")
         return RetryDecision(

@@ -21,6 +21,7 @@ import json
 import tempfile
 import threading
 import unittest
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 # ---------------------------------------------------------------------------
@@ -38,6 +39,20 @@ from tokenpak.proxy.server_async import (
     create_async_app,
     start_async_proxy_in_thread,
 )
+
+
+class _Upstream:
+    """Stands in for the HTTP client. ``request`` gives the answers in order."""
+
+    def __init__(self, **answers):
+        self.request = AsyncMock(**answers)
+
+    @asynccontextmanager
+    async def stream(self, *args, **kwargs):
+        answer = await self.request(*args, **kwargs)
+        answer.aread = AsyncMock()
+        yield answer
+
 
 # ===========================================================================
 # Pure helper tests — no async needed
@@ -601,8 +616,7 @@ class TestForwardRequest(unittest.IsolatedAsyncioTestCase):
         mock_response.content = resp_body
         mock_response.headers = {"content-type": "application/json"}
 
-        async_client = AsyncMock()
-        async_client.request = AsyncMock(return_value=mock_response)
+        async_client = _Upstream(return_value=mock_response)
         module._async_client = async_client
 
         request = await self._make_request(
@@ -661,8 +675,7 @@ class TestForwardRequest(unittest.IsolatedAsyncioTestCase):
         ps = self._make_ps()
         module._proxy_server_ref = ps
 
-        async_client = AsyncMock()
-        async_client.request = AsyncMock(side_effect=httpx.ConnectError("Connection refused"))
+        async_client = _Upstream(side_effect=httpx.ConnectError("Connection refused"))
         module._async_client = async_client
 
         request = await self._make_request()
@@ -696,9 +709,8 @@ class TestForwardRequest(unittest.IsolatedAsyncioTestCase):
         mock_response.content = b'{"ok": true}'
         mock_response.headers = {"content-type": "application/json"}
 
-        async_client = AsyncMock()
-        async_client.request = AsyncMock(
-            side_effect=[httpx.ReadError("dropped before response"), mock_response]
+        async_client = _Upstream(
+            side_effect=[httpx.ConnectError("connection refused"), mock_response]
         )
         module._async_client = async_client
 
@@ -734,8 +746,7 @@ class TestForwardRequest(unittest.IsolatedAsyncioTestCase):
         ok_response.content = b'{"ok": true}'
         ok_response.headers = {"content-type": "application/json"}
 
-        async_client = AsyncMock()
-        async_client.request = AsyncMock(side_effect=[rate_limited, ok_response])
+        async_client = _Upstream(side_effect=[rate_limited, ok_response])
         module._async_client = async_client
 
         request = await self._make_request()
@@ -762,8 +773,7 @@ class TestForwardRequest(unittest.IsolatedAsyncioTestCase):
         ps = self._make_ps()
         module._proxy_server_ref = ps
 
-        async_client = AsyncMock()
-        async_client.request = AsyncMock(side_effect=httpx.ConnectError("Connection refused"))
+        async_client = _Upstream(side_effect=httpx.ConnectError("Connection refused"))
         module._async_client = async_client
 
         body = json.dumps(
@@ -802,8 +812,7 @@ class TestForwardRequest(unittest.IsolatedAsyncioTestCase):
         mock_response.content = compressed
         mock_response.headers = {"content-encoding": "gzip", "content-type": "application/json"}
 
-        async_client = AsyncMock()
-        async_client.request = AsyncMock(return_value=mock_response)
+        async_client = _Upstream(return_value=mock_response)
         module._async_client = async_client
 
         request = await self._make_request(
@@ -1117,7 +1126,7 @@ class TestForwardRequestStreaming(unittest.IsolatedAsyncioTestCase):
 
         class FailingUpstreamCM:
             async def __aenter__(self):
-                raise httpx.ReadError("dropped before headers")
+                raise httpx.ConnectError("connection refused")
 
             async def __aexit__(self, *args):
                 return False
