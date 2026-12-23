@@ -323,6 +323,7 @@ def _unroute_settings() -> "tuple[str, str]":
     env = data.get("env")
     changes, note = _unroute_changes(env, settings_path)
     outcome = _OUTCOME_DONE
+    has_record = install._mode_record(data) or install._route_stamp(data)
     try:
         mode_note = install._undo_integrated_mode(data)
     except install._ModeRecoveryError as exc:
@@ -332,7 +333,8 @@ def _unroute_settings() -> "tuple[str, str]":
             return _OUTCOME_FAIL, str(exc)
         mode_note = str(exc)
         outcome = _OUTCOME_FAIL
-    if not changes and not mode_note:
+    if not changes and not has_record:
+        note = "; ".join(part for part in (note, mode_note) if part)
         detail = f"already un-routed ({settings_path})"
         return _OUTCOME_NOOP, f"{detail}; {note}" if note else detail
 
@@ -364,13 +366,14 @@ def _routing_status() -> "tuple[str, str]":
     except _install.ClaudeSettingsError as exc:
         return "unreadable → left unchanged", str(exc)
     changes, note = _unroute_changes(data.get("env"), _install._settings_path())
+    has_record = _install._mode_record(data) or _install._route_stamp(data)
     try:
         mode_note = _install._undo_integrated_mode(data)
     except _install._ModeRecoveryError as exc:
         return "permission recovery incomplete", str(exc)
-    if changes or mode_note:
+    if changes or has_record:
         return "active → un-route", "; ".join(part for part in (note, mode_note) if part)
-    return "not routed (idempotent)", note
+    return "not routed (idempotent)", "; ".join(part for part in (note, mode_note) if part)
 
 
 def _teardown_codex() -> "tuple[str, str]":

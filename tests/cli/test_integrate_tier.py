@@ -313,7 +313,7 @@ def test_apply_tier_strict_codex(tmp_home):
 
 
 def test_apply_tier_fleet_with_yes(tmp_home, capsys):
-    """Fleet: warning printed, default persistent tier applied, launcher
+    """Fleet: warning printed, persistent tier left alone, launcher
     state enabled, and no bypass values persisted into client config."""
     claude_p = _seed_claude(tmp_home)
     rc = run_integrate(_args(tier="fleet", yes=True))
@@ -323,9 +323,8 @@ def test_apply_tier_fleet_with_yes(tmp_home, capsys):
     assert "enabled" in out
     # Launcher state set
     assert perms.fleet_mode_enabled() is True
-    # Persistent tier written as the default (fleet itself never persists)
     data = json.loads(claude_p.read_text())
-    assert data["permissions"]["defaultMode"] == "acceptEdits"
+    assert "defaultMode" not in data["permissions"]
     # Fleet never leaks bypass values into client config
     assert "bypassPermissions" not in claude_p.read_text()
 
@@ -353,20 +352,11 @@ def test_apply_tier_fleet_without_yes_non_tty_refuses(tmp_home, capsys):
 
 def test_apply_tier_fleet_codex_no_bypass_leak(tmp_home):
     codex_p = _seed_codex(tmp_home)
+    before = codex_p.read_text()
     rc = run_integrate(_args(client="codex", tier="fleet", yes=True))
     assert rc == 0
     text = codex_p.read_text()
-    # Default tier persisted; never the bypass-shaped values
-    try:
-        import tomllib
-    except ModuleNotFoundError:
-        import tomli as tomllib
-
-    cfg = tomllib.loads(text)
-    assert cfg["approval_policy"] == "on-request"
-    assert cfg["sandbox_mode"] == "workspace-write"
-    assert '"never"' not in text
-    assert "danger-full-access" not in text
+    assert text == before
     assert perms.fleet_mode_enabled() is True
 
 
@@ -589,3 +579,81 @@ def test_route_writer_updates_only_latest_undo_step(tmp_home, action):
     assert data["env"]["ANTHROPIC_BASE_URL"] == PROXY
     assert run_integrate(_args(apply=False, revert=True)) == 0
     assert "defaultMode" not in json.loads(path.read_bytes())["permissions"]
+
+
+def test_launcher_alias_leaves_unrecognized_claude_mode_alone(tmp_home):
+    path = _seed_claude(tmp_home)
+    data = json.loads(path.read_bytes())
+    data["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(data))
+    assert run_integrate(_args(tier="fleet", yes=True)) == 0
+    assert json.loads(path.read_bytes())["permissions"] == data["permissions"]
+
+
+def test_first_no_tier_apply_can_be_reverted_without_a_backup(tmp_home):
+    path = tmp_home / ".claude/settings.json"
+    assert not path.exists()
+    assert run_integrate(_args(yes=True)) == 0
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    assert not json.loads(path.read_bytes()).get("env")
+
+
+@pytest.mark.parametrize("choice", ["unset", "manual"])
+def test_unmodified_mode_does_not_report_unknown_ownership_on_uninstall(tmp_home, choice):
+    from tokenpak.cli.commands import uninstall
+
+    path = _seed_claude(tmp_home)
+    data = json.loads(path.read_bytes())
+    data["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(data))
+    if choice == "unset":
+        assert run_integrate(_args(yes=True)) == 0
+    else:
+        assert run_integrate(_args(tier="standard")) == 0
+        assert perms.apply_claude_tier("strict").ok
+    assert "ownership is unknown" not in uninstall._routing_status()[1]
+    status, note = uninstall._unroute_settings()
+    assert status == "done" and "ownership is unknown" not in note
+    assert uninstall._unroute_settings()[0] == "noop"
+    assert json.loads(path.read_bytes())["permissions"]["defaultMode"] == (
+        "plan" if choice == "unset" else "default"
+    )
+
+
+def test_legacy_warning_alone_does_not_rewrite_user_settings(tmp_home, monkeypatch):
+    from tokenpak.cli.commands import install, uninstall
+
+    path = _seed_claude(tmp_home)
+    original = {
+        "env": {
+            "ANTHROPIC_BASE_URL": "http://127.0.0.1:8766",
+            install._INSTALLED_BASE_URL_KEY: "http://localhost:9999",
+        },
+        "permissions": {"defaultMode": "acceptEdits"},
+    }
+    path.write_text(json.dumps(original))
+
+    def forbidden(*args):
+        pytest.fail("warning alone must not write")
+
+    monkeypatch.setattr(install, "_atomic_write_settings", forbidden)
+    assert "active" not in uninstall._routing_status()[0]
+    status, detail = uninstall._unroute_settings()
+    assert status == "noop" and "ownership is unknown" in detail
+
+
+@pytest.mark.parametrize("edit", ["delete", "profile"])
+def test_revert_preserves_removed_file_or_user_profile(tmp_home, edit):
+    path = _seed_claude(tmp_home)
+    assert run_integrate(_args(tier="standard")) == 0
+    if edit == "delete":
+        path.unlink()
+    else:
+        data = json.loads(path.read_bytes())
+        data["env"]["TOKENPAK_PROFILE"] = "personal"
+        path.write_text(json.dumps(data))
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    if edit == "delete":
+        assert not path.exists()
+    else:
+        assert json.loads(path.read_bytes())["env"]["TOKENPAK_PROFILE"] == "personal"
