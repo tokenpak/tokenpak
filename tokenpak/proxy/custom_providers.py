@@ -44,6 +44,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Optional
+from urllib.parse import urlsplit
 
 from tokenpak.core.provider_contracts import (
     BUILTIN_PROVIDER_SPECS,
@@ -78,6 +79,13 @@ _FORMAT_ALIASES: dict[str, str] = {
     "anthropic-messages": "anthropic-messages",
     "google": "google-generative-ai",
     "google-generative-ai": "google-generative-ai",
+}
+
+# The end of the path of the API that each format is for.
+_FORMAT_PATHS: dict[str, str] = {
+    "openai-chat": "/chat/completions",
+    "openai-responses": "/responses",
+    "anthropic-messages": "/messages",
 }
 
 _ENV_VAR_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -136,6 +144,21 @@ class CustomProvider:
             aliases=(bare,) if bare else (),
             extra=dict(self.extra),
         )
+
+
+def _configured_adapter(provider: CustomProvider | None, target_url: str) -> FormatAdapter | None:
+    """The adapter of the configured format, for a path that no adapter knows.
+
+    A gateway can have the API at ``/gateway/messages`` in place of
+    ``/v1/messages``. A path with another end can take another body, such as
+    ``/v1/threads/<id>/messages`` of an OpenAI-format provider: ``None``.
+    """
+    from tokenpak.proxy.adapters.utils import _get_registry
+
+    end = _FORMAT_PATHS.get(provider.format) if provider is not None else None
+    if provider is None or end is None or not urlsplit(target_url).path.rstrip("/").endswith(end):
+        return None
+    return next(a for a in _get_registry().adapters() if a.source_format == provider.format)
 
 
 def build_provider_registry(

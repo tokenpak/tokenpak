@@ -460,3 +460,61 @@ def test_a_full_provider_does_not_stop_another_on_the_same_host(tmp_path: Path) 
     assert to_alpha["status"] == 503
     assert json.loads(to_alpha["response"])["error"]["type"] == "upstream_concurrency_exhausted"
     assert [s["upstream"] for s in to_alpha["sent"]] == ["alpha"]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"x-api-key": "gate-token-fixture"}, VERSION],
+    ids=["x-api-key", "anthropic-version"],
+)
+def test_client_header_does_not_change_the_body_format(
+    tmp_path: Path, extra: dict[str, str]
+) -> None:
+    """A gateway token can be in any header. The path says which API is called."""
+    chat = {**TO_ALPHA, "headers": {**TO_ALPHA["headers"], **extra}}
+    reply = {
+        **chat,
+        "path": "/v1/responses",
+        "body": {"model": "acme-model", "input": [{"role": "user", "content": "explain tracing"}]},
+    }
+    results = _run(
+        tmp_path, _config("alpha"), [{"label": "chat", **chat}, {"label": "reply", **reply}]
+    )
+    for result, adapter in zip(results, ("openai-chat", "openai-responses")):
+        assert result["status"] == 200, result["response"]
+        assert result["adapters"] == [adapter]
+        body = json.loads(result["sent"][0]["body"])
+        assert "system" not in body
+        assert "[VAULT-CTX]" in json.dumps(body)
+    assert "[VAULT-CTX]" in json.loads(results[1]["sent"][0]["body"])["instructions"]
+
+
+def test_path_without_a_known_api_uses_the_configured_format(tmp_path: Path) -> None:
+    def ask(label: str, port: str, path: str, body: dict[str, Any], **headers: str) -> dict:
+        host = f"127.0.0.1:{port}"
+        return {
+            "label": label,
+            "path": f"http://{host}{path}",
+            "body": body,
+            "headers": {"Host": host, **headers},
+        }
+
+    note = {"role": "user", "content": "explain tracing"}
+    results = _run(
+        tmp_path,
+        _config("alpha", "beta"),
+        [
+            ask("messages", "{B}", "/gateway/messages", MESSAGES, **VERSION),
+            ask("messages_plain", "{B}", "/gateway/messages", MESSAGES),
+            ask("chat", "{A}", "/gateway/chat/completions", CHAT, **VERSION),
+            ask("thread", "{A}", "/v1/threads/t1/messages", note),
+        ],
+    )
+    bodies = {r["label"]: json.loads(r["sent"][0]["body"]) for r in results}
+    for label in ("messages", "messages_plain"):
+        assert "[VAULT-CTX]" in json.dumps(bodies[label]["system"])
+        assert [m["role"] for m in bodies[label]["messages"]] == ["user"]
+    assert "system" not in bodies["chat"]
+    assert "[VAULT-CTX]" in bodies["chat"]["messages"][0]["content"]
+    # Not the API of the configured format, so its body stays as it is.
+    assert bodies["thread"] == note
