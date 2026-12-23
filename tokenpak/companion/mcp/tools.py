@@ -15,6 +15,7 @@ import json
 import os
 import stat
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -287,73 +288,43 @@ def _handle_check_budget(state: CompanionState, args: dict[str, Any]) -> str:
     return json.dumps(body, indent=2)
 
 
-def _list_local_reroute_handoffs(limit: int = 10) -> list[dict[str, Any]]:
-    """Return compact metadata for saved TIP-1.x Session Reroute Handoff Paks."""
+def _list_local_reroute_handoffs(limit: int = 10) -> tuple[list[dict[str, Any]], str]:
+    """Compact metadata for saved Session Reroute Handoff Paks, and a note about older files."""
     try:
+        from tokenpak.proxy._handoff_check import older_files, read_saved_handoffs
         from tokenpak.proxy.reroute import load_reroute_config
 
         hdir = load_reroute_config().resolved_handoff_dir()
     except Exception:
-        return []
-    if not hdir.is_dir():
-        return []
-    entries: list[dict[str, Any]] = []
-    for fp in sorted(
-        hdir.glob("reroute_*.pak.json"), key=lambda p: p.stat().st_mtime, reverse=True
-    ):
-        try:
-            raw = json.loads(fp.read_text(encoding="utf-8"))
-            pak = raw.get("pak") if isinstance(raw, dict) else None
-            if not isinstance(pak, dict):
-                continue
-            meta = pak.get("reroute_metadata") or {}
-            entries.append(
-                {
-                    "pak_id": pak.get("pak_id") or fp.stem,
-                    "source_session_id": str(meta.get("source_session_id") or ""),
-                    "title": pak.get("title") or "",
-                    "path": str(fp),
-                    "created_at": (pak.get("source") or {}).get("created_at"),
-                }
-            )
-            if len(entries) >= limit:
-                break
-        except Exception:
-            continue
-    return entries
+        return [], ""
+    entries = list(islice(read_saved_handoffs(hdir), limit))
+    text = ("seed_prompt", "pak", "pak_type")
+    entries = [{k: v for k, v in item.items() if k not in text} for item in entries]
+    return entries, older_files(hdir)
+
+
+_NOT_SHOWN = "This Handoff Pak is not shown: "
 
 
 def _load_local_reroute_handoff(target: str) -> Optional[str]:
-    """Load the seed prompt (or serialized Pak) for a saved TIP reroute Handoff Pak."""
+    """Load the saved Session Reroute Handoff Pak of a session, or the ``latest``."""
     target = target.strip()
     if not target:
         return None
     try:
+        from tokenpak.proxy._handoff_check import read_saved_handoffs
         from tokenpak.proxy.reroute import load_reroute_config
 
         hdir = load_reroute_config().resolved_handoff_dir()
     except Exception:
         return None
-    if not hdir.is_dir():
+    item = next(read_saved_handoffs(hdir, "" if target == "latest" else target), None)
+    if item is None:
         return None
-    files = sorted(hdir.glob("reroute_*.pak.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-    for fp in files:
-        try:
-            raw = json.loads(fp.read_text(encoding="utf-8"))
-            pak = raw.get("pak") if isinstance(raw, dict) else None
-            if not isinstance(pak, dict):
-                continue
-            meta = pak.get("reroute_metadata") or {}
-            src_sid = str(meta.get("source_session_id") or "")
-            pak_id = str(pak.get("pak_id") or "")
-            if target == "latest" or target in (src_sid, pak_id, fp.stem, fp.name):
-                seed = str(raw.get("seed_prompt") or "").strip()
-                if seed:
-                    return seed
-                return json.dumps(pak, indent=2)
-        except Exception:
-            continue
-    return None
+    if "omitted" in item:
+        when = f" ({item['created_at']})" if item.get("created_at") else ""
+        return f"{_NOT_SHOWN}{item['omitted']}{when}. Its file: {item['path']}"
+    return str(item["seed_prompt"]).strip()
 
 
 def _mcp_caller_source_tool() -> str:
@@ -559,9 +530,11 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
                 if verified:
                     return json.dumps({"verified_handoffs": verified}, indent=2)
                 return json.dumps(body)
-            handoffs = _list_local_reroute_handoffs(limit=10)
-            if (handoffs or verified) and isinstance(body, dict):
+            handoffs, older = _list_local_reroute_handoffs(limit=10)
+            if (handoffs or older or verified) and isinstance(body, dict):
                 body = dict(body)
+                if older:
+                    body["older_handoff_files"] = older
                 if handoffs:
                     body["handoff_paks"] = handoffs
                 if verified:
@@ -620,9 +593,25 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
 
     sections: list[str] = []
     free = _MAX_BATCH_BYTES
+    # The ID can be the reason why there is only a record.
+    shown = {
+        target: f"session {number} of this call"
+        for number, target in enumerate(requested_ids, 1)
+        if (_load_local_reroute_handoff(target) or "").startswith(_NOT_SHOWN)
+    }
+
+    def as_text(target: str, body: Any) -> str:
+        """The answer of the proxy, without the ID in the fields that repeat it."""
+        if target in shown and isinstance(body, dict):
+            own = {
+                name: shown[target] for name in ("session_id", "detail") if body.get(name) == target
+            }
+            body = {**body, **own}
+        return json.dumps(body, ensure_ascii=False, separators=(",", ":"))
 
     def add(kind: str, target: str, text: str, tool: str) -> None:
         nonlocal free
+        target = shown.get(target, target)
         section = f"[{kind}: {target}]\n{text}"
         size = len(section.encode("utf-8", "replace"))
         if size > free:
@@ -641,8 +630,7 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
             )
             if status == 0:
                 body = _proxy_transport_error(body)
-            text = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
-            add("Journal", target, text, "journal_read")
+            add("Journal", target, as_text(target, body), "journal_read")
 
     caller_params = {"caller_session_id": state.session_id} if state.session_id else {}
     for target in requested_ids:
@@ -667,7 +655,7 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
             if handoff is not None:
                 content = handoff
             else:
-                content = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+                content = as_text(target, body)
         add("Pak", target, content, "load_pak")
     return "\n\n".join(sections)
 
