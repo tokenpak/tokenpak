@@ -97,6 +97,10 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
+# The names of limits in a refusal.
+_SESSION_CAP = "the session cap (session_block_cost_usd)"
+_ROLLING_CAPS = "the rolling caps (rolling_caps)"
+
 # Pending-row reconciliation: crashed/abandoned sessions leave rows in
 # status='pending' forever unless someone sweeps them. The sweep piggybacks
 # on evaluate() — it runs on the first evaluation in a process ("init") and
@@ -891,6 +895,10 @@ def _rolling_cap_check(
         agent_id or (not cfg.reservations_enabled and any(cap > 0 for cap in fleet_caps.values()))
     ):
         return None
+    if cfg.has_user_limit(tagged=bool(agent_id), rolling_only=True):
+        from .session_state import require_recording
+
+        require_recording()
     return {
         "agent_id": agent_id,
         "projected_cost_usd": float(est.projected_cost_usd),
@@ -976,6 +984,58 @@ def _refuse_limit(
     )
 
 
+def _session_spend(cfg: SpendGuardConfig, session_id: str) -> float:
+    """The recorded spend for the session cap. Raises when it is not known."""
+    from .session_state import require_recording, session_cumulative_cost
+
+    require_recording()
+    return session_cumulative_cost(session_id, window_seconds=cfg.session_window_seconds)
+
+
+def _refuse_unmeasured(
+    cfg: SpendGuardConfig,
+    session_id: str,
+    limit: str,
+    exc: Exception,
+    est: RiskEstimate,
+    tip: Optional[TIPDirective],
+) -> GuardOutcome:
+    """Audit and return the refusal of a limit of the user that cannot be measured."""
+    from . import _unmeasured_outcome
+
+    outcome = _unmeasured_outcome(limit, exc)
+    _audit(
+        cfg,
+        "limit_unmeasurable",
+        session_id,
+        decision_str="block",
+        reason=f"limit_unmeasurable:{limit}:{type(exc).__name__}",
+        projected_cost=est.projected_cost_usd,
+        projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
+        tip=tip,
+    )
+    return outcome
+
+
+def _rolling_cap_fault(
+    cfg: SpendGuardConfig,
+    headers: dict[str, str],
+    session_id: str,
+    exc: Exception,
+    est: RiskEstimate,
+    tip: Optional[TIPDirective],
+) -> Optional[GuardOutcome]:
+    """The refusal after an error in the rolling check, or None to go on.
+
+    A request goes on without the check only when no rolling cap of the user
+    applies to it.
+    """
+    _log.warning("spend_guard: rolling-cap check failed: %s: %s", type(exc).__name__, exc)
+    if not cfg.has_user_limit(tagged=bool(_agent(headers)), rolling_only=True):
+        return None
+    return _refuse_unmeasured(cfg, session_id, _ROLLING_CAPS, exc, est, tip)
+
+
 def _commit_cancel(ctx: InboundGuardContext, approvals: ContextApprovals, final_model: str) -> None:
     """Carry out the ``cancel`` that Phase 1 left for the end of the request."""
     if ctx.deferred_cancel and not ctx.subagent:
@@ -1015,19 +1075,26 @@ def mandatory_refusal(
     if ctx is not None and ctx.cfg.enabled:
         from ._context_window import get_model_max_context
         from .rolling_caps import _preview_rolling_caps
-        from .session_state import session_cumulative_cost
 
         cfg, tip = ctx.cfg, ctx.tip_directive
         est = _estimate_anchored(final_body, final_model, ctx.session_id)
-        cap_check = _rolling_cap_check(cfg, ctx.headers, est)
-        breach = _preview_rolling_caps(ctx.session_id, **cap_check) if cap_check else None
+        breach = None
+        try:
+            cap_check = _rolling_cap_check(cfg, ctx.headers, est)
+            if cap_check is not None:
+                breach = _preview_rolling_caps(ctx.session_id, **cap_check)
+        except Exception as exc:
+            fault = _rolling_cap_fault(cfg, ctx.headers, ctx.session_id, exc, est, tip)
+            if fault is not None:
+                return fault
         if breach is not None:
             return _refuse_rolling_cap(cfg, ctx.session_id, breach, est, tip)
         running = 0.0
         if cfg.session_block_cost_usd > 0:
-            running = session_cumulative_cost(
-                ctx.session_id, window_seconds=cfg.session_window_seconds
-            )
+            try:
+                running = _session_spend(cfg, ctx.session_id)
+            except Exception as exc:
+                return _refuse_unmeasured(cfg, ctx.session_id, _SESSION_CAP, exc, est, tip)
         decision = decide(
             est,
             cfg,
@@ -1302,20 +1369,15 @@ def _admit_final(
             )
             if breach is not None:
                 return _refuse_rolling_cap(cfg, session_id, breach, est, tip_directive)
-    except ImportError:
-        # rolling_caps module not yet installed — skip silently
-        pass
     except Exception as e:
         # The rolling-caps engine itself fails closed on unmeasurable
         # usage, so reaching here means a genuine bug in the cap wiring.
-        # Surface it loudly; the request proceeds to the per-session
-        # policy checks below (which still gate it).
-        _log.warning(
-            "spend_guard: rolling-cap check failed unexpectedly "
-            "(%s: %s) — continuing with per-session checks only",
-            type(e).__name__,
-            e,
-        )
+        # Without a rolling cap of the user the per-session policy checks
+        # below still gate the request.
+        _cancel_admission()
+        fault = _rolling_cap_fault(cfg, headers, session_id, e, est, tip_directive)
+        if fault is not None:
+            return fault
 
     # Guarantee any acquired rolling-cap ticket is cancelled if any subsequent
     # SQLite write or policy step raises (e.g. transient lock before retry).
@@ -1324,14 +1386,10 @@ def _admit_final(
         session_running = 0.0
         if cfg.session_block_cost_usd > 0:
             try:
-                from .session_state import session_cumulative_cost
-
-                session_running = session_cumulative_cost(
-                    session_id, window_seconds=cfg.session_window_seconds
-                )
+                session_running = _session_spend(cfg, session_id)
             except Exception as e:
-                _log.debug("spend_guard: session_state lookup failed: %s", e)
-                session_running = 0.0
+                _cancel_admission()
+                return _refuse_unmeasured(cfg, session_id, _SESSION_CAP, e, est, tip_directive)
 
         # Resolve max context for THIS model so decide() can derive the
         # block-tokens band as 80% of context. None → fallback path inside

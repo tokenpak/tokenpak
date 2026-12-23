@@ -18,6 +18,9 @@ import logging
 import os
 import sqlite3
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -28,6 +31,9 @@ from tokenpak.core.reasoning import REASONING_EFFORTS
 from tokenpak.telemetry._sqlite_uri import readonly_uri
 
 _log = logging.getLogger(__name__)
+
+# How long the session cap waits for a program that locks the ledger.
+_LOCK_WAIT_SEC = 2.0
 
 
 _SESSION_LEDGER_COLUMNS = (
@@ -152,13 +158,65 @@ def _reasoning_effort_cell(
     return "unknown", False
 
 
-def _path() -> Path:
-    from tokenpak._paths import home, monitor_db
+# What the user can do about a ledger that cannot be read.
+LEDGER_ADVICE = (
+    "If another program uses the file, close that program. If the proxy may not read or write "
+    "the file, correct its permissions. If its folder is missing or the disk is full, correct "
+    "that. If the file is damaged, stop the proxy, move the file "
+    "away and start the proxy again; the spend recorded in it no longer counts then. "
+    "The proxy log names the file."
+)
 
-    result = monitor_db(mode="read")
-    if result is not None:
-        return result
-    return home() / "monitor.db"
+# The ledger that the proxy of the current request writes.
+_LEDGER: ContextVar[Path | None] = ContextVar("tokenpak_request_ledger", default=None)
+# Tells why that proxy cannot record spend, or None.
+_FAULT: ContextVar[Callable[[], Exception | None] | None] = ContextVar(
+    "tokenpak_recording_fault", default=None
+)
+
+
+@contextmanager
+def using_ledger(
+    path: str | Path | None, fault: Callable[[], Exception | None] | None = None
+) -> Iterator[None]:
+    """Measure the caps of this request in ``path``, the file its proxy writes."""
+    tokens = _LEDGER.set(Path(path).expanduser() if path else None), _FAULT.set(fault)
+    try:
+        yield
+    finally:
+        _LEDGER.reset(tokens[0])
+        _FAULT.reset(tokens[1])
+
+
+def doubt_error(ledger: Path) -> Exception:
+    """The error for a ledger that can hold the current spend and cannot be read."""
+    return sqlite3.DatabaseError(f"{ledger.parent.name}/{ledger.name} cannot be read")
+
+
+def require_recording() -> None:
+    """Raise when spend goes unrecorded. Only a limit of the user asks for this."""
+    check = _FAULT.get()
+    if check is not None:
+        fault = check()
+    else:
+        ledger = _paths._doubtful_monitor_db()
+        fault = doubt_error(ledger) if ledger else None
+    if fault is not None:
+        raise fault.with_traceback(None)
+
+
+def _path() -> Path:
+    return (
+        _LEDGER.get()
+        or _paths.monitor_db()
+        or _paths._doubtful_monitor_db()
+        or _paths._monitor_db_target()
+    )
+
+
+def _is_new_ledger(conn: sqlite3.Connection) -> bool:
+    """True for a file without any table: the writer has not made them yet."""
+    return conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
 
 
 def session_cumulative_cost(
@@ -169,8 +227,11 @@ def session_cumulative_cost(
 ) -> float:
     """Sum of recorded ``estimated_cost`` for ``session_id`` in the window.
 
-    Returns 0.0 on any failure (file missing, schema mismatch, empty DB) —
-    the guard fails open to per-request mode in that case.
+    Without a ledger file, or with one that has no tables yet, nothing was
+    spent, so the answer is 0.0. A ledger
+    that cannot be read raises ``sqlite3.Error``, for a lock after a wait of
+    :data:`_LOCK_WAIT_SEC`: a cap must not be compared with a cost of zero that
+    nobody measured.
 
     The proxy writes to ``monitor.db`` AFTER the response lands, so this
     counts only completed requests. In the spike-replay scenario the guard
@@ -193,7 +254,7 @@ def session_cumulative_cost(
     cutoff_iso = local_cutoff(window_seconds)
     try:
         # Read-only: a file that goes away at this moment is not made again.
-        conn = sqlite3.connect(readonly_uri(p), uri=True, timeout=5.0)
+        conn = sqlite3.connect(readonly_uri(p), uri=True, timeout=_LOCK_WAIT_SEC)
         try:
             # "+" keeps the search on the timestamp index: the window is short
             # and a session can be long.
@@ -204,15 +265,16 @@ def session_cumulative_cost(
                      AND timestamp >= ?""",
                 (session_id, cutoff_iso),
             ).fetchone()
+        except sqlite3.OperationalError:
+            if _is_new_ledger(conn):
+                return 0.0
+            raise
         finally:
             conn.close()
         return float(row[0] or 0.0)
-    except sqlite3.OperationalError as e:
-        _log.debug("spend_guard.session_state: monitor.db query failed: %s", e)
-        return 0.0
-    except Exception as e:
-        _log.debug("spend_guard.session_state: unexpected: %s", e)
-        return 0.0
+    except sqlite3.Error as e:
+        _log.warning("spend_guard: the usage database %s cannot be read: %s", p, e)
+        raise
 
 
 def session_cumulative_cost_from_audit(

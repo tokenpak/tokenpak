@@ -341,6 +341,17 @@ def test_skip_directive_below_the_limits_sends_once_and_keeps_the_file(rig):
     assert len(r.sent) == 1
 
 
+def test_skip_without_a_free_slot_writes_no_handoff_file(rig, monkeypatch: pytest.MonkeyPatch):
+    class Full:
+        def acquire(self, timeout: float = 0) -> bool:
+            return False
+
+    monkeypatch.setattr(server_module, "_get_upstream_semaphore", lambda *_a: Full())
+    r = rig()
+    assert r.post(_request("[TPK: reroute=skip] Go on.")).status_code == 503
+    assert (r.sent, r.handoffs) == ([], [])
+
+
 def test_skip_then_yes_releases_the_hold_with_one_send(rig, monkeypatch: pytest.MonkeyPatch):
     """The user skipped the reroute for this request, so ``yes`` is not paused again."""
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")

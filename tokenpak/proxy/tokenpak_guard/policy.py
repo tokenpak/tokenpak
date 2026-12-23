@@ -115,6 +115,23 @@ _KNOWN_SPEND_GUARD_KEYS: frozenset[str] = frozenset(
     }
 )
 
+# The settings that can refuse or hold a request.
+_LIMIT_FIELDS: tuple[str, ...] = (
+    "default_context_window_percent",
+    "hard_stop_context_window_percent",
+    "block_tokens",
+    "hard_block_tokens",
+    "block_cost_usd",
+    "hard_block_cost_usd",
+    "session_block_cost_usd",
+    "rolling_caps_per_agent_max_cost_usd",
+    "rolling_caps_per_agent_max_tokens_total",
+    "rolling_caps_per_agent_max_cache_read_tokens",
+    "rolling_caps_per_fleet_max_cost_usd",
+    "rolling_caps_per_fleet_max_tokens_total",
+    "rolling_caps_per_fleet_max_cache_read_tokens",
+)
+
 # Nested ``rolling_caps:`` sub-block keys.
 _ROLLING_CAPS_KNOWN_KEYS: frozenset[str] = frozenset(
     {"enabled", "window_seconds", "per_agent", "per_fleet"}
@@ -371,6 +388,8 @@ class TokenPakGuardConfig:
     # without an agent header are held to these only: the built-in values must
     # not start to block traffic that the operator never limited.
     explicit_fleet_caps: tuple[str, ...] = field(default=(), repr=False)
+    # The limits that config or an env override set, also to the built-in value.
+    explicit_limits: tuple[str, ...] = field(default=(), repr=False)
 
     def fleet_cap(self, name: str, *, tagged: bool) -> float:
         """Return per-fleet cap ``name`` as it applies to a request; 0 is off.
@@ -381,6 +400,28 @@ class TokenPakGuardConfig:
         if not tagged and attr not in self.explicit_fleet_caps:
             return 0
         return getattr(self, attr)
+
+    def has_user_limit(self, *, tagged: bool, rolling_only: bool = False) -> bool:
+        """Whether the user set a limit that applies to a request.
+
+        The built-in values are not limits of the user. A cap of 0 is off, but a
+        context percentage of 0 is not. ``tagged`` tells whether the request
+        names its agent.
+        """
+        built_in = type(self)()
+        for name in _LIMIT_FIELDS:
+            value = getattr(self, name)
+            rolling = name.startswith("rolling_caps_")
+            if (
+                (rolling_only and not rolling)
+                or (rolling and not self.rolling_caps_enabled)
+                or (name.startswith("rolling_caps_per_agent_") and not tagged)
+                or (value <= 0 and not name.endswith("_percent"))
+            ):
+                continue
+            if name in self.explicit_limits or value != getattr(built_in, name):
+                return True
+        return False
 
 
 # Backwards-compatible alias for TokenPakGuardConfig.
@@ -853,6 +894,17 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
         cfg.accounting_basis = env["TOKENPAK_SPEND_GUARD_ACCOUNTING_BASIS"]
     if "TOKENPAK_GUARD_ACCOUNTING_BASIS" in env:
         cfg.accounting_basis = env["TOKENPAK_GUARD_ACCOUNTING_BASIS"]
+
+    configured = {name for name, value in sg.items() if value is not None}
+    configured |= {attr for key, attr, _ in legacy_env_overrides if key in env}
+    configured |= {attr for key, attr, _ in canonical_env_overrides if key in env}
+    for key, attr in (
+        ("CONTEXT_WINDOW_PERCENT", "default_context_window_percent"),
+        ("HARD_STOP_CONTEXT_WINDOW_PERCENT", "hard_stop_context_window_percent"),
+    ):
+        if f"TOKENPAK_GUARD_{key}" in env or f"TOKENPAK_SPEND_GUARD_{key}" in env:
+            configured.add(attr)
+    cfg.explicit_limits = tuple(name for name in _LIMIT_FIELDS if name in configured)
 
     # Validation: percent values
     for pct_field in ("default_context_window_percent", "hard_stop_context_window_percent"):

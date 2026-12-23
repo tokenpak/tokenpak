@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import time
 from typing import Any
@@ -60,6 +61,7 @@ from .policy import (
 )
 
 _log = logging.getLogger(__name__)
+_DIRECTIVE_TAG = re.compile(rb"(?:\[|\\u005b)(?:TPK|TIP):", re.IGNORECASE)
 
 __all__ = [
     "GuardOutcome",
@@ -149,6 +151,62 @@ def _state_busy_outcome(exc: Exception, retries: int) -> "GuardOutcome":
     )
 
 
+def _unmeasured_outcome(limit: str, exc: Exception) -> "GuardOutcome":
+    """Refuse a request because ``limit``, which the user set, cannot be measured.
+
+    A usage database that another program holds is a 503 that clients try again
+    by themselves. Any other cause needs the user first, so it is a 402.
+    """
+    from .session_state import LEDGER_ADVICE
+
+    detail = type(exc).__name__
+    _log.warning("tokenpak.spend_guard: could not check %s: %s: %s", limit, detail, exc)
+    busy = _is_transient_lock_error(exc)
+    actions = ["send the same request again"]
+    if busy:
+        cause = "another program keeps the usage database (monitor.db) locked"
+        advice = "Send it again in a few seconds. If this stays, close the other program."
+    elif isinstance(exc, sqlite3.Error):
+        detail = f"{detail}: {exc}"
+        cause = "the usage database (monitor.db) cannot be read or written"
+        advice = f"{LEDGER_ADVICE} Then send it again."
+        actions.insert(0, "make the usage database readable and writable, or move it away")
+    else:
+        cause = "the check failed with an internal error"
+        advice = "Send it again. If this stays, the audit log and the proxy log name the error."
+    error: dict[str, Any] = {
+        "type": "tokenpak_spend_guard_unavailable" if busy else "tokenpak_spend_guard_blocked",
+        "message": (
+            f"TokenPakGuard could not check {limit}, because {cause} ({detail}). "
+            "The request was not sent, and no approval was used. "
+            f"{advice} An approval cannot replace this check."
+        ),
+        "reason": "limit_unmeasurable",
+        "failure_kind": "spend_guard_limit_unmeasurable",
+        "threshold_hit": f"unmeasurable:{type(exc).__name__}",
+        "projected_input_tokens": None,
+        "projected_output_tokens": None,
+        "projected_cost_usd": None,
+        "pending_id": None,
+        "requires_approval": False,
+        "approval_prompt": None,
+        "approval_prompt_available": False,
+        "auto_proceed_available": False,
+        "retryable": True,
+        "recovery_status": "retry_safe" if busy else "operator_action_required",
+        "recovery_actions": actions,
+    }
+    if busy:
+        error["retry_after_seconds"] = _STATE_BUSY_RETRY_AFTER_SEC
+    return GuardOutcome(
+        kind="block",
+        response_body=json.dumps({"error": error}, separators=(",", ":")).encode("utf-8"),
+        http_status=503 if busy else 402,
+        audit_event="limit_unmeasurable",
+        retry_after_seconds=_STATE_BUSY_RETRY_AFTER_SEC if busy else None,
+    )
+
+
 def _fail_closed_outcome(exc: Exception) -> "GuardOutcome":
     """Return a structured block when the guard cannot safely evaluate.
 
@@ -201,6 +259,52 @@ def _fail_closed_outcome(exc: Exception) -> "GuardOutcome":
         http_status=402,
         audit_event="fail_closed_internal_error",
     )
+
+
+def _unchecked_outcome(exc: Exception, headers: Any, body: bytes) -> "GuardOutcome | None":
+    """The refusal of a request whose guard check could not start, or None to go on.
+
+    A request goes on only when the user set no limit that applies to it, in the
+    config or in its own directive.
+    """
+    from .policy import load_config
+
+    try:
+        cfg = load_config()
+    except Exception as config_exc:
+        return _fail_closed_outcome(config_exc)
+    if not cfg.enabled:
+        return None
+    tip = None
+    try:
+        from .orchestrator import _agent
+        from .tip_header import parse_and_strip_tip_header
+
+        tagged = bool(_agent({str(k): str(v) for k, v in dict(headers).items()}))
+        tip, _ = parse_and_strip_tip_header(body)
+        own_limit = tip is not None and (
+            tip.max_cost_usd is not None or tip.max_tokens is not None or tip.estimate_only
+        )
+    except Exception:
+        # The fault is in the guard itself. A directive in the text can be a limit.
+        tagged, own_limit = True, bool(_DIRECTIVE_TAG.search(body))
+    if not own_limit and not cfg.has_user_limit(tagged=tagged):
+        return None
+    outcome = _unmeasured_outcome("the limits that you set", exc)
+    try:
+        from .audit import write_audit
+
+        write_audit(
+            cfg.audit_db_path,
+            event_type="limit_unmeasurable",
+            session_id="",
+            decision_str="block",
+            reason=f"limit_unmeasurable:guard_not_started:{type(exc).__name__}",
+            tip=tip,
+        )
+    except Exception as audit_exc:
+        _log.warning("tokenpak.spend_guard: no audit row: %s", type(audit_exc).__name__)
+    return outcome
 
 
 def _run_fail_closed(fn, *args, **kwargs) -> Any:
