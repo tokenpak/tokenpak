@@ -566,8 +566,11 @@ class HandoffMailbox:
             if manifest_id is not None
             else f"tpk-hv2-{uuid.uuid4().hex}"
         )
-        out_path = self._envelope_path(mid)
-        if out_path.exists():
+        # A missing mailbox cannot contain a duplicate. On Windows, resolving
+        # a child while another publisher creates the directory can leave
+        # only the child with an extended path prefix. Keep the later locked
+        # check, and still validate dangling mailbox links here.
+        if os.path.lexists(self.mailbox_dir) and self._envelope_path(mid).exists():
             raise HandoffVerificationError(
                 "manifest_exists", f"Handoff file already exists for manifest_id {mid!r}"
             )
