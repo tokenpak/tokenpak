@@ -477,6 +477,7 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
             ClaudeSettingsError,
             _atomic_write_settings,
             _backup_settings,
+            _check_claude_gateway,
             _load_settings_for_update,
             _mode_record,
             _record_integrated_mode,
@@ -499,6 +500,11 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
             summary="Could not parse existing Claude Code settings.json — left unchanged.",
             error=str(exc),
         )
+
+    try:
+        _check_claude_gateway(settings, proxy_url)
+    except ValueError as exc:
+        return ApplyResult(ok=False, summary=str(exc))
 
     bak: Optional[Path] = None
     try:
@@ -1030,6 +1036,7 @@ def _preview_claude_code(proxy_url: str) -> str:
     try:
         from tokenpak.cli.commands.install import (
             ClaudeSettingsError,
+            _check_claude_gateway,
             _load_settings_for_update,
             _settings_path,
         )
@@ -1041,6 +1048,10 @@ def _preview_claude_code(proxy_url: str) -> str:
             return (
                 f"  File:  {exc.path}\n  Cannot apply — the file could not be parsed: {exc.reason}"
             )
+        try:
+            _check_claude_gateway(settings, proxy_url)
+        except ValueError as exc:
+            return f"  Cannot apply — {exc}"
         current = settings.get("env", {}).get("ANTHROPIC_BASE_URL", "(unset)")
         return f"  File:  {_settings_path()}\n  env.ANTHROPIC_BASE_URL: {current!r} → {proxy_url!r}"
     except Exception:

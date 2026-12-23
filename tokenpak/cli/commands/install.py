@@ -35,6 +35,45 @@ def _settings_path() -> Path:
     return Path.home() / ".claude" / "settings.json"
 
 
+def _check_claude_gateway(settings: Dict[str, Any], proxy_url: str) -> None:
+    """Require a deliberate routing choice before replacing a Claude gateway."""
+    from ._loopback_url import same_endpoint
+    from .setup import _is_http_url
+    from .uninstall import _owns_base_url
+
+    def usable(url: str) -> bool:
+        return _is_http_url(url) and not any(char in url for char in "@?#")
+
+    if not usable(proxy_url):
+        raise ValueError("Choose an HTTP(S) proxy URL without credentials, query or fragment.")
+    env = settings.get("env", {})
+    if not isinstance(env, dict):
+        raise ValueError("Cannot apply routing. Claude Code's env setting must be an object.")
+    current = env.get("ANTHROPIC_BASE_URL")
+    inherited = os.environ.get("ANTHROPIC_BASE_URL")
+    # An address selected in the shell can have its own credentials. A settings
+    # marker applies only to the value in that file, never to another address.
+    # Legacy removal recognizes the default port for compatibility. That
+    # heuristic cannot establish authority to replace a pre-existing gateway.
+    recorded = env.get(_INSTALLED_BASE_URL_KEY)
+    if current not in (None, "") and (
+        not usable(current)
+        or not _owns_base_url(env)
+        or (not isinstance(recorded, str) and not same_endpoint(current, proxy_url))
+    ):
+        source = "Claude Code settings"
+    elif inherited and (not usable(inherited) or not same_endpoint(inherited, proxy_url)):
+        source = "the current environment"
+    else:
+        return
+    raise ValueError(
+        f"ANTHROPIC_BASE_URL in {source} selects an existing gateway. "
+        "Keep that gateway or switch to TokenPak? Nothing was changed. "
+        "To switch, first review the gateway and its credentials, then remove "
+        "the existing address yourself and rerun this command."
+    )
+
+
 def _systemd_unit_path() -> Path:
     return Path.home() / ".config" / "systemd" / "user" / "tokenpak-proxy.service"
 
@@ -303,11 +342,14 @@ def select_mode(mode: Optional[str] = None) -> str:
 def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[str, Any]:
     """Route Claude Code through the proxy by updating ``settings.json``.
 
+    Raise ``ValueError`` before backup or write for an existing user gateway
+    or a proxy URL containing credentials, a query or a fragment.
     Raises ``ClaudeSettingsError`` before writing anything when an existing
     ``settings.json`` cannot be parsed; the file is left byte-for-byte intact.
     """
     mode = select_mode(mode)
     settings = _load_settings_for_update()
+    _check_claude_gateway(settings, proxy_url)
     env = settings.setdefault("env", {})
     env["ANTHROPIC_BASE_URL"] = proxy_url
     env[_INSTALLED_BASE_URL_KEY] = proxy_url

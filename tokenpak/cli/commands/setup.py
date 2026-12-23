@@ -15,6 +15,7 @@ from tokenpak.cli.commands.install import (
     _INSTALLED_BASE_URL_KEY,
     _atomic_write_settings,
     _backup_settings,
+    _check_claude_gateway,
     _load_settings_for_update,
 )
 
@@ -80,6 +81,7 @@ def configure_claude_code(
     intact. Changed settings are backed up before atomic replacement; unchanged
     settings are returned without writing or backing up. A missing file is created.
     A changed custom HTTP(S) route gets an ownership record alongside the URL.
+    A conflicting user gateway raises ``ValueError`` before backup or write.
     """
     base = claude_dir or detect_claude_code() or Path.home() / ".claude"
     settings_path = base / "settings.json"
@@ -98,6 +100,7 @@ def configure_claude_code(
         env["OPENAI_BASE_URL"] = openai_proxy_url
 
     if settings != original:
+        _check_claude_gateway(original, proxy_url)
         # An empty snapshot keeps uninstall within this routing cycle.
         record_missing = not settings_path.exists()
         backup = _backup_settings(settings_path, record_missing=record_missing)

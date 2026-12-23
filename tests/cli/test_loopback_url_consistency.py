@@ -14,6 +14,7 @@ import json
 
 import pytest
 
+from tests.cli.test_uninstall_claude_settings import seed_legacy_claude_route
 from tests.cli.test_uninstall_claude_settings import settings_path as settings_path
 from tokenpak.cli.commands import doctor, install, integrate, setup, uninstall
 
@@ -259,7 +260,7 @@ def test_user_respelling_of_the_route_is_removed(settings_path, capsys, url, rou
 def test_second_routing_walks_back_to_user_gateway(settings_path, capsys, url, router):
     """Install, re-spell the route, install again: the user's gateway returns."""
     _write(settings_path, {"env": {"ANTHROPIC_BASE_URL": USER_GATEWAY, "USER_SETTING": "keep"}})
-    _route(router)
+    seed_legacy_claude_route(router, CANONICAL)
     _set_live_url(url)
     _route(router)
     backups = {k: v for k, v in _files(settings_path).items() if k != "settings.json"}
@@ -285,7 +286,7 @@ def test_user_edit_to_unrelated_endpoint_is_kept(settings_path, capsys, url):
 @pytest.mark.parametrize("url", UNRELATED_ENDPOINTS)
 def test_unrelated_endpoint_from_earlier_cycle_is_restored(settings_path, capsys, url, router):
     _write(settings_path, {"env": {"ANTHROPIC_BASE_URL": url, "USER_SETTING": "keep"}})
-    _route(router)
+    seed_legacy_claude_route(router, CANONICAL)
 
     assert _uninstall_and_repeat(settings_path, capsys) == {
         "env": {"ANTHROPIC_BASE_URL": url, "USER_SETTING": "keep"}
