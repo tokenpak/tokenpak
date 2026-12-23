@@ -34,6 +34,9 @@ message operations. No hook, provider call or automatic delivery is enabled.
 | `reply` | Incoming `parent_id`, `retry_id`, `body`, `expected_version` | Queued event ID in the original thread |
 | `ack` | Incoming `event_id` and `expected_version` | Acknowledgement of that one event |
 | `evidence` (optional) | Incoming `event_id` alone | One verified, untrusted UTF-8 attachment, its SHA-256 and revision |
+| `pull` (optional) | Incoming `event_id` alone | One untrusted message with evidence still restricted |
+| `catch_up` (optional) | Optional `limit` from 1 to 50 | The next device page in delivery order, including acknowledgements |
+| `confirm_catch_up` (optional) | `expected_version` and a contiguous list of saved `event_ids` | The last checkpointed ID for this device |
 
 The version travels with the original draft. It must match the host's current
 assignment. The host supplies the version to senders without inbox access.
@@ -111,6 +114,33 @@ direction can join a thread. An early reply stays out of view until every
 link reaches the thread root. When an ancestor arrives, the waiting branch
 becomes visible in the same transaction, parents first. Delivery order places
 those newly visible messages after any earlier device checkpoint.
+
+## Bounded local updates
+
+To enable explicit recovery, the trusted host passes `UpdateOptions` to
+`for_messaging` with an opaque, stable device ID. The default set of
+boundaries is empty. Both CLI and MCP can still pull a message, catch up and
+confirm a saved page without a hook. To disable recovery on this connection,
+omit the option. The stored cursor and unread items survive.
+
+The host may declare only opportunities it actually observes.
+`connection.task_update_boundaries()` reports that subset. A host can call
+`connection.task_hint(boundary)` at start, resume, handoff and before a
+governed action (`before_action`). The pilot also accepts Claude
+`UserPromptSubmit` and, when available, `PreToolUse`. Antigravity uses
+`PreInvocation`. These are local adapter inputs. The pilot installs no
+hooks, polls no idle sessions and makes no model calls. A message arriving
+during a long tool waits for the next supported opportunity. Actual client
+delivery still requires a live trial.
+
+A hint contains at most eight authorized incoming `event_ids` and an
+`unread_at_least` count capped at nine. The indexed query puts the newest
+findings first and reads no body text. Routine opportunities with no visible
+change produce no output. Start, resume, handoff and pre-action checks
+repeat the current hint to recover from missed delivery. An empty inbox
+produces no hint. An unavailable check raises an error. Neither outcome
+provides release clearance. A hint has no effect on presentation, unread
+state, device position or review status.
 
 ## Reading and recovery
 

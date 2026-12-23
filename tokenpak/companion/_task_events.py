@@ -41,6 +41,9 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS task_inbox ON task_events(scope,recipient,linked_at,depth,seq)",
     """CREATE INDEX IF NOT EXISTS task_unread ON task_events(scope,recipient,linked_at,depth,seq)
        WHERE acknowledged=0""",
+    """CREATE INDEX IF NOT EXISTS task_hints
+       ON task_events(scope,recipient,(kind='finding'),linked_at,depth,seq,event_id)
+       WHERE acknowledged=0 AND linked_at IS NOT NULL""",
     """CREATE TABLE IF NOT EXISTS task_sync (
         scope TEXT NOT NULL, recipient TEXT NOT NULL, device TEXT NOT NULL,
         last_event TEXT NOT NULL, PRIMARY KEY(scope,recipient,device)
@@ -231,6 +234,7 @@ class TaskMailbox:
         self._path = path
         self._task, self._actor, self._version = task, actor, version
         self._scope, self._recipient = _key(task), _key(actor)
+        self._last_hint: tuple[tuple[str, ...], int] = ((), 0)
 
     def _run(
         self, operation: Callable[[sqlite3.Connection], _T], recipient: Actor | None = None
@@ -314,6 +318,7 @@ class TaskMailbox:
         after: str | None,
         thread: str | None = None,
         unread_only: bool = False,
+        exact: str | None = None,
     ) -> tuple[Message, ...]:
         # Expose only exact event IDs. Raw sequence gaps would reveal unrelated activity.
         params = dict(
@@ -325,6 +330,7 @@ class TaskMailbox:
             depth=0,
             seq=0,
             after=after,
+            exact=exact,
         )
         audience = (
             "recipient=:actor"
@@ -341,13 +347,14 @@ class TaskMailbox:
                 params.update(linked=position[0], depth=position[1], seq=position[2])
             # An expired or unavailable cursor starts a fresh authorized page.
         read_filter = "AND acknowledged=0" if unread_only else ""
+        exact_filter = "AND event_id=:exact" if exact is not None else ""
         rows = db.execute(
             f"""SELECT event_id,thread_id,parent_id,sender,recipient,kind,body,revision,acknowledged,
                     EXISTS(SELECT 1 FROM task_events c WHERE c.scope=e.scope
                            AND c.parent_id=e.event_id AND c.linked_at IS NOT NULL) AS answered
                 FROM task_events e
                 WHERE scope=:scope AND {audience} AND (linked_at,depth,seq) > (:linked,:depth,:seq)
-                      {read_filter}
+                      {read_filter} {exact_filter}
                 ORDER BY linked_at,depth,seq LIMIT :limit""",
             params,
         )
@@ -366,6 +373,38 @@ class TaskMailbox:
             )
             for row in rows
         )
+
+    def unread_hint(self, *, repeat: bool = False) -> dict | None:
+        """Probe only current unread IDs. The ninth row signals a larger backlog."""
+
+        def check(db: sqlite3.Connection) -> dict | None:
+            events = tuple(
+                row[0]
+                for row in db.execute(
+                    """SELECT event_id FROM task_events INDEXED BY task_hints
+                       WHERE scope=? AND recipient=? AND acknowledged=0 AND linked_at IS NOT NULL
+                       ORDER BY (kind='finding') DESC,linked_at DESC,depth DESC,seq DESC
+                       LIMIT 9""",
+                    (self._scope, self._recipient),
+                )
+            )
+            for event in events:
+                _event_id(event)
+            snapshot = events[:8], len(events)
+            previous, self._last_hint = self._last_hint, snapshot
+            if not events or (not repeat and snapshot == previous):
+                return None
+            return {"event_ids": list(events[:8]), "unread_at_least": len(events)}
+
+        return self._run(check)
+
+    def pull(self, event_id: str) -> Message:
+        """An ID from a hint grants no rights. Recheck the incoming audience."""
+        _event_id(event_id)
+        rows = self._run(lambda db: self._page(db, limit=1, after=None, exact=event_id))
+        if not rows:
+            raise PermissionError("Message unavailable")
+        return rows[0]
 
     def inbox(
         self, *, limit: int = 20, after: str | None = None, unread_only: bool = False

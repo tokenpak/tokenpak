@@ -35,7 +35,7 @@ if _TYPE_CHECKING:
     from tokenpak.companion._task_access import Actor, Task, TaskService, TaskSession
     from tokenpak.companion._task_discovery import SharedSummary, TaskDiscovery
     from tokenpak.companion._task_evidence import TaskEvidence
-    from tokenpak.companion._task_messages import TaskMessages
+    from tokenpak.companion._task_messages import TaskMessages, UpdateOptions
     from tokenpak.companion.codex._statusline import CodexFooter
 
 _NO_METHOD = -32601
@@ -246,6 +246,7 @@ class _Connection:
         recipients: Mapping[str, Actor],
         presentation: Callable[[str], bool] | None = None,
         evidence: TaskEvidence | None = None,
+        updates: UpdateOptions | None = None,
         independent_review: bool = True,
     ) -> _Connection:
         """Only the host can create this dedicated local task connection."""
@@ -263,10 +264,21 @@ class _Connection:
             current_session=connection._session_check(actor),
             presentation=presentation,
             evidence=evidence,
+            updates=updates,
         )
         connection._discovery = TaskDiscovery(messages.mailbox.session, source, independent_review)
         connection._messages = messages
         return connection
+
+    def task_update_boundaries(self) -> tuple[str, ...]:
+        """Report only configured local opportunities. No hooks are installed here."""
+        return self._messages.boundaries if self._messages is not None else ()
+
+    def task_hint(self, boundary: str) -> dict | None:
+        """A host pull at a supported boundary, never a wakeup or action clearance."""
+        if self._messages is None:
+            raise PermissionError("Task updates are unavailable")
+        return self._messages.hint(boundary)
 
     def task_cli(
         self, argv: list[str], *, stdin: TextIO | None = None, stdout: TextIO | None = None
