@@ -3015,6 +3015,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _custom_name = (
             _address_owner if _address_owner and _address_owner.startswith("custom-") else None
         )
+        # A built-in provider has its hostname as key, which never has a colon.
+        _custom_state = _custom_name and _custom_name.replace("custom-", "custom:", 1)
         _plan_provider = (
             _address_owner
             or _host_provider
@@ -4381,7 +4383,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # ── Circuit breaker check ──────────────────────────────────────────
         # Fast-fail immediately if the target provider's circuit is OPEN.
         if should_log and is_model_request:
-            _cb_provider = _custom_name or provider_from_url(target_url)
+            _cb_provider = _custom_state or provider_from_url(target_url)
             _cb_registry = get_circuit_breaker_registry()
             # With an owner, the end of the request frees the test of a half-open
             # circuit, also when the proxy refuses the request or the client leaves.
@@ -4743,7 +4745,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # TOKENPAK_UPSTREAM_CONCURRENCY requests in flight, its next request
         # waits here for up to TOKENPAK_UPSTREAM_ACQUIRE_TIMEOUT seconds,
         # then gets a 503.
-        _sem_provider = _custom_name or _upstream_provider
+        _sem_provider = _custom_state or _upstream_provider
         if (
             should_log
             and is_model_request
