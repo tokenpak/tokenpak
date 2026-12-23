@@ -128,6 +128,14 @@ class RequestAccounting:
         """Reserve the projected spend; a refusal is returned. A preview reserves nothing."""
         if self.store is None:
             return None
+        if self.config.has_user_limit(tagged=bool(self.agent_id), rolling_only=True):
+            from . import _unmeasured_outcome
+            from .session_state import require_recording
+
+            try:
+                require_recording()
+            except Exception as exc:
+                return _unmeasured_outcome("the rolling caps (rolling_caps)", exc)
         from tokenpak.proxy.request_pipeline import _resolve_agent_id, _resolve_session_id
 
         if (

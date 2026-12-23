@@ -123,6 +123,36 @@ Do not show a Yes/No approval UI for this state and do not auto-proceed through
 Continuum or another Pro automation path. Repair the local guard state, run
 `tokenpak doctor`, and restart the TokenPak proxy before retrying.
 
+### Limit that cannot be measured
+
+If a limit that you set cannot be checked, the request is not sent, no approval
+is used, and the response carries `reason=limit_unmeasurable`. This includes
+spend that could not be recorded: a session cap or a rolling cap that you set
+then refuses the next request until the proxy has written every such row. A
+stream that the provider breaks off records no cost, so a cap does not count it. The rolling caps
+answer with `cap_dimension=rolling_cap_unmeasurable`. In most cases the usage
+database (`monitor.db`) is the cause; the message and the proxy log name it:
+
+| Cause | What to do |
+|---|---|
+| Another program keeps the file locked | Close that program and send the request again. |
+| The proxy may not read or write the file | Correct the permissions of the file and its folder and send the request again. |
+| The folder of the file is missing, or the disk is full | Make the folder or free some space, and send the request again. |
+| The file is damaged, or it has lost a table or column | Stop the proxy, move the file away, start the proxy again. |
+
+Each refused request makes the proxy try again to write the rows that it could
+not record, or it opens the file again within a few seconds. Rows that are not
+written yet are gone after a restart, so repair the cause and send a request
+before you restart the proxy.
+
+The table of an older version, without the newer columns, is updated by the next
+write or by a restart of the proxy.
+
+A file that you move away no longer counts: the caps then use the next older
+usage database, for example `~/.tokenpak/monitor.db`, or a new file. Without a
+limit of your own the proxy does the same at its start when it cannot read a
+file. With one, it refuses until you repair or move that file. `tokenpak doctor` does not repair the file.
+
 ### Hard-block (terminal)
 
 HTTP status: **402 Payment Required** with
@@ -246,7 +276,7 @@ GROUP BY session_id
 ORDER BY blocks DESC;
 ```
 
-Event types: `block`, `hard_block`, `warn`, `allow`, `tip_bypass`, `approve_yes`, `cancel_no`, `cancel`, `replay`, `reprompt`, `estimate`, `expire`, `anti_loop_hit`, `pending_waiting`, `replay_race`.
+Event types: `block`, `hard_block`, `warn`, `allow`, `tip_bypass`, `approve_yes`, `cancel_no`, `cancel`, `replay`, `reprompt`, `estimate`, `expire`, `anti_loop_hit`, `pending_waiting`, `replay_race`, `rolling_cap_block`, `limit_unmeasurable`, `reservation_block`.
 
 The audit writer is best-effort and non-blocking — guard decisions never wait on the audit row, and IO errors are swallowed at DEBUG level.
 

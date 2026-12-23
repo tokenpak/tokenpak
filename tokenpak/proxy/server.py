@@ -2573,15 +2573,26 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         self._circuit_probe = None
         self._guard_accounting = None
+        ps = self._ps
+        ps._recheck_ledger()
         try:
-            self._guard_accounting = RequestAccounting(self._ps, self.headers)
+            self._guard_accounting = RequestAccounting(ps, self.headers)
         except Exception as exc:
-            from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
+            from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome, _unmeasured_outcome
 
-            self._write_accounting_block(_fail_closed_outcome(exc))
+            fault = ps._recording_fault()
+            self._write_accounting_block(
+                _unmeasured_outcome("the limits that you set", fault)
+                if fault
+                else _fail_closed_outcome(exc)
+            )
             return
         try:
-            forward()
+            from tokenpak.proxy.tokenpak_guard.session_state import using_ledger
+
+            ledger = getattr(ps.monitor, "db_path", None)
+            with using_ledger(ledger, ps._recording_fault):
+                forward()
         finally:
             self._release_request_holds()
 
@@ -2629,6 +2640,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+    def _refuse_unchecked(self, exc: Exception, body: bytes) -> bool:
+        """Refuse a request with a limit of the user when its guard check cannot start."""
+        from tokenpak.proxy.tokenpak_guard import _unchecked_outcome
+
+        outcome = _unchecked_outcome(exc, self.headers, body)
+        if outcome is None:
+            return False
+        self._write_accounting_block(outcome)
+        return True
 
     def _mandatory_refusal(self, guard_ctx: Any, body: bytes, model: str) -> Any:
         """The refusal of a limit that no approval can release, or None.
@@ -3143,6 +3164,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             )
 
         if should_log and is_model_request and body:
+            _sg_received = body  # The guard takes a directive out of ``body``.
             try:
                 from tokenpak.proxy import tokenpak_guard as _sg_mod
                 from tokenpak.proxy.request_pipeline import _resolve_session_id
@@ -3239,12 +3261,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
                     self._write_accounting_block(_fail_closed_outcome(_sg_import_exc))
                     return
-                pass  # spend guard not installed
+                if self._refuse_unchecked(_sg_import_exc, _sg_received):
+                    return
             except Exception as _sg_exc:
                 if self._guard_accounting.config.accounting_basis == "provider_tokens":
                     from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
 
                     self._write_accounting_block(_fail_closed_outcome(_sg_exc))
+                    return
+                if self._refuse_unchecked(_sg_exc, _sg_received):
                     return
                 import logging as _sg_log
 
@@ -4455,10 +4480,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self._write_accounting_block(_admission_block)
                 return
 
-        if _reroute_enforced is not None:
-            # The user skipped the pause, and every limit has admitted the request.
-            self._save_reroute_handoff(_reroute_enforced, _reroute_cfg, _reroute_response_headers)
-
         _own_seconds = ps.local_work.stop(self)  # The wait for a free slot is not our work.
         _upstream_sem = _get_upstream_semaphore(_sem_provider, _session_key)
         _sem_acquired = False
@@ -4495,6 +4516,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _slot_at = time.perf_counter()
         _last_upstream_attempt = 0
         try:
+            if _reroute_enforced is not None:
+                # The user skipped the pause, and nothing refuses the request any more.
+                self._save_reroute_handoff(
+                    _reroute_enforced, _reroute_cfg, _reroute_response_headers
+                )
             pool = self._ps._connection_pool
             _cb_success = False  # track whether request succeeded for circuit breaker
             _final_upstream_status: int | None = None
@@ -7006,6 +7032,8 @@ class ProxyServer:
         # Powers `tokenpak status`, `savings`, dashboards. Async write queue keeps
         # per-request cost <0.1ms. Fail-open: any DB error never breaks the proxy.
         self.monitor: _DbMonitor | None = None
+        self._ledger_fault: Exception | None = None  # Why ``monitor`` is None.
+        self._ledger_doubt: Path | None = None  # An unreadable file that can be the current one.
         self._ledger_wait_ended = threading.Event()
         problem = self._open_ledger()
         if problem:
@@ -7468,12 +7496,41 @@ class ProxyServer:
     def _open_ledger(self) -> str:
         """Open the request ledger. Return the problem, or an empty text."""
         try:
+            from tokenpak import _paths
             from tokenpak.proxy.config import MONITOR_DB
 
+            doubt = _paths._doubtful_monitor_db()  # Before a new file is made.
             self.monitor = _DbMonitor(MONITOR_DB)
         except Exception as exc:
+            self._ledger_fault = exc
             return str(exc) or type(exc).__name__
+        self._ledger_doubt = doubt
+        if doubt is not None:
+            logger.warning(
+                "The usage database %s cannot be read. TokenPak records in %s, and requests "
+                "with a session cap or rolling cap that you set are refused.",
+                doubt,
+                self.monitor.db_path,
+            )
         return ""
+
+    def _recheck_ledger(self) -> None:
+        """Choose the ledger again when the unreadable file is repaired or gone."""
+        from tokenpak import _paths
+
+        if self._ledger_doubt and not _paths._is_unreadable_monitor_db(self._ledger_doubt):
+            self._open_ledger()
+
+    def _recording_fault(self) -> Exception | None:
+        """Why the spend of requests is not recorded or not known, or None."""
+        from tokenpak.proxy.monitor import recording_fault
+        from tokenpak.proxy.tokenpak_guard.session_state import doubt_error
+
+        if self.monitor is None:
+            return self._ledger_fault
+        if self._ledger_doubt is not None:
+            return doubt_error(self._ledger_doubt)
+        return recording_fault(self.monitor.db_path)
 
     def _wait_for_ledger(self) -> None:
         """``tokenpak cleanup`` can hold the ledger for some time while it rewrites it."""

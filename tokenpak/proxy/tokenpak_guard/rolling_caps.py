@@ -318,10 +318,10 @@ def _warn_unmeasurable(message: str) -> None:
 def _path(monitor_db_path: Optional[str]) -> Path:
     """Resolve the usage-DB path the caps should measure against.
 
-    Uses the shared resolver (``tokenpak._paths.monitor_db``) so caps read
-    the SAME file the proxy writes (``~/.tpk`` on fresh installs, legacy
-    ``~/.tokenpak`` where that is active) instead of a hardcoded legacy
-    path. An explicit argument or a patched ``_DEFAULT_MONITOR_DB``
+    The caps read the SAME file the proxy of the request writes. Outside a
+    request that is the file a proxy would write (``~/.tpk`` on fresh
+    installs, legacy ``~/.tokenpak`` where that is active). A damaged file
+    stays in use, so measurement fails closed. An explicit argument or a patched ``_DEFAULT_MONITOR_DB``
     (tests/config) wins over the resolver.
     """
     if monitor_db_path:
@@ -329,17 +329,9 @@ def _path(monitor_db_path: Optional[str]) -> Path:
     if _DEFAULT_MONITOR_DB != _LEGACY_DEFAULT_MONITOR_DB:
         return Path(os.path.expanduser(_DEFAULT_MONITOR_DB))
     try:
-        from tokenpak._paths import _monitor_db_candidates, monitor_db
+        from .session_state import _path as _proxy_ledger
 
-        resolved = monitor_db(mode="read")
-        if resolved is not None:
-            return resolved
-        # No candidate passed validation. If one EXISTS but was rejected
-        # (corrupt/unreadable), return it so measurement fails closed on
-        # read rather than being misread as a fresh install.
-        for cand in _monitor_db_candidates():
-            if cand.exists():
-                return cand
+        return _proxy_ledger()
     except Exception as e:  # resolver itself failing must not crash the guard
         _log.debug("rolling_caps: monitor-db resolver failed: %s", e)
     return _paths.write_home() / "monitor.db"
@@ -558,16 +550,22 @@ def _read_rolling_usage(
         )
         return blank
 
+    from .session_state import LEDGER_ADVICE, _is_new_ledger
+
     cutoff_iso = local_cutoff(window_seconds)
     try:
         with closing(sqlite3.connect(readonly_uri(p), uri=True, timeout=2.0)) as conn:
-            return _query_recorded_usage(conn, cutoff_iso, sessions, all_input=all_input)
+            try:
+                return _query_recorded_usage(conn, cutoff_iso, sessions, all_input=all_input)
+            except sqlite3.OperationalError:
+                if _is_new_ledger(conn):
+                    return blank
+                raise
     except sqlite3.Error as e:
         _warn_unmeasurable(
             f"rolling_caps: usage DB {p} exists but could not be read "
             f"({type(e).__name__}: {e}) — rolling-cap usage is UNMEASURABLE "
-            "and requests will be blocked (fail closed). Operator action: "
-            "repair or remove the usage DB."
+            f"and requests will be blocked (fail closed). {LEDGER_ADVICE}"
         )
         return None
     except Exception as e:

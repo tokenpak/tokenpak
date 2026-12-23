@@ -38,6 +38,7 @@ EVENT_TYPES = frozenset(
         "block",  # initial block stored as pending
         "hard_block",  # immutable hard ceiling
         "rolling_cap_block",  # rolling cap, per agent or fleet-wide
+        "limit_unmeasurable",  # a limit of the user could not be measured
         "reservation_block",  # durable cap, found before the admission
         "warn",  # advisory warn band
         "allow",  # allow path with audit-worthy context (e.g. TIP bypass)

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,9 @@ def test_file_that_goes_before_the_read_is_not_made_again(
 ):
     path = tmp_path / "monitor.db"
     monkeypatch.setattr(Path, "exists", lambda _self: True)  # It was there a moment ago.
-    session_cumulative_cost("s", monitor_db_path=str(path))
+    # Nobody measured a cost of zero here, so the cap refuses this request.
+    with pytest.raises(sqlite3.OperationalError):
+        session_cumulative_cost("s", monitor_db_path=str(path))
     monkeypatch.undo()
     assert not path.exists()
+    assert session_cumulative_cost("s", monitor_db_path=str(path)) == 0.0
