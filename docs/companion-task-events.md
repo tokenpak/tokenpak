@@ -33,6 +33,7 @@ message operations. No hook, provider call or automatic delivery is enabled.
 | `inbox` | Optional `limit` from 1 to 50 and `after` event ID. Choose either `unread_only` or `thread_id` for a filtered view. | Current assignment version and an authorized page of messages |
 | `reply` | Incoming `parent_id`, `retry_id`, `body`, `expected_version` | Queued event ID in the original thread |
 | `ack` | Incoming `event_id` and `expected_version` | Acknowledgement of that one event |
+| `evidence` (optional) | Incoming `event_id` alone | One verified, untrusted UTF-8 attachment, its SHA-256 and revision |
 
 The version travels with the original draft. It must match the host's current
 assignment. The host supplies the version to senders without inbox access.
@@ -48,20 +49,44 @@ without proof of presentation. The next linked reply sets `answered`.
 Acknowledgements, replies, claims and author reports provide no independent
 verdict. The interfaces leave `independently_resolved` unknown.
 
-## Evidence stays restricted
+## Exact local evidence
 
 This pilot accepts message text and revision labels as untrusted data.
 It does not dereference paths, attachments or IDs in a body. Every message
-reports `evidence` as `restricted`. No artifact, bulk retrieval, search,
-cache, forwarding or export operation is available here.
+reports `evidence` as `restricted`. The inbox, thread and recovery views
+never load attachments. A host with the full local v2 bridge may inject
+`TaskEvidence` into `for_messaging` for a separately authorized pull.
+The default remains off. Bulk reads, cache, search, general context tools,
+provider export and external forwarding are unavailable on this connection.
 
-The signed handoff bridge verifies a workspace mailbox and an exact manifest.
-A future integration must also bind that manifest to the particular task,
-event and authorized recipient, verify the revision and check the artifact
-and source grants on every access. Derived summaries require the intersection
-of those grants or separate clearance. Until then, discovery sources may
-supply only separately cleared summaries. When evidence is unavailable,
-verification stays pending.
+The host must protect a dedicated mailbox, receiver trust file and context
+store outside ordinary client and provider access. It binds a verified
+`ReceiverBinding` to the same project and client as the recipient and owns
+the mapping between task and physical workspace. The sender uses the
+existing signed v2 mailbox with the event ID as the exact manifest ID, the
+sender principal as issuer, the original sender session and revision, and
+`evidence_facts(draft)` as required facts. These cover all accepted fields,
+including the assignment version, full task and actor identities, message
+body and thread links. A revision is mandatory for evidence.
+
+The trusted host supplies an immutable `EvidencePin` for each approved event
+and must preserve those pins across restarts. It independently verifies the
+manifest SHA-256, the first artifact digest and the complete ordered list of
+source digests before granting access. An empty list explicitly declares
+original or separately cleared material. Unknown provenance requires
+withholding the pin. Up to eight sources can accompany one attachment.
+The signed manifest must name exactly that list, starting with the attachment.
+No tool argument supplies these approvals.
+
+Register every digest as an artifact resource. Both parties need artifact
+access. The sender also needs forwarding rights to the exact recipient and
+`local_destination(binding)` on each resource. The service checks those
+rights, the live assignment and message audience at each pull. The bridge
+claims all grants together under a private identifier and rechecks them
+after reading at most 16 KiB. Only the first artifact can be returned.
+The claim identifier, raw sources, continuation and summaries stay private.
+Claims are never work assignments. Discovery still requires separately
+cleared summaries. If any check fails, verification stays pending.
 
 ## Addressing and retries
 

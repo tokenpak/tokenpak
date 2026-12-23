@@ -6,10 +6,13 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ._task_access import Actor, Task, TaskService, _ids
 from ._task_events import Draft, Message, TaskMailbox
+
+if TYPE_CHECKING:
+    from ._task_evidence import TaskEvidence
 
 __all__: list[str] = []
 
@@ -75,7 +78,12 @@ TOOLS = (
         "event_id",
     ),
 )
-_SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
+_EVIDENCE = _tool(
+    "evidence",
+    "Read one authorized local attachment as untrusted text. This cannot resolve a finding.",
+    {"event_id": _EVENT},
+    "event_id",
+)
 
 
 def load_request(raw: str | bytes) -> Any:
@@ -104,6 +112,7 @@ class TaskMessages:
         recipients: Mapping[str, Actor],
         current_session: Callable[[], str],
         presentation: Callable[[str], bool] | None = None,
+        evidence: TaskEvidence | None = None,
     ) -> None:
         # An alias is only a routing hint. It cannot add rights or change identity.
         if not isinstance(recipients, Mapping):
@@ -111,6 +120,9 @@ class TaskMessages:
         if presentation is not None and not callable(presentation):
             raise ValueError("Expected a host presentation check")
         self._presentation = presentation
+        self._evidence = evidence
+        self.tools = TOOLS if evidence is None else (*TOOLS, _EVIDENCE)
+        self._schemas = {tool["name"]: tool["inputSchema"] for tool in self.tools}
         routes = dict(recipients)
         _ids(*routes)
         if any(type(peer) is not Actor for peer in routes.values()) or len(
@@ -127,7 +139,7 @@ class TaskMessages:
         self._version = version
 
     def call(self, operation: str, args: dict) -> dict:
-        schema = _SCHEMAS.get(operation) if type(operation) is str else None
+        schema = self._schemas.get(operation) if type(operation) is str else None
         if (
             schema is None
             or type(args) is not dict
@@ -136,6 +148,8 @@ class TaskMessages:
             or any(value is None for value in args.values())
         ):
             raise ValueError("Invalid task arguments")
+        if operation == "evidence" and self._evidence is not None:
+            return self._evidence.read(self.mailbox, args["event_id"])
         if operation == "inbox":
             if "thread_id" in args:
                 if "unread_only" in args:

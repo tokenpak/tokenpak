@@ -24,13 +24,18 @@ def main(
     argv = sys.argv[1:] if argv is None else argv
     out = sys.stdout if stdout is None else stdout
     if argv == ["--help"]:
+        names = ", ".join(t["name"] for t in (commands.tools if commands else TOOLS))
         print(
-            "Choose send, inbox, reply or ack. Pass a JSON object on stdin. Requires a bound task host.",
+            f"Choose one of {names}. Pass a JSON object on stdin. Requires a bound task host.",
             file=out,
         )
         return 0
     try:
-        if commands is None or len(argv) != 1 or argv[0] not in {tool["name"] for tool in TOOLS}:
+        if (
+            commands is None
+            or len(argv) != 1
+            or argv[0] not in {tool["name"] for tool in commands.tools}
+        ):
             raise PermissionError
         source = getattr(sys.stdin, "buffer", sys.stdin) if stdin is None else stdin
         raw = source.read(_MAX_REQUEST + 1)

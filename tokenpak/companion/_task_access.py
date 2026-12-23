@@ -262,6 +262,75 @@ class TaskSession:
             )
             return operation()
 
+    def read_evidence(
+        self,
+        sender: Actor,
+        destination: str,
+        digests: tuple[str, ...],
+        operation: Callable[[], _T],
+    ) -> _T:
+        """Deliver one local attachment under all of its source grants together."""
+        service = self.__service
+        binding = self.__binding
+        recipient = binding.assignment.actor
+
+        def check() -> None:
+            root = service._resources.get(service._policy.task.task_id)
+            now = service._access_time(recipient, "evidence", root, binding_version=binding.version)
+            allowed = (
+                bool(digests)
+                and binding.version == service._policy.version
+                and service._current(binding, now, "evidence", root)
+                and root is not None
+                and service._permits(recipient, root, Right.READ, now)
+                and service._permits(sender, root, Right.SEND, now)
+            )
+            service._check(
+                now, recipient, "evidence", root, allowed, binding_version=binding.version
+            )
+            for digest in digests:
+                item = service._resources.get(digest)
+                service._check(
+                    now,
+                    recipient,
+                    "artifact",
+                    item,
+                    item is not None and service._permits(recipient, item, Right.ARTIFACT, now),
+                    binding_version=binding.version,
+                )
+                allowed = (
+                    item is not None
+                    and service._permits(sender, item, Right.FORWARD, now)
+                    and service._delivery(sender, item, Right.FORWARD, recipient, destination, now)
+                )
+                service._check(
+                    now,
+                    sender,
+                    "forward",
+                    item,
+                    allowed,
+                    binding_version=binding.version,
+                    recipient=recipient if allowed else None,
+                    destination=destination if allowed else None,
+                )
+
+        with service._locked():
+            check()
+            try:
+                result = operation()
+            except Exception:
+                root = service._resources.get(service._policy.task.task_id)
+                now = service._access_time(
+                    recipient, "evidence", root, binding_version=binding.version
+                )
+                service._check(
+                    now, recipient, "evidence", root, False, binding_version=binding.version
+                )
+                raise
+            # Local storage may have blocked while the session or a grant expired.
+            check()
+            return result
+
 
 class TaskService:
     """One live policy authority. The host alone binds callers and replaces grants."""

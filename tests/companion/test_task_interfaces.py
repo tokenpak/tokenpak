@@ -62,7 +62,14 @@ def local(tmp_path, monkeypatch):
 
     class Client:
         def __init__(
-            self, actor, *, policy=POLICY, addresses=None, location=path, presentation=None
+            self,
+            actor,
+            *,
+            policy=POLICY,
+            addresses=None,
+            location=path,
+            presentation=None,
+            evidence=None,
         ):
             self.launch = tmp_path / actor.session
             self.activate()
@@ -78,6 +85,7 @@ def local(tmp_path, monkeypatch):
                 path=location,
                 recipients=PEERS if addresses is None else addresses,
                 presentation=presentation,
+                evidence=evidence,
             )
             assert state._journal_store is None
 
@@ -445,6 +453,7 @@ def test_ordinary_unbound_and_discovery_connections_cannot_message(local, tmp_pa
     assert {t["name"] for t in listed} == operations | {"shared_digest", "related_sessions"}
     assert all(t["inputSchema"]["additionalProperties"] is False for t in listed)
     assert not any("private.db" in str(t) for t in listed)
+    operations.add("evidence")
     assert not operations.intersection(t.name for t in server.TOOLS)
     replies = []
     monkeypatch.setattr(server, "_send", replies.append)
@@ -468,7 +477,7 @@ def test_ordinary_unbound_and_discovery_connections_cannot_message(local, tmp_pa
                 )
             )
         connection.close()
-    assert len(replies) == 8 and all("error" in reply for reply in replies)
+    assert len(replies) == 2 * len(operations) and all("error" in reply for reply in replies)
     assert not path.exists()
 
 

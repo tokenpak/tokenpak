@@ -263,6 +263,37 @@ class TaskMailbox:
 
         return self._run(lookup)
 
+    def evidence_target(self, event_id: str) -> Draft:
+        """Recover the accepted draft only for its current, linked recipient."""
+        _event_id(event_id)
+
+        def lookup(db: sqlite3.Connection) -> Draft:
+            row = db.execute(
+                """SELECT sender,retry,body,kind,revision,parent_id,thread_id
+                   FROM task_events WHERE scope=? AND recipient=? AND event_id=? AND version=?
+                   AND linked_at IS NOT NULL AND revision IS NOT NULL""",
+                (self._scope, self._recipient, event_id, str(self._version)),
+            ).fetchone()
+            if row is None:
+                raise PermissionError("Message unavailable")
+            draft = Draft(
+                self._task,
+                Actor(*json.loads(row["sender"])),
+                self._version,
+                self._actor,
+                row["retry"],
+                row["body"],
+                row["kind"],
+                row["revision"],
+                row["parent_id"],
+                row["thread_id"] if row["parent_id"] is not None else None,
+            )
+            if draft.event_id != event_id or (draft.thread_id or event_id) != row["thread_id"]:
+                raise PermissionError("Message unavailable")
+            return draft
+
+        return self._run(lookup)
+
     def send(self, draft: Draft) -> str:
         """Queue an original or reply. The receipt proves durable acceptance only."""
         if type(draft) is not Draft or (draft.task, draft.sender, draft.version) != (
