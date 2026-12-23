@@ -368,45 +368,26 @@ def _resolve_pending_step(
             # not pin an expired hold forever either.
             approving = False
             tip_directive = None
-        if expired and approving:
-            late_pending = existing_pending
-            late_reply_hash = reply_hash
-        elif expired:
-            if intent == Intent.NEGATIVE:
-                store.discard(existing_pending.pending_id)
-                approvals.revoke_session(session_scope_key, approval_key, session_id=session_id)
-                return (
-                    GuardOutcome(
-                        kind="cancel",
-                        response_body=build_cancelled(existing_pending),
-                        http_status=200,
-                        pending_id=existing_pending.pending_id,
-                        audit_event="cancel",
-                    ),
-                    forward_body,
-                    None,
-                    None,
-                    "",
-                    tip_directive,
-                    "",
-                    False,
-                )
-            # A new human request supersedes an expired hold and is evaluated
-            # normally. Defer the SQLite discard until Phase 3 so Phase 1 stays
-            # read-only if Reroute or DLP later refuses the request.
-            if defer_expired_discard:
+        # A negative reply cancels even after expiry. Use the normal cancel
+        # path below so revocation and the audit record stay together.
+        if expired and intent != Intent.NEGATIVE:
+            outcome = None  # Expired bytes are never replayed.
+            if approving:
+                late_pending = existing_pending
+                late_reply_hash = reply_hash
+            elif defer_expired_discard:
+                # Superseded by a new request. Keep Phase 1 read-only in
+                # case Reroute or DLP refuses it before Phase 3.
                 expired_to_discard = existing_pending.pending_id
             else:
                 store.discard(existing_pending.pending_id)
-        if not expired and approving:
+        elif approving:
             # All replay approvals use the same estimation and cap path
             # as fresh requests before consuming the held bytes.
             scope_replay = existing_pending
             replay_from_directive = intent != Intent.POSITIVE
             forward_body = existing_pending.raw_request_blob
             outcome = None
-        elif expired:
-            outcome = None  # Expired bytes are never replayed.
         else:
             outcome = resolve_pending(
                 store=store,

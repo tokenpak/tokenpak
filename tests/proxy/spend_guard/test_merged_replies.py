@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -463,6 +464,30 @@ def test_an_answer_to_an_expired_hold_still_counts(cfg, monkeypatch, reply, kind
     assert run(wire(BIG, ANSWER, user(question)), cfg).kind == "block"
     later(monkeypatch, 700)
     assert run(wire(BIG, ANSWER, user(question, reply)), cfg).kind == kind
+
+
+@pytest.mark.parametrize("field", ["messages", "input"])
+@pytest.mark.parametrize("elapsed", [0, 700], ids=["active", "expired"])
+def test_no_records_one_cancel_for_the_original_hold(cfg, monkeypatch, elapsed, field):
+    question = wire(BIG, ANSWER, user("question"), field=field)
+    hold = run(question, cfg)
+    assert hold.kind == "block" and hold.pending_id
+    if elapsed:
+        later(monkeypatch, elapsed)
+    reply = run(wire(user("no"), field=field), cfg)
+    assert (reply.kind, reply.http_status, reply.pending_id) == ("cancel", 200, hold.pending_id)
+    audit.flush_audit_queue()
+    with closing(sqlite3.connect(cfg.audit_db_path)) as db:
+        [(status, projected)] = db.execute(
+            "SELECT status, projected_tokens FROM pending_requests WHERE pending_id = ?",
+            (hold.pending_id,),
+        ).fetchall()
+        assert status == "discarded" and projected > 0
+        rows = db.execute(
+            "SELECT session_id, decision, reason, pending_id, projected_tokens "
+            "FROM spend_guard_audit WHERE event_type = 'cancel'"
+        ).fetchall()
+    assert rows == [("s", "cancel", "pending_intent_resolved:negative", hold.pending_id, projected)]
 
 
 def test_a_directive_with_a_limit_approves_no_text_after_its_hold_has_expired(cfg, monkeypatch):
