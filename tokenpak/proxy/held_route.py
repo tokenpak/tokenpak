@@ -9,7 +9,7 @@ some providers name the model in the URL, not in the body.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from contextlib import suppress
 from urllib.parse import urlsplit
 
@@ -56,7 +56,11 @@ def _remember_skip(route: str, tip: _TIPDirective | None) -> None:
 
 
 def _replay_pause(
-    held: PendingRequest, body: bytes, tip: _TIPDirective | None, advice: dict[str, str]
+    held: PendingRequest,
+    body: bytes,
+    tip: _TIPDirective | None,
+    advice: dict[str, str],
+    mandatory: Callable[[], GuardOutcome | None],
 ) -> GuardOutcome | None:
     """Recheck the current reroute policy on held bytes, before consuming the hold."""
     from tokenpak.core import shared_json
@@ -67,14 +71,18 @@ def _replay_pause(
         load_reroute_config,
     )
 
-    # No implicit exception for a legacy hold or an unfamiliar record.
-    if json.loads(held.held_route)[3:] == ["reroute=skip"]:
-        return None
-    if tip is not None and tip.reroute_skip and tip.allow_scope == "once":
+    if tip is not None and tip.estimate_only:
         return None
     cfg = load_reroute_config()
     if not cfg.enabled or cfg.mode not in ("advise", "enforce"):
         return None
+
+    # An explicit choice skips the reroute recommendation only. Check a
+    # known cap before the evaluator can consume the pending approval.
+    if json.loads(held.held_route or "[]")[3:] == ["reroute=skip"] or (
+        tip is not None and tip.reroute_skip and tip.allow_scope == "once"
+    ):
+        return mandatory() if cfg.mode == "enforce" else None
 
     def forecast():
         payload = shared_json.read(body, "replace")
@@ -104,6 +112,9 @@ def _replay_pause(
     decision = forecast()
     if decision is None or decision.action != "reroute":
         return None
+    refusal = mandatory()
+    if refusal is not None:
+        return refusal
     # A held request needs both choices. The ordinary reroute message suggests
     # either directive alone, which cannot resolve both gates here.
     response = json.loads(build_reroute_block_response(decision))
