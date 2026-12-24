@@ -80,7 +80,10 @@ deliveries also name the recipient and destination. It receives no message
 bodies, unknown resource names or callback results. Policy installation,
 rejected replacements and removals are recorded. The service attempts to
 audit every removal even if a callback fails. It propagates the first
-interruption after those attempts. If a replacement fails during
+interruption after those attempts. Audit sinks must treat an `install` event
+as provisional until `TaskService(...)` or `replace()` returns cleanly: if a
+subsequent removal audit in the same batch fails, all grants stay suspended
+and the new policy version is never activated. If a replacement fails during
 auditing, all grants stay suspended until the host installs a newer policy
 version. The next installation identifies removals from the last policy
 whose complete audit succeeded. A failed attempt consumes its version and

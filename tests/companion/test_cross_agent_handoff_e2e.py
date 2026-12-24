@@ -660,6 +660,38 @@ def test_duplicate_when_mailbox_appears_during_windows_path_resolution(
     assert json.loads(published.read_bytes()) == envelope.to_dict()
 
 
+def test_discover_exact_id_skips_missing_mailbox_dir_without_windows_realpath_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing mailbox or pak directories never raise invalid_manifest_id during concurrent creation."""
+    import ntpath
+
+    from tokenpak.context.bridge import _manifest_filename
+
+    final_path = getattr(ntpath, "_getfinalpathname", None)
+    if final_path is None:
+        pytest.skip("Requires the Windows realpath implementation")
+
+    root = tmp_path.resolve() / "missing_mailbox"
+    extra = tmp_path.resolve() / "missing_paks"
+    mailbox = HandoffMailbox(root)
+    mid = "tpk-hv2-discover-race"
+    candidate = root / _manifest_filename(mid)
+
+    def concurrent_mkdir(path):
+        try:
+            return final_path(path)
+        except FileNotFoundError as exc:
+            if exc.winerror == 3 and Path(path) == candidate:
+                root.mkdir()
+            raise
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ntpath, "_getfinalpathname", concurrent_mkdir)
+        assert mailbox.discover_exact_id(mid, extra_pak_dirs=[extra]) is None
+    assert not root.exists()
+
+
 def test_concurrent_publish_real_junction_malformed_trust_and_store_revocation_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -165,12 +165,24 @@ merge queues remain outside local enforcement.
 
 The trusted host enrolls a work item once in its private mailbox database.
 The organization, workspace, project, repository and work item identify
-this record across PR creation, replacement task IDs and rebases. Retain
-the book's latest checkpoint independently after enrollment and each
-accepted transition. On restart supply that checkpoint to `ReviewBook`.
-Missing records, failed transactions and mismatched checkpoints block a
-successful rehearsal. Never enroll again as recovery. The pilot cannot
-detect rollback of both the trusted checkpoint and the database together.
+this record across PR creation, replacement task IDs and rebases. Each
+state-changing transition increments a monotonic generation counter and
+hash-chains the previous checkpoint into the book record alongside the
+ordered hold state. Retain the book's latest checkpoint independently after
+enrollment and each accepted transition, or supply `persist_checkpoint` so
+checkpoint persistence runs inside the review transaction before commit. If
+`persist_checkpoint` fails, SQLite rolls back cleanly without changing either
+store; if SQLite commit fails after `persist_checkpoint` has succeeded, the
+in-process `ReviewBook` latches diverged (`diverged=True`) and refuses all
+further operations while restart detects the DB-versus-checkpoint mismatch.
+On restart supply that checkpoint to `ReviewBook`. Missing records, failed
+transactions, tampered hold rows and mismatched checkpoints block a
+successful rehearsal. Never enroll again as recovery. To detect joint
+rollback of both the database and local checkpoint together, the host must
+supply an independent witness via `verify_checkpoint` or
+`Authority.expected_checkpoint` stored outside the rolled-back storage
+domain; without an external witness, purely local joint rollback of both
+stores to an earlier consistent pair cannot be detected locally.
 
 Each operation requires current read and review rights from the existing
 task service. The host supplies the verified actor's numeric account, the

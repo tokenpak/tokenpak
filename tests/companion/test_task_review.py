@@ -490,3 +490,234 @@ def test_missing_or_rolled_back_store_cannot_look_clean(review, loss):
     check(review, False, book=ReviewBook(current, review.observe))
     if loss == "file":
         assert not review.path.exists()
+
+
+def test_persist_checkpoint_failure_rolls_back_db_cleanly_without_clearing_hold(tmp_path):
+    """If checkpoint persistence fails before commit, DB and checkpoint stay consistent."""
+    path = tmp_path / "private.db"
+    audit = []
+    state = SimpleNamespace(now=100, current=authority(), active=True)
+    service = TaskService(policy(), audit=audit.append, clock=lambda: state.now)
+    reviewer = TaskMailbox(
+        path, service, TASK, REVIEWER, 1, current_session=lambda: REVIEWER.session
+    )
+
+    def observe(challenge):
+        return replace(state.current, challenge=challenge)
+
+    # 1. Failure during create() leaves no partial book row behind.
+    persisted = []
+    fail_persist = [True]
+
+    def persist(cp: str) -> None:
+        if fail_persist[0]:
+            raise OSError("checkpoint disk full")
+        persisted.append(cp)
+
+    with pytest.raises(OSError, match="checkpoint disk full"):
+        ReviewBook.create(reviewer, observe, persist_checkpoint=persist)
+    assert persisted == []
+    fail_persist[0] = False
+    book = ReviewBook.create(reviewer, observe, persist_checkpoint=persist)
+    assert persisted == [book.checkpoint] and book.generation == 0 and not book.diverged
+
+    # 2. Failure during hold() rolls back the hold and keeps checkpoint intact; retry succeeds.
+    event = reviewer.send(
+        Draft(TASK, REVIEWER, 1, BUILDER, "f-persist", SECRET, "finding", TARGET.head)
+    )
+    cp0 = book.checkpoint
+    fail_persist[0] = True
+    with pytest.raises(OSError, match="checkpoint disk full"):
+        book.hold(reviewer, TARGET, event)
+    assert book.checkpoint == cp0 and book.generation == 0 and not book.diverged
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT count(*) FROM task_review_holds").fetchone() == (0,)
+    fail_persist[0] = False
+    book.hold(reviewer, TARGET, event)
+    cp1 = book.checkpoint
+    assert cp1 != cp0 and persisted[-1] == cp1 and book.generation == 1
+    assert not book.rehearse(reviewer, TARGET).checks_satisfied
+
+    # 3. Failure during verify() leaves the hold UNVERIFIED and blocks rehearsal.
+    state.current = authority(finding=event)
+    fail_persist[0] = True
+    with pytest.raises(OSError, match="checkpoint disk full"):
+        book.verify(reviewer, TARGET, event)
+    assert book.checkpoint == cp1 and book.generation == 1 and not book.diverged
+    state.current = authority()
+    assert not book.rehearse(reviewer, TARGET).checks_satisfied
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT verifier FROM task_review_holds").fetchone() == (None,)
+
+
+@pytest.mark.parametrize("operation", ["hold", "verify"])
+def test_commit_failure_after_checkpoint_persist_latches_diverged_and_blocks_restart(
+    review, monkeypatch, operation
+):
+    """If SQLite commit fails after external checkpoint persisted, fail closed in-process and on restart."""
+    from contextlib import contextmanager
+
+    from tokenpak.companion import _task_review
+
+    event = finding(review, f"div-{operation}")
+    persisted = []
+    book = ReviewBook(review.book.checkpoint, review.observe, persist_checkpoint=persisted.append)
+    if operation == "verify":
+        book.hold(review.reviewer, TARGET, event)
+        review.current = authority(finding=event)
+
+    before_cp = book.checkpoint
+    real_tx = _task_review._transaction
+
+    @contextmanager
+    def failing_commit(db_path):
+        with real_tx(db_path) as db:
+            yield db
+            # Force rollback and simulate a post-persist commit failure.
+            raise sqlite3.OperationalError("simulated commit I/O error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_task_review, "_transaction", failing_commit)
+        with pytest.raises(sqlite3.OperationalError, match="simulated commit I/O error"):
+            if operation == "hold":
+                book.hold(review.reviewer, TARGET, event)
+            else:
+                book.verify(review.reviewer, TARGET, event)
+
+    # External store received the new checkpoint while DB rolled back.
+    assert len(persisted) >= 1 and persisted[-1] != before_cp
+    assert book.diverged is True
+    assert book.checkpoint == before_cp
+
+    # In-process: diverged latch blocks rehearse, hold, and verify even though DB == before_cp.
+    review.current = authority()
+    check(review, False, book=book)
+    with pytest.raises(PermissionError):
+        book.hold(review.reviewer, TARGET, finding(review, "after-div"))
+    with pytest.raises(PermissionError):
+        book.verify(review.reviewer, TARGET, event)
+
+    # Restart with the externally persisted checkpoint detects divergence against rolled-back DB.
+    restarted = ReviewBook(persisted[-1], review.observe)
+    check(review, False, book=restarted)
+    with pytest.raises(PermissionError):
+        restarted.hold(review.reviewer, TARGET, event)
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    ["forge_verify", "delete_hold", "reset_generation", "corrupt_prev", "corrupt_last"],
+)
+def test_hash_chain_monotonic_generation_detects_direct_db_tampering(review, tamper):
+    """Direct SQLite mutations break the hash-chained generation and fail closed."""
+    event = finding(review, f"tamper-{tamper}")
+    assert review.book.generation == 0
+    review.book.hold(review.reviewer, TARGET, event)
+    assert review.book.generation == 1
+    # Idempotent retry does not advance generation or checkpoint.
+    cp1 = review.book.checkpoint
+    review.book.hold(review.reviewer, TARGET, event)
+    assert review.book.generation == 1 and review.book.checkpoint == cp1
+
+    with closing(sqlite3.connect(review.path)) as db:
+        with db:
+            if tamper == "forge_verify":
+                db.execute(
+                    "UPDATE task_review_holds SET verified_candidate=?,verifier=?,verified_until=?",
+                    ("f" * 64, 11, 9999),
+                )
+            elif tamper == "delete_hold":
+                db.execute("DELETE FROM task_review_holds")
+            elif tamper == "reset_generation":
+                db.execute("UPDATE task_review_books SET generation=0")
+            elif tamper == "corrupt_prev":
+                db.execute("UPDATE task_review_books SET prev_checkpoint=?", ("0" * 64,))
+            elif tamper == "corrupt_last":
+                db.execute("UPDATE task_review_books SET last_checkpoint=?", ("0" * 64,))
+
+    check(review, False)
+    with pytest.raises(PermissionError):
+        review.book.hold(review.reviewer, TARGET, finding(review, "extra"))
+    review.current = authority(finding=event)
+    with pytest.raises(PermissionError):
+        review.book.verify(review.reviewer, TARGET, event)
+
+
+@pytest.mark.parametrize(
+    "mode", ["witness_callback", "authority_expected", "witness_bad_return", "witness_error"]
+)
+def test_joint_db_and_checkpoint_rollback_detected_by_independent_witness(review, mode):
+    """Rolling back BOTH DB and local checkpoint together is caught by an independent witness."""
+    # Capture a consistent pre-hold snapshot of BOTH the DB and checkpoint (generation 0).
+    cp0 = review.book.checkpoint
+    with closing(sqlite3.connect(review.path)) as db:
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    db_snapshot = review.path.read_bytes()
+
+    # Advance to generation 1 with an active unread hold and record in the external witness.
+    event = finding(review, f"rollback-{mode}")
+    review.book.hold(review.reviewer, TARGET, event)
+    cp1 = review.book.checkpoint
+    assert cp1 != cp0 and review.book.generation == 1
+    witness_state = {"checkpoint": cp1, "generation": 1}
+
+    # Jointly restore BOTH the SQLite DB file AND the old cp0 checkpoint!
+    for suffix in ("-wal", "-shm"):
+        side = review.path.with_name(review.path.name + suffix)
+        if side.exists():
+            side.unlink()
+    review.path.write_bytes(db_snapshot)
+
+    if mode == "witness_callback":
+        rolled = ReviewBook(
+            cp0,
+            review.observe,
+            verify_checkpoint=lambda cp, gen: (
+                cp == witness_state["checkpoint"] and gen >= witness_state["generation"]
+            ),
+        )
+    elif mode == "authority_expected":
+        review.current = replace(authority(), expected_checkpoint=cp1)
+        rolled = ReviewBook(cp0, review.observe)
+    elif mode == "witness_bad_return":
+        # Non-bool truthy value must be rejected.
+        rolled = ReviewBook(cp0, review.observe, verify_checkpoint=lambda _cp, _gen: 1)  # type: ignore[arg-type]
+    else:
+
+        def unavailable(_cp, _gen):
+            raise OSError("witness unreachable")
+
+        rolled = ReviewBook(cp0, review.observe, verify_checkpoint=unavailable)
+
+    # Joint rollback MUST fail closed on rehearsal, hold, and verify.
+    check(review, False, book=rolled)
+    with pytest.raises(PermissionError) as denied:
+        rolled.hold(review.reviewer, TARGET, finding(review, "after-rollback"))
+    assert denied.value.__context__ is None and denied.value.__cause__ is None
+    assert "witness unreachable" not in repr(denied.value)
+
+
+def test_duplicate_hold_publication_stability(review):
+    """Repeated concurrent/sequential duplicate holds never corrupt state or clear verification."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    event = finding(review, "dup-hold")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(review.book.hold, review.reviewer, TARGET, event) for _ in range(8)]
+        for fut in futures:
+            fut.result(timeout=10)
+    assert review.book.generation == 1
+    check(review, False)
+    review.current = authority(finding=event)
+    review.book.verify(review.reviewer, TARGET, event)
+    assert review.book.generation == 2
+    cp2 = review.book.checkpoint
+    review.current = authority()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(review.book.hold, review.reviewer, TARGET, event) for _ in range(8)]
+        for fut in futures:
+            fut.result(timeout=10)
+    assert review.book.generation == 2 and review.book.checkpoint == cp2
+    check(review, True)
+    with closing(sqlite3.connect(review.path)) as db:
+        assert db.execute("SELECT count(*) FROM task_review_holds").fetchone() == (1,)

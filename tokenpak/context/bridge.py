@@ -641,9 +641,13 @@ class HandoffMailbox:
         """
         exact_id = _safe_exact_manifest_id(manifest_id)
         fname = _manifest_filename(exact_id)
-        candidates = [self._envelope_path(exact_id)]
+        candidates: list[Path] = []
+        if os.path.lexists(self.mailbox_dir):
+            candidates.append(self._envelope_path(exact_id))
         for extra_dir in extra_pak_dirs:
             extra_path = Path(extra_dir)
+            if not os.path.lexists(extra_path):
+                continue
             if _is_link_or_junction(extra_path):
                 raise HandoffVerificationError(
                     "symlink_refused", f"Refusing symlinked pak dir: {extra_path}"
