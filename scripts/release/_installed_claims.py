@@ -128,33 +128,43 @@ def _validate_and_collect_subparsers(parser, seen=None, ancestors=None, used_des
         return None
     if any(callable(getattr(argparse.ArgumentParser, key, None)) for key in parser.__dict__):
         return None
-    if type(getattr(parser, "_defaults", None)) is not dict:
+    actions = getattr(parser, "_actions", None)
+    defaults = getattr(parser, "_defaults", None)
+    opt_actions = getattr(parser, "_option_string_actions", None)
+    if type(actions) is not list or type(defaults) is not dict or type(opt_actions) is not dict:
         return None
-    for key in parser._defaults:
+    for key in defaults:
         if isinstance(key, str):
             used_dests.add(key)
     ancestors.add(parser_id)
     subparsers = []
+    validated_action_ids = set()
     try:
-        for action in parser._actions:
+        for action in actions:
             action_type = type(action)
             if not any(action_type is cls for cls in _STDLIB_ACTIONS):
                 return None
             if any(callable(getattr(action_type, key, None)) for key in action.__dict__):
                 return None
-            if isinstance(action.dest, str):
-                used_dests.add(action.dest)
-            if action.nargs == argparse.REMAINDER and action_type is not argparse._StoreAction:
+            validated_action_ids.add(id(action))
+            dest = getattr(action, "dest", None)
+            if isinstance(dest, str):
+                used_dests.add(dest)
+            if (
+                getattr(action, "nargs", None) == argparse.REMAINDER
+                and action_type is not argparse._StoreAction
+            ):
                 return None
             if action_type is argparse._SubParsersAction:
+                choices = getattr(action, "choices", None)
                 if (
-                    type(action.choices) is not dict
-                    or action._name_parser_map is not action.choices
+                    type(choices) is not dict
+                    or getattr(action, "_name_parser_map", None) is not choices
                 ):
                     return None
                 subparsers.append(action)
                 visited_children = set()
-                for child in action.choices.values():
+                for child in choices.values():
                     child_id = id(child)
                     if child_id in ancestors:
                         return None
@@ -165,6 +175,8 @@ def _validate_and_collect_subparsers(parser, seen=None, ancestors=None, used_des
                     if result is None:
                         return None
                     subparsers.extend(result[0])
+        if any(id(action) not in validated_action_ids for action in opt_actions.values()):
+            return None
     finally:
         ancestors.discard(parser_id)
     seen.add(parser_id)

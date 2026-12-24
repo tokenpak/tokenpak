@@ -588,6 +588,24 @@ def test_accepts_closes_defaults_collision_equalmeta_method_shadow_and_cycles():
     assert worker._accepts(p_alias, ["st", "--bogus"]) is False
 
 
+def test_accepts_closes_option_string_actions_and_missing_parser_map():
+    # B3.5: rogue action injected only into _option_string_actions must fail closed
+    class RogueAction(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            pytest.fail("rogue _option_string_actions entry must fail closed before parse_args")
+
+    p_opt = argparse.ArgumentParser()
+    p_opt._option_string_actions["--rogue"] = RogueAction(["--rogue"], "rogue")
+    assert worker._accepts(p_opt, ["--rogue", "x"]) is False
+
+    # B3.6: malformed _SubParsersAction missing _name_parser_map returns False (no AttributeError)
+    p_map = argparse.ArgumentParser()
+    sp = p_map.add_subparsers()
+    sp.add_parser("ok")
+    del sp._name_parser_map
+    assert worker._accepts(p_map, ["ok"]) is False
+
+
 def test_creds_validation_has_zero_side_effects(tmp_path, monkeypatch):
     from tokenpak import _cli_core
     from tokenpak.creds import cli as creds_cli
