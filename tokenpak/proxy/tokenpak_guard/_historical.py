@@ -3,9 +3,11 @@
 
 After preview, pass only the selected ID/fingerprint pairs to dispose. Never
 open a PendingStore for this operation, since setup can migrate or expire
-unrelated rows. A successful disposal means the selected rows have committed.
-Readers can retain older snapshots and WAL frames until the last connection
-closes. No forced checkpoint, backup removal or physical erasure is implied.
+unrelated rows. A successful disposal means the selected rows have committed;
+when no reader retains an older snapshot, the WAL is truncated (and any freed
+pages are vacuumed) immediately after commit. Readers can still retain older
+snapshots until their last connection closes. Backup removal or physical media
+erasure is outside this operation.
 """
 
 from __future__ import annotations
@@ -69,6 +71,30 @@ def _identity(path: Path, *, writing: bool = False) -> _Identity:
     return str(path), info.st_dev, info.st_ino
 
 
+def _scrub_after_commit(db: sqlite3.Connection) -> None:
+    """Truncate WAL frames and vacuum freed pages when no active reader holds a snapshot.
+
+    Runs outside the disposal transaction with ``busy_timeout=0`` so an active
+    reader never blocks or turns a committed disposal into an error.
+    """
+    try:
+        timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+        try:
+            db.execute("PRAGMA busy_timeout=0")
+            row = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            busy = row[0] if row is not None else 1
+            if not busy:
+                freelist = db.execute("PRAGMA freelist_count").fetchone()[0]
+                if freelist:
+                    db.execute("VACUUM")
+                    db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        finally:
+            db.execute(f"PRAGMA busy_timeout={timeout}")
+    except sqlite3.Error:
+        # An active reader or concurrent connection can retain an older snapshot.
+        pass
+
+
 @contextmanager
 def _store(path: Path, *, write: bool) -> Iterator[tuple[sqlite3.Connection, _Identity] | None]:
     """Use a snapshot for preview and an immediate transaction for disposal."""
@@ -101,6 +127,8 @@ def _store(path: Path, *, write: bool) -> Iterator[tuple[sqlite3.Connection, _Id
                 yield db, identity
                 if _identity(path, writing=write) != identity:
                     raise OSError(_UNVERIFIABLE)
+            if write:
+                _scrub_after_commit(db)
     except (OSError, sqlite3.Error, UnicodeError):
         # SQLite errors can include names, paths or text from the database.
         raise OSError(_UNVERIFIABLE) from None

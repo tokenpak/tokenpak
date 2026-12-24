@@ -315,7 +315,10 @@ def ledger_file() -> Optional[Path]:
 
 def database_files() -> list[Path]:
     """The request ledger, the journal and the store of held requests, if they exist."""
-    guard = os.environ.get("TOKENPAK_SPEND_GUARD_AUDIT_DB", "").strip()
+    guard = (
+        os.environ.get("TOKENPAK_GUARD_AUDIT_DB", "").strip()
+        or os.environ.get("TOKENPAK_SPEND_GUARD_AUDIT_DB", "").strip()
+    )
     files = (
         ledger_file(),
         _paths.companion_write_dir() / JOURNAL,
@@ -461,6 +464,7 @@ def tidy_database(
     before, deleted, problem = _size(path), 0, ""
     checked = _check_without_a_change(path)
     with _maintenance_lock(path) as connection:
+        connection.execute("PRAGMA secure_delete=ON")
         if not checked:
             _check(connection)
         if first_day is not None:

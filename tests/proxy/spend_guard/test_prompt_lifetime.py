@@ -567,3 +567,267 @@ _historical.dispose(Path(sys.argv[1]), json.loads(sys.argv[2]), confirmed=True)
     assert _historical.preview(store.path) == plan
     assert _historical.dispose(store.path, plan, confirmed=True) == 2
     assert MARKER.encode() not in pages(store)
+
+
+def test_raw_bytes_scan_across_db_wal_shm_and_compressed_chunks_after_disposal(tmp_path):
+    """Scanning main DB, -wal, -shm, and any journal finds zero terminal prompt markers."""
+    db_path = tmp_path / "guard.db"
+    store = PendingStore(str(db_path))
+    try:
+        sentinel_a = "SENTINEL-LIVE-LIFECYCLE-ALPHA"
+        sentinel_b = "SENTINEL-HISTORICAL-BETA"
+        sentinel_c = "SENTINEL-KEEP-LIVE-GAMMA"
+
+        def big_body(tag: str) -> bytes:
+            text = " ".join(f"{tag}_{i}_{i * 7919}" for i in range(450))
+            return json.dumps(
+                {"model": MODEL, "max_tokens": 12, "messages": [{"role": "user", "content": text}]}
+            ).encode()
+
+        live_keep = store.store(
+            body=big_body(sentinel_c),
+            headers={**HEADERS, "x-keep": sentinel_c},
+            session_id="live-session",
+            target_url=f"https://example.test/{sentinel_c}",
+            provider="anthropic",
+            model=MODEL,
+            projected_tokens=100,
+            projected_cost_usd=0.1,
+            ttl_seconds=600,
+            block_response_builder=lambda _: sentinel_c.encode(),
+        )
+        # Seed an active unsettled reservation on another session to verify survival.
+        with closing(sqlite3.connect(db_path)) as db, db:
+            reservation._schema(db)
+            db.execute(
+                "INSERT INTO budget_reservations(reservation_id,session_id,created_at,expires_at,status)"
+                " VALUES ('tpr_unsettled_raw','reserved-session',1,9999999999,'active')"
+            )
+
+        # 1. Live hold disposed via discard() -> raw-byte scan across all DB + side files.
+        ephemeral = store.store(
+            body=big_body(sentinel_a),
+            headers={**HEADERS, "x-ephemeral": sentinel_a},
+            session_id="ephemeral-session",
+            target_url=f"https://example.test/{sentinel_a}",
+            provider="anthropic",
+            model=MODEL,
+            projected_tokens=100,
+            projected_cost_usd=0.1,
+            ttl_seconds=600,
+            block_response_builder=lambda _: sentinel_a.encode(),
+        )
+        with closing(sqlite3.connect(db_path)) as db:
+            (blob_a,) = db.execute(
+                "SELECT raw_request_blob FROM pending_requests WHERE pending_id=?",
+                (ephemeral.pending_id,),
+            ).fetchone()
+        assert len(blob_a) > 2048  # Spans overflow pages in SQLite.
+        assert store.discard(ephemeral.pending_id)
+
+        # 2. Historical legacy terminal row + pre-existing freelist + idle connection open.
+        hist = store.store(
+            body=big_body(sentinel_b),
+            headers={**HEADERS, "x-legacy": sentinel_b},
+            session_id="legacy-session",
+            target_url=f"https://example.test/{sentinel_b}",
+            provider="anthropic",
+            model=MODEL,
+            projected_tokens=100,
+            projected_cost_usd=0.1,
+            ttl_seconds=600,
+            block_response_builder=lambda _: sentinel_b.encode(),
+        )
+        with closing(sqlite3.connect(db_path)) as db:
+            (blob_b,) = db.execute(
+                "SELECT raw_request_blob FROM pending_requests WHERE pending_id=?",
+                (hist.pending_id,),
+            ).fetchone()
+            db.execute(
+                "UPDATE pending_requests SET status='consumed' WHERE pending_id=?",
+                (hist.pending_id,),
+            )
+            db.commit()
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        reset_schema_cache_for_testing()
+
+        # Keep an idle (non-reading) connection open while offline disposal runs.
+        with closing(sqlite3.connect(db_path)) as idle_conn:
+            idle_conn.execute("SELECT 1").fetchall()
+            plan = _historical.preview(db_path)
+            assert set(plan) == {hist.pending_id}
+            assert _historical.dispose(db_path, plan, confirmed=True) == 1
+
+            side_files = sorted(tmp_path.glob("guard.db*"))
+            assert side_files
+            for path in side_files:
+                raw = path.read_bytes()
+                assert sentinel_a.encode() not in raw, f"{sentinel_a} leaked in {path.name}"
+                assert sentinel_b.encode() not in raw, f"{sentinel_b} leaked in {path.name}"
+                assert blob_a not in raw, f"compressed blob_a leaked in {path.name}"
+                assert blob_b not in raw, f"compressed blob_b leaked in {path.name}"
+                assert blob_a[24:88] not in raw, f"blob_a chunk leaked in {path.name}"
+                assert blob_b[24:88] not in raw, f"blob_b chunk leaked in {path.name}"
+                if path.name.endswith("-wal"):
+                    assert len(raw) == 0, "WAL was not truncated after disposal"
+
+        # Live hold and unsettled reservation survived intact.
+        reopened = PendingStore(str(db_path))
+        assert reopened.get_by_session("live-session").pending_id == live_keep.pending_id
+        assert sentinel_c.encode() in reopened.get_by_id(live_keep.pending_id).raw_request_blob
+        with closing(sqlite3.connect(db_path)) as db:
+            assert db.execute(
+                "SELECT reservation_id, status FROM budget_reservations"
+            ).fetchall() == [("tpr_unsettled_raw", "active")]
+    finally:
+        reset_schema_cache_for_testing()
+
+
+def test_older_reader_cannot_revive_disposed_terminal_holds_while_live_and_reservations_survive(
+    tmp_path,
+):
+    """An older 1.37.0-era reader sees empty terminal blobs and cannot revive deleted holds."""
+    db_path = tmp_path / "guard.db"
+    store = PendingStore(str(db_path))
+    try:
+        live = hold(store, session="s-live", ttl=600)
+        consumed = hold(store, session="s-consumed", ttl=600)
+        discarded = hold(store, session="s-discarded", ttl=600)
+        expired = hold(store, session="s-expired", ttl=-1)
+        hist = legacy(store, session="s-hist", status="consumed")
+
+        assert store.consume(consumed.pending_id) is not None
+        assert store.discard(discarded.pending_id) is True
+        assert store.expire_old() == 1
+        with closing(sqlite3.connect(db_path)) as db, db:
+            reservation._schema(db)
+            db.execute(
+                "INSERT INTO budget_reservations(reservation_id,session_id,created_at,expires_at,status)"
+                " VALUES ('tpr_keep','s-reserved',1,9999999999,'active')"
+            )
+        reset_schema_cache_for_testing()
+
+        plan = _historical.preview(db_path)
+        assert set(plan) == {hist}
+        assert _historical.dispose(db_path, plan, confirmed=True) == 1
+
+        # Simulate a 1.37.0 reader querying ONLY the legacy column set and trying to revive rows.
+        legacy_cols = (
+            "pending_id, session_id, created_at, expires_at, request_hash, provider, model, "
+            "projected_tokens, projected_cost_usd, raw_request_blob, raw_request_headers, "
+            "target_url, status, projected_input_tokens, block_response"
+        )
+        with closing(sqlite3.connect(db_path)) as old_db:
+            old_db.row_factory = sqlite3.Row
+            rows = {
+                r["pending_id"]: r
+                for r in old_db.execute(f"SELECT {legacy_cols} FROM pending_requests").fetchall()
+            }
+            for pid, expected_status in (
+                (consumed.pending_id, "consumed"),
+                (discarded.pending_id, "discarded"),
+                (expired.pending_id, "expired"),
+                (hist, "consumed"),
+            ):
+                row = rows[pid]
+                assert row["status"] == expected_status
+                # 1.37.0 calls gzip.decompress on every row; empty bytes must succeed cleanly.
+                assert gzip.decompress(row["raw_request_blob"]) == b""
+                assert json.loads(row["raw_request_headers"]) == HEADERS
+                assert row["target_url"] == ""
+                assert row["block_response"] is None
+                # Older consume attempt cannot revive terminal rows.
+                cur = old_db.execute(
+                    "UPDATE pending_requests SET status='consumed' "
+                    "WHERE pending_id=? AND status='pending'",
+                    (pid,),
+                )
+                assert cur.rowcount == 0
+
+            # Live hold stays intact and readable by the older reader.
+            live_row = rows[live.pending_id]
+            assert live_row["status"] == "pending"
+            assert gzip.decompress(live_row["raw_request_blob"]) == question()
+
+            # Unsettled reservation survives intact.
+            assert [
+                tuple(row)
+                for row in old_db.execute(
+                    "SELECT reservation_id, status FROM budget_reservations"
+                ).fetchall()
+            ] == [("tpr_keep", "active")]
+    finally:
+        reset_schema_cache_for_testing()
+
+
+def test_cli_cleanup_guard_history_inventory_and_confirmed_disposal(tmp_path, monkeypatch, capsys):
+    """tokenpak cleanup inventories legacy Guard holds metadata-only and requires explicit selection."""
+    from tokenpak.cli.commands import cleanup
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    db_path = home / "spend_guard.db"
+    store = PendingStore(str(db_path))
+    try:
+        first = legacy(store, session="legacy-1", status="consumed")
+        second = legacy(store, session="legacy-2", status="discarded")
+        protected = legacy(store, session="reserved-1", status="consumed")
+        live = hold(store, session="live-1", ttl=600)
+        with closing(sqlite3.connect(db_path)) as db, db:
+            reservation._schema(db)
+            db.execute(
+                "INSERT INTO budget_reservations(reservation_id,session_id,created_at,expires_at,status)"
+                " VALUES ('tpr_active_1','reserved-1',1,9999999999,'active')"
+            )
+    finally:
+        reset_schema_cache_for_testing()
+
+    # Plain dry-run and plain --apply --yes list metadata/IDs only, never prompt content, and retain all.
+    for apply in (False, True):
+        rc = cleanup.run_cleanup(apply=apply, yes=True, older_than=None, output_json=True)
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert MARKER not in out
+        guard_items = [t for t in json.loads(out)["targets"] if t["kind"] == "guard_history"]
+        assert {item["record_id"] for item in guard_items} == {first, second}
+        assert all(item["state"] == "retained" for item in guard_items)
+        assert protected not in {item["record_id"] for item in guard_items}
+
+    # Explicit selection without --yes in non-interactive mode is refused.
+    rc = cleanup.run_cleanup(
+        apply=True, yes=False, older_than=None, output_json=True, guard_records=[first]
+    )
+    assert rc == 2
+    assert MARKER not in capsys.readouterr().err
+
+    # Selecting a protected or unknown ID is refused without changing anything.
+    rc = cleanup.run_cleanup(
+        apply=True, yes=True, older_than=None, output_json=True, guard_records=[protected]
+    )
+    assert rc == 2
+    capsys.readouterr()
+
+    # Confirmed explicit selection disposes ONLY the chosen legacy record.
+    rc = cleanup.run_cleanup(
+        apply=True, yes=True, older_than=None, output_json=True, guard_records=[first]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert MARKER not in out
+    disposed = [t for t in json.loads(out)["targets"] if t["kind"] == "guard_history"]
+    assert len(disposed) == 1 and disposed[0]["record_id"] == first
+    assert disposed[0]["outcome"] == "done"
+
+    check_store = PendingStore(str(db_path))
+    try:
+        check_removed(check_store, first)
+        assert check_store.get_by_id(second).raw_request_blob == question()
+        assert check_store.get_by_id(protected).raw_request_blob == question()
+        assert check_store.get_by_id(live.pending_id).raw_request_blob == question()
+    finally:
+        reset_schema_cache_for_testing()

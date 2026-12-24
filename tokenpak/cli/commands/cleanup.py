@@ -30,10 +30,12 @@ __all__: list[str] = []
 
 _HANDOFFS = "handoffs"
 _PREVIEW = "upstream_preview"
+_GUARD_HISTORY = "guard_history"
 _TITLES = {
     _plan.FOLDER: "Launch folders",
     _HANDOFFS: "Handoffs",
     _PREVIEW: "Earlier failed request recordings",
+    _GUARD_HISTORY: "Earlier TokenPakGuard held requests",
     _plan.ROWS: "Old requests",
     _plan.DATABASE: "Databases",
 }
@@ -46,12 +48,37 @@ def run_cleanup(
     older_than: Optional[str],
     output_json: bool,
     recovery_records: Optional[list[str]] = None,
+    guard_records: Optional[list[str]] = None,
+    show_policy: bool = False,
 ) -> int:
     """Show or do the cleanup. Return the exit code."""
+    if show_policy:
+        if apply or older_than or recovery_records or guard_records:
+            return _refuse(
+                "Use --policy on its own (optionally with --json). Nothing was changed.",
+                output_json,
+            )
+        from tokenpak.security.dlp import InvalidDLPModeError
+        from tokenpak.security.retention_policy import (
+            build_retention_redaction_policy,
+            format_retention_redaction_policy,
+        )
+
+        try:
+            policy = build_retention_redaction_policy()
+        except InvalidDLPModeError as exc:
+            return _refuse(str(exc), output_json)
+        if output_json:
+            print(json.dumps(policy, indent=2))
+        else:
+            print(format_retention_redaction_policy(policy))
+        return 0
     try:
         first_day = _first_day(older_than)
     except (ValueError, OverflowError) as exc:
         return _refuse(str(exc), output_json)
+    if recovery_records and guard_records:
+        return _refuse("Choose either --recovery-record or --guard-record.", output_json)
     if recovery_records:
         if older_than:
             return _refuse("Choose either --recovery-record or --older-than.", output_json)
@@ -66,12 +93,29 @@ def run_cleanup(
                 "A selected recovery record could not be verified. Nothing was changed.",
                 output_json,
             )
+    elif guard_records:
+        if older_than:
+            return _refuse("Choose either --guard-record or --older-than.", output_json)
+        ids = set(guard_records)
+        targets = [
+            item
+            for item in _look_at_guard_history(_busy_proxy())
+            if isinstance(item, _GuardRecord) and item.pending_id in ids
+        ]
+        if len(targets) != len(ids):
+            return _refuse(
+                "A selected Guard record could not be verified. Nothing was changed.",
+                output_json,
+            )
     else:
         targets = _look(first_day)
         for item in targets:
             if isinstance(item, _Preview) and item.state == RECLAIMABLE:
                 item.state = RETAINED
                 item.reason = f"select with --recovery-record={item.path.name}"
+            elif isinstance(item, _GuardRecord) and item.state == RECLAIMABLE:
+                item.state = RETAINED
+                item.reason = f"select with --guard-record={item.pending_id}"
     ready = [target for target in targets if target.state == RECLAIMABLE]
     stopped = False
     if apply and ready:
@@ -129,7 +173,9 @@ def _first_day(older_than: Optional[str]) -> Optional[str]:
 def _look(first_day: Optional[str]) -> list[Target]:
     folders = _plan.launch_folders()
     proxy = _busy_proxy()
-    targets = folders + _look_at_handoffs() + _look_at_previews(proxy)
+    targets = (
+        folders + _look_at_handoffs() + _look_at_previews(proxy) + _look_at_guard_history(proxy)
+    )
     ledger = _plan.ledger_file()
     if ledger and first_day:
         targets.append(_plan.look_at_old_rows(ledger, first_day, proxy))
@@ -175,6 +221,71 @@ def _look_at_previews(proxy: Optional[str]) -> list[Target]:
             Target(_PREVIEW, Path("recovery"), UNVERIFIABLE, "cannot verify the recovery directory")
         ]
     return [_Preview(path, identity, proxy) for path, identity in paths.items()]
+
+
+class _GuardRecord(Target):
+    # Keep opaque verification fingerprint out of the public receipt dataclass fields.
+    def __init__(self, path: Path, pending_id: str, fingerprint: str, proxy: Optional[str]):
+        super().__init__(_GUARD_HISTORY, path, BUSY if proxy else RECLAIMABLE, proxy or "")
+        self.pending_id = pending_id
+        self.fingerprint = fingerprint
+
+
+def _guard_history_db_paths() -> list[Path]:
+    """Locate configured (and distinct legacy) spend_guard.db stores read-only."""
+    guard_env = (
+        os.environ.get("TOKENPAK_GUARD_AUDIT_DB", "").strip()
+        or os.environ.get("TOKENPAK_SPEND_GUARD_AUDIT_DB", "").strip()
+    )
+    candidates: list[Path] = []
+    if guard_env:
+        candidates.append(Path(guard_env).expanduser())
+    else:
+        candidates.append(_paths.write_home() / "spend_guard.db")
+        if not os.environ.get(_paths.ENV_VAR, "").strip():
+            legacy = _paths.legacy_home() / "spend_guard.db"
+            if legacy not in candidates:
+                candidates.append(legacy)
+    found: list[Path] = []
+    for path in candidates:
+        if path.exists() and not is_link(path) and path not in found:
+            found.append(path)
+    return found
+
+
+def _has_pending_requests_table(db_path: Path) -> bool:
+    """Check via immutable read whether *db_path* has a ``pending_requests`` table.
+
+    Avoids mapping ``-shm`` during dry-run cleanup when a database (for example
+    a test fixture or non-guard SQLite file with an uncheckpointed WAL) does
+    not contain a ``pending_requests`` table.
+    """
+    try:
+        uri = f"{db_path.absolute().as_uri()}?mode=ro&immutable=1"
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_requests'"
+            ).fetchone()
+            return row is not None
+    except (OSError, sqlite3.Error):
+        return False
+
+
+def _look_at_guard_history(proxy: Optional[str]) -> list[Target]:
+    """Legacy TokenPakGuard terminal replay records eligible for confirmed disposal."""
+    from tokenpak.proxy.tokenpak_guard import _historical
+
+    found: list[Target] = []
+    for db_path in _guard_history_db_paths():
+        if not _has_pending_requests_table(db_path):
+            continue
+        try:
+            eligible = _historical.preview(db_path.resolve())
+        except OSError:
+            continue
+        for pending_id in sorted(eligible):
+            found.append(_GuardRecord(db_path, pending_id, eligible[pending_id], proxy))
+    return found
 
 
 def _look_at_handoffs() -> list[Target]:
@@ -230,6 +341,7 @@ def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) 
     """Change each target that is still free, and note the result in it."""
     programs = functools.lru_cache(maxsize=1)(_plan.running_programs)
     databases: dict[Path, None] = {}
+    guard_batches: dict[Path, list[_GuardRecord]] = {}
     for target in targets:
         if stop.is_set():
             return
@@ -249,6 +361,8 @@ def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) 
                 target.outcome = _plan.DONE
             except OSError:
                 target.outcome, target.reason = _plan.FAILED, "could not remove the preview safely"
+        elif isinstance(target, _GuardRecord):
+            guard_batches.setdefault(target.path, []).append(target)
         elif target.kind == _HANDOFFS:
             from tokenpak.orchestration.handoff import HandoffManager
 
@@ -260,6 +374,27 @@ def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) 
                 target.reason = f"{_count(len(failed), 'handoff')} could not be changed"
         else:
             databases[target.path] = None
+    for db_path, records in guard_batches.items():
+        if stop.is_set():
+            return
+        busy = _busy_proxy()
+        if busy:
+            for item in records:
+                item.state, item.outcome, item.reason = BUSY, _plan.SKIPPED, busy
+            continue
+        from tokenpak.proxy.tokenpak_guard import _historical
+
+        selected = {item.pending_id: item.fingerprint for item in records}
+        try:
+            _historical.dispose(db_path.resolve(), selected, confirmed=True)
+            for item in records:
+                item.outcome = _plan.DONE
+        except (OSError, ValueError):
+            for item in records:
+                item.outcome, item.reason = (
+                    _plan.FAILED,
+                    "could not dispose the historical Guard record safely",
+                )
     if databases:
         print(
             "Working on the databases. Start TokenPak and its clients when this has ended.",
@@ -317,6 +452,10 @@ def _ask(ready: list[Target], first_day: Optional[str]) -> bool:
         steps.append(
             f"remove recorded bodies, previews and transport details from {_count(kinds[_PREVIEW], 'failed request record')}"
         )
+    if kinds[_GUARD_HISTORY]:
+        steps.append(
+            f"dispose stored replay content from {_count(kinds[_GUARD_HISTORY], 'historical Guard record')}"
+        )
     if kinds[_plan.FOLDER]:
         steps.append(f"delete {_count(kinds[_plan.FOLDER], 'launch folder')}")
     for target in ready:
@@ -348,6 +487,12 @@ def _refuse(message: str, output_json: bool) -> int:
 
 
 def _receipt(targets: list[Target], applied: bool, first_day: Optional[str]) -> dict[str, object]:
+    entries = []
+    for target in targets:
+        entry: dict[str, object] = {**asdict(target), "path": str(target.path)}
+        if isinstance(target, _GuardRecord):
+            entry["record_id"] = target.pending_id
+        entries.append(entry)
     return {
         "applied": applied,
         "requests_kept_from": first_day,
@@ -355,7 +500,7 @@ def _receipt(targets: list[Target], applied: bool, first_day: Optional[str]) -> 
             target.bytes for target in targets if target.state == RECLAIMABLE and not applied
         ),
         "freed_bytes": sum(target.bytes for target in targets if target.outcome == _plan.DONE),
-        "targets": [{**asdict(target), "path": str(target.path)} for target in targets],
+        "targets": entries,
     }
 
 
@@ -391,6 +536,11 @@ def _show(
             for target in targets
             if isinstance(target, _Preview) and target.state == RECLAIMABLE
         )
+        selected += "".join(
+            f" --guard-record={target.pending_id}"
+            for target in targets
+            if isinstance(target, _GuardRecord) and target.state == RECLAIMABLE
+        )
         print("\nTo do this: tokenpak cleanup --apply" + _older(older_than) + selected)
     elif targets:
         print("\nThere is nothing to do now.")
@@ -419,20 +569,27 @@ def _folder_lines(group: list[Target]) -> list[str]:
 
 
 def _line(target: Target, first_day: Optional[str]) -> str:
+    label = (
+        f"{target.pending_id} ({target.path.name})"
+        if isinstance(target, _GuardRecord)
+        else target.path.name
+    )
     if target.outcome == _plan.FAILED:
-        return f"{target.path.name}: failed: {target.reason}"
+        return f"{label}: failed: {target.reason}"
     if target.reason:
         more = f" (about {_size(target.bytes)} can be freed later)" if target.bytes else ""
-        return f"{target.path.name}: no change: {target.reason}{more}"
+        return f"{label}: no change: {target.reason}{more}"
     done = target.outcome == _plan.DONE
     if target.kind == _PREVIEW:
-        return f"{target.path.name}: {'removed' if done else 'remove'} recorded text and transport details"
+        return f"{label}: {'removed' if done else 'remove'} recorded text and transport details"
+    if target.kind == _GUARD_HISTORY:
+        return f"{label}: {'disposed' if done else 'dispose'} historical replay content"
     if target.kind == _HANDOFFS:
         return f"{_count(target.count, 'handoff')} {'marked' if done else 'to mark'} as expired"
     if target.kind == _plan.ROWS:
         which = f"{_count(target.count, 'request')} from before {first_day}"
-        return f"{target.path.name}: {which} {'deleted' if done else 'can be deleted'}"
-    return f"{target.path.name}: " + (
+        return f"{label}: {which} {'deleted' if done else 'can be deleted'}"
+    return f"{label}: " + (
         f"{_size(target.bytes)} freed" if done else f"about {_size(target.bytes)} can be freed"
     )
 

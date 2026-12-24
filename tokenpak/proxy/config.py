@@ -1228,6 +1228,13 @@ PROVIDER_DISPLAY = get_provider_display_list(ADAPTER_REGISTRY, REGISTERED_CUSTOM
 # ---------------------------------------------------------------------------
 
 
+def get_dlp_mode() -> str:
+    """Return the validated DLP scanner mode (fail-closed on unknown values)."""
+    from tokenpak.security.dlp import resolve_dlp_mode
+
+    return resolve_dlp_mode(read_config_file=True)
+
+
 class ProxyConfig:
     """
     Read-only configuration object for the TokenPak proxy.
