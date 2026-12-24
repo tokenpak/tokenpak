@@ -87,6 +87,16 @@ class _ParsedValid(Exception):
 
 
 _MISSING = object()
+_ACTION_ATTRS = (
+    "dest",
+    "nargs",
+    "option_strings",
+    "default",
+    "required",
+    "const",
+    "type",
+    "choices",
+)
 
 
 _STDLIB_ACTIONS = tuple(
@@ -150,25 +160,18 @@ def _validate_and_collect_subparsers(parser, seen=None, ancestors=None, used_des
             if any(callable(getattr(action_type, key, None)) for key in action.__dict__):
                 return None
             validated_action_ids.add(id(action))
-            dest = getattr(action, "dest", _MISSING)
-            nargs = getattr(action, "nargs", _MISSING)
-            option_strings = getattr(action, "option_strings", _MISSING)
-            if (
-                dest is _MISSING
-                or nargs is _MISSING
-                or not isinstance(option_strings, (list, tuple))
-            ):
+            if any(getattr(action, attr, _MISSING) is _MISSING for attr in _ACTION_ATTRS):
                 return None
-            if isinstance(dest, str):
-                used_dests.add(dest)
-            if nargs == argparse.REMAINDER and action_type is not argparse._StoreAction:
+            if not isinstance(action.option_strings, (list, tuple)):
+                return None
+            if isinstance(action.dest, str):
+                used_dests.add(action.dest)
+            if action.nargs == argparse.REMAINDER and action_type is not argparse._StoreAction:
                 return None
             if action_type is argparse._SubParsersAction:
-                choices = getattr(action, "choices", None)
+                choices = action.choices
                 if (
-                    getattr(action, "default", _MISSING) is _MISSING
-                    or getattr(action, "required", _MISSING) is _MISSING
-                    or type(choices) is not dict
+                    type(choices) is not dict
                     or getattr(action, "_name_parser_map", _MISSING) is not choices
                 ):
                     return None
@@ -426,7 +429,7 @@ def _accepts(parser, args, *, verified_top_flags=frozenset(), allow_empty=False)
                     for action in parser._actions
                 )
             )
-        except argparse.ArgumentError:
+        except (argparse.ArgumentError, AttributeError):
             return False
     if parsed is None:
         return False
