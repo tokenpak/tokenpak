@@ -1,0 +1,520 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Allowlisted short provider resource paths, token-count mode resolution,
+and actionable local refusal payloads (TRU-05).
+
+Short-path non-POST requests (and resource-specific subpaths) are admitted only
+through explicit, method-scoped rules so TokenPak never forwards arbitrary
+paths or unsupported HTTP methods around policy.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from typing import Mapping
+from urllib.parse import parse_qsl, unquote, urlsplit
+
+from tokenpak.proxy.proxy_auth import _is_proxy_credential
+from tokenpak.proxy.url_credentials import has_google_key
+
+COUNT_MODE_ENV = "TOKENPAK_NATIVE_COUNT_TOKENS"
+COUNT_MODE_HEADER = "X-TokenPak-Count-Mode"
+TOKEN_COUNT_SOURCE_HEADER = "X-TokenPak-Token-Count-Source"
+TOKEN_COUNTER_HEADER = "X-TokenPak-Token-Counter"
+
+_LOCAL_MODES = frozenset({"", "local", "0", "false", "off"})
+_NATIVE_MODES = frozenset({"native", "1", "true", "on"})
+_AUTO_MODES = frozenset({"auto"})
+_STREAM_TRUTHY = frozenset({"1", "true"})
+
+
+@dataclass(frozen=True)
+class ResourcePathSpec:
+    """Policy rule for one allowlisted short provider path shape."""
+
+    template: str
+    allowed_methods: frozenset[str]
+    providers: frozenset[str] | None = None
+    shared_provider: bool = False
+    reject_codex_oauth: bool = False
+    raw_stream_on_get: bool = False
+    sse_query_stream_on_get: bool = False
+
+
+_FILES_LIST_SPEC = ResourcePathSpec(
+    template="/v1/files",
+    allowed_methods=frozenset({"GET", "POST"}),
+    providers=None,
+    shared_provider=True,
+)
+_FILES_ITEM_SPEC = ResourcePathSpec(
+    template="/v1/files/{id}",
+    allowed_methods=frozenset({"GET", "DELETE"}),
+    providers=None,
+    shared_provider=True,
+)
+_FILES_CONTENT_SPEC = ResourcePathSpec(
+    template="/v1/files/{id}/content",
+    allowed_methods=frozenset({"GET"}),
+    providers=None,
+    shared_provider=True,
+    raw_stream_on_get=True,
+)
+_OPENAI_BATCHES_LIST_SPEC = ResourcePathSpec(
+    template="/v1/batches",
+    allowed_methods=frozenset({"GET", "POST"}),
+    providers=frozenset({"openai"}),
+)
+_OPENAI_BATCHES_ITEM_SPEC = ResourcePathSpec(
+    template="/v1/batches/{id}",
+    allowed_methods=frozenset({"GET"}),
+    providers=frozenset({"openai"}),
+)
+_OPENAI_BATCHES_CANCEL_SPEC = ResourcePathSpec(
+    template="/v1/batches/{id}/cancel",
+    allowed_methods=frozenset({"POST"}),
+    providers=frozenset({"openai"}),
+)
+_ANTHROPIC_BATCHES_LIST_SPEC = ResourcePathSpec(
+    template="/v1/messages/batches",
+    allowed_methods=frozenset({"GET", "POST"}),
+    providers=frozenset({"anthropic"}),
+)
+_ANTHROPIC_BATCHES_ITEM_SPEC = ResourcePathSpec(
+    template="/v1/messages/batches/{id}",
+    allowed_methods=frozenset({"GET", "DELETE"}),
+    providers=frozenset({"anthropic"}),
+)
+_ANTHROPIC_BATCHES_RESULTS_SPEC = ResourcePathSpec(
+    template="/v1/messages/batches/{id}/results",
+    allowed_methods=frozenset({"GET"}),
+    providers=frozenset({"anthropic"}),
+    raw_stream_on_get=True,
+)
+_ANTHROPIC_BATCHES_CANCEL_SPEC = ResourcePathSpec(
+    template="/v1/messages/batches/{id}/cancel",
+    allowed_methods=frozenset({"POST"}),
+    providers=frozenset({"anthropic"}),
+)
+_OPENAI_RESPONSES_INPUT_TOKENS_SPEC = ResourcePathSpec(
+    template="/v1/responses/input_tokens",
+    allowed_methods=frozenset({"POST"}),
+    providers=frozenset({"openai"}),
+    reject_codex_oauth=True,
+)
+_OPENAI_RESPONSES_ITEM_SPEC = ResourcePathSpec(
+    template="/v1/responses/{id}",
+    allowed_methods=frozenset({"GET", "DELETE"}),
+    providers=frozenset({"openai"}),
+    reject_codex_oauth=True,
+    sse_query_stream_on_get=True,
+)
+_OPENAI_RESPONSES_INPUT_ITEMS_SPEC = ResourcePathSpec(
+    template="/v1/responses/{id}/input_items",
+    allowed_methods=frozenset({"GET"}),
+    providers=frozenset({"openai"}),
+    reject_codex_oauth=True,
+)
+_OPENAI_RESPONSES_CANCEL_SPEC = ResourcePathSpec(
+    template="/v1/responses/{id}/cancel",
+    allowed_methods=frozenset({"POST"}),
+    providers=frozenset({"openai"}),
+    reject_codex_oauth=True,
+)
+
+# Known model / utility short paths so wrong HTTP verbs produce actionable 405s.
+_EXACT_SHORT_SPECS: dict[tuple[str, ...], ResourcePathSpec] = {
+    ("v1", "files"): _FILES_LIST_SPEC,
+    ("v1", "batches"): _OPENAI_BATCHES_LIST_SPEC,
+    ("v1", "messages", "batches"): _ANTHROPIC_BATCHES_LIST_SPEC,
+    ("v1", "responses", "input_tokens"): _OPENAI_RESPONSES_INPUT_TOKENS_SPEC,
+    ("v1", "messages"): ResourcePathSpec(
+        template="/v1/messages",
+        allowed_methods=frozenset({"POST"}),
+        providers=frozenset({"anthropic"}),
+    ),
+    ("v1", "messages", "count_tokens"): ResourcePathSpec(
+        template="/v1/messages/count_tokens",
+        allowed_methods=frozenset({"POST"}),
+        providers=frozenset({"anthropic"}),
+    ),
+    ("v1", "chat", "completions"): ResourcePathSpec(
+        template="/v1/chat/completions",
+        allowed_methods=frozenset({"POST"}),
+        providers=frozenset({"openai"}),
+    ),
+    ("v1", "completions"): ResourcePathSpec(
+        template="/v1/completions",
+        allowed_methods=frozenset({"POST"}),
+        providers=frozenset({"openai"}),
+    ),
+    ("v1", "responses"): ResourcePathSpec(
+        template="/v1/responses",
+        allowed_methods=frozenset({"POST"}),
+        providers=frozenset({"openai", "openai-codex"}),
+    ),
+    ("v1", "embeddings"): ResourcePathSpec(
+        template="/v1/embeddings",
+        allowed_methods=frozenset({"POST"}),
+        providers=None,
+    ),
+    ("v1", "moderations"): ResourcePathSpec(
+        template="/v1/moderations",
+        allowed_methods=frozenset({"POST"}),
+        providers=frozenset({"openai"}),
+    ),
+    ("v1", "models"): ResourcePathSpec(
+        template="/v1/models",
+        allowed_methods=frozenset({"GET"}),
+        providers=None,
+    ),
+}
+
+
+def _has_control_or_sep(text: str) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or ch in ("/", "\\", "#"):
+            return True
+    return False
+
+
+def _is_safe_id_segment(segment: str) -> bool:
+    """Return True when *segment* is a single safe provider resource ID."""
+    if not segment or len(segment) > 256:
+        return False
+    if any(ch.isspace() for ch in segment):
+        return False
+    once = unquote(segment)
+    twice = unquote(once)
+    for variant in (segment, once, twice):
+        if not variant or variant in (".", ".."):
+            return False
+        if _has_control_or_sep(variant) or "?" in variant:
+            return False
+    return True
+
+
+def has_unsafe_short_path(target: str) -> bool:
+    """Return True if a short request-target carries traversal, fragments, or control bytes."""
+    if not isinstance(target, str) or not target.startswith("/"):
+        return True
+    if "#" in target:
+        return True
+    raw_path = target.partition("?")[0]
+    if "//" in raw_path or "\\" in raw_path or "\x00" in raw_path:
+        return True
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_path):
+        return True
+    segments = [seg for seg in raw_path.split("/") if seg]
+    for seg in segments:
+        once = unquote(seg)
+        twice = unquote(once)
+        for variant in (seg, once, twice):
+            if variant in (".", "..") or _has_control_or_sep(variant):
+                return True
+    return False
+
+
+def match_short_resource_path(target: str) -> ResourcePathSpec | None:
+    """Match an allowlisted short provider path (ignoring query string).
+
+    Returns ``None`` for unknown, unallowlisted, or unsafe paths.
+    """
+    if has_unsafe_short_path(target):
+        return None
+    raw_path = target.partition("?")[0]
+    parts = raw_path[1:].split("/")
+    if not parts or any(not p for p in parts):
+        return None
+
+    key = tuple(parts)
+    exact = _EXACT_SHORT_SPECS.get(key)
+    if exact is not None:
+        return exact
+
+    if len(parts) == 3 and parts[0] == "v1" and parts[1] == "files":
+        return _FILES_ITEM_SPEC if _is_safe_id_segment(parts[2]) else None
+    if len(parts) == 4 and parts[0] == "v1" and parts[1] == "files" and parts[3] == "content":
+        return _FILES_CONTENT_SPEC if _is_safe_id_segment(parts[2]) else None
+
+    if len(parts) == 3 and parts[0] == "v1" and parts[1] == "batches":
+        return _OPENAI_BATCHES_ITEM_SPEC if _is_safe_id_segment(parts[2]) else None
+    if len(parts) == 4 and parts[0] == "v1" and parts[1] == "batches" and parts[3] == "cancel":
+        return _OPENAI_BATCHES_CANCEL_SPEC if _is_safe_id_segment(parts[2]) else None
+
+    if len(parts) == 4 and parts[0] == "v1" and parts[1] == "messages" and parts[2] == "batches":
+        return _ANTHROPIC_BATCHES_ITEM_SPEC if _is_safe_id_segment(parts[3]) else None
+    if len(parts) == 5 and parts[0] == "v1" and parts[1] == "messages" and parts[2] == "batches":
+        if not _is_safe_id_segment(parts[3]):
+            return None
+        if parts[4] == "results":
+            return _ANTHROPIC_BATCHES_RESULTS_SPEC
+        if parts[4] == "cancel":
+            return _ANTHROPIC_BATCHES_CANCEL_SPEC
+        return None
+
+    if len(parts) == 3 and parts[0] == "v1" and parts[1] == "responses":
+        if parts[2] != "input_tokens" and _is_safe_id_segment(parts[2]):
+            return _OPENAI_RESPONSES_ITEM_SPEC
+        return None
+    if len(parts) == 4 and parts[0] == "v1" and parts[1] == "responses":
+        if parts[2] == "input_tokens" or not _is_safe_id_segment(parts[2]):
+            return None
+        if parts[3] == "input_items":
+            return _OPENAI_RESPONSES_INPUT_ITEMS_SPEC
+        if parts[3] == "cancel":
+            return _OPENAI_RESPONSES_CANCEL_SPEC
+        return None
+
+    return None
+
+
+def _gemini_operation_name(path: str) -> str:
+    segment = path.rsplit("/", 1)[-1]
+    return segment.rsplit(":", 1)[1] if ":" in segment else ""
+
+
+def is_models_catalog_path(target: str) -> bool:
+    """Return True for safe ``/v1/models`` and ``/v1/models/<id>`` short paths."""
+    if has_unsafe_short_path(target):
+        return False
+    clean = target.partition("?")[0]
+    return clean == "/v1/models" or clean.startswith("/v1/models/")
+
+
+def is_token_count_target(target_url: str) -> bool:
+    """Return True if *target_url* targets a native provider token-count endpoint."""
+    raw_path = urlsplit(target_url).path if "://" in target_url else target_url.partition("?")[0]
+    decoded = unquote(raw_path).rstrip("/")
+    if decoded.endswith("/messages/count_tokens") or decoded.endswith("/responses/input_tokens"):
+        return True
+    return "/models/" in decoded and _gemini_operation_name(decoded) == "countTokens"
+
+
+def resource_stream_mode(method: str, target_url: str) -> tuple[bool, bool]:
+    """Return ``(should_stream, is_sse)`` for resource-path GET requests.
+
+    Works for both short paths and absolute provider URLs:
+    - ``GET .../v1/files/{id}/content`` and ``GET .../v1/messages/batches/{id}/results``
+      stream raw bytes (``(True, False)``) without fabricating SSE headers/error frames.
+    - ``GET .../v1/responses/{id}?stream=true`` streams SSE (``(True, True)``).
+    """
+    if method != "GET":
+        return False, False
+    parsed = urlsplit(target_url)
+    parts = [p for p in parsed.path.split("/") if p]
+    # Locate the last "v1" segment so both built-in and prefixed custom endpoints match.
+    v1_idx = -1
+    for idx, part in enumerate(parts):
+        if part == "v1":
+            v1_idx = idx
+    if v1_idx < 0:
+        return False, False
+    tail = parts[v1_idx:]
+    if len(tail) == 4 and tail[1] == "files" and tail[3] == "content":
+        if _is_safe_id_segment(tail[2]):
+            return True, False
+    if len(tail) == 5 and tail[1] == "messages" and tail[2] == "batches" and tail[4] == "results":
+        if _is_safe_id_segment(tail[3]):
+            return True, False
+    if len(tail) == 3 and tail[1] == "responses" and tail[2] != "input_tokens":
+        if _is_safe_id_segment(tail[2]):
+            for key, val in parse_qsl(parsed.query, keep_blank_values=True):
+                if key.lower() == "stream" and val.strip().lower() in _STREAM_TRUTHY:
+                    return True, True
+    return False, False
+
+
+def has_explicit_vendor_signal(
+    path: str,
+    headers: Mapping[str, str],
+    provider: str,
+) -> bool:
+    """Return True when a shared-path request identifies its target vendor."""
+    if provider.startswith("custom-"):
+        return True
+    if has_google_key(path):
+        return True
+    for raw_key, raw_val in headers.items():
+        name = str(raw_key).lower()
+        val = str(raw_val or "").strip()
+        if not val:
+            continue
+        if name in ("x-api-key", "anthropic-version", "anthropic-beta", "x-goog-api-key"):
+            return True
+        if name == "authorization" and not _is_proxy_credential(val):
+            return True
+    return False
+
+
+def resolve_count_tokens_mode(headers: Mapping[str, str] | None) -> str:
+    """Resolve the active ``POST /v1/messages/count_tokens`` mode.
+
+    Precedence: per-request ``X-TokenPak-Count-Mode`` header over
+    ``TOKENPAK_NATIVE_COUNT_TOKENS`` env var, defaulting to ``"local"``.
+
+    Returns one of ``"local"``, ``"native"``, ``"auto"``.
+    Raises ``ValueError`` on unrecognized mode values (fail closed).
+    """
+    raw = ""
+    if headers is not None:
+        for key, value in headers.items():
+            if str(key).lower() == COUNT_MODE_HEADER.lower():
+                candidate = str(value or "").strip()
+                if candidate:
+                    raw = candidate
+                    break
+    if not raw:
+        raw = os.environ.get(COUNT_MODE_ENV, "").strip()
+    lowered = raw.lower()
+    if lowered in _LOCAL_MODES:
+        return "local"
+    if lowered in _NATIVE_MODES:
+        return "native"
+    if lowered in _AUTO_MODES:
+        return "auto"
+    raise ValueError(
+        f"Unsupported count_tokens mode {raw!r}. "
+        "Set TOKENPAK_NATIVE_COUNT_TOKENS or X-TokenPak-Count-Mode to "
+        "'local', 'native', or 'auto'."
+    )
+
+
+def _clean_path(raw_target: str) -> str:
+    """Return the path portion only (never echoing query parameters or credentials)."""
+    if "://" in raw_target:
+        return urlsplit(raw_target).path or "/"
+    return raw_target.partition("?")[0] or "/"
+
+
+def unsupported_path_error(method: str, raw_target: str) -> bytes:
+    """Build an actionable 404 JSON error for an unallowlisted short path."""
+    clean = _clean_path(raw_target)
+    payload = {
+        "error": {
+            "type": "unsupported_path",
+            "code": 404,
+            "message": (
+                f"Path '{clean}' is not a supported TokenPak short resource path for HTTP {method}."
+            ),
+            "path": clean,
+            "method": method,
+            "hint": (
+                "Supported short provider resource paths: /v1/files, /v1/files/{id}, "
+                "/v1/files/{id}/content, /v1/batches, /v1/batches/{id}, "
+                "/v1/messages/batches, /v1/messages/batches/{id}, "
+                "/v1/messages/batches/{id}/results, /v1/responses/{id}, "
+                "/v1/responses/{id}/input_items, /v1/models, and Google /v1beta/* paths. "
+                "For other provider endpoints, send an absolute provider URL to an allowed host."
+            ),
+        }
+    }
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def method_not_allowed_error(
+    method: str,
+    raw_target: str,
+    spec: ResourcePathSpec | None,
+) -> tuple[bytes, str]:
+    """Build an actionable 405 JSON error and ``Allow`` header value."""
+    clean = _clean_path(raw_target)
+    allowed = sorted(spec.allowed_methods) if spec is not None else []
+    allow_header = ", ".join(allowed)
+    if spec is not None:
+        message = (
+            f"HTTP {method} is not allowed on '{spec.template}'. Allowed method(s): {allow_header}."
+        )
+    else:
+        message = (
+            f"HTTP {method} is not supported on '{clean}'. "
+            "TokenPak does not forward arbitrary or unsupported HTTP methods around policy."
+        )
+    payload = {
+        "error": {
+            "type": "method_not_allowed",
+            "code": 405,
+            "message": message,
+            "path": clean,
+            "method": method,
+            "allowed_methods": allowed,
+            "hint": (
+                "Use one of the allowed HTTP methods for this provider resource path. "
+                "TokenPak does not route unsupported methods around policy."
+            ),
+        }
+    }
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8"), allow_header
+
+
+def unsupported_codex_path_error(method: str, raw_target: str, spec: ResourcePathSpec) -> bytes:
+    """Build an actionable 404 JSON error for OpenAI Platform subpaths called with Codex OAuth."""
+    clean = _clean_path(raw_target)
+    payload = {
+        "error": {
+            "type": "unsupported_provider_path",
+            "code": 404,
+            "message": (
+                "The ChatGPT Codex OAuth backend only supports POST /v1/responses and "
+                f"GET /v1/models; '{spec.template}' is an OpenAI Platform API endpoint "
+                "and is not supported with a Codex OAuth bearer token."
+            ),
+            "path": clean,
+            "method": method,
+            "hint": (
+                "Send an OpenAI Platform API key (Authorization: Bearer sk-...) "
+                "to call this endpoint on api.openai.com."
+            ),
+        }
+    }
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def ambiguous_provider_path_error(method: str, raw_target: str, spec: ResourcePathSpec) -> bytes:
+    """Build an actionable 400 JSON error for shared /v1/files* requests with no vendor header."""
+    clean = _clean_path(raw_target)
+    payload = {
+        "error": {
+            "type": "ambiguous_provider_path",
+            "code": 400,
+            "message": (
+                f"'{spec.template}' is shared across OpenAI, Anthropic, and Google, "
+                "and no provider-identifying header was supplied."
+            ),
+            "path": clean,
+            "method": method,
+            "hint": (
+                "Supply x-api-key or anthropic-version for Anthropic, "
+                "Authorization: Bearer for OpenAI, x-goog-api-key (or ?key=) for Google, "
+                "or send an absolute provider URL."
+            ),
+        }
+    }
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def provider_path_mismatch_error(
+    method: str,
+    raw_target: str,
+    spec: ResourcePathSpec,
+    provider: str,
+) -> bytes:
+    """Build an actionable 400 JSON error when a short path belongs to another provider."""
+    clean = _clean_path(raw_target)
+    expected = ", ".join(sorted(spec.providers or ()))
+    payload = {
+        "error": {
+            "type": "provider_path_mismatch",
+            "code": 400,
+            "message": (
+                f"Path '{spec.template}' is only supported for provider(s) [{expected}], "
+                f"not '{provider}'."
+            ),
+            "path": clean,
+            "method": method,
+            "hint": "Use credentials matching the destination provider or an absolute URL.",
+        }
+    }
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")

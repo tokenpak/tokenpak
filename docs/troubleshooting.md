@@ -266,14 +266,72 @@ See also: [TP-E501: Provider Error](errors.md#tp-e501-provider-error)
 ### Matching a forwarded response to a proxy log
 
 Use `X-TokenPak-Request-ID` to find the request in the local proxy log.
-The synchronous proxy preserves the provider’s first nonempty
-`X-Request-ID` for support requests. If the provider omits this header,
-the proxy supplies its own correlation ID in that field.
+The synchronous proxy strips any upstream `X-TokenPak-Request-ID` and stamps
+its own correlation ID once per hop across buffered, streaming SSE, compressed,
+error, and cancelled responses.
 
-A successful local `POST /v1/messages/count_tokens` returns
-`X-TokenPak-Token-Count-Source: local-estimate`. The counter is named in
-`X-TokenPak-Token-Counter`. The `input_tokens` value is an estimate
-computed on this machine. Use provider usage data for billed counts.
+The synchronous proxy preserves the provider's first nonempty `X-Request-ID`
+once (and preserves `Request-ID` separately with the same first-value rule)
+for upstream support requests. If the provider omits `X-Request-ID`, the proxy
+supplies its own correlation ID in that field.
+
+### Native vs local-estimate token counting
+
+Every successful token-count response labels its source with
+`X-TokenPak-Token-Count-Source` (any upstream copy of TokenPak count headers is
+suppressed):
+
+- `POST /v1/messages/count_tokens` defaults to local estimation without an
+  upstream round-trip (`X-TokenPak-Token-Count-Source: local-estimate` and
+  `X-TokenPak-Token-Counter: <counter>`). The `input_tokens` value is an
+  estimate computed on this machine — use provider usage data for billed counts.
+- To forward `POST /v1/messages/count_tokens` natively to Anthropic, set
+  `TOKENPAK_NATIVE_COUNT_TOKENS=native` (always forward) or
+  `TOKENPAK_NATIVE_COUNT_TOKENS=auto` (forward when Anthropic credentials or a
+  configured route are present, falling back to a labelled `local-estimate`
+  only when no upstream credential is supplied). You can also override per
+  request with the `X-TokenPak-Count-Mode: local | native | auto` header
+  (stripped before forwarding upstream). Native forwarding never silently
+  substitutes a local estimate on an upstream error or credential mismatch.
+- Successful native count responses (`POST /v1/messages/count_tokens` in native
+  mode or via an absolute Anthropic URL, `POST /v1/responses/input_tokens` on
+  the OpenAI API-key route, and Google `POST /v1/models/<model>:countTokens` /
+  `/v1beta/models/<model>:countTokens`) return
+  `X-TokenPak-Token-Count-Source: provider` without `X-TokenPak-Token-Counter`.
+  Error responses (`4xx`/`5xx`) omit both headers.
+
+### Supported short provider resource paths (404 / 405 / 400 explanations)
+
+TokenPak forwards only allowlisted short provider resource paths and HTTP
+methods (preserving query strings, headers, streaming/binary downloads, errors,
+and credential-to-vendor isolation):
+
+| Resource family | Short paths | Allowed methods |
+|---|---|---|
+| Files (OpenAI / Anthropic / Google) | `/v1/files`, `/v1/files/{id}`, `/v1/files/{id}/content` | `GET`/`POST` (list/upload), `GET`/`DELETE` (metadata/delete), `GET` (content stream) |
+| OpenAI Batches | `/v1/batches`, `/v1/batches/{id}`, `/v1/batches/{id}/cancel` | `GET`/`POST`, `GET`, `POST` |
+| Anthropic Message Batches | `/v1/messages/batches`, `/v1/messages/batches/{id}`, `/v1/messages/batches/{id}/results`, `/v1/messages/batches/{id}/cancel` | `GET`/`POST`, `GET`/`DELETE`, `GET` (JSONL stream), `POST` |
+| OpenAI Responses (API-key route) | `/v1/responses/{id}`, `/v1/responses/{id}/input_items`, `/v1/responses/{id}/cancel`, `/v1/responses/input_tokens` | `GET` (buffered or `?stream=true` SSE)/`DELETE`, `GET`, `POST`, `POST` |
+| Models & Google short paths | `/v1/models`, `/v1/models/{id}`, `/v1beta/*`, `/v1alpha/*`, `/upload/v1*` | `GET` (catalog), Google methods on Google routes |
+
+Requests outside this allowlist are never routed around policy and return
+structured JSON errors with `X-TokenPak-Request-ID`:
+
+- **`404 unsupported_path`** — short path is not allowlisted (or contains path
+  traversal/fragments); send an absolute URL to an allowed provider host for
+  other endpoints.
+- **`404 unsupported_provider_path`** — OpenAI Platform `/v1/responses/*`
+  subpaths (including `/v1/responses/input_tokens` and `/v1/responses/{id}`)
+  were called with a ChatGPT Codex OAuth bearer token; send an OpenAI API key
+  (`Authorization: Bearer sk-...`) instead.
+- **`405 method_not_allowed`** (with `Allow` header) — HTTP method is not
+  permitted on that resource path (for example `PUT /v1/files/{id}`,
+  `DELETE /v1/batches/{id}`, `HEAD`, or `OPTIONS`).
+- **`400 ambiguous_provider_path`** — shared `/v1/files*` path called without
+  any provider-identifying header (`x-api-key`/`anthropic-version`/`anthropic-beta`,
+  `Authorization: Bearer`, or `x-goog-api-key`/`?key=`).
+- **`400 credential_vendor_mismatch`** — credential prefix belongs to a
+  different vendor than the resolved destination.
 
 ### Missing upstream recovery record
 

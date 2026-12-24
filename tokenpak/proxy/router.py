@@ -565,6 +565,8 @@ class ProviderRouter:
             return "google"
         if "/v1/messages" in route_path:
             return "anthropic"
+        if route_path == "/v1/batches" or route_path.startswith("/v1/batches/"):
+            return "openai"
         if "/codex/responses" in route_path or "/v1/codex/responses" in route_path:
             # ChatGPT Codex backend path (OpenClaw's tokenpak-openai-codex
             # provider posts here). Proxy injects the JWT from
@@ -582,7 +584,11 @@ class ProviderRouter:
 
         # Anthropic-specific header detection
         lower_headers = {k.lower(): v for k, v in headers.items()}
-        if lower_headers.get("x-api-key") or lower_headers.get("anthropic-version"):
+        if (
+            lower_headers.get("x-api-key")
+            or lower_headers.get("anthropic-version")
+            or lower_headers.get("anthropic-beta")
+        ):
             return "anthropic"
 
         # Body-based detection (model name patterns)
