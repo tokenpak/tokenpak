@@ -192,10 +192,16 @@ def _routing_keys(env: Any) -> list[str]:
         keys.append("TOKENPAK_PROFILE")
     if install._INSTALLED_BASE_URL_KEY in env:
         keys.append(install._INSTALLED_BASE_URL_KEY)
+    if install._INSTALLED_OPENAI_BASE_URL_KEY in env:
+        keys.append(install._INSTALLED_OPENAI_BASE_URL_KEY)
     if _owns_base_url(env):
         keys.append("ANTHROPIC_BASE_URL")
     openai_url = env.get("OPENAI_BASE_URL")
-    if openai_url == setup.OPENAI_PROXY_URL or matches_any(
+    recorded_openai = env.get(install._INSTALLED_OPENAI_BASE_URL_KEY)
+    if isinstance(recorded_openai, str):
+        if install._owns_openai_base_url(env):
+            keys.append("OPENAI_BASE_URL")
+    elif openai_url == setup.OPENAI_PROXY_URL or matches_any(
         openai_url,
         ("http://127.0.0.1:8767", _DEFAULT_CLAUDE_PROXY_URL, f"{_DEFAULT_CLAUDE_PROXY_URL}/v1"),
     ):
@@ -316,37 +322,37 @@ def _unroute_settings() -> "tuple[str, str]":
     if not settings_path.exists():
         return _OUTCOME_NOOP, f"no Claude Code settings to un-route ({settings_path})"
     try:
-        data = install._load_settings_for_update()
-    except install.ClaudeSettingsError as exc:
+        with install._claude_settings_lock(settings_path):
+            data, expected_bytes = install._load_settings_snapshot(settings_path)
+            env = data.get("env")
+            changes, note = _unroute_changes(env, settings_path)
+            outcome = _OUTCOME_DONE
+            has_record = install._mode_record(data) or install._route_stamp(data)
+            try:
+                mode_note = install._undo_integrated_mode(data)
+            except install._ModeRecoveryError as exc:
+                # Detach the client before the proxy stops, but keep the mode record
+                # and a failing exit status so restoration is safely retryable.
+                if not changes:
+                    return _OUTCOME_FAIL, str(exc)
+                mode_note = str(exc)
+                outcome = _OUTCOME_FAIL
+            if not changes and not has_record:
+                note = "; ".join(part for part in (note, mode_note) if part)
+                detail = f"already un-routed ({settings_path})"
+                return _OUTCOME_NOOP, f"{detail}; {note}" if note else detail
+
+            for key, value in changes.items():
+                if value is _DELETE:
+                    del env[key]
+                else:
+                    env[key] = value
+            try:
+                install._atomic_write_settings(data, settings_path, expected_bytes=expected_bytes)
+            except (OSError, install._SettingsChangedError) as exc:
+                return _OUTCOME_FAIL, f"could not write {settings_path}: {exc}"
+    except (install.ClaudeSettingsError, install._SettingsChangedError) as exc:
         return _OUTCOME_FAIL, str(exc)
-
-    env = data.get("env")
-    changes, note = _unroute_changes(env, settings_path)
-    outcome = _OUTCOME_DONE
-    has_record = install._mode_record(data) or install._route_stamp(data)
-    try:
-        mode_note = install._undo_integrated_mode(data)
-    except install._ModeRecoveryError as exc:
-        # Detach the client before the proxy stops, but keep the mode record
-        # and a failing exit status so restoration is safely retryable.
-        if not changes:
-            return _OUTCOME_FAIL, str(exc)
-        mode_note = str(exc)
-        outcome = _OUTCOME_FAIL
-    if not changes and not has_record:
-        note = "; ".join(part for part in (note, mode_note) if part)
-        detail = f"already un-routed ({settings_path})"
-        return _OUTCOME_NOOP, f"{detail}; {note}" if note else detail
-
-    for key, value in changes.items():
-        if value is _DELETE:
-            del env[key]
-        else:
-            env[key] = value
-    try:
-        install._atomic_write_settings(data)
-    except OSError as exc:
-        return _OUTCOME_FAIL, f"could not write {settings_path}: {exc}"
     detail = f"removed TokenPak routing ({settings_path})"
     note = "; ".join(part for part in (note, mode_note) if part)
     return outcome, f"{detail}; {note}" if note else detail

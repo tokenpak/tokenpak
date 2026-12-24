@@ -40,6 +40,27 @@ _MCP_NOT_CHECKED = (
     "Warning: Codex MCP registration not checked. "
     "Verify the tokenpak-companion entry when Codex is available."
 )
+_MCP_REMOVE_FAILED = (
+    "Warning: Codex MCP removal failed. Verify and remove the tokenpak-companion entry manually."
+)
+
+# Explicit internal outcome tokens distinguishing all four verification/removal states.
+MCP_STATUS_REMOVED = "removed"
+MCP_STATUS_ABSENT = "absent"
+MCP_STATUS_FAILED = "failed"
+MCP_STATUS_UNAVAILABLE = "unavailable"
+
+_QUERY_ERROR_HINTS = (
+    "permission denied",
+    "failed to read",
+    "failed to parse",
+    "parse error",
+    "invalid",
+    "usage:",
+    "unrecognized",
+    "unexpected argument",
+    "panic",
+)
 
 
 def _codex_env(codex_home: Path | None = None) -> dict[str, str]:
@@ -50,13 +71,39 @@ def _codex_env(codex_home: Path | None = None) -> dict[str, str]:
     return env
 
 
-def is_registered() -> bool:
-    """Check registration using the active public Codex configuration."""
-    return _is_registered() is True
+def _config_has_mcp_entry(codex_home: Path | None = None) -> bool | None:
+    """Best-effort check of config.toml; return None when unreadable/ambiguous."""
+    if codex_home is None:
+        configured = (os.environ.get("CODEX_HOME") or "").strip()
+        codex_home = Path(configured).expanduser() if configured else Path.home() / ".codex"
+    cfg_path = codex_home / "config.toml"
+    if not cfg_path.exists():
+        return False
+    try:
+        try:
+            import tomllib  # py311+
+        except ModuleNotFoundError:  # pragma: no cover
+            import tomli as tomllib  # type: ignore[no-redef]
+
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    servers = data.get("mcp_servers")
+    if servers is None:
+        return False
+    if not isinstance(servers, dict):
+        return None
+    return SERVER_NAME in servers
 
 
-def _is_registered(codex_home: Path | None = None) -> bool | None:
-    """Return None if a failed check leaves registration unknown."""
+def _query_registration(codex_home: Path | None = None) -> str:
+    """Return ``'registered'``, ``'absent'``, or ``'unavailable'``.
+
+    ``FileNotFoundError`` (missing ``codex`` binary) and ambiguous/failing
+    queries are treated as ``'unavailable'`` rather than confirmed absence.
+    """
     try:
         result = subprocess.run(
             ["codex", "mcp", "get", SERVER_NAME],
@@ -65,12 +112,34 @@ def _is_registered(codex_home: Path | None = None) -> bool | None:
             text=True,
             timeout=10,
         )
-        return result.returncode == 0
-    except FileNotFoundError:
-        return False
     except (OSError, subprocess.TimeoutExpired):
         print(_MCP_NOT_CHECKED, file=sys.stderr)
-        return None
+        return MCP_STATUS_UNAVAILABLE
+    if result.returncode == 0:
+        return "registered"
+    stderr_lower = (result.stderr or "").lower()
+    if result.returncode != 1 or any(hint in stderr_lower for hint in _QUERY_ERROR_HINTS):
+        print(_MCP_NOT_CHECKED, file=sys.stderr)
+        return MCP_STATUS_UNAVAILABLE
+    if _config_has_mcp_entry(codex_home) is not False:
+        print(_MCP_NOT_CHECKED, file=sys.stderr)
+        return MCP_STATUS_UNAVAILABLE
+    return MCP_STATUS_ABSENT
+
+
+def is_registered() -> bool:
+    """Check registration using the active public Codex configuration."""
+    return _is_registered() is True
+
+
+def _is_registered(codex_home: Path | None = None) -> bool | None:
+    """Return True if registered, False if confirmed absent, None if unavailable."""
+    state = _query_registration(codex_home)
+    if state == "registered":
+        return True
+    if state == MCP_STATUS_ABSENT:
+        return False
+    return None
 
 
 def register(
@@ -125,9 +194,6 @@ def _register(
             print("tokenpak: failed to register Codex MCP server", file=sys.stderr)
             return False
         return True
-    except FileNotFoundError:
-        print("tokenpak: codex not available", file=sys.stderr)
-        return False
     except (OSError, subprocess.TimeoutExpired):
         print(_MCP_NOT_CHECKED, file=sys.stderr)
         return False
@@ -138,13 +204,13 @@ def unregister() -> bool:
     return _unregister()
 
 
-def _unregister(codex_home: Path | None = None) -> bool:
-    """Remove the companion MCP server registration."""
-    registered = _is_registered(codex_home)
-    if registered is None:
-        return False
-    if not registered:
-        return True
+def _unregister_status(codex_home: Path | None = None) -> str:
+    """Remove MCP registration and return one of the four explicit outcome statuses."""
+    state = _query_registration(codex_home)
+    if state == MCP_STATUS_UNAVAILABLE:
+        return MCP_STATUS_UNAVAILABLE
+    if state == MCP_STATUS_ABSENT:
+        return MCP_STATUS_ABSENT
 
     try:
         result = subprocess.run(
@@ -154,12 +220,21 @@ def _unregister(codex_home: Path | None = None) -> bool:
             text=True,
             timeout=10,
         )
-        if result.returncode == 0:
-            return True
     except (OSError, subprocess.TimeoutExpired):
-        pass
-    print(_MCP_NOT_CHECKED, file=sys.stderr)
-    return False
+        print(_MCP_NOT_CHECKED, file=sys.stderr)
+        return MCP_STATUS_UNAVAILABLE
+    if result.returncode == 0:
+        return MCP_STATUS_REMOVED
+    print(_MCP_REMOVE_FAILED, file=sys.stderr)
+    return MCP_STATUS_FAILED
+
+
+def _unregister(codex_home: Path | None = None) -> bool:
+    """Remove the companion MCP server registration.
+
+    Returns True only on confirmed absence or confirmed removal.
+    """
+    return _unregister_status(codex_home) in (MCP_STATUS_REMOVED, MCP_STATUS_ABSENT)
 
 
 def get_env_vars(config: "CompanionConfig") -> dict[str, str]:

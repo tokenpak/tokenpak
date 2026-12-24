@@ -183,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
         overrides, forwarded = split_overrides(args)
         codex_home = Path(env.get("CODEX_HOME") or canonical_codex_home())
         existing_gateway = _existing_codex_gateway(
-            overrides,
+            args,
             env=env,
             config_path=codex_home / "config.toml",
             proxy_base_url=base_url,

@@ -31,6 +31,7 @@ def home(tmp_path, monkeypatch):
     root = tmp_path / ("user-" + MARKER)
     root.mkdir()
     monkeypatch.setattr(Path, "home", staticmethod(lambda: root))
+    monkeypatch.setenv("APPDATA", str(root / "AppData"))
     monkeypatch.delenv("TOKENPAK_HOME", raising=False)
     for name in scan._OVERRIDES:
         monkeypatch.delenv(name, raising=False)

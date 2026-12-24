@@ -192,7 +192,7 @@ def test_cursor_revert_refuses_corrupt_target_without_clobbering(cursor_settings
     assert cursor_settings.read_bytes() == jsonc
 
 
-def test_cursor_revert_restores_deleted_target(cursor_settings: Path) -> None:
+def test_cursor_revert_preserves_deleted_target(cursor_settings: Path) -> None:
     original = '{"editor.fontSize": 14}\n'
     cursor_settings.write_text(original, encoding="utf-8")
     assert _apply_cursor(PROXY_1).ok is True
@@ -202,7 +202,7 @@ def test_cursor_revert_restores_deleted_target(cursor_settings: Path) -> None:
     assert integ is not None
     rev = _revert_integration(integ)
     assert rev.ok is True
-    assert cursor_settings.read_text(encoding="utf-8") == original
+    assert not cursor_settings.exists()
 
 
 # ---------------------------------------------------------------------------
