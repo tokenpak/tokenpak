@@ -148,6 +148,14 @@ class Message:
     answered: bool
 
 
+def _is_busy_or_locked(error: sqlite3.DatabaseError) -> bool:
+    code = getattr(error, "sqlite_errorcode", None)
+    if code in (5, 6):  # SQLITE_BUSY, SQLITE_LOCKED
+        return True
+    text = str(error).lower()
+    return "locked" in text or "busy" in text
+
+
 @contextmanager
 def _transaction(
     path: Path,
@@ -182,35 +190,46 @@ def _transaction(
             raise MailboxUnavailableError("Established mailbox store unavailable")
         try:
             conn = _sqlite.connect(f"{resolved.as_uri()}?mode=rw", wait_ms=1000, uri=True)
-        except sqlite3.OperationalError as error:
+        except sqlite3.DatabaseError as error:
+            if _is_busy_or_locked(error):
+                raise
             raise MailboxUnavailableError("Established mailbox store unavailable") from error
 
     # Keep the wait short under the policy lock. A busy writer gets a visible
     # error and can retry the same ID. Use one WAL path for aliases.
     with closing(conn) as db:
         db.row_factory = sqlite3.Row
-        db.execute("PRAGMA synchronous=FULL")
-        with _sqlite._write_transaction(db):
-            if create:
-                for statement in _SCHEMA:
-                    db.execute(statement)
-                db.execute(
-                    "INSERT OR IGNORE INTO task_store_meta(singleton,store_id) VALUES (1,?)",
-                    (secrets.token_hex(32),),
-                )
-            try:
+        verified = False
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            with _sqlite._write_transaction(db):
+                if create:
+                    for statement in _SCHEMA:
+                        db.execute(statement)
+                    db.execute(
+                        "INSERT OR IGNORE INTO task_store_meta(singleton,store_id) VALUES (1,?)",
+                        (secrets.token_hex(32),),
+                    )
                 meta = db.execute(
                     "SELECT store_id FROM task_store_meta WHERE singleton=1"
                 ).fetchone()
-            except sqlite3.OperationalError as error:
+                if meta is None or type(meta[0]) is not str or not _EVENT_ID.fullmatch(meta[0]):
+                    raise MailboxUnavailableError("Established mailbox store unavailable")
+                if expected_store_id is not None and meta[0] != expected_store_id:
+                    raise MailboxUnavailableError("Mailbox store identity mismatch")
+                if observed_store_id is not None:
+                    observed_store_id.append(meta[0])
+                verified = True
+                yield db
+        except sqlite3.DatabaseError as error:
+            if (
+                not create
+                and not verified
+                and not isinstance(error, MailboxUnavailableError)
+                and not _is_busy_or_locked(error)
+            ):
                 raise MailboxUnavailableError("Established mailbox store unavailable") from error
-            if meta is None or type(meta[0]) is not str or not _EVENT_ID.fullmatch(meta[0]):
-                raise MailboxUnavailableError("Established mailbox store unavailable")
-            if expected_store_id is not None and meta[0] != expected_store_id:
-                raise MailboxUnavailableError("Mailbox store identity mismatch")
-            if observed_store_id is not None:
-                observed_store_id.append(meta[0])
-            yield db
+            raise
 
 
 def _append(db: sqlite3.Connection, draft: Draft) -> str:
@@ -272,25 +291,44 @@ class TaskMailbox:
         """Explicitly provision a brand-new private mailbox database and return its store ID."""
         if not isinstance(path, Path) or not path.is_absolute():
             raise ValueError("Expected an absolute path in the host's private directory")
+        if os.path.lexists(path):
+            raise FileExistsError("Mailbox database already exists")
+        # Stage and initialize in a private sibling file, then publish via
+        # non-overwriting atomic link so a failed or racing provision can never
+        # expose a blank file or unlink a concurrently created mailbox at `path`.
+        staged = path.parent / f".{path.name}.{secrets.token_hex(16)}.provision.tmp"
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-        except FileExistsError:
-            raise FileExistsError("Mailbox database already exists") from None
+            fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
         except OSError as error:
             raise sqlite3.OperationalError("Unable to create the message log") from error
         else:
             os.close(fd)
-        observed: list[str] = []
+        store_id = secrets.token_hex(32)
         try:
-            with _transaction(path, create=True, observed_store_id=observed):
-                pass
-        except BaseException:
+            with closing(_sqlite.connect(staged.resolve(strict=True), wait_ms=1000)) as db:
+                db.execute("PRAGMA journal_mode=DELETE")
+                db.execute("PRAGMA synchronous=FULL")
+                with _sqlite._write_transaction(db):
+                    for statement in _SCHEMA:
+                        db.execute(statement)
+                    db.execute(
+                        "INSERT INTO task_store_meta(singleton,store_id) VALUES (1,?)",
+                        (store_id,),
+                    )
             try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        return observed[0]
+                os.link(staged, path)
+            except FileExistsError:
+                raise FileExistsError("Mailbox database already exists") from None
+            except OSError as error:
+                raise sqlite3.OperationalError("Unable to publish the message log") from error
+            return store_id
+        finally:
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                side = staged.with_name(staged.name + suffix)
+                try:
+                    side.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def __init__(
         self,

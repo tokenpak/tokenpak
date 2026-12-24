@@ -10,6 +10,7 @@ import sqlite3
 from collections.abc import Callable
 from dataclasses import astuple, dataclass, field
 from hashlib import sha256
+from typing import NoReturn
 
 from ._task_access import Actor, Task, _positive
 from ._task_events import (
@@ -189,6 +190,14 @@ def _book_digest(
     return _digest((scope, identity, generation, previous, holds))
 
 
+def _try_audit_integrity(mailbox: TaskMailbox) -> None:
+    try:
+        mailbox.session._audit_review_integrity()
+    except Exception:
+        # Never mask CheckpointDivergenceError or ReviewIntegrityError if auditing fails.
+        pass
+
+
 def _read_holds(db: sqlite3.Connection, scope: str) -> tuple[tuple, ...]:
     try:
         rows = db.execute(
@@ -197,7 +206,7 @@ def _read_holds(db: sqlite3.Connection, scope: str) -> tuple[tuple, ...]:
             (scope,),
         )
         return tuple(tuple(r) for r in rows)
-    except sqlite3.OperationalError:
+    except sqlite3.DatabaseError:
         raise ReviewIntegrityError("Private review unavailable") from None
 
 
@@ -208,7 +217,7 @@ def _load_book(db: sqlite3.Connection, scope: str) -> tuple[str, int, str, str, 
                FROM task_review_books WHERE scope=?""",
             (scope,),
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.DatabaseError:
         raise ReviewIntegrityError("Private review unavailable") from None
     if row is None:
         raise ReviewIntegrityError("Private review unavailable")
@@ -295,6 +304,8 @@ class ReviewBook:
             raise ValueError("Invalid checkpoint verifier callback")
         if type(require_witness) is not bool:
             raise ValueError("Invalid witness requirement")
+        if require_witness and persist_checkpoint is None:
+            raise ValueError("Witnessed enrollment requires persist_checkpoint")
         scope = _scope(mailbox._task)
 
         def create(check: Callable[[], float]) -> ReviewBook:
@@ -340,9 +351,16 @@ class ReviewBook:
                     if persist_checkpoint is not None:
                         attempted = True
                         persist_checkpoint(checkpoint)
+                    if require_witness and verify_checkpoint is not None:
+                        try:
+                            witness_ok = verify_checkpoint(checkpoint, 0) is True
+                        except Exception:
+                            witness_ok = False
+                        if not witness_ok:
+                            raise ReviewIntegrityError("Private review unavailable")
             except BaseException as exc:
                 if attempted:
-                    mailbox.session._audit_review_integrity()
+                    _try_audit_integrity(mailbox)
                     if isinstance(exc, Exception):
                         raise CheckpointDivergenceError(
                             "Enrollment checkpoint persistence outcome uncertain; reconciliation required"
@@ -386,8 +404,8 @@ class ReviewBook:
         scope = _scope(target.task)
         candidate = _digest(astuple(target))
 
-        def fail_integrity(exc_type: type[ReviewIntegrityError] = ReviewIntegrityError) -> None:
-            mailbox.session._audit_review_integrity()
+        def fail_integrity(exc_type: type[ReviewIntegrityError] = ReviewIntegrityError) -> NoReturn:
+            _try_audit_integrity(mailbox)
             raise exc_type("Private review unavailable")
 
         def observe() -> Authority:
@@ -428,7 +446,19 @@ class ReviewBook:
         # The preflight can race a new hold. Always re-read the private record
         # and public authority inside the serialized decision below.
         mailbox.session._review(preflight)
-        initial = observe()
+        initial: Authority | None = None
+        try:
+            initial = observe()
+        except Exception:
+            if not self._require_witness:
+                raise
+        if initial is None:
+
+            def audit_preflight(_check: Callable[[], float]) -> NoReturn:
+                _try_audit_integrity(mailbox)
+                raise ReviewIntegrityError("Private review unavailable")
+
+            mailbox.session._review(audit_preflight)
 
         def inspect(check: Callable[[], float]) -> None:
             if self._diverged:
@@ -444,40 +474,44 @@ class ReviewBook:
                     expected_store_id=mailbox._store_id,
                     observed_store_id=observed_store,
                 ) as db:
-                    try:
-                        identity, generation, _previous, current_cp, holds = _load_book(db, scope)
-                    except ReviewIntegrityError:
-                        fail_integrity()
+                    identity, generation, _previous, current_cp, holds = _load_book(db, scope)
                     if (
                         self._diverged
                         or current_cp != self._checkpoint
                         or (self._generation is not None and generation < self._generation)
                     ):
-                        fail_integrity()
-                    state = observe()
+                        raise ReviewIntegrityError("Private review unavailable")
+                    state: Authority | None = None
+                    try:
+                        state = observe()
+                    except Exception:
+                        if not self._require_witness:
+                            raise
+                    if state is None:
+                        raise ReviewIntegrityError("Private review unavailable")
                     _require(initial.account == state.account)
                     has_initial_cp = initial.expected_checkpoint is not None
                     has_state_cp = state.expected_checkpoint is not None
                     if has_initial_cp != has_state_cp:
-                        fail_integrity()
+                        raise ReviewIntegrityError("Private review unavailable")
                     if has_initial_cp and (
                         initial.expected_checkpoint != current_cp
                         or state.expected_checkpoint != current_cp
                     ):
-                        fail_integrity()
+                        raise ReviewIntegrityError("Private review unavailable")
                     if (
                         self._require_witness
                         and self._verify_checkpoint is None
                         and not has_state_cp
                     ):
-                        fail_integrity()
+                        raise ReviewIntegrityError("Private review unavailable")
                     if self._verify_checkpoint is not None:
                         try:
                             witness_ok = self._verify_checkpoint(current_cp, generation) is True
                         except Exception:
                             witness_ok = False
                         if not witness_ok:
-                            fail_integrity()
+                            raise ReviewIntegrityError("Private review unavailable")
                     valid_until = None
                     mutated = False
                     if operation == "hold":
@@ -549,22 +583,20 @@ class ReviewBook:
                     if mutated and self._persist_checkpoint is not None:
                         attempted = True
                         self._persist_checkpoint(checkpoint)
-            except MailboxUnavailableError:
-                if attempted:
-                    self._diverged = True
-                    mailbox.session._audit_review_integrity()
-                    raise CheckpointDivergenceError(
-                        "Checkpoint persistence outcome uncertain; reconciliation required"
-                    ) from None
-                fail_integrity()
             except BaseException as exc:
                 if attempted:
                     self._diverged = True
-                    mailbox.session._audit_review_integrity()
+                    _try_audit_integrity(mailbox)
                     if isinstance(exc, Exception):
                         raise CheckpointDivergenceError(
                             "Checkpoint persistence outcome uncertain; reconciliation required"
                         ) from exc
+                    raise
+                if isinstance(exc, MailboxUnavailableError):
+                    _try_audit_integrity(mailbox)
+                    raise ReviewIntegrityError("Private review unavailable") from None
+                if isinstance(exc, ReviewIntegrityError):
+                    _try_audit_integrity(mailbox)
                 raise
             if mailbox._store_id is None and observed_store:
                 mailbox._store_id = observed_store[0]

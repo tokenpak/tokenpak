@@ -369,11 +369,17 @@ def test_orphan_reply_is_not_retrievable_until_linked_to_its_parent(setup):
 
 
 def test_resolve_verifies_body_sha256_locally_against_pinned_artifact(setup, monkeypatch):
-    """Local SHA-256 verification rejects substituted bytes even when byte length matches."""
+    """Local SHA-256 verification accepts exact bytes and rejects substituted same-length bytes."""
     case = setup()
     original_bytes = TEXT.encode("utf-8")
     tampered = b"X" * len(original_bytes)
     assert len(tampered) == len(original_bytes) and tampered != original_bytes
+    # Positive control: returning the genuine bytes through the same hook succeeds.
+    monkeypatch.setattr(
+        ContextBridge, "resolve_claimed_artifact", lambda self, *a, **kw: original_bytes
+    )
+    assert case.client.call("cli", "evidence", ARGS)["body"] == TEXT
+    # Negative check: same-length tampered bytes fail local SHA-256 verification.
     monkeypatch.setattr(ContextBridge, "resolve_claimed_artifact", lambda self, *a, **kw: tampered)
     case.client.call("cli", "evidence", ARGS, denied=True)
     assert not case.records[-1].allowed and case.records[-1].action == "evidence"

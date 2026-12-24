@@ -810,3 +810,185 @@ def test_duplicate_hold_publication_stability(review):
     check(review, True)
     with closing(sqlite3.connect(review.path)) as db:
         assert db.execute("SELECT count(*) FROM task_review_holds").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("operation", ["create", "hold", "verify"])
+def test_audit_failure_never_masks_checkpoint_divergence_error(tmp_path, operation):
+    """Simultaneous persistence failure and audit sink failure must still raise CheckpointDivergenceError."""
+    from tokenpak.companion._task_review import CheckpointDivergenceError
+
+    path = tmp_path / f"div-audit-{operation}.db"
+    state = SimpleNamespace(now=100, current=authority(), fail_audit=False, fail_persist=False)
+    audit_calls = []
+
+    def audit(event):
+        audit_calls.append(event)
+        if state.fail_audit and event.action == "review_integrity":
+            raise OSError("audit sink down")
+
+    def observe(challenge):
+        return replace(state.current, challenge=challenge)
+
+    persisted = []
+
+    def persist(cp: str) -> None:
+        persisted.append(cp)
+        if state.fail_persist:
+            raise OSError("persist failed after write")
+
+    service = TaskService(policy(), audit=audit, clock=lambda: state.now)
+    reviewer = TaskMailbox(
+        path, service, TASK, REVIEWER, 1, current_session=lambda: REVIEWER.session
+    )
+
+    if operation == "create":
+        state.fail_persist = True
+        state.fail_audit = True
+        with pytest.raises(CheckpointDivergenceError) as caught:
+            ReviewBook.create(reviewer, observe, persist_checkpoint=persist)
+        assert isinstance(caught.value.__cause__, OSError)
+        assert any(e.action == "review_integrity" and not e.allowed for e in audit_calls)
+        return
+
+    book = ReviewBook.create(reviewer, observe, persist_checkpoint=persist)
+    event = reviewer.send(
+        Draft(TASK, REVIEWER, 1, BUILDER, f"aud-{operation}", SECRET, "finding", TARGET.head)
+    )
+    if operation == "verify":
+        book.hold(reviewer, TARGET, event)
+        state.current = authority(finding=event)
+
+    state.fail_persist = True
+    state.fail_audit = True
+    with pytest.raises(CheckpointDivergenceError) as caught:
+        if operation == "hold":
+            book.hold(reviewer, TARGET, event)
+        else:
+            book.verify(reviewer, TARGET, event)
+    assert isinstance(caught.value.__cause__, OSError)
+    assert book.diverged is True
+    assert any(e.action == "review_integrity" and not e.allowed for e in audit_calls)
+    # Subsequent operations also raise CheckpointDivergenceError even while audit stays down.
+    with pytest.raises(CheckpointDivergenceError):
+        book.hold(reviewer, TARGET, event)
+
+
+def test_witnessed_enrollment_contract_requires_persist_and_verifies_bootstrap_witness(tmp_path):
+    """Witnessed create() requires persist_checkpoint, verifies bootstrap witness, and carries the flag."""
+    from tokenpak.companion._task_review import CheckpointDivergenceError
+
+    path = tmp_path / "witnessed.db"
+    audit = []
+    state = SimpleNamespace(now=100, current=authority())
+    service = TaskService(policy(), audit=audit.append, clock=lambda: state.now)
+    reviewer = TaskMailbox(
+        path, service, TASK, REVIEWER, 1, current_session=lambda: REVIEWER.session
+    )
+
+    def observe(challenge):
+        return replace(state.current, challenge=challenge)
+
+    # 1. Witnessed enrollment without persist_checkpoint is rejected up front.
+    with pytest.raises(ValueError, match="persist_checkpoint"):
+        ReviewBook.create(reviewer, observe, require_witness=True)
+    assert not path.exists()
+
+    # 2. Witnessed enrollment where verify_checkpoint rejects or raises fails with CheckpointDivergenceError.
+    persisted = []
+    for bad_verifier in (
+        lambda _cp, _gen: False,
+        lambda _cp, _gen: 1,
+        lambda _cp, _gen: (_ for _ in ()).throw(OSError("witness down")),
+    ):
+        persisted.clear()
+        audit.clear()
+        with pytest.raises(CheckpointDivergenceError):
+            ReviewBook.create(
+                reviewer,
+                observe,
+                persist_checkpoint=persisted.append,
+                verify_checkpoint=bad_verifier,  # type: ignore[arg-type]
+                require_witness=True,
+            )
+        assert len(persisted) == 1
+        assert any(e.action == "review_integrity" and not e.allowed for e in audit)
+
+    # 3. Healthy witnessed enrollment persists cp0, confirms verify_checkpoint(cp0, 0), and sets flag.
+    witness = {}
+
+    def persist(cp: str) -> None:
+        witness["cp"] = cp
+
+    book = ReviewBook.create(
+        reviewer,
+        observe,
+        persist_checkpoint=persist,
+        verify_checkpoint=lambda cp, gen: witness.get("cp") == cp and gen == 0,
+        require_witness=True,
+    )
+    assert book.require_witness is True and book.generation == 0
+    assert witness["cp"] == book.checkpoint
+    assert book.rehearse(reviewer, TARGET).checks_satisfied is True
+
+
+@pytest.mark.parametrize("phase", ["preflight", "in_lock"])
+def test_unreachable_authority_observation_audits_integrity_in_both_phases_when_witnessed(
+    review, phase
+):
+    """Unreachable observe() in either phase audits review_integrity and raises ReviewIntegrityError."""
+    from tokenpak.companion._task_review import ReviewIntegrityError
+
+    cp0 = review.book.checkpoint
+    event = finding(review, f"obs-{phase}")
+    calls = []
+
+    def flaky_observe(challenge):
+        calls.append(challenge)
+        if phase == "preflight" and len(calls) % 2 == 1:
+            raise OSError("secret-witness-host unreachable")
+        if phase == "in_lock" and len(calls) % 2 == 0:
+            raise OSError("secret-witness-host unreachable")
+        return replace(authority(), challenge=challenge, expected_checkpoint=cp0)
+
+    book = ReviewBook(cp0, flaky_observe, require_witness=True)
+
+    # 1. rehearse() fails closed and emits review_integrity audit.
+    review.audit.clear()
+    calls.clear()
+    check(review, False, book=book)
+    assert any(e.action == "review_integrity" and not e.allowed for e in review.audit)
+    assert len(calls) == (1 if phase == "preflight" else 2)
+
+    # 2. hold() raises ReviewIntegrityError (without leaking backend error text) and audits review_integrity.
+    review.audit.clear()
+    calls.clear()
+    with pytest.raises(ReviewIntegrityError) as denied:
+        book.hold(review.reviewer, TARGET, event)
+    assert "secret-witness-host" not in repr(denied.value)
+    assert denied.value.__cause__ is None and denied.value.__context__ is None
+    assert any(e.action == "review_integrity" and not e.allowed for e in review.audit)
+    assert len(calls) == (1 if phase == "preflight" else 2)
+
+
+@pytest.mark.parametrize("corruption", ["garbage_file", "swapped_store"])
+def test_swapped_garbage_file_and_store_id_mismatch_trigger_review_integrity(review, corruption):
+    """Non-SQLite replacement bytes or a swapped mailbox store fail closed with review_integrity audit."""
+    from tokenpak.companion._task_review import ReviewIntegrityError
+
+    event = finding(review, f"corrupt-{corruption}")
+    for suffix in ("", "-wal", "-shm"):
+        side = review.path.with_name(review.path.name + suffix)
+        if side.exists():
+            side.unlink()
+    if corruption == "garbage_file":
+        review.path.write_bytes(b"not a valid sqlite database payload!")
+    else:
+        TaskMailbox.provision(review.path)
+
+    review.audit.clear()
+    check(review, False)
+    assert any(e.action == "review_integrity" and not e.allowed for e in review.audit)
+    review.audit.clear()
+    with pytest.raises(ReviewIntegrityError):
+        review.book.hold(review.reviewer, TARGET, event)
+    assert any(e.action == "review_integrity" and not e.allowed for e in review.audit)
