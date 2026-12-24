@@ -12,7 +12,7 @@ from dataclasses import astuple, dataclass, field
 from hashlib import sha256
 
 from ._task_access import Actor, Task, _positive
-from ._task_events import TaskMailbox, _event_id, _key, _transaction
+from ._task_events import _EVENT_ID, TaskMailbox, _event_id, _key, _transaction
 
 __all__: list[str] = []
 _MAX_AGE_SECONDS = 5
@@ -99,6 +99,7 @@ class Authority:
     required_checks_passed: bool
     human_release_approved: bool
     reproduction: Reproduction | None
+    expected_checkpoint: str | None = None
 
     def independent(self, account: int) -> bool:
         return type(account) is int and account in self.eligible and account not in self.authors
@@ -163,52 +164,150 @@ class Rehearsal:
         raise TypeError("A rehearsal cannot authorize an action")
 
 
-def _checkpoint(db: sqlite3.Connection, scope: str) -> str:
-    row = db.execute("SELECT identity FROM task_review_books WHERE scope=?", (scope,)).fetchone()
+def _book_digest(
+    scope: str,
+    identity: str,
+    generation: int,
+    previous: str,
+    holds: tuple[tuple, ...],
+) -> str:
+    return _digest((scope, identity, generation, previous, holds))
+
+
+def _read_holds(db: sqlite3.Connection, scope: str) -> tuple[tuple, ...]:
+    try:
+        rows = db.execute(
+            """SELECT event_id,head,holder,verified_candidate,verifier,verified_until
+               FROM task_review_holds WHERE scope=? ORDER BY event_id""",
+            (scope,),
+        )
+        return tuple(tuple(r) for r in rows)
+    except sqlite3.OperationalError:
+        raise PermissionError("Private review unavailable") from None
+
+
+def _load_book(db: sqlite3.Connection, scope: str) -> tuple[str, int, str, str, tuple[tuple, ...]]:
+    try:
+        row = db.execute(
+            """SELECT identity,generation,prev_checkpoint,last_checkpoint
+               FROM task_review_books WHERE scope=?""",
+            (scope,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        raise PermissionError("Private review unavailable") from None
     _require(row is not None)
-    holds = db.execute(
-        """SELECT event_id,head,holder,verified_candidate,verifier,verified_until
-           FROM task_review_holds WHERE scope=? ORDER BY event_id""",
-        (scope,),
+    identity, generation, previous, stored = row
+    _require(
+        type(identity) is str
+        and bool(identity)
+        and type(generation) is int
+        and generation >= 0
+        and type(previous) is str
+        and (previous == "" if generation == 0 else bool(_EVENT_ID.fullmatch(previous)))
+        and type(stored) is str
+        and bool(_EVENT_ID.fullmatch(stored))
     )
-    return _digest((scope, row[0], tuple(tuple(r) for r in holds)))
+    holds = _read_holds(db, scope)
+    computed = _book_digest(scope, identity, generation, previous, holds)
+    _require(computed == stored)
+    return identity, generation, previous, computed, holds
 
 
 class ReviewBook:
     """One host-owned checkpoint per work item. Retain it separately across restarts."""
 
-    def __init__(self, checkpoint: str, observe: Callable[[str], Authority]) -> None:
+    def __init__(
+        self,
+        checkpoint: str,
+        observe: Callable[[str], Authority],
+        *,
+        persist_checkpoint: Callable[[str], None] | None = None,
+        verify_checkpoint: Callable[[str, int], bool] | None = None,
+    ) -> None:
         _event_id(checkpoint)
+        if not callable(observe):
+            raise ValueError("Invalid authority observer")
+        if persist_checkpoint is not None and not callable(persist_checkpoint):
+            raise ValueError("Invalid checkpoint persistence callback")
+        if verify_checkpoint is not None and not callable(verify_checkpoint):
+            raise ValueError("Invalid checkpoint verifier callback")
         self._checkpoint = checkpoint
         self._observe = observe
+        self._persist_checkpoint = persist_checkpoint
+        self._verify_checkpoint = verify_checkpoint
+        self._generation: int | None = None
+        self._diverged = False
 
     @property
     def checkpoint(self) -> str:
         return self._checkpoint
 
+    @property
+    def generation(self) -> int | None:
+        return self._generation
+
+    @property
+    def diverged(self) -> bool:
+        return self._diverged
+
     @classmethod
-    def create(cls, mailbox: TaskMailbox, observe: Callable[[str], Authority]) -> ReviewBook:
+    def create(
+        cls,
+        mailbox: TaskMailbox,
+        observe: Callable[[str], Authority],
+        *,
+        persist_checkpoint: Callable[[str], None] | None = None,
+        verify_checkpoint: Callable[[str, int], bool] | None = None,
+    ) -> ReviewBook:
         """Explicit first enrollment only. Reopening never creates a fresh review."""
+        if not callable(observe):
+            raise ValueError("Invalid authority observer")
+        if persist_checkpoint is not None and not callable(persist_checkpoint):
+            raise ValueError("Invalid checkpoint persistence callback")
+        if verify_checkpoint is not None and not callable(verify_checkpoint):
+            raise ValueError("Invalid checkpoint verifier callback")
         scope = _scope(mailbox._task)
 
         def create(check: Callable[[], float]) -> ReviewBook:
-            with _transaction(mailbox._path) as db:
-                db.execute(
-                    """CREATE TABLE IF NOT EXISTS task_review_books (
-                       scope TEXT PRIMARY KEY, identity TEXT NOT NULL)"""
-                )
-                db.execute(
-                    """CREATE TABLE IF NOT EXISTS task_review_holds (
-                       scope TEXT NOT NULL, event_id TEXT NOT NULL, head TEXT NOT NULL,
-                       holder INTEGER NOT NULL, verified_candidate TEXT, verifier INTEGER,
-                       verified_until INTEGER,
-                       PRIMARY KEY(scope,event_id))"""
-                )
-                db.execute(
-                    "INSERT INTO task_review_books VALUES(?,?)", (scope, secrets.token_hex(32))
-                )
-                result = cls(_checkpoint(db, scope), observe)
-                check()
+            persisted = False
+            result: ReviewBook | None = None
+            try:
+                with _transaction(mailbox._path) as db:
+                    db.execute(
+                        """CREATE TABLE IF NOT EXISTS task_review_books (
+                           scope TEXT PRIMARY KEY, identity TEXT NOT NULL,
+                           generation INTEGER NOT NULL DEFAULT 0,
+                           prev_checkpoint TEXT NOT NULL DEFAULT '',
+                           last_checkpoint TEXT NOT NULL DEFAULT '')"""
+                    )
+                    db.execute(
+                        """CREATE TABLE IF NOT EXISTS task_review_holds (
+                           scope TEXT NOT NULL, event_id TEXT NOT NULL, head TEXT NOT NULL,
+                           holder INTEGER NOT NULL, verified_candidate TEXT, verifier INTEGER,
+                           verified_until INTEGER,
+                           PRIMARY KEY(scope,event_id))"""
+                    )
+                    identity = secrets.token_hex(32)
+                    checkpoint = _book_digest(scope, identity, 0, "", ())
+                    db.execute(
+                        "INSERT INTO task_review_books VALUES(?,?,?,?,?)",
+                        (scope, identity, 0, "", checkpoint),
+                    )
+                    result = cls(
+                        checkpoint,
+                        observe,
+                        persist_checkpoint=persist_checkpoint,
+                        verify_checkpoint=verify_checkpoint,
+                    )
+                    result._generation = 0
+                    check()
+                    if persist_checkpoint is not None:
+                        persist_checkpoint(checkpoint)
+                        persisted = True
+            except BaseException:
+                if persisted and result is not None:
+                    result._diverged = True
+                raise
             return result
 
         return mailbox.session._review(create)
@@ -239,7 +338,8 @@ class ReviewBook:
         event_id: str | None,
     ) -> None:
         _require(
-            type(target) is Candidate
+            not self._diverged
+            and type(target) is Candidate
             and (target.task, target.version) == (mailbox._task, mailbox._version)
             and mailbox._path.is_file()
         )
@@ -265,6 +365,13 @@ class ReviewBook:
                     for i in group
                 )
                 and state.independent(state.account)
+                and (
+                    state.expected_checkpoint is None
+                    or (
+                        type(state.expected_checkpoint) is str
+                        and bool(_EVENT_ID.fullmatch(state.expected_checkpoint))
+                    )
+                )
             )
             return state
 
@@ -274,50 +381,106 @@ class ReviewBook:
         initial = observe()
 
         def inspect(check: Callable[[], float]) -> None:
-            with _transaction(mailbox._path) as db:
-                _require(_checkpoint(db, scope) == self._checkpoint)
-                state = observe()
-                _require(initial.account == state.account)
-                valid_until = None
-                if operation == "hold":
-                    row = db.execute(
-                        """SELECT 1 FROM task_events
-                           WHERE scope=? AND event_id=? AND sender=? AND kind='finding'
-                           AND revision=? AND version=? AND linked_at IS NOT NULL""",
-                        (
-                            mailbox._scope,
-                            event_id,
-                            _key(mailbox._actor),
-                            target.head,
-                            str(target.version),
-                        ),
-                    ).fetchone()
-                    _require(row is not None)
-                    db.execute(
-                        """INSERT INTO task_review_holds(scope,event_id,head,holder)
-                           VALUES(?,?,?,?) ON CONFLICT(scope,event_id) DO NOTHING""",
-                        (scope, event_id, target.head, state.account),
+            persisted = False
+            try:
+                with _transaction(mailbox._path) as db:
+                    identity, generation, _previous, current_cp, holds = _load_book(db, scope)
+                    _require(
+                        not self._diverged
+                        and current_cp == self._checkpoint
+                        and (self._generation is None or generation >= self._generation)
                     )
-                elif operation == "verify":
-                    valid_until = state.verify(event_id)
-                    updated = db.execute(
-                        """UPDATE task_review_holds SET verified_candidate=?,verifier=?,verified_until=?
-                           WHERE scope=? AND event_id=?""",
-                        (candidate, state.account, valid_until, scope, event_id),
-                    )
-                    _require(updated.rowcount == 1)
-                else:
-                    valid_until = state.check_public()
-                    for verified, verifier, expiry in db.execute(
-                        "SELECT verified_candidate,verifier,verified_until FROM task_review_holds WHERE scope=?",
-                        (scope,),
+                    state = observe()
+                    _require(initial.account == state.account)
+                    if state.expected_checkpoint is not None:
+                        _require(state.expected_checkpoint == current_cp)
+                    if (
+                        initial.expected_checkpoint is not None
+                        and state.expected_checkpoint is not None
                     ):
-                        _require(verified == candidate and state.independent(verifier))
-                        valid_until = min(valid_until, expiry)
-                checkpoint = _checkpoint(db, scope)
-                now = check()
-                _require(now - _MAX_AGE_SECONDS <= initial.observed_at <= state.observed_at <= now)
-                _require(valid_until is None or now < valid_until)
+                        _require(initial.expected_checkpoint == state.expected_checkpoint)
+                    if self._verify_checkpoint is not None:
+                        try:
+                            witness_ok = self._verify_checkpoint(current_cp, generation) is True
+                        except Exception:
+                            witness_ok = False
+                        _require(witness_ok)
+                    valid_until = None
+                    mutated = False
+                    if operation == "hold":
+                        row = db.execute(
+                            """SELECT 1 FROM task_events
+                               WHERE scope=? AND event_id=? AND sender=? AND kind='finding'
+                               AND revision=? AND version=? AND linked_at IS NOT NULL""",
+                            (
+                                mailbox._scope,
+                                event_id,
+                                _key(mailbox._actor),
+                                target.head,
+                                str(target.version),
+                            ),
+                        ).fetchone()
+                        _require(row is not None)
+                        existing = db.execute(
+                            "SELECT head,holder FROM task_review_holds WHERE scope=? AND event_id=?",
+                            (scope, event_id),
+                        ).fetchone()
+                        if existing is not None:
+                            _require(tuple(existing) == (target.head, state.account))
+                        else:
+                            db.execute(
+                                """INSERT INTO task_review_holds(scope,event_id,head,holder)
+                                   VALUES(?,?,?,?)""",
+                                (scope, event_id, target.head, state.account),
+                            )
+                            mutated = True
+                    elif operation == "verify":
+                        valid_until = state.verify(event_id)
+                        updated = db.execute(
+                            """UPDATE task_review_holds SET verified_candidate=?,verifier=?,verified_until=?
+                               WHERE scope=? AND event_id=?""",
+                            (candidate, state.account, valid_until, scope, event_id),
+                        )
+                        _require(updated.rowcount == 1)
+                        mutated = True
+                    else:
+                        valid_until = state.check_public()
+                        for _eid, _head, _holder, verified, verifier, expiry in holds:
+                            _require(
+                                verified == candidate
+                                and state.independent(verifier)
+                                and type(expiry) is int
+                                and expiry > 0
+                            )
+                            valid_until = min(valid_until, expiry)
+                    if mutated:
+                        next_generation = generation + 1
+                        next_holds = _read_holds(db, scope)
+                        checkpoint = _book_digest(
+                            scope, identity, next_generation, current_cp, next_holds
+                        )
+                        db.execute(
+                            """UPDATE task_review_books
+                               SET generation=?,prev_checkpoint=?,last_checkpoint=?
+                               WHERE scope=?""",
+                            (next_generation, current_cp, checkpoint, scope),
+                        )
+                    else:
+                        next_generation = generation
+                        checkpoint = current_cp
+                    now = check()
+                    _require(
+                        now - _MAX_AGE_SECONDS <= initial.observed_at <= state.observed_at <= now
+                    )
+                    _require(valid_until is None or now < valid_until)
+                    if mutated and self._persist_checkpoint is not None:
+                        self._persist_checkpoint(checkpoint)
+                        persisted = True
+            except BaseException:
+                if persisted:
+                    self._diverged = True
+                raise
             self._checkpoint = checkpoint
+            self._generation = next_generation
 
         mailbox.session._review(inspect)

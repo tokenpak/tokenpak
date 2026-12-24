@@ -1102,3 +1102,52 @@ def test_failed_policy_never_becomes_the_removal_audit_snapshot(fail_at, failure
     records.clear()
     service.replace(replace(POLICY, version=4, assignments=()))
     assert [e.action for e in records] == ["install"]
+
+
+def test_provisional_install_event_stays_suspended_when_revoke_audit_fails():
+    """An install event is provisional until replace() returns cleanly."""
+    recorded = []
+
+    def audit(event):
+        recorded.append(event)
+        if event.version == 2 and event.action == "revoke":
+            raise OSError("revoke audit failed after provisional install")
+
+    service = TaskService(POLICY, audit=audit, clock=lambda: 100)
+    old_builder = _bind(service, TASK, BUILDER, 1)
+    added = replace(BUILDER, session="provisional-session")
+    root_v2 = replace(ROOT, grants=GRANTS | {(added, Right.DISCOVER), (added, Right.READ)})
+    v2 = replace(
+        POLICY,
+        version=2,
+        assignments=(Assignment(BUILDER, 180, ALL), Assignment(added, 180, ALL)),
+        resources=(root_v2,),
+    )
+    recorded.clear()
+    with pytest.raises(OSError, match="revoke audit failed"):
+        service.replace(v2)
+
+    # Sink observed the provisional install(allowed=True) AND the failed revoke.
+    assert [(e.action, e.actor, e.version, e.allowed) for e in recorded] == [
+        ("install", None, 2, True),
+        ("revoke", REVIEWER, 2, True),
+    ]
+    # Despite the provisional install record, v2 never activated and v1 stays suspended.
+    with pytest.raises(PermissionError):
+        old_builder.pointer()
+    with pytest.raises(PermissionError):
+        _bind(service, TASK, BUILDER, 2)
+    with pytest.raises(PermissionError):
+        _bind(service, TASK, added, 2)
+    with pytest.raises(ValueError):
+        service.replace(v2)
+
+    # Next version computes removals from v1 (last completely audited policy) and activates cleanly.
+    recorded.clear()
+    v3 = replace(v2, version=3)
+    service.replace(v3)
+    assert [(e.action, e.actor, e.version, e.allowed) for e in recorded] == [
+        ("install", None, 3, True),
+        ("revoke", REVIEWER, 3, True),
+    ]
+    assert _bind(service, TASK, added, 3).pointer() == (ROOT.resource_id, 3)
