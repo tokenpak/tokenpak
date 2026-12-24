@@ -420,6 +420,136 @@ def cmd_reroute_pack(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
+    from tokenpak.proxy._handoff_transfer import (
+        TransferBinding,
+        TransferRejectedError,
+        cancel_held_transfer,
+        confirm_held_transfer,
+        decline_held_transfer,
+        preview_held_transfer,
+        retrieve_committed_transfer,
+    )
+
+    hold_id = str(args.hold_id)
+    db_path = getattr(args, "db", None)
+    transfer_dir = getattr(args, "transfer_dir", None)
+    as_json = bool(getattr(args, "json", False))
+
+    if getattr(args, "retrieve", False):
+        found = retrieve_committed_transfer(
+            hold_id, audit_db_path=db_path, transfer_dir=transfer_dir
+        )
+        if found is None:
+            payload = {"status": "rejected", "reason": "transfer_not_found", "hold_id": hold_id}
+            if as_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(f"No committed transfer found for hold {hold_id}.", file=sys.stderr)
+            return 1
+        out_path = getattr(args, "out", None)
+        if out_path:
+            Path(out_path).write_text(
+                json.dumps({"pak": found.pak, "seed_prompt": found.seed_prompt}, indent=2),
+                encoding="utf-8",
+            )
+        if as_json:
+            print(json.dumps(found.to_dict(), indent=2))
+        else:
+            print(found.seed_prompt)
+        return 0
+
+    if getattr(args, "cancel", False):
+        res = cancel_held_transfer(
+            hold_id,
+            audit_db_path=db_path,
+            expected_generation=getattr(args, "generation", None),
+        )
+        if as_json:
+            print(json.dumps(res.to_dict(), indent=2))
+        else:
+            print(f"{res.status}: {res.reason} ({res.hold_id})")
+        return 0 if res.status == "cancelled" else 1
+
+    if getattr(args, "decline", False):
+        res = decline_held_transfer(hold_id, audit_db_path=db_path)
+        if as_json:
+            print(json.dumps(res.to_dict(), indent=2))
+        else:
+            print(f"{res.status}: {res.reason} ({res.hold_id})")
+        return 0 if res.status == "declined" else 1
+
+    destination = getattr(args, "destination", None) or ""
+    if getattr(args, "confirm", False):
+        generation = getattr(args, "generation", None)
+        seed_digest = getattr(args, "seed_digest", None) or ""
+        expires_at = getattr(args, "expires_at", None)
+        if generation is None or not seed_digest or not destination or expires_at is None:
+            print(
+                "Error: --confirm requires --destination, --generation, --seed-digest, and --expires-at.",
+                file=sys.stderr,
+            )
+            return 2
+        binding = TransferBinding(
+            hold_id=hold_id,
+            generation=int(generation),
+            seed_digest=str(seed_digest),
+            destination=str(destination),
+            expires_at=float(expires_at),
+        )
+        out_path = getattr(args, "out", None)
+        deliver_fn = None
+        if out_path:
+
+            def _deliver_file(committed: Any) -> None:
+                Path(out_path).write_text(
+                    json.dumps(
+                        {"pak": committed.pak, "seed_prompt": committed.seed_prompt}, indent=2
+                    ),
+                    encoding="utf-8",
+                )
+
+            deliver_fn = _deliver_file
+        res = confirm_held_transfer(
+            binding,
+            audit_db_path=db_path,
+            transfer_dir=transfer_dir,
+            deliver=deliver_fn,
+        )
+        if as_json:
+            print(json.dumps(res.to_dict(), indent=2))
+        else:
+            print(f"{res.status}: {res.reason} ({res.hold_id})")
+        return 0 if res.status == "transferred" else 1
+
+    # Default action: offline local preview (sends nothing, writes no approval).
+    try:
+        preview = preview_held_transfer(
+            hold_id,
+            destination=destination,
+            audit_db_path=db_path,
+        )
+    except TransferRejectedError as exc:
+        if as_json:
+            print(
+                json.dumps({"status": "rejected", "reason": exc.code, "hold_id": hold_id}, indent=2)
+            )
+        else:
+            print(f"Transfer preview refused ({exc.code}).", file=sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps(preview.to_dict(), indent=2))
+    else:
+        b = preview.binding
+        print(
+            f"Offline Transfer Preview: hold={b.hold_id} gen={b.generation} "
+            f"dest={b.destination} digest={b.seed_digest[:16]}..."
+        )
+        print("-" * 64)
+        print(preview.seed_prompt)
+    return 0
+
+
 def build_reroute_parser(sub: Any) -> None:
     """Register the ``tokenpak reroute`` subcommand family on ``sub``."""
     p_rr = sub.add_parser(
@@ -545,6 +675,48 @@ def build_reroute_parser(sub: Any) -> None:
     )
     p_pack.add_argument("--json", action="store_true", help="Emit JSON output")
     p_pack.set_defaults(func=cmd_reroute_pack)
+
+    # transfer (offline local preview & confirmed mutually-exclusive held-request handoff)
+    p_xfer = rrsub.add_parser(
+        "transfer",
+        help="Offline local preview or confirmed mutually-exclusive handoff of a held request",
+    )
+    p_xfer.add_argument("--hold-id", required=True, help="Pending hold ID (tpg_...)")
+    p_xfer.add_argument("--destination", default="", help="Target destination identifier")
+    mode_grp = p_xfer.add_mutually_exclusive_group()
+    mode_grp.add_argument(
+        "--preview", action="store_true", help="Build an ephemeral local preview (default)"
+    )
+    mode_grp.add_argument(
+        "--confirm",
+        action="store_true",
+        help="Confirm and commit transfer bound to hold ID, generation, digest, and destination",
+    )
+    mode_grp.add_argument(
+        "--decline",
+        action="store_true",
+        help="Decline transfer and leave the hold pending",
+    )
+    mode_grp.add_argument(
+        "--cancel",
+        action="store_true",
+        help="Cancel the held request and end both replay and transfer",
+    )
+    mode_grp.add_argument(
+        "--retrieve",
+        action="store_true",
+        help="Retrieve the committed seed for an already-transferred hold",
+    )
+    p_xfer.add_argument("--generation", type=int, default=None, help="Bound hold generation")
+    p_xfer.add_argument("--seed-digest", default="", help="Bound SHA-256 seed digest")
+    p_xfer.add_argument("--expires-at", type=float, default=None, help="Bound hold expiry epoch")
+    p_xfer.add_argument("--db", default=None, help="Path to spend_guard.db")
+    p_xfer.add_argument(
+        "--transfer-dir", default=None, help="Directory for committed transfer seeds"
+    )
+    p_xfer.add_argument("--out", default=None, help="Optional file destination for seed delivery")
+    p_xfer.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_xfer.set_defaults(func=_cmd_reroute_transfer)
 
     # Default when `tokenpak reroute` is invoked with no subcommand -> status
     p_rr.add_argument("--hours", type=int, default=24, help=argparse.SUPPRESS)
