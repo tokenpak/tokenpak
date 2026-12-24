@@ -28,6 +28,7 @@ from tokenpak.proxy.provider_paths import (
     TOKEN_COUNT_SOURCE_HEADER,
     TOKEN_COUNTER_HEADER,
     has_unsafe_short_path,
+    is_azure_api_key_target,
     is_dlp_scanned_target,
     is_model_inference_target,
     is_models_catalog_path,
@@ -2208,7 +2209,11 @@ class TestDR2Round2Regressions:
         assert raw == b"".join(chunks)
         assert headers.get("Transfer-Encoding") == "chunked"
         assert headers.get_all("X-Request-ID") == ["anth-chunked-ok"]
+        deadline = time.monotonic() + 2.0
         rec = loopback_env.proxy.get_session_receipt(sid)
+        while rec is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+            rec = loopback_env.proxy.get_session_receipt(sid)
         assert rec is not None and rec.outcome == "forwarded"
         assert loopback_env.proxy.session["requests"] == 0
 
@@ -3303,8 +3308,169 @@ class TestDR2Round5Regressions:
         )
         assert status == 404
         assert secret_key.encode() not in raw
+        assert all(secret_key not in str(v) for _, v in hdrs.items())
         err = json.loads(raw)["error"]
         assert err["type"] == "unsupported_path"
         assert err["path"] == "/v1/models/m:otherOp"
         assert hdrs.get(PROXY_ID_HEADER)
         assert loopback_env.total_upstream_requests() == 0
+
+
+# ---------------------------------------------------------------------------
+# 11. DR-2 Round 6 regressions: Groq /openai/v1 api-key exclusion, Azure
+#     host coverage, and openai/codex scope anchors + version-like ID guard
+# ---------------------------------------------------------------------------
+
+
+class TestDR2Round6Regressions:
+    def test_azure_api_key_target_excludes_groq_and_covers_foundry_and_sovereign_hosts(
+        self, loopback_env: LoopbackEnv, monkeypatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        # Positive Azure hosts (commercial, AI Foundry, sovereign US/CN) + custom_provider.base_url
+        for url in (
+            "https://my-res.openai.azure.com/openai/responses?api-version=2025-04-01-preview",
+            "https://my-res.openai.azure.com/openai/v1/responses",
+            "https://my-res.cognitiveservices.azure.com/openai/deployments/gpt-4o/chat/completions",
+            "https://my-res.services.ai.azure.com/models/chat/completions",
+            "https://my-res.openai.azure.us/openai/deployments/gpt-4o/chat/completions",
+            "https://my-res.openai.azure.cn/openai/deployments/gpt-4o/chat/completions",
+        ):
+            assert is_azure_api_key_target(url), url
+
+        foundry_custom = SimpleNamespace(base_url="https://my-res.services.ai.azure.com")
+        assert is_azure_api_key_target(
+            "http://127.0.0.1:9999/models/chat/completions", custom_provider=foundry_custom
+        )
+
+        # Negative cases: Groq /openai/v1/..., OpenAI, Anthropic, loopback /openai/v1/...
+        for bad_url in (
+            "https://api.groq.com/openai/v1/chat/completions",
+            "https://api.openai.com/v1/responses",
+            "https://api.openai.com/openai/responses",
+            "https://api.anthropic.com/v1/messages",
+            "http://127.0.0.1:9999/openai/v1/chat/completions",
+        ):
+            assert not is_azure_api_key_target(bad_url), bad_url
+
+        # Loopback: Groq /openai/v1/chat/completions (intercepted) with bare api-key -> 401, 0 sends.
+        import httpx
+
+        groq_recorded: list[httpx.Request] = []
+        mock_transport = httpx.MockTransport(
+            lambda req: (groq_recorded.append(req), httpx.Response(200, json={"ok": True}))[1]
+        )
+        pool = loopback_env.proxy._connection_pool
+        with monkeypatch.context() as mp:
+            mp.setenv("TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS", "api.groq.com,127.0.0.1")
+            mp.setattr(
+                loopback_env.proxy,
+                "_intercept_hosts",
+                set(loopback_env.proxy._intercept_hosts) | {"api.groq.com"},
+            )
+            mp.setattr(pool, "_make_client", lambda: httpx.Client(transport=mock_transport))
+            with pool._lock:
+                old_groq = pool._clients.pop("api.groq.com", None)
+            try:
+                status, _, raw = loopback_env.request(
+                    "POST",
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    body={
+                        "model": "llama-3.3-70b-versatile",
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                    headers={"api-key": "groq-bogus-key-synthetic"},
+                )
+                assert status == 401
+                assert b"groq-bogus-key-synthetic" not in raw
+                assert groq_recorded == []
+            finally:
+                with pool._lock:
+                    mock_client = pool._clients.pop("api.groq.com", None)
+                    if old_groq is not None:
+                        pool._clients["api.groq.com"] = old_groq
+                if mock_client is not None:
+                    mock_client.close()
+
+        # Also verify loopback /openai/v1/chat/completions rejects bare api-key with 401.
+        loopback_env.reset_all()
+        with monkeypatch.context() as mp:
+            mp.setenv("TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS", "127.0.0.1")
+            status, _, _ = loopback_env.request(
+                "POST",
+                f"{loopback_env.openai.base_url}/openai/v1/chat/completions",
+                body={"model": "llama-3.3-70b", "messages": [{"role": "user", "content": "hi"}]},
+                headers={"api-key": "groq-bogus-key-synthetic"},
+            )
+        assert status == 401
+        assert loopback_env.total_upstream_requests() == 0
+
+    @pytest.mark.parametrize(
+        ("url_for_unit", "loopback_path", "req_headers"),
+        [
+            (
+                "https://res.openai.azure.com/openai/threads/thread_123/messages?api-version=2024-05-01-preview",
+                "/openai/threads/thread_123/messages?api-version=2024-05-01-preview",
+                {"api-key": "azure-test-key-synthetic-0002"},
+            ),
+            (
+                "https://gateway.ai.cloudflare.com/v1/acct123/my-gw/openai/threads/thread_123/messages",
+                "/v1/acct123/my-gw/openai/threads/thread_123/messages",
+                OPENAI_HEADERS,
+            ),
+            (
+                "https://api.openai.com/v1/threads/v1/messages",
+                "/v1/threads/v1/messages",
+                OPENAI_HEADERS,
+            ),
+        ],
+    )
+    def test_prefixed_resource_namespaces_and_version_like_ids_do_not_bill_inference(
+        self,
+        loopback_env: LoopbackEnv,
+        monkeypatch,
+        url_for_unit: str,
+        loopback_path: str,
+        req_headers: dict[str, str],
+    ) -> None:
+        assert not is_model_inference_target("POST", url_for_unit)
+
+        loopback_env.reset_all()
+        monkeypatch.setenv("TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS", "127.0.0.1")
+        loopback_env.openai.behavior = FakeVendorBehavior(
+            status=200,
+            body=b'{"id":"msg_1","object":"thread.message","content":[]}',
+        )
+        status, _, _ = loopback_env.request(
+            "POST",
+            f"{loopback_env.openai.base_url}{loopback_path}",
+            body={"role": "user", "content": "hello thread"},
+            headers=req_headers,
+        )
+        assert status == 200, loopback_path
+        assert len(loopback_env.openai.recorded) == 1
+        assert loopback_env.proxy.session["requests"] == 0
+
+    def test_scope_anchors_preserve_all_legitimate_inference_routes_and_reject_empty_ft_segments(
+        self,
+    ) -> None:
+        for url in (
+            "https://gateway.ai.cloudflare.com/v1/acct123/files/groq/chat/completions",
+            "https://gateway.ai.cloudflare.com/v1/acct123/batches/groq/chat/completions",
+            "https://gateway.ai.cloudflare.com/v1/acct123/threads/groq/chat/completions",
+            "https://gateway.ai.cloudflare.com/v1/acct123/responses/groq/chat/completions",
+            "https://gateway.ai.cloudflare.com/v1/acct123/openai/groq/chat/completions",
+            "https://my-res.openai.azure.com/openai/deployments/d/chat/completions",
+            "https://my-res.openai.azure.com/openai/responses?api-version=2025-04-01-preview",
+            "https://api.groq.com/openai/v1/chat/completions",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            "https://custom.example.com/threads/v1/chat/completions",
+            "https://chatgpt.com/backend-api/codex/responses",
+            "https://chatgpt.com/backend-api/codex/responses/compact",
+        ):
+            assert is_model_inference_target("POST", url), url
+
+        assert not is_models_catalog_path("/v1/models/ft:")
+        assert not is_models_catalog_path("/v1/models/ft::x")
+        assert is_models_catalog_path("/v1/models/ft:gpt-4o-mini-2024-07-18:example:demo:abc123")

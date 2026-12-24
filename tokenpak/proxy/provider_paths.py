@@ -43,11 +43,37 @@ _ANTHROPIC_MESSAGES_COMPAT_SUBPATHS = frozenset({"missing-cache", "partial", "re
 
 # API version segments (e.g. v1, v1beta, v1beta1, v1alpha, v2).
 _API_VERSION_RE = re.compile(r"^v\d+(?:(?:alpha|beta)\d*)?$", re.IGNORECASE)
+_SCOPE_ANCHORS = frozenset({"openai", "codex"})
 _NAMESPACE_ROOT_EXCLUSIONS = frozenset(
     {"messages", "completions", "threads", "responses", "batches", "files"}
 )
 _UNVERSIONED_NON_GATEWAY_PREFIXES = frozenset(
     {"threads", "batches", "files", "responses", "messages", "chat"}
+)
+_AZURE_HOST_SUFFIXES = (
+    ".openai.azure.com",
+    ".openai.azure.us",
+    ".openai.azure.cn",
+    ".cognitiveservices.azure.com",
+    ".services.ai.azure.com",
+)
+_NON_AZURE_PROVIDER_HOSTS = (
+    "api.groq.com",
+    "api.openai.com",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+    "aiplatform.googleapis.com",
+    "api.mistral.ai",
+    "api.deepseek.com",
+    "api.x.ai",
+    "openrouter.ai",
+    "api.together.xyz",
+    "api.fireworks.ai",
+    "api.perplexity.ai",
+    "chatgpt.com",
+)
+_AZURE_OPENAI_PATH_SEGMENTS = frozenset(
+    {"deployments", "responses", "assistants", "threads", "files", "batches"}
 )
 
 _GEMINI_POST_OPERATIONS = frozenset(
@@ -301,14 +327,15 @@ def _is_safe_id_segment(segment: str) -> bool:
 
 def _is_catalog_model_id(segment: str) -> bool:
     """Return True for a valid single-segment model ID (including OpenAI ``ft:...`` IDs),
-    excluding bare ``ft:``, non-``ft:`` colon segments, and Gemini RPC ``{model}:{operation}``."""
+    excluding bare ``ft:``, empty colon segments, non-``ft:`` colon segments, and
+    Gemini RPC ``{model}:{operation}``."""
     if not _is_safe_id_segment(segment):
         return False
     if ":" in segment:
-        if not segment.startswith("ft:") or len(segment) <= 3 or segment.endswith(":"):
+        colon_parts = segment.split(":")
+        if colon_parts[0] != "ft" or len(colon_parts) < 2 or any(not p for p in colon_parts):
             return False
-        _, _, suffix = segment.rpartition(":")
-        if not suffix or suffix in _GEMINI_POST_OPERATIONS:
+        if colon_parts[-1] in _GEMINI_POST_OPERATIONS:
             return False
     return True
 
@@ -519,24 +546,47 @@ def is_token_count_target(target_url: str) -> bool:
     return "/models/" in decoded and _gemini_operation_name(decoded) == "countTokens"
 
 
+def _is_azure_host(host: str) -> bool:
+    return bool(host) and any(host.endswith(suffix) for suffix in _AZURE_HOST_SUFFIXES)
+
+
+def _is_known_non_azure_host(host: str) -> bool:
+    if not host:
+        return False
+    return any(
+        host == domain or host.endswith(f".{domain}") for domain in _NON_AZURE_PROVIDER_HOSTS
+    )
+
+
+def _is_scope_anchor(segment: str) -> bool:
+    return segment in _SCOPE_ANCHORS or bool(_API_VERSION_RE.fullmatch(segment))
+
+
 def is_azure_api_key_target(target_url: str, custom_provider: object | None = None) -> bool:
     """Return True when *target_url* (or *custom_provider*) targets Azure OpenAI / AI Foundry,
-    where native ``api-key`` header authentication is valid."""
+    where native ``api-key`` header authentication is valid.
+
+    Recognizes Azure hosts (``*.openai.azure.{com,us,cn}``,
+    ``*.cognitiveservices.azure.com``, ``*.services.ai.azure.com``), Azure custom
+    provider base URLs, and true Azure ``/openai/{deployments,responses,assistants,
+    threads,files,batches}`` path shapes on non-vendor hosts (explicitly excluding
+    ``/openai/v1/...`` such as Groq and known non-Azure provider hosts).
+    """
     host = (urlsplit(target_url).hostname or "").lower()
-    if host.endswith(".openai.azure.com") or host.endswith(".cognitiveservices.azure.com"):
+    if _is_azure_host(host):
         return True
-    parts = [p for p in _normalized_outbound_path(target_url).split("/") if p]
-    if parts and parts[0] == "openai":
-        return True
-    for idx, seg in enumerate(parts[:-1]):
-        if seg == "openai" and parts[idx + 1] == "deployments":
-            return True
+    if _is_known_non_azure_host(host):
+        return False
     if custom_provider is not None:
         base_url = getattr(custom_provider, "base_url", "") or ""
         base_host = (urlsplit(str(base_url)).hostname or "").lower()
-        if base_host.endswith(".openai.azure.com") or base_host.endswith(
-            ".cognitiveservices.azure.com"
-        ):
+        if _is_azure_host(base_host):
+            return True
+    parts = [p for p in _normalized_outbound_path(target_url).split("/") if p]
+    if len(parts) >= 2 and parts[0] == "openai" and parts[1] in _AZURE_OPENAI_PATH_SEGMENTS:
+        return True
+    for idx, seg in enumerate(parts[:-1]):
+        if seg == "openai" and parts[idx + 1] == "deployments":
             return True
     return False
 
@@ -546,25 +596,39 @@ def _is_inside_non_inference_namespace(parts: list[str], tail_len: int) -> bool:
     (``messages``, ``completions``, ``chat/completions``, ``threads``, ``responses``,
     ``batches``, ``files``) before the terminal inference segment(s).
 
-    Evaluated relative to the rightmost API version segment (``v1``, ``v1beta1``, ...)
-    so upstream mount prefixes before ``v1`` (``/threads/v1/chat/completions``) and
-    Cloudflare AI Gateway names at index 1 after ``v1``
-    (``/v1/{acct}/files/groq/chat/completions``) are never misclassified as resource
-    containers.
+    Scans left-to-right across scope anchors (``v1``, ``v1beta1``, ..., ``openai``,
+    ``codex``): once an anchor is immediately followed by a non-inference namespace
+    prefix, later segments (including version-like resource IDs such as
+    ``/v1/threads/v1/messages``) cannot reset the anchor. Upstream mount prefixes
+    before the first anchor (``/threads/v1/chat/completions``) and Cloudflare AI
+    Gateway slugs at index 1 after ``v1`` (``/v1/{acct}/files/groq/chat/completions``)
+    remain inference targets.
     """
-    ver_idx = -1
-    for idx in range(len(parts) - 1, -1, -1):
-        if _API_VERSION_RE.fullmatch(parts[idx]):
-            ver_idx = idx
-            break
-    scope = parts[ver_idx + 1 :] if ver_idx >= 0 else parts
-    if len(scope) <= tail_len:
+    prefix_end = len(parts) - tail_len
+    if prefix_end <= 0:
         return False
-    prefix = scope[:-tail_len]
-    if prefix[0] in _NAMESPACE_ROOT_EXCLUSIONS:
-        return True
-    if len(prefix) >= 2 and prefix[:2] == ["chat", "completions"]:
-        return True
+
+    anchor_idx = -1
+    for idx in range(prefix_end):
+        if anchor_idx >= 0:
+            ns_start = anchor_idx + 1
+            if ns_start < prefix_end:
+                if parts[ns_start] in _NAMESPACE_ROOT_EXCLUSIONS:
+                    return True
+                if ns_start + 1 < prefix_end and parts[ns_start : ns_start + 2] == [
+                    "chat",
+                    "completions",
+                ]:
+                    return True
+        if _is_scope_anchor(parts[idx]):
+            anchor_idx = idx
+
+    ns_start = anchor_idx + 1 if anchor_idx >= 0 else 0
+    if ns_start < prefix_end:
+        if parts[ns_start] in _NAMESPACE_ROOT_EXCLUSIONS:
+            return True
+        if ns_start + 1 < prefix_end and parts[ns_start : ns_start + 2] == ["chat", "completions"]:
+            return True
     return False
 
 
