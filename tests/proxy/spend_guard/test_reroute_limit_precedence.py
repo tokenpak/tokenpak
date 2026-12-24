@@ -933,6 +933,41 @@ def test_explicit_skip_is_bound_to_the_original_destination(rig, monkeypatch):
     assert len(r.sent) == 1 and r.holds == ["consumed"]
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("mode", ["off", "advise", "enforce"])
+def test_replay_when_the_monitor_path_is_unavailable(rig, monkeypatch, mode, wrapped):
+    """An optional forecast cannot strand an approved request or block a local estimate."""
+    from tokenpak.proxy import config
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+
+    def unavailable():
+        raise PermissionError("monitor directory unavailable")
+
+    def reply(text):
+        return r.post(_request(messages=[{"role": "user", "content": text}]))
+
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+    # Remove the fixture's fixed path to exercise the dynamic module attribute.
+    monkeypatch.delattr(config, "MONITOR_DB")
+    monkeypatch.setattr(config, "_resolve_monitor_db", unavailable)
+    assert reply("[TPK: estimate=on] yes").status_code == 200
+    assert (r.holds, r.sent) == (["pending"], [])
+    response = reply("yes")
+    if mode == "enforce":
+        assert response.status_code == 402
+        assert (r.holds, r.sent) == (["pending"], [])
+        response = reply("[TPK: allow=once reroute=skip] continue")
+    assert response.status_code == 200
+    assert (r.holds, r.sent, r.handoffs) == (["consumed"], [stored], [])
+
+
 def test_replay_forecast_error_preserves_the_hold(rig, monkeypatch):
     from tokenpak.proxy import reroute
 

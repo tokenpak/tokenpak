@@ -73,7 +73,6 @@ def _replay_pause(
 ) -> GuardOutcome | None:
     """Recheck the current reroute policy on held bytes, before consuming the hold."""
     from tokenpak.core import shared_json
-    from tokenpak.proxy.config import MONITOR_DB
     from tokenpak.proxy.reroute import (
         build_reroute_block_response,
         checked_decision,
@@ -106,6 +105,10 @@ def _replay_pause(
             or isinstance(payload.get("input"), (list, str))
         ):
             return None
+        # Importing MONITOR_DB resolves a path on disk. Only the forecast
+        # needs it, and an unavailable advisory forecast must stay optional.
+        from tokenpak.proxy.config import MONITOR_DB
+
         return evaluate_reroute(
             {**payload, "model": held.model},
             db_path=MONITOR_DB,
