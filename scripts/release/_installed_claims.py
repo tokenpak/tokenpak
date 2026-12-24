@@ -86,8 +86,28 @@ class _ParsedValid(Exception):
     """Raised by parse-only sentinels immediately after downstream argument validation."""
 
 
+def _parse_with_selected_subparsers(parser, args):
+    """Parse `args` while recording every `_SubParsersAction` choice, even with `dest=SUPPRESS`."""
+    selected = []
+    orig_call = argparse._SubParsersAction.__call__
+
+    def _recording_call(self, parser_obj, namespace, values, option_string=None):
+        if values and values[0] in self._name_parser_map:
+            selected.append((values[0], self._name_parser_map[values[0]]))
+        else:
+            selected.append((None, None))
+        return orig_call(self, parser_obj, namespace, values, option_string)
+
+    argparse._SubParsersAction.__call__ = _recording_call
+    try:
+        ns = parser.parse_args(args)
+    finally:
+        argparse._SubParsersAction.__call__ = orig_call
+    return ns, selected
+
+
 def _selected_subparser(parser, ns):
-    """Return `(command_path, subparser)` selected by `ns`."""
+    """Fallback walk for subparsers recorded on `ns` by custom `_SubParsersAction` subclasses."""
     current = parser
     path = []
     while True:
@@ -278,7 +298,7 @@ def _accepts(parser, args, *, verified_top_flags=frozenset()):
         return any(args[-1] in action.option_strings for action in parser._actions)
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         try:
-            ns = parser.parse_args(args)
+            ns, selected = _parse_with_selected_subparsers(parser, args)
         except SystemExit as exc:
             return (
                 exc.code == 0
@@ -290,7 +310,12 @@ def _accepts(parser, args, *, verified_top_flags=frozenset()):
             )
         except argparse.ArgumentError:
             return False
-    path, subparser = _selected_subparser(parser, ns)
+    if any(sub is None for _, sub in selected):
+        return False
+    path = tuple(name for name, _ in selected)
+    subparser = selected[-1][1] if selected else parser
+    extra_path, subparser = _selected_subparser(subparser, ns)
+    path = path + extra_path
     remainder_actions = [
         action for action in subparser._actions if action.nargs == argparse.REMAINDER
     ]

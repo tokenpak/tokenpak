@@ -385,6 +385,104 @@ def test_accepts_rejects_unverified_remainder_arguments_by_default():
     assert worker._accepts(parser, ["fwd", "sub", "--obsolete", "value"]) is False
 
 
+def test_accepts_rejects_unverified_remainder_under_suppressed_subparsers():
+    # Single-level default add_subparsers() (dest=argparse.SUPPRESS)
+    single = argparse.ArgumentParser()
+    subparsers = single.add_subparsers()
+    fwd = subparsers.add_parser("fwd")
+    fwd.add_argument("rest", nargs=argparse.REMAINDER)
+    ok = subparsers.add_parser("ok")
+    ok.add_argument("--json", action="store_true")
+    assert worker._accepts(single, ["fwd"]) is True
+    assert worker._accepts(single, ["fwd", "sub", "--obsolete", "value"]) is False
+    assert worker._accepts(single, ["ok", "--json"]) is True
+    assert worker._accepts(single, ["ok", "--bogus"]) is False
+
+    # Arbitrarily nested suppressed-dest subparsers with global + intermediate options
+    nested = argparse.ArgumentParser()
+    nested.add_argument("--flag", action="store_true")
+    outer = nested.add_subparsers().add_parser("outer")
+    outer.add_argument("--opt", action="store_true")
+    inner_sp = outer.add_subparsers()
+    inner = inner_sp.add_parser("inner")
+    inner.add_argument("rest", nargs=argparse.REMAINDER)
+    leaf = inner_sp.add_parser("leaf")
+    leaf.add_argument("--check", action="store_true")
+    assert worker._accepts(nested, ["--flag", "outer", "--opt", "inner"]) is True
+    assert (
+        worker._accepts(nested, ["--flag", "outer", "--opt", "inner", "sub", "--obsolete", "value"])
+        is False
+    )
+    assert worker._accepts(nested, ["--flag", "outer", "--opt", "leaf", "--check"]) is True
+    assert worker._accepts(nested, ["--flag", "outer", "--opt", "leaf", "--bogus"]) is False
+
+
+def test_creds_validation_has_zero_side_effects(tmp_path, monkeypatch):
+    from tokenpak import _cli_core
+    from tokenpak.creds import cli as creds_cli
+    from tokenpak.creds import providers as creds_providers
+    from tokenpak.creds import router as creds_router
+    from tokenpak.creds import tester as creds_tester
+
+    monkeypatch.setattr(creds_cli.store, "CONFIG_PATH", tmp_path / "credentials.toml")
+    monkeypatch.setattr(creds_cli.store, "load", lambda: pytest.fail("read credentials store"))
+    monkeypatch.setattr(creds_cli.store, "save", lambda *a, **kw: pytest.fail("wrote store"))
+    monkeypatch.setattr(
+        creds_providers, "discover_all", lambda *a, **kw: pytest.fail("ran provider discovery")
+    )
+    monkeypatch.setattr(creds_tester, "test", lambda *a, **kw: pytest.fail("ran live cred probe"))
+
+    orig_select = creds_router.select
+    orig_discover = creds_cli.discover_all
+    orig_add = creds_cli.store.add
+    parser = _cli_core.build_parser()
+
+    cases = [
+        (["creds"], True),
+        (["creds", "list"], True),
+        (["creds", "doctor"], True),
+        (["creds", "route", "example.org", "--caller", "foo", "--tag", "bar"], True),
+        (["creds", "route", "example.org", "--obsolete", "value"], False),
+        (["creds", "add"], True),
+        (
+            [
+                "creds",
+                "add",
+                "--id",
+                "work",
+                "--platform",
+                "openai",
+                "--kind",
+                "api_key",
+                "--key",
+                "sk-test",
+            ],
+            True,
+        ),
+        (["creds", "add", "--id", "work", "--obsolete", "foo"], False),
+        (["creds", "test", "my-id"], True),
+        (["creds", "remove", "my-id"], True),
+        (
+            [
+                "--db",
+                str(tmp_path / "ignored.db"),
+                "creds",
+                "route",
+                "example.org",
+                "--obsolete",
+                "v",
+            ],
+            False,
+        ),
+    ]
+    for argv, expected in cases:
+        assert worker._accepts(parser, argv) is expected
+    assert list(tmp_path.rglob("*")) == []
+    assert creds_router.select is orig_select
+    assert creds_cli.discover_all is orig_discover
+    assert creds_cli.store.add is orig_add
+
+
 @pytest.mark.parametrize(
     ("words", "accepted"),
     [
