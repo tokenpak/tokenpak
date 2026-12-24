@@ -55,6 +55,15 @@ def _remember_skip(route: str, tip: _TIPDirective | None) -> None:
         HELD_ROUTE.set(json.dumps([*json.loads(route), "reroute=skip"]))
 
 
+def _forget_spent_skip() -> None:
+    """Drop just the provisional skip when the final model finds a used approval."""
+    from tokenpak.proxy.tokenpak_guard.pending import HELD_ROUTE
+
+    route = json.loads(HELD_ROUTE.get())
+    if route[3:] == ["reroute=skip"]:
+        HELD_ROUTE.set(json.dumps(route[:3]))
+
+
 def _replay_pause(
     held: PendingRequest,
     body: bytes,

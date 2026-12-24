@@ -3472,7 +3472,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     parse_and_strip_tip_header as _rr_strip_tip,
                                 )
 
-                                if _sg_wrapped_command is not None:
+                                # A merged reply lookup can start after the first
+                                # block. Still strip a leading control on a forward.
+                                if _sg_wrapped_command is not None and _before.stripped != body:
                                     _rr_stripped = _before.stripped
                                 else:
                                     _, _rr_stripped = _rr_strip_tip(body)
@@ -4366,8 +4368,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         # hold, the held body. The proxy sends its own copy of
                         # these bytes and refuses every other body.
                         _chosen = _sg_outcome.body
-                        if _sg_custom_evaluate is not None and not (
-                            _chosen is None or _chosen == body
+                        # Stripping a control reply can yield the exact bytes
+                        # of the approved hold. It is still a replay.
+                        if (
+                            _sg_custom_evaluate is not None
+                            and _chosen is not None
+                            and (
+                                _chosen != body
+                                or (
+                                    _sg_outcome.kind == "replay"
+                                    and _sg_bodies.is_approved_hold(_chosen)
+                                )
+                            )
                         ):
                             _sg_held = None
                             _sg_next = None

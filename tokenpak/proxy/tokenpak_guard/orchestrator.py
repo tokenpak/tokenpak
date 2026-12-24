@@ -1872,6 +1872,14 @@ def _admit_final(
         try:
             from .approvals import _DEFAULT_REMEMBER_REPLY
 
+            # The host saw the directive before final-model deduplication.
+            # Neither a repeated turn nor a lost claim may give a new hold
+            # the skip that belonged to the original approval.
+            if _spent:
+                from tokenpak.proxy.held_route import _forget_spent_skip
+
+                _forget_spent_skip()
+
             _patched_remember = (
                 getattr(type(approvals), "remember_reply", None) is not _DEFAULT_REMEMBER_REPLY
             )
