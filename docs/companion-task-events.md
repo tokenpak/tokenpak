@@ -196,10 +196,11 @@ re-enroll over an existing book as recovery; reconcile the database and
 external checkpoint explicitly before opening a fresh `ReviewBook`.
 
 On restart supply the retained checkpoint to `ReviewBook`. Missing records,
-failed transactions, tampered hold rows, non-SQLite/corrupt replacement files
-and mismatched checkpoints audit `review_integrity` and block a successful
-rehearsal (raising `ReviewIntegrityError` on `hold`/`verify`). Operating modes
-are explicit:
+failed transactions, tampered hold rows, mismatched checkpoints and (for
+established mailboxes or mailboxes reopened with a retained `store_id`)
+non-SQLite or corrupt database files audit `review_integrity` and block a
+successful rehearsal (raising `ReviewIntegrityError` on `hold`/`verify`).
+Operating modes are explicit:
 - **Unwitnessed mode (`require_witness=False`, default):** detects single-side
   rollback, database tampering relative to the retained external checkpoint,
   and preflight/in-lock witness inconsistency (if either observation supplies
@@ -211,13 +212,17 @@ are explicit:
   `persist_checkpoint` to hand the initial checkpoint to the external witness
   before commit, and when `verify_checkpoint` is configured, enrollment also
   verifies `(checkpoint, 0)` before commit (raising `CheckpointDivergenceError`
-  if bootstrap verification fails). Every subsequent `hold`, `verify` and
-  `rehearse` requires an independent witness outside the rolled-back storage
-  domain — either `verify_checkpoint(checkpoint, generation) -> True` or
-  non-`None` matching `Authority.expected_checkpoint` across both preflight and
-  in-lock observations. Missing, inconsistent or unreachable witness or
-  authority observations in either phase audit `review_integrity` and fail
-  closed with `ReviewIntegrityError` (`Rehearsal(False)` on `rehearse`).
+  if bootstrap verification fails). Because `persist_checkpoint(cp)` does not
+  carry a generation argument, preventing re-enrollment after a joint rollback
+  to pre-enrollment requires the host witness to treat generation-0 persistence
+  as create-only per scope (refusing to overwrite an existing scope record).
+  Every subsequent `hold`, `verify` and `rehearse` requires an independent
+  witness outside the rolled-back storage domain — either
+  `verify_checkpoint(checkpoint, generation) -> True` or non-`None` matching
+  `Authority.expected_checkpoint` across both preflight and in-lock
+  observations. Missing, inconsistent or unreachable witness or authority
+  observations in either phase audit `review_integrity` and fail closed with
+  `ReviewIntegrityError` (`Rehearsal(False)` on `rehearse`).
 
 Each operation requires current read and review rights from the existing
 task service. The host supplies the verified actor's numeric account, the
@@ -262,13 +267,16 @@ Direct file access or a shared OS account defeats this isolation.
 To distinguish initial provisioning from loss or replacement of an established
 database across restarts, call `TaskMailbox.provision(path)` once (which stages
 and initializes the database in a private sibling file and publishes it via a
-non-overwriting atomic link, never unlinking an existing database at `path`)
-and retain its random `store_id` independently, then reopen with `store_id=...`.
-Passing `create_if_missing=False` alone prevents creating a missing file but
-cannot prove store identity across restarts without a retained `store_id`.
-Once a mailbox is established or reopened with `store_id`, missing, corrupt,
-non-SQLite or mismatched database files raise `MailboxUnavailableError` without
-creating an empty database.
+non-overwriting atomic hard link (`os.link`), never unlinking an existing
+database at `path`) and retain its random `store_id` independently, then reopen
+with `store_id=...`. Because `provision()` relies on hard links, it requires a
+hard-link-capable filesystem (NTFS or standard POSIX filesystems) and fails
+closed with `sqlite3.OperationalError` on filesystems without hard-link support
+(such as FAT/exFAT or some network/FUSE mounts). Passing `create_if_missing=False`
+alone prevents creating a missing file but cannot prove store identity across
+restarts without a retained `store_id`. Once a mailbox is established or
+reopened with `store_id`, missing, corrupt, non-SQLite or mismatched database
+files raise `MailboxUnavailableError` without creating an empty database.
 Revocation prevents future service reads and retries but cannot recall copies
 already delivered. There is no automatic pruning, evidence export,
 cross-machine transport or client wake-up in this storage layer.

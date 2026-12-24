@@ -670,3 +670,77 @@ def test_swapped_non_sqlite_garbage_file_raises_mailbox_unavailable_error(path):
     ):
         with pytest.raises(MailboxUnavailableError):
             op()
+
+
+def test_sqlite_error_classification_primary_codes_and_post_metadata_corruption(path):
+    """Primary SQLite codes drive lock vs corruption classification, including after metadata verification."""
+    from tokenpak.companion import _task_events
+    from tokenpak.companion._task_events import MailboxUnavailableError, _transaction
+
+    # 1. Extended busy/locked primary codes (5, 6) are busy/locked; definitive non-lock codes are not
+    #    even if the error string contains the word "locked".
+    for code in (5, 6, 261, 262, 517):
+        err = sqlite3.OperationalError("generic sqlite status")
+        err.sqlite_errorcode = code
+        assert _task_events._is_busy_or_locked(err) is True
+
+    non_lock_with_text = sqlite3.OperationalError("custom message mentioning locked table")
+    non_lock_with_text.sqlite_errorcode = 1  # SQLITE_ERROR (non-lock!)
+    assert _task_events._is_busy_or_locked(non_lock_with_text) is False
+
+    corrupt_with_text = sqlite3.DatabaseError("locked page corrupted")
+    corrupt_with_text.sqlite_errorcode = 779  # SQLITE_CORRUPT_INDEX (primary 11)
+    assert _task_events._is_busy_or_locked(corrupt_with_text) is False
+
+    # 2. Corruption discovered AFTER successful metadata verification (inside yield db) maps to
+    #    MailboxUnavailableError for both SQLITE_CORRUPT (11 / 779) and SQLITE_NOTADB (26).
+    store_id = TaskMailbox.provision(path)
+    for code, msg in (
+        (11, "database disk image is malformed"),
+        (779, "database disk image is malformed"),
+        (26, "file is not a database"),
+    ):
+        with pytest.raises(MailboxUnavailableError):
+            with _transaction(path, create=False, expected_store_id=store_id):
+                err = sqlite3.DatabaseError(msg)
+                err.sqlite_errorcode = code
+                raise err
+
+    # 3. Caller IntegrityError (primary 19) and unrelated OperationalError remain unchanged!
+    with pytest.raises(sqlite3.IntegrityError):
+        with _transaction(path, create=False, expected_store_id=store_id):
+            err = sqlite3.IntegrityError("UNIQUE constraint failed")
+            err.sqlite_errorcode = 2067  # SQLITE_CONSTRAINT_UNIQUE
+            raise err
+
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error") as op_err:
+        with _transaction(path, create=False, expected_store_id=store_id):
+            err = sqlite3.OperationalError("disk I/O error")
+            err.sqlite_errorcode = 10  # SQLITE_IOERR
+            raise err
+    assert not isinstance(op_err.value, MailboxUnavailableError)
+
+
+def test_provision_link_collision_preserves_existing_destination_bytes(tmp_path, monkeypatch):
+    """Deterministically hit the os.link FileExistsError branch and prove destination bytes stay intact."""
+    target = tmp_path / "already-there.db"
+    sentinel = b"pre-existing-mailbox-bytes-must-survive"
+    target.write_bytes(sentinel)
+
+    real_lexists = os.path.lexists
+    bypassed = [False]
+
+    def fake_lexists(p):
+        if Path(p) == target and not bypassed[0]:
+            bypassed[0] = True
+            return False
+        return real_lexists(p)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os.path, "lexists", fake_lexists)
+        with pytest.raises(FileExistsError):
+            TaskMailbox.provision(target)
+
+    assert bypassed[0] is True
+    assert target.read_bytes() == sentinel
+    assert not list(tmp_path.glob("*.provision.tmp*"))

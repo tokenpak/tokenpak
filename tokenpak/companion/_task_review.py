@@ -193,8 +193,10 @@ def _book_digest(
 def _try_audit_integrity(mailbox: TaskMailbox) -> None:
     try:
         mailbox.session._audit_review_integrity()
-    except Exception:
-        # Never mask CheckpointDivergenceError or ReviewIntegrityError if auditing fails.
+    except BaseException:
+        # Best-effort audit boundary: never let a secondary exception or
+        # cancellation (e.g. asyncio.CancelledError) mask the primary
+        # CheckpointDivergenceError, ReviewIntegrityError, or primary signal.
         pass
 
 
@@ -459,6 +461,7 @@ class ReviewBook:
                 raise ReviewIntegrityError("Private review unavailable")
 
             mailbox.session._review(audit_preflight)
+            raise ReviewIntegrityError("Private review unavailable")
 
         def inspect(check: Callable[[], float]) -> None:
             if self._diverged:
@@ -466,6 +469,7 @@ class ReviewBook:
             if not mailbox._path.is_file():
                 fail_integrity()
             attempted = False
+            unavailable = False
             observed_store: list[str] = []
             try:
                 with _transaction(
@@ -594,10 +598,13 @@ class ReviewBook:
                     raise
                 if isinstance(exc, MailboxUnavailableError):
                     _try_audit_integrity(mailbox)
-                    raise ReviewIntegrityError("Private review unavailable") from None
-                if isinstance(exc, ReviewIntegrityError):
-                    _try_audit_integrity(mailbox)
-                raise
+                    unavailable = True
+                else:
+                    if isinstance(exc, ReviewIntegrityError):
+                        _try_audit_integrity(mailbox)
+                    raise
+            if unavailable:
+                raise ReviewIntegrityError("Private review unavailable")
             if mailbox._store_id is None and observed_store:
                 mailbox._store_id = observed_store[0]
             self._checkpoint = checkpoint
