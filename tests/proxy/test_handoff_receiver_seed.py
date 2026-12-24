@@ -159,3 +159,11 @@ def test_r2_b4_rendering_stage_omitted_constraint_stops_receiver_prompt(tmp_path
     assert len(_prompt) <= 260
     assert pak["reroute_metadata"]["constraints_omitted"] >= 1
     assert decision(tmp_path, pak) == (False, "stop")
+
+
+def test_r4_b1_request_truncated_stops_receiver_prompt(tmp_path):
+    """Receiver stops fail-closed when rendering truncated the user's request to fit budget."""
+    pak = build("chat", user("Publish the example."))
+    assert pak["reroute_metadata"]["request_truncated"] is False
+    pak["reroute_metadata"]["request_truncated"] = True
+    assert decision(tmp_path, pak) == (False, "stop")

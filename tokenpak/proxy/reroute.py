@@ -934,7 +934,7 @@ def _handoff_parts(
     if listed:
         header.append(("Active files: " if pivot else "Referenced files: ") + listed)
 
-    seed_prompt, rendered_constraints_omitted = _render_seed_with_stats(
+    seed_prompt, rendered_constraints_omitted, request_truncated = _render_seed_with_stats(
         seed,
         header,
         established=not pivot,
@@ -973,6 +973,7 @@ def _handoff_parts(
         seed_meta["constraints_omitted"] = (
             int(seed_meta["constraints_omitted"]) + rendered_constraints_omitted
         )
+    seed_meta["request_truncated"] = bool(request_truncated)
     pak_dict["reroute_metadata"] = {
         "source_session_id": session_id,
         "model": model,

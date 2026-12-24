@@ -1472,7 +1472,84 @@ def test_r2_b4_build_pak_records_rendering_stage_constraint_omission():
         savings_usd=0.1,
         max_summary_chars=260,
     )
-    assert "Limits" in prompt
-    assert "1 more not listed" in prompt
+    assert "Limits: 1 more not listed" in prompt
     assert len(prompt) <= 260
     assert pak["reroute_metadata"]["constraints_omitted"] >= 1
+
+
+def test_r4_b1_and_m1_long_objective_under_tight_budget_stays_within_limit_and_flags_truncation():
+    """A normal 500+ char user objective under a 260-char budget must stay <= limit,
+    preserve mandatory safety notices, drop optional sections first, and record request_truncated=True."""
+    from tokenpak.proxy.reroute import TopicDriftResult, build_reroute_handoff_pak
+
+    long_obj = (
+        "Refactor the entire billing settlement pipeline across modules "
+        + ("billing_step " * 45)
+        + "and verify idempotency."
+    )
+    body = conversation(
+        "messages",
+        user(long_obj),
+        says("Started reviewing settlement pipeline."),
+        user("Also update docs/billing.md after migration."),
+    )
+    pak, prompt = build_reroute_handoff_pak(
+        body,
+        session_id="r4-tight-obj",
+        model="claude-sonnet-4-6",
+        topic_drift=TopicDriftResult(score=0.1, label="on_topic", reason="test"),
+        tokens_shed=12_000,
+        savings_usd=0.2,
+        max_summary_chars=260,
+    )
+    assert len(prompt) <= 260
+    assert "Earlier approvals are not part of this handoff." in prompt
+    assert pak["reroute_metadata"]["request_truncated"] is True
+
+
+def test_r4_b1_randomized_render_seed_budget_property():
+    """Randomized property test across objectives, constraints, uncertain effects, follow-ups,
+    and budgets (260..2000) verifying strict <= limit, mandatory closing, and explicit flags."""
+    import random
+
+    from tokenpak.proxy._handoff_seed import HandoffSeed, _render_seed_with_stats
+
+    rng = random.Random(20261224)
+    header = [
+        "# TIP Session Handoff Pak",
+        "Carried over from session `prop-sess` (shed 42,000 raw history tokens, est. savings $0.4200).",
+        "Referenced files: billing/ledger.py, api/routes.py",
+    ]
+    for _ in range(40):
+        obj_len = rng.randint(25, 1_100)
+        objective = ("Task " + "word " * (obj_len // 5 + 1))[:obj_len].strip()
+        n_constraints = rng.randint(0, 6)
+        constraints = tuple(
+            f"Never alter table_{i} during window_{i} " + ("x" * rng.randint(0, 80))
+            for i in range(n_constraints)
+        )
+        n_uncertain = rng.randint(0, 5)
+        uncertain = tuple(f"deploy_tool_{i}: no result is recorded" for i in range(n_uncertain))
+        n_follow = rng.randint(0, 3)
+        follow_ups = tuple(f"Also check follow-up item {i} " + ("z" * 40) for i in range(n_follow))
+        limit = rng.choice([260, 300, 420, 600, 900, 1400, 2000])
+        seed = HandoffSeed(
+            status="selected",
+            reason="single_request",
+            objective=objective,
+            constraints=constraints,
+            uncertain_effects=uncertain,
+            follow_ups=follow_ups,
+        )
+        rendered, c_omit, req_trunc = _render_seed_with_stats(
+            seed, header, established=False, limit=limit, request_heading="Next request:"
+        )
+        assert len(rendered) <= limit, f"Exceeded {limit}: got {len(rendered)}"
+        assert "Earlier approvals are not part of this handoff." in rendered
+        if n_constraints:
+            assert "Limits" in rendered
+            assert c_omit >= 0
+        if n_uncertain:
+            assert "Uncertain tool effects" in rendered
+        if objective[: min(len(objective), 1_000)] not in rendered:
+            assert req_trunc is True

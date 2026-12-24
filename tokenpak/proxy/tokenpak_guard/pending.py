@@ -288,6 +288,8 @@ class PendingStore:
         """
         if not session_id:
             raise ValueError("pending requests require a non-empty session id")
+        if len(body) > _MAX_RAW_REQUEST_BYTES:
+            raise HoldDataError("hold_body_too_large", "Held request body exceeds 32 MiB limit")
         pending_id = "tpg_" + secrets.token_hex(8)
         now = time.time()
         expires_at = now + ttl_seconds
@@ -393,7 +395,7 @@ class PendingStore:
         """
         if not session_id:
             return None
-        from .approvals import scope_key
+        from .approvals import _parse_strict_headers, scope_key
 
         key = scope_key(session_id, model, headers or {}) if model is not None else None
         principal_key = (
@@ -406,16 +408,22 @@ class PendingStore:
         )
         fenced_models: set[str] = set()
         for row in rows:
-            row_headers = json.loads(row["raw_request_headers"])
+            row_headers = _parse_strict_headers(row["raw_request_headers"])
+            if row_headers is None:
+                # Isolate corrupted rows so valid holds remain discoverable.
+                continue
             if key is not None:
-                if scope_key(session_id, row["model"], row_headers) != key:
+                if scope_key(session_id, row["model"], row_headers) != key:  # type: ignore[arg-type]
                     continue
                 # A settled row fences older holds in this exact scope.
                 if row["status"] not in ("pending", "expired"):
                     return None
-                return _row_to_pending(row)
+                try:
+                    return _row_to_pending(row)
+                except HoldDataError:
+                    continue
             if principal_key is not None:
-                if scope_key(session_id, "", row_headers) != principal_key:
+                if scope_key(session_id, "", row_headers) != principal_key:  # type: ignore[arg-type]
                     continue
                 row_model = row["model"]
                 if row_model in fenced_models:
@@ -423,15 +431,21 @@ class PendingStore:
                 if row["status"] not in ("pending", "expired"):
                     fenced_models.add(row_model)
                     continue
-                return _row_to_pending(row)
+                try:
+                    return _row_to_pending(row)
+                except HoldDataError:
+                    continue
             if row["status"] not in ("pending", "expired"):
                 return None
-            return _row_to_pending(row)
+            try:
+                return _row_to_pending(row)
+            except HoldDataError:
+                continue
         return None
 
     def earlier_hold(self, session_id: str, headers: dict[str, str]) -> Optional[PendingRequest]:
         """The latest open hold of an earlier version for this principal, whatever its model."""
-        from .approvals import scope_key
+        from .approvals import _parse_strict_headers, scope_key
 
         key = scope_key(session_id, "", headers)
         rows = self._query(
@@ -440,8 +454,14 @@ class PendingStore:
             (session_id, time.time()),
         )
         for row in rows:
-            if scope_key(session_id, "", json.loads(row["raw_request_headers"])) == key:
-                return _row_to_pending(row)
+            row_headers = _parse_strict_headers(row["raw_request_headers"])
+            if row_headers is None:
+                continue
+            if scope_key(session_id, "", row_headers) == key:  # type: ignore[arg-type]
+                try:
+                    return _row_to_pending(row)
+                except HoldDataError:
+                    continue
         return None
 
     def discard_expired(self, session_id: str, *, keep_id: str = "") -> None:
@@ -468,16 +488,21 @@ class PendingStore:
 
     # -- lookup ------------------------------------------------------------
     def get_by_session(self, session_id: str) -> Optional[PendingRequest]:
-        """Most recent pending request for the given session, or None."""
+        """Most recent valid pending request for the given session, or None."""
         if not session_id:
             return None
-        row = self._query_one(
+        rows = self._query(
             """SELECT * FROM pending_requests
                WHERE session_id = ? AND status = 'pending' AND expires_at > ?
-               ORDER BY created_at DESC LIMIT 1""",
+               ORDER BY created_at DESC, rowid DESC""",
             (session_id, time.time()),
         )
-        return _row_to_pending(row) if row else None
+        for row in rows:
+            try:
+                return _row_to_pending(row)
+            except HoldDataError:
+                continue
+        return None
 
     def get_by_id(self, pending_id: str) -> Optional[PendingRequest]:
         row = self._query_one(
@@ -526,7 +551,12 @@ class PendingStore:
                ORDER BY created_at DESC LIMIT 1""",
             (request_hash, session_id, time.time() - within_seconds),
         )
-        return _row_to_pending(row) if row else None
+        if not row:
+            return None
+        try:
+            return _row_to_pending(row)
+        except HoldDataError:
+            return None
 
     # -- consume / discard -------------------------------------------------
     def consume(self, pending_id: str) -> Optional[PendingRequest]:
@@ -728,22 +758,25 @@ class PendingStore:
         *,
         expected_generation: Optional[int] = None,
         revoke_session_approvals: bool = False,
+        require_open_transition: bool = False,
+        reply_revoke_scope: Optional[tuple[str, str]] = None,
     ) -> tuple[bool, str, int]:
         """Atomically end a hold and revoke session approvals in one SQLite transaction.
 
-        - Always discards a live/expired hold inside the ``BEGIN IMMEDIATE`` transaction
-          so cancellation immediately stops replay and transfer even if header metadata
-          is corrupted.
+        - Always derives the primary principal strictly from the held row's own
+          ``raw_request_headers`` (never blindly trusting a reply's headers). When
+          ``reply_revoke_scope=(reply_sess_key, reply_model_key)`` is also supplied
+          (e.g. an agent-scoped reply resolving an unscoped fallback hold), revokes
+          both scopes inside the same transaction.
+        - When ``require_open_transition=True`` (used by TokenPakGuard terminal cancel
+          paths), strictly requires transitioning ``pending``/``expired`` ->
+          ``discarded`` (``rowcount == 1``) so a competing transfer or replay that
+          already closed the hold NEVER falsely reports cancellation or writes
+          ``revoked:v1``.
         - Rejects empty, whitespace, malformed, non-dict, or non-string-principal
-          ``raw_request_headers`` without treating them as ``{}``. When target or sibling
-          session hold headers are corrupted, does NOT write the ``revoked:v1`` marker
-          and returns ``(False, "corrupted_hold_headers" | "corrupted_session_hold_headers", gen)``
-          so callers know revocation was incomplete and retry after repair can finish cleanup.
-        - Delegates session-wide revocation to the shared ``_revoke_session_in_tx`` helper
-          used by ``ContextApprovals.revoke_session``.
-        - Atomically records the ``revoked:v1`` marker (in composite-PK ``expired_approval_uses``)
-          only on complete revocation so retries after a completed cancellation leave
-          subsequent approvals granted later intact.
+          ``raw_request_headers`` without treating them as ``{}``. When target or
+          sibling session hold headers are corrupted, still discards the hold,
+          omits the ``revoked:v1`` marker, and returns ``(False, reason, gen)``.
         """
         from .approvals import _ensure_schema as _ensure_approvals_schema
         from .approvals import _parse_strict_headers, _revoke_session_in_tx, scope_key
@@ -780,9 +813,12 @@ class PendingStore:
                 ).fetchone()
                 is not None
             )
-            if status == "discarded" and already_revoked:
-                # Completed cancellation retry: never revoke approvals granted later.
-                return True, "hold_already_cancelled", gen
+            if status == "discarded":
+                if require_open_transition:
+                    return False, "hold_already_cancelled", gen
+                if already_revoked:
+                    # Completed cancellation retry: never revoke approvals granted later.
+                    return True, "hold_already_cancelled", gen
 
             # Stop the hold immediately inside this transaction even if revocation metadata
             # is damaged, so neither replay nor transfer can proceed.
@@ -811,10 +847,24 @@ class PendingStore:
                         sess_key,
                         model_key,
                         session_id=session_id,
-                        cancelled_pending_id=pending_id,
+                        cancelled_pending_id="",
                     )
+                    if reply_revoke_scope is not None:
+                        reply_sess_key, reply_model_key = reply_revoke_scope
+                        if reply_sess_key != sess_key or reply_model_key != model_key:
+                            corrupted_other += _revoke_session_in_tx(
+                                conn,
+                                reply_sess_key,
+                                reply_model_key,
+                                session_id=session_id,
+                                cancelled_pending_id="",
+                            )
                     if corrupted_other > 0:
                         return False, "corrupted_session_hold_headers", gen
+                    conn.execute(
+                        "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
+                        (cancel_marker_scope, "revoked:v1", time.time()),
+                    )
                 else:
                     conn.execute(
                         "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",

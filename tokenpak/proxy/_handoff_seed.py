@@ -326,6 +326,7 @@ class HandoffSeed:
             "objective_status": self.status,
             "objective_reason": self.reason,
             "objective_shortened": self.objective_shortened,
+            "request_truncated": False,
             "follow_ups_omitted": self.follow_ups_omitted,
             "candidates": list(self.candidates),
             "candidates_omitted": self.candidates_omitted,
@@ -1003,32 +1004,90 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
 
 def _render_seed_with_stats(
     seed: HandoffSeed, header: list[str], *, established: bool, limit: int, request_heading: str
-) -> tuple[str, int]:
-    """Render *seed* and return ``(rendered_text, rendered_constraints_omitted)``."""
+) -> tuple[str, int, bool]:
+    """Render *seed* within *limit* characters using strict safety-first priority.
+
+    Priority order:
+    1. Mandatory framing: ``header[0]``, safety prefix (if ``instructions_changed``),
+       user request, mandatory closing, and minimum safety notices for constraints
+       (section 3) and uncertain tool effects (section 5).
+    2. Optional non-safety header lines (``header[1:]``, e.g. savings/file stats)
+       are trimmed BEFORE shortening the user request.
+    3. Safety sections (constraints, uncertain tool effects) fill remaining budget
+       BEFORE optional sections (follow-ups, unfinished work, assistant state,
+       recorded steps), which never overflow *limit*.
+
+    Returns ``(rendered_text, rendered_constraints_omitted, request_truncated)``.
+    """
+    safety_prefix = (
+        "Instructions changed. Ask the user to confirm the current task and limits.\n"
+        if seed.reason == "instructions_changed"
+        else ""
+    )
     if seed.status == "selected":
-        request = _shorten(seed.objective, 1_000)
+        request_body = _shorten(seed.objective, 1_000)
     elif seed.candidates:
-        request = "Not selected. Ask the user which request to continue:"
+        request_body = "Not selected. Ask the user which request to continue:"
         room = max(120, 1_000 // len(seed.candidates))
         for number, text in enumerate(seed.candidates, 1):
-            request += f"\n{number}. {_shorten(text, room)}"
+            request_body += f"\n{number}. {_shorten(text, room)}"
         if seed.candidates_omitted:
-            request += f"\n({seed.candidates_omitted} earlier requests are not listed)"
+            request_body += f"\n({seed.candidates_omitted} earlier requests are not listed)"
     else:
-        request = "Not selected. No request is visible. Ask the user what to continue."
-    if seed.reason == "instructions_changed":
-        request = (
-            "Instructions changed. Ask the user to confirm the current task and limits.\n" + request
-        )
+        request_body = "Not selected. No request is visible. Ask the user what to continue."
+
     closing = "\nEarlier approvals are not part of this handoff."
     if seed.attachments_omitted:
         closing = f"\nAttachments that are not included: {seed.attachments_omitted}." + closing
 
+    mandatory_header = list(header[:1])
+    optional_header = list(header[1:])
+
+    has_constraints = bool(seed.constraints or seed.constraints_omitted)
+    has_uncertain = bool(seed.uncertain_effects)
+    max_s3_omitted = len(seed.constraints) + seed.constraints_omitted
+    min_s3_block = f"\nLimits: {max_s3_omitted} more not listed" if has_constraints else ""
+    min_s5_block = (
+        f"\nUncertain tool effects: {len(seed.uncertain_effects)} more not listed"
+        if has_uncertain
+        else ""
+    )
+    min_s3_reserve = (1 + len(min_s3_block)) if min_s3_block else 0
+    min_s5_reserve = (1 + len(min_s5_block)) if min_s5_block else 0
+
+    def _frame_len(opt_hdr: list[str], req_body: str) -> int:
+        part1 = f"\n{request_heading}\n{safety_prefix}{req_body}"
+        return len("\n".join([*mandatory_header, *opt_hdr, part1, closing]))
+
+    # Step 1: Drop optional non-safety header lines (stats/files) before touching the request.
+    while optional_header and (
+        _frame_len(optional_header, request_body) + min_s3_reserve + min_s5_reserve > limit
+    ):
+        optional_header.pop()
+
+    # Step 2: If mandatory framing + minimum safety notices still exceed *limit*,
+    # shorten *request_body* (never dropping safety_prefix, closing, or safety notices)
+    # and record request_truncated=True explicitly for downstream receiver checks.
+    request_truncated = False
+    base_needed = _frame_len(optional_header, request_body) + min_s3_reserve + min_s5_reserve
+    if base_needed > limit:
+        fixed_without_body = _frame_len(optional_header, "") + min_s3_reserve + min_s5_reserve
+        avail_body = max(0, limit - fixed_without_body)
+        if avail_body < len(request_body):
+            request_truncated = True
+            if avail_body >= 16:
+                request_body = _shorten(request_body, avail_body - 12)
+                if len(request_body) > avail_body:
+                    request_body = request_body[: max(0, avail_body - 12)].rstrip() + " [shortened]"
+            else:
+                request_body = request_body[:avail_body].rstrip()
+
+    request = safety_prefix + request_body
+    rendered_header = [*mandatory_header, *optional_header]
     follow_ups = [f"- {_shorten(text, 400)}" for text in reversed(seed.follow_ups)]
-    # Deduplicate limits strictly against the rendered request text in parts[1],
-    # never against unrendered 600-char follow-up metadata that may be clipped or dropped.
+    # Deduplicate limits strictly against the rendered request text in parts[1].
     shown = request
-    # (place in the text, heading, entries), the most important first.
+    # (place in the text, heading, entries), safety-critical first.
     sections: list[tuple[int, str, list[str]]] = [
         (
             3,
@@ -1053,70 +1112,74 @@ def _render_seed_with_stats(
             [f"- {text}" for text in reversed(seed.recorded_steps)],
         ),
     ]
-    rendered_header = list(header)
     parts: dict[int, str] = {1: f"\n{request_heading}\n{request}", 7: closing}
     used = len("\n".join([*rendered_header, *parts.values()]))
     rendered_constraints_omitted = 0
     for place, heading, entries in sections:
+        extra_omitted = seed.constraints_omitted if place == 3 else 0
+        if not entries and not extra_omitted:
+            continue
+        # Reserve space for section 5's minimum notice while rendering section 3.
+        if place == 3:
+            reserved = min_s5_reserve
+        elif place == 5 and follow_ups:
+            # Many open calls must not push out the latest follow-up when budget allows.
+            fu_reserve = 80 + len(follow_ups[0])
+            reserved = fu_reserve if (limit - used - fu_reserve >= min_s5_reserve) else 0
+        else:
+            reserved = 0
+
         block = f"\n{heading}"
         kept = 0
-        # Many open calls must not push out the latest request of the user.
-        reserved = 80 + len(follow_ups[0]) if place == 5 and follow_ups else 0
         for entry in entries:
             # 30 characters stay free for the count of the entries that do not fit.
             if used + 1 + len(block) + 1 + len(entry) + 30 > limit - reserved:
                 break
             block += f"\n{entry}"
             kept += 1
-        extra_omitted = seed.constraints_omitted if place == 3 else 0
-        if not entries and not extra_omitted:
-            continue
         dropped_here = len(entries) - kept
-        if place == 3:
-            rendered_constraints_omitted = dropped_here
         total_omitted = dropped_here + extra_omitted
         if total_omitted > 0:
             block += f"\n- {total_omitted} more not listed"
-        # Safety-critical sections (constraints=3, uncertain effects=5) are never
-        # silently dropped even when zero individual entries fit the remaining budget;
-        # tighten compact heading and optional header lines so output stays within *limit*.
-        if place in (3, 5) and used + 1 + len(block) > limit:
-            if not kept:
+
+        if place in (3, 5):
+            # If the full heading/entries exceed remaining budget, compact safely without
+            # ever silently dropping the section or exceeding *limit*.
+            section_budget = limit - (min_s5_reserve if place == 3 else 0)
+            if used + 1 + len(block) > section_budget:
+                kept = 0
+                dropped_here = len(entries)
+                total_omitted = dropped_here + extra_omitted
                 short_label = "Limits" if place == 3 else "Uncertain tool effects"
-                compact = f"\n{short_label}: {total_omitted} more not listed"
-                if len(compact) < len(block):
-                    block = compact
-            while len(rendered_header) > 1 and used + 1 + len(block) > limit:
-                removed = rendered_header.pop()
-                used -= 1 + len(removed)
-            if used + 1 + len(block) > limit and len(request) > 80:
-                excess = (used + 1 + len(block)) - limit
-                target_req = max(60, len(request) - excess - 16)
-                trimmed = _shorten(request, target_req)
-                new_part1 = f"\n{request_heading}\n{trimmed}"
-                used -= len(parts[1]) - len(new_part1)
-                parts[1] = new_part1
-                request = trimmed
-        if not kept and place not in (3, 5) and used + 1 + len(block) > limit:
-            continue
-        parts[place] = block
-        used += 1 + len(block)
-    return "\n".join([*rendered_header, *(parts[place] for place in sorted(parts))]), (
-        rendered_constraints_omitted
-    )
+                block = f"\n{short_label}: {total_omitted} more not listed"
+            if place == 3:
+                rendered_constraints_omitted = dropped_here
+            parts[place] = block
+            used += 1 + len(block)
+        else:
+            if used + 1 + len(block) > limit:
+                continue
+            parts[place] = block
+            used += 1 + len(block)
+
+    rendered = "\n".join([*rendered_header, *(parts[place] for place in sorted(parts))])
+    if len(rendered) > limit:
+        request_truncated = True
+    return rendered, rendered_constraints_omitted, request_truncated
 
 
 def render_seed(
     seed: HandoffSeed, header: list[str], *, established: bool, limit: int, request_heading: str
 ) -> str:
-    """The text for the fresh session, at most *limit* characters.
+    """The text for the fresh session, at most *limit* characters whenever mandatory framing fits.
 
-    When it is too long, whole entries go, the least important first. The objective,
-    constraints, and uncertain effects stay longest. With *established*, the statements
-    of the assistant are included. Only they stand under ``Recent established state:``,
-    before the request, because the evidence check of a handoff reads them there.
+    When it is too long, optional sections and optional header lines go first. The
+    objective, constraints, and uncertain effects stay longest. With *established*,
+    the statements of the assistant are included. Only they stand under
+    ``Recent established state:``, before the request, because the evidence check of
+    a handoff reads them there.
     """
-    rendered, _ = _render_seed_with_stats(
+    rendered, _, _ = _render_seed_with_stats(
         seed, header, established=established, limit=limit, request_heading=request_heading
     )
     return rendered

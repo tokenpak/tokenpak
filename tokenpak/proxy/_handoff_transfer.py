@@ -327,9 +327,14 @@ def _stage_belongs_to_store(
     *,
     hold_id: str,
     store_fingerprint: Optional[str],
-    expected_request_hash: Optional[str],
 ) -> bool:
-    """Verify *candidate* belongs to *store_fingerprint* (or matches legacy hold metadata)."""
+    """Verify *candidate* affirmatively belongs to *store_fingerprint*.
+
+    Legacy staging files without ``store_fingerprint`` cannot be affirmatively
+    assigned to one DB (e.g. cloned DBs share ``request_hash``) and are preserved.
+    """
+    if not store_fingerprint:
+        return False
     raw = saved_bytes(candidate)
     if not raw:
         return False
@@ -338,12 +343,7 @@ def _stage_belongs_to_store(
         if not isinstance(data, Mapping) or data.get("hold_id") != hold_id:
             return False
         file_fp = data.get("store_fingerprint")
-        if isinstance(file_fp, str) and file_fp:
-            return store_fingerprint is not None and file_fp == store_fingerprint
-        file_rh = data.get("hold_request_hash")
-        if isinstance(file_rh, str) and file_rh:
-            return expected_request_hash is not None and file_rh == expected_request_hash
-        return True
+        return isinstance(file_fp, str) and bool(file_fp) and file_fp == store_fingerprint
     except Exception:
         return False
 
@@ -354,7 +354,6 @@ def _cleanup_abandoned_stages(
     *,
     keep_nonce: Optional[str] = None,
     store_fingerprint: Optional[str] = None,
-    expected_request_hash: Optional[str] = None,
 ) -> None:
     keep_name = f"staging_{_hold_file_key(hold_id)}_{keep_nonce}.json" if keep_nonce else None
     for candidate in _iter_stage_paths(hold_id, transfer_dir):
@@ -364,7 +363,6 @@ def _cleanup_abandoned_stages(
             candidate,
             hold_id=hold_id,
             store_fingerprint=store_fingerprint,
-            expected_request_hash=expected_request_hash,
         ):
             continue
         try:
@@ -392,12 +390,30 @@ def _is_finite_timestamp(value: Any) -> bool:
     )
 
 
-def _transfer_path(hold_id: str, transfer_dir: Optional[str | Path] = None) -> Path:
-    return _resolve_transfer_dir(transfer_dir) / f"transfer_{_hold_file_key(hold_id)}.json"
+def _transfer_path(
+    hold_id: str,
+    transfer_dir: Optional[str | Path] = None,
+    *,
+    store_fingerprint: Optional[str] = None,
+) -> Path:
+    key = _hold_file_key(hold_id)
+    base = _resolve_transfer_dir(transfer_dir)
+    if store_fingerprint:
+        return base / f"transfer_{key}_{store_fingerprint}.json"
+    return base / f"transfer_{key}.json"
 
 
-def _status_path(hold_id: str, transfer_dir: Optional[str | Path] = None) -> Path:
-    return _resolve_transfer_dir(transfer_dir) / f"transfer_{_hold_file_key(hold_id)}.status.json"
+def _status_path(
+    hold_id: str,
+    transfer_dir: Optional[str | Path] = None,
+    *,
+    store_fingerprint: Optional[str] = None,
+) -> Path:
+    key = _hold_file_key(hold_id)
+    base = _resolve_transfer_dir(transfer_dir)
+    if store_fingerprint:
+        return base / f"transfer_{key}_{store_fingerprint}.status.json"
+    return base / f"transfer_{key}.status.json"
 
 
 def _build_checked_seed_for_hold(
@@ -721,6 +737,7 @@ def _load_verified_seed_file(
     *,
     hold_id: str,
     pending: PendingRequest,
+    current_generation: Optional[int] = None,
     commit_state: Literal["absent", "valid", "invalid"] = "absent",
     expected_commit: Optional[Mapping[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
@@ -739,6 +756,7 @@ def _load_verified_seed_file(
             or data.get("session_id") != pending.session_id
             or type(data.get("generation")) is not int
             or data["generation"] < 1
+            or (current_generation is not None and data["generation"] != current_generation)
             or data.get("approvals_transferred") is not False
             or not isinstance(data.get("pak"), dict)
             or not isinstance(data.get("seed_prompt"), str)
@@ -800,19 +818,21 @@ def _load_verified_seed_file(
         if has_stage_nonce and (commit_state != "valid" or expected_commit is None):
             return None
         if expected_commit is not None:
+            commit_exp = expected_commit.get("expires_at")
             if (
                 data["seed_digest"] != expected_commit.get("seed_digest")
                 or conf_digest != expected_commit.get("confirmation_digest")
                 or data["destination"] != expected_commit.get("destination")
                 or data["generation"] != expected_commit.get("generation")
+                or not _is_finite_timestamp(commit_exp)
+                or float(hold_expires_at) != float(commit_exp)
             ):
                 return None
             expected_nonce = expected_commit.get("nonce")
             if expected_nonce and data.get("stage_nonce") != expected_nonce:
                 return None
             expected_fp = expected_commit.get("store_fingerprint")
-            file_fp = data.get("store_fingerprint")
-            if expected_fp and file_fp and file_fp != expected_fp:
+            if expected_fp and data.get("store_fingerprint") != expected_fp:
                 return None
         return dict(data)
     except Exception:
@@ -825,6 +845,7 @@ def _resolve_verified_artifact(
     *,
     hold_id: str,
     pending: PendingRequest,
+    current_generation: Optional[int] = None,
     commit_state: Literal["absent", "valid", "invalid"],
     expected_commit: Optional[Mapping[str, Any]],
 ) -> tuple[Optional[dict[str, Any]], Optional[Path]]:
@@ -833,6 +854,7 @@ def _resolve_verified_artifact(
         final_path,
         hold_id=hold_id,
         pending=pending,
+        current_generation=current_generation,
         commit_state=commit_state,
         expected_commit=expected_commit,
     )
@@ -843,6 +865,7 @@ def _resolve_verified_artifact(
             stage_path,
             hold_id=hold_id,
             pending=pending,
+            current_generation=current_generation,
             commit_state=commit_state,
             expected_commit=expected_commit,
         )
@@ -852,6 +875,7 @@ def _resolve_verified_artifact(
         final_path,
         hold_id=hold_id,
         pending=pending,
+        current_generation=current_generation,
         commit_state=commit_state,
         expected_commit=expected_commit,
     )
@@ -1072,8 +1096,8 @@ def confirm_held_transfer(
 
     stage_nonce = secrets.token_hex(16)
     stage_path = _stage_path(pending.pending_id, nonce=stage_nonce, transfer_dir=transfer_dir)
-    final_path = _transfer_path(pending.pending_id, transfer_dir)
-    status_path = _status_path(pending.pending_id, transfer_dir)
+    final_path = _transfer_path(pending.pending_id, transfer_dir, store_fingerprint=store_fp)
+    status_path = _status_path(pending.pending_id, transfer_dir, store_fingerprint=store_fp)
     immutable_record: dict[str, Any] = {
         "hold_id": pending.pending_id,
         "session_id": pending.session_id,
@@ -1151,8 +1175,8 @@ def confirm_held_transfer(
             # into Phase 3 & Phase 4 promotion, delivery, and status persistence.
             committed_ok = True
             tx_committed_at = float(win_rec["committed_at"])
-        else:
-            # Affirmatively did NOT win: delete ONLY our own attempt's nonce file.
+        elif current_row is not None and current_row.status != "transferred":
+            # Affirmative proof of loss: hold is NOT transferred.
             try:
                 stage_path.unlink(missing_ok=True)
             except OSError:
@@ -1160,6 +1184,39 @@ def confirm_held_transfer(
             return TransferResult(
                 status="rejected",
                 reason="commit_storage_error",
+                hold_id=binding.hold_id,
+                destination=dest,
+                seed_digest=actual_digest,
+                generation=current_generation,
+                seed_retrievable=False,
+            )
+        elif (
+            current_row is not None
+            and current_row.status == "transferred"
+            and win_state == "valid"
+            and win_rec is not None
+            and win_rec.get("nonce") != stage_nonce
+        ):
+            # Affirmative proof of loss: a valid commit record names a different winner.
+            try:
+                stage_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return TransferResult(
+                status="rejected",
+                reason="hold_unavailable",
+                hold_id=binding.hold_id,
+                destination=dest,
+                seed_digest=actual_digest,
+                generation=current_generation,
+                seed_retrievable=False,
+            )
+        else:
+            # Ambiguous outcome (missing row, or transferred with absent/invalid commit
+            # metadata): PRESERVE staging file and report commit_outcome_unknown!
+            return TransferResult(
+                status="rejected",
+                reason="commit_outcome_unknown",
                 hold_id=binding.hold_id,
                 destination=dest,
                 seed_digest=actual_digest,
@@ -1205,6 +1262,7 @@ def confirm_held_transfer(
         stage_path,
         hold_id=pending.pending_id,
         pending=pending,
+        current_generation=current_generation,
         commit_state="valid",
         expected_commit=expected_commit,
     )
@@ -1214,7 +1272,6 @@ def confirm_held_transfer(
             transfer_dir,
             keep_nonce=stage_nonce,
             store_fingerprint=store_fp,
-            expected_request_hash=pending.request_hash,
         )
 
     # Deep-copy pak for callback isolation (B7): callback mutations cannot touch persisted state.
@@ -1262,16 +1319,22 @@ def confirm_held_transfer(
     except Exception:
         status_persisted = False
 
-    # Verify actual on-disk retrievability and reconcile actual verified artifact path.
+    # Verify actual on-disk retrievability (BOTH seed AND delivery sidecar) honestly.
     verified_seed, artifact_path = _resolve_verified_artifact(
         final_path,
         stage_path,
         hold_id=pending.pending_id,
         pending=pending,
+        current_generation=current_generation,
         commit_state="valid",
         expected_commit=expected_commit,
     )
-    seed_retrievable = verified_seed is not None and artifact_path is not None
+    sidecar_check_state, _ = _read_delivery_status_strict(
+        status_path, hold_id=pending.pending_id, seed_digest=actual_digest
+    )
+    seed_retrievable = (
+        verified_seed is not None and artifact_path is not None and sidecar_check_state != "invalid"
+    )
 
     if not seed_retrievable or artifact_path is None:
         return TransferResult(
@@ -1358,21 +1421,23 @@ def retrieve_committed_transfer(
     store = PendingStore(audit_db_path)
     store_fp = _store_fingerprint(store.path)
     try:
-        pending = store.get_by_id(hold_id)
+        found_row = store._get_with_generation(hold_id)
     except HoldDataError:
         return None
-    final_path = _transfer_path(hold_id, transfer_dir)
-    status_path = _status_path(hold_id, transfer_dir)
-
-    if pending is None:
+    if found_row is None:
         return None
+    pending, current_generation = found_row
+    final_path = _transfer_path(hold_id, transfer_dir, store_fingerprint=store_fp)
+    status_path = _status_path(hold_id, transfer_dir, store_fingerprint=store_fp)
+    legacy_final_path = _transfer_path(hold_id, transfer_dir)
+    legacy_status_path = _status_path(hold_id, transfer_dir)
+
     if pending.status != "transferred":
         if pending.status in _TERMINAL_NON_TRANSFERRED_STATUSES:
             _cleanup_abandoned_stages(
                 hold_id,
                 transfer_dir,
                 store_fingerprint=store_fp,
-                expected_request_hash=pending.request_hash,
             )
         return None
 
@@ -1388,13 +1453,31 @@ def retrieve_committed_transfer(
         else None
     )
 
+    active_final_path = final_path
+    active_status_path = status_path
     data = _load_verified_seed_file(
         final_path,
         hold_id=hold_id,
         pending=pending,
+        current_generation=current_generation,
         commit_state=commit_state,
         expected_commit=commit_rec,
     )
+    if data is None and commit_state == "absent":
+        # Legacy nonce-less transfer stored under pre-namespaced filename.
+        legacy_data = _load_verified_seed_file(
+            legacy_final_path,
+            hold_id=hold_id,
+            pending=pending,
+            current_generation=current_generation,
+            commit_state="absent",
+            expected_commit=None,
+        )
+        if legacy_data is not None:
+            data = legacy_data
+            active_final_path = legacy_final_path
+            active_status_path = legacy_status_path
+
     final_verified = data is not None
     if data is None:
         stage_candidates: list[Path] = []
@@ -1404,6 +1487,8 @@ def retrieve_committed_transfer(
             )
         else:
             stage_candidates.append(_stage_path(hold_id, nonce=None, transfer_dir=transfer_dir))
+            active_final_path = legacy_final_path
+            active_status_path = legacy_status_path
         staged: Optional[dict[str, Any]] = None
         winning_stage: Optional[Path] = None
         for cand in stage_candidates:
@@ -1411,6 +1496,7 @@ def retrieve_committed_transfer(
                 cand,
                 hold_id=hold_id,
                 pending=pending,
+                current_generation=current_generation,
                 commit_state=commit_state,
                 expected_commit=commit_rec,
             )
@@ -1419,13 +1505,14 @@ def retrieve_committed_transfer(
                 winning_stage = cand
                 break
         if staged is not None and winning_stage is not None:
-            promoted = _promote_staged_seed(winning_stage, final_path)
+            promoted = _promote_staged_seed(winning_stage, active_final_path)
             if promoted:
                 final_verified = (
                     _load_verified_seed_file(
-                        final_path,
+                        active_final_path,
                         hold_id=hold_id,
                         pending=pending,
+                        current_generation=current_generation,
                         commit_state=commit_state,
                         expected_commit=commit_rec,
                     )
@@ -1434,9 +1521,10 @@ def retrieve_committed_transfer(
             data = staged
         else:
             data = _load_verified_seed_file(
-                final_path,
+                active_final_path,
                 hold_id=hold_id,
                 pending=pending,
+                current_generation=current_generation,
                 commit_state=commit_state,
                 expected_commit=commit_rec,
             )
@@ -1450,14 +1538,13 @@ def retrieve_committed_transfer(
             transfer_dir,
             keep_nonce=winning_nonce,
             store_fingerprint=store_fp,
-            expected_request_hash=pending.request_hash,
         )
 
     delivery: DeliveryStatus = data["delivery_status"]
     delivery_error = str(data.get("delivery_error") or "")
 
     sidecar_state, sidecar = _read_delivery_status_strict(
-        status_path, hold_id=hold_id, seed_digest=data["seed_digest"]
+        active_status_path, hold_id=hold_id, seed_digest=data["seed_digest"]
     )
     if sidecar_state == "invalid":
         return None
