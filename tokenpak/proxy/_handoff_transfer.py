@@ -4,23 +4,36 @@
 Guarantees:
 - Preview is strictly local and ephemeral: sends nothing upstream, writes no
   approvals, mutates no hold state, and preserves all spend totals.
-- Confirmation binds strictly to exact ``(hold_id, generation, seed_digest,
-  destination, expires_at)``. Stale previews, mismatched bindings, and expired
-  holds are rejected fail-closed.
-- Replay and transfer are mutually exclusive via one atomic SQLite transition
-  (``pending`` -> ``transferred``). Committing a transfer closes the hold
-  against replay while keeping the checked seed durably retrievable even when
-  delivery fails.
-- Declining leaves the hold ``pending`` and available for replay or a future
-  transfer. Cancelling ends the hold (``discarded``) and revokes session grants.
-- Spending totals in ``monitor.db`` are never altered and zero approvals ever
-  transfer to the destination.
+- Confirmation enforces a single authoritative ``confirmation_digest`` binding
+  all five documented dimensions: ``(hold_id, generation, seed_digest,
+  destination, expires_at)``. Stale previews, destination swaps, mismatched
+  bindings, and expired holds are rejected fail-closed.
+- Crash-consistent staged-commit-reconcile persistence:
+  1. Write the immutable, credential-checked seed to a staging file BEFORE the
+     SQLite transaction (zero filesystem I/O inside SQLite ``BEGIN IMMEDIATE``).
+  2. Atomically transition ``pending_requests.status`` from ``pending`` to
+     ``transferred`` (strictly mutually exclusive with replay).
+  3. Atomically promote staging -> committed seed file via ``os.replace``.
+     If interrupted between SQLite commit and promotion, retrieval reconciles
+     and promotes the staged seed automatically; if SQLite did not commit,
+     retrieval rejects and cleans up any orphaned staging file.
+  4. Persist delivery status in a separate sidecar file so delivery updates
+     never overwrite or risk the immutable committed seed. Post-commit status
+     write failures are surfaced honestly (``status_persisted=False``), and
+     ``seed_retrievable`` reflects verified on-disk availability.
+- Delivery callbacks receive a deep copy of ``pak`` so callback mutations can
+  never invalidate the committed seed digest.
+- Cancellation discards the hold and revokes session approvals in ONE atomic
+  SQLite transaction and is idempotently resumable on already-discarded holds.
 """
 
 from __future__ import annotations
 
+import copy
+import gzip
 import hashlib
 import json
+import os
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -40,7 +53,6 @@ from tokenpak.proxy.reroute import (
     decompose_request_tokens,
     load_reroute_config,
 )
-from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
 from tokenpak.proxy.tokenpak_guard.contracts import PendingRequest
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore
 
@@ -50,6 +62,7 @@ DeliveryStatus = Literal[
 ]
 
 _MAX_DESTINATION_CHARS = 256
+_GZIP_MAGIC = b"\x1f\x8b"
 
 
 class TransferRejectedError(ValueError):
@@ -61,6 +74,31 @@ class TransferRejectedError(ValueError):
         self.detail = message
 
 
+def _canonical_json(obj: Any) -> str:
+    return json.dumps(
+        obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
+
+
+def compute_confirmation_digest(
+    *,
+    hold_id: str,
+    generation: int,
+    seed_digest: str,
+    destination: str,
+    expires_at: float,
+) -> str:
+    """Authoritative SHA-256 binding all five preview-to-confirmation fields."""
+    payload = {
+        "hold_id": hold_id,
+        "generation": generation,
+        "seed_digest": seed_digest,
+        "destination": destination,
+        "expires_at": expires_at,
+    }
+    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class TransferBinding:
     """Immutable confirmation binding for one exact hold snapshot and destination."""
@@ -70,6 +108,7 @@ class TransferBinding:
     seed_digest: str
     destination: str
     expires_at: float
+    confirmation_digest: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +117,7 @@ class TransferBinding:
             "seed_digest": self.seed_digest,
             "destination": self.destination,
             "expires_at": self.expires_at,
+            "confirmation_digest": self.confirmation_digest,
         }
 
 
@@ -102,7 +142,7 @@ class TransferPreview:
             "tokens_shed": self.tokens_shed,
             "approvals_transferred": False,
             "seed_prompt": self.seed_prompt,
-            "pak": self.pak,
+            "pak": copy.deepcopy(self.pak),
         }
 
 
@@ -120,6 +160,7 @@ class CommittedTransfer:
     committed_at: float
     delivery_status: DeliveryStatus
     delivery_error: str = ""
+    confirmation_digest: str = ""
     approvals_transferred: Literal[False] = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -129,7 +170,8 @@ class CommittedTransfer:
             "generation": self.generation,
             "destination": self.destination,
             "seed_digest": self.seed_digest,
-            "pak": self.pak,
+            "confirmation_digest": self.confirmation_digest,
+            "pak": copy.deepcopy(self.pak),
             "seed_prompt": self.seed_prompt,
             "committed_at": self.committed_at,
             "delivery_status": self.delivery_status,
@@ -151,6 +193,7 @@ class TransferResult:
     delivery_status: DeliveryStatus = "none"
     seed_retrievable: bool = False
     transfer_path: Optional[str] = None
+    status_persisted: bool = True
     approvals_transferred: Literal[False] = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -164,6 +207,7 @@ class TransferResult:
             "delivery_status": self.delivery_status,
             "seed_retrievable": self.seed_retrievable,
             "transfer_path": self.transfer_path,
+            "status_persisted": self.status_persisted,
             "approvals_transferred": False,
         }
 
@@ -184,12 +228,6 @@ def _validate_destination(destination: object) -> str:
             "destination must be a non-empty, trimmed, printable non-wildcard identifier",
         )
     return clean
-
-
-def _canonical_json(obj: Any) -> str:
-    return json.dumps(
-        obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-    )
 
 
 def compute_seed_digest(
@@ -224,17 +262,35 @@ def _resolve_transfer_dir(transfer_dir: Optional[str | Path] = None) -> Path:
     return load_reroute_config().resolved_handoff_dir() / "transfers"
 
 
+def _hold_file_key(hold_id: str) -> str:
+    return hashlib.sha256(hold_id.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _stage_path(hold_id: str, transfer_dir: Optional[str | Path] = None) -> Path:
+    return _resolve_transfer_dir(transfer_dir) / f"staging_{_hold_file_key(hold_id)}.json"
+
+
 def _transfer_path(hold_id: str, transfer_dir: Optional[str | Path] = None) -> Path:
-    digest = hashlib.sha256(hold_id.encode("utf-8", "surrogatepass")).hexdigest()
-    return _resolve_transfer_dir(transfer_dir) / f"transfer_{digest}.json"
+    return _resolve_transfer_dir(transfer_dir) / f"transfer_{_hold_file_key(hold_id)}.json"
+
+
+def _status_path(hold_id: str, transfer_dir: Optional[str | Path] = None) -> Path:
+    return _resolve_transfer_dir(transfer_dir) / f"transfer_{_hold_file_key(hold_id)}.status.json"
 
 
 def _build_checked_seed_for_hold(
     pending: PendingRequest,
 ) -> tuple[dict[str, Any], str, int]:
-    """Build and credential-check the handoff seed for *pending* completely offline."""
+    """Build and credential-check the handoff seed for *pending* completely offline.
+
+    Handles both decompressed bytes (returned by ``PendingStore``) and raw
+    gzipped bytes defensively.
+    """
     try:
-        raw_text = pending.raw_request_blob.decode("utf-8")
+        blob = pending.raw_request_blob
+        if blob.startswith(_GZIP_MAGIC):
+            blob = gzip.decompress(blob)
+        raw_text = blob.decode("utf-8")
         body = json.loads(raw_text)
     except Exception as exc:
         raise TransferRejectedError(
@@ -318,18 +374,26 @@ def preview_held_transfer(
     seed_digest = compute_seed_digest(
         pak_dict, seed_prompt, request_hash=pending.request_hash, model=pending.model
     )
-    binding = TransferBinding(
+    conf_digest = compute_confirmation_digest(
         hold_id=pending.pending_id,
         generation=generation,
         seed_digest=seed_digest,
         destination=dest,
         expires_at=pending.expires_at,
     )
+    binding = TransferBinding(
+        hold_id=pending.pending_id,
+        generation=generation,
+        seed_digest=seed_digest,
+        destination=dest,
+        expires_at=pending.expires_at,
+        confirmation_digest=conf_digest,
+    )
     return TransferPreview(
         binding=binding,
         session_id=pending.session_id,
         model=pending.model,
-        pak=pak_dict,
+        pak=copy.deepcopy(pak_dict),
         seed_prompt=seed_prompt,
         tokens_shed=tokens_shed,
         approvals_transferred=False,
@@ -396,13 +460,13 @@ def cancel_held_transfer(
     expected_generation: Optional[int] = None,
     revoke_session_approvals: bool = True,
 ) -> TransferResult:
-    """Cancel the held request so neither replay nor transfer can proceed."""
+    """Atomically cancel the hold and revoke session approvals (idempotently resumable)."""
     store = PendingStore(audit_db_path)
-    found = store._get_with_generation(hold_id)
-    if found is None:
-        return TransferResult(status="rejected", reason="hold_not_found", hold_id=hold_id)
-    pending, generation = found
-    ok, reason = store._cancel_hold(hold_id, expected_generation=expected_generation)
+    ok, reason, generation = store._cancel_hold(
+        hold_id,
+        expected_generation=expected_generation,
+        revoke_session_approvals=revoke_session_approvals,
+    )
     if not ok:
         return TransferResult(
             status="rejected",
@@ -410,16 +474,10 @@ def cancel_held_transfer(
             hold_id=hold_id,
             generation=generation,
         )
-    if revoke_session_approvals and pending.session_id:
-        approvals = ContextApprovals(store.path)
-        hdrs = pending.raw_request_headers or {}
-        sess_key = scope_key(pending.session_id, "", hdrs)
-        model_key = scope_key(pending.session_id, pending.model, hdrs)
-        approvals.revoke_session(sess_key, model_key, session_id=pending.session_id)
     return TransferResult(
         status="cancelled",
         reason="hold_cancelled",
-        hold_id=pending.pending_id,
+        hold_id=hold_id,
         generation=generation,
         delivery_status="none",
         seed_retrievable=False,
@@ -427,11 +485,119 @@ def cancel_held_transfer(
     )
 
 
-def _write_transfer_record(path: Path, record: Mapping[str, Any]) -> None:
+def _write_immutable_seed(path: Path, record: Mapping[str, Any]) -> None:
     text = json.dumps(dict(record), indent=2, ensure_ascii=False)
     check_json(text)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_private_text(path, text)
+
+
+def _write_delivery_status(
+    path: Path,
+    *,
+    hold_id: str,
+    seed_digest: str,
+    delivery_status: DeliveryStatus,
+    delivery_error: str,
+    updated_at: float,
+) -> None:
+    payload = {
+        "hold_id": hold_id,
+        "seed_digest": seed_digest,
+        "delivery_status": delivery_status,
+        "delivery_error": delivery_error,
+        "updated_at": updated_at,
+    }
+    text = json.dumps(payload, indent=2, ensure_ascii=False)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_private_text(path, text)
+
+
+def _read_delivery_status(
+    path: Path, *, hold_id: str, seed_digest: str
+) -> Optional[tuple[DeliveryStatus, str]]:
+    raw = saved_bytes(path)
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if (
+            not isinstance(data, Mapping)
+            or data.get("hold_id") != hold_id
+            or data.get("seed_digest") != seed_digest
+        ):
+            return None
+        delivery = str(data.get("delivery_status") or "")
+        if delivery not in (
+            "none",
+            "pending_delivery",
+            "committed_local",
+            "delivered",
+            "delivery_failed",
+        ):
+            return None
+        return delivery, str(data.get("delivery_error") or "")  # type: ignore[return-value]
+    except Exception:
+        return None
+
+
+def _promote_staged_seed(stage_path: Path, final_path: Path) -> bool:
+    """Atomically promote staged seed file to final path after SQLite commit."""
+    try:
+        for attempt in range(10):
+            try:
+                os.replace(stage_path, final_path)
+                return True
+            except PermissionError:
+                if os.name != "nt" or attempt == 9:
+                    raise
+                time.sleep(0.02)
+    except OSError:
+        return False
+    return True
+
+
+def _load_verified_seed_file(
+    path: Path, *, hold_id: str, pending: PendingRequest
+) -> Optional[dict[str, Any]]:
+    raw = saved_bytes(path)
+    if not raw:
+        return None
+    try:
+        text = raw.decode("utf-8")
+        check_json(text)
+        data = json.loads(text)
+        if (
+            not isinstance(data, Mapping)
+            or data.get("hold_id") != hold_id
+            or data.get("approvals_transferred") is not False
+            or not isinstance(data.get("pak"), dict)
+            or not isinstance(data.get("seed_prompt"), str)
+            or not isinstance(data.get("seed_digest"), str)
+            or not isinstance(data.get("destination"), str)
+        ):
+            return None
+        recomputed = compute_seed_digest(
+            data["pak"],
+            data["seed_prompt"],
+            request_hash=str(data.get("hold_request_hash") or pending.request_hash),
+            model=str(data.get("hold_model") or pending.model),
+        )
+        if recomputed != data["seed_digest"]:
+            return None
+        conf_digest = str(data.get("confirmation_digest") or "")
+        expected_conf = compute_confirmation_digest(
+            hold_id=hold_id,
+            generation=int(data["generation"]),
+            seed_digest=data["seed_digest"],
+            destination=data["destination"],
+            expires_at=float(data.get("hold_expires_at", pending.expires_at)),
+        )
+        if conf_digest and conf_digest != expected_conf:
+            return None
+        return dict(data)
+    except Exception:
+        return None
 
 
 def confirm_held_transfer(
@@ -445,10 +611,10 @@ def confirm_held_transfer(
 ) -> TransferResult:
     """Confirm and atomically commit a mutually-exclusive held-request transfer.
 
-    Binds strictly to ``(hold_id, generation, seed_digest, destination)``.
-    Closes the hold against replay atomically BEFORE invoking ``deliver`` so a
-    failed delivery never re-opens replay while keeping the checked seed
-    durably retrievable via :func:`retrieve_committed_transfer`.
+    Enforces the complete five-field binding via ``confirmation_digest``,
+    stages the immutable seed before the SQLite commit, closes replay atomically
+    in SQLite, promotes the staged seed, and records delivery status separately
+    with fail-honest reporting.
     """
     if type(binding) is not TransferBinding:
         return TransferResult(status="rejected", reason="invalid_binding", hold_id="")
@@ -551,18 +717,38 @@ def confirm_held_transfer(
             seed_digest=actual_digest,
             generation=current_generation,
         )
+    expected_conf_digest = compute_confirmation_digest(
+        hold_id=pending.pending_id,
+        generation=current_generation,
+        seed_digest=actual_digest,
+        destination=dest,
+        expires_at=pending.expires_at,
+    )
+    if binding.confirmation_digest != expected_conf_digest:
+        return TransferResult(
+            status="rejected",
+            reason="confirmation_digest_mismatch",
+            hold_id=binding.hold_id,
+            destination=dest,
+            seed_digest=actual_digest,
+            generation=current_generation,
+        )
 
-    out_path = _transfer_path(pending.pending_id, transfer_dir)
+    stage_path = _stage_path(pending.pending_id, transfer_dir)
+    final_path = _transfer_path(pending.pending_id, transfer_dir)
+    status_path = _status_path(pending.pending_id, transfer_dir)
     committed_at = check_now
-    base_record: dict[str, Any] = {
+    immutable_record: dict[str, Any] = {
         "hold_id": pending.pending_id,
         "session_id": pending.session_id,
         "generation": current_generation,
         "destination": dest,
         "seed_digest": actual_digest,
+        "confirmation_digest": expected_conf_digest,
         "hold_request_hash": pending.request_hash,
         "hold_model": pending.model,
-        "pak": pak_dict,
+        "hold_expires_at": pending.expires_at,
+        "pak": copy.deepcopy(pak_dict),
         "seed_prompt": seed_prompt,
         "committed_at": committed_at,
         "delivery_status": "pending_delivery",
@@ -570,12 +756,21 @@ def confirm_held_transfer(
         "approvals_transferred": False,
     }
 
-    def _stage_record() -> None:
-        _write_transfer_record(out_path, base_record)
+    # Phase 1: Stage immutable checked seed on disk BEFORE opening SQLite transaction.
+    try:
+        _write_immutable_seed(stage_path, immutable_record)
+    except Exception:
+        return TransferResult(
+            status="rejected",
+            reason="stage_storage_error",
+            hold_id=binding.hold_id,
+            destination=dest,
+            seed_digest=actual_digest,
+            generation=current_generation,
+            seed_retrievable=False,
+        )
 
-    def _rollback_record() -> None:
-        out_path.unlink(missing_ok=True)
-
+    # Phase 2: Atomic SQLite transition pending -> transferred (zero FS I/O inside lock).
     try:
         committed_ok, commit_reason = store._commit_transfer(
             pending_id=pending.pending_id,
@@ -584,10 +779,9 @@ def confirm_held_transfer(
             expected_expires_at=binding.expires_at,
             expected_held_route=pending.held_route,
             now=check_now,
-            on_locked_write=_stage_record,
-            on_rollback=_rollback_record,
         )
     except Exception:
+        stage_path.unlink(missing_ok=True)
         return TransferResult(
             status="rejected",
             reason="commit_storage_error",
@@ -595,9 +789,11 @@ def confirm_held_transfer(
             destination=dest,
             seed_digest=actual_digest,
             generation=current_generation,
+            seed_retrievable=False,
         )
 
     if not committed_ok:
+        stage_path.unlink(missing_ok=True)
         return TransferResult(
             status="rejected",
             reason=commit_reason,
@@ -605,15 +801,22 @@ def confirm_held_transfer(
             destination=dest,
             seed_digest=actual_digest,
             generation=current_generation,
+            seed_retrievable=False,
         )
 
-    committed = CommittedTransfer(
+    # Phase 3: Promote staged seed -> final immutable seed file.
+    promoted = _promote_staged_seed(stage_path, final_path)
+    artifact_path = final_path if promoted else stage_path
+
+    # Deep-copy pak for callback isolation (B7): callback mutations cannot touch persisted state.
+    committed_for_callback = CommittedTransfer(
         hold_id=pending.pending_id,
         session_id=pending.session_id,
         generation=current_generation,
         destination=dest,
         seed_digest=actual_digest,
-        pak=pak_dict,
+        confirmation_digest=expected_conf_digest,
+        pak=copy.deepcopy(pak_dict),
         seed_prompt=seed_prompt,
         committed_at=committed_at,
         delivery_status="pending_delivery",
@@ -621,66 +824,102 @@ def confirm_held_transfer(
         approvals_transferred=False,
     )
 
+    # Phase 4: Delivery & fail-honest status persistence in separate sidecar.
+    delivery_failed = False
+    delivery_err = ""
     if deliver is None:
-        final_status: DeliveryStatus = "committed_local"
-        base_record["delivery_status"] = final_status
+        final_delivery: DeliveryStatus = "committed_local"
+    else:
         try:
-            _write_transfer_record(out_path, base_record)
-        except Exception:
-            pass
+            delivered = deliver(committed_for_callback)
+            if delivered is False:
+                raise RuntimeError("delivery_returned_false")
+            final_delivery = "delivered"
+        except Exception as exc:
+            delivery_failed = True
+            delivery_err = type(exc).__name__
+            final_delivery = "delivery_failed"
+
+    status_persisted = True
+    try:
+        _write_delivery_status(
+            status_path,
+            hold_id=pending.pending_id,
+            seed_digest=actual_digest,
+            delivery_status=final_delivery,
+            delivery_error=delivery_err,
+            updated_at=time.time(),
+        )
+    except Exception:
+        status_persisted = False
+
+    # Verify actual on-disk retrievability honestly instead of assuming success.
+    verified_seed = _load_verified_seed_file(
+        final_path, hold_id=pending.pending_id, pending=pending
+    ) or _load_verified_seed_file(stage_path, hold_id=pending.pending_id, pending=pending)
+    seed_retrievable = verified_seed is not None
+
+    if not seed_retrievable:
         return TransferResult(
-            status="transferred",
-            reason="transfer_committed",
+            status="delivery_failed",
+            reason="commit_artifact_unavailable",
             hold_id=pending.pending_id,
             destination=dest,
             seed_digest=actual_digest,
             generation=current_generation,
-            delivery_status=final_status,
-            seed_retrievable=True,
-            transfer_path=str(out_path),
+            delivery_status=final_delivery,
+            seed_retrievable=False,
+            transfer_path=None,
+            status_persisted=status_persisted,
             approvals_transferred=False,
         )
 
-    try:
-        delivered = deliver(committed)
-        if delivered is False:
-            raise RuntimeError("delivery_returned_false")
-    except Exception as exc:
-        err_name = type(exc).__name__
-        base_record["delivery_status"] = "delivery_failed"
-        base_record["delivery_error"] = err_name
-        try:
-            _write_transfer_record(out_path, base_record)
-        except Exception:
-            pass
+    if delivery_failed:
+        res_reason = (
+            "delivery_failed_seed_preserved"
+            if status_persisted
+            else "delivery_failed_status_unpersisted"
+        )
         return TransferResult(
             status="delivery_failed",
-            reason="delivery_failed_seed_preserved",
+            reason=res_reason,
             hold_id=pending.pending_id,
             destination=dest,
             seed_digest=actual_digest,
             generation=current_generation,
             delivery_status="delivery_failed",
             seed_retrievable=True,
-            transfer_path=str(out_path),
+            transfer_path=str(artifact_path),
+            status_persisted=status_persisted,
             approvals_transferred=False,
         )
 
-    base_record["delivery_status"] = "delivered"
-    try:
-        _write_transfer_record(out_path, base_record)
-    except Exception:
-        pass
+    if not status_persisted:
+        return TransferResult(
+            status="transferred",
+            reason="delivery_status_write_failed",
+            hold_id=pending.pending_id,
+            destination=dest,
+            seed_digest=actual_digest,
+            generation=current_generation,
+            delivery_status=final_delivery,
+            seed_retrievable=True,
+            transfer_path=str(artifact_path),
+            status_persisted=False,
+            approvals_transferred=False,
+        )
+
     return TransferResult(
         status="transferred",
-        reason="transfer_delivered",
+        reason="transfer_delivered" if deliver is not None else "transfer_committed",
         hold_id=pending.pending_id,
         destination=dest,
         seed_digest=actual_digest,
         generation=current_generation,
-        delivery_status="delivered",
+        delivery_status=final_delivery,
         seed_retrievable=True,
-        transfer_path=str(out_path),
+        transfer_path=str(artifact_path),
+        status_persisted=True,
         approvals_transferred=False,
     )
 
@@ -691,66 +930,88 @@ def retrieve_committed_transfer(
     audit_db_path: Optional[str] = None,
     transfer_dir: Optional[str | Path] = None,
 ) -> Optional[CommittedTransfer]:
-    """Retrieve a previously committed transfer seed with integrity verification.
+    """Retrieve a committed transfer seed with crash-recovery reconciliation.
 
-    Ensures the hold is in ``transferred`` state in ``spend_guard.db``, verifies
-    the stored seed passes the credential check, and confirms ``seed_digest``
-    matches the persisted payload.
+    - If SQLite does not show ``status == 'transferred'``, rejects retrieval and
+      cleans up any orphaned staging file.
+    - If SQLite committed ``transferred`` before promotion finished, validates
+      and promotes the staged seed file automatically.
+    - Overlays durable delivery status from the separate status sidecar when present.
     """
     store = PendingStore(audit_db_path)
     pending = store.get_by_id(hold_id)
+    stage_path = _stage_path(hold_id, transfer_dir)
+    final_path = _transfer_path(hold_id, transfer_dir)
+    status_path = _status_path(hold_id, transfer_dir)
+
     if pending is None or pending.status != "transferred":
+        # Clean up any uncommitted orphan stage file so it can never be mistaken for committed.
+        try:
+            stage_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         return None
-    path = _transfer_path(hold_id, transfer_dir)
-    raw = saved_bytes(path)
-    if not raw:
-        return None
-    try:
-        text = raw.decode("utf-8")
-        check_json(text)
-        data = json.loads(text)
-        if (
-            not isinstance(data, Mapping)
-            or data.get("hold_id") != hold_id
-            or data.get("approvals_transferred") is not False
-            or not isinstance(data.get("pak"), dict)
-            or not isinstance(data.get("seed_prompt"), str)
-            or not isinstance(data.get("seed_digest"), str)
-            or not isinstance(data.get("destination"), str)
-        ):
+
+    data = _load_verified_seed_file(final_path, hold_id=hold_id, pending=pending)
+    if data is None:
+        # Interrupted commit recovery: SQLite committed 'transferred' before os.replace finished.
+        staged = _load_verified_seed_file(stage_path, hold_id=hold_id, pending=pending)
+        if staged is None:
             return None
-        recomputed = compute_seed_digest(
-            data["pak"],
-            data["seed_prompt"],
-            request_hash=str(data.get("hold_request_hash") or pending.request_hash),
-            model=str(data.get("hold_model") or pending.model),
-        )
-        if recomputed != data["seed_digest"]:
-            return None
-        delivery = str(data.get("delivery_status") or "committed_local")
-        if delivery not in (
-            "none",
-            "pending_delivery",
-            "committed_local",
-            "delivered",
-            "delivery_failed",
-        ):
-            return None
-        return CommittedTransfer(
-            hold_id=hold_id,
-            session_id=str(data.get("session_id") or pending.session_id),
-            generation=int(data["generation"]),
-            destination=data["destination"],
-            seed_digest=data["seed_digest"],
-            pak=data["pak"],
-            seed_prompt=data["seed_prompt"],
-            committed_at=float(data["committed_at"]),
-            delivery_status=delivery,  # type: ignore[arg-type]
-            delivery_error=str(data.get("delivery_error") or ""),
-            approvals_transferred=False,
-        )
-    except Exception:
-        return None
+        _promote_staged_seed(stage_path, final_path)
+        data = staged
+
+    delivery: DeliveryStatus = "committed_local"
+    delivery_error = ""
+    raw_delivery = str(data.get("delivery_status") or "committed_local")
+    if raw_delivery in (
+        "none",
+        "pending_delivery",
+        "committed_local",
+        "delivered",
+        "delivery_failed",
+    ):
+        delivery = raw_delivery  # type: ignore[assignment]
+        delivery_error = str(data.get("delivery_error") or "")
+
+    sidecar = _read_delivery_status(status_path, hold_id=hold_id, seed_digest=data["seed_digest"])
+    if sidecar is not None:
+        delivery, delivery_error = sidecar
+
+    return CommittedTransfer(
+        hold_id=hold_id,
+        session_id=str(data.get("session_id") or pending.session_id),
+        generation=int(data["generation"]),
+        destination=data["destination"],
+        seed_digest=data["seed_digest"],
+        confirmation_digest=str(data.get("confirmation_digest") or ""),
+        pak=copy.deepcopy(data["pak"]),
+        seed_prompt=data["seed_prompt"],
+        committed_at=float(data["committed_at"]),
+        delivery_status=delivery,
+        delivery_error=delivery_error,
+        approvals_transferred=False,
+    )
+
+
+def export_transfer_for_reader(
+    committed: CommittedTransfer,
+    *,
+    scope: Any,
+    history: tuple[Any, ...],
+    complete: bool,
+    reader: Any,
+) -> dict[str, Any]:
+    """Export a committed transfer Pak through the TRU-08 reader-capability gate."""
+    from tokenpak.protocol._handoff_limits import export_handoff_for_reader
+
+    return export_handoff_for_reader(
+        committed.pak,
+        scope=scope,
+        history=history,
+        complete=complete,
+        reader=reader,
+    )
 
 
 __all__ = [
@@ -760,9 +1021,11 @@ __all__ = [
     "TransferRejectedError",
     "TransferResult",
     "cancel_held_transfer",
+    "compute_confirmation_digest",
     "compute_seed_digest",
     "confirm_held_transfer",
     "decline_held_transfer",
+    "export_transfer_for_reader",
     "preview_held_transfer",
     "retrieve_committed_transfer",
 ]

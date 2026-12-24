@@ -444,7 +444,15 @@ class PendingStore:
         return _row_to_pending(row) if row else None
 
     def _get_with_generation(self, pending_id: str) -> Optional[tuple[PendingRequest, int]]:
-        """Read-only lookup returning ``(PendingRequest, generation)`` bound to rowid."""
+        """Read-only lookup returning ``(PendingRequest, generation)`` bound to SQLite ``rowid``.
+
+        Lifecycle stability: ``pending_requests`` uses a freshly generated random
+        ``pending_id`` primary key per hold, rows are never deleted or reused in
+        place, and the one-time ``VACUUM`` migration runs only when
+        ``PRAGMA user_version < 2``. Combined with ``request_hash``, ``expires_at``,
+        and ``held_route`` inside the confirmation binding, ``rowid`` is a stable
+        generation identifier for the full lifetime of a hold.
+        """
         if not pending_id:
             return None
         row = self._query_one(
@@ -533,77 +541,18 @@ class PendingStore:
         expected_expires_at: float,
         expected_held_route: str,
         now: float,
-        on_locked_write: Any = None,
-        on_rollback: Any = None,
     ) -> tuple[bool, str]:
         """Atomically transition a live hold from ``pending`` to ``transferred``.
 
-        Runs inside one ``BEGIN IMMEDIATE`` transaction so transfer and replay
-        (:meth:`consume` / ``ContextApprovals.consume_held``) are strictly
-        mutually exclusive. ``on_locked_write`` executes while holding the write
-        lock right before the SQLite commit; if anything fails, ``on_rollback``
-        cleans up any staged artifact and the hold remains untouched.
+        Performs strictly SQLite work inside one ``BEGIN IMMEDIATE`` transaction
+        (zero filesystem I/O inside the DB lock) so transfer and replay
+        (:meth:`consume` / ``ContextApprovals.consume_held``) are mutually
+        exclusive while filesystem staging/promotion stays crash-recoverable.
         """
-        wrote = False
-        try:
-            with self._write() as conn:
-                row = conn.execute(
-                    "SELECT rowid AS _tpk_generation, status, expires_at, request_hash, "
-                    "held_route FROM pending_requests WHERE pending_id = ?",
-                    (pending_id,),
-                ).fetchone()
-                if row is None:
-                    return False, "hold_not_found"
-                status = str(row["status"])
-                if status == "consumed":
-                    return False, "hold_already_consumed"
-                if status == "transferred":
-                    return False, "hold_already_transferred"
-                if status == "discarded":
-                    return False, "hold_cancelled"
-                if status == "retired":
-                    return False, "hold_retired"
-                if status == "expired" or float(row["expires_at"]) <= now:
-                    return False, "hold_expired"
-                if status != "pending":
-                    return False, "hold_unavailable"
-                if (
-                    int(row["_tpk_generation"]) != expected_generation
-                    or str(row["request_hash"]) != expected_request_hash
-                    or float(row["expires_at"]) != expected_expires_at
-                    or str(row["held_route"]) != expected_held_route
-                ):
-                    return False, "stale_generation"
-                if on_locked_write is not None:
-                    on_locked_write()
-                    wrote = True
-                cur = conn.execute(
-                    "UPDATE pending_requests SET status='transferred' "
-                    "WHERE pending_id = ? AND rowid = ? AND status = 'pending' "
-                    "AND expires_at > ?",
-                    (pending_id, expected_generation, now),
-                )
-                if cur.rowcount != 1:
-                    raise RuntimeError("transfer commit lost race")
-            return True, "transferred"
-        except Exception:
-            if wrote and on_rollback is not None:
-                try:
-                    on_rollback()
-                except Exception:
-                    pass
-            raise
-
-    def _cancel_hold(
-        self,
-        pending_id: str,
-        *,
-        expected_generation: Optional[int] = None,
-    ) -> tuple[bool, str]:
-        """Atomically end a pending or expired hold without touching consumed/transferred holds."""
         with self._write() as conn:
             row = conn.execute(
-                "SELECT rowid AS _tpk_generation, status FROM pending_requests WHERE pending_id = ?",
+                "SELECT rowid AS _tpk_generation, status, expires_at, request_hash, "
+                "held_route FROM pending_requests WHERE pending_id = ?",
                 (pending_id,),
             ).fetchone()
             if row is None:
@@ -614,20 +563,129 @@ class PendingStore:
             if status == "transferred":
                 return False, "hold_already_transferred"
             if status == "discarded":
-                return False, "hold_already_cancelled"
+                return False, "hold_cancelled"
             if status == "retired":
                 return False, "hold_retired"
+            if status == "expired" or float(row["expires_at"]) <= now:
+                return False, "hold_expired"
+            if status != "pending":
+                return False, "hold_unavailable"
             if (
-                expected_generation is not None
-                and int(row["_tpk_generation"]) != expected_generation
+                int(row["_tpk_generation"]) != expected_generation
+                or str(row["request_hash"]) != expected_request_hash
+                or float(row["expires_at"]) != expected_expires_at
+                or str(row["held_route"]) != expected_held_route
             ):
                 return False, "stale_generation"
             cur = conn.execute(
-                "UPDATE pending_requests SET status='discarded' "
-                "WHERE pending_id = ? AND status IN ('pending', 'expired')",
-                (pending_id,),
+                "UPDATE pending_requests SET status='transferred' "
+                "WHERE pending_id = ? AND rowid = ? AND status = 'pending' "
+                "AND expires_at > ?",
+                (pending_id, expected_generation, now),
             )
-            return (cur.rowcount == 1), ("cancelled" if cur.rowcount == 1 else "hold_unavailable")
+            if cur.rowcount != 1:
+                return False, "hold_unavailable"
+        return True, "transferred"
+
+    def _cancel_hold(
+        self,
+        pending_id: str,
+        *,
+        expected_generation: Optional[int] = None,
+        revoke_session_approvals: bool = False,
+    ) -> tuple[bool, str, int]:
+        """Atomically end a hold and revoke session approvals in one SQLite transaction.
+
+        Idempotent on already-discarded holds so re-running cancellation after an
+        external discard or interrupted cleanup reliably finishes revoking any
+        lingering session approvals. Never touches ``consumed`` or ``transferred`` holds.
+        """
+        if revoke_session_approvals:
+            from .approvals import _ensure_schema as _ensure_approvals_schema
+            from .approvals import scope_key
+
+            _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))
+
+        with self._write() as conn:
+            row = conn.execute(
+                "SELECT rowid AS _tpk_generation, status, session_id, model, "
+                "raw_request_headers FROM pending_requests WHERE pending_id = ?",
+                (pending_id,),
+            ).fetchone()
+            if row is None:
+                return False, "hold_not_found", 0
+            gen = int(row["_tpk_generation"])
+            status = str(row["status"])
+            if status == "consumed":
+                return False, "hold_already_consumed", gen
+            if status == "transferred":
+                return False, "hold_already_transferred", gen
+            if status == "retired":
+                return False, "hold_retired", gen
+            if expected_generation is not None and gen != expected_generation:
+                return False, "stale_generation", gen
+            if status in ("pending", "expired"):
+                cur = conn.execute(
+                    "UPDATE pending_requests SET status='discarded' "
+                    "WHERE pending_id = ? AND status IN ('pending', 'expired')",
+                    (pending_id,),
+                )
+                if cur.rowcount != 1:
+                    return False, "hold_unavailable", gen
+            elif status != "discarded":
+                return False, "hold_unavailable", gen
+
+            if revoke_session_approvals and row["session_id"]:
+                session_id = str(row["session_id"])
+                model = str(row["model"] or "")
+                try:
+                    hdrs = json.loads(row["raw_request_headers"] or "{}")
+                except Exception:
+                    hdrs = {}
+                if not isinstance(hdrs, dict):
+                    hdrs = {}
+                sess_key = scope_key(session_id, "", hdrs)
+                model_key = scope_key(session_id, model, hdrs)
+                keys_to_delete: set[str] = {model_key}
+                grant_rows = conn.execute(
+                    "SELECT reply_hash FROM expired_approval_uses "
+                    "WHERE scope_key = ? AND reply_hash LIKE 'grant:%'",
+                    (sess_key,),
+                ).fetchall()
+                for grow in grant_rows:
+                    rhash = grow[0] if not isinstance(grow, sqlite3.Row) else grow["reply_hash"]
+                    if isinstance(rhash, str) and rhash.startswith("grant:"):
+                        keys_to_delete.add(rhash[len("grant:") :])
+                conn.execute(
+                    "DELETE FROM expired_approval_uses "
+                    "WHERE scope_key = ? AND reply_hash LIKE 'grant:%'",
+                    (sess_key,),
+                )
+                pending_rows = conn.execute(
+                    "SELECT DISTINCT model, raw_request_headers FROM pending_requests "
+                    "WHERE session_id = ?",
+                    (session_id,),
+                ).fetchall()
+                for prow in pending_rows:
+                    pmodel = prow[0] if not isinstance(prow, sqlite3.Row) else prow["model"]
+                    raw_hdrs = (
+                        prow[1]
+                        if not isinstance(prow, sqlite3.Row)
+                        else prow["raw_request_headers"]
+                    )
+                    try:
+                        parsed_hdrs = json.loads(raw_hdrs) if isinstance(raw_hdrs, str) else {}
+                    except Exception:
+                        parsed_hdrs = {}
+                    if not isinstance(parsed_hdrs, dict):
+                        parsed_hdrs = {}
+                    if scope_key(session_id, "", parsed_hdrs) == sess_key:
+                        keys_to_delete.add(scope_key(session_id, str(pmodel or ""), parsed_hdrs))
+                for gkey in keys_to_delete:
+                    conn.execute("DELETE FROM context_approvals WHERE scope_key = ?", (gkey,))
+
+            reason = "hold_cancelled" if status in ("pending", "expired") else "hold_cancelled"
+            return True, reason, gen
 
     def expire_old(self) -> int:
         """Mark all pending rows past their expires_at as expired. Returns count."""

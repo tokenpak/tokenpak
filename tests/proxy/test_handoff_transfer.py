@@ -394,6 +394,29 @@ def test_cli_reroute_transfer_preview_decline_confirm_retrieve_and_cancel(tmp_pa
 
     out_file = tmp_path / "delivered.pak.json"
     b = prev["binding"]
+    # CLI --confirm with a mismatched --destination against the preview's --confirmation-digest MUST fail!
+    code, bad_dest = run_cli(
+        "--hold-id",
+        b["hold_id"],
+        "--destination",
+        "agent:wrong-dest",
+        "--generation",
+        str(b["generation"]),
+        "--seed-digest",
+        b["seed_digest"],
+        "--expires-at",
+        str(b["expires_at"]),
+        "--confirmation-digest",
+        b["confirmation_digest"],
+        "--confirm",
+        "--db",
+        str(db),
+        "--transfer-dir",
+        str(transfers),
+    )
+    assert code == 1 and bad_dest["status"] == "rejected"
+    assert bad_dest["reason"] == "confirmation_digest_mismatch"
+
     code, conf = run_cli(
         "--hold-id",
         b["hold_id"],
@@ -405,6 +428,8 @@ def test_cli_reroute_transfer_preview_decline_confirm_retrieve_and_cancel(tmp_pa
         b["seed_digest"],
         "--expires-at",
         str(b["expires_at"]),
+        "--confirmation-digest",
+        b["confirmation_digest"],
         "--confirm",
         "--db",
         str(db),
@@ -446,6 +471,8 @@ def test_cli_reroute_transfer_preview_decline_confirm_retrieve_and_cancel(tmp_pa
         b2["seed_digest"],
         "--expires-at",
         str(b2["expires_at"]),
+        "--confirmation-digest",
+        b2["confirmation_digest"],
         "--confirm",
         "--db",
         str(db),
@@ -659,3 +686,267 @@ def test_loopback_expired_hold_rejects_both_replay_and_transfer(guarded_loopback
         preview.binding, audit_db_path=str(proxy.audit_db), transfer_dir=proxy.transfer_dir
     )
     assert rej_after.status == "rejected"
+
+
+# ---------------------------------------------------------------------------
+# DR-2 regression tests: B5, B6, B7, B8, and gzipped payload resilience
+# ---------------------------------------------------------------------------
+
+
+def test_b5_authoritative_confirmation_digest_binds_all_five_fields(tmp_path):
+    """Mutating destination (or any of the 5 binding fields) must invalidate confirmation_digest
+    even when expected_destination is omitted, and CLI --confirm must verify it too."""
+    db = tmp_path / "spend_guard.db"
+    transfers = tmp_path / "transfers"
+    store, held = _store_hold(db)
+    preview = preview_held_transfer(
+        held.pending_id, destination="session:dest-a", audit_db_path=str(db)
+    )
+    assert len(preview.binding.confirmation_digest) == 64
+
+    # Swapping destination on the binding without recomputing confirmation_digest MUST be rejected
+    # even without passing expected_destination.
+    swapped = replace(preview.binding, destination="session:dest-b")
+    res = confirm_held_transfer(swapped, audit_db_path=str(db), transfer_dir=transfers)
+    assert res.status == "rejected" and res.reason == "confirmation_digest_mismatch"
+    assert store.get_by_id(held.pending_id).status == "pending"
+
+
+def test_b6_interrupted_commit_recovery_orphan_cleanup_and_honest_status_write_failure(
+    tmp_path, monkeypatch
+):
+    """Staged-commit-reconcile protocol must:
+    1. Reject and clean up an orphaned stage file if SQLite did not commit.
+    2. Recover and promote an interrupted commit where SQLite committed 'transferred'
+       before os.replace moved staging -> final.
+    3. Report status_persisted=False (never silently swallow) when post-commit status write fails,
+       while keeping the immutable committed seed retrievable.
+    """
+    import os
+
+    from tokenpak.proxy import _handoff_transfer as ht
+
+    db = tmp_path / "spend_guard.db"
+    transfers = tmp_path / "transfers"
+
+    # Case 1: Interrupted commit after SQLite commit, before staging->final rename completes.
+    store, held1 = _store_hold(db, session_id="b6-crash")
+    prev1 = preview_held_transfer(
+        held1.pending_id, destination="session:dest-b6", audit_db_path=str(db)
+    )
+    real_replace = os.replace
+    stage_p = ht._stage_path(held1.pending_id, transfers)
+    final_p = ht._transfer_path(held1.pending_id, transfers)
+
+    def fail_promote(src, dst):
+        if Path(src) == stage_p and Path(dst) == final_p:
+            raise OSError("simulated crash before promote")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_promote)
+    res1 = confirm_held_transfer(prev1.binding, audit_db_path=str(db), transfer_dir=transfers)
+    monkeypatch.setattr(os, "replace", real_replace)
+
+    # SQLite committed 'transferred', staging file survived, and retrieve recovers & promotes it!
+    assert store.get_by_id(held1.pending_id).status == "transferred"
+    assert store.consume(held1.pending_id) is None
+    assert res1.seed_retrievable is True
+    recovered = retrieve_committed_transfer(
+        held1.pending_id, audit_db_path=str(db), transfer_dir=transfers
+    )
+    assert recovered is not None
+    assert recovered.seed_digest == prev1.binding.seed_digest
+    assert TASK in recovered.seed_prompt
+    assert final_p.is_file()
+
+    # Case 2: Orphaned staging file when SQLite did NOT commit is NEVER treated as committed.
+    _, held2 = _store_hold(db, session_id="b6-orphan")
+    orphan_stage = ht._stage_path(held2.pending_id, transfers)
+    orphan_stage.write_text('{"hold_id": "' + held2.pending_id + '"}', encoding="utf-8")
+    assert (
+        retrieve_committed_transfer(held2.pending_id, audit_db_path=str(db), transfer_dir=transfers)
+        is None
+    )
+    assert not orphan_stage.exists()
+
+    # Case 3: Failed post-commit delivery-status write reports status_persisted=False honestly
+    # while keeping the immutable seed retrievable.
+    prev2 = preview_held_transfer(
+        held2.pending_id, destination="session:dest-status-fail", audit_db_path=str(db)
+    )
+    real_write_status = ht._write_delivery_status
+
+    def fail_status(*_args, **_kwargs):
+        raise PermissionError("status sidecar read-only")
+
+    monkeypatch.setattr(ht, "_write_delivery_status", fail_status)
+    res2 = confirm_held_transfer(
+        prev2.binding,
+        audit_db_path=str(db),
+        transfer_dir=transfers,
+        deliver=lambda _c: True,
+    )
+    monkeypatch.setattr(ht, "_write_delivery_status", real_write_status)
+
+    assert res2.status_persisted is False
+    assert res2.seed_retrievable is True
+    assert "status" in res2.reason
+    rec2 = retrieve_committed_transfer(
+        held2.pending_id, audit_db_path=str(db), transfer_dir=transfers
+    )
+    assert rec2 is not None and rec2.seed_digest == prev2.binding.seed_digest
+
+    # Case 4: Stage write failure leaves SQLite hold untouched ('pending') and returns rejected.
+    _, held3 = _store_hold(db, session_id="b6-stage-fail")
+    prev3 = preview_held_transfer(
+        held3.pending_id, destination="session:dest-stage-fail", audit_db_path=str(db)
+    )
+    real_write_seed = ht._write_immutable_seed
+    monkeypatch.setattr(
+        ht, "_write_immutable_seed", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full"))
+    )
+    res3 = confirm_held_transfer(prev3.binding, audit_db_path=str(db), transfer_dir=transfers)
+    monkeypatch.setattr(ht, "_write_immutable_seed", real_write_seed)
+    assert res3.status == "rejected" and res3.reason == "stage_storage_error"
+    assert res3.seed_retrievable is False
+    assert store.get_by_id(held3.pending_id).status == "pending"
+
+
+def test_b7_delivery_callback_mutating_pak_cannot_corrupt_persisted_seed(tmp_path):
+    """Delivery callbacks receive a deep copy of pak; mutating it never invalidates retrieval."""
+    db = tmp_path / "spend_guard.db"
+    transfers = tmp_path / "transfers"
+    _, held = _store_hold(db, session_id="b7-mutate")
+    preview = preview_held_transfer(
+        held.pending_id, destination="session:dest-b7", audit_db_path=str(db)
+    )
+
+    def mutating_delivery(committed):
+        committed.pak["summary"] = "MUTATED-BY-CALLBACK"
+        committed.pak["reroute_metadata"]["next_task"] = "HIJACKED"
+        committed.pak["injected"] = {"bad": True}
+
+    res = confirm_held_transfer(
+        preview.binding,
+        audit_db_path=str(db),
+        transfer_dir=transfers,
+        deliver=mutating_delivery,
+    )
+    assert res.status == "transferred" and res.seed_retrievable is True
+
+    recovered = retrieve_committed_transfer(
+        held.pending_id, audit_db_path=str(db), transfer_dir=transfers
+    )
+    assert recovered is not None
+    assert recovered.seed_digest == preview.binding.seed_digest
+    assert recovered.pak["summary"] != "MUTATED-BY-CALLBACK"
+    assert recovered.pak["reroute_metadata"]["next_task"] != "HIJACKED"
+    assert "injected" not in recovered.pak
+    assert TASK in recovered.seed_prompt
+    assert TASK in recovered.pak["reroute_metadata"]["candidates"][0]
+
+
+def test_b8_cancellation_and_approval_revocation_are_atomic_and_idempotently_resumable(tmp_path):
+    """Cancellation revokes approvals in the same SQLite transaction, and re-running cancel on
+    an already-discarded hold idempotently cleans up any lingering session approvals."""
+    db = tmp_path / "spend_guard.db"
+    store, held = _store_hold(db, session_id="b8-sess")
+    approvals = ContextApprovals(db)
+    hdrs = held.raw_request_headers or {}
+    model_key = scope_key("b8-sess", held.model, hdrs)
+    sess_key = scope_key("b8-sess", "", hdrs)
+    approvals.create(
+        model_key,
+        TIPDirective(allow_scope="15m"),
+        RiskEstimate(held.model, 100, 100, 200, 100, 0.01, 0.0),
+        session_scope_key=sess_key,
+    )
+    assert approvals.active(model_key) is True
+
+    # Simulate partial external discard (hold already discarded while grant still lingered).
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute(
+            "UPDATE pending_requests SET status='discarded' WHERE pending_id = ?",
+            (held.pending_id,),
+        )
+        conn.commit()
+    assert approvals.active(model_key) is True
+
+    # Resuming cancellation MUST succeed idempotently AND revoke the lingering approval!
+    res = cancel_held_transfer(held.pending_id, audit_db_path=str(db))
+    assert res.status == "cancelled"
+    assert approvals.active(model_key) is False
+    assert store.get_by_id(held.pending_id).status == "discarded"
+
+    # A second idempotent cancel also succeeds cleanly without failing.
+    res_again = cancel_held_transfer(held.pending_id, audit_db_path=str(db))
+    assert res_again.status == "cancelled"
+
+
+def test_defensive_gzipped_raw_request_blob_is_handled_cleanly(tmp_path):
+    """If a PendingRequest carries raw gzipped bytes directly, transfer preview decodes it cleanly."""
+    import gzip
+
+    from tokenpak.proxy._handoff_transfer import _build_checked_seed_for_hold
+
+    db = tmp_path / "spend_guard.db"
+    _, held = _store_hold(db, session_id="gz-sess")
+    gzipped_held = replace(held, raw_request_blob=gzip.compress(held.raw_request_blob))
+    pak, prompt, _ = _build_checked_seed_for_hold(gzipped_held)
+    assert TASK in prompt and TASK in pak["reroute_metadata"]["candidates"][0]
+
+
+def test_b4_transfer_export_gates_older_readers(tmp_path):
+    """Exporting a committed transfer seed gates older readers via export_handoff_for_reader."""
+    from datetime import datetime, timedelta, timezone
+
+    from tokenpak.protocol._handoff_limits import (
+        AUTHORIZATION_RECORD_CAPABILITY,
+        AUTHORIZATION_RECORD_SCHEMA_VERSION,
+        MIN_ENFORCING_PROTOCOL,
+        Effect,
+        ExportControlError,
+        Instruction,
+        ReaderCapabilities,
+        Scope,
+    )
+    from tokenpak.proxy._handoff_transfer import export_transfer_for_reader
+
+    db = tmp_path / "spend_guard.db"
+    transfers = tmp_path / "transfers"
+    _, held = _store_hold(db, session_id="xfer-export-s1")
+    prev = preview_held_transfer(held.pending_id, destination="agent:dest", audit_db_path=str(db))
+    res = confirm_held_transfer(prev.binding, audit_db_path=str(db), transfer_dir=transfers)
+    assert res.status == "transferred"
+    committed = retrieve_committed_transfer(
+        held.pending_id, audit_db_path=str(db), transfer_dir=transfers
+    )
+    assert committed is not None
+
+    scope = Scope("proj", "ws:1", "agent:dest", "rev1", "xfer-export-s1")
+    now = datetime(2026, 12, 24, 12, tzinfo=timezone.utc)
+    history = (
+        Instruction(
+            "user", 1, "u1", Effect("deploy", "prod"), "withdrawn", now + timedelta(minutes=30)
+        ),
+    )
+    old_reader = ReaderCapabilities("agent:dest", "tokenpak.local.handoff.v1")
+    with pytest.raises(ExportControlError) as exc:
+        export_transfer_for_reader(
+            committed, scope=scope, history=history, complete=True, reader=old_reader
+        )
+    assert exc.value.code == "older_reader_unsupported"
+
+    capable = ReaderCapabilities(
+        "agent:dest",
+        MIN_ENFORCING_PROTOCOL,
+        frozenset({AUTHORIZATION_RECORD_CAPABILITY}),
+        enforces_restrictions=True,
+        max_authorization_schema=AUTHORIZATION_RECORD_SCHEMA_VERSION,
+    )
+    exported = export_transfer_for_reader(
+        committed, scope=scope, history=history, complete=True, reader=capable
+    )
+    assert exported["authority"] == "host_policy_gated"
+    assert exported["authorization_control"]["restriction_present"] is True
+    assert exported["authorization_control"]["grants_transferred"] is False

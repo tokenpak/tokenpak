@@ -111,3 +111,11 @@ def test_unknown_tool_effect_in_real_seed_blocks_receiver_prompt(tmp_path, shape
         "mcp__release__publish_artifact: no result is recorded"
     ]
     assert decision(tmp_path, pak) == (False, "stop")
+
+
+@pytest.mark.parametrize("patch", [{"constraints_omitted": 1}, {"constraints_shortened": True}])
+def test_b2_omitted_or_shortened_constraints_stop_receiver_prompt(tmp_path, patch):
+    """Receiver refuses to prompt when constraints were omitted or shortened."""
+    pak = build("chat", user("Publish the example."))
+    pak["reroute_metadata"].update(patch)
+    assert decision(tmp_path, pak) == (False, "stop")

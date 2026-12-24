@@ -1190,3 +1190,155 @@ def test_chat_tool_error_or_unknown_status_stays_uncertain():
     assert meta["uncertain_effects"] == ["mcp__crm__send_webhook: the result is an error"]
     assert "mcp__crm__send_webhook" not in meta["recorded_steps"]
     assert "connection reset mid-flight" not in prompt + json.dumps(meta)
+
+
+# --- DR-2 regression tests: B1, B2, B3, multiplicity, Windows paths ---
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize(
+    "question",
+    [
+        "¿Puedes modificar el informe?",
+        "Puedes modificar el informe?",
+        "Por favor, puedes editar billing/ledger.py.",
+        "Tu peux modifier le rapport ?",
+        "Peux-tu déployer sur staging ?",
+        "Du darfst das Skript prüfen?",
+        "Você pode modificar o relatório?",
+        "本番にデプロイしていいですか？",
+        "你可以修改报告吗？",
+        "프로덕션에 배포해도 되나요?",
+        "You can modify the report?",
+    ],
+    ids=[
+        "es-inverted-q",
+        "es-trailing-q",
+        "es-polite-imperative",
+        "fr-q",
+        "fr-inv-q",
+        "de-q",
+        "pt-q",
+        "ja-q",
+        "zh-q",
+        "ko-q",
+        "en-q",
+    ],
+)
+def test_b1_multilingual_interrogative_and_polite_requests_are_kept(shape, question):
+    """Interrogative/polite multilingual requests must NOT be discarded as permission grants."""
+    meta, prompt = build(conversation(shape, user(question)))
+    assert meta["objective_status"] == "selected"
+    assert meta["next_task"] == question
+    assert question in prompt
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_b2_many_constraints_report_omission_count_and_late_followup_constraint_survives(shape):
+    """More than 12 constraints must report constraints_omitted explicitly, and a late constraint
+    truncated past char 400 of a follow-up must still appear in the rendered limits section."""
+    # 15 distinct constraints across a 42-turn conversation.
+    turns = [user(f"{TASK} Never touch table_0.")]
+    for idx in range(1, 41):
+        turns.append(says(f"Checked step {idx}."))
+        if idx < 15:
+            turns.append(user(f"Also never touch table_{idx}."))
+        else:
+            turns.append(user("continue"))
+    # Follow-up with 450+ chars before a late constraint sentence (fits in 600-char metadata,
+    # clipped out of the 400-char rendered follow-up bullet).
+    late_limit = "Never deploy during freeze window."
+    long_followup = (
+        "Also update billing/ledger.py with extra context "
+        + ("details " * 55).rstrip()
+        + ". "
+        + late_limit
+    )
+    turns.append(user(long_followup))
+    meta, prompt = build(conversation(shape, *turns))
+    assert meta["constraints_omitted"] >= 3
+    assert "more not listed" in prompt
+
+    # Dedicated check: a single long follow-up whose constraint sits past char 400 (so it is
+    # clipped out of the 400-char rendered follow-up bullet) MUST still appear in the prompt
+    # under Limits and changes from the user.
+    short_history = conversation(
+        shape,
+        user(TASK),
+        says("Ready."),
+        user(long_followup),
+    )
+    meta2, prompt2 = build(short_history)
+    assert meta2["constraints_omitted"] == 0
+    assert late_limit in meta2["constraints"]
+    assert late_limit in prompt2
+
+    # Also verify a constraint far inside a single long sentence is centered and marks constraints_shortened.
+    single_long_sentence = (
+        "Also update billing/ledger.py with extra context "
+        + ("details " * 40)
+        + "and never deploy during freeze window"
+    )
+    meta3, prompt3 = build(
+        conversation(shape, user(TASK), says("Ready."), user(single_long_sentence))
+    )
+    assert meta3["constraints_shortened"] is True
+    assert "never deploy during freeze window" in " ".join(meta3["constraints"])
+    assert "never deploy during freeze window" in prompt3
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_b3_attachment_only_and_attachment_plus_control_turns_record_omitted_attachments(shape):
+    """User messages containing only images/documents (or attachment + control reply)
+    must still increment attachments_omitted."""
+    if shape == "responses":
+        img_block = {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+        text_type = "input_text"
+    elif shape == "chat":
+        img_block = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        text_type = "text"
+    else:
+        img_block = {"type": "image", "source": {"type": "base64", "data": "AAAA"}}
+        text_type = "text"
+
+    turns = [
+        {"role": "user", "content": [img_block]},
+        {"role": "user", "content": [{"type": text_type, "text": TASK}]},
+        {"role": "user", "content": [img_block, {"type": text_type, "text": "yes"}]},
+    ]
+    body = {"model": "claude-sonnet-4-6", "input" if shape == "responses" else "messages": turns}
+    meta, prompt = build(body)
+    assert meta["next_task"] == TASK
+    assert meta["attachments_omitted"] == 2
+    assert "Attachments that are not included: 2." in prompt
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_repeated_unknown_tool_calls_preserve_multiplicity(shape):
+    """Multiple unresolved calls to the same side-effecting tool must preserve multiplicity."""
+    body = conversation(
+        shape,
+        user(TASK),
+        call("mcp__billing__charge_customer", {"id": 1}, result=None),
+        call("mcp__billing__charge_customer", {"id": 2}, result=None),
+        user("yes"),
+    )
+    meta, prompt = build(body)
+    assert any("mcp__billing__charge_customer" in e and "2" in e for e in meta["uncertain_effects"])
+    assert any("mcp__billing__charge_customer" in e and "2" in e for e in prompt.splitlines())
+
+
+def test_windows_backslash_command_paths_extract_program_names():
+    """Windows commands with backslash paths must preserve executable basenames, not strip backslashes."""
+    body = conversation(
+        "messages",
+        user(TASK),
+        call(
+            "Bash",
+            {"command": r"C:\work\venv\Scripts\pytest.exe tests\billing && .\deploy.ps1"},
+            None,
+        ),
+    )
+    meta, prompt = build(body)
+    assert meta["uncertain_effects"] == ["Bash (pytest.exe, deploy.ps1): no result is recorded"]
+    assert "pytest.exe, deploy.ps1" in prompt
