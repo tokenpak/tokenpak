@@ -276,8 +276,17 @@ def test_gate_fails_on_deliberate_stale_cli_examples_against_real_parser(tmp_pat
         "tokenpak cost --today",
         "tokenpak prune --older-than 30d",
         "tokenpak debug on --requests 1",
+        "tokenpak creds route example.org --obsolete value",
+        "tokenpak claude --obsolete value",
+        "tokenpak codex doctor --obsolete",
+        "tokenpak gemini doctor --obsolete",
     ]
-    files["docs/faq.md"] = GUIDE + "\n".join(stale) + "\n"
+    valid = [
+        "tokenpak creds route example.org --caller foo --tag bar",
+        "tokenpak codex doctor --refresh-rates",
+        "tokenpak gemini doctor --client gemini",
+    ]
+    files["docs/faq.md"] = GUIDE + "\n".join(valid + stale) + "\n"
     parser = _cli_core.build_parser()
     pro_only = getattr(_cli_core, "PRO_COMMANDS", ())
 
@@ -366,6 +375,93 @@ def test_accepts_verifies_registered_version_help_and_verified_top_flags():
     assert worker._accepts(no_help, ["--version"], verified_top_flags={"--version"}) is True
     assert worker._accepts(no_help, ["-V"], verified_top_flags={"--version"}) is False
     assert worker._accepts(no_help, ["--json"], verified_top_flags={"--version"}) is False
+
+
+def test_accepts_rejects_unverified_remainder_arguments_by_default():
+    parser = argparse.ArgumentParser()
+    fwd = parser.add_subparsers(dest="command").add_parser("fwd")
+    fwd.add_argument("rest", nargs=argparse.REMAINDER)
+    assert worker._accepts(parser, ["fwd"]) is True
+    assert worker._accepts(parser, ["fwd", "sub", "--obsolete", "value"]) is False
+
+
+@pytest.mark.parametrize(
+    ("words", "accepted"),
+    [
+        # creds (REMAINDER -> tokenpak.creds.cli)
+        ("creds", True),
+        ("creds list", True),
+        ("creds doctor", True),
+        ("creds list --obsolete", False),
+        ("creds doctor --obsolete", False),
+        ("creds route example.org", True),
+        ("creds route example.org --caller foo --tag bar", True),
+        ("creds route example.org --obsolete value", False),
+        ("creds route", False),
+        ("creds route --caller foo", False),
+        ("creds add", True),
+        ("creds add --id work --platform openai --kind api_key --key sk-test", True),
+        ("creds add --id work --obsolete foo", False),
+        ("creds add --id work --platform openai --kind bogus --key sk-test", False),
+        ("creds test my-id", True),
+        ("creds test my-id --obsolete", False),
+        ("creds remove my-id", True),
+        ("creds remove my-id --obsolete", False),
+        ("creds unknown", False),
+        # claude (REMAINDER -> _claude_namespace_from_tail)
+        ("claude", True),
+        ("claude --budget 5.00", True),
+        ("claude --budget -1", False),
+        ("claude --obsolete value", False),
+        ("claude prompt --obsolete value", False),
+        ("claude -- --obsolete", False),
+        # codex (REMAINDER -> _codex_namespace_from_tail)
+        ("codex", True),
+        ("codex --install-only", True),
+        ("codex --budget 5.00", True),
+        ("codex --budget -1", False),
+        ("codex --receipt-only --receipt-out out.json --run-id run1", True),
+        ("codex --receipt-only", False),
+        ("codex doctor", True),
+        ("codex doctor --refresh-rates", True),
+        ("codex doctor --obsolete", False),
+        ("codex uninstall", True),
+        ("codex uninstall --obsolete", False),
+        ("codex --obsolete value", False),
+        ("codex prompt --obsolete value", False),
+        # gemini (REMAINDER -> _gemini_namespace_from_tail + doctor/uninstall._parse_args)
+        ("gemini", True),
+        ("gemini --client antigravity", True),
+        ("gemini --client all --install-only", True),
+        ("gemini --client all", False),
+        ("gemini --client bogus", False),
+        ("gemini --budget 5.00", True),
+        ("gemini --budget -1", False),
+        ("gemini doctor", True),
+        ("gemini doctor --client gemini", True),
+        ("gemini doctor --obsolete", False),
+        ("gemini doctor --budget 5.00", False),
+        ("gemini uninstall", True),
+        ("gemini uninstall --client all", True),
+        ("gemini uninstall --obsolete", False),
+        ("gemini --obsolete value", False),
+        ("gemini prompt --obsolete value", False),
+    ],
+)
+def test_remainder_subcommands_validated_against_downstream_parsers_without_dispatch(
+    words, accepted, monkeypatch
+):
+    from tokenpak import _cli_core
+    from tokenpak.creds import cli as creds_cli
+    from tokenpak.creds import router as creds_router
+
+    # Prove validation never executes routing, discovery, or disk writes.
+    monkeypatch.setattr(creds_router, "select", lambda *a, **kw: pytest.fail("executed router"))
+    monkeypatch.setattr(
+        creds_cli.store, "add", lambda *a, **kw: pytest.fail("executed creds store write")
+    )
+    parser = _cli_core.build_parser()
+    assert worker._accepts(parser, words.split()) is accepted
 
 
 def _probe(tmp_path, monkeypatch, changes):
