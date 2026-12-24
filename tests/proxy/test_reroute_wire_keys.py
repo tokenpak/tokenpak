@@ -252,6 +252,72 @@ def test_a_merged_reply_and_tool_output_keep_the_task_in_the_handoff(live):
         assert "RAW-OUTPUT" not in path.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("reply", ["yes", "[TPK: allow=once]"])
+def test_responses_handoff_preserves_task_across_merged_replies_and_tool_output(
+    recording_proxy, monkeypatch, reply
+):
+    """Synthetic Responses handoff keeps the substantive task on both turn 1 and turn 2
+    after tool output and merged control replies (seed_second_contains_task == True)."""
+    monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", "1")
+    task = "Repair the ledger migration in billing/ledger.py and keep WAL mode."
+    filler = "context " * 45_000
+    turn1_input = [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": task},
+                {"type": "input_text", "text": filler},
+            ],
+        }
+    ]
+    turn2_input = [
+        *turn1_input,
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Checking billing/ledger.py."}],
+        },
+        {
+            "type": "function_call",
+            "call_id": "call_resp_1",
+            "name": "Bash",
+            "arguments": json.dumps({"command": "pytest tests/billing"}),
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "call_resp_1",
+            "output": "RESPONSES-RAW-TOOL-OUTPUT",
+            "status": "completed",
+        },
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": reply}],
+        },
+    ]
+    headers = {"Authorization": "Bearer test-key", "X-TokenPak-Session": f"resp-{reply[:3]}"}
+    for turn_input in (turn1_input, turn2_input):
+        body = {
+            "model": "gpt-4o",
+            "input": turn_input,
+            "history_tokens": 80_000,
+            "cache_state": "expired",
+        }
+        answer = recording_proxy.send("POST", ROUTE, body, headers)
+        assert answer.status == 200
+        data = json.loads(answer.body)
+        assert data["action"] == "reroute"
+        assert data["tip_handoff_pak"]["reroute_metadata"]["objective_status"] == "selected"
+        assert data["tip_handoff_pak"]["reroute_metadata"]["next_task"].startswith(task)
+        assert task in data["seed_prompt"]
+        assert "RESPONSES-RAW-TOOL-OUTPUT" not in data["seed_prompt"]
+        assert "RESPONSES-RAW-TOOL-OUTPUT" not in json.dumps(data["tip_handoff_pak"])
+        saved = json.loads(Path(data["handoff_pak_path"]).read_text(encoding="utf-8"))
+        assert task in saved["seed_prompt"]
+        assert "RESPONSES-RAW-TOOL-OUTPUT" not in json.dumps(saved)
+
+
 def test_a_question_replaces_only_what_no_live_request_of_its_session_wrote(recording_proxy, live):
     """In the names of earlier versions, these two sessions had the same file."""
     path = live(LONG, "a b")

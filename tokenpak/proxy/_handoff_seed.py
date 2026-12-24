@@ -61,7 +61,7 @@ _SUMMARY = re.compile(
 )
 _LINE_DIRECTIVE = re.compile(r"^[ \t]*\[(?:TPK|TIP):[^\]\n]*\][ \t]*", re.I | re.M)
 
-# Replies that let the work go on or end it, beside the words that Spend Guard knows.
+# Replies that let the work go on or end it, beside the words that TokenPakGuard knows.
 _CONTROL = (
     _POSITIVE
     | _NEGATIVE
@@ -99,8 +99,16 @@ _GRANT = re.compile(
     r"|(?:permission|approval) (?:is )?granted"
     r"|(?:puedes|te (?:permito|autorizo) a|tienes permiso (?:para|de))"
     r"(?: (?:borrar|eliminar|enviar|publicar|desplegar|modificar|editar))"
+    r"|(?:tu peux|je t['’]autorise à|tu as (?:ma |l['’])?(?:permission|autorisation) (?:de|pour))"
+    r"(?: (?:déployer|supprimer|modifier|publier|envoyer))"
+    r"|(?:du darfst|ich erlaube dir|du hast (?:meine )?erlaubnis)"
+    r"|(?:você pode|te autorizo a|tem permissão para)"
+    r"(?: (?:fazer deploy|deletar|apagar|modificar|publicar|enviar))"
     r"|(?<!if )you(?: (?:may|can)|(?: are|['’]re) (?:now )?(?:allowed|authori[sz]ed) to)"
-    r"(?! (?:not|no longer|never)\b))\b",
+    r"(?! (?:not|no longer|never)\b))\b"
+    r"|(?:デプロイ|削除|変更|送信|公開)して(?:いい|よい|も(?:いい|よい))"
+    r"|(?:你可以|允许你|授权你)(?:部署|删除|修改|发送|发布)"
+    r"|(?:배포|삭제|수정|전송|게시)해도\s*(?:됩니다|돼요|좋아요)",
     re.I,
 )
 
@@ -141,10 +149,30 @@ _WITHDRAWAL = re.compile(
     r"|leave [^\n]{1,80} alone|you (?:may|can) not|you cannot|you must not"
     r"|(?:ya no|no) (?:borres|elimines|envíes|publiques|despliegues|modifiques|edites)"
     r"|(?:retiro|revoco|cancelo) (?:mi |el |la )?(?:permiso|autorización|aprobación)"
-    r"|bitte nicht mehr|ne déploie plus)\b|デプロイしないで",
+    r"|je retire (?:mon |ma |l['’])?(?:autorisation|permission|accord)"
+    r"|annule(?:r)? le déploiement"
+    r"|ne (?:déploie|supprime|modifie|publie|envoie) (?:pas|plus)"
+    r"|ich ziehe (?:meine )?(?:erlaubnis|genehmigung|zustimmung) zurück"
+    r"|widerrufe (?:meine )?(?:erlaubnis|genehmigung)"
+    r"|brich das deployment ab"
+    r"|bitte nicht mehr|nicht (?:mehr )?(?:deployen|löschen|ändern|veröffentlichen)"
+    r"|(?:retiro|revogo|cancelo) (?:a )?(?:minha )?(?:permissão|autorização|aprovação)"
+    r"|não (?:faça deploy|delete|apague|modifique|publique|envie)|cancele o deploy)\b"
+    r"|(?:許可|承認|権限)を(?:取り消|撤回)"
+    r"|(?:デプロイ|削除|変更|送信|公開)しないで"
+    r"|(?:撤销|撤回|收回|取消)(?:部署|删除|修改)?(?:权限|授权|许可|批准|部署)"
+    r"|(?:不要|切勿|禁止|别)(?:再)?(?:部署|删除|修改|发布|发送)"
+    r"|(?:권한|승인|허가)을?\s*(?:철회|취소)"
+    r"|(?:배포|삭제|수정|전송|게시)하지\s*마",
     re.I,
 )
-_DIRECT_RESTRICTION = re.compile(r"^(?:do not|don['’]?t|never)\b", re.I)
+_DIRECT_RESTRICTION = re.compile(
+    r"^(?:do not|don['’]?t|never"
+    r"|no\s+(?:despliegues|borres|elimines|modifiques|edites|publiques|envíes|toques)"
+    r"|nunca\s+|ne\s+\S{1,24}\s+(?:pas|plus|jamais)\b"
+    r"|nicht\s+|niemals\s+|não\s+|不要|切勿|禁止)",
+    re.I,
+)
 # Carry only the time boundary. Free text after it can contain another grant.
 _GRANT_DEADLINE = re.compile(
     r"\buntil[ \t]+(?:(?:0?[1-9]|1[0-2])(?::[0-5][0-9])?[ \t]?(?:am|pm)"
@@ -157,10 +185,19 @@ _EDIT_LIFT = re.compile(r"you (?:can|may) (?:now )?edit (\S+?)(?: after all| now
 
 _CONSTRAINT = re.compile(
     r"\b(?:must|never|do not|don'?t|only|without|avoid|at (?:most|least)|no (?:more|later) than"
-    r"|make sure|ensure|preserve|keep|leave|should not|shouldn'?t|unless)\b",
+    r"|make sure|ensure|preserve|keep|leave|should not|shouldn'?t|unless"
+    r"|nunca|jamás|solo|solamente|únicamente|evita|asegúrate|sin\s+modificar"
+    r"|no\s+(?:modifiques|cambies|toques|borres|elimines|uses|despliegues)"
+    r"|ne\s+\S{1,24}\s+(?:pas|jamais|plus)|uniquement|seulement|sans\s+modifier|évite"
+    r"|niemals|nie|nur\s+in|keine\s+daten|vermeide"
+    r"|nicht\s+(?:ändern|löschen|berühren|verwenden|deployen)"
+    r"|apenas|somente|não\s+(?:altere|modifique|apague|delete|toque|faça)|evite)\b"
+    r"|(?:しないで|禁止|のみ|変更しない|削除しない|触らない)"
+    r"|(?:不要|切勿|禁止|仅使用|只使用|不得|不能)"
+    r"|(?:하지\s*마|금지|만\s*사용|절대)",
     re.I,
 )
-_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+|;\s*")
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[。！？；])\s*|\n+|;\s*")
 _INLINE_REASONING = re.compile(r"<(think|thinking|reasoning)>.*?(?:</\1>|\Z)", re.S | re.I)
 
 # --- Tool calls -------------------------------------------------------------------
@@ -256,10 +293,10 @@ class _Conversation:
 
 
 def redact_handoff_text(text: str) -> str:
-    """Replace credentials. A failure is raised, so that no text goes out unchecked."""
-    from tokenpak.security import DLPScanner, redact_pii
+    """Replace credentials and contact PII. Raises on scanner failure so nothing goes unchecked."""
+    from tokenpak.security import DLPScanner
 
-    return redact_pii(DLPScanner("redact").redact(text))
+    return DLPScanner("redact").redact(text)
 
 
 def is_control_reply(text: str) -> bool:
@@ -375,20 +412,35 @@ def _read_block_call(at: int, block: Mapping[str, Any], calls: _Calls) -> None:
         calls.finish(block.get("tool_use_id"), failed)
 
 
+_UNCERTAIN_STATUSES = frozenset(
+    {"failed", "incomplete", "error", "unknown", "timeout", "timed_out", "cancelled", "canceled"}
+)
+_IN_FLIGHT_STATUSES = frozenset({"in_progress", "pending", "queued", "running"})
+
+
 def _read_item(at: int, item: Mapping[str, Any], calls: _Calls) -> None:
     """A tool call or result that is an item of its own in Responses input."""
     kind = str(item.get("type") or "")
+    status = item.get("status")
+    status_str = status.lower() if isinstance(status, str) else ""
     if kind.endswith("_output"):
-        calls.finish(item.get("call_id"), item.get("status") in ("failed", "incomplete"))
+        if status_str in _IN_FLIGHT_STATUSES:
+            return
+        failed = bool(item.get("error") or item.get("is_error")) or (
+            status_str in _UNCERTAIN_STATUSES
+        )
+        calls.finish(item.get("call_id"), failed)
     elif kind.endswith("_call"):
         arguments = item.get("arguments", item.get("input", item.get("action")))
         key = item.get("call_id")
         call = calls.start(at, item.get("name") or kind, arguments, key)
         if not key:
             # The provider ran it, and its result is in the item.
-            if item.get("error") or item.get("status") in ("failed", "incomplete"):
+            if item.get("error") or status_str in _UNCERTAIN_STATUSES:
                 call.outcome = "error"
-            elif item.get("status") == "completed" or item.get("output") is not None:
+            elif status_str in _IN_FLIGHT_STATUSES:
+                call.outcome = "none"
+            elif status_str == "completed" or item.get("output") is not None:
                 call.outcome = "recorded"
 
 
@@ -444,9 +496,21 @@ def _read(body: Mapping[str, Any]) -> _Conversation:
                 found.statements.append((at, text))
             _read_chat_calls(at, message, calls)
         elif role == "tool":
-            calls.finish(message.get("tool_call_id"), False)
+            status = message.get("status")
+            status_str = status.lower() if isinstance(status, str) else ""
+            if status_str not in _IN_FLIGHT_STATUSES:
+                failed = bool(message.get("is_error") or message.get("error")) or (
+                    status_str in _UNCERTAIN_STATUSES
+                )
+                calls.finish(message.get("tool_call_id"), failed)
         elif role == "function":
-            calls.finish(f"function:{message.get('name')}", False)
+            status = message.get("status")
+            status_str = status.lower() if isinstance(status, str) else ""
+            if status_str not in _IN_FLIGHT_STATUSES:
+                failed = bool(message.get("is_error") or message.get("error")) or (
+                    status_str in _UNCERTAIN_STATUSES
+                )
+                calls.finish(f"function:{message.get('name')}", failed)
     found.calls = calls.calls
     return found
 

@@ -94,3 +94,20 @@ def test_partial_follow_up_cannot_drop_a_scope_limit(tmp_path, shape):
     assert not meta["objective_shortened"] and meta["follow_ups_omitted"] == 0
     assert "[shortened]" in meta["next_task"] and "only in staging" not in meta["next_task"]
     assert decision(tmp_path, pak) == (False, "stop")
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_unknown_tool_effect_in_real_seed_blocks_receiver_prompt(tmp_path, shape):
+    from tests.proxy.test_handoff_seed import call
+
+    pak = build(
+        shape,
+        user("Publish the example."),
+        call("mcp__release__publish_artifact", {"target": "example"}, result=None),
+        says("Publish call submitted."),
+        user("yes"),
+    )
+    assert pak["reroute_metadata"]["uncertain_effects"] == [
+        "mcp__release__publish_artifact: no result is recorded"
+    ]
+    assert decision(tmp_path, pak) == (False, "stop")
