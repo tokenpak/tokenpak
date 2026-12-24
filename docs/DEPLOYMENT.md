@@ -748,7 +748,7 @@ Review each step before proceeding.
 ```bash
 (
   set -e
-  tokenpak uninstall --dry-run
+  tokenpak uninstall --soft --dry-run
   read -r -p "Type unroute to undo managed client settings " choice
   [ "$choice" = unroute ] || exit 1
   tokenpak uninstall --soft

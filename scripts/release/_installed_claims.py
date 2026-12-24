@@ -35,6 +35,10 @@ def _installed(request):
     _check(prefix != Path(sys.base_prefix).resolve(), "requires a clean virtual environment")
     dist = importlib.metadata.distribution("tokenpak")
     _check(dist.version == request["version"], "installed metadata version differs")
+    _check(
+        dist.metadata.get_all("Requires-Python") == [request["requires_python"]],
+        "installed Requires-Python metadata differs",
+    )
     direct = json.loads(dist.read_text("direct_url.json") or "{}")
     url = urlsplit(direct.get("url", ""))
     info = direct.get("archive_info")
@@ -78,14 +82,14 @@ def _installed(request):
     return scripts
 
 
-def _accepts(parser, args):
+def _accepts(parser, args, *, verified_top_flags=frozenset()):
     """Parse examples as data. Never dispatch a command taken from a guide."""
-    if args in (["--version"], ["-V"], ["--json"]):
+    if not args:
+        return False
+    if len(args) == 1 and args[0] in verified_top_flags:
         return True
     # argparse can exit successfully on --help before seeing an invalid flag.
     if any(arg in ("--help", "-h") for arg in args):
-        if len(args) == 1:
-            return True
         if args[-1] not in ("--help", "-h"):
             return False
         for word in args[:-1]:
@@ -96,13 +100,91 @@ def _accepts(parser, args):
             if word not in choices:
                 return False
             parser = choices[word]
-        return True
+        return any(args[-1] in action.option_strings for action in parser._actions)
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         try:
             parser.parse_args(args)
-        except (SystemExit, argparse.ArgumentError):
+        except SystemExit as exc:
+            return (
+                exc.code == 0
+                and len(args) == 1
+                and any(
+                    args[0] in action.option_strings and isinstance(action, argparse._VersionAction)
+                    for action in parser._actions
+                )
+            )
+        except argparse.ArgumentError:
             return False
     return True
+
+
+class _CapturedParser(Exception):
+    def __init__(self, parser):
+        super().__init__()
+        self.parser = parser
+
+
+def _capture_entry_parser(entry):
+    """Capture an entry point's ArgumentParser without executing any command body."""
+    func = entry.load()
+    module = sys.modules.get(getattr(func, "__module__", ""))
+    builder = getattr(module, "build_parser", None) if module is not None else None
+    if callable(builder):
+        built = builder()
+        if isinstance(built, argparse.ArgumentParser):
+            return built
+    original = argparse.ArgumentParser.parse_args
+    saved_argv = sys.argv
+
+    def _intercept(self, *args, **kwargs):
+        raise _CapturedParser(self)
+
+    argparse.ArgumentParser.parse_args = _intercept
+    sys.argv = [entry.name, "--help"]
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                func()
+            except _CapturedParser as captured:
+                return captured.parser
+            except SystemExit:
+                return None
+    finally:
+        argparse.ArgumentParser.parse_args = original
+        sys.argv = saved_argv
+    return None
+
+
+def _check_offline_examples(scripts, offline_examples):
+    """Verify documented offline recovery commands against their installed parsers."""
+    parsers = {}
+    failures = []
+    for index, command in enumerate(offline_examples):
+        if not command:
+            failures.append(index)
+            continue
+        tool, *args = command
+        if tool not in scripts:
+            failures.append(index)
+            continue
+        if tool not in parsers:
+            parsers[tool] = _capture_entry_parser(scripts[tool])
+        parser = parsers[tool]
+        if parser is None:
+            failures.append(index)
+            continue
+        if not args:
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                try:
+                    parser.parse_args([])
+                except (SystemExit, argparse.ArgumentError):
+                    failures.append(index)
+        elif not _accepts(parser, args):
+            failures.append(index)
+    return failures
 
 
 def _call(entry, *argv):
@@ -213,11 +295,6 @@ def main():
 
     parser = _cli_core.build_parser()
     pro_only = getattr(_cli_core, "PRO_COMMANDS", ())
-    failures = [
-        index
-        for index, args in enumerate(request["examples"])
-        if args[0] in pro_only or not _accepts(parser, args)
-    ]
     errors = []
     legacy = ("spend_guard", "tip_spend_guard")
     _check(
@@ -231,9 +308,22 @@ def main():
     except (ValueError, OSError, KeyError) as exc:
         errors.append(f"synthetic checks failed: {exc}")
     # Import tokenpak.cli.main last. Python binds the submodule to its parent.
+    version_ok = True
     for name in ("tokenpak", "tokenpak-main"):
         if _call(scripts[name], "--version") != "tokenpak " + request["version"]:
             errors.append(f"{name} version differs")
+            version_ok = False
+    verified_top_flags = frozenset({"--version"}) if version_ok else frozenset()
+    failures = [
+        index
+        for index, args in enumerate(request["examples"])
+        if not args
+        or args[0] in pro_only
+        or not _accepts(parser, args, verified_top_flags=verified_top_flags)
+    ]
+    offline_examples = request.get("offline_examples", [])
+    offset = len(request["examples"])
+    failures.extend(offset + idx for idx in _check_offline_examples(scripts, offline_examples))
     print(
         json.dumps(
             {
@@ -241,7 +331,7 @@ def main():
                 "python": platform.python_version(),
                 "system": platform.system(),
                 "guard_flat_low_to_high": GUARD_SECTIONS,
-                "examples_checked": len(request["examples"]),
+                "examples_checked": len(request["examples"]) + len(offline_examples),
                 "unsupported": failures,
                 "errors": errors,
             }

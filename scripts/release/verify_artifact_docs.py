@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import fnmatch
 import hashlib
 import json
 import os
@@ -23,7 +24,12 @@ import tarfile
 import tempfile
 import zipfile
 from email.parser import BytesParser
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 GUIDES = (
     "README.md",
@@ -53,7 +59,7 @@ def _expected_scripts(paths):
 
 
 def _offline_guide(text):
-    """Check only fixed shapes. Never pass a documented command to a shell."""
+    """Check only fixed shapes and return parsed commands for installed parser verification."""
     allowed = {
         ("tokenpak-repair",),
         ("tokenpak-repair", "--client", "aider"),
@@ -72,6 +78,7 @@ def _offline_guide(text):
         ),
     }
     found = set()
+    commands = []
     issues = []
     for number, line in enumerate(text.splitlines(), 1):
         line = line.strip()
@@ -89,9 +96,10 @@ def _offline_guide(text):
                 issues.append(f"docs/offline-repair.md:{number} review offline example")
             else:
                 found.add(command)
+                commands.append((f"docs/offline-repair.md:{number}", command[0], list(command[1:])))
     if any(item not in found for item in allowed if len(item) > 1):
         issues.append("docs/offline-repair.md missing preview or confirmation")
-    return issues
+    return commands, issues
 
 
 VERSION = r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}"
@@ -117,13 +125,84 @@ def _pin(path, expected):
     return {"filename": path.name, "sha256": expected}
 
 
-def _metadata(data, version):
+def _metadata(data, version, requires_python=None):
     msg = BytesParser().parsebytes(data)
     _require(
         msg.get_all("Name") == ["tokenpak"] and msg.get_all("Version") == [version],
         "incorrect package or version metadata",
     )
+    if requires_python is not None:
+        _require(
+            msg.get_all("Requires-Python") == [requires_python],
+            "review Python support",
+        )
     return msg
+
+
+def _glob_to_regex(pattern):
+    """Compile a segment-aware POSIX path glob supporting `*`, `?`, and `**`."""
+    parts = pattern.split("/")
+    out = []
+    for idx, seg in enumerate(parts):
+        if seg == "**":
+            out.append(".*" if idx == len(parts) - 1 else "(?:.*/)?")
+            continue
+        buf = []
+        for ch in seg:
+            if ch == "*":
+                buf.append("[^/]*")
+            elif ch == "?":
+                buf.append("[^/]")
+            else:
+                buf.append(re.escape(ch))
+        out.append("".join(buf))
+        if idx < len(parts) - 1:
+            out.append("/")
+    return re.compile("^" + "".join(out) + "$")
+
+
+def _required_payload(tracked, pyproject):
+    """Derive the authoritative distributable files under tokenpak/ from Git + pyproject.toml."""
+    setuptools_cfg = pyproject.get("tool", {}).get("setuptools", {})
+    find_cfg = setuptools_cfg.get("packages", {}).get("find", {})
+    includes = find_cfg.get("include")
+    excludes = find_cfg.get("exclude", [])
+    pkg_data_raw = setuptools_cfg.get("package-data", {}).get("tokenpak")
+    _require(
+        isinstance(includes, list)
+        and bool(includes)
+        and isinstance(excludes, list)
+        and isinstance(pkg_data_raw, list)
+        and bool(pkg_data_raw),
+        "pyproject.toml missing setuptools package discovery or package-data configuration",
+    )
+    pkg_data = [_glob_to_regex(pat) for pat in pkg_data_raw]
+
+    def _excluded(pkg_dir):
+        parts = pkg_dir.replace("/", ".").split(".")
+        return any(
+            fnmatch.fnmatchcase(".".join(parts[:i]), pat)
+            for i in range(1, len(parts) + 1)
+            for pat in excludes
+        )
+
+    def _included(pkg_dir):
+        dotted = pkg_dir.replace("/", ".")
+        return any(fnmatch.fnmatchcase(dotted, pat) for pat in includes)
+
+    required = {"tokenpak/__init__.py", "tokenpak/version.json"}
+    for filename in tracked:
+        if not filename.startswith("tokenpak/"):
+            continue
+        parent = PurePosixPath(filename).parent.as_posix()
+        if _excluded(parent):
+            continue
+        if filename.endswith(".py"):
+            if _included(parent):
+                required.add(filename)
+        elif any(rx.match(filename[len("tokenpak/") :]) for rx in pkg_data):
+            required.add(filename)
+    return required
 
 
 def _published(path):
@@ -149,7 +228,7 @@ def _source(revision, filename, data, tracked):
     _require(tracked.get(filename) == git_blob, f"source mismatch for {filename}")
 
 
-def _archives(wheel, sdist, revision, release):
+def _archives(wheel, sdist, revision, release, pyproject, requires_python):
     version = release["tokenpak_version"]
     base = f"tokenpak-{version}"
     _require(
@@ -161,13 +240,13 @@ def _archives(wheel, sdist, revision, release):
         if record:
             header, filename = record.decode().split("\t", 1)
             tracked[filename] = header.split()[2]
+    required = _required_payload(tracked, pyproject)
     payload = {}
     with zipfile.ZipFile(wheel) as archive:
         names = archive.namelist()
         _require(len(set(names)) == len(names), "duplicate wheel member")
         meta = f"{base}.dist-info/"
-        msg = _metadata(archive.read(meta + "METADATA"), version)
-        _require(msg.get_all("Requires-Python") == [">=3.10"], "review Python support")
+        _metadata(archive.read(meta + "METADATA"), version, requires_python)
         entries = configparser.ConfigParser(interpolation=None)
         entries.read_string(archive.read(meta + "entry_points.txt").decode())
         _require(
@@ -190,6 +269,8 @@ def _archives(wheel, sdist, revision, release):
             and "tokenpak/__init__.py" in payload,
             "wheel version receipt differs from source",
         )
+        missing = sorted(required - set(payload))
+        _require(not missing, f"missing required package files: {', '.join(missing[:5])}")
 
     seen = set()
     with tarfile.open(sdist, "r|gz") as archive:
@@ -209,7 +290,7 @@ def _archives(wheel, sdist, revision, release):
             )
             seen.add(name)
             if name == "PKG-INFO":
-                _metadata(archive.extractfile(item).read(), version)
+                _metadata(archive.extractfile(item).read(), version, requires_python)
             elif name.startswith("tokenpak/"):
                 _require(
                     _digest(archive.extractfile(item).read()) == payload.get(name),
@@ -293,7 +374,7 @@ def _examples(path, text, adapters):
     return examples, errors
 
 
-def _probe(python, artifact, pin, version, payload, examples):
+def _probe(python, artifact, pin, version, requires_python, payload, examples, offline_examples=()):
     helper = Path(__file__).resolve().with_name("_installed_claims.py")
     with tempfile.TemporaryDirectory(prefix="tp-qualify-") as directory:
         env = {
@@ -318,9 +399,11 @@ def _probe(python, artifact, pin, version, payload, examples):
             "artifact": str(artifact.resolve()),
             "sha256": pin["sha256"],
             "version": version,
+            "requires_python": requires_python,
             "payload": payload,
             "scripts": _expected_scripts(payload),
             "examples": [args for _, args in examples],
+            "offline_examples": [[tool, *args] for _, tool, args in offline_examples],
         }
         raw = subprocess.check_output(
             [str(python.absolute()), "-I", "-B", str(helper)],
@@ -334,6 +417,7 @@ def _probe(python, artifact, pin, version, payload, examples):
     prefix = Path(report.pop("prefix")).resolve()
     unsupported = report.pop("unsupported")
     count = report["examples_checked"]
+    expected_count = len(examples) + len(offline_examples)
     python_version = report["python"]
     _require(
         prefix == python.absolute().parent.parent.resolve()
@@ -348,9 +432,9 @@ def _probe(python, artifact, pin, version, payload, examples):
             ["spend_guard", "tip_spend_guard", "tokenpak_guard"],
         )
         and type(count) is int
-        and count == len(examples)
+        and count == expected_count
         and isinstance(unsupported, list)
-        and all(type(i) is int and 0 <= i < len(examples) for i in unsupported)
+        and all(type(i) is int and 0 <= i < expected_count for i in unsupported)
         and isinstance(report["errors"], list),
         "invalid installed probe response",
     )
@@ -395,7 +479,10 @@ def verify(args):
     errors = (
         [] if tagged == revision else [f"{tag} missing locally or points to a different commit"]
     )
-    payload = _archives(args.wheel, args.sdist, revision, release)
+    pyproject = tomllib.loads(read("pyproject.toml"))
+    requires_python = pyproject.get("project", {}).get("requires-python")
+    _require(requires_python == ">=3.10", "review Python support")
+    payload = _archives(args.wheel, args.sdist, revision, release, pyproject, requires_python)
     workflow = read(".github/workflows/release.yml")
     matrix = re.search(r"(?m)^\s*python-version:\s*(\[.*\])", workflow)
     _require(
@@ -422,13 +509,22 @@ def verify(args):
     unsupported_rows = re.findall(r"(?m)^\|\s*<\s*([\d.]+)\b[^|]*\|\s*❌", security)
     if supported != [line] or (unsupported_rows and unsupported_rows != [minor]):
         errors.append(f"SECURITY.md expected only {line} per supplied public wheel")
+    roadmap = read("docs/roadmap.md")
+    roadmap_versions = re.findall(rf"(?m)^##\s+Latest published release:\s+v({VERSION})\b", roadmap)
+    if roadmap_versions != [published]:
+        errors.append(
+            f"docs/roadmap.md expected latest published release v{published} per supplied public wheel"
+        )
     examples = []
     for path in GUIDES:
         parsed, issues = _examples(path, read(path), adapters)
         examples.extend(parsed)
         errors.extend(issues)
+    offline_commands = []
     if _expected_scripts(payload) != SCRIPTS:
-        errors.extend(_offline_guide(read("docs/offline-repair.md")))
+        offline_commands, offline_issues = _offline_guide(read("docs/offline-repair.md"))
+        errors.extend(offline_issues)
+    all_examples = [(loc, "tokenpak", argv) for loc, argv in examples] + list(offline_commands)
     installations = {}
     for role in ("wheel", "sdist"):
         report, unsupported = _probe(
@@ -436,12 +532,16 @@ def verify(args):
             getattr(args, role),
             pins[role],
             version,
+            requires_python,
             payload,
             examples,
+            offline_commands,
         )
         installations[role] = report
         report["unsupported_examples"] = [
-            f"{examples[i][0]} tokenpak {shlex.join(examples[i][1])}" for i in unsupported
+            f"{all_examples[i][0]} {all_examples[i][1]}"
+            + (f" {shlex.join(all_examples[i][2])}" if all_examples[i][2] else "")
+            for i in unsupported
         ]
         if report["errors"] or unsupported:
             errors.append(f"{role} failed installed checks or documentation examples")
@@ -457,7 +557,7 @@ def verify(args):
         "supported_minor": line,
         "release_python_matrix": json.loads(matrix[1]),
         "release_install_shapes": ["slim", "dev", "full"],
-        "requires_python": ">=3.10",
+        "requires_python": requires_python,
         "installed": installations,
         "distribution": "tokenpak",
         "scripts": _expected_scripts(payload),
@@ -477,7 +577,7 @@ def verify(args):
         "new_install": "~/.tpk",
         "docs_revision": docs,
         "source_sha256": hashes,
-        "examples_checked_per_install": len(examples),
+        "examples_checked_per_install": len(all_examples),
         "errors": errors,
     }
 
