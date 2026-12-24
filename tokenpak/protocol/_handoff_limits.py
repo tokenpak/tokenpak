@@ -9,12 +9,54 @@ The only possible outcomes are to stop or to request a new approval.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Mapping
 
-from tokenpak.protocol.handoff_v2 import SignedHandoffEnvelopeV2, verify_handoff_v2
+from tokenpak.protocol.handoff_v2 import (
+    HANDOFF_V2_PROFILE,
+    SignedHandoffEnvelopeV2,
+    _verify_handoff_v2_envelope,
+)
 from tokenpak.protocol.signer import ReceiverTrustStore
+
+AUTHORIZATION_RECORD_SCHEMA_VERSION = 1
+AUTHORIZATION_RECORD_CAPABILITY = "tokenpak.handoff.authorization_record.v1"
+AUTHORIZATION_CONTROL_FIELD = "authorization_control"
+MIN_ENFORCING_PROTOCOL = HANDOFF_V2_PROFILE
+
+_CONTROL_KEYS = frozenset(
+    {
+        "schema_version",
+        "required_capability",
+        "requires_host_policy_check",
+        "restriction_present",
+        "grants_transferred",
+        "history_digest",
+    }
+)
+
+
+class ExportControlError(ValueError):
+    """Fail-closed refusal when exporting an authorization-bearing handoff."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.detail = message
+
+
+@dataclass(frozen=True, repr=False)
+class ReaderCapabilities:
+    """Authenticated capabilities of a target reader, supplied by the host."""
+
+    reader_id: str
+    protocol_version: str
+    capabilities: frozenset[str] = frozenset()
+    enforces_restrictions: bool = False
+    max_authorization_schema: int = 0
 
 
 @dataclass(frozen=True)
@@ -71,14 +113,14 @@ def _identifier(value: str) -> bool:
     )
 
 
-def _may_request(current: Current, now: datetime) -> bool:
-    """A lift affects only an identified decision from the same authority."""
+def _validate_history(
+    history: tuple[Instruction, ...],
+) -> dict[tuple[str, str, Effect], Instruction] | None:
+    """Validate an append-only host authorization history and return active rows per key."""
     active: dict[tuple[str, str, Effect], Instruction] = {}
-    if type(current.history) is not tuple or not current.history:
-        return False
-    if type(current.satisfied) is not frozenset or not all(map(_identifier, current.satisfied)):
-        return False
-    for row in current.history:
+    if type(history) is not tuple or not history:
+        return None
+    for row in history:
         if (
             type(row) is not Instruction
             or row.role not in ("user", "policy")
@@ -92,23 +134,157 @@ def _may_request(current: Current, now: datetime) -> bool:
             or not all(map(_identifier, row.conditions))
             or row.state not in ("withdrawn", "blocked", "limited", "lifted", "historical")
             or (row.state == "limited") != bool(row.conditions)
+            or not isinstance(row.expires, datetime)
+            or row.expires.tzinfo is None
+            or row.expires.utcoffset() is None
         ):
-            return False
+            return None
         key = (row.role, row.authority, row.effect)
         previous = active.get(key)
         if previous is None:
             if row.supersedes is not None or row.state == "lifted":
-                return False
+                return None
         elif (
             type(row.supersedes) is not int
             or row.supersedes != previous.turn
             or row.turn <= previous.turn
             or (row.state == "historical" and previous.state != "historical")
         ):
-            return False
-        if row.expires.tzinfo is None or row.expires.utcoffset() is None:
-            return False
+            return None
         active[key] = row
+    return active
+
+
+def history_digest(history: tuple[Instruction, ...]) -> str:
+    """Canonical SHA-256 digest binding a validated host authorization history without disclosure."""
+    if _validate_history(history) is None:
+        raise ExportControlError(
+            "invalid_authorization_history",
+            "Authorization history is incomplete or malformed.",
+        )
+    rows = [
+        [
+            row.role,
+            row.turn,
+            row.authority,
+            row.effect.action,
+            row.effect.target,
+            list(row.conditions),
+            row.expires.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+            row.state,
+            row.supersedes,
+        ]
+        for row in history
+    ]
+    wire = json.dumps(rows, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(wire.encode("utf-8")).hexdigest()
+
+
+def export_handoff_for_reader(
+    pak: Mapping[str, Any],
+    *,
+    scope: Scope,
+    history: tuple[Instruction, ...],
+    complete: bool,
+    reader: ReaderCapabilities,
+) -> dict[str, Any]:
+    """Gate handoff export against older or non-enforcing readers.
+
+    Refuses export fail-closed whenever the host history is incomplete or malformed,
+    or whenever *reader* lacks v2 policy-enforcement capability. Emits only a
+    non-leaking ``authorization_control`` compatibility marker; never copies
+    host conditions, policy text, or positive grants into the Pak.
+    """
+    if not isinstance(pak, Mapping) or pak.get("pak_type") != "handoff":
+        raise ExportControlError("invalid_handoff", "Only handoff Paks may be exported.")
+    if type(scope) is not Scope or not all(
+        _identifier(v)
+        for v in (
+            scope.project,
+            scope.workspace,
+            scope.recipient,
+            scope.revision,
+            scope.source_session,
+        )
+    ):
+        raise ExportControlError("invalid_scope", "Export requires a complete non-wildcard scope.")
+    if complete is not True or _validate_history(history) is None:
+        raise ExportControlError(
+            "incomplete_authorization_history",
+            "Complete host authorization history is required before export.",
+        )
+    if (
+        type(reader) is not ReaderCapabilities
+        or not _identifier(reader.reader_id)
+        or reader.reader_id != scope.recipient
+    ):
+        raise ExportControlError(
+            "untrusted_export_recipient",
+            "Target reader identity does not match the authorized handoff recipient.",
+        )
+    if (
+        reader.protocol_version != MIN_ENFORCING_PROTOCOL
+        or reader.enforces_restrictions is not True
+        or type(reader.capabilities) is not frozenset
+        or AUTHORIZATION_RECORD_CAPABILITY not in reader.capabilities
+        or type(reader.max_authorization_schema) is not int
+        or reader.max_authorization_schema < AUTHORIZATION_RECORD_SCHEMA_VERSION
+    ):
+        raise ExportControlError(
+            "older_reader_unsupported",
+            "Target reader does not enforce handoff authorization records; export refused.",
+        )
+
+    exported = dict(pak)
+    exported[AUTHORIZATION_CONTROL_FIELD] = {
+        "schema_version": AUTHORIZATION_RECORD_SCHEMA_VERSION,
+        "required_capability": AUTHORIZATION_RECORD_CAPABILITY,
+        "requires_host_policy_check": True,
+        "restriction_present": any(
+            row.state in ("withdrawn", "blocked", "limited") for row in history
+        ),
+        "grants_transferred": False,
+        "history_digest": history_digest(history),
+    }
+    return exported
+
+
+def _check_authorization_control(pak: Mapping[str, Any], history: tuple[Instruction, ...]) -> bool:
+    """Verify wire-level ``authorization_control`` against the host's append-only history."""
+    if AUTHORIZATION_CONTROL_FIELD not in pak:
+        return True
+    ctrl = pak[AUTHORIZATION_CONTROL_FIELD]
+    if not isinstance(ctrl, Mapping) or set(ctrl.keys()) != _CONTROL_KEYS:
+        return False
+    if (
+        type(ctrl["schema_version"]) is not int
+        or ctrl["schema_version"] != AUTHORIZATION_RECORD_SCHEMA_VERSION
+        or ctrl["required_capability"] != AUTHORIZATION_RECORD_CAPABILITY
+        or ctrl["requires_host_policy_check"] is not True
+        or ctrl["grants_transferred"] is not False
+        or type(ctrl["restriction_present"]) is not bool
+        or type(ctrl["history_digest"]) is not str
+    ):
+        return False
+    expected = ctrl["history_digest"]
+    for prefix_len in range(1, len(history) + 1):
+        prefix = history[:prefix_len]
+        if history_digest(prefix) == expected:
+            if ctrl["restriction_present"] and not any(
+                row.state in ("withdrawn", "blocked", "limited") for row in prefix
+            ):
+                return False
+            return True
+    return False
+
+
+def _may_request(current: Current, now: datetime) -> bool:
+    """A lift affects only an identified decision from the same authority."""
+    active = _validate_history(current.history)
+    if active is None:
+        return False
+    if type(current.satisfied) is not frozenset or not all(map(_identifier, current.satisfied)):
+        return False
 
     applicable = [r for r in active.values() if r.effect == current.effect]
     return bool(applicable) and all(
@@ -190,7 +366,7 @@ def load_for_review(
         ):
             return None
         at = at.astimezone(timezone.utc)
-        manifest = verify_handoff_v2(
+        manifest = _verify_handoff_v2_envelope(
             envelope,
             trust=record.trust,
             expected_project=scope.project,
@@ -198,11 +374,13 @@ def load_for_review(
             expected_recipient=scope.recipient,
             expected_revision=scope.revision,
             now=at,
+            allow_authorization_control=True,
         )
         if (
             manifest.source_session != scope.source_session
             or manifest.continuation_pak_sha256 != record.pak_sha256
             or not _usable_task(manifest.continuation_pak, scope)
+            or not _check_authorization_control(manifest.continuation_pak, record.history)
             or not _may_request(record, at)
         ):
             return None
