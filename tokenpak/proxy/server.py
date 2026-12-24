@@ -2762,10 +2762,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 scan.mode or "unknown",
                 scan.error,
             )
+            mode_desc = (
+                f"while TOKENPAK_DLP_MODE={scan.mode} is active"
+                if scan.mode
+                else "before mode resolution"
+            )
             return _evaluator_refusal(
                 "dlp_scan_error",
-                "Request blocked: final outbound DLP scanner failed while "
-                f"TOKENPAK_DLP_MODE={scan.mode or 'block'} is active (fail-closed). Nothing was sent.",
+                f"Request blocked: final outbound DLP scanner failed {mode_desc} "
+                "(fail-closed). Nothing was sent.",
                 status=403,
                 evaluated=evaluated,
             )
@@ -3589,12 +3594,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _dlp.mode or "unknown",
                         _dlp.error,
                     )
+                    mode_desc = (
+                        f"while TOKENPAK_DLP_MODE={_dlp.mode} is active"
+                        if _dlp.mode
+                        else "before mode resolution"
+                    )
                     self._refuse_for_dlp(
                         {
                             "type": "dlp_scan_error",
                             "message": (
-                                f"Request blocked: DLP scanner failed while "
-                                f"TOKENPAK_DLP_MODE={_dlp.mode or 'block'} is active "
+                                f"Request blocked: DLP scanner failed {mode_desc} "
                                 "(fail-closed). Retry, inspect proxy logs, or switch "
                                 "to TOKENPAK_DLP_MODE=warn."
                             ),
@@ -4178,13 +4187,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             _post_dlp.mode or "unknown",
                             _post_dlp.error,
                         )
+                        mode_desc = (
+                            f"while TOKENPAK_DLP_MODE={_post_dlp.mode} is active"
+                            if _post_dlp.mode
+                            else "before mode resolution"
+                        )
                         self._refuse_for_dlp(
                             {
                                 "type": "dlp_scan_error",
                                 "message": (
                                     f"Request blocked: final outbound DLP scanner failed "
-                                    f"while TOKENPAK_DLP_MODE={_post_dlp.mode or 'block'} is active "
-                                    "(fail-closed)."
+                                    f"{mode_desc} (fail-closed)."
                                 ),
                             }
                         )
@@ -4256,6 +4269,26 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     )
                     return
                 del _post_dlp
+            elif _is_guard_replay and os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0":
+                # Empty replay body still validates the active DLP mode fail-closed.
+                try:
+                    from tokenpak.security.dlp import resolve_dlp_mode as _resolve_replay_dlp_mode
+
+                    _resolve_replay_dlp_mode(read_config_file=True)
+                except Exception as _replay_dlp_exc:
+                    _is_bad = type(_replay_dlp_exc).__name__ == "InvalidDLPModeError"
+                    self._refuse_for_dlp(
+                        {
+                            "type": "dlp_invalid_mode" if _is_bad else "dlp_scan_error",
+                            "message": (
+                                "Request blocked: invalid DLP scanner mode configured "
+                                "(fail-closed). Valid modes: block, redact, warn."
+                                if _is_bad
+                                else "Request blocked: final outbound DLP scanner unavailable (fail-closed)."
+                            ),
+                        }
+                    )
+                    return
 
             # ── Enforced reroute: a mandatory limit answers first, then the pause ──
             # A paused request goes no further, so it takes no approval or spend.

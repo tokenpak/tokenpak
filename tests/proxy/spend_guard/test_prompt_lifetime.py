@@ -176,9 +176,16 @@ def test_invalid_expired_digest_cannot_authorize_a_reply(store, count):
             "UPDATE pending_requests SET expired_question=?",
             (json.dumps(["a" * 64, "messages", count, "b" * 64]),),
         )
-    with pytest.raises(ValueError, match="Invalid expired question"):
-        store.latest_hold("s", model=MODEL, headers=HEADERS)
+    # Corrupt expired_question degrades gracefully to retired/absent rather than raising.
+    assert store.latest_hold("s", model=MODEL, headers=HEADERS) is None
+    degraded = store.get_by_id(entry.pending_id)
+    assert degraded is not None
+    assert degraded.status == "retired"
+    assert degraded._expired_question is None
     assert store.consume(entry.pending_id) is None
+    cfg = SpendGuardConfig(audit_db_path=str(store.path), rolling_caps_enabled=False)
+    cfg.default_context_window_percent = 1
+    assert orchestrator.evaluate(question("yes"), MODEL, "s", HEADERS, config=cfg).kind == "block"
 
 
 def test_failed_cleanup_rolls_back_the_claim_and_allows_one_later_replay(store):
@@ -831,3 +838,506 @@ def test_cli_cleanup_guard_history_inventory_and_confirmed_disposal(tmp_path, mo
         assert check_store.get_by_id(live.pending_id).raw_request_blob == question()
     finally:
         reset_schema_cache_for_testing()
+
+
+def test_forget_catches_broad_errors_and_oversized_gzip_without_stalling_expiry(store, monkeypatch):
+    """Unexpected digest errors or oversized gzip blobs retire cleanly without stalling _expire."""
+    from tokenpak.proxy.tokenpak_guard import pending as pending_mod
+
+    # 1. Unexpected exception in _Question.from_body retires and erases the row cleanly.
+    first = hold(store, session="err-shape", ttl=-1)
+    original_from_body = pending_mod._Question.from_body
+
+    def broken_from_body(body):
+        raise KeyError("unexpected shape")
+
+    monkeypatch.setattr(pending_mod._Question, "from_body", staticmethod(broken_from_body))
+    assert store.expire_old() == 1
+    row1 = store.get_by_id(first.pending_id)
+    assert row1 is not None
+    assert row1.status == "retired"
+    assert row1._expired_question is None
+    check_removed(store, first.pending_id)
+    monkeypatch.setattr(pending_mod._Question, "from_body", original_from_body)
+
+    # 2. Oversized gzip (> 16 MiB decompressed) retires without stalling a valid sibling row.
+    oversized = hold(store, session="gzip-bomb", ttl=-1)
+    valid = hold(store, session="valid-expired", ttl=-1)
+    big_gz = gzip.compress(b"A" * (pending_mod._MAX_EXPIRED_BODY_BYTES + 65536))
+    assert len(big_gz) < 256 * 1024
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute(
+            "UPDATE pending_requests SET raw_request_blob=? WHERE pending_id=?",
+            (big_gz, oversized.pending_id),
+        )
+    assert store.expire_old() == 2
+    row_big = store.get_by_id(oversized.pending_id)
+    row_valid = store.get_by_id(valid.pending_id)
+    assert row_big is not None and row_big.status == "retired"
+    assert row_big._expired_question is None
+    check_removed(store, oversized.pending_id)
+    assert row_valid is not None and row_valid.status == "expired"
+    assert row_valid._expired_question is not None
+    check_removed(store, valid.pending_id)
+
+
+def test_expire_old_skips_wal_checkpoint_when_zero_rows_changed(store, monkeypatch):
+    """expire_old does not run wal_checkpoint(TRUNCATE) when 0 rows expired and no scrub pending."""
+    from tokenpak.proxy.tokenpak_guard import _sqlite
+
+    calls = []
+    real_truncate = _sqlite._truncate_wal
+
+    def spy_truncate(conn):
+        calls.append(1)
+        return real_truncate(conn)
+
+    monkeypatch.setattr(_sqlite, "_truncate_wal", spy_truncate)
+    hold(store, session="live-future", ttl=600)
+    assert store.expire_old() == 0
+    assert calls == []
+
+    hold(store, session="expired-now", ttl=-1)
+    assert store.expire_old() == 1
+    assert len(calls) == 1
+    assert store.expire_old() == 0
+    assert len(calls) == 1
+
+
+def test_disposal_reports_deferred_and_failed_scrub_and_retries_cleanly(
+    tmp_path, monkeypatch, capsys
+):
+    """B1: separate logical disposal from physical scrub status and support --scrub-guard retry."""
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.proxy.tokenpak_guard import audit as guard_audit
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    db_path = home / "spend_guard.db"
+    sentinel_a = "RAW-SCRUB-SENTINEL-B1-ALPHA"
+    sentinel_b = "RAW-SCRUB-SENTINEL-B1-BETA"
+    live_marker = "LIVE-HOLD-SENTINEL-B1"
+
+    def large_body(marker: str) -> bytes:
+        chunks = [f"{marker}-{i:04d}-" + ("abcdefghij" * 4) for i in range(180)]
+        return json.dumps(
+            {"model": MODEL, "messages": [{"role": "user", "content": "\n".join(chunks)}]}
+        ).encode()
+
+    store = PendingStore(str(db_path))
+    try:
+        live = store.store(
+            body=large_body(live_marker),
+            headers=HEADERS,
+            session_id="live-b1",
+            target_url="https://example.test/live",
+            provider="anthropic",
+            model=MODEL,
+            projected_tokens=100,
+            projected_cost_usd=0.1,
+            ttl_seconds=600,
+        )
+        hist_a = store.store(
+            body=large_body(sentinel_a),
+            headers={**HEADERS, "x-tag": sentinel_a},
+            session_id="legacy-b1-a",
+            target_url=f"https://example.test/{sentinel_a}",
+            provider="anthropic",
+            model=MODEL,
+            projected_tokens=100,
+            projected_cost_usd=0.1,
+            ttl_seconds=600,
+            block_response_builder=lambda _: sentinel_a.encode(),
+        )
+        hist_b = store.store(
+            body=large_body(sentinel_b),
+            headers={**HEADERS, "x-tag": sentinel_b},
+            session_id="legacy-b1-b",
+            target_url=f"https://example.test/{sentinel_b}",
+            provider="anthropic",
+            model=MODEL,
+            projected_tokens=100,
+            projected_cost_usd=0.1,
+            ttl_seconds=600,
+            block_response_builder=lambda _: sentinel_b.encode(),
+        )
+        _approvals = ContextApprovals(db_path)
+        with closing(sqlite3.connect(db_path)) as db, db:
+            reservation._schema(db)
+            guard_audit._ensure_schema(db)
+            db.execute(
+                "INSERT INTO spend_guard_audit(ts, session_id, event_type, decision)"
+                " VALUES (1.0, 'audit-b1', 'decision', 'allow')"
+            )
+            db.execute(
+                "INSERT INTO context_approvals VALUES ('ctx-key-b1', 9999999999.0, 50000, 10.0)"
+            )
+            db.execute(
+                "INSERT INTO budget_reservations(reservation_id,session_id,created_at,expires_at,status)"
+                " VALUES ('tpr_b1_keep','other-reserved',1,9999999999,'active')"
+            )
+            (blob_a,) = db.execute(
+                "SELECT raw_request_blob FROM pending_requests WHERE pending_id=?",
+                (hist_a.pending_id,),
+            ).fetchone()
+            db.execute(
+                "UPDATE pending_requests SET status='consumed' WHERE pending_id IN (?, ?)",
+                (hist_a.pending_id, hist_b.pending_id),
+            )
+            db.commit()
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        reset_schema_cache_for_testing()
+
+    # Positive raw-byte match BEFORE disposal (both plaintext sentinel and compressed blob).
+    before_bytes = b"".join(p.read_bytes() for p in home.glob("spend_guard.db*"))
+    assert sentinel_a.encode() in before_bytes
+    assert blob_a in before_bytes
+
+    # 1. Hold an open SQLite read snapshot so physical scrub must defer.
+    with closing(sqlite3.connect(db_path)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM pending_requests").fetchall()
+
+        rc = cleanup.run_cleanup(
+            apply=True,
+            yes=True,
+            older_than=None,
+            output_json=True,
+            guard_records=[hist_a.pending_id],
+        )
+        assert rc == 1
+        receipt = json.loads(capsys.readouterr().out)
+        (entry,) = [t for t in receipt["targets"] if t["kind"] == "guard_history"]
+        assert entry["outcome"] == "partial"
+        assert entry["scrub_status"] == "deferred_busy"
+        assert "committed; physical scrub pending, close readers and rerun" in entry["reason"]
+
+        # Logical disposal already committed even though physical scrub was deferred.
+        reopened = PendingStore(str(db_path))
+        try:
+            check_removed(reopened, hist_a.pending_id)
+        finally:
+            reset_schema_cache_for_testing()
+
+        # Retrying --scrub-guard while reader is still open stays partial (exit 1).
+        rc_retry_busy = cleanup.run_cleanup(
+            apply=True, yes=True, older_than=None, output_json=False, scrub_guard=True
+        )
+        assert rc_retry_busy == 1
+        text_busy = capsys.readouterr().out
+        assert "partial:" in text_busy
+        assert "--scrub-guard --apply --yes" in text_busy
+
+    # 2. Reader closed: --scrub-guard completes physical scrub cleanly with 0 residual raw bytes!
+    rc_scrub = cleanup.run_cleanup(
+        apply=True, yes=True, older_than=None, output_json=True, scrub_guard=True
+    )
+    assert rc_scrub == 0
+    scrub_receipt = json.loads(capsys.readouterr().out)
+    (scrub_target,) = [t for t in scrub_receipt["targets"] if t["kind"] == "guard_scrub"]
+    assert scrub_target["outcome"] == "done"
+    assert scrub_target["scrub_status"] == "scrubbed"
+
+    for path in sorted(home.glob("spend_guard.db*")):
+        raw = path.read_bytes()
+        assert sentinel_a.encode() not in raw, f"sentinel_a leaked in {path.name}"
+        assert blob_a not in raw, f"blob_a leaked in {path.name}"
+        assert blob_a[24:88] not in raw, f"blob_a slice leaked in {path.name}"
+        if path.name.endswith("-wal"):
+            assert len(raw) == 0
+
+    # Verify live hold and unrelated tables survived VACUUM intact.
+    reopened = PendingStore(str(db_path))
+    try:
+        assert live_marker.encode() in reopened.get_by_id(live.pending_id).raw_request_blob
+    finally:
+        reset_schema_cache_for_testing()
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("SELECT reservation_id, status FROM budget_reservations").fetchall() == [
+            ("tpr_b1_keep", "active")
+        ]
+        assert (
+            db.execute(
+                "SELECT count(*) FROM context_approvals WHERE scope_key='ctx-key-b1'"
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            db.execute(
+                "SELECT count(*) FROM spend_guard_audit WHERE session_id='audit-b1'"
+            ).fetchone()[0]
+            == 1
+        )
+
+    # 3. Injected non-busy scrub failure surfaces scrub_status='failed' and exit code 1.
+    def fail_scrub(_db):
+        return _historical.ScrubResult(
+            _historical.SCRUB_FAILED, "committed; physical scrub failed (DatabaseError)"
+        )
+
+    monkeypatch.setattr(_historical, "_scrub_after_commit", fail_scrub)
+    rc_fail = cleanup.run_cleanup(
+        apply=True,
+        yes=True,
+        older_than=None,
+        output_json=True,
+        guard_records=[hist_b.pending_id],
+    )
+    assert rc_fail == 1
+    fail_receipt = json.loads(capsys.readouterr().out)
+    (fail_entry,) = [t for t in fail_receipt["targets"] if t["kind"] == "guard_history"]
+    assert fail_entry["outcome"] == "failed"
+    assert fail_entry["scrub_status"] == "failed"
+    assert "physical scrub failed" in fail_entry["reason"]
+
+
+def test_cleanup_surfaces_unverifiable_guard_stores_and_ineligible_row_counts(
+    tmp_path, monkeypatch, capsys
+):
+    """B2: unverifiable Guard stores and ineligible content-bearing rows are never silently hidden."""
+    from tokenpak.cli.commands import cleanup
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    db_path = home / "spend_guard.db"
+    store = PendingStore(str(db_path))
+    try:
+        elig = legacy(store, session="elig-s", status="consumed")
+        protected = legacy(store, session="prot-s", status="consumed")
+        bad_hash = legacy(store, session="hash-s", status="consumed")
+        bad_id = legacy(store, session="id-s", status="consumed")
+        _live = hold(store, session="live-s", ttl=600)
+        with closing(sqlite3.connect(db_path)) as db, db:
+            reservation._schema(db)
+            db.execute(
+                "INSERT INTO budget_reservations(reservation_id,session_id,created_at,expires_at,status)"
+                " VALUES ('tpr_prot_b2','prot-s',1,9999999999,'active')"
+            )
+            db.execute(
+                "UPDATE pending_requests SET request_hash='0000' WHERE pending_id=?",
+                (bad_hash,),
+            )
+            db.execute(
+                "UPDATE pending_requests SET pending_id='custom_non_tpg_id' WHERE pending_id=?",
+                (bad_id,),
+            )
+            db.commit()
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        reset_schema_cache_for_testing()
+
+    # 1. Ineligible content-bearing rows are reported with counts & reasons (zero prompt content).
+    assert cleanup.run_cleanup(apply=False, yes=False, older_than=None, output_json=True) == 0
+    out = capsys.readouterr().out
+    assert MARKER not in out
+    targets = json.loads(out)["targets"]
+    eligible_ids = [t["record_id"] for t in targets if t["kind"] == "guard_history"]
+    assert eligible_ids == [elig]
+    (inelig,) = [t for t in targets if t["kind"] == "guard_history_ineligible"]
+    assert inelig["state"] == "retained"
+    assert inelig["ineligible_counts"]["protected_unsettled_session"] == 1
+    assert inelig["ineligible_counts"]["hash_mismatch"] == 1
+    assert inelig["ineligible_counts"]["unrecognized_id"] == 1
+    assert inelig["ineligible_counts"]["active_pending"] == 1
+    assert protected not in eligible_ids
+
+    # 2. Hot rollback journal surfaces UNVERIFIABLE instead of silently skipping.
+    journal = db_path.with_name("spend_guard.db-journal")
+    journal.write_bytes(b"hot-journal-bytes")
+    assert cleanup.run_cleanup(apply=False, yes=False, older_than=None, output_json=True) == 0
+    targets = json.loads(capsys.readouterr().out)["targets"]
+    unverif = [t for t in targets if t["kind"] == "guard_history" and t["state"] == "unverifiable"]
+    assert len(unverif) == 1
+    journal.unlink()
+
+    # 3. WAL without SHM surfaces UNVERIFIABLE instead of silently skipping.
+    wal = db_path.with_name("spend_guard.db-wal")
+    shm = db_path.with_name("spend_guard.db-shm")
+    wal.write_bytes(b"pending-wal-frame")
+    shm.unlink(missing_ok=True)
+    assert cleanup.run_cleanup(apply=False, yes=False, older_than=None, output_json=True) == 0
+    targets = json.loads(capsys.readouterr().out)["targets"]
+    unverif = [t for t in targets if t["kind"] == "guard_history" and t["state"] == "unverifiable"]
+    assert len(unverif) == 1
+    wal.unlink()
+
+    # 4. WAL-only pending_requests table (not yet checkpointed into main DB) IS discovered.
+    wal_home = tmp_path / "wal_home"
+    wal_home.mkdir()
+    monkeypatch.setenv("TOKENPAK_HOME", str(wal_home))
+    src_db = tmp_path / "src_wal.db"
+    src_store = PendingStore(str(src_db))
+    try:
+        wal_key = legacy(src_store, session="wal-only", status="consumed")
+    finally:
+        reset_schema_cache_for_testing()
+    # Keep open connection with wal_autocheckpoint=0 while copying main + wal + shm so schema stays in WAL.
+    wal_db = wal_home / "spend_guard.db"
+    made = tmp_path / "wal_schema_src.db"
+    with closing(sqlite3.connect(made, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        with closing(sqlite3.connect(src_db)) as sdb:
+            schema_sql = sdb.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='pending_requests'"
+            ).fetchone()[0]
+            rows = sdb.execute(
+                "SELECT * FROM pending_requests WHERE pending_id=?", (wal_key,)
+            ).fetchall()
+            cols = [d[0] for d in sdb.execute("SELECT * FROM pending_requests LIMIT 0").description]
+        conn.execute(schema_sql)
+        placeholders = ",".join("?" for _ in cols)
+        conn.executemany(
+            f"INSERT INTO pending_requests({','.join(cols)}) VALUES ({placeholders})", rows
+        )
+        for suffix in ("", "-wal", "-shm"):
+            src_part = made.with_name(made.name + suffix)
+            if src_part.exists():
+                wal_db.with_name(wal_db.name + suffix).write_bytes(src_part.read_bytes())
+    assert cleanup.run_cleanup(apply=False, yes=False, older_than=None, output_json=True) == 0
+    targets = json.loads(capsys.readouterr().out)["targets"]
+    assert [t["record_id"] for t in targets if t["kind"] == "guard_history"] == [wal_key]
+
+    # 5. UNC path passed to --guard-store is refused / unverifiable.
+    rc_unc = cleanup.run_cleanup(
+        apply=False,
+        yes=False,
+        older_than=None,
+        output_json=True,
+        guard_records=[wal_key],
+        guard_store=r"\\example-server\share\spend_guard.db",
+    )
+    assert rc_unc == 2
+    capsys.readouterr()
+
+
+def test_cleanup_disambiguates_duplicate_guard_ids_across_active_and_legacy_stores(
+    tmp_path, monkeypatch, capsys
+):
+    """B3: duplicate IDs across active and legacy homes require unambiguous store qualification."""
+    import io
+    from pathlib import Path
+
+    from tokenpak import _interactive
+    from tokenpak.cli.commands import cleanup
+
+    fake_home = tmp_path / "userhome"
+    canonical = fake_home / ".tpk"
+    legacy_dir = fake_home / ".tokenpak"
+    canonical.mkdir(parents=True)
+    legacy_dir.mkdir(parents=True)
+
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    active_db = canonical / "spend_guard.db"
+    legacy_db = legacy_dir / "spend_guard.db"
+    store = PendingStore(str(active_db))
+    try:
+        dup_id = legacy(store, session="split-sess", status="consumed")
+        with closing(sqlite3.connect(active_db)) as db:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        reset_schema_cache_for_testing()
+    # Simulate split-home copy containing the exact same pending_id.
+    legacy_db.write_bytes(active_db.read_bytes())
+
+    # 1. Dry-run shows BOTH stores with full paths and qualified @<path> hints.
+    assert cleanup.run_cleanup(apply=False, yes=False, older_than=None, output_json=False) == 0
+    text_out = capsys.readouterr().out
+    assert str(active_db) in text_out
+    assert str(legacy_db) in text_out
+    assert f"--guard-record={dup_id}@{legacy_db}" in text_out
+
+    # 2. Unqualified --guard-record=<dup_id> is refused with an explicit ambiguity error.
+    rc_ambig = cleanup.run_cleanup(
+        apply=True,
+        yes=True,
+        older_than=None,
+        output_json=True,
+        guard_records=[dup_id],
+    )
+    assert rc_ambig == 2
+    err_msg = json.loads(capsys.readouterr().err)["error"]
+    assert "matches multiple stores" in err_msg
+    assert str(active_db) in err_msg and str(legacy_db) in err_msg
+
+    # 3. Missing ID alongside a valid ID is refused per-ID (no aggregate count bug).
+    rc_missing = cleanup.run_cleanup(
+        apply=True,
+        yes=True,
+        older_than=None,
+        output_json=True,
+        guard_records=[f"{dup_id}@{legacy_db}", "tpg_0000000000000000"],
+    )
+    assert rc_missing == 2
+    capsys.readouterr()
+
+    # 4. Qualified <id>@<legacy_db> disposes ONLY legacy_db, leaving active_db intact.
+    rc_legacy = cleanup.run_cleanup(
+        apply=True,
+        yes=True,
+        older_than=None,
+        output_json=True,
+        guard_records=[f"{dup_id}@{legacy_db}"],
+    )
+    assert rc_legacy == 0
+    receipt_legacy = json.loads(capsys.readouterr().out)
+    assert len(receipt_legacy["targets"]) == 1
+    assert Path(receipt_legacy["targets"][0]["path"]) == legacy_db
+    assert receipt_legacy["targets"][0]["outcome"] == "done"
+
+    check_active = PendingStore(str(active_db))
+    check_legacy = PendingStore(str(legacy_db))
+    try:
+        assert check_active.get_by_id(dup_id).raw_request_blob == question()
+        check_removed(check_legacy, dup_id)
+    finally:
+        reset_schema_cache_for_testing()
+
+    # 5. Interactive confirmation with --guard-store names the exact database path.
+    monkeypatch.setattr(_interactive, "_interactive_menu_allowed", lambda: True)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("y\n"))
+    rc_active = cleanup.run_cleanup(
+        apply=True,
+        yes=False,
+        older_than=None,
+        output_json=False,
+        guard_records=[dup_id],
+        guard_store=str(active_db),
+    )
+    assert rc_active == 0
+    confirm_out = capsys.readouterr().out
+    assert str(active_db) in confirm_out
+    check_active2 = PendingStore(str(active_db))
+    try:
+        check_removed(check_active2, dup_id)
+    finally:
+        reset_schema_cache_for_testing()
+
+
+def test_downgrade_empty_expired_blob_cannot_match_approval_turn():
+    """Empty blob from erased expired rows never matches a real user reply turn or directive."""
+    from tokenpak.proxy.tokenpak_guard.intent import Intent, approval_turn, parse_intent
+
+    empty_turn = approval_turn(b"")
+    assert empty_turn != approval_turn(question())
+    assert empty_turn != approval_turn(question("yes"))
+    assert empty_turn != approval_turn(question("continue"))
+    assert parse_intent(b"") == Intent.AMBIGUOUS

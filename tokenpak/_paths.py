@@ -443,9 +443,12 @@ def _holds_state(path: Path) -> bool:
     try:
         if not path.is_dir():
             return False
-        for entry in path.iterdir():
-            if entry.name in _STATE_FILES or entry.name in _known_subdirs():
+        for name in (*_STATE_FILES, *_known_subdirs()):
+            try:
+                (path / name).lstat()
                 return True
+            except FileNotFoundError:
+                continue
         return False
     except OSError:
         # Unreadable is not empty. Treating it as state keeps a home whose

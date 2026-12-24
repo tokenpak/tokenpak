@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unified retention and redaction policy across stores, exports, backups, and transfers.
+"""Unified retention and redaction policy across primary managed stores and boundaries.
 
 This module provides a single validated policy surface describing:
   - active secret-scanning / redaction enforcement (fail-closed on unknown modes;
-    high-confidence secrets blocked by default),
-  - every managed storage location (including legacy ``~/.tokenpak`` homes),
-    its purpose, whether it stores prompt content, its retention rule, and its
+    ``block`` mode blocks all active findings by default, including high-confidence
+    secrets),
+  - primary managed storage locations (including legacy ``~/.tokenpak`` homes),
+    their purpose, whether they store prompt content, their retention rules, and
     safe removal options,
-  - transfer / export / backup / recipient / workspace authorization gates, and
+  - runtime enforcement vs programmatic transfer/export helper behavior, and
   - explicit disclosure of copies outside TokenPak managed storage.
 
 All inspection helpers are read-only and never create directories, write files,
@@ -36,12 +37,20 @@ from tokenpak.security.dlp import (
 
 POLICY_SCHEMA_VERSION = "retention_redaction_policy.v1"
 
+#: Allowed privacy classifications for ``check_transfer_allowed`` (fail closed on unknown).
+_VALID_PRIVACY_CLASSES = frozenset({"local_only", "workspace", "team_shared", "public"})
+
 #: Scopes where raw secrets are never permitted unredacted and local_only
 #: records must not leave without explicit destination authorization.
 _EXTERNAL_SCOPES = frozenset(
     {"external_export", "external_recipient", "unauthorized_workspace", "backup_export"}
 )
 _ARTIFACT_SCOPES = frozenset({"export", "external_export", "backup", "backup_export", "handoff"})
+_VALID_RECIPIENT_SCOPES = (
+    frozenset({"external_provider", "local_workspace", "workspace", "team_shared"})
+    | _EXTERNAL_SCOPES
+    | _ARTIFACT_SCOPES
+)
 
 
 @dataclass(frozen=True)
@@ -54,6 +63,7 @@ class RedactionPolicy:
     valid_modes: tuple[str, ...]
     unknown_mode_behavior: str
     high_confidence_default: str
+    default_block_scope: str
     high_confidence_severities: tuple[str, ...]
     high_confidence_rules: tuple[str, ...]
     pii_email_enabled: bool
@@ -149,9 +159,11 @@ OUTSIDE_MANAGED_STORAGE_DISCLOSURES: tuple[OutsideStorageDisclosure, ...] = (
         ),
         managed_by_cleanup=False,
         guidance=(
-            "TokenPak scrubs SQLite records with secure_delete and WAL truncation "
-            "when readers are idle, but physical media erasure requires full-disk "
-            "encryption and OS-level storage controls."
+            "TokenPak enables PRAGMA secure_delete=ON for the TokenPakGuard writer, "
+            "Guard historical disposal, and `tokenpak cleanup` database maintenance "
+            "(tidy_database), and truncates the Guard WAL when readers are idle "
+            "(reporting deferred status otherwise). Physical media erasure requires "
+            "full-disk encryption and OS-level storage controls."
         ),
     ),
 )
@@ -187,6 +199,7 @@ def resolve_redaction_policy(
         valid_modes=tuple(sorted(VALID_DLP_MODES)),
         unknown_mode_behavior="fail_closed_reject_before_transfer",
         high_confidence_default="block",
+        default_block_scope="all_active_rules_including_high_confidence_secrets",
         high_confidence_severities=tuple(sorted(HIGH_CONFIDENCE_SEVERITIES)),
         high_confidence_rules=high_confidence_rule_ids(),
         pii_email_enabled=pii_email,
@@ -203,7 +216,10 @@ def _legacy_pair(active_home: Path, *parts: str) -> tuple[Optional[Path], bool]:
     if legacy == active_home:
         return None, False
     candidate = legacy.joinpath(*parts)
-    return candidate, candidate.exists()
+    try:
+        return candidate, candidate.exists()
+    except OSError:
+        return candidate, False
 
 
 def _resolve_guard_db_path(active_home: Path, env: Mapping[str, str]) -> Path:
@@ -239,7 +255,7 @@ def _resolve_vault_index_path(env: Mapping[str, str]) -> Path:
 
 
 def _legacy_home_inventory(active_home: Path, env: Mapping[str, str]) -> dict[str, Any]:
-    """Inspect legacy ``~/.tokenpak`` metadata only (paths & counts, never content)."""
+    """Inspect legacy ``~/.tokenpak`` metadata via bounded known-name stat checks only."""
     scoped = bool(env.get(_paths.ENV_VAR, "").strip())
     if scoped:
         return {
@@ -251,19 +267,28 @@ def _legacy_home_inventory(active_home: Path, env: Mapping[str, str]) -> dict[st
             "legacy_active": False,
             "split_home": False,
             "legacy_entries": [],
+            "legacy_inspection_errors": [],
         }
     canonical = _paths.canonical_home()
     legacy = _paths.legacy_home()
-    legacy_exists = legacy.is_dir()
     legacy_entries: list[str] = []
+    inspection_errors: list[dict[str, str]] = []
+    legacy_exists = False
+    try:
+        legacy_exists = legacy.is_dir()
+    except OSError as exc:
+        inspection_errors.append({"name": ".", "error": type(exc).__name__})
     if legacy_exists:
-        known = _paths.product_state_names()
-        try:
-            for entry in sorted(legacy.iterdir(), key=lambda p: p.name):
-                if entry.name in known:
-                    legacy_entries.append(entry.name)
-        except OSError:
-            pass
+        for name in sorted(_paths.product_state_names()):
+            candidate = legacy / name
+            try:
+                candidate.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                inspection_errors.append({"name": name, "error": type(exc).__name__})
+                continue
+            legacy_entries.append(name)
     return {
         "scoped_home_override": False,
         "active_home": str(active_home),
@@ -273,17 +298,20 @@ def _legacy_home_inventory(active_home: Path, env: Mapping[str, str]) -> dict[st
         "legacy_active": active_home == legacy,
         "split_home": _paths.is_split_home(),
         "legacy_entries": legacy_entries,
+        "legacy_inspection_errors": inspection_errors,
     }
 
 
 def managed_stores(*, env: Optional[Mapping[str, str]] = None) -> tuple[StoreRetentionRule, ...]:
-    """Return the complete managed storage inventory with purpose, retention, and removal."""
+    """Return the primary managed storage inventory with purpose, retention, and removal."""
     source_env = os.environ if env is None else env
     active_home = _paths.write_home()
     guard_db = _resolve_guard_db_path(active_home, source_env)
     recovery_dir = _resolve_recovery_dir_path(active_home, source_env)
     monitor_db = _resolve_monitor_db_path(active_home, source_env)
+    telemetry_db = active_home / "telemetry.db"
     companion_dir = _paths.companion_write_dir()
+    capsules_dir = active_home / "capsules"
     handoffs_dir = active_home / "handoffs"
     paks_dir = active_home / "paks"
     ctx_db = active_home / "ctx_store.db"
@@ -306,12 +334,16 @@ def managed_stores(*, env: Optional[Mapping[str, str]] = None) -> tuple[StoreRet
         leg_path, leg_exists = (
             _legacy_pair(active_home, *legacy_parts) if legacy_parts else (None, False)
         )
+        try:
+            present = location.exists()
+        except OSError:
+            present = False
         return StoreRetentionRule(
             store_id=store_id,
             name=name,
             purpose=purpose,
             location=str(location),
-            exists=location.exists(),
+            exists=present,
             legacy_location=str(leg_path) if leg_path is not None else None,
             legacy_exists=leg_exists,
             stores_prompt_content=stores_prompt_content,
@@ -327,19 +359,25 @@ def managed_stores(*, env: Optional[Mapping[str, str]] = None) -> tuple[StoreRet
             "Pending approval holds, approval decisions, and rolling budget reservations.",
             guard_db,
             ("spend_guard.db",),
-            "temporary_while_pending",
+            "temporary_while_pending_and_legacy_until_disposed",
             (
-                "Replay body erased atomically on approval, cancellation, retirement, or "
-                "expiry; decision metadata, scope, hashes, and unsettled reservations kept. "
-                "Legacy terminal replay bodies require explicit confirmed disposal."
+                "Current writes erase replay bodies atomically on approval, cancellation, "
+                "retirement, or the next expiry sweep; decision metadata, scope, one-way "
+                "hashes, and unsettled reservations stay. Legacy terminal replay bodies "
+                "(including legacy expired rows later consumed or discarded) remain until "
+                "explicit confirmed disposal; unsettled sessions stay protected."
             ),
             (
-                "Credential headers stripped before persistence; terminal rows scrubbed with "
-                "PRAGMA secure_delete=ON and WAL truncation."
+                "Credential headers are stripped before persistence. The Guard writer uses "
+                "PRAGMA secure_delete=ON and opportunistic WAL truncation (retried on later "
+                "sweeps if readers are busy). Offline disposal uses secure_delete=ON, "
+                "PRAGMA temp_store=MEMORY before VACUUM, and reports scrub status explicitly."
             ),
             (
                 "Stop proxy and run `tokenpak cleanup --guard-record=<pending_id> --apply` "
-                "for legacy terminal holds, or `tokenpak cleanup --apply` to compact free space."
+                "(or `<pending_id>@<store>` / `--guard-store=<path>` when multiple stores exist) "
+                "for legacy terminal holds; rerun `tokenpak cleanup --scrub-guard --apply` if "
+                "physical scrub was deferred while readers were active."
             ),
         ),
         _entry(
@@ -348,15 +386,17 @@ def managed_stores(*, env: Optional[Mapping[str, str]] = None) -> tuple[StoreRet
             "Metadata-only failure state, body SHA-256 digest, and byte length for interrupted sends.",
             recovery_dir,
             ("recovery", "upstream"),
-            "no_metadata_only",
+            "no_for_new_records_legacy_files_may_contain_bodies",
             (
-                "Current records store metadata only (no prompt previews, URLs, or error text). "
-                "Pre-upgrade preview/body files require explicit confirmed minimization."
+                "New records store metadata only (no prompt previews, URLs, headers, or error text). "
+                "Pre-upgrade preview or full-body files may exist and require explicit confirmed "
+                "minimization; `tokenpak cleanup --recovery-record` covers only the configured "
+                "recovery directory, not a separate legacy home."
             ),
-            "Raw prompt previews, query URLs, arbitrary headers, and exception text are omitted.",
+            "Raw prompt previews, query URLs, arbitrary headers, and exception text are omitted by the current writer.",
             (
                 "Stop proxy and run `tokenpak cleanup --recovery-record=<name.json> --apply` "
-                "to minimize legacy records, or delete resolved files directly."
+                "to minimize legacy records in the configured directory, or delete resolved files directly."
             ),
         ),
         _entry(
@@ -374,6 +414,17 @@ def managed_stores(*, env: Optional[Mapping[str, str]] = None) -> tuple[StoreRet
             "Stop proxy and run `tokenpak cleanup --older-than=90d --apply`.",
         ),
         _entry(
+            "telemetry_db",
+            "Telemetry event store (telemetry.db)",
+            "Local telemetry rollup metrics, token usage counters, and cost statistics when telemetry storage is enabled.",
+            telemetry_db,
+            ("telemetry.db",),
+            "no",
+            "Retained locally until pruned or deleted by the user.",
+            "Stores aggregated metrics and metadata rather than raw prompt or response bodies.",
+            "Stop TokenPak and delete `telemetry.db` or remove the home directory via uninstall.",
+        ),
+        _entry(
             "companion_state",
             "Companion session state (companion/)",
             "Companion journal entries and per-launch coordination folders.",
@@ -386,6 +437,17 @@ def managed_stores(*, env: Optional[Mapping[str, str]] = None) -> tuple[StoreRet
             ),
             "Credential headers are excluded from companion records.",
             "Run `tokenpak cleanup --apply` (and stop clients before compacting journal.db).",
+        ),
+        _entry(
+            "session_capsules",
+            "Session capsules (capsules/)",
+            "Persisted session capsules and compressed context snapshots created by capsule workflows.",
+            capsules_dir,
+            ("capsules",),
+            "yes_session_context_snapshots",
+            "Retained locally until removed by the user (not auto-pruned by `tokenpak cleanup`).",
+            "Stored locally in the TokenPak home; review contents before sharing or exporting.",
+            "Delete unneeded capsule files under `capsules/` directly.",
         ),
         _entry(
             "handoffs",
@@ -409,7 +471,7 @@ def managed_stores(*, env: Optional[Mapping[str, str]] = None) -> tuple[StoreRet
             ("paks",),
             "yes_packed_context",
             "Governed per Pak by `retention.ttl` (default by subtype) and `privacy.class` (default local_only).",
-            "Local-only Paks are restricted from unauthorized external export or recipients.",
+            "Local-only Paks carry privacy metadata inspected by transfer policy helpers.",
             "Delete unneeded `.pak.json` files from `paks/` or uninstall with `--hard`.",
         ),
         _entry(
@@ -493,20 +555,28 @@ def build_retention_redaction_policy(
     stores = managed_stores(env=source_env)
     return {
         "schema_version": POLICY_SCHEMA_VERSION,
+        "inventory_scope": "primary_managed_stores",
         "redaction": asdict(redaction),
         "homes": _legacy_home_inventory(active_home, source_env),
         "stores": [asdict(store) for store in stores],
         "transfer_and_export_controls": {
             "unknown_scanner_mode": "reject_fail_closed_before_transfer",
-            "default_high_confidence_secret_action": "block",
-            "exports_and_backups": (
-                "Sanitized exports redact secrets and reject prompt/secret fields; "
-                "unauthorized destinations and external transfers of local_only records are denied."
+            "default_block_scope": "all_active_rules_including_high_confidence_secrets",
+            "runtime_enforcement": (
+                "HTTP proxy, WebSocket proxy, and experimental async proxy enforce fail-closed "
+                "DLP mode validation and active outbound scanning; Session Reroute handoffs "
+                "enforce the fail-closed credential check; diagnostic reports enforce allowlisted "
+                "fields, path normalization, and DLP redaction."
+            ),
+            "programmatic_policy_helper": (
+                "tokenpak.security.retention_policy.check_transfer_allowed validates scanner "
+                "modes, destination allowlists, privacy_class/recipient_scope boundaries, and "
+                "secret scanning/redaction for programmatic transfer/export callers."
             ),
             "handoffs": "Fail-closed credential check omits any handoff with secrets or scan errors.",
             "workspaces": (
                 "TOKENPAK_HOME sandboxes writes; legacy ~/.tokenpak homes are inventoried "
-                "read-only and never silently merged or purged."
+                "read-only via bounded known-name checks and never silently merged or purged."
             ),
         },
         "outside_managed_storage": [asdict(item) for item in OUTSIDE_MANAGED_STORAGE_DISCLOSURES],
@@ -530,7 +600,8 @@ def check_transfer_allowed(
 
     Always validates the scanner mode fail-closed FIRST (raising
     :class:`InvalidDLPModeError` on unknown modes before any transfer), then
-    checks destination/recipient authorization and secret scanning rules.
+    checks privacy classification, recipient scope, destination authorization,
+    and secret scanning/redaction rules (failing closed on unknown classes or scopes).
     """
     source_env = os.environ if env is None else env
     validated_mode = resolve_dlp_mode(
@@ -539,6 +610,26 @@ def check_transfer_allowed(
         config=config,
         read_config_file=read_config_file,
     )
+
+    if privacy_class not in _VALID_PRIVACY_CLASSES:
+        return TransferDecision(
+            allowed=False,
+            action="deny_privacy_class",
+            mode=validated_mode,
+            destination=destination,
+            recipient_scope=recipient_scope,
+            reason=f"Unknown privacy_class {privacy_class!r} denied fail-closed.",
+        )
+
+    if recipient_scope not in _VALID_RECIPIENT_SCOPES:
+        return TransferDecision(
+            allowed=False,
+            action="deny_destination",
+            mode=validated_mode,
+            destination=destination,
+            recipient_scope=recipient_scope,
+            reason=f"Unknown recipient_scope {recipient_scope!r} denied fail-closed.",
+        )
 
     if allowed_destinations is not None and destination not in allowed_destinations:
         return TransferDecision(
@@ -568,20 +659,20 @@ def check_transfer_allowed(
     if recipient_scope in _ARTIFACT_SCOPES:
         scanner = DLPScanner(mode="redact" if may_redact else "block")
         findings = scanner.scan_request_text(text)
-        high_conf = [f for f in findings if f.severity in HIGH_CONFIDENCE_SEVERITIES]
         if findings:
             rule_ids = tuple(sorted({f.rule_id for f in findings}))
             if may_redact:
-                redacted = scanner.redact(text)
-                if scanner.high_confidence_findings(redacted):
+                redacted = scanner._redact_request_text(text)
+                remaining = scanner.scan_request_text(redacted)
+                if remaining:
                     return TransferDecision(
                         allowed=False,
                         action="block",
                         mode="redact",
                         destination=destination,
                         recipient_scope=recipient_scope,
-                        reason="High-confidence secret remained after redaction; export blocked.",
-                        rule_ids=rule_ids,
+                        reason="Active secret findings remained after redaction; export blocked.",
+                        rule_ids=tuple(sorted({*(rule_ids), *(f.rule_id for f in remaining)})),
                     )
                 return TransferDecision(
                     allowed=True,
@@ -600,7 +691,7 @@ def check_transfer_allowed(
                 destination=destination,
                 recipient_scope=recipient_scope,
                 reason=(
-                    f"Blocked {len(high_conf) or len(findings)} secret finding(s) "
+                    f"Blocked {len(findings)} secret finding(s) "
                     f"for {recipient_scope} to {destination!r}."
                 ),
                 rule_ids=rule_ids,
@@ -628,7 +719,22 @@ def check_transfer_allowed(
     if validated_mode == "redact" and may_redact:
         redacted = scanner._redact_request_text(text)
         if redacted != text:
-            findings = scanner.scan_request_text(text)
+            before_findings = scanner.scan_request_text(text)
+            remaining = scanner.scan_request_text(redacted)
+            if remaining:
+                return TransferDecision(
+                    allowed=False,
+                    action="block",
+                    mode=validated_mode,
+                    destination=destination,
+                    recipient_scope=recipient_scope,
+                    reason="Active secret findings remained after redaction; transfer blocked.",
+                    rule_ids=tuple(
+                        sorted(
+                            {*(f.rule_id for f in before_findings), *(f.rule_id for f in remaining)}
+                        )
+                    ),
+                )
             return TransferDecision(
                 allowed=True,
                 action="redact",
@@ -636,8 +742,20 @@ def check_transfer_allowed(
                 destination=destination,
                 recipient_scope=recipient_scope,
                 reason="Secrets redacted before transfer.",
-                rule_ids=tuple(sorted({f.rule_id for f in findings})),
+                rule_ids=tuple(sorted({f.rule_id for f in before_findings})),
                 redacted_text=redacted,
+            )
+        # Redaction did not mutate text: still scan to ensure no unredacted secret slips through.
+        remaining = scanner.scan_request_text(text)
+        if remaining:
+            return TransferDecision(
+                allowed=False,
+                action="block",
+                mode=validated_mode,
+                destination=destination,
+                recipient_scope=recipient_scope,
+                reason="Secret findings could not be redacted; transfer blocked.",
+                rule_ids=tuple(sorted({f.rule_id for f in remaining})),
             )
         return TransferDecision(
             allowed=True,
@@ -693,7 +811,10 @@ def format_retention_redaction_policy(policy: Mapping[str, Any]) -> str:
         f"  Active mode     : {redaction['mode']} (default: {redaction['default_mode']})",
         f"  Valid modes     : {', '.join(redaction['valid_modes'])}",
         f"  Unknown modes   : {redaction['unknown_mode_behavior']}",
-        f"  High-conf rules : {len(redaction['high_confidence_rules'])} rules blocked by default",
+        (
+            f"  Block scope     : all active rules (including "
+            f"{len(redaction['high_confidence_rules'])} high-confidence secret rules)"
+        ),
         f"  Email PII scan  : {'on' if redaction['pii_email_enabled'] else 'off (opt-in outside redact)'}",
         "",
         "Storage homes",
@@ -711,7 +832,12 @@ def format_retention_redaction_policy(policy: Mapping[str, Any]) -> str:
                 f"  Legacy entries  : {len(homes['legacy_entries'])} managed item(s): "
                 + ", ".join(homes["legacy_entries"])
             )
-    lines.extend(["", "Managed stores"])
+        if homes.get("legacy_inspection_errors"):
+            errs = ", ".join(
+                f"{item['name']} ({item['error']})" for item in homes["legacy_inspection_errors"]
+            )
+            lines.append(f"  Legacy warnings : could not inspect {errs}")
+    lines.extend(["", "Primary managed stores"])
     for store in policy["stores"]:
         presence = "present" if store["exists"] else "not created"
         lines.append(f"  {store['name']} [{presence}]")
