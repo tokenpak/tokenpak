@@ -709,7 +709,50 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
             print(f"Transfer preview refused ({exc.code}).", file=sys.stderr)
         return 1
     if as_json:
-        print(json.dumps(preview.to_dict(), indent=2))
+        payload = preview.to_dict()
+        if _requires_authorization_export(preview.pak):
+            payload["authorization_required"] = True
+            if reader_caps_path or authz_rec_path:
+                from tokenpak.proxy._handoff_transfer import CommittedTransfer
+
+                try:
+                    t_reader, a_scope, a_hist, a_complete = _load_cli_export_gate_args(
+                        reader_caps_path, authz_rec_path
+                    )
+                    preview_snapshot = CommittedTransfer(
+                        hold_id=preview.binding.hold_id,
+                        session_id=preview.session_id,
+                        generation=preview.binding.generation,
+                        destination=preview.binding.destination,
+                        seed_digest=preview.binding.seed_digest,
+                        confirmation_digest=preview.binding.confirmation_digest,
+                        pak=preview.pak,
+                        seed_prompt=preview.seed_prompt,
+                        committed_at=0.0,
+                        delivery_status="none",
+                        delivery_error="",
+                        approvals_transferred=False,
+                    )
+                    payload["pak"] = export_transfer_for_reader(
+                        preview_snapshot,
+                        scope=a_scope,
+                        history=a_hist if a_hist is not None else (),
+                        complete=a_complete,
+                        reader=t_reader,
+                    )
+                except ExportControlError as exc:
+                    print(
+                        json.dumps(
+                            {"status": "rejected", "reason": exc.code, "hold_id": hold_id},
+                            indent=2,
+                        )
+                    )
+                    return 1
+            else:
+                # Never emit a portable ungated instructions_changed Pak in preview JSON.
+                payload.pop("pak", None)
+                payload["pak_omitted_reason"] = "authorization_export_gate_required"
+        print(json.dumps(payload, indent=2))
     else:
         b = preview.binding
         print(
@@ -876,7 +919,10 @@ def build_reroute_parser(sub: Any) -> None:
     mode_grp.add_argument(
         "--retrieve",
         action="store_true",
-        help="Retrieve the committed seed for an already-transferred hold",
+        help=(
+            "Retrieve the committed seed for an already-transferred hold "
+            "(plain output prints human-readable seed_prompt; --json/--out enforce export gating)"
+        ),
     )
     p_xfer.add_argument("--generation", type=int, default=None, help="Bound hold generation")
     p_xfer.add_argument("--seed-digest", default="", help="Bound SHA-256 seed digest")

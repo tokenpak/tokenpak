@@ -358,6 +358,7 @@ def _usable_task(pak: Mapping[str, Any], scope: Scope) -> bool:
         data.get("source_session_id") == scope.source_session
         and data.get("objective_status") == "selected"
         and data.get("objective_shortened") is False
+        and data.get("request_truncated") is False
         and complete(task)
         and data.get("uncertain_effects") == []
         and data.get("constraints_shortened") is False
