@@ -86,23 +86,69 @@ class _ParsedValid(Exception):
     """Raised by parse-only sentinels immediately after downstream argument validation."""
 
 
+def _collect_subparser_actions(parser, seen=None):
+    """Collect every `_SubParsersAction` reachable in `parser`."""
+    if seen is None:
+        seen = set()
+    if id(parser) in seen:
+        return []
+    seen.add(id(parser))
+    actions = []
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            actions.append(action)
+            for child in action.choices.values():
+                actions.extend(_collect_subparser_actions(child, seen))
+    return actions
+
+
+def _has_remainder_descendant(parser, seen=None):
+    """Return True if `parser` or any child subparser defines `argparse.REMAINDER`."""
+    if seen is None:
+        seen = set()
+    if id(parser) in seen:
+        return False
+    seen.add(id(parser))
+    for action in parser._actions:
+        if action.nargs == argparse.REMAINDER:
+            return True
+        if isinstance(action, argparse._SubParsersAction):
+            if any(_has_remainder_descendant(child, seen) for child in action.choices.values()):
+                return True
+    return False
+
+
 def _parse_with_selected_subparsers(parser, args):
     """Parse `args` while recording every `_SubParsersAction` choice, even with `dest=SUPPRESS`."""
     selected = []
-    orig_call = argparse._SubParsersAction.__call__
+    recorded_actions = set()
+    actions = _collect_subparser_actions(parser)
+    classes = {argparse._SubParsersAction}
+    for action in actions:
+        for cls in type(action).__mro__:
+            if issubclass(cls, argparse._SubParsersAction) and "__call__" in cls.__dict__:
+                classes.add(cls)
+    originals = {cls: cls.__dict__["__call__"] for cls in classes}
 
-    def _recording_call(self, parser_obj, namespace, values, option_string=None):
-        if values and values[0] in self._name_parser_map:
-            selected.append((values[0], self._name_parser_map[values[0]]))
-        else:
-            selected.append((None, None))
-        return orig_call(self, parser_obj, namespace, values, option_string)
+    def _make_wrapper(orig):
+        def _recording_call(self, parser_obj, namespace, values, option_string=None):
+            if id(self) not in recorded_actions:
+                recorded_actions.add(id(self))
+                if values and values[0] in self._name_parser_map:
+                    selected.append((values[0], self._name_parser_map[values[0]]))
+                else:
+                    selected.append((None, None))
+            return orig(self, parser_obj, namespace, values, option_string)
 
-    argparse._SubParsersAction.__call__ = _recording_call
+        return _recording_call
+
+    for cls, orig in originals.items():
+        cls.__call__ = _make_wrapper(orig)
     try:
         ns = parser.parse_args(args)
     finally:
-        argparse._SubParsersAction.__call__ = orig_call
+        for cls, orig in originals.items():
+            cls.__call__ = orig
     return ns, selected
 
 
@@ -316,6 +362,15 @@ def _accepts(parser, args, *, verified_top_flags=frozenset()):
     subparser = selected[-1][1] if selected else parser
     extra_path, subparser = _selected_subparser(subparser, ns)
     path = path + extra_path
+    # Fail closed if an active subparsers layer remained unresolved.
+    for action in subparser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            if action.required or (
+                action.dest == argparse.SUPPRESS
+                and any(tok in action.choices for tok in args)
+                and _has_remainder_descendant(subparser)
+            ):
+                return False
     remainder_actions = [
         action for action in subparser._actions if action.nargs == argparse.REMAINDER
     ]
