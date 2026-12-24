@@ -21,6 +21,8 @@ Also provides:
 from __future__ import annotations
 
 import os
+import re
+import warnings
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
@@ -114,6 +116,80 @@ class SessionRerouteError(TokenPakAdapterError):
         self.retryable = True
 
 
+_CONTRACT_VERSION_RE = re.compile(r"^(\d+)\.(\d+)$", re.ASCII)
+_SUPPORTED_CONTROL_PLANE_MAJORS: dict[int, int] = {1: 1, 2: 0}
+_KNOWN_CONTROL_PLANE_ACTION_IDS: frozenset[str] = frozenset(
+    {
+        "continue_once",
+        "continue_here_once",
+        "continue_15m",
+        "continue_session",
+        "cancel",
+        "reroute",
+        "estimate",
+        "skip_reroute",
+    }
+)
+_KNOWN_CONTROL_PLANE_ERROR_TYPES: frozenset[str] = frozenset(
+    {
+        "tokenpak_reroute_recommended",
+        "tokenpak_spend_guard_blocked",
+        "tokenpak_spend_guard_hard_blocked",
+        "tokenpak_spend_guard_unavailable",
+    }
+)
+
+
+def _classify_contract_version(raw: Any) -> tuple[str, str]:
+    """Classify a control-plane ``contract_version`` value.
+
+    Missing/None defaults to ``"1.0"``. Major versions outside ``{1, 2}`` or
+    malformed values return ``"unsupported_major"`` (fail closed to plain
+    message display). Higher minor versions on a known major return
+    ``"unknown_minor"`` (warn, ignore unknown fields and unknown actions).
+    """
+    if raw is None:
+        return ("ok", "1.0")
+    if not isinstance(raw, str):
+        return ("unsupported_major", str(raw))
+    match = _CONTRACT_VERSION_RE.fullmatch(raw)
+    if match is None:
+        return ("unsupported_major", raw)
+    major = int(match.group(1))
+    minor = int(match.group(2))
+    known_minor = _SUPPORTED_CONTROL_PLANE_MAJORS.get(major)
+    if known_minor is None:
+        return ("unsupported_major", raw)
+    if minor > known_minor:
+        return ("unknown_minor", raw)
+    return ("ok", raw)
+
+
+def _filter_control_plane_actions(
+    err: Mapping[str, Any],
+) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
+    """Partition declared ``actions`` into known actions and skipped unknown IDs.
+
+    Never executes any action or confers spend/retry authority.
+    """
+    raw_actions = err.get("actions")
+    if not isinstance(raw_actions, Sequence) or isinstance(raw_actions, (str, bytes)):
+        return (), ()
+    retained: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    for item in raw_actions:
+        if not isinstance(item, Mapping):
+            continue
+        action_id = item.get("id")
+        if not isinstance(action_id, str) or not action_id:
+            continue
+        if action_id in _KNOWN_CONTROL_PLANE_ACTION_IDS:
+            retained.append(dict(item))
+        else:
+            skipped.append(action_id)
+    return tuple(retained), tuple(skipped)
+
+
 def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakAdapterError]:
     """Translate a TokenPak HTTP 402 JSON error payload into a typed exception."""
     if status_code != 402 or not isinstance(body, Mapping):
@@ -122,10 +198,30 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
     if not isinstance(err, Mapping):
         return None
     err_type = str(err.get("type") or "")
+    if err_type not in _KNOWN_CONTROL_PLANE_ERROR_TYPES:
+        return None
     msg = str(err.get("message") or f"TokenPak control plane returned HTTP 402 ({err_type})")
 
+    version_state, version_str = _classify_contract_version(err.get("contract_version"))
+    if version_state == "unsupported_major":
+        warnings.warn(
+            f"Unsupported TokenPak control-plane major contract_version {version_str!r}; "
+            "rejecting structured automation and falling back to plain error message.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return TokenPakAdapterError(msg, status_code=402, raw=body)
+    if version_state == "unknown_minor":
+        warnings.warn(
+            f"Unknown TokenPak control-plane minor contract_version {version_str!r}; "
+            "ignoring unknown optional fields and skipping unknown actions.",
+            UserWarning,
+            stacklevel=2,
+        )
+    retained_actions, skipped_action_ids = _filter_control_plane_actions(err)
+
     if err_type == "tokenpak_reroute_recommended":
-        return SessionRerouteError(
+        result: TokenPakAdapterError = SessionRerouteError(
             msg,
             action=str(err.get("action") or "reroute"),
             cache_state=str(err.get("cache_state") or "unknown"),
@@ -142,27 +238,26 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
             bypass_directive=str(err.get("bypass_directive") or "[TIP: reroute=skip]"),
             raw=body,
         )
+        result._retained_actions = retained_actions  # type: ignore[attr-defined]
+        result._skipped_action_ids = skipped_action_ids  # type: ignore[attr-defined]
+        return result
 
-    if err_type in (
-        "tokenpak_spend_guard_blocked",
-        "tokenpak_spend_guard_hard_blocked",
-        "tokenpak_spend_guard_unavailable",
-    ):
-        return SpendGuardBlockedError(
-            msg,
-            error_type=err_type,
-            reason=str(err.get("reason") or ""),
-            threshold_hit=err.get("threshold_hit"),
-            projected_input_tokens=err.get("projected_input_tokens"),
-            projected_output_tokens=err.get("projected_output_tokens"),
-            projected_cost_usd=err.get("projected_cost_usd"),
-            pending_id=err.get("pending_id"),
-            approval_prompt=err.get("approval_prompt"),
-            retryable=bool(err.get("retryable", err_type != "tokenpak_spend_guard_hard_blocked")),
-            raw=body,
-        )
-
-    return None
+    result = SpendGuardBlockedError(
+        msg,
+        error_type=err_type,
+        reason=str(err.get("reason") or ""),
+        threshold_hit=err.get("threshold_hit"),
+        projected_input_tokens=err.get("projected_input_tokens"),
+        projected_output_tokens=err.get("projected_output_tokens"),
+        projected_cost_usd=err.get("projected_cost_usd"),
+        pending_id=err.get("pending_id"),
+        approval_prompt=err.get("approval_prompt"),
+        retryable=bool(err.get("retryable", err_type != "tokenpak_spend_guard_hard_blocked")),
+        raw=body,
+    )
+    result._retained_actions = retained_actions  # type: ignore[attr-defined]
+    result._skipped_action_ids = skipped_action_ids  # type: ignore[attr-defined]
+    return result
 
 
 # ---------------------------------------------------------------------------
