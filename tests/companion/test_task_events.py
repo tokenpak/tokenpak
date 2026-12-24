@@ -586,3 +586,87 @@ def test_unread_hint_does_not_advance_suppression_state_on_transaction_failure(p
     # Subsequent healthy unread_hint MUST still emit the event (not suppressed!).
     assert reader.unread_hint() == {"event_ids": [event], "unread_at_least": 1}
     assert reader.unread_hint() is None
+
+
+def test_provision_concurrent_and_init_failure_never_unlinks_established_mailbox(
+    tmp_path, monkeypatch
+):
+    """Concurrent provision() calls serialize atomically, and failed provisioning never deletes path."""
+    from tokenpak.companion import _task_events
+
+    # 1. 8 concurrent provision() calls: exactly 1 succeeds, 7 raise FileExistsError, DB intact.
+    conc_path = tmp_path / "concurrent.db"
+    ready = Barrier(8, timeout=12)
+
+    def try_provision(_i):
+        ready.wait()
+        try:
+            return ("ok", TaskMailbox.provision(conc_path))
+        except FileExistsError:
+            return ("exists", None)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(try_provision, range(8)))
+    winners = [sid for status, sid in outcomes if status == "ok"]
+    assert len(winners) == 1 and len(winners[0]) == 64
+    assert sum(1 for status, _ in outcomes if status == "exists") == 7
+    assert not list(tmp_path.glob("*.provision.tmp*"))
+    service = authority()
+    box = TaskMailbox(
+        conc_path, service, TASK, A, 1, current_session=lambda: A.session, store_id=winners[0]
+    )
+    assert box.send(FIRST) == FIRST.event_id
+
+    # 2. If another connection initializes `path` while provision() fails during init, `path` survives!
+    race_path = tmp_path / "adopted.db"
+    other_sender = mailbox(race_path, A, service=service)
+    real_connect = _task_events._sqlite.connect
+    failed_once = [False]
+
+    def race_connect(db_path, *args, **kwargs):
+        if ".provision.tmp" in str(db_path) and not failed_once[0]:
+            failed_once[0] = True
+            # Concurrent connection creates and writes to `race_path` while provision() is staging.
+            other_sender.send(FIRST)
+            raise sqlite3.OperationalError("simulated staging failure")
+        return real_connect(db_path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_task_events._sqlite, "connect", race_connect)
+        with pytest.raises(sqlite3.OperationalError, match="simulated staging failure"):
+            TaskMailbox.provision(race_path)
+
+    assert failed_once[0] is True
+    assert race_path.is_file()
+    assert ids(mailbox(race_path, B, service=service).inbox()) == (FIRST.event_id,)
+    assert not list(tmp_path.glob("*.provision.tmp*"))
+
+
+def test_swapped_non_sqlite_garbage_file_raises_mailbox_unavailable_error(path):
+    """Replacing an established mailbox with non-SQLite bytes raises MailboxUnavailableError."""
+    from tokenpak.companion._task_events import MailboxUnavailableError
+
+    store_id = TaskMailbox.provision(path)
+    service = authority()
+    reader = TaskMailbox(
+        path, service, TASK, B, 1, current_session=lambda: B.session, store_id=store_id
+    )
+    sender = TaskMailbox(
+        path, service, TASK, A, 1, current_session=lambda: A.session, store_id=store_id
+    )
+    sender.send(FIRST)
+
+    for suffix in ("", "-wal", "-shm"):
+        side = path.with_name(path.name + suffix)
+        if side.exists():
+            side.unlink()
+    path.write_bytes(b"corrupted non-sqlite garbage bytes!")
+
+    for op in (
+        reader.inbox,
+        lambda: reader.sync("laptop"),
+        reader.unread_hint,
+        lambda: sender.send(replace(FIRST, retry_id="after-corrupt")),
+    ):
+        with pytest.raises(MailboxUnavailableError):
+            op()

@@ -180,20 +180,26 @@ Retain the book's latest checkpoint independently after enrollment and each
 accepted transition, or supply `persist_checkpoint` so checkpoint persistence
 is invoked inside the review transaction after `check()` and before SQLite
 commit. Because a persistence callback can write durably before raising (or
-SQLite commit can fail after the callback returns), any exception during or
-after `persist_checkpoint` is treated as an uncertain persistence outcome:
-SQLite rolls back, `review_integrity` is audited, `CheckpointDivergenceError`
-is raised, and an existing `ReviewBook` latches `diverged=True` so no further
-operations can succeed on that instance. On enrollment (`create`),
+an error can surface around SQLite commit, leaving the commit outcome
+uncertain), any exception during or after `persist_checkpoint` is treated as
+an uncertain persistence outcome: SQLite attempts rollback, `review_integrity`
+is audited (without letting an audit failure mask the divergence error), an
+existing `ReviewBook` latches `diverged=True` so no further operations can
+succeed on that instance, and `CheckpointDivergenceError` is raised for
+ordinary exceptions (non-`Exception` shutdown signals propagate as-is after
+latching and attempting the audit). On enrollment (`create`),
 `CheckpointDivergenceError` signals that the external checkpoint store may
-hold an uncommitted checkpoint and must be reconciled against the database
-before proceeding. Never enroll again as recovery; reconcile the database and
+hold an uncommitted checkpoint: reconcile explicitly by inspecting the
+database (if no book row exists, discard the orphan external checkpoint and
+enroll cleanly; if the book row committed, adopt its stored checkpoint). Never
+re-enroll over an existing book as recovery; reconcile the database and
 external checkpoint explicitly before opening a fresh `ReviewBook`.
 
 On restart supply the retained checkpoint to `ReviewBook`. Missing records,
-failed transactions, tampered hold rows and mismatched checkpoints audit
-`review_integrity` and block a successful rehearsal (raising
-`ReviewIntegrityError` on `hold`/`verify`). Operating modes are explicit:
+failed transactions, tampered hold rows, non-SQLite/corrupt replacement files
+and mismatched checkpoints audit `review_integrity` and block a successful
+rehearsal (raising `ReviewIntegrityError` on `hold`/`verify`). Operating modes
+are explicit:
 - **Unwitnessed mode (`require_witness=False`, default):** detects single-side
   rollback, database tampering relative to the retained external checkpoint,
   and preflight/in-lock witness inconsistency (if either observation supplies
@@ -201,12 +207,17 @@ failed transactions, tampered hold rows and mismatched checkpoints audit
   checkpoint). Purely local simultaneous rollback of both SQLite and the local
   checkpoint store to an earlier mutually consistent pair cannot be detected
   without an external witness.
-- **Witnessed mode (`require_witness=True`):** requires an independent witness
-  outside the rolled-back storage domain on every operation — either
-  `verify_checkpoint(checkpoint, generation) -> True` or non-`None` matching
-  `Authority.expected_checkpoint` across both preflight and in-lock
-  observations. Missing, inconsistent or unreachable witness state audits
-  `review_integrity` and fails closed.
+- **Witnessed mode (`require_witness=True`):** enrollment (`create`) requires
+  `persist_checkpoint` to hand the initial checkpoint to the external witness
+  before commit, and when `verify_checkpoint` is configured, enrollment also
+  verifies `(checkpoint, 0)` before commit (raising `CheckpointDivergenceError`
+  if bootstrap verification fails). Every subsequent `hold`, `verify` and
+  `rehearse` requires an independent witness outside the rolled-back storage
+  domain — either `verify_checkpoint(checkpoint, generation) -> True` or
+  non-`None` matching `Authority.expected_checkpoint` across both preflight and
+  in-lock observations. Missing, inconsistent or unreachable witness or
+  authority observations in either phase audit `review_integrity` and fail
+  closed with `ReviewIntegrityError` (`Rehearsal(False)` on `rehearse`).
 
 Each operation requires current read and review rights from the existing
 task service. The host supplies the verified actor's numeric account, the
@@ -249,11 +260,15 @@ ignored, so file privacy relies on the directory ACLs configured by the host.
 Direct file access or a shared OS account defeats this isolation.
 
 To distinguish initial provisioning from loss or replacement of an established
-database across restarts, call `TaskMailbox.provision(path)` once to create
-the store and record its random `store_id` independently, then reopen with
-`store_id=...` (or `create_if_missing=False`). Once a mailbox is established
-or reopened with `store_id`, missing, uninitialized or mismatched database
-files raise `MailboxUnavailableError` without creating an empty database.
+database across restarts, call `TaskMailbox.provision(path)` once (which stages
+and initializes the database in a private sibling file and publishes it via a
+non-overwriting atomic link, never unlinking an existing database at `path`)
+and retain its random `store_id` independently, then reopen with `store_id=...`.
+Passing `create_if_missing=False` alone prevents creating a missing file but
+cannot prove store identity across restarts without a retained `store_id`.
+Once a mailbox is established or reopened with `store_id`, missing, corrupt,
+non-SQLite or mismatched database files raise `MailboxUnavailableError` without
+creating an empty database.
 Revocation prevents future service reads and retries but cannot recall copies
 already delivered. There is no automatic pruning, evidence export,
 cross-machine transport or client wake-up in this storage layer.
