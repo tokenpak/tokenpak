@@ -569,6 +569,22 @@ class _EvaluatorBodies:
     limits: _ReplayLimits
     local_reply: bool = False
     released: list[str] = field(default_factory=list)
+    control: Optional[bytes] = field(default=None, repr=False)
+
+    def after_strip(self, original: bytes, transformed: bytes) -> _EvaluatorBodies:
+        """Keep a control reply private to the built-in evaluator for this hold.
+
+        The final model can find a hold that the inbound model did not see.
+        Only the scanned, transformed body and an approved hold are candidates
+        for forwarding. The original provides the directive and reply identity.
+        """
+        use_control = self.held is not None and (self.expected is not None or self.local_reply)
+        return replace(
+            self,
+            stripped=transformed,
+            expected=self.expected if self.held is not None else None,
+            control=original if use_control else None,
+        )
 
     def run(
         self,
@@ -583,7 +599,8 @@ class _EvaluatorBodies:
 
         The built-in one decides this request, whatever a wrapper passes to it.
         """
-        token = _REPLACED.set(((body, model, session_id, dict(headers)), self.released))
+        request = self.control if self.control is not None else body
+        token = _REPLACED.set(((request, model, session_id, dict(headers)), self.released))
         try:
             return evaluate(body, model, session_id, headers, **kwargs)
         finally:

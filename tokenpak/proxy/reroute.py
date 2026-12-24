@@ -287,14 +287,14 @@ def load_reroute_config(config_path: Optional[Union[str, Path]] = None) -> Rerou
         v = os.environ.get(env_k, raw.get(key, default))
         try:
             return max(lo, int(v))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return default
 
     def _float(env_k: str, key: str, default: float, lo: float = 0.0) -> float:
         v = os.environ.get(env_k, raw.get(key, default))
         try:
             return max(lo, float(v))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return default
 
     return RerouteConfig(

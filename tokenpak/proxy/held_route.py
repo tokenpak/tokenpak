@@ -77,12 +77,17 @@ def _replay_pause(
     if not cfg.enabled or cfg.mode not in ("advise", "enforce"):
         return None
 
-    # An explicit choice skips the reroute recommendation only. Check a
-    # known cap before the evaluator can consume the pending approval.
+    # Check the actual held body before the evaluator consumes any approval.
+    # A new forecast for a cheaper final model can remove the recommendation
+    # without removing the mandatory limit.
+    if cfg.mode == "enforce":
+        refusal = mandatory()
+        if refusal is not None:
+            return refusal
     if json.loads(held.held_route or "[]")[3:] == ["reroute=skip"] or (
         tip is not None and tip.reroute_skip and tip.allow_scope == "once"
     ):
-        return mandatory() if cfg.mode == "enforce" else None
+        return None
 
     def forecast():
         payload = shared_json.read(body, "replace")
@@ -112,9 +117,6 @@ def _replay_pause(
     decision = forecast()
     if decision is None or decision.action != "reroute":
         return None
-    refusal = mandatory()
-    if refusal is not None:
-        return refusal
     # A held request needs both choices. The ordinary reroute message suggests
     # either directive alone, which cannot resolve both gates here.
     response = json.loads(build_reroute_block_response(decision))
