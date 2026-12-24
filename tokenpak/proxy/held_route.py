@@ -9,12 +9,13 @@ some providers name the model in the URL, not in the body.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from contextlib import suppress
 from urllib.parse import urlsplit
 
 from tokenpak.proxy.circuit_breaker import provider_from_url
 from tokenpak.proxy.tokenpak_guard.contracts import GuardOutcome, PendingRequest
+from tokenpak.proxy.tokenpak_guard.contracts import TIPDirective as _TIPDirective
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore
 from tokenpak.proxy.url_credentials import (
     CREDENTIAL_HEADERS,
@@ -40,6 +41,118 @@ def keep_held_credentials(headers: MutableMapping[str, str], held: PendingReques
     for name in CREDENTIAL_HEADERS.difference(names):
         if name in headers:
             del headers[name]
+
+
+def _remember_skip(route: str, tip: _TIPDirective | None) -> None:
+    """Bind the original explicit reroute choice to this one held request.
+
+    Only the host sets HELD_ROUTE. Older readers use just the address and
+    credential fields. The optional last element never goes on the wire.
+    """
+    if tip is not None and tip.reroute_skip and not tip.limit_only:
+        from tokenpak.proxy.tokenpak_guard.pending import HELD_ROUTE
+
+        HELD_ROUTE.set(json.dumps([*json.loads(route), "reroute=skip"]))
+
+
+def _forget_spent_skip() -> None:
+    """Drop just the provisional skip when the final model finds a used approval."""
+    from tokenpak.proxy.tokenpak_guard.pending import HELD_ROUTE
+
+    route = json.loads(HELD_ROUTE.get())
+    if route[3:] == ["reroute=skip"]:
+        HELD_ROUTE.set(json.dumps(route[:3]))
+
+
+def _replay_pause(
+    held: PendingRequest,
+    body: bytes,
+    tip: _TIPDirective | None,
+    advice: dict[str, str],
+    mandatory: Callable[[], GuardOutcome | None],
+) -> GuardOutcome | None:
+    """Recheck the current reroute policy on held bytes, before consuming the hold."""
+    from tokenpak.core import shared_json
+    from tokenpak.proxy.reroute import (
+        build_reroute_block_response,
+        checked_decision,
+        evaluate_reroute,
+        load_reroute_config,
+    )
+
+    if tip is not None and tip.estimate_only:
+        return None
+    cfg = load_reroute_config()
+    if not cfg.enabled or cfg.mode not in ("advise", "enforce"):
+        return None
+
+    # Check the actual held body before the evaluator consumes any approval.
+    # A new forecast for a cheaper final model can remove the recommendation
+    # without removing the mandatory limit.
+    if cfg.mode == "enforce":
+        refusal = mandatory()
+        if refusal is not None:
+            return refusal
+    if json.loads(held.held_route or "[]")[3:] == ["reroute=skip"] or (
+        tip is not None and tip.reroute_skip and tip.allow_scope == "once"
+    ):
+        return None
+
+    def forecast():
+        payload = shared_json.read(body, "replace")
+        if not isinstance(payload, dict) or not (
+            isinstance(payload.get("messages"), list)
+            or isinstance(payload.get("input"), (list, str))
+        ):
+            return None
+        # Importing MONITOR_DB resolves a path on disk. Only the forecast
+        # needs it, and an unavailable advisory forecast must stay optional.
+        from tokenpak.proxy.config import MONITOR_DB
+
+        return evaluate_reroute(
+            {**payload, "model": held.model},
+            db_path=MONITOR_DB,
+            session_id=held.session_id,
+            config=cfg,
+            include_handoff=False,
+            live_request=True,
+        )
+
+    if cfg.mode == "advise":
+        # Advice is optional. Attach it only if the evaluator actually selects
+        # this hold. An unavailable advisory forecast cannot block a send.
+        with suppress(Exception):
+            decision = forecast()
+            if decision is not None:
+                advice.update({**decision.response_headers(), "X-TokenPak-Reroute-Mode": "advise"})
+        return None
+
+    decision = forecast()
+    if decision is None or decision.action != "reroute":
+        return None
+    # The forecast skipped handoff creation. Check the held conversation
+    # before returning any of its file names in the pause.
+    decision = checked_decision(
+        decision, shared_json.read(body, "replace"), build=False, live_request=True
+    )
+    # A held request needs both choices. The ordinary reroute message suggests
+    # either directive alone, which cannot resolve both gates here.
+    response = json.loads(build_reroute_block_response(decision))
+    response["error"].update(
+        pending_id=held.pending_id,
+        message=(
+            "Session Reroute recommends a fresh session. TokenPakGuard still holds "
+            "the original request. Nothing was sent. Reply '[TPK: allow=once reroute=skip] "
+            "continue' to continue here once, or 'no' to cancel."
+        ),
+        bypass_directive="[TPK: allow=once reroute=skip]",
+    )
+    return GuardOutcome(
+        kind="block",
+        response_body=json.dumps(response).encode(),
+        http_status=402,
+        pending_id=held.pending_id,
+    )
 
 
 def _place(destination: str) -> str:

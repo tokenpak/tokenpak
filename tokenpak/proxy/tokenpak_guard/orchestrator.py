@@ -548,6 +548,16 @@ def _strip_inbound(
 
 
 @dataclass(frozen=True)
+class _ReplayLimits:
+    """Inputs for checking a wrapped replay without consuming the approval."""
+
+    cfg: SpendGuardConfig
+    session_id: str
+    headers: dict[str, str]
+    tip_directive: Optional[TIPDirective]
+
+
+@dataclass(frozen=True)
 class _EvaluatorBodies:
     """The bodies that a replaced ``evaluate`` may send instead of the scanned one."""
 
@@ -556,8 +566,25 @@ class _EvaluatorBodies:
     # The one that the built-in ``evaluate`` would admit for this request, or
     # None for the scanned body. The proxy checks it before an approval is used.
     expected: Optional[bytes]
-    audit_db_path: str
+    limits: _ReplayLimits
+    local_reply: bool = False
     released: list[str] = field(default_factory=list)
+    control: Optional[bytes] = field(default=None, repr=False)
+
+    def after_strip(self, original: bytes, transformed: bytes) -> _EvaluatorBodies:
+        """Keep a control reply private to the built-in evaluator for this hold.
+
+        The final model can find a hold that the inbound model did not see.
+        Only the scanned, transformed body and an approved hold are candidates
+        for forwarding. The original provides the directive and reply identity.
+        """
+        use_control = self.held is not None and (self.expected is not None or self.local_reply)
+        return replace(
+            self,
+            stripped=transformed,
+            expected=self.expected if self.held is not None else None,
+            control=original if use_control else None,
+        )
 
     def run(
         self,
@@ -572,7 +599,8 @@ class _EvaluatorBodies:
 
         The built-in one decides this request, whatever a wrapper passes to it.
         """
-        token = _REPLACED.set(((body, model, session_id, dict(headers)), self.released))
+        request = self.control if self.control is not None else body
+        token = _REPLACED.set(((request, model, session_id, dict(headers)), self.released))
         try:
             return evaluate(body, model, session_id, headers, **kwargs)
         finally:
@@ -588,6 +616,24 @@ class _EvaluatorBodies:
         )
 
 
+def _directive_usage(
+    approvals: ContextApprovals,
+    session_id: str,
+    subagent: str,
+    approval_key: str,
+    session_scope_key: str,
+    body: bytes,
+    reply_at: int,
+) -> tuple[str, bool, bool]:
+    """Return the turn, whether text was added and whether the turn was used."""
+    if session_id:
+        turn = subagent + approval_turn(body, reply_at)
+        added = approvals.text_added_readonly(session_scope_key, turn, approval_turn(body))
+    else:
+        turn, added = subagent + approval_fingerprint(body), False
+    return turn, added, approvals.reply_used(approval_key, turn)
+
+
 def _evaluator_bodies(
     body: bytes,
     model: str,
@@ -600,22 +646,50 @@ def _evaluator_bodies(
 
     Uses the hold lookup and the directive removal of :func:`prepare_inbound`.
     """
-    cfg = config or load_config()
+    # Match prepare_inbound. With durable reservations the proxy supplies
+    # the preflight config and the accounting store previews the rolling caps.
+    cfg = config or replace(load_config(), reservations_enabled=False)
     if not cfg.enabled:
-        return _EvaluatorBodies(_strip_inbound(body, None, 0)[1], None, None, cfg.audit_db_path)
+        limits = _ReplayLimits(cfg, session_id, headers, None)
+        return _EvaluatorBodies(_strip_inbound(body, None, 0)[1], None, None, limits)
     store = PendingStore(cfg.audit_db_path)
+    approvals = ContextApprovals(store.path)
     hold, resent, tip, stripped, reply_at = _inbound_hold(
-        store, ContextApprovals(store.path), body, model, session_id, headers
+        store, approvals, body, model, session_id, headers
     )
     if hold is not None and (hold.status != "pending" or hold.expires_at <= time.time()):
         hold = None
     expected = None
+    local_reply = False
     if hold is None:
         if stripped != body and not (tip and (tip.cancel or tip.estimate_only)):
             expected = stripped
-    elif not resent and _approves(tip, stripped, reply_at):
-        expected = hold.raw_request_blob
-    return _EvaluatorBodies(stripped, hold, expected, cfg.audit_db_path)
+        # A wrapped evaluator sees the stripped fresh request. Do not copy
+        # an already spent reply's explicit skip into a new hold of that turn.
+        if tip and tip.reroute_skip and _one_request_tip(tip):
+            _, added, used = _directive_usage(
+                approvals,
+                session_id,
+                _subagent(headers),
+                scope_key(session_id, model, headers),
+                scope_key(session_id, "", headers),
+                body,
+                reply_at,
+            )
+            if added or used:
+                tip = _without_approval(tip)
+    else:
+        # Match _resolve_pending_step. A final negative text block withdraws
+        # an earlier affirmative in the same merged turn.
+        local_reply = (
+            bool(tip and (tip.cancel or tip.estimate_only))
+            or parse_intent(stripped, reply_at) == Intent.NEGATIVE
+            or parse_intent(stripped, 1) == Intent.NEGATIVE
+        )
+        if not local_reply and not resent and _approves(tip, stripped, reply_at):
+            expected = hold.raw_request_blob
+    limits = _ReplayLimits(cfg, session_id, headers, tip)
+    return _EvaluatorBodies(stripped, hold, expected, limits, local_reply=local_reply)
 
 
 def prepare_inbound(
@@ -709,14 +783,9 @@ def prepare_inbound(
     tip_turn = directive_turn = ""
     persistent = tip_directive is not None and tip_directive.allow_scope in ("15m", "session")
     if persistent or _one_request_tip(tip_directive):
-        if session_id:
-            directive_turn = subagent + approval_turn(body, reply_at)
-            added = approvals.text_added_readonly(
-                session_scope_key, directive_turn, approval_turn(body)
-            )
-        else:
-            directive_turn, added = subagent + approval_fingerprint(body), False
-        used = approvals.reply_used(approval_key, directive_turn)
+        directive_turn, added, used = _directive_usage(
+            approvals, session_id, subagent, approval_key, session_scope_key, body, reply_at
+        )
         if added or (not persistent and used):
             tip_directive = None if used else _without_approval(tip_directive)
             directive_turn = ""
@@ -1175,7 +1244,7 @@ def _commit_cancel(ctx: InboundGuardContext, approvals: ContextApprovals, final_
 
 
 def mandatory_refusal(
-    ctx: Optional[InboundGuardContext],
+    ctx: InboundGuardContext | _ReplayLimits | None,
     final_body: bytes,
     final_model: str,
     *,
@@ -1194,7 +1263,7 @@ def mandatory_refusal(
     """
     from .audit import write_audit
 
-    if ctx is not None and ctx.cfg.enabled and ctx.deferred_cancel:
+    if isinstance(ctx, InboundGuardContext) and ctx.cfg.enabled and ctx.deferred_cancel:
         store = PendingStore(ctx.cfg.audit_db_path)
         _commit_cancel(ctx, ContextApprovals(store.path), final_model)
 
@@ -1802,6 +1871,14 @@ def _admit_final(
         store_failure = ""
         try:
             from .approvals import _DEFAULT_REMEMBER_REPLY
+
+            # The host saw the directive before final-model deduplication.
+            # Neither a repeated turn nor a lost claim may give a new hold
+            # the skip that belonged to the original approval.
+            if _spent:
+                from tokenpak.proxy.held_route import _forget_spent_skip
+
+                _forget_spent_skip()
 
             _patched_remember = (
                 getattr(type(approvals), "remember_reply", None) is not _DEFAULT_REMEMBER_REPLY
