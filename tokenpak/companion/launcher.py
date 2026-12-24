@@ -319,9 +319,15 @@ def _resolve_proxy(*, inherited_base_url: str | None) -> tuple[str, str | None]:
     """
     url = _default_proxy_url()
     probe_timeout = _env_seconds(_PROBE_TIMEOUT_ENV, _DEFAULT_PROBE_TIMEOUT_S, allow_zero=False)
-    if inherited_base_url or _direct_start_allowed():
-        # The caller already routes Claude, or explicitly allowed a direct
-        # start: probe once and do not hold the launch.
+    if inherited_base_url:
+        # Preserve an inherited gateway unless TOKENPAK_PROXY_URL was
+        # explicitly set by the caller.
+        if not os.environ.get("TOKENPAK_PROXY_URL", "").strip():
+            return "", None
+        return (url if _proxy_healthy(url, probe_timeout) else ""), None
+    if _direct_start_allowed():
+        # The caller explicitly allowed a direct start: probe once and do not
+        # hold the launch.
         return (url if _proxy_healthy(url, probe_timeout) else ""), None
     wait_s = _env_seconds(_PROXY_WAIT_ENV, _DEFAULT_PROXY_WAIT_S)
     interval = _env_seconds(_PROBE_INTERVAL_ENV, _DEFAULT_PROBE_INTERVAL_S)

@@ -11,6 +11,8 @@ tokenpak-repair --client aider
 tokenpak-repair --client aider --confirm PREVIEW_ID
 tokenpak-repair --client continue
 tokenpak-repair --client continue --confirm PREVIEW_ID
+tokenpak-repair --client cursor
+tokenpak-repair --client cursor --confirm PREVIEW_ID
 ```
 
 Replace PREVIEW_ID with the current confirmation for that client. Recheck after an interruption. The confirmation is invalidated by a change of inputs. The installation must have retained its receipt and, where applicable, its original backup. The command preserves edited values. Ambiguous YAML, unsupported clients, older installations without receipts, unavailable files and unverifiable ownership need manual review. A loopback URL does not establish ownership.

@@ -17,6 +17,7 @@ from tokenpak.cli.commands.install import (
     _atomic_write_settings,
     _backup_settings,
     _check_claude_gateway,
+    _check_openai_gateway,
     _load_settings_for_update,
     _mode_record,
     _retire_stale_mode,
@@ -111,6 +112,8 @@ def configure_claude_code(
     _retire_stale_mode(settings)
     if settings != original:
         _check_claude_gateway(original, proxy_url)
+        if detect_openai():
+            _check_openai_gateway(original, openai_proxy_url)
         # An empty snapshot keeps uninstall within this routing cycle.
         record_missing = not settings_path.exists()
         backup = _backup_settings(settings_path, record_missing=record_missing)

@@ -704,6 +704,140 @@ def _load_json_dict(path: Path) -> dict[str, Any]:
     return data
 
 
+def _validate_client_proxy_url(proxy_url: str) -> None:
+    """Require an HTTP(S) proxy URL without credentials, query or fragment."""
+    from tokenpak.cli.commands.setup import _is_http_url
+
+    if (
+        not isinstance(proxy_url, str)
+        or not _is_http_url(proxy_url)
+        or any(char in proxy_url for char in "@?# \t\r\n")
+    ):
+        raise ValueError("Choose an HTTP(S) proxy URL without credentials, query or fragment.")
+
+
+def _check_env_gateways(
+    proxy_url: str,
+    *,
+    anthropic_vars: tuple[str, ...] = (),
+    openai_vars: tuple[str, ...] = (),
+) -> None:
+    """Refuse routing when process environment already selects another gateway."""
+    from tokenpak.cli.commands._loopback_url import same_endpoint
+    from tokenpak.cli.commands.setup import _is_http_url
+
+    def usable(url: str) -> bool:
+        return _is_http_url(url) and not any(char in url for char in "@?#")
+
+    openai_target = proxy_url.rstrip("/") + "/v1"
+    for var, target in [
+        *((name, proxy_url) for name in anthropic_vars),
+        *((name, openai_target) for name in openai_vars),
+    ]:
+        inherited = os.environ.get(var)
+        if inherited and (not usable(inherited) or not same_endpoint(inherited, target)):
+            raise ValueError(
+                f"{var} in the current environment selects an existing gateway. "
+                "Keep that gateway or switch to TokenPak? Nothing was changed. "
+                "To switch, first review the gateway and its credentials, then remove "
+                "the existing address yourself and rerun this command."
+            )
+
+
+def _check_cursor_gateway(
+    settings_path: Path,
+    original: bytes | None,
+    receipt: bytes | None,
+    proxy_url: str,
+) -> None:
+    """Require a deliberate routing choice before replacing a Cursor gateway."""
+    from tokenpak._offline_repair import _prior_install
+    from tokenpak._repair_routes import _cursor
+
+    _validate_client_proxy_url(proxy_url)
+    _check_env_gateways(
+        proxy_url,
+        anthropic_vars=("ANTHROPIC_BASE_URL",),
+        openai_vars=("OPENAI_BASE_URL",),
+    )
+    previous = _prior_install("cursor", original, receipt, target=settings_path)
+    if previous is None and original:
+        data = _cursor(original)
+        for key in _CURSOR_MANAGED_KEYS:
+            if data.get(key) not in (None, ""):
+                raise ValueError(
+                    f"{key} in Cursor settings selects an existing gateway. "
+                    "Keep that gateway or switch to TokenPak? Nothing was changed. "
+                    "To switch, first review the gateway and its credentials, then remove "
+                    "the existing address yourself and rerun this command."
+                )
+
+
+def _check_aider_gateway(
+    original: bytes | None,
+    receipt: bytes | None,
+    proxy_url: str,
+) -> None:
+    """Require a deliberate routing choice before replacing an Aider gateway."""
+    from tokenpak._offline_repair import _prior_install
+    from tokenpak._repair_routes import _aider
+
+    _validate_client_proxy_url(proxy_url)
+    _check_env_gateways(
+        proxy_url,
+        anthropic_vars=("ANTHROPIC_API_BASE", "ANTHROPIC_BASE_URL"),
+        openai_vars=("OPENAI_API_BASE", "OPENAI_BASE_URL"),
+    )
+    previous = _prior_install("aider", original, receipt)
+    if previous is None and original:
+        lines, keys = _aider(original)
+        for key in ("openai-api-base", "anthropic-api-base"):
+            if key in keys:
+                val = lines[keys[key]].split(":", 1)[1].strip()
+                if val:
+                    raise ValueError(
+                        f"{key} in Aider settings selects an existing gateway. "
+                        "Keep that gateway or switch to TokenPak? Nothing was changed. "
+                        "To switch, first review the gateway and its credentials, then remove "
+                        "the existing address yourself and rerun this command."
+                    )
+
+
+def _check_continue_gateway(
+    original: bytes | None,
+    receipt: bytes | None,
+    proxy_url: str,
+) -> None:
+    """Require a deliberate routing choice before replacing a Continue gateway."""
+    from tokenpak._offline_repair import _prior_install
+    from tokenpak._repair_routes import _MODELS, _continue
+
+    _validate_client_proxy_url(proxy_url)
+    _check_env_gateways(
+        proxy_url,
+        anthropic_vars=("ANTHROPIC_BASE_URL",),
+        openai_vars=("OPENAI_BASE_URL",),
+    )
+    previous = _prior_install("continue", original, receipt)
+    if previous is None and original:
+        data, titles = _continue(original)
+        if data.get("apiBase") not in (None, ""):
+            raise ValueError(
+                "apiBase in Continue.dev settings selects an existing gateway. "
+                "Keep that gateway or switch to TokenPak? Nothing was changed. "
+                "To switch, first review the gateway and its credentials, then remove "
+                "the existing address yourself and rerun this command."
+            )
+        for title in _MODELS:
+            if title in titles:
+                raise ValueError(
+                    f"models.{title} in Continue.dev settings selects an existing gateway. "
+                    "Keep that gateway or switch to TokenPak? Nothing was changed. "
+                    "To switch, first review the gateway and its credentials, then remove "
+                    "the existing address yourself and rerun this command."
+                )
+
+
 def _apply_cursor(proxy_url: str) -> ApplyResult:
     """Write cursor.general.openaiBaseUrl + anthropic equivalents into Cursor settings.json.
 
@@ -722,10 +856,16 @@ def _apply_cursor(proxy_url: str) -> ApplyResult:
 
     bak: Optional[Path] = None
     try:
-        settings_path.parent.mkdir(parents=True, exist_ok=True)
-        if settings_path.exists():
+        from tokenpak._offline_repair import _bounded, _rollback_hint, _route_input, _write_route
+
+        original, receipt = _route_input("cursor", target=settings_path)
+        if original is not None:
             try:
-                config = _load_json_dict(settings_path)
+                config = json.loads(original)
+                if not isinstance(config, dict):
+                    raise ValueError(
+                        f"expected a JSON object at the top level, found {type(config).__name__}"
+                    )
             except Exception as exc:
                 return ApplyResult(
                     ok=False,
@@ -734,6 +874,11 @@ def _apply_cursor(proxy_url: str) -> ApplyResult:
                 )
         else:
             config = {}
+
+        try:
+            _check_cursor_gateway(settings_path, original, receipt, proxy_url)
+        except ValueError as exc:
+            return ApplyResult(ok=False, summary=str(exc))
 
         # Keys Cursor respects at time of writing. Harmless if the user's
         # Cursor version ignores one — they'll still be in the file.
@@ -756,14 +901,12 @@ def _apply_cursor(proxy_url: str) -> ApplyResult:
                 backup_path=str(existing_bak) if existing_bak else None,
             )
 
+        result = _bounded((json.dumps(config, indent=2) + "\n").encode())
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
         bak = _create_timestamped_backup(settings_path)
-        _atomic_write_text(settings_path, json.dumps(config, indent=2) + "\n")
+        _write_route("cursor", settings_path, bak, proxy_url, result, original, receipt)
 
-        rollback = (
-            f"cp {bak} {settings_path}"
-            if bak
-            else f"remove cursor.general.openaiBaseUrl / anthropicBaseUrl from {settings_path}"
-        )
+        rollback = _rollback_hint("cursor", proxy_url)
         return ApplyResult(
             ok=True,
             summary=f"Updated {settings_path} ({len(changes)} key{'s' if len(changes) != 1 else ''}). "
@@ -814,6 +957,10 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
         from tokenpak._offline_repair import _bounded, _rollback_hint, _route_input, _write_route
 
         original, receipt = _route_input("aider")
+        try:
+            _check_aider_gateway(original, receipt, proxy_url)
+        except ValueError as exc:
+            return ApplyResult(ok=False, summary=str(exc))
         existing = (original or b"").decode("utf-8")
 
         newline = "\r\n" if "\r\n" in existing else "\n"
@@ -913,6 +1060,11 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
                 )
         else:
             config = {}
+
+        try:
+            _check_continue_gateway(original, receipt, proxy_url)
+        except ValueError as exc:
+            return ApplyResult(ok=False, summary=str(exc))
 
         models = config.setdefault("models", [])
         if not isinstance(models, list):
@@ -1061,15 +1213,30 @@ def _preview_cursor(proxy_url: str) -> str:
     try:
         import json as _json
 
-        config = _json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        from tokenpak._offline_repair import _route_input
+
+        original, receipt = _route_input("cursor", target=p)
+        _check_cursor_gateway(p, original, receipt, proxy_url)
+        config = _json.loads(original) if original is not None else {}
         current = config.get("cursor.general.anthropicBaseUrl", "(unset)")
         return f"  File:  {p}\n  cursor.general.anthropicBaseUrl: {current!r} → {proxy_url!r}"
+    except ValueError as exc:
+        return f"  Cannot apply — {exc}"
     except Exception:
         return f"  Will update cursor.general.anthropicBaseUrl in {p}"
 
 
 def _preview_aider(proxy_url: str) -> str:
     conf = Path.home() / ".aider.conf.yml"
+    try:
+        from tokenpak._offline_repair import _route_input
+
+        original, receipt = _route_input("aider")
+        _check_aider_gateway(original, receipt, proxy_url)
+    except ValueError as exc:
+        return f"  Cannot apply — {exc}"
+    except Exception:
+        return f"  Will update anthropic-api-base in {conf}"
     if not conf.exists():
         return f"  Will create {conf} with anthropic-api-base: {proxy_url}"
     try:
@@ -1084,6 +1251,15 @@ def _preview_aider(proxy_url: str) -> str:
 
 def _preview_continue(proxy_url: str) -> str:
     config_json = Path.home() / ".continue" / "config.json"
+    try:
+        from tokenpak._offline_repair import _route_input
+
+        original, receipt = _route_input("continue")
+        _check_continue_gateway(original, receipt, proxy_url)
+    except ValueError as exc:
+        return f"  Cannot apply — {exc}"
+    except Exception:
+        pass
     if not config_json.exists():
         return f"  Will create {config_json} with tokenpak-* model entries"
     return (
@@ -1339,6 +1515,31 @@ def _revert_integration(integration: Integration) -> ApplyResult:
     try:
         if target.is_file():
             if integration.key == "cursor":
+                from tokenpak._offline_repair import _paths as _repair_paths
+                from tokenpak._offline_repair import _plain as _repair_plain
+                from tokenpak._offline_repair import _revert_owned
+
+                _, cursor_receipt = _repair_paths("cursor", target=target)
+                if _repair_plain(cursor_receipt):
+                    try:
+                        restored = _revert_owned("cursor", target=target)
+                    except (OSError, ValueError, RecursionError):
+                        restored = False
+                    if restored:
+                        return ApplyResult(
+                            ok=True,
+                            summary=f"Reverted owned Cursor settings in {target} (other edits preserved).",
+                            backup_path=str(bak),
+                        )
+                    return ApplyResult(
+                        ok=False,
+                        summary=(
+                            f"Partial revert for {target}. Inspect with tokenpak-repair "
+                            "before continuing."
+                        ),
+                        error="manual_review",
+                        backup_path=str(bak),
+                    )
                 return _surgical_revert_cursor(target, bak)
             if integration.key == "claude-code":
                 surgical = _surgical_revert_claude_code(target, bak)

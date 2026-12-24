@@ -383,7 +383,7 @@ def _teardown_codex() -> "tuple[str, str]":
     idempotent. It prints its own report; we capture the return code.
     """
     try:
-        from ...companion.codex.mcp_config import _MCP_NOT_CHECKED
+        from ...companion.codex.uninstall import _MCP_NOT_CHECKED
         from ...companion.codex.uninstall import _run_global as codex_uninstall
     except Exception as exc:
         return _OUTCOME_NOOP, f"codex companion not present ({exc.__class__.__name__})"

@@ -17,18 +17,18 @@ OWNER = b'{"title": "owned by user", "text": "}, [ \\"models\\":]"}'
 
 
 @pytest.mark.parametrize(
-    ("client", "prior", "count"),
+    ("client", "prior", "count", "legacy_gateway"),
     [
-        ("aider", b"", 2),
-        ("aider", b"# mine\r\nmodel: gpt-4o\nopenai-api-base: https://custom.invalid", 2),
-        ("aider", b"anthropic-api-base: http://127.0.0.1:8766\n", 1),
-        ("continue", b"", 3),
-        ("continue", b' { "models" : [] , "x" : true }\r\n', 3),
-        ("continue", b'{"models":[' + OWNER + b"," + PREVIOUS + b"]}", 3),
+        ("aider", b"", 2, False),
+        ("aider", b"# mine\r\nmodel: gpt-4o\nopenai-api-base: https://custom.invalid", 2, True),
+        ("aider", b"anthropic-api-base: http://127.0.0.1:8766\n", 1, True),
+        ("continue", b"", 3, False),
+        ("continue", b' { "models" : [] , "x" : true }\r\n', 3, False),
+        ("continue", b'{"models":[' + OWNER + b"," + PREVIOUS + b"]}", 3, True),
     ],
 )
 def test_matches_real_installer_twice_then_restores_exact_original(
-    tmp_path, monkeypatch, client, prior, count
+    tmp_path, monkeypatch, client, prior, count, legacy_gateway
 ):
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
     if client == "aider":
@@ -40,15 +40,21 @@ def test_matches_real_installer_twice_then_restores_exact_original(
         target.write_bytes(prior)
     predicted = installed(client, prior, PROXY)
     assert (target.read_bytes() if target.exists() else b"") == prior
-    assert apply(PROXY).ok
-    assert target.read_bytes() == predicted
-    assert apply(PROXY).ok
-    assert target.read_bytes() == predicted
+    if legacy_gateway:
+        # TRU-02: new installers refuse overwriting an unowned gateway, while
+        # offline repair still restores exact original bytes for legacy fixtures.
+        assert not apply(PROXY).ok
+        assert target.read_bytes() == prior
+    else:
+        assert apply(PROXY).ok
+        assert target.read_bytes() == predicted
+        assert apply(PROXY).ok
+        assert target.read_bytes() == predicted
     assert installed(client, predicted, PROXY) == predicted
     assert restore(client, prior, predicted, predicted) == (prior, count, 0)
     assert restore(client, prior, predicted, prior) == (prior, 0, 0)
     assert restore(client, predicted, predicted, predicted) == (predicted, 0, 0)
-    assert target.read_bytes() == predicted
+    assert target.read_bytes() == (prior if legacy_gateway else predicted)
 
 
 def test_aider_restores_original_comment_and_preserves_later_edits_and_mixed_endings():

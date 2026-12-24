@@ -9,6 +9,7 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -18,6 +19,7 @@ from ._repair_inventory import inventory as _inventory
 from ._repair_routes import has_managed_route, installed, restore
 
 _CLIENTS = {"aider": ".aider.conf.yml", "continue": ".continue/config.json"}
+_ALL_CLIENTS = ("aider", "continue", "cursor")
 _LOCAL = re.compile(r"https?://(?:localhost|127\.0\.0\.1|\[::1\]):([0-9]{1,5})/?", re.I)
 _LIMIT = 8 * 1024 * 1024
 
@@ -58,8 +60,34 @@ def _read(path: Path) -> bytes:
         return _bounded(stream.read(_LIMIT + 1))
 
 
-def _paths(client: str) -> tuple[Path, Path]:
-    target = Path.home() / _CLIENTS[client]
+def _cursor_settings_path() -> Path | None:
+    """Return the platform's Cursor user settings.json path when Cursor is installed."""
+    home = Path.home()
+    candidates: list[Path] = []
+    if sys.platform == "darwin":
+        candidates.append(home / "Library/Application Support/Cursor/User/settings.json")
+    elif sys.platform == "win32":
+        appdata = os.environ.get("APPDATA", "")
+        if appdata:
+            candidates.append(Path(appdata) / "Cursor" / "User" / "settings.json")
+    else:
+        candidates.append(home / ".config/Cursor/User/settings.json")
+        candidates.append(home / ".config/cursor/User/settings.json")
+    for candidate in candidates:
+        if candidate.parent.exists():
+            return candidate
+    return None
+
+
+def _paths(client: str, target: Path | None = None) -> tuple[Path, Path]:
+    if target is None:
+        if client == "cursor":
+            resolved = _cursor_settings_path()
+            if resolved is None:
+                raise FileNotFoundError("Cursor settings not found")
+            target = resolved
+        else:
+            target = Path.home() / _CLIENTS[client]
     if target.parent != Path.home() and target.parent.exists():
         info = target.parent.lstat()
         if (
@@ -71,9 +99,9 @@ def _paths(client: str) -> tuple[Path, Path]:
 
 
 @contextmanager
-def _lock(client: str):
+def _lock(client: str, target: Path | None = None):
     """Use a separate advisory lock. An interrupted process releases the lock."""
-    target, receipt = _paths(client)
+    resolved_target, receipt = _paths(client, target)
     lock = receipt.with_name(receipt.name + ".lock")
     _plain(lock)
     fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -86,7 +114,7 @@ def _lock(client: str):
             import fcntl
 
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if _paths(client) != (target, receipt):
+        if _paths(client, target) != (resolved_target, receipt):
             raise ValueError("directory changed")
         yield
     finally:
@@ -115,8 +143,14 @@ def _replace(
         Path(name).unlink(missing_ok=True)
 
 
-def _entry(client: str, backup: Path | None, proxy_url: str, result: bytes) -> dict:
-    target, _ = _paths(client)
+def _entry(
+    client: str,
+    backup: Path | None,
+    proxy_url: str,
+    result: bytes,
+    target: Path | None = None,
+) -> dict:
+    _paths(client, target)
     match = _LOCAL.fullmatch(proxy_url)
     if not match or not 0 < int(match[1]) <= 65535:
         raise ValueError("unqualified address")
@@ -135,7 +169,10 @@ def _entry(client: str, backup: Path | None, proxy_url: str, result: bytes) -> d
 
 
 def _prior_install(
-    client: str, before: bytes | None, raw: bytes | None
+    client: str,
+    before: bytes | None,
+    raw: bytes | None,
+    target: Path | None = None,
 ) -> tuple[dict, bytes] | None:
     """Require a complete, recognizable receipt before updating an owned route."""
     if raw is None or raw == _json({"state": "superseded", "client": client}):
@@ -147,18 +184,18 @@ def _prior_install(
     old = json.loads(raw)
     if not isinstance(old, dict) or old.get("state") != "installed" or _json(old) != raw:
         raise ValueError("unrecognized or unfinished recovery record")
-    _, first, applied = _verified(client, old)
+    _, first, applied = _verified(client, old, target=target)
     if before != applied:
         raise ValueError("settings changed since installation; review offline repair first")
     return old, first
 
 
-def _route_input(client: str) -> tuple[bytes | None, bytes | None]:
+def _route_input(client: str, target: Path | None = None) -> tuple[bytes | None, bytes | None]:
     """Check before creating a backup or reporting an unchanged route as ready."""
-    target, receipt = _paths(client)
-    before = _read(target) if _plain(target) else None
+    resolved, receipt = _paths(client, target)
+    before = _read(resolved) if _plain(resolved) else None
     raw = _read(receipt) if _plain(receipt) else None
-    _prior_install(client, before, raw)
+    _prior_install(client, before, raw, target=resolved)
     return before, raw
 
 
@@ -195,20 +232,21 @@ def _write_route(
 ) -> None:
     """Check both the input snapshot and the existing proof before replacing either."""
     _bounded(result)
-    expected, receipt = _paths(client)
+    explicit_target = target if client == "cursor" else None
+    expected, receipt = _paths(client, explicit_target)
     if target != expected:
         raise ValueError("unexpected client file")
-    with _lock(client):
+    with _lock(client, explicit_target):
         before = _read(backup) if backup else None
         if original != before or (_read(target) if _plain(target) else None) != before:
             raise ValueError("settings changed during installation")
         prior_record = _read(receipt) if _plain(receipt) else None
         if prior_record != original_record:
             raise ValueError("recovery record changed during installation")
-        previous = _prior_install(client, before, prior_record)
+        previous = _prior_install(client, before, prior_record, target=explicit_target)
         local = bool(_LOCAL.fullmatch(proxy_url))
         if local:
-            record = _entry(client, backup, proxy_url, result)
+            record = _entry(client, backup, proxy_url, result, target=explicit_target)
         else:
             # Custom addresses are not eligible for automatic repair. Never store
             # the address in the receipt, even while updating an old install.
@@ -267,14 +305,14 @@ def _original_backup(target: Path, record: dict) -> tuple[Path | None, bytes]:
     return backup, prior
 
 
-def _verified(client: str, record: dict) -> tuple[Path, bytes, bytes]:
-    target, _ = _paths(client)
-    backup, prior = _original_backup(target, record)
+def _verified(client: str, record: dict, target: Path | None = None) -> tuple[Path, bytes, bytes]:
+    resolved, _ = _paths(client, target)
+    backup, prior = _original_backup(resolved, record)
     proxy = record.get("proxy")
     if not isinstance(proxy, str) or not _LOCAL.fullmatch(proxy):
         raise ValueError("invalid record")
     applied = installed(client, prior, proxy)
-    expected = _entry(client, backup, proxy, applied)
+    expected = _entry(client, backup, proxy, applied, target=resolved)
     fields = set(expected)
     if record.get("state") == "repairing":
         fields.update(("result", "input", "changes", "unresolved"))
@@ -284,11 +322,11 @@ def _verified(client: str, record: dict) -> tuple[Path, bytes, bytes]:
         or type(record.get("version")) is not int
     ):
         raise ValueError("changed backup or record")
-    return target, prior, applied
+    return resolved, prior, applied
 
 
-def _plan(client: str):
-    target, receipt = _paths(client)
+def _plan(client: str, target: Path | None = None):
+    resolved, receipt = _paths(client, target)
     record_bytes = _read(receipt)
     record = json.loads(record_bytes)
     if (
@@ -297,8 +335,8 @@ def _plan(client: str):
         or record.get("state") not in ("installed", "repairing")
     ):
         raise ValueError("no active installation")
-    target, prior, applied = _verified(client, record)
-    current = _read(target)
+    resolved, prior, applied = _verified(client, record, target=resolved)
+    current = _read(resolved)
     if record["state"] == "repairing" and record.get("result") == _hash(current):
         result = current
         count, unresolved = record.get("changes"), record.get("unresolved")
@@ -306,7 +344,7 @@ def _plan(client: str):
             raise ValueError("invalid recovery counts")
     else:
         result, count, unresolved = restore(client, prior, applied, current)
-        if client == "continue" and not result:
+        if client in ("continue", "cursor") and not result:
             result = b"{}\n"
         _bounded(result)
         if not count or result == current:
@@ -319,7 +357,7 @@ def _plan(client: str):
         _json(
             {
                 "client": client,
-                "target": str(target),
+                "target": str(resolved),
                 "receipt": _hash(record_bytes),
                 "input": _hash(current),
                 "result": _hash(result),
@@ -329,16 +367,21 @@ def _plan(client: str):
     return token, record_bytes, current, result, count, unresolved
 
 
-def _inspect(client: str, confirmation: str | None = None) -> dict:
-    target, receipt = _paths(client)
-    if not _plain(target) and not _plain(receipt):
+def _inspect(client: str, confirmation: str | None = None, target: Path | None = None) -> dict:
+    try:
+        resolved, receipt = _paths(client, target)
+    except FileNotFoundError:
+        return {"client": client, "status": "absent"}
+    if not _plain(resolved) and not _plain(receipt):
         return {"client": client, "status": "absent"}
     if not _plain(receipt):
         return {"client": client, "status": "unverified", "reason": "no ownership evidence"}
     previous = _read(receipt)
-    if previous == _json({"client": client, "state": "restored", "current": _hash(_read(target))}):
+    if previous == _json(
+        {"client": client, "state": "restored", "current": _hash(_read(resolved))}
+    ):
         return {"client": client, "status": "restored"}
-    token, raw, current, result, count, unresolved = _plan(client)
+    token, raw, current, result, count, unresolved = _plan(client, target=resolved)
     if confirmation is None:
         return {
             "client": client,
@@ -349,8 +392,8 @@ def _inspect(client: str, confirmation: str | None = None) -> dict:
         }
     if token != confirmation:
         raise ValueError("stale confirmation")
-    with _lock(client):
-        if _plan(client)[0] != confirmation:
+    with _lock(client, target=resolved):
+        if _plan(client, target=resolved)[0] != confirmation:
             raise ValueError("client changed")
         repairing = dict(
             json.loads(raw),
@@ -364,9 +407,12 @@ def _inspect(client: str, confirmation: str | None = None) -> dict:
         _replace(receipt, pending, raw)
         if result != current:
             _replace(
-                target, result, current, lambda: _check_proof(target, receipt, pending, repairing)
+                resolved,
+                result,
+                current,
+                lambda: _check_proof(resolved, receipt, pending, repairing),
             )
-        if _read(target) != result:
+        if _read(resolved) != result:
             raise OSError("verification failed")
         done = _json(
             {
@@ -379,7 +425,7 @@ def _inspect(client: str, confirmation: str | None = None) -> dict:
             receipt,
             done,
             pending,
-            lambda: _check_proof(target, receipt, pending, repairing, result),
+            lambda: _check_proof(resolved, receipt, pending, repairing, result),
         )
     return {
         "client": client,
@@ -389,16 +435,19 @@ def _inspect(client: str, confirmation: str | None = None) -> dict:
     }
 
 
-def _revert_owned(client: str) -> bool | None:
+def _revert_owned(client: str, target: Path | None = None) -> bool | None:
     """Use verified evidence for an explicit, single-client integrate --revert."""
-    target, receipt = _paths(client)
+    try:
+        resolved, receipt = _paths(client, target)
+    except FileNotFoundError:
+        return None
     if not _plain(receipt):
-        if _plain(target) and has_managed_route(client, _read(target)):
+        if _plain(resolved) and has_managed_route(client, _read(resolved)):
             return False
         return None
-    report = _inspect(client)
+    report = _inspect(client, target=resolved)
     if report["status"] == "preview":
-        report = _inspect(client, report["confirmation"])
+        report = _inspect(client, report["confirmation"], target=resolved)
     return report["status"] == "restored"
 
 
@@ -406,15 +455,25 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Inspect local client routes. No proxy or package is stopped or removed."
     )
-    parser.add_argument("--client", choices=tuple(_CLIENTS))
+    parser.add_argument("--client", choices=_ALL_CLIENTS)
     parser.add_argument("--confirm", metavar="PREVIEW_ID")
     args = parser.parse_args(argv)
     if args.confirm is not None and (
         not args.client or not re.fullmatch("[a-f0-9]{64}", args.confirm)
     ):
         parser.error("Confirmation requires one client and its current preview ID")
+    if args.client:
+        selected = [args.client]
+    else:
+        selected = list(_CLIENTS)
+        try:
+            _, cursor_receipt = _paths("cursor")
+            if _plain(cursor_receipt):
+                selected.append("cursor")
+        except (OSError, ValueError):
+            pass
     reports = []
-    for client in [args.client] if args.client else _CLIENTS:
+    for client in selected:
         try:
             reports.append(_inspect(client, args.confirm))
         except (OSError, ValueError, RecursionError):

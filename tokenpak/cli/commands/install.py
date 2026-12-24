@@ -74,6 +74,43 @@ def _check_claude_gateway(settings: Dict[str, Any], proxy_url: str) -> None:
     )
 
 
+def _check_openai_gateway(settings: Dict[str, Any], openai_proxy_url: str) -> None:
+    """Require a deliberate routing choice before replacing an OpenAI gateway."""
+    from ._loopback_url import matches_any, same_endpoint
+    from .setup import _is_http_url
+
+    def usable(url: str) -> bool:
+        return _is_http_url(url) and not any(char in url for char in "@?#")
+
+    if not usable(openai_proxy_url):
+        raise ValueError("Choose an HTTP(S) proxy URL without credentials, query or fragment.")
+    env = settings.get("env", {})
+    if not isinstance(env, dict):
+        raise ValueError("Cannot apply routing. Claude Code's env setting must be an object.")
+    current = env.get("OPENAI_BASE_URL")
+    inherited = os.environ.get("OPENAI_BASE_URL")
+    known_tokenpak = (
+        openai_proxy_url,
+        "http://127.0.0.1:8767",
+        _DEFAULT_CLAUDE_PROXY_URL,
+        f"{_DEFAULT_CLAUDE_PROXY_URL}/v1",
+    )
+    if current not in (None, "") and (
+        not usable(current) or not matches_any(current, known_tokenpak)
+    ):
+        source = "Claude Code settings"
+    elif inherited and (not usable(inherited) or not same_endpoint(inherited, openai_proxy_url)):
+        source = "the current environment"
+    else:
+        return
+    raise ValueError(
+        f"OPENAI_BASE_URL in {source} selects an existing gateway. "
+        "Keep that gateway or switch to TokenPak? Nothing was changed. "
+        "To switch, first review the gateway and its credentials, then remove "
+        "the existing address yourself and rerun this command."
+    )
+
+
 def _systemd_unit_path() -> Path:
     return Path.home() / ".config" / "systemd" / "user" / "tokenpak-proxy.service"
 
