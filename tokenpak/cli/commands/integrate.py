@@ -817,9 +817,8 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
 
     bak: Optional[Path] = None
     try:
-        existing = ""
-        if conf.exists():
-            existing = conf.read_bytes().decode("utf-8")
+        original = conf.read_bytes() if conf.exists() else None
+        existing = (original or b"").decode("utf-8")
 
         newline = "\r\n" if "\r\n" in existing else "\n"
         # Simple key-rewrite over the YAML text. Aider's config is flat, so we
@@ -861,7 +860,7 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
         bak = _create_timestamped_backup(conf)
         from tokenpak._offline_repair import _write_route
 
-        _write_route("aider", conf, bak, proxy_url, new_text)
+        _write_route("aider", conf, bak, proxy_url, new_text, original)
 
         rollback = (
             f"cp {bak} {conf}"
@@ -909,9 +908,12 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
     bak: Optional[Path] = None
     try:
         continue_dir.mkdir(parents=True, exist_ok=True)
-        if config_json.exists():
+        original = config_json.read_bytes() if config_json.exists() else None
+        if original is not None:
             try:
-                config = _load_json_dict(config_json)
+                config = json.loads(original)
+                if not isinstance(config, dict):
+                    raise ValueError("expected a JSON object at the top level")
             except Exception as exc:
                 return ApplyResult(
                     ok=False,
@@ -980,7 +982,9 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
         bak = _create_timestamped_backup(config_json)
         from tokenpak._offline_repair import _write_route
 
-        _write_route("continue", config_json, bak, proxy_url, json.dumps(config, indent=2) + "\n")
+        _write_route(
+            "continue", config_json, bak, proxy_url, json.dumps(config, indent=2) + "\n", original
+        )
 
         rollback = (
             f"cp {bak} {config_json}"
