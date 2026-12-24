@@ -314,10 +314,13 @@ def _parse_error_timestamp(value: str) -> datetime:
         raise ValueError("error timestamp is not valid UTF-8") from exc
     match = _ERROR_TIMESTAMP_RE.fullmatch(value)
     if match is None:
-        raise ValueError(f"unsupported error timestamp: {value!r}")
+        preview = value[:64] + "..." if len(value) > 64 else value
+        raise ValueError(f"unsupported error timestamp: {preview!r}")
 
     date_part = match.group("date")
     raw_time = match.group("time")
+    if int(raw_time[:2]) > 23:
+        raise ValueError("error timestamp hour out of range")
     time_frac = match.group("time_frac")
     if time_frac is not None:
         time_part = f"{raw_time[:8]}.{time_frac[:6].ljust(6, '0')}"
@@ -345,6 +348,8 @@ def _parse_error_timestamp(value: str) -> datetime:
     minutes = int(tz_m) if tz_m is not None else 0
     seconds = int(tz_s) if tz_s is not None else 0
     microseconds = int(tz_f[:6].ljust(6, "0")) if tz_f is not None else 0
+    if hours > 23 or minutes > 59 or seconds > 59:
+        raise ValueError("error timestamp has an out-of-range UTC offset")
     delta = (
         timedelta(hours=hours, minutes=minutes, seconds=seconds, microseconds=microseconds) * sign
     )

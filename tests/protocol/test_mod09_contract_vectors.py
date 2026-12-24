@@ -481,31 +481,93 @@ def test_f4_oversized_non_string_fields_never_raise_int_str_limit() -> None:
     assert reroute_err.action == "<int>"
     assert reroute_err.reasons == ("<int>", "topic_pivot")
 
+    # Oversized / non-finite numeric fields & non-mapping topic_drift fail closed cleanly
+    # to plain TokenPakAdapterError instead of raising OverflowError, ValueError, or TypeError.
+    malformed_structured_cases = [
+        {"type": ERR_SESSION_REROUTE_RECOMMENDED, "savings_usd": 10**400, "message": "reroute"},
+        {"type": ERR_SESSION_REROUTE_RECOMMENDED, "savings_usd": huge, "message": "reroute"},
+        {
+            "type": ERR_SESSION_REROUTE_RECOMMENDED,
+            "continue_horizon_usd": float("inf"),
+            "message": "reroute",
+        },
+        {
+            "type": ERR_SESSION_REROUTE_RECOMMENDED,
+            "cold_start_horizon_usd": float("nan"),
+            "message": "reroute",
+        },
+        {
+            "type": ERR_SESSION_REROUTE_RECOMMENDED,
+            "tokens_shed": float("inf"),
+            "message": "reroute",
+        },
+        {
+            "type": ERR_SESSION_REROUTE_RECOMMENDED,
+            "tokens_shed": huge,
+            "message": "reroute",
+        },
+        {
+            "type": ERR_SESSION_REROUTE_RECOMMENDED,
+            "topic_drift": 123,
+            "message": "reroute",
+        },
+        {
+            "type": ERR_SESSION_REROUTE_RECOMMENDED,
+            "topic_drift": "not-a-dict",
+            "message": "reroute",
+        },
+        {
+            "type": ERR_TOKENPAK_GUARD_BLOCKED,
+            "projected_cost_usd": 10**400,
+            "message": "guard",
+        },
+        {
+            "type": ERR_TOKENPAK_GUARD_BLOCKED,
+            "projected_input_tokens": float("nan"),
+            "message": "guard",
+        },
+    ]
+    for bad_err in malformed_structured_cases:
+        with warnings.catch_warnings(record=True) as struct_warnings:
+            warnings.simplefilter("always")
+            parsed = parse_control_plane_error(402, {"error": bad_err})
+        assert type(parsed) is TokenPakAdapterError, bad_err
+        assert str(parsed) == bad_err["message"]
+        assert any(issubclass(w.category, UserWarning) for w in struct_warnings)
+
 
 def test_f4_real_control_plane_payloads_roundtrip_into_typed_errors() -> None:
-    """Real TokenPakGuardBlockPayload and SessionReroutePayload bodies parse with 0 warnings."""
-    guard_body = TokenPakGuardBlockPayload(
-        error_type=ERR_TOKENPAK_GUARD_BLOCKED,
-        message="Turn exceeds threshold.",
-        reason="projected_cost_exceeded",
-        threshold_hit="max_cost_usd",
-        projected_input_tokens=40_000,
-        projected_cost_usd=0.42,
-        pending_id="tpg_roundtrip01",
-        retryable=True,
-    ).to_dict()
-    reroute_body = SessionReroutePayload(
-        action="reroute",
-        message="Cold start saves 68%.",
-        cache_state="expired",
-        continue_horizon_usd=0.80,
-        cold_start_horizon_usd=0.25,
-        savings_usd=0.55,
-        savings_pct=68.75,
-        break_even_turns=1,
-        tokens_shed=32_000,
-        reasons=("cache_ttl_expired",),
-    ).to_dict()
+    """Real TokenPakGuardBlockPayload and SessionReroutePayload bodies round-trip over JSON."""
+    guard_body = json.loads(
+        json.dumps(
+            TokenPakGuardBlockPayload(
+                error_type=ERR_TOKENPAK_GUARD_BLOCKED,
+                message="Turn exceeds threshold.",
+                reason="projected_cost_exceeded",
+                threshold_hit="max_cost_usd",
+                projected_input_tokens=40_000,
+                projected_cost_usd=0.42,
+                pending_id="tpg_roundtrip01",
+                retryable=True,
+            ).to_dict()
+        )
+    )
+    reroute_body = json.loads(
+        json.dumps(
+            SessionReroutePayload(
+                action="reroute",
+                message="Cold start saves 68%.",
+                cache_state="expired",
+                continue_horizon_usd=0.80,
+                cold_start_horizon_usd=0.25,
+                savings_usd=0.55,
+                savings_pct=68.75,
+                break_even_turns=1,
+                tokens_shed=32_000,
+                reasons=("cache_ttl_expired",),
+            ).to_dict()
+        )
+    )
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -623,6 +685,10 @@ def test_f4_cp_08_named_route_headless_fence_and_fail_closed_exclusion(
             try:
                 resp = httpx.post(f"{base}{path}", headers=headers, json=payload, timeout=10.0)
             except (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError):
+                if sys.platform != "win32":
+                    raise
+                assert upstream_hits == []
+                assert httpx.get(f"{base}/health", timeout=2.0).status_code == 200
                 return None
             assert resp.status_code in (402, 404)
             assert resp.headers.get("X-TokenPak-Guard") != "advisory"
