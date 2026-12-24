@@ -567,6 +567,7 @@ class _EvaluatorBodies:
     # None for the scanned body. The proxy checks it before an approval is used.
     expected: Optional[bytes]
     limits: _ReplayLimits
+    local_reply: bool = False
     released: list[str] = field(default_factory=list)
 
     def run(
@@ -642,6 +643,7 @@ def _evaluator_bodies(
     if hold is not None and (hold.status != "pending" or hold.expires_at <= time.time()):
         hold = None
     expected = None
+    local_reply = False
     if hold is None:
         if stripped != body and not (tip and (tip.cancel or tip.estimate_only)):
             expected = stripped
@@ -659,10 +661,18 @@ def _evaluator_bodies(
             )
             if added or used:
                 tip = _without_approval(tip)
-    elif not resent and _approves(tip, stripped, reply_at):
-        expected = hold.raw_request_blob
+    else:
+        # Match _resolve_pending_step. A final negative text block withdraws
+        # an earlier affirmative in the same merged turn.
+        local_reply = (
+            bool(tip and (tip.cancel or tip.estimate_only))
+            or parse_intent(stripped, reply_at) == Intent.NEGATIVE
+            or parse_intent(stripped, 1) == Intent.NEGATIVE
+        )
+        if not local_reply and not resent and _approves(tip, stripped, reply_at):
+            expected = hold.raw_request_blob
     limits = _ReplayLimits(cfg, session_id, headers, tip)
-    return _EvaluatorBodies(stripped, hold, expected, limits)
+    return _EvaluatorBodies(stripped, hold, expected, limits, local_reply=local_reply)
 
 
 def prepare_inbound(

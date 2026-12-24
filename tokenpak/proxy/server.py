@@ -3152,6 +3152,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sg_ctx = None
         _sg_custom_evaluate = None
         _sg_strip_after_evaluate = False
+        _sg_fresh_tip = None
         _sg_session = ""
         _sg_durable_guard = False
         _sg_inbound_model = ""
@@ -3442,12 +3443,30 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _rr_body_has_skip = _rr_has_skip(_rr_payload)
                         if _rr_cfg.mode == "enforce" and _rr_approved_once(_rr_payload):
                             _retry_policy.approved_once = True
-                        # A wrapped guard parses the directive after transforms,
-                        # with the reply position of the hold. Stripping here
-                        # would lose both the approval and the explicit skip.
-                        _sg_strip_after_evaluate = (
-                            _rr_body_has_skip and _sg_custom_evaluate is not None
-                        )
+                        # A fresh directive must be removed before a transform
+                        # can move it away from the start of the message. Keep
+                        # control replies intact for the final hold lookup.
+                        if _rr_body_has_skip and _sg_custom_evaluate is not None:
+                            try:
+                                _before = _sg_mod._evaluator_bodies(
+                                    body,
+                                    _sg_inbound_model,
+                                    _sg_session,
+                                    dict(self.headers),
+                                    config=(
+                                        self._guard_accounting.preflight_config
+                                        if _sg_durable_guard
+                                        else None
+                                    ),
+                                )
+                            except Exception as _lookup:
+                                _before = _sg_mod._fail_closed_outcome(_lookup)
+                            if isinstance(_before, _sg_mod.GuardOutcome):
+                                self._write_accounting_block(_before)
+                                return
+                            _sg_strip_after_evaluate = _before.held is not None
+                            if not _sg_strip_after_evaluate:
+                                _sg_fresh_tip = _before.limits.tip_directive
                         if _rr_body_has_skip and not _sg_strip_after_evaluate:
                             # TokenPakGuard was disabled or did not strip the leading
                             # [TIP: reroute=skip] directive; strip it before upstream send.
@@ -4229,6 +4248,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
             # ── Enforced reroute: a mandatory limit answers first, then the pause ──
             # A paused request goes no further, so it takes no approval or spend.
+            if (
+                _reroute_enforced is not None
+                and _sg_wrapped_hold
+                and _sg_bodies.expected is None
+                and not _sg_bodies.local_reply
+            ):
+                # Before a wrapped evaluator can answer with a pending question.
+                _limit_refusal = self._mandatory_refusal(
+                    _sg_bodies.limits, _sg_bodies.stripped, _sg_guard_model
+                )
+                if _limit_refusal is not None:
+                    self._write_accounting_block(_limit_refusal)
+                    return
             if _reroute_enforced is not None and not _sg_wrapped_hold:
                 _limit_refusal = self._mandatory_refusal(
                     _sg_ctx, _sg_evaluate_body, _sg_guard_model
@@ -4280,16 +4312,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     _sg_bodies.expected,
                                     _sg_bodies.limits.tip_directive,
                                     _replay_advice,
+                                    lambda: self._mandatory_refusal(
+                                        _sg_bodies.limits, _sg_bodies.expected, _sg_guard_model
+                                    ),
                                 )
                                 if _pause is not None:
-                                    _limit = self._mandatory_refusal(
-                                        _sg_bodies.limits, _sg_bodies.expected, _sg_guard_model
-                                    )
-                                    self._write_accounting_block(_limit or _pause)
+                                    self._write_accounting_block(_pause)
                                     return
                             else:
                                 held_route._remember_skip(
-                                    _sg_route, _sg_bodies.limits.tip_directive
+                                    _sg_route,
+                                    _sg_bodies.limits.tip_directive
+                                    if _sg_wrapped_hold
+                                    else _sg_fresh_tip or _sg_bodies.limits.tip_directive,
                                 )
                             _sg_outcome = _sg_bodies.run(
                                 _sg_custom_evaluate,
@@ -4304,11 +4339,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     else:
                         if _sg_ctx.scope_replay is not None:
                             _pause = held_route._replay_pause(
-                                _sg_ctx.scope_replay, body, _sg_ctx.tip_directive, _replay_advice
+                                _sg_ctx.scope_replay,
+                                body,
+                                _sg_ctx.tip_directive,
+                                _replay_advice,
+                                lambda: self._mandatory_refusal(_sg_ctx, body, _sg_guard_model),
                             )
                             if _pause is not None:
-                                _limit = self._mandatory_refusal(_sg_ctx, body, _sg_guard_model)
-                                self._write_accounting_block(_limit or _pause)
+                                self._write_accounting_block(_pause)
                                 return
                         elif not _sg_ctx.spent:
                             held_route._remember_skip(_sg_route, _sg_ctx.tip_directive)
