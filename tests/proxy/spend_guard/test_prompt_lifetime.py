@@ -882,9 +882,10 @@ def test_forget_catches_broad_errors_and_oversized_gzip_without_stalling_expiry(
 
 
 def test_expire_old_skips_wal_checkpoint_when_zero_rows_changed(store, monkeypatch):
-    """expire_old does not run wal_checkpoint(TRUNCATE) when 0 rows expired and no scrub pending."""
+    """Startup open checks WAL once; subsequent 0-row expire_old skips wal_checkpoint(TRUNCATE)."""
     from tokenpak.proxy.tokenpak_guard import _sqlite
 
+    hold(store, session="live-future", ttl=600)
     calls = []
     real_truncate = _sqlite._truncate_wal
 
@@ -893,7 +894,6 @@ def test_expire_old_skips_wal_checkpoint_when_zero_rows_changed(store, monkeypat
         return real_truncate(conn)
 
     monkeypatch.setattr(_sqlite, "_truncate_wal", spy_truncate)
-    hold(store, session="live-future", ttl=600)
     assert store.expire_old() == 0
     assert calls == []
 
@@ -902,6 +902,73 @@ def test_expire_old_skips_wal_checkpoint_when_zero_rows_changed(store, monkeypat
     assert len(calls) == 1
     assert store.expire_old() == 0
     assert len(calls) == 1
+
+
+def test_startup_deferred_wal_truncate_retries_on_subsequent_empty_sweep(tmp_path):
+    """M1/R2-B3: a busy WAL truncate at startup sets scrub_pending and retries on 0-row expire_old."""
+    from tokenpak.proxy.tokenpak_guard import _sqlite
+
+    db_path = tmp_path / "guard.db"
+    store = PendingStore(str(db_path))
+    try:
+        hold(store, session="s-restart", ttl=-1)
+        # Ensure the row is committed and flushed, then simulate a process restart.
+        reset_schema_cache_for_testing()
+
+        # Hold an active read snapshot across startup open so _ensure_schema's WAL truncate defers.
+        with closing(sqlite3.connect(db_path)) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM pending_requests").fetchall()
+
+            restarted = PendingStore(str(db_path))
+            assert restarted.get_by_session("s-restart") is None  # Expired on startup open
+            handle = _sqlite._handle(_sqlite._key(db_path))
+            assert handle.scrub_pending is True
+            assert MARKER.encode() in b"".join(p.read_bytes() for p in tmp_path.glob("guard.db*"))
+
+        # Reader left: a subsequent 0-row expire_old MUST retry and complete the WAL truncate.
+        assert restarted.expire_old() == 0
+        handle = _sqlite._handle(_sqlite._key(db_path))
+        assert handle.scrub_pending is False
+        assert MARKER.encode() not in b"".join(p.read_bytes() for p in tmp_path.glob("guard.db*"))
+    finally:
+        reset_schema_cache_for_testing()
+
+
+def test_legacy_migration_sets_temp_store_memory_before_vacuum(tmp_path, monkeypatch):
+    """R2-B3: user_version<2 migration sets PRAGMA temp_store=MEMORY before VACUUM."""
+    from tokenpak.proxy.tokenpak_guard import _sqlite
+
+    db_path = tmp_path / "migrate_guard.db"
+    store = PendingStore(str(db_path))
+    try:
+        hold(store, session="s-mig", ttl=600)
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("PRAGMA user_version = 1")
+        reset_schema_cache_for_testing()
+
+        executed: list[str] = []
+        real_open = _sqlite._open_writer
+
+        class _TracingConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, *args, **kwargs):
+                executed.append(str(sql).strip())
+                return self._inner.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        monkeypatch.setattr(_sqlite, "_open_writer", lambda key: _TracingConn(real_open(key)))
+        reopened = PendingStore(str(db_path))
+        assert reopened.get_by_session("s-mig") is not None
+        assert "VACUUM" in executed
+        assert "PRAGMA temp_store=MEMORY" in executed
+        assert executed.index("PRAGMA temp_store=MEMORY") < executed.index("VACUUM")
+    finally:
+        reset_schema_cache_for_testing()
 
 
 def test_disposal_reports_deferred_and_failed_scrub_and_retries_cleanly(
@@ -1341,3 +1408,216 @@ def test_downgrade_empty_expired_blob_cannot_match_approval_turn():
     assert empty_turn != approval_turn(question("yes"))
     assert empty_turn != approval_turn(question("continue"))
     assert parse_intent(b"") == Intent.AMBIGUOUS
+
+
+def test_cleanup_hints_and_retry_commands_preserve_custom_store_and_unverifiable_peer_refusal(
+    tmp_path, monkeypatch, capsys
+):
+    """M2/R2-B2: hints & retry commands keep --guard-store; unverifiable peer blocks unqualified ID."""
+    from pathlib import Path
+
+    from tokenpak.cli.commands import cleanup
+
+    fake_home = tmp_path / "userhome"
+    canonical = fake_home / ".tpk"
+    legacy_dir = fake_home / ".tokenpak"
+    custom_dir = tmp_path / "custom dir"
+    canonical.mkdir(parents=True)
+    legacy_dir.mkdir(parents=True)
+    custom_dir.mkdir(parents=True)
+
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    default_db = canonical / "spend_guard.db"
+    custom_db = custom_dir / "alt_guard.db"
+    store = PendingStore(str(default_db))
+    try:
+        dup_id = legacy(store, session="custom-s", status="consumed")
+        with closing(sqlite3.connect(default_db)) as db:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        reset_schema_cache_for_testing()
+    custom_db.write_bytes(default_db.read_bytes())
+
+    # 1. Dry-run with explicit --guard-store=<custom> MUST preserve --guard-store in "To do this:".
+    assert (
+        cleanup.run_cleanup(
+            apply=False,
+            yes=False,
+            older_than=None,
+            output_json=False,
+            guard_records=[dup_id],
+            guard_store=str(custom_db),
+        )
+        == 0
+    )
+    dry_store_out = capsys.readouterr().out
+    assert "--guard-store=" in dry_store_out
+    assert str(custom_db) in dry_store_out
+    assert f"--guard-record={dup_id}" in dry_store_out
+
+    # 2. Dry-run with ID@custom MUST preserve @custom in "To do this:".
+    assert (
+        cleanup.run_cleanup(
+            apply=False,
+            yes=False,
+            older_than=None,
+            output_json=False,
+            guard_records=[f"{dup_id}@{custom_db}"],
+        )
+        == 0
+    )
+    dry_at_out = capsys.readouterr().out
+    assert f"{dup_id}@{custom_db}" in dry_at_out
+
+    # 3. Dry-run --scrub-guard --guard-store=<custom> MUST preserve --guard-store.
+    assert (
+        cleanup.run_cleanup(
+            apply=False,
+            yes=False,
+            older_than=None,
+            output_json=False,
+            scrub_guard=True,
+            guard_store=str(custom_db),
+        )
+        == 0
+    )
+    dry_scrub_out = capsys.readouterr().out
+    assert "--scrub-guard --guard-store=" in dry_scrub_out
+    assert str(custom_db) in dry_scrub_out
+
+    # 4. Partial scrub on custom store MUST emit retry command with --guard-store=<custom>!
+    with closing(sqlite3.connect(custom_db)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM pending_requests").fetchall()
+        rc_partial = cleanup.run_cleanup(
+            apply=True,
+            yes=True,
+            older_than=None,
+            output_json=False,
+            guard_records=[dup_id],
+            guard_store=str(custom_db),
+        )
+        assert rc_partial == 1
+        partial_out = capsys.readouterr().out
+        assert "--scrub-guard --apply --yes --guard-store=" in partial_out
+        assert str(custom_db) in partial_out
+
+    # Verify default_db was completely untouched while custom_db was logically disposed.
+    check_def = PendingStore(str(default_db))
+    check_cust = PendingStore(str(custom_db))
+    try:
+        assert check_def.get_by_id(dup_id).raw_request_blob == question()
+        check_removed(check_cust, dup_id)
+    finally:
+        reset_schema_cache_for_testing()
+
+    # 5. Unverifiable peer store in legacy home MUST refuse unqualified --guard-record=ID!
+    legacy_db = legacy_dir / "spend_guard.db"
+    legacy_db.write_bytes(default_db.read_bytes())
+    legacy_db.with_name("spend_guard.db-journal").write_bytes(b"hot-journal")
+
+    # Plain dry-run qualifies hint because peer store is unverifiable.
+    assert cleanup.run_cleanup(apply=False, yes=False, older_than=None, output_json=False) == 0
+    plain_out = capsys.readouterr().out
+    assert f"--guard-record={dup_id}@{default_db}" in plain_out
+
+    # Unqualified selection is refused with exit 2.
+    rc_unverif = cleanup.run_cleanup(
+        apply=True,
+        yes=True,
+        older_than=None,
+        output_json=True,
+        guard_records=[dup_id],
+    )
+    assert rc_unverif == 2
+    err_unverif = json.loads(capsys.readouterr().err)["error"]
+    assert "could not be verified" in err_unverif
+    assert str(legacy_db) in err_unverif
+
+
+def test_scrub_guard_rejects_unrelated_db_and_preserves_rowid_with_nonzero_exit(
+    tmp_path, monkeypatch, capsys
+):
+    """R2-B1: --scrub-guard validates Guard schema/identity before VACUUM and exits 1 on failure."""
+    from tokenpak.cli.commands import cleanup
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    unrelated = tmp_path / "unrelated.db"
+    with closing(sqlite3.connect(unrelated)) as db, db:
+        db.execute("CREATE TABLE pending_requests (id INTEGER, note TEXT)")
+        db.execute("CREATE TABLE notes (text TEXT)")
+        db.execute("INSERT INTO notes(rowid, text) VALUES (42, 'keep-my-rowid')")
+
+    # 1. Direct _historical.scrub refuses unrelated DB and preserves rowid 42.
+    with pytest.raises(OSError):
+        _historical.scrub(unrelated)
+    with closing(sqlite3.connect(unrelated)) as db:
+        assert db.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-my-rowid")]
+
+    # 2. CLI --scrub-guard --apply --guard-store=unrelated exits 1 without rewriting DB.
+    rc = cleanup.run_cleanup(
+        apply=True,
+        yes=True,
+        older_than=None,
+        output_json=True,
+        scrub_guard=True,
+        guard_store=str(unrelated),
+    )
+    assert rc == 1
+    receipt = json.loads(capsys.readouterr().out)
+    assert len(receipt["targets"]) == 1
+    assert receipt["targets"][0]["state"] == "unverifiable"
+    assert receipt["targets"][0]["outcome"] == ""
+    with closing(sqlite3.connect(unrelated)) as db:
+        assert db.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-my-rowid")]
+
+    # 3. Direct scrub with mismatched expected_identity refuses even a valid Guard DB.
+    valid_db = home / "spend_guard.db"
+    store = PendingStore(str(valid_db))
+    try:
+        hold(store, session="s-id", ttl=600)
+    finally:
+        reset_schema_cache_for_testing()
+    with pytest.raises(OSError):
+        _historical.scrub(valid_db, expected_identity=("wrong", 0, 0))
+
+
+def test_historical_inspect_does_not_materialize_oversized_blob(tmp_path):
+    """P2: inspect() checks blob length in SQL so >16 MiB blobs never materialize in Python RAM."""
+    import tracemalloc
+
+    db_path = tmp_path / "oversized_guard.db"
+    store = PendingStore(str(db_path))
+    try:
+        key = legacy(store, session="huge-s", status="consumed")
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute(
+                "UPDATE pending_requests SET raw_request_blob = zeroblob(?) WHERE pending_id = ?",
+                (_historical._LIMIT + 1024 * 1024, key),
+            )
+            db.commit()
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        reset_schema_cache_for_testing()
+
+    tracemalloc.start()
+    try:
+        report = _historical.inspect(db_path)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert report.eligible == {}
+    assert report.ineligible_counts == {"oversized_blob": 1}
+    assert peak < 4 * 1024 * 1024, f"oversized blob materialized in Python memory ({peak} bytes)"

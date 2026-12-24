@@ -271,11 +271,16 @@ def _ineligible_reason(row: sqlite3.Row, protected: set[str]) -> str | None:
         return "malformed_record"
     if row["status"] == "expired" and row["expires_at"] > time.time():
         return "invalid_status"
-    if (
-        not isinstance(row["model"], str)
-        or not isinstance(row["raw_request_blob"], bytes)
-        or not isinstance(row["raw_request_headers"], str)
-    ):
+    if not isinstance(row["model"], str) or not isinstance(row["raw_request_headers"], str):
+        return "malformed_record"
+    keys = row.keys()
+    if "_blob_type" in keys and "_blob_len" in keys:
+        if row["_blob_type"] != "blob":
+            return "malformed_record"
+        blob_len = row["_blob_len"]
+        if not isinstance(blob_len, int) or blob_len > _LIMIT:
+            return "oversized_blob"
+    if not isinstance(row["raw_request_blob"], bytes):
         return "malformed_record"
     if len(row["raw_request_blob"]) > _LIMIT:
         return "oversized_blob"
@@ -310,6 +315,7 @@ def _fingerprint(identity: _Identity, row: sqlite3.Row) -> str:
     values = [
         [name, {"bytes": hashlib.sha256(value).hexdigest()} if isinstance(value, bytes) else value]
         for name, value in zip(row.keys(), row)
+        if not name.startswith("_")
     ]
     data = json.dumps(["guard-history-v1", identity, values], separators=(",", ":"))
     return hashlib.sha256(data.encode()).hexdigest()
@@ -323,7 +329,8 @@ def _records(
     protected = _unsettled(db)
     sql = (
         "SELECT rowid,* FROM pending_requests WHERE status IN "
-        "('consumed','discarded','retired','expired') AND length(raw_request_blob) BETWEEN 1 AND ?"
+        "('consumed','discarded','retired','expired') "
+        "AND typeof(raw_request_blob)='blob' AND length(raw_request_blob) BETWEEN 1 AND ?"
     )
     if selected is None:
         rows = db.execute(sql, (_LIMIT,))
@@ -341,7 +348,8 @@ def _records(
 def inspect(path: Path) -> InspectionReport:
     """List eligible IDs/fingerprints and counts of ineligible rows holding content.
 
-    Never returns stored prompt content.
+    Never returns stored prompt content and never materializes oversized blobs
+    above ``_LIMIT`` into Python memory.
     """
     with _store(path, write=False) as store:
         if store is None:
@@ -350,11 +358,29 @@ def inspect(path: Path) -> InspectionReport:
         if not _layout(db):
             return InspectionReport({}, {})
         protected = _unsettled(db)
+        ordered_cols = [c["name"] for c in db.execute("PRAGMA table_xinfo(pending_requests)")]
+        select_exprs = ["rowid"]
+        for col in ordered_cols:
+            if col == "raw_request_blob":
+                select_exprs.append(
+                    "CASE WHEN typeof(raw_request_blob)='blob' AND length(raw_request_blob) <= ? "
+                    "THEN raw_request_blob ELSE NULL END AS raw_request_blob"
+                )
+            else:
+                select_exprs.append(col)
+        select_exprs.extend(
+            [
+                "typeof(raw_request_blob) AS _blob_type",
+                "length(raw_request_blob) AS _blob_len",
+            ]
+        )
+        sql = (
+            f"SELECT {', '.join(select_exprs)} FROM pending_requests "
+            "WHERE length(raw_request_blob) > 0"
+        )
         eligible: dict[str, str] = {}
         ineligible: dict[str, int] = {}
-        for row in db.execute(
-            "SELECT rowid,* FROM pending_requests WHERE length(raw_request_blob) > 0"
-        ):
+        for row in db.execute(sql, (_LIMIT,)):
             reason = _ineligible_reason(row, protected)
             if reason is None:
                 eligible[row["pending_id"]] = _fingerprint(identity, row)
@@ -406,13 +432,32 @@ def dispose(path: Path, selected: dict[str, str], *, confirmed: bool = False) ->
     return dispose_with_status(path, selected, confirmed=confirmed).disposed
 
 
-def scrub(path: Path) -> ScrubResult:
+def verify_store(path: Path) -> _Identity:
+    """Verify file identity and Guard ``pending_requests`` layout read-only."""
+    with _store(path, write=False) as store:
+        if store is None:
+            raise OSError(_UNVERIFIABLE)
+        db, identity = store
+        if not _layout(db):
+            raise OSError(_UNVERIFIABLE)
+        return identity
+
+
+def scrub(path: Path, *, expected_identity: _Identity | None = None) -> ScrubResult:
     """Retry physical WAL truncation and freelist compaction on a verified Guard store."""
     try:
         identity = _identity(path)
+        if expected_identity is not None and identity != expected_identity:
+            raise OSError(_UNVERIFIABLE)
         with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=2)) as db:
+            db.row_factory = sqlite3.Row
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA secure_delete=ON")
+            # Validate exact TokenPakGuard schema layout and file identity BEFORE any VACUUM.
+            with db:
+                db.execute("BEGIN")
+                if _identity(path) != identity or not _layout(db):
+                    raise OSError(_UNVERIFIABLE)
             if _identity(path, writing=True) != identity:
                 raise OSError(_UNVERIFIABLE)
             return _scrub_after_commit(db)

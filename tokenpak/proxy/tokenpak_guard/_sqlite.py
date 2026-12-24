@@ -251,6 +251,17 @@ def _truncate_wal(conn: sqlite3.Connection) -> str:
         return "failed"
 
 
+def _truncate_wal_startup(conn: sqlite3.Connection) -> str:
+    """Run startup WAL truncation once per opened handle and preserve pending status."""
+    status = _truncate_wal(conn)
+    with _HANDLES_LOCK:
+        for handle in _HANDLES.values():
+            if handle.conn is conn:
+                handle.scrub_pending = status != "scrubbed"
+                break
+    return status
+
+
 def _purge_if_needed(path: Path | str, *, changed: bool) -> str:
     """Truncate WAL when rows changed or a prior scrub is still pending."""
     handle = _handle(_key(path))
