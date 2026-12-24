@@ -23,11 +23,43 @@ import time
 import zlib
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from tokenpak.core.runtime._storage_safety import is_link
 
 from . import pending
+
+SCRUB_CLEAN = "scrubbed"
+SCRUB_DEFERRED_BUSY = "deferred_busy"
+SCRUB_FAILED = "failed"
+_SCRUB_PENDING_DETAIL = "committed; physical scrub pending, close readers and rerun"
+
+
+@dataclass(frozen=True)
+class ScrubResult:
+    """Outcome of physical WAL truncation and freelist compaction."""
+
+    status: str  # scrubbed | deferred_busy | failed
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class DisposalResult:
+    """Logical disposal count separated from physical scrub outcome."""
+
+    disposed: int
+    scrub_status: str  # scrubbed | deferred_busy | failed
+    scrub_detail: str = ""
+
+
+@dataclass(frozen=True)
+class InspectionReport:
+    """Metadata-only summary of eligible and ineligible historical Guard rows."""
+
+    eligible: dict[str, str]
+    ineligible_counts: dict[str, int]
+
 
 _ID = re.compile(r"tpg_[0-9a-f]{16}")
 _TOKEN = re.compile(r"[0-9a-f]{64}")
@@ -43,12 +75,15 @@ _Identity = tuple[str, int, int]
 
 
 def _identity(path: Path, *, writing: bool = False) -> _Identity:
+    raw_path = str(path)
     if (
         not isinstance(path, Path)
         or not path.is_absolute()
         or not path.name
-        or "\0" in str(path)
+        or "\0" in raw_path
+        or raw_path.startswith("\\\\")
         or ".." in path.parts
+        or is_link(path)
         or any(is_link(p) for p in path.parents)
     ):
         raise OSError(_UNVERIFIABLE)
@@ -68,35 +103,51 @@ def _identity(path: Path, *, writing: bool = False) -> _Identity:
             or (not writing and suffix == "-journal" and info.st_size)
         ):
             raise OSError(_UNVERIFIABLE)
-    return str(path), info.st_dev, info.st_ino
+    return raw_path, info.st_dev, info.st_ino
 
 
-def _scrub_after_commit(db: sqlite3.Connection) -> None:
-    """Truncate WAL frames and vacuum freed pages when no active reader holds a snapshot.
+def _is_transient_lock(exc: sqlite3.Error) -> bool:
+    msg = str(exc).lower()
+    return isinstance(exc, sqlite3.OperationalError) and ("locked" in msg or "busy" in msg)
+
+
+def _scrub_after_commit(db: sqlite3.Connection) -> ScrubResult:
+    """Truncate WAL frames and rewrite pages via VACUUM when no active reader holds a snapshot.
 
     Runs outside the disposal transaction with ``busy_timeout=0`` so an active
-    reader never blocks or turns a committed disposal into an error.
+    reader never blocks or turns a committed disposal into an error. Sets
+    ``PRAGMA temp_store=MEMORY`` before ``VACUUM`` so unselected legacy bodies
+    are not written to OS temporary files, and always rewrites pages (even when
+    ``freelist_count == 0``) so intra-page cell gaps cannot retain disposed bytes.
     """
     try:
         timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
         try:
             db.execute("PRAGMA busy_timeout=0")
             row = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            busy = row[0] if row is not None else 1
-            if not busy:
-                freelist = db.execute("PRAGMA freelist_count").fetchone()[0]
-                if freelist:
-                    db.execute("VACUUM")
-                    db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if row is not None and (row[0] or row[2] < row[1]):
+                return ScrubResult(SCRUB_DEFERRED_BUSY, _SCRUB_PENDING_DETAIL)
+            db.execute("PRAGMA temp_store=MEMORY")
+            db.execute("VACUUM")
+            row2 = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if row2 is not None and (row2[0] or row2[2] < row2[1]):
+                return ScrubResult(SCRUB_DEFERRED_BUSY, _SCRUB_PENDING_DETAIL)
         finally:
             db.execute(f"PRAGMA busy_timeout={timeout}")
-    except sqlite3.Error:
-        # An active reader or concurrent connection can retain an older snapshot.
-        pass
+        return ScrubResult(SCRUB_CLEAN, "")
+    except sqlite3.Error as exc:
+        if _is_transient_lock(exc):
+            return ScrubResult(SCRUB_DEFERRED_BUSY, _SCRUB_PENDING_DETAIL)
+        return ScrubResult(
+            SCRUB_FAILED,
+            f"committed; physical scrub failed ({type(exc).__name__}), rerun maintenance",
+        )
 
 
 @contextmanager
-def _store(path: Path, *, write: bool) -> Iterator[tuple[sqlite3.Connection, _Identity] | None]:
+def _store(
+    path: Path, *, write: bool, scrub_out: list[ScrubResult] | None = None
+) -> Iterator[tuple[sqlite3.Connection, _Identity] | None]:
     """Use a snapshot for preview and an immediate transaction for disposal."""
     try:
         try:
@@ -128,7 +179,9 @@ def _store(path: Path, *, write: bool) -> Iterator[tuple[sqlite3.Connection, _Id
                 if _identity(path, writing=write) != identity:
                     raise OSError(_UNVERIFIABLE)
             if write:
-                _scrub_after_commit(db)
+                result = _scrub_after_commit(db)
+                if scrub_out is not None:
+                    scrub_out.append(result)
     except (OSError, sqlite3.Error, UnicodeError):
         # SQLite errors can include names, paths or text from the database.
         raise OSError(_UNVERIFIABLE) from None
@@ -194,48 +247,62 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _eligible(row: sqlite3.Row, protected: set[str]) -> bool:
-    """Recognize a complete old writer's body and preserve ambiguous records."""
+def _ineligible_reason(row: sqlite3.Row, protected: set[str]) -> str | None:
+    """Return None if *row* is eligible for historical disposal, else a sanitized reason."""
     key, session = row["pending_id"], row["session_id"]
+    if row["status"] == "pending":
+        return "active_pending"
+    if not isinstance(key, str) or not _ID.fullmatch(key):
+        return "unrecognized_id"
+    if not isinstance(session, str) or not session or session != session.strip():
+        return "malformed_record"
+    if session in protected:
+        return "protected_unsettled_session"
+    if row["status"] not in ("consumed", "retired", "discarded", "expired"):
+        return "invalid_status"
+    if "expired_question" in row.keys() and row["expired_question"] is not None:
+        return "already_processed"
+    if any(
+        type(row[name]) not in (float, int) or not math.isfinite(row[name])
+        for name in ("created_at", "expires_at")
+    ):
+        return "malformed_record"
+    if not 0 < row["created_at"] <= time.time():
+        return "malformed_record"
+    if row["status"] == "expired" and row["expires_at"] > time.time():
+        return "invalid_status"
     if (
-        not isinstance(key, str)
-        or not _ID.fullmatch(key)
-        or not isinstance(session, str)
-        or not session
-        or session != session.strip()
-        or session in protected
-        or row["status"] not in ("consumed", "retired", "discarded", "expired")
-        or ("expired_question" in row.keys() and row["expired_question"] is not None)
-        or any(
-            type(row[name]) not in (float, int) or not math.isfinite(row[name])
-            for name in ("created_at", "expires_at")
-        )
-        or not 0 < row["created_at"] <= time.time()
-        or (row["status"] == "expired" and row["expires_at"] > time.time())
-        or not isinstance(row["model"], str)
+        not isinstance(row["model"], str)
         or not isinstance(row["raw_request_blob"], bytes)
         or not isinstance(row["raw_request_headers"], str)
     ):
-        return False
+        return "malformed_record"
+    if len(row["raw_request_blob"]) > _LIMIT:
+        return "oversized_blob"
     try:
         headers = json.loads(row["raw_request_headers"], object_pairs_hook=_unique)
         if not isinstance(headers, dict) or not all(isinstance(v, str) for v in headers.values()):
-            return False
+            return "malformed_record"
         for name, value in headers.items():
             name.encode("utf-8")
             value.encode("utf-8")
         # One gzip member, within a bounded expansion, matching the held bytes.
         decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
         body = decoder.decompress(row["raw_request_blob"], _LIMIT + 1)
-        return (
-            bool(body)
-            and decoder.eof
-            and not decoder.unused_data
-            and len(body) <= _LIMIT
-            and row["request_hash"] == pending.hash_request(body, row["model"])
-        )
+        if len(body) > _LIMIT:
+            return "oversized_blob"
+        if not (bool(body) and decoder.eof and not decoder.unused_data):
+            return "malformed_record"
+        if row["request_hash"] != pending.hash_request(body, row["model"]):
+            return "hash_mismatch"
+        return None
     except (ValueError, RecursionError, zlib.error):
-        return False
+        return "malformed_record"
+
+
+def _eligible(row: sqlite3.Row, protected: set[str]) -> bool:
+    """Recognize a complete old writer's body and preserve ambiguous records."""
+    return _ineligible_reason(row, protected) is None
 
 
 def _fingerprint(identity: _Identity, row: sqlite3.Row) -> str:
@@ -271,14 +338,40 @@ def _records(
     }
 
 
+def inspect(path: Path) -> InspectionReport:
+    """List eligible IDs/fingerprints and counts of ineligible rows holding content.
+
+    Never returns stored prompt content.
+    """
+    with _store(path, write=False) as store:
+        if store is None:
+            return InspectionReport({}, {})
+        db, identity = store
+        if not _layout(db):
+            return InspectionReport({}, {})
+        protected = _unsettled(db)
+        eligible: dict[str, str] = {}
+        ineligible: dict[str, int] = {}
+        for row in db.execute(
+            "SELECT rowid,* FROM pending_requests WHERE length(raw_request_blob) > 0"
+        ):
+            reason = _ineligible_reason(row, protected)
+            if reason is None:
+                eligible[row["pending_id"]] = _fingerprint(identity, row)
+            else:
+                ineligible[reason] = ineligible.get(reason, 0) + 1
+        return InspectionReport(eligible, ineligible)
+
+
 def preview(path: Path) -> dict[str, str]:
     """List eligible pending IDs and opaque fingerprints. Never return content."""
-    with _store(path, write=False) as store:
-        return {} if store is None else _records(*store)
+    return inspect(path).eligible
 
 
-def dispose(path: Path, selected: dict[str, str], *, confirmed: bool = False) -> int:
-    """Dispose only the confirmed, unchanged subset of a previous preview."""
+def dispose_with_status(
+    path: Path, selected: dict[str, str], *, confirmed: bool = False
+) -> DisposalResult:
+    """Dispose the confirmed, unchanged subset and report separate physical scrub status."""
     if confirmed is not True or type(selected) is not dict or not selected:
         raise ValueError("Select historical Guard records and explicitly confirm disposal.")
     selection = selected.copy()
@@ -287,7 +380,8 @@ def dispose(path: Path, selected: dict[str, str], *, confirmed: bool = False) ->
         for key, value in selection.items()
     ):
         raise ValueError(_CHANGED)
-    with _store(path, write=True) as store:
+    scrub_out: list[ScrubResult] = []
+    with _store(path, write=True, scrub_out=scrub_out) as store:
         if store is None:
             raise OSError(_UNVERIFIABLE)
         db, identity = store
@@ -299,4 +393,28 @@ def dispose(path: Path, selected: dict[str, str], *, confirmed: bool = False) ->
             db.execute("ALTER TABLE pending_requests ADD COLUMN expired_question TEXT")
         for key in selection:
             pending._forget(db, key)
-    return len(selection)
+    scrub_result = scrub_out[0] if scrub_out else ScrubResult(SCRUB_FAILED, "scrub did not run")
+    return DisposalResult(
+        disposed=len(selection),
+        scrub_status=scrub_result.status,
+        scrub_detail=scrub_result.detail,
+    )
+
+
+def dispose(path: Path, selected: dict[str, str], *, confirmed: bool = False) -> int:
+    """Dispose only the confirmed, unchanged subset of a previous preview."""
+    return dispose_with_status(path, selected, confirmed=confirmed).disposed
+
+
+def scrub(path: Path) -> ScrubResult:
+    """Retry physical WAL truncation and freelist compaction on a verified Guard store."""
+    try:
+        identity = _identity(path)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=2)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA secure_delete=ON")
+            if _identity(path, writing=True) != identity:
+                raise OSError(_UNVERIFIABLE)
+            return _scrub_after_commit(db)
+    except (OSError, sqlite3.Error, UnicodeError):
+        raise OSError(_UNVERIFIABLE) from None

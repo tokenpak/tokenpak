@@ -484,8 +484,11 @@ def tidy_database(
             elif _worth_a_rewrite(page * total, page * free):
                 problem = _lacks_room(path, _rewrite_needs(path, page * (total - free)))
                 if not problem:
+                    connection.execute("PRAGMA temp_store=MEMORY")
                     connection.execute("VACUUM")
-            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            ckpt = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if not problem and ckpt is not None and (ckpt[0] or ckpt[2] < ckpt[1]):
+                problem = "WAL checkpoint incomplete; close readers and rerun"
         except (OSError, sqlite3.Error) as exc:
             problem = str(exc)
     return deleted, max(0, before - _size(path)), problem

@@ -461,11 +461,12 @@ async def _forward_request(request: Request, target_url: str) -> Response:
     if refused is not None:
         error = {"type": _compliance_route.ERROR_TYPE, "message": refused}
         return JSONResponse({"error": error}, status_code=400)
+    dlp_mode: str | None = None
     if os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0":
         try:
             from tokenpak.security.dlp import resolve_dlp_mode
 
-            resolve_dlp_mode(read_config_file=True)
+            dlp_mode = resolve_dlp_mode(read_config_file=True)
         except Exception as exc:
             is_invalid = type(exc).__name__ == "InvalidDLPModeError"
             return JSONResponse(
@@ -582,6 +583,76 @@ async def _forward_request(request: Request, target_url: str) -> Response:
 
     if sent_input_tokens == 0:
         sent_input_tokens = input_tokens
+
+    # Outbound DLP scan before forwarding (honors validated config/env mode).
+    if dlp_mode is not None and body:
+        try:
+            from tokenpak.security.dlp import DLPScanner, _warn_findings
+
+            scanner = DLPScanner(mode=dlp_mode)
+            decoded = body.decode("utf-8", errors="replace")
+            if dlp_mode == "warn":
+                findings = scanner.scan_request_text(decoded)
+                if findings:
+                    _warn_findings(
+                        logging.getLogger(__name__),
+                        findings,
+                        hint=" (async proxy warn mode)",
+                    )
+            elif dlp_mode == "redact":
+                redacted = scanner._redact_request_text(decoded)
+                remaining = scanner.scan_request_text(redacted)
+                if remaining:
+                    return JSONResponse(
+                        {
+                            "error": {
+                                "type": "dlp_block",
+                                "message": (
+                                    "Request blocked by outbound DLP scanner: secret could not "
+                                    "be safely redacted."
+                                ),
+                                "rule_ids": sorted({f.rule_id for f in remaining}),
+                            }
+                        },
+                        status_code=403,
+                    )
+                if redacted != decoded:
+                    body = redacted.encode("utf-8")
+            else:
+                findings = scanner.scan_request_text(decoded)
+                if findings:
+                    _warn_findings(
+                        logging.getLogger(__name__),
+                        findings,
+                        action="detected on async proxy; request blocked",
+                    )
+                    return JSONResponse(
+                        {
+                            "error": {
+                                "type": "dlp_block",
+                                "message": (
+                                    "Request blocked by outbound DLP scanner: secret detected "
+                                    "under TOKENPAK_DLP_MODE=block."
+                                ),
+                                "rule_ids": sorted({f.rule_id for f in findings}),
+                            }
+                        },
+                        status_code=403,
+                    )
+        except Exception:
+            if dlp_mode != "warn":
+                return JSONResponse(
+                    {
+                        "error": {
+                            "type": "dlp_scan_error",
+                            "message": (
+                                f"Request blocked: outbound DLP scanner failed while "
+                                f"TOKENPAK_DLP_MODE={dlp_mode} is active (fail-closed)."
+                            ),
+                        }
+                    },
+                    status_code=403,
+                )
 
     # Build forward headers
     fwd_headers = _build_forward_headers(request, target_url)

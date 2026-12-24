@@ -726,3 +726,372 @@ def test_end_to_end_sentinel_markers_removed_from_managed_stores_and_external_ba
         d["category"] == "backups" and d["managed_by_cleanup"] is False
         for d in policy["outside_managed_storage"]
     )
+
+
+# ---------------------------------------------------------------------------
+# 5. DR-2 Regression Tests: B4/B5, V1, V4, V5, V6, and check_transfer_allowed
+# ---------------------------------------------------------------------------
+
+
+def test_policy_legacy_inventory_is_bounded_and_honest(tmp_path, monkeypatch) -> None:
+    """B4/B5: legacy inspection never calls iterdir(), reports errors, and covers capsules/telemetry."""
+    from tokenpak.security.retention_policy import managed_stores
+
+    fake_home = tmp_path / "userhome"
+    canonical = fake_home / ".tpk"
+    legacy = fake_home / ".tokenpak"
+    canonical.mkdir(parents=True)
+    legacy.mkdir(parents=True)
+    (legacy / "spend_guard.db").write_bytes(b"")
+    (legacy / "unrelated_giant_file.bin").write_bytes(b"x")
+
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
+    monkeypatch.delenv("TOKENPAK_DLP_MODE", raising=False)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    real_iterdir = Path.iterdir
+
+    def forbid_legacy_iterdir(self: Path):
+        if self == legacy:
+            raise AssertionError("legacy home inspection must not call iterdir()")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", forbid_legacy_iterdir)
+
+    policy = build_retention_redaction_policy()
+    assert policy["inventory_scope"] == "primary_managed_stores"
+    assert policy["homes"]["legacy_entries"] == ["spend_guard.db"]
+    assert policy["homes"]["legacy_inspection_errors"] == []
+
+    # Reconciled stores include capsules/ and telemetry.db.
+    store_ids = {s.store_id for s in managed_stores()}
+    assert {"session_capsules", "telemetry_db"} <= store_ids
+
+    # Honest policy descriptions match runtime behavior.
+    assert (
+        policy["redaction"]["default_block_scope"]
+        == "all_active_rules_including_high_confidence_secrets"
+    )
+    assert "runtime_enforcement" in policy["transfer_and_export_controls"]
+    assert "programmatic_policy_helper" in policy["transfer_and_export_controls"]
+
+    # Distinguishes stat permission errors from absent entries.
+    real_lstat = Path.lstat
+
+    def fail_one_stat(self: Path):
+        if self == legacy / "monitor.db":
+            raise PermissionError("access denied")
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", fail_one_stat)
+    policy_err = build_retention_redaction_policy()
+    assert policy_err["homes"]["legacy_inspection_errors"] == [
+        {"name": "monitor.db", "error": "PermissionError"}
+    ]
+
+
+def test_check_transfer_allowed_fails_closed_on_unknown_class_scope_and_unredacted_secret(
+    monkeypatch,
+) -> None:
+    """Unknown privacy_class/recipient_scope fail closed; unredacted secrets never pass as Clean."""
+    # Unknown privacy_class fails closed.
+    bad_class = check_transfer_allowed(
+        "clean text",
+        destination="https://api.anthropic.com/v1/messages",
+        privacy_class="confidential_unknown",
+    )
+    assert bad_class.allowed is False
+    assert bad_class.action == "deny_privacy_class"
+
+    # Unknown recipient_scope fails closed.
+    bad_scope = check_transfer_allowed(
+        "clean text",
+        destination="https://api.anthropic.com/v1/messages",
+        recipient_scope="mystery_sink",
+        privacy_class="public",
+    )
+    assert bad_scope.allowed is False
+    assert bad_scope.action == "deny_destination"
+
+    # Provider redact mode when _redact_request_text returns unchanged text still scans & blocks.
+    monkeypatch.setattr(DLPScanner, "_redact_request_text", lambda self, text: text)
+    blocked_provider = check_transfer_allowed(
+        f"secret={SYNTH_AWS_KEY}",
+        destination="https://api.anthropic.com/v1/messages",
+        recipient_scope="external_provider",
+        mode="redact",
+        may_redact=True,
+    )
+    assert blocked_provider.allowed is False
+    assert blocked_provider.action == "block"
+    assert "aws-access-key" in blocked_provider.rule_ids
+
+    # Artifact export may_redact=True blocks when active findings remain after redaction.
+    blocked_artifact = check_transfer_allowed(
+        "SSN: 123-45-6789",
+        destination="bundle.json",
+        recipient_scope="export",
+        privacy_class="team_shared",
+        may_redact=True,
+    )
+    assert blocked_artifact.allowed is False
+    assert blocked_artifact.action == "block"
+
+
+def test_async_proxy_scans_body_and_honors_config_dlp_mode(tmp_path, monkeypatch) -> None:
+    """V1: server_async scans outbound bodies and honors security.dlp_mode from config file."""
+    from tokenpak.proxy import server_async
+
+    forwarded: list[bytes] = []
+
+    class _FakeResp:
+        status_code = 200
+        headers = httpx.Headers({"content-type": "application/json"})
+        content = b'{"ok":true}'
+
+        async def aread(self) -> bytes:
+            return self.content
+
+        async def aclose(self) -> None:
+            return None
+
+    class _FakeStreamCM:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        async def __aenter__(self) -> _FakeResp:
+            forwarded.append(self._body)
+            return _FakeResp()
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    class _FakeClient:
+        def stream(self, method: str, url: str, content: bytes = b"", **_kwargs: object):
+            return _FakeStreamCM(content)
+
+    fake_ps = SimpleNamespace(
+        request_hook=None,
+        telemetry_events=[],
+        _session_lock=SimpleNamespace(__enter__=lambda s: None, __exit__=lambda s, *a: None),
+        session={
+            "requests": 0,
+            "errors": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "saved_tokens": 0,
+        },
+        traces=[],
+        _traces_lock=SimpleNamespace(__enter__=lambda s: None, __exit__=lambda s, *a: None),
+        monitor=None,
+    )
+    monkeypatch.setattr(server_async, "_ps", lambda: fake_ps)
+    monkeypatch.setattr(server_async, "_client", lambda: _FakeClient())
+    monkeypatch.setattr(server_async, "_record_telemetry", lambda *a, **k: None)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.delenv("TOKENPAK_DLP_MODE", raising=False)
+
+    def make_req(payload: dict[str, object]) -> server_async.Request:
+        raw = json.dumps(payload).encode()
+
+        async def _recv() -> dict[str, object]:
+            return {"type": "http.request", "body": raw, "more_body": False}
+
+        return server_async.Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/messages",
+                "headers": [(b"content-type", b"application/json")],
+                "query_string": b"",
+            },
+            _recv,
+        )
+
+    secret_payload = {
+        "model": "claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": f"key={SYNTH_AWS_KEY}"}],
+    }
+
+    # 1. Default mode (block) blocks secret before upstream send.
+    cfg = tmp_path / "async_cfg.yaml"
+    cfg.write_text("port: 8766\n", encoding="utf-8")
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(cfg))
+    resp_block = asyncio.run(
+        server_async._forward_request(
+            make_req(secret_payload), "https://api.anthropic.com/v1/messages"
+        )
+    )
+    assert resp_block.status_code == 403
+    assert json.loads(resp_block.body)["error"]["type"] == "dlp_block"
+    assert forwarded == []
+
+    # 2. Config file security.dlp_mode: redact scrubs secret before upstream send.
+    cfg.write_text("security:\n  dlp_mode: redact\n", encoding="utf-8")
+    resp_redact = asyncio.run(
+        server_async._forward_request(
+            make_req(secret_payload), "https://api.anthropic.com/v1/messages"
+        )
+    )
+    assert resp_redact.status_code == 200
+    assert len(forwarded) == 1
+    assert SYNTH_AWS_KEY.encode() not in forwarded[0]
+
+    # 3. Config file security.dlp_mode: warn permits transfer.
+    forwarded.clear()
+    cfg.write_text("security:\n  dlp_mode: warn\n", encoding="utf-8")
+    resp_warn = asyncio.run(
+        server_async._forward_request(
+            make_req(secret_payload), "https://api.anthropic.com/v1/messages"
+        )
+    )
+    assert resp_warn.status_code == 200
+    assert len(forwarded) == 1
+
+    # 4. Config file security.dlp_mode: bogus fails closed 403.
+    forwarded.clear()
+    cfg.write_text("security:\n  dlp_mode: bogus\n", encoding="utf-8")
+    resp_bad = asyncio.run(
+        server_async._forward_request(
+            make_req(secret_payload), "https://api.anthropic.com/v1/messages"
+        )
+    )
+    assert resp_bad.status_code == 403
+    assert json.loads(resp_bad.body)["error"]["type"] == "dlp_invalid_mode"
+    assert forwarded == []
+
+
+def test_guard_approval_replay_rejects_invalid_dlp_mode_fail_closed(
+    recording_proxy, tmp_path, monkeypatch
+) -> None:
+    """V4: a DLP mode that becomes invalid after a Guard hold still fails closed on approval replay."""
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    db_path = home / "spend_guard.db"
+    cfg = tmp_path / "config.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "spend_guard": {
+                    "enabled": True,
+                    "dollar_cap_enabled_by_default": True,
+                    "block_cost_usd": 0.01,
+                    "audit_db_path": str(db_path),
+                    "rolling_caps_enabled": False,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config_loader, "_config", None)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")
+
+    try:
+        headers = {
+            **ANTHROPIC_HEADERS,
+            "X-TokenPak-Session": "v4-replay-sess",
+        }
+        # 1. Trigger a TokenPakGuard hold under valid warn mode.
+        held_payload = {
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "Review this architecture note. " * 1500}],
+        }
+        r1 = recording_proxy.send("POST", "/v1/messages", held_payload, headers)
+        assert r1.status in (200, 402)
+        assert recording_proxy.received == []
+        store = PendingStore(str(db_path))
+        assert store.get_by_session("v4-replay-sess") is not None
+
+        # 2. Corrupt DLP mode BEFORE user sends approval reply -> must refuse 403 dlp_invalid_mode!
+        monkeypatch.setenv("TOKENPAK_DLP_MODE", "bogus-after-hold")
+        reply_payload = {
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 16,
+            "messages": [
+                *held_payload["messages"],
+                {"role": "assistant", "content": "Approval needed."},
+                {"role": "user", "content": "yes"},
+            ],
+        }
+        r2 = recording_proxy.send("POST", "/v1/messages", reply_payload, headers)
+        assert r2.status == 403
+        assert json.loads(r2.body)["error"]["type"] == "dlp_invalid_mode"
+        assert recording_proxy.received == []
+    finally:
+        reset_schema_cache_for_testing()
+
+
+def test_cli_diagnostics_report_invalid_dlp_mode_without_traceback(tmp_path) -> None:
+    """V5: config check/show/doctor/status handle invalid security.dlp_mode cleanly; security is known."""
+    import os
+    import subprocess
+    import sys
+
+    assert "security" in config_schema_validator._KNOWN_TOP_KEYS
+    # Mixed case passes check_settings; boolean false and bogus values fail.
+    assert not any(
+        p.error for p in config_check.check_settings({"security": {"dlp_mode": "Block"}})
+    )
+    assert any(
+        p.error and p.name == "security.dlp_mode"
+        for p in config_check.check_settings({"security": {"dlp_mode": False}})
+    )
+    # Invalid TOKENPAK_DLP_MODE reported exactly once (no double report).
+    var_probs = [
+        p
+        for p in config_check.check_variables({"TOKENPAK_DLP_MODE": "bogus"}, names=False)
+        if p.name == "TOKENPAK_DLP_MODE"
+    ]
+    assert len(var_probs) == 1 and var_probs[0].error
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "config.yaml").write_text("security:\n  dlp_mode: bogus\n", encoding="utf-8")
+    env = {**os.environ, "TOKENPAK_HOME": str(home), "TOKENPAK_PORT": "1", "PYTHONUTF8": "1"}
+    env.pop("TOKENPAK_CONFIG", None)
+    env.pop("TOKENPAK_DLP_MODE", None)
+    for cmd, expect_nonzero in (
+        (["config", "validate"], True),
+        (["config", "show"], True),
+        (["doctor"], True),
+        (["status"], False),
+    ):
+        res = subprocess.run(
+            [sys.executable, "-m", "tokenpak", *cmd],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        assert "Traceback" not in (res.stdout + res.stderr), f"traceback in {cmd}: {res.stderr}"
+        if expect_nonzero:
+            assert res.returncode != 0
+
+
+def test_retention_policy_never_creates_directories(tmp_path, monkeypatch, capsys) -> None:
+    """V6: policy inspection and `cleanup --policy` never create TOKENPAK_HOME or subdirectories."""
+    from tokenpak.security.retention_policy import managed_stores
+
+    missing_root = tmp_path / "never-created-root"
+    missing_home = missing_root / "home"
+    monkeypatch.setenv("TOKENPAK_HOME", str(missing_home))
+    monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
+    monkeypatch.delenv("TOKENPAK_DLP_MODE", raising=False)
+
+    policy = build_retention_redaction_policy()
+    assert policy["schema_version"] == POLICY_SCHEMA_VERSION
+    assert managed_stores()
+    assert (
+        cleanup.run_cleanup(
+            apply=False, yes=False, older_than=None, output_json=True, show_policy=True
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert not missing_root.exists()

@@ -165,9 +165,22 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     # those records requires a separate selection and confirmation.
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
-    _expire(conn)
+    expired = _expire(conn)
     conn.commit()
-    _sqlite._truncate_wal(conn)
+    if expired > 0:
+        _sqlite._truncate_wal(conn)
+
+
+_MAX_EXPIRED_BODY_BYTES = 16 * 1024 * 1024
+
+
+def _decompress_bounded(payload: bytes) -> bytes:
+    """Decompress one gzip member within ``_MAX_EXPIRED_BODY_BYTES``."""
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    body = decoder.decompress(payload, _MAX_EXPIRED_BODY_BYTES + 1)
+    if len(body) > _MAX_EXPIRED_BODY_BYTES or not decoder.eof or decoder.unused_data:
+        raise ValueError("Invalid or oversized gzip payload")
+    return body
 
 
 def _forget(conn: sqlite3.Connection, pending_id: str) -> None:
@@ -185,7 +198,7 @@ def _forget(conn: sqlite3.Connection, pending_id: str) -> None:
     ).fetchone()
     try:
         headers = json.loads(raw_headers)
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError, TypeError):
         headers = {}
     scope = (
         {k: v for k, v in headers.items() if k.lower() in ("x-tokenpak-agent", "x-tokenpak-fleet")}
@@ -195,10 +208,15 @@ def _forget(conn: sqlite3.Connection, pending_id: str) -> None:
     question = None
     if status == "expired":
         try:
-            question = _Question.from_body(gzip.decompress(payload)).encode()
-        except (OSError, ValueError, EOFError, TypeError, RecursionError, zlib.error):
-            # A damaged legacy question cannot safely support late approval.
+            body = _decompress_bounded(payload) if payload else b""
+            if not body:
+                raise ValueError("Empty expired payload")
+            question = _Question.from_body(body).encode()
+        except Exception:
+            # A damaged, oversized, or unexpected payload must never stall the
+            # expiry sweep; retire the hold so it cannot authorize a late reply.
             status = "retired"
+            question = None
     conn.execute(
         "UPDATE pending_requests SET status=?, raw_request_blob=X'', "
         "raw_request_headers=?, target_url='', held_route='', block_response=NULL, "
@@ -460,7 +478,8 @@ class PendingStore:
                 # A settled row fences older holds in this exact scope.
                 if row["status"] not in ("pending", "expired"):
                     return None
-                return _row_to_pending(row)
+                decoded = _row_to_pending(row)
+                return None if decoded.status not in ("pending", "expired") else decoded
             if principal_key is not None:
                 if scope_key(session_id, "", row_headers) != principal_key:
                     continue
@@ -470,10 +489,15 @@ class PendingStore:
                 if row["status"] not in ("pending", "expired"):
                     fenced_models.add(row_model)
                     continue
-                return _row_to_pending(row)
+                decoded = _row_to_pending(row)
+                if decoded.status not in ("pending", "expired"):
+                    fenced_models.add(row_model)
+                    continue
+                return decoded
             if row["status"] not in ("pending", "expired"):
                 return None
-            return _row_to_pending(row)
+            decoded = _row_to_pending(row)
+            return None if decoded.status not in ("pending", "expired") else decoded
         return None
 
     def earlier_hold(self, session_id: str, headers: dict[str, str]) -> Optional[PendingRequest]:
@@ -606,8 +630,10 @@ class PendingStore:
 
     def expire_old(self) -> int:
         """Mark all pending rows past their expires_at as expired. Returns count."""
-        with _sqlite._purge_after(self.path), self._write() as conn:
-            return _expire(conn)
+        with self._write() as conn:
+            expired = _expire(conn)
+        _sqlite._purge_if_needed(self.path, changed=expired > 0)
+        return expired
 
 
 def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
@@ -630,5 +656,11 @@ def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
         held_route=row["held_route"],
     )
     if pending.status == "expired" and row["expired_question"] is not None:
-        pending._expired_question = _Question.decode(row["expired_question"])
+        try:
+            pending._expired_question = _Question.decode(row["expired_question"])
+        except (ValueError, TypeError):
+            # Treat a corrupt digest gracefully as absent and fail closed by
+            # retiring the in-memory view so it cannot authorize a late reply.
+            pending._expired_question = None
+            pending.status = "retired"
     return pending
