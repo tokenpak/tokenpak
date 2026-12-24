@@ -570,7 +570,14 @@ def _apply_claude_code(proxy_url: str, *, tier: Optional[str] = None) -> ApplyRe
             tier_result: Optional[TierApplyResult] = None
             bak = None
             if not needs_advance and not mode_retired:
-                existing_bak = _latest_settings_backup(settings_p)
+                pinned_stamp = _routing_backup_stamp(settings)
+                if pinned_stamp == "0":
+                    existing_bak = None
+                elif pinned_stamp is not None:
+                    candidate_bak = settings_p.with_name(f"{settings_p.name}.bak.{pinned_stamp}")
+                    existing_bak = candidate_bak if candidate_bak.is_file() else None
+                else:
+                    existing_bak = _latest_settings_backup(settings_p)
                 if tier in PERSISTENT_TIERS:
                     tier_result = TierApplyResult(
                         ok=True,
@@ -1477,14 +1484,12 @@ def _surgical_revert_claude_code(
 
     from tokenpak.cli.commands.install import (
         _INSTALLED_BASE_URL_KEY,
-        _INSTALLED_MODE_KEY,
         _UNKNOWN_MODE_NOTE,
         MODE_PROFILE_MAP,
         _atomic_write_settings,
         _claude_settings_lock,
         _legacy_unverified_mode_record,
         _load_settings_snapshot,
-        _route_stamp,
         _routing_backup_stamp,
         _undo_integrated_mode,
     )
@@ -1530,10 +1535,9 @@ def _surgical_revert_claude_code(
 
         orig_env = original.get("env") if isinstance(original.get("env"), dict) else {}
         route_keys = {"ANTHROPIC_BASE_URL", _INSTALLED_BASE_URL_KEY, "TOKENPAK_PROFILE"}
-        if _route_stamp(original) is not None:
-            route_keys.add(_INSTALLED_MODE_KEY)
-        # Retain legacy recovery for a routing-only reinstall. Never restore
-        # permissions or unrelated user settings into a deliberately cleared file.
+        # Retain legacy recovery ONLY for pre-route-stamp routing-only reinstalls
+        # (never modern `route:<ts>` intermediate backups, so an exhausted undo
+        # chain stays idempotent and never reinstalls an earlier proxy).
         if (
             not current
             and set(original) == {"env"}
@@ -1784,19 +1788,27 @@ def _revert_integration(integration: Integration) -> ApplyResult:
                 if surgical is not None:
                     return surgical
 
-                # Never blindly copy a full backup over settings.json when any
-                # permission/mode record exists without verified digest matching.
+                # Read and validate the backup bytes ONCE in memory, then stage
+                # those exact bytes and revalidate both target and backup before
+                # commit. Never restore a full backup when either current or
+                # backup holds permissions or any mode record.
                 try:
-                    bak_obj = json.loads(bak.read_bytes())
+                    if bak.is_symlink() or not bak.is_file():
+                        raise ValueError("unverified backup file")
+                    bak_bytes = bak.read_bytes()
+                    bak_obj = json.loads(bak_bytes)
                 except (OSError, ValueError):
+                    bak_bytes = None
                     bak_obj = None
                 has_mode_or_perms = (
-                    _mode_record(current) is not None
+                    bak_bytes is None
+                    or "permissions" in current
+                    or _mode_record(current) is not None
                     or _legacy_unverified_mode_record(current) is not None
                     or not isinstance(bak_obj, dict)
+                    or "permissions" in bak_obj
                     or _mode_record(bak_obj) is not None
                     or _legacy_unverified_mode_record(bak_obj) is not None
-                    or "permissions" in bak_obj
                 )
                 if has_mode_or_perms:
                     return ApplyResult(
@@ -1808,6 +1820,7 @@ def _revert_integration(integration: Integration) -> ApplyResult:
                         error="manual_review",
                         backup_path=str(bak),
                     )
+                assert bak_bytes is not None
 
                 def _check_unchanged() -> None:
                     live = target.read_bytes() if target.exists() else None
@@ -1815,9 +1828,16 @@ def _revert_integration(integration: Integration) -> ApplyResult:
                         raise _SettingsChangedError(
                             "Claude Code settings.json changed during revert; no changes were written."
                         )
+                    if bak.is_symlink() or not bak.is_file() or bak.read_bytes() != bak_bytes:
+                        raise _SettingsChangedError(
+                            "Claude Code backup changed during revert; no changes were written."
+                        )
 
                 with _atomic_replacement(target, before_replace=_check_unchanged) as tmp:
-                    shutil.copy2(bak, tmp)
+                    with tmp.open("wb") as staged:
+                        staged.write(bak_bytes)
+                        staged.flush()
+                        os.fsync(staged.fileno())
         else:
             with _atomic_replacement(target) as tmp:
                 shutil.copy2(bak, tmp)

@@ -168,13 +168,18 @@ def _fleet_banner(env: dict[str, str] | None = None, fleet: bool = False) -> str
 
 
 def _has_option(args: list[str], long_name: str, short_name: str) -> bool:
-    """Return true when argv contains either spelling of an option."""
-    return any(
-        arg in {long_name, short_name}
-        or arg.startswith(f"{long_name}=")
-        or arg.startswith(f"{short_name}=")
-        for arg in args
-    )
+    """Return true when argv contains either spelling of an option before ``--``."""
+    for arg in args:
+        if arg == "--":
+            break
+        if (
+            arg in {long_name, short_name}
+            or arg.startswith(f"{long_name}=")
+            or arg.startswith(f"{short_name}=")
+            or (len(short_name) == 2 and arg.startswith(short_name) and len(arg) > 2)
+        ):
+            return True
+    return False
 
 
 def _parse_codex_cli_overrides(args: list[str]) -> tuple[list[str], list[str], bool]:
@@ -303,7 +308,11 @@ def _tokenpak_openai_base_url() -> str:
     return _endpoint.proxy_base_url() + "/v1"
 
 
-def _local_proxy_is_healthy(timeout_seconds: float | None = None) -> bool:
+def _local_proxy_is_healthy(
+    timeout_seconds: float | None = None,
+    *,
+    proxy_base_url: str | None = None,
+) -> bool:
     """Check the local TokenPak health endpoint without requiring credentials.
 
     The probe is bounded in wall-clock time, not only per network operation.
@@ -315,7 +324,8 @@ def _local_proxy_is_healthy(timeout_seconds: float | None = None) -> bool:
         if timeout_seconds is None
         else timeout_seconds
     )
-    health_url = _endpoint.proxy_base_url() + "/health"
+    base = proxy_base_url.rstrip("/") if proxy_base_url else _endpoint.proxy_base_url()
+    health_url = base + "/health"
 
     def answered() -> bool:
         with urlopen(health_url, timeout=timeout) as response:  # noqa: S310
@@ -513,15 +523,29 @@ def _with_tokenpak_proxy_route(
     session_id: str | None = None,
     env: dict[str, str] | None = None,
     config_path: Path | None = None,
+    proxy_base_url: str | None = None,
 ) -> tuple[list[str], bool]:
     """Route native Codex through a healthy local proxy unless user-overridden."""
-    if _existing_codex_gateway(args, env=env, config_path=config_path) is not None:
+    resolved_base_url = proxy_base_url.rstrip("/") if proxy_base_url else _endpoint.proxy_base_url()
+    if (
+        _existing_codex_gateway(
+            args,
+            env=env,
+            config_path=config_path,
+            proxy_base_url=resolved_base_url,
+        )
+        is not None
+    ):
         return list(args), False
-    if not _local_proxy_is_healthy():
+    if proxy_base_url is not None and resolved_base_url != _endpoint.proxy_base_url():
+        healthy = _local_proxy_is_healthy(proxy_base_url=resolved_base_url)
+    else:
+        healthy = _local_proxy_is_healthy()
+    if not healthy:
         _audit_guard_bypassed_proxy_unhealthy(session_id)
         return list(args), False
     provider = _TOKENPAK_MODEL_PROVIDER
-    base_url = _tokenpak_openai_base_url()
+    base_url = resolved_base_url + "/v1"
     return [
         "-c",
         f'model_provider="{provider}"',
@@ -1133,6 +1157,7 @@ def main(
             assert receipt_out is not None and run_id is not None
             receipt_setup = _receipt_only_setup_metadata()
             receipt_setup.update({"session_mode": paths.mode, "codex_home": str(paths.home)})
+            intended_proxy_base = _endpoint.proxy_base_url()
             env = paths.environment(_vanilla_receipt_env())
             env["TOKENPAK_CODEX_RECEIPT_OUT"] = receipt_out
             env["TOKENPAK_CODEX_RUN_ID"] = run_id
@@ -1141,6 +1166,7 @@ def main(
                 session_id=run_id,
                 env=env,
                 config_path=paths.config,
+                proxy_base_url=intended_proxy_base,
             )
             receipt_setup["traffic_routing"] = (
                 "tokenpak_local_proxy" if proxy_routed else "client_default"
@@ -1327,14 +1353,16 @@ def main(
             mode,
             env,
         )
+        intended_proxy_base = _endpoint.proxy_base_url(env)
         forwarded, proxy_routed = _with_tokenpak_proxy_route(
             forwarded,
             session_id=run_id or session_dir.name,
             env=env,
             config_path=paths.config,
+            proxy_base_url=intended_proxy_base,
         )
         setup["traffic_routing"] = "tokenpak_local_proxy" if proxy_routed else "client_default"
-        env["TOKENPAK_FORECAST_PROXY"] = _tokenpak_openai_base_url()
+        env["TOKENPAK_FORECAST_PROXY"] = intended_proxy_base + "/v1"
         env["TOKENPAK_FORECAST_ROUTING"] = "proxy" if proxy_routed else "unknown"
         if native and not mcp_registered:
             print(
@@ -1349,7 +1377,13 @@ def main(
             connection = _native_footer.CONNECTION
             if (
                 not env.get(connection, "").strip()
-                and _existing_codex_gateway(args, env=env, config_path=paths.config) is None
+                and _existing_codex_gateway(
+                    args,
+                    env=env,
+                    config_path=paths.config,
+                    proxy_base_url=intended_proxy_base,
+                )
+                is None
             ):
                 if way := _native_footer.sign_in(binary="codex", home=paths.home, environ=env):
                     env[connection] = way

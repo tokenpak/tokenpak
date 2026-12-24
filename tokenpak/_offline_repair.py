@@ -486,17 +486,23 @@ def _inspect(client: str, confirmation: str | None = None, target: Path | None =
             or count + unresolved > max_items
         ):
             raise ValueError("invalid recovery counts")
-        repairing = {
-            **core,
-            "state": "repairing",
-            "input": _hash(current),
-            "result": _hash(result),
-            "changes": count,
-            "unresolved": unresolved,
-        }
-        pending = _json(repairing)
-        _replace(receipt, pending, raw)
-        if result != current:
+        if base_record.get("state") == "repairing" and result == current:
+            # Target replacement already succeeded before the previous crash;
+            # preserve the verified pending receipt so consecutive interruptions
+            # during finalization never overwrite input with result.
+            repairing = base_record
+            pending = raw
+        else:
+            repairing = {
+                **core,
+                "state": "repairing",
+                "input": _hash(current),
+                "result": _hash(result),
+                "changes": count,
+                "unresolved": unresolved,
+            }
+            pending = _json(repairing)
+            _replace(receipt, pending, raw)
             _replace(
                 resolved,
                 result,

@@ -47,6 +47,7 @@ def _stub(monkeypatch, step, failure, *, absent_message: str | None = None):
             )
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
+    monkeypatch.setattr(mcp_config, "_codex_executable", lambda: "codex")
     monkeypatch.setattr(
         mcp_config,
         "subprocess",
@@ -143,6 +144,7 @@ def test_unrecognized_exit_1_from_get_reports_unavailable(home, monkeypatch, cap
         calls.append(cmd[2])
         return subprocess.CompletedProcess(cmd, 1, "", PRIVATE)
 
+    monkeypatch.setattr(mcp_config, "_codex_executable", lambda: "codex")
     monkeypatch.setattr(
         mcp_config,
         "subprocess",
