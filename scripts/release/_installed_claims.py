@@ -106,10 +106,12 @@ class _InstrumentationError(Exception):
     """Raised when a `_SubParsersAction` class cannot be instrumented safely."""
 
 
-def _restore_call(cls, had_own, orig_attr):
+def _restore_call(cls, had_own, orig_attr, wrapper):
+    if cls.__dict__.get("__call__") is not wrapper:
+        return
     if had_own:
         setattr(cls, "__call__", orig_attr)
-    elif "__call__" in cls.__dict__:
+    else:
         delattr(cls, "__call__")
 
 
@@ -118,7 +120,9 @@ def _parse_with_selected_subparsers(parser, args):
     selected = []
     recorded_actions = set()
     actions = _collect_subparser_actions(parser)
-    concrete_classes = list(dict.fromkeys(type(action) for action in actions))
+    concrete_classes = list(
+        dict.fromkeys([argparse._SubParsersAction, *(type(action) for action in actions)])
+    )
     plans = [
         (cls, "__call__" in cls.__dict__, cls.__dict__.get("__call__"), getattr(cls, "__call__"))
         for cls in concrete_classes
@@ -136,14 +140,24 @@ def _parse_with_selected_subparsers(parser, args):
 
         return _recording_call
 
+    active_wrappers = set()
     with contextlib.ExitStack() as stack:
         for cls, had_own, orig_attr, effective in plans:
+            wrapper = _make_wrapper(effective)
+            stack.callback(_restore_call, cls, had_own, orig_attr, wrapper)
             try:
-                setattr(cls, "__call__", _make_wrapper(effective))
+                setattr(cls, "__call__", wrapper)
             except Exception as exc:
                 raise _InstrumentationError(f"cannot instrument {cls.__name__}") from exc
-            stack.callback(_restore_call, cls, had_own, orig_attr)
+            if cls.__dict__.get("__call__") is not wrapper:
+                raise _InstrumentationError(f"instrumentation ignored for {cls.__name__}")
+            active_wrappers.add(wrapper)
         ns = parser.parse_args(args)
+        for action in _collect_subparser_actions(parser):
+            if getattr(type(action), "__call__") not in active_wrappers:
+                raise _InstrumentationError(
+                    f"uninstrumented subparser type {type(action).__name__}"
+                )
     return ns, selected
 
 

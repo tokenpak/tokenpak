@@ -539,6 +539,88 @@ def test_accepts_restores_wrappers_on_partial_install_and_parse_errors():
     assert argparse._SubParsersAction.__call__ is orig_base_call
 
 
+def test_accepts_handles_lazy_parser_silent_ignore_and_mutate_then_raise():
+    class PreboundMixin:
+        __call__ = argparse._SubParsersAction.__call__
+
+    class LazyMixed(PreboundMixin, argparse._SubParsersAction):
+        pass
+
+    # B3: LazyParser adding standard subparsers inside parse_args
+    class LazyStdParser(argparse.ArgumentParser):
+        def parse_args(self, args=None, namespace=None):
+            if not any(isinstance(a, argparse._SubParsersAction) for a in self._actions):
+                fwd = self.add_subparsers().add_parser("fwd")
+                fwd.add_argument("rest", nargs=argparse.REMAINDER)
+            return super().parse_args(args, namespace)
+
+    assert worker._accepts(LazyStdParser(), ["fwd"]) is True
+    assert worker._accepts(LazyStdParser(), ["fwd", "sub", "--obsolete", "value"]) is False
+
+    # B3: LazyParser adding an uninstrumented mixin subclass inside parse_args fails closed
+    class LazyMixinParser(argparse.ArgumentParser):
+        def parse_args(self, args=None, namespace=None):
+            if not any(isinstance(a, argparse._SubParsersAction) for a in self._actions):
+                fwd = self.add_subparsers(action=LazyMixed).add_parser("fwd")
+                fwd.add_argument("rest", nargs=argparse.REMAINDER)
+            return super().parse_args(args, namespace)
+
+    assert worker._accepts(LazyMixinParser(), ["fwd", "sub", "--obsolete", "value"]) is False
+
+    # B3: silent-ignore metaclass (setattr silently ignored) fails closed
+    class SilentIgnoreMeta(type):
+        def __setattr__(cls, name, value):
+            if name == "__call__":
+                return
+            super().__setattr__(name, value)
+
+    class SilentSubParsers(PreboundMixin, argparse._SubParsersAction, metaclass=SilentIgnoreMeta):
+        pass
+
+    silent_parser = argparse.ArgumentParser()
+    silent_fwd = silent_parser.add_subparsers(action=SilentSubParsers).add_parser("fwd")
+    silent_fwd.add_argument("rest", nargs=argparse.REMAINDER)
+    assert worker._accepts(silent_parser, ["fwd", "sub", "--obsolete", "value"]) is False
+    assert "__call__" not in SilentSubParsers.__dict__
+
+    # B4: MutateThenRaise metaclass — both inherited and locally-defined __call__ cleanly unwound
+    class MutateThenRaiseMeta(type):
+        fail_next = False
+
+        def __setattr__(cls, name, value):
+            super().__setattr__(name, value)
+            if name == "__call__" and cls.fail_next:
+                cls.fail_next = False
+                raise TypeError("mutated before raising")
+
+    class MutateInherited(PreboundMixin, argparse._SubParsersAction, metaclass=MutateThenRaiseMeta):
+        pass
+
+    MutateInherited.fail_next = True
+    p_inh = argparse.ArgumentParser()
+    p_inh.add_subparsers(action=MutateInherited).add_parser("fwd").add_argument(
+        "rest", nargs=argparse.REMAINDER
+    )
+    assert worker._accepts(p_inh, ["fwd", "sub", "--obsolete"]) is False
+    assert "__call__" not in MutateInherited.__dict__
+
+    def _local_call(self, parser_obj, namespace, values, option_string=None):
+        return argparse._SubParsersAction.__call__(
+            self, parser_obj, namespace, values, option_string
+        )
+
+    class MutateLocal(argparse._SubParsersAction, metaclass=MutateThenRaiseMeta):
+        __call__ = _local_call
+
+    MutateLocal.fail_next = True
+    p_loc = argparse.ArgumentParser()
+    p_loc.add_subparsers(action=MutateLocal).add_parser("fwd").add_argument(
+        "rest", nargs=argparse.REMAINDER
+    )
+    assert worker._accepts(p_loc, ["fwd", "sub", "--obsolete"]) is False
+    assert MutateLocal.__dict__.get("__call__") is _local_call
+
+
 def test_creds_validation_has_zero_side_effects(tmp_path, monkeypatch):
     from tokenpak import _cli_core
     from tokenpak.creds import cli as creds_cli
