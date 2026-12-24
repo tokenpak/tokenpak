@@ -123,7 +123,11 @@ def _describe_input(response: dict, risk: RiskEstimate | None, prior_count: int 
     )
     resp_type = response.get("type")
     reason = response.get("reason")
-    if resp_type == ERR_HARD_BLOCKED and reason in _HARD_LIMIT_WITHOUT_ALLOWANCE_REASONS:
+    if (
+        resp_type == ERR_HARD_BLOCKED
+        and isinstance(reason, str)
+        and reason in _HARD_LIMIT_WITHOUT_ALLOWANCE_REASONS
+    ):
         msg += " The projection reaches the hard limit even without the allowance."
     elif resp_type == ERR_ROLLING_CAP_BLOCKED or reason == "session_cumulative_cost_exceeded":
         msg += " The cap includes the allowance."

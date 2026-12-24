@@ -135,7 +135,7 @@ class ShadowProjection:
 
 
 def _is_responses_opaque_reasoning(item: object) -> bool:
-    """True only for a validated top-level Responses reasoning item with encrypted_content."""
+    """True only for a validated top-level Responses reasoning item with string encrypted_content."""
     return (
         isinstance(item, dict)
         and item.get("type") == "reasoning"
@@ -145,43 +145,64 @@ def _is_responses_opaque_reasoning(item: object) -> bool:
 
 
 def _is_anthropic_redacted_thinking(block: object) -> bool:
-    """True only for a direct Anthropic redacted_thinking content block."""
-    return isinstance(block, dict) and block.get("type") == "redacted_thinking"
+    """True only for a validated Anthropic redacted_thinking block.
+
+    Requires ``type == "redacted_thinking"``, a non-empty string ``data``
+    field, and NO ``text`` field, so counting and clearing operate on the exact
+    same string payload and never drop ambiguous or malformed content.
+    """
+    return (
+        isinstance(block, dict)
+        and block.get("type") == "redacted_thinking"
+        and "text" not in block
+        and isinstance(block.get("data"), str)
+        and bool(block["data"])
+    )
 
 
-def _clear_opaque_items_in_place(items: list[Any], field: str) -> None:
+def _is_anthropic_provider(provider: str, model: str = "") -> bool:
+    if provider:
+        return provider == "anthropic"
+    name = model.lower().rsplit("/", 1)[-1]
+    return name.startswith("claude")
+
+
+def _clear_opaque_items_in_place(items: list[Any], field: str, *, provider: str = "") -> None:
     """Clear only provider-validated opaque reasoning payloads on a private copy.
 
-    Never inspects or clears arbitrary nested keys such as ``encrypted_content``
-    inside ``tool_use.input``, ``custom_tool_call.input``, or ``tool_result``.
+    Operates on the exact same validated field that ``opaque_tokens_in_items``
+    counts:
+    - ``field == "input"``: top-level Responses reasoning ``encrypted_content``.
+    - ``field == "messages"`` on Anthropic routes: direct assistant content
+      ``redacted_thinking`` ``data`` string (only when ``text`` is absent).
+
+    Never inspects or clears arbitrary nested keys inside tool arguments, tool
+    outputs, user turns, or OpenAI Chat messages.
     """
     if field == "input":
         for item in items:
             if _is_responses_opaque_reasoning(item):
                 item["encrypted_content"] = ""
-    elif field == "messages":
+    elif field == "messages" and provider == "anthropic":
         for msg in items:
-            if not isinstance(msg, dict):
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
                 continue
             content = msg.get("content")
             if not isinstance(content, list):
                 continue
             for blk in content:
                 if _is_anthropic_redacted_thinking(blk):
-                    if "data" in blk:
-                        blk["data"] = ""
-                    if "text" in blk:
-                        blk["text"] = ""
+                    blk["data"] = ""
 
 
-def _clear_opaque_body_in_place(parsed: object) -> None:
+def _clear_opaque_body_in_place(parsed: object, *, provider: str = "", model: str = "") -> None:
     """Clear provider-validated opaque reasoning payloads on a parsed request copy."""
     if not isinstance(parsed, dict):
         return
     if isinstance(parsed.get("input"), list):
-        _clear_opaque_items_in_place(parsed["input"], "input")
-    if isinstance(parsed.get("messages"), list):
-        _clear_opaque_items_in_place(parsed["messages"], "messages")
+        _clear_opaque_items_in_place(parsed["input"], "input", provider=provider)
+    if isinstance(parsed.get("messages"), list) and _is_anthropic_provider(provider, model):
+        _clear_opaque_items_in_place(parsed["messages"], "messages", provider="anthropic")
 
 
 def _strip_tool_history_in_place(parsed: dict[str, Any]) -> None:
@@ -240,17 +261,18 @@ def _non_file_tokens(size: estimator.InputSize) -> int:
     return size.fresh + size.cached - size.files
 
 
-def opaque_tokens_in_items(items: Sequence[Any], field: str) -> int:
+def opaque_tokens_in_items(items: Sequence[Any], field: str, *, provider: str = "") -> int:
     """Exact token count attributed to provider-validated opaque reasoning items in ``items``.
 
     Restricts recognition to:
-    - Top-level Responses ``{"type": "reasoning", "encrypted_content": ...}`` when
-      ``field == "input"``.
-    - Direct message content ``{"type": "redacted_thinking", ...}`` blocks when
-      ``field == "messages"``.
+    - Top-level Responses ``{"type": "reasoning", "encrypted_content": "<str>"}``
+      when ``field == "input"``.
+    - Direct assistant message content ``{"type": "redacted_thinking", "data": "<str>"}``
+      blocks (with no ``text`` key) when ``field == "messages"`` and
+      ``provider == "anthropic"``.
 
-    Arbitrary nested lookalike keys inside tool inputs, tool outputs, or message
-    payloads are never treated as opaque reasoning.
+    Arbitrary nested lookalike keys inside tool inputs, tool outputs, user turns,
+    malformed blocks, or OpenAI Chat messages are never treated as opaque.
     """
     if not items:
         return 0
@@ -259,18 +281,16 @@ def opaque_tokens_in_items(items: Sequence[Any], field: str) -> int:
         for item in items:
             if _is_responses_opaque_reasoning(item):
                 total += estimator._count_text_tokens(item["encrypted_content"])
-    elif field == "messages":
+    elif field == "messages" and provider == "anthropic":
         for msg in items:
-            if not isinstance(msg, dict):
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
                 continue
             content = msg.get("content")
             if not isinstance(content, list):
                 continue
             for blk in content:
                 if _is_anthropic_redacted_thinking(blk):
-                    payload = blk.get("data") or blk.get("text") or ""
-                    if isinstance(payload, str):
-                        total += estimator._count_text_tokens(payload)
+                    total += estimator._count_text_tokens(blk["data"])
     return total
 
 
@@ -279,6 +299,7 @@ def decompose_request(
     model: str,
     *,
     window: int | None = None,
+    provider: str = "",
 ) -> ComponentBreakdown:
     """Decompose a request into disjoint standalone input components + output allowance.
 
@@ -300,7 +321,7 @@ def decompose_request(
     raw_allowance = full.unreadable
     full_cached = full.cached
 
-    _clear_opaque_body_in_place(parsed)
+    _clear_opaque_body_in_place(parsed, provider=provider, model=model)
     plain_nf = _non_file_tokens(estimator.measure(parsed, model))
 
     if isinstance(parsed, dict):
@@ -355,7 +376,11 @@ def _has_stored_history(parsed: dict[str, Any], field: str) -> bool:
 
 
 def _extract_plain_turn_text(turn: object, field: str) -> str | None:
-    """Return the text of a single canonical plain-text user turn, or None."""
+    """Return the text of a single canonical plain-text user turn, or None.
+
+    Strictly rejects extra keys (such as ``name``) so hidden content cannot
+    bypass the byte bound.
+    """
     if not isinstance(turn, dict):
         return None
     if field == "contents":
@@ -466,13 +491,29 @@ def _is_low_density_ascii(text: str) -> bool:
     return prose_chars * 100 >= len(text) * 85
 
 
-def _visible_suffix_is_low_density_ascii(visible_items: Sequence[Any], field: str) -> bool:
+def _visible_suffix_is_low_density_ascii(
+    visible_items: Sequence[Any], field: str, *, provider: str = ""
+) -> bool:
     """True when all visible string content in ``visible_items`` is low-density ASCII prose."""
     texts: list[str] = []
     for item in visible_items:
         if not isinstance(item, dict):
             return False
         if item.get("type") == "reasoning":
+            # Only skip pure cleared opaque reasoning items with no visible summary/extra text.
+            extra_keys = set(item) - {"type", "encrypted_content", "id", "status", "summary"}
+            if extra_keys:
+                return False
+            summary = item.get("summary")
+            if not summary:
+                continue
+            if not isinstance(summary, list):
+                return False
+            for part in summary:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    texts.append(part["text"])
+                else:
+                    return False
             continue
         if field == "input":
             if item.get("type") in _RESPONSES_TOOL_TYPES:
@@ -498,7 +539,13 @@ def _visible_suffix_is_low_density_ascii(visible_items: Sequence[Any], field: st
                 for blk in content:
                     if not isinstance(blk, dict):
                         return False
-                    if blk.get("type") == "redacted_thinking":
+                    if (
+                        provider == "anthropic"
+                        and item.get("role") == "assistant"
+                        and blk.get("type") == "redacted_thinking"
+                        and "text" not in blk
+                        and blk.get("data") == ""
+                    ):
                         continue
                     if blk.get("type") == "text" and isinstance(blk.get("text"), str):
                         texts.append(blk["text"])
@@ -542,7 +589,9 @@ def project_shadow(
     - Anchors unchanged prefix opaque items to verified prior provider usage
       ONLY when prefix bytes, route, model, complete usage, and warm cache are
       verified, restricting opaque detection strictly to provider-validated
-      reasoning structures (never nested tool arguments/results).
+      reasoning structures (top-level Responses reasoning items and direct
+      Anthropic assistant ``redacted_thinking`` blocks with string ``data`` and
+      no ``text`` key).
     - Bounds every new visible suffix by its UTF-8 byte length plus framing
       overhead (an upper bound for byte-level BPE tokenizers; SentencePiece
       NFKC expansion of compatibility codepoints such as U+FDFA is a known
@@ -551,7 +600,8 @@ def project_shadow(
       unclamped in both branches so dense suffixes do not inherit baseline
       hard-limit misses (which can exceed ``baseline`` by design).
     - Malformed JSON, lone surrogates, or excessive nesting fall back cleanly
-      to ``baseline`` without raising.
+      to ``baseline`` without raising; ``try/except`` is narrowed strictly to
+      JSON parsing and encoding so programming errors are never masked.
     """
     if route.name in disabled_routes:
         return ShadowProjection(baseline, "rolled_back")
@@ -570,145 +620,152 @@ def project_shadow(
     try:
         reference = json.loads(previous)
         parsed = json.loads(body)
-        if not isinstance(reference, dict) or not isinstance(parsed, dict):
-            return ShadowProjection(baseline, "invalid_json")
-        if reference.get("model") != route.model or parsed.get("model") != route.model:
-            return ShadowProjection(baseline, "model_changed")
-        if _has_stored_history(reference, route.field) or _has_stored_history(parsed, route.field):
-            return ShadowProjection(baseline, "stored_history")
+    except RecursionError:
+        return ShadowProjection(baseline, "invalid_payload")
+    except (ValueError, TypeError):
+        return ShadowProjection(baseline, "invalid_json")
 
-        field = route.field
-        old, new = reference.get(field), parsed.get(field)
-        if (
-            not isinstance(old, list)
-            or not isinstance(new, list)
-            or not old
-            or len(new) <= len(old)
-        ):
-            return ShadowProjection(baseline, "history_shape")
+    if not isinstance(reference, dict) or not isinstance(parsed, dict):
+        return ShadowProjection(baseline, "invalid_json")
+    if reference.get("model") != route.model or parsed.get("model") != route.model:
+        return ShadowProjection(baseline, "model_changed")
+    if _has_stored_history(reference, route.field) or _has_stored_history(parsed, route.field):
+        return ShadowProjection(baseline, "stored_history")
 
-        # Byte-exact prefix verification preserves tool order, key order, system
-        # prompts, and unchanged prefix opaque payloads.
-        prefix_body = {**parsed, field: new[: len(old)]}
-        if canonical_encode(prefix_body) != previous or canonical_encode(parsed) != body:
-            return ShadowProjection(baseline, "prefix_changed")
+    field = route.field
+    old, new = reference.get(field), parsed.get(field)
+    if not isinstance(old, list) or not isinstance(new, list) or not old or len(new) <= len(old):
+        return ShadowProjection(baseline, "history_shape")
 
-        prior_total = prior_counts[0]
-        suffix_items = new[len(old) :]
-        prefix_opaque = opaque_tokens_in_items(old, field)
-        new_opaque = opaque_tokens_in_items(suffix_items, field)
+    # Byte-exact prefix verification preserves tool order, key order, system
+    # prompts, and unchanged prefix opaque payloads.
+    prefix_body = {**parsed, field: new[: len(old)]}
+    try:
+        encoded_prefix = canonical_encode(prefix_body)
+        encoded_body = canonical_encode(parsed)
+    except (ValueError, TypeError, RecursionError):
+        return ShadowProjection(baseline, "invalid_payload")
+    if encoded_prefix != previous or encoded_body != body:
+        return ShadowProjection(baseline, "prefix_changed")
 
-        # Branch A: plain continuation without unchanged prefix opaque items.
-        if prefix_opaque == 0:
-            if new_opaque > 0 or len(suffix_items) != 1 or _contains_media_or_file(suffix_items):
-                return ShadowProjection(
-                    baseline, "unsupported_suffix", new_opaque_tokens=new_opaque
-                )
-            text = _extract_plain_turn_text(suffix_items[0], field)
-            growth = len(body) - len(previous)
+    prior_total = prior_counts[0]
+    suffix_items = new[len(old) :]
+    prefix_opaque = opaque_tokens_in_items(old, field, provider=route.provider)
+    new_opaque = opaque_tokens_in_items(suffix_items, field, provider=route.provider)
+
+    # Branch A: plain continuation without unchanged prefix opaque items.
+    if prefix_opaque == 0:
+        if new_opaque > 0 or len(suffix_items) != 1 or _contains_media_or_file(suffix_items):
+            return ShadowProjection(baseline, "unsupported_suffix", new_opaque_tokens=new_opaque)
+        text = _extract_plain_turn_text(suffix_items[0], field)
+        growth = len(body) - len(previous)
+        try:
             text_bytes = len(text.encode("utf-8")) if isinstance(text, str) else 0
-            if not (
-                isinstance(text, str)
-                and text.isprintable()
-                and 0 < len(text) <= max_plain_suffix_chars
-                and 0 < text_bytes <= max_plain_suffix_bytes
-                and 0 < growth <= max_plain_suffix_bytes + 128
-            ):
-                return ShadowProjection(baseline, "unsupported_suffix")
-            if not projection or projection.counted_tokens != prior_total:
-                return ShadowProjection(baseline, "anchor_mismatch")
-            suffix_est = projection.input_tokens - prior_total
-            if (
-                not 0 < suffix_est <= growth
-                or projection.unreadable_tokens
-                or projection.new_file_tokens
-            ):
-                return ShadowProjection(baseline, "unbounded_suffix", suffix_est_tokens=suffix_est)
-
-            suffix_upper = max(suffix_est, text_bytes + plain_framing_tokens)
-            anchored_total = prior_total + suffix_upper
-            if _is_low_density_ascii(text):
-                candidate = min(baseline, anchored_total)
-                capped = anchored_total > baseline
-            else:
-                candidate = anchored_total
-                capped = False
-            return ShadowProjection(
-                projected_input_tokens=candidate,
-                reason="paired",
-                anchored=True,
-                prefix_opaque_tokens=0,
-                new_opaque_tokens=0,
-                suffix_est_tokens=suffix_est,
-                suffix_upper_tokens=suffix_upper,
-                capped_by_baseline=capped,
-            )
-
-        # Branch B: verified continuation with unchanged prefix opaque items.
-        if not _is_supported_opaque_route_suffix(suffix_items, field):
-            return ShadowProjection(
-                baseline,
-                "unsupported_suffix",
-                prefix_opaque_tokens=prefix_opaque,
-                new_opaque_tokens=new_opaque,
-            )
+        except UnicodeEncodeError:
+            return ShadowProjection(baseline, "invalid_payload")
+        if not (
+            isinstance(text, str)
+            and text.isprintable()
+            and 0 < len(text) <= max_plain_suffix_chars
+            and 0 < text_bytes <= max_plain_suffix_bytes
+            and 0 < growth <= max_plain_suffix_bytes + 128
+        ):
+            return ShadowProjection(baseline, "unsupported_suffix")
         if not projection or projection.counted_tokens != prior_total:
-            return ShadowProjection(
-                baseline,
-                "anchor_mismatch",
-                prefix_opaque_tokens=prefix_opaque,
-                new_opaque_tokens=new_opaque,
-            )
-        if projection.unreadable_tokens or projection.new_file_tokens:
-            return ShadowProjection(
-                baseline,
-                "unbounded_suffix",
-                prefix_opaque_tokens=prefix_opaque,
-                new_opaque_tokens=new_opaque,
-            )
-
+            return ShadowProjection(baseline, "anchor_mismatch")
         suffix_est = projection.input_tokens - prior_total
-        if suffix_est < 0:
-            return ShadowProjection(
-                baseline,
-                "unbounded_suffix",
-                prefix_opaque_tokens=prefix_opaque,
-                new_opaque_tokens=new_opaque,
-            )
+        if (
+            not 0 < suffix_est <= growth
+            or projection.unreadable_tokens
+            or projection.new_file_tokens
+        ):
+            return ShadowProjection(baseline, "unbounded_suffix", suffix_est_tokens=suffix_est)
 
-        visible_suffix_copy = copy.deepcopy(list(suffix_items))
-        _clear_opaque_items_in_place(visible_suffix_copy, field)
-        visible_suffix_bytes = len(canonical_encode(visible_suffix_copy))
-        if visible_suffix_bytes > max_opaque_route_suffix_bytes:
-            return ShadowProjection(
-                baseline,
-                "suffix_over_bound",
-                prefix_opaque_tokens=prefix_opaque,
-                new_opaque_tokens=new_opaque,
-                suffix_est_tokens=suffix_est,
-                suffix_upper_tokens=visible_suffix_bytes + new_opaque,
-            )
-
-        suffix_est_non_opaque = max(0, suffix_est - new_opaque)
-        visible_suffix_upper = max(suffix_est_non_opaque, visible_suffix_bytes)
-        suffix_upper = visible_suffix_upper + new_opaque
+        suffix_upper = max(suffix_est, text_bytes + plain_framing_tokens)
         anchored_total = prior_total + suffix_upper
-        if _visible_suffix_is_low_density_ascii(visible_suffix_copy, field):
+        if _is_low_density_ascii(text):
             candidate = min(baseline, anchored_total)
             capped = anchored_total > baseline
         else:
             candidate = anchored_total
             capped = False
-        reason = "paired_with_new_opaque" if new_opaque > 0 else "paired"
         return ShadowProjection(
             projected_input_tokens=candidate,
-            reason=reason,
+            reason="paired",
             anchored=True,
-            prefix_opaque_tokens=prefix_opaque,
-            new_opaque_tokens=new_opaque,
+            prefix_opaque_tokens=0,
+            new_opaque_tokens=0,
             suffix_est_tokens=suffix_est,
             suffix_upper_tokens=suffix_upper,
             capped_by_baseline=capped,
         )
-    except (ValueError, TypeError, UnicodeEncodeError, RecursionError):
+
+    # Branch B: verified continuation with unchanged prefix opaque items.
+    if not _is_supported_opaque_route_suffix(suffix_items, field):
+        return ShadowProjection(
+            baseline,
+            "unsupported_suffix",
+            prefix_opaque_tokens=prefix_opaque,
+            new_opaque_tokens=new_opaque,
+        )
+    if not projection or projection.counted_tokens != prior_total:
+        return ShadowProjection(
+            baseline,
+            "anchor_mismatch",
+            prefix_opaque_tokens=prefix_opaque,
+            new_opaque_tokens=new_opaque,
+        )
+    if projection.unreadable_tokens or projection.new_file_tokens:
+        return ShadowProjection(
+            baseline,
+            "unbounded_suffix",
+            prefix_opaque_tokens=prefix_opaque,
+            new_opaque_tokens=new_opaque,
+        )
+
+    suffix_est = projection.input_tokens - prior_total
+    if suffix_est < 0:
+        return ShadowProjection(
+            baseline,
+            "unbounded_suffix",
+            prefix_opaque_tokens=prefix_opaque,
+            new_opaque_tokens=new_opaque,
+        )
+
+    try:
+        visible_suffix_copy = copy.deepcopy(list(suffix_items))
+        _clear_opaque_items_in_place(visible_suffix_copy, field, provider=route.provider)
+        visible_suffix_bytes = len(canonical_encode(visible_suffix_copy))
+    except (ValueError, TypeError, RecursionError):
         return ShadowProjection(baseline, "invalid_payload")
+    if visible_suffix_bytes > max_opaque_route_suffix_bytes:
+        return ShadowProjection(
+            baseline,
+            "suffix_over_bound",
+            prefix_opaque_tokens=prefix_opaque,
+            new_opaque_tokens=new_opaque,
+            suffix_est_tokens=suffix_est,
+            suffix_upper_tokens=visible_suffix_bytes + new_opaque,
+        )
+
+    suffix_est_non_opaque = max(0, suffix_est - new_opaque)
+    visible_suffix_upper = max(suffix_est_non_opaque, visible_suffix_bytes)
+    suffix_upper = visible_suffix_upper + new_opaque
+    anchored_total = prior_total + suffix_upper
+    if _visible_suffix_is_low_density_ascii(visible_suffix_copy, field, provider=route.provider):
+        candidate = min(baseline, anchored_total)
+        capped = anchored_total > baseline
+    else:
+        candidate = anchored_total
+        capped = False
+    reason = "paired_with_new_opaque" if new_opaque > 0 else "paired"
+    return ShadowProjection(
+        projected_input_tokens=candidate,
+        reason=reason,
+        anchored=True,
+        prefix_opaque_tokens=prefix_opaque,
+        new_opaque_tokens=new_opaque,
+        suffix_est_tokens=suffix_est,
+        suffix_upper_tokens=suffix_upper,
+        capped_by_baseline=capped,
+    )
