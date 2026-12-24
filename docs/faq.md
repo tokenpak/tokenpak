@@ -244,8 +244,8 @@ Check `tokenpak home path` and any `TOKENPAK_HOME` override first.
 Run calibration first:
 
 ```bash
-tokenpak calibrate ~/vault --max-workers 8 --rounds 2
-tokenpak index ~/vault --auto-workers
+tokenpak calibrate ~/notes --max-workers 8 --rounds 2
+tokenpak index ~/notes --auto-workers
 ```
 
 ### Vault search returns irrelevant results
@@ -254,7 +254,7 @@ Re-index your vault and try a narrower query. Replace the example with
 terms from your files.
 
 ```bash
-tokenpak index ~/vault
+tokenpak index ~/notes
 tokenpak search "violet checkerboard" --top-k 3 --budget 256
 ```
 

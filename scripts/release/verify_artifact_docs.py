@@ -28,9 +28,11 @@ from pathlib import Path
 GUIDES = (
     "README.md",
     "docs/quickstart.md",
+    "docs/getting-started.md",
     "docs/DEPLOYMENT.md",
     "docs/faq.md",
     "docs/guides/proxy-setup.md",
+    "docs/guides/recipes.md",
     "docs/onboarding.md",
     "docs/telemetry.md",
     "docs/guides/telemetry.md",
@@ -414,8 +416,11 @@ def verify(args):
         package = json.loads(read(location + "/package.json"))
         _require(package["name"] == "tokenpak" and package["private"] is True, "review npm scope")
         npm[location] = package["name"]
-    supported = re.findall(r"(?m)^\|\s*([\d.]+x)\b[^|]*\|\s*✅", read("SECURITY.md"))
-    if supported != [line]:
+    security = read("SECURITY.md")
+    minor = published.rsplit(".", 1)[0]
+    supported = re.findall(r"(?m)^\|\s*([\d.]+x)\b[^|]*\|\s*✅", security)
+    unsupported_rows = re.findall(r"(?m)^\|\s*<\s*([\d.]+)\b[^|]*\|\s*❌", security)
+    if supported != [line] or (unsupported_rows and unsupported_rows != [minor]):
         errors.append(f"SECURITY.md expected only {line} per supplied public wheel")
     examples = []
     for path in GUIDES:
