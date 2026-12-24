@@ -9,10 +9,10 @@ import json
 import subprocess
 import sys
 from collections.abc import Iterator
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
-import jsonschema
 import pytest
 
 from tokenpak._cli_core import _build_validate_parser, cmd_validate
@@ -310,7 +310,12 @@ def _full_pack() -> dict[str, Any]:
     return pack
 
 
+@pytest.mark.skipif(
+    find_spec("jsonschema") is None, reason="Independent Draft 7 check needs jsonschema"
+)
 def test_schema_reader_agrees_with_jsonschema() -> None:
+    import jsonschema
+
     reference = jsonschema.Draft7Validator(SCHEMA)
     pack = _full_pack()
     junk = [None, True, 0, -1, 1.5, 2.0, 10**400, "", "x", "a b", "x" * 600, [], {}]
