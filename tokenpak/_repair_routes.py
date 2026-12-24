@@ -12,6 +12,7 @@ __all__: list[str] = []
 
 _OPENAI = "openai-api-base"
 _ANTHROPIC = "anthropic-api-base"
+_CURSOR_KEYS = ("cursor.general.openaiBaseUrl", "cursor.general.anthropicBaseUrl")
 _MODELS = {
     "tokenpak-sonnet": ("anthropic", "claude-sonnet-4-6"),
     "tokenpak-opus": ("anthropic", "claude-opus-4-7"),
@@ -91,10 +92,24 @@ def _continue(raw: bytes) -> tuple[dict, dict[str, int]]:
     return data, titles
 
 
+def _cursor(raw: bytes) -> dict:
+    text = _text(raw)
+    try:
+        data = _DECODER.decode(text) if text else {}
+        json.dumps(data, ensure_ascii=False).encode("utf-8")
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid or ambiguous Cursor JSON") from None
+    if type(data) is not dict:
+        raise ValueError("Expected a Cursor JSON object")
+    return data
+
+
 def has_managed_route(client: str, raw: bytes) -> bool:
     """Recognize possible routes without inferring who installed them."""
     if client == "aider":
         return bool({_OPENAI, _ANTHROPIC}.intersection(_aider(raw)[1]))
+    if client == "cursor":
+        return bool(set(_CURSOR_KEYS).intersection(_cursor(raw)))
     if client != "continue":
         raise ValueError("Unknown route client")
     return bool(_MODELS.keys() & _continue(raw)[1].keys())
@@ -131,6 +146,17 @@ def installed(client: str, prior: bytes, proxy_url: str) -> bytes:
             return prior
         newline = "\r\n" if b"\r\n" in prior else "\n"
         return (newline.join(after) + newline).encode()
+    if client == "cursor":
+        data = _cursor(prior)
+        changed = False
+        for key, value in (
+            ("cursor.general.openaiBaseUrl", openai),
+            ("cursor.general.anthropicBaseUrl", proxy_url),
+        ):
+            if data.get(key) != value:
+                data[key] = value
+                changed = True
+        return (json.dumps(data, indent=2) + "\n").encode() if changed else prior
     if client != "continue":
         raise ValueError("Unknown route client")
     data, titles = _continue(prior)
@@ -258,10 +284,56 @@ def _restore_continue(prior: bytes, applied: bytes, current: bytes) -> tuple[byt
     return result.encode(), len(edits), unresolved
 
 
+def _restore_cursor(prior: bytes, applied: bytes, current: bytes) -> tuple[bytes, int, int]:
+    before = _cursor(prior)
+    wrote = _cursor(applied)
+    data = _cursor(current)
+    url = wrote.get("cursor.general.anthropicBaseUrl")
+    if not isinstance(url, str):
+        raise ValueError("Missing Cursor installation record")
+    if installed("cursor", prior, url) != applied:
+        raise ValueError("Inconsistent Cursor installation record")
+    prior_text = _text(prior)
+    prior_spans = _spans(prior_text, prior_text.index("{")) if before else []
+    prior_keys = list(before)
+    current_keys = list(data)
+    edits: dict[int, str | None] = {}
+    unresolved = 0
+    for key in _CURSOR_KEYS:
+        had_old = key in before
+        old = before.get(key)
+        new = wrote[key]
+        has_now = key in data
+        now = data.get(key)
+        if (
+            (had_old and old == new)
+            or (had_old and has_now and now == old)
+            or (not had_old and not has_now)
+        ):
+            continue
+        if not has_now or now != new:
+            unresolved += 1
+            continue
+        replacement = None
+        if had_old:
+            start, _, end = prior_spans[prior_keys.index(key)]
+            replacement = prior_text[start:end]
+        edits[current_keys.index(key)] = replacement
+    if current == applied:
+        return prior, len(edits), unresolved
+    if not edits:
+        return current, 0, unresolved
+    text = _text(current)
+    result = _splice(text, text.index("{"), edits)
+    return result.encode(), len(edits), unresolved
+
+
 def restore(client: str, prior: bytes, applied: bytes, current: bytes) -> tuple[bytes, int, int]:
     """Return proposed bytes, restored item count and unresolved item count."""
     if client == "aider":
         return _restore_aider(prior, applied, current)
     if client == "continue":
         return _restore_continue(prior, applied, current)
+    if client == "cursor":
+        return _restore_cursor(prior, applied, current)
     raise ValueError("Unknown route client")

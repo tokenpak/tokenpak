@@ -266,11 +266,116 @@ def _audit_guard_bypassed_proxy_unhealthy(session_id: str | None) -> None:
         _log.debug("tokenpak: spend-guard bypass audit write failed: %s", exc)
 
 
+def _same_codex_endpoint(left: object, right: str) -> bool:
+    """Compare two HTTP(S) URLs by scheme, host, port and path without DNS."""
+    from urllib.parse import urlsplit
+
+    if not isinstance(left, str) or not left.strip():
+        return False
+    if left == right:
+        return True
+    try:
+        a, b = urlsplit(left.strip()), urlsplit(right.strip())
+        pa, pb = a.port, b.port
+    except ValueError:
+        return False
+    if not a.scheme or not a.hostname or not b.scheme or not b.hostname:
+        return False
+    defaults = {"http": 80, "https": 443}
+    aliases = {"localhost": "127.0.0.1"}
+    ka = (
+        a.scheme.lower(),
+        a.username,
+        a.password,
+        aliases.get(a.hostname.lower(), a.hostname.lower()),
+        pa if pa is not None else defaults.get(a.scheme.lower()),
+        a.path.rstrip("/"),
+        a.query,
+        a.fragment,
+    )
+    kb = (
+        b.scheme.lower(),
+        b.username,
+        b.password,
+        aliases.get(b.hostname.lower(), b.hostname.lower()),
+        pb if pb is not None else defaults.get(b.scheme.lower()),
+        b.path.rstrip("/"),
+        b.query,
+        b.fragment,
+    )
+    return ka == kb
+
+
+def _existing_codex_gateway(
+    args: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    config_path: Path | None = None,
+    proxy_base_url: str | None = None,
+) -> str | None:
+    """Return where an unowned Codex gateway is configured, or None.
+
+    Checks CLI overrides, process env ``OPENAI_BASE_URL``, and ``config.toml``
+    without touching any files or making network/DNS requests. Never returns
+    the raw gateway address or credentials.
+    """
+    if _has_model_route_override(args):
+        return "command-line arguments"
+    src_env = os.environ if env is None else env
+    target = (
+        proxy_base_url.rstrip("/") if proxy_base_url else _endpoint.proxy_base_url(src_env)
+    ) + "/v1"
+    inherited = (src_env.get("OPENAI_BASE_URL") or "").strip()
+    if inherited and not _same_codex_endpoint(inherited, target):
+        return "the current environment"
+
+    cfg_path = config_path
+    if cfg_path is None:
+        codex_home = (src_env.get("CODEX_HOME") or "").strip()
+        if codex_home:
+            cfg_path = Path(codex_home).expanduser() / "config.toml"
+    if cfg_path is None or not cfg_path.exists():
+        return None
+    try:
+        try:
+            import tomllib  # py311+
+        except ModuleNotFoundError:  # pragma: no cover
+            import tomli as tomllib  # type: ignore[no-redef]
+
+        cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return "Codex config.toml"
+    if not isinstance(cfg, dict):
+        return "Codex config.toml"
+    openai_base = cfg.get("openai_base_url")
+    if openai_base not in (None, "") and not _same_codex_endpoint(openai_base, target):
+        return "Codex config.toml"
+    provider = cfg.get("model_provider")
+    if provider is not None:
+        if not isinstance(provider, str) or (
+            provider.strip() and provider.strip() not in ("openai", "tokenpak", "tokenpak_local")
+        ):
+            return "Codex config.toml"
+    providers = cfg.get("model_providers")
+    if isinstance(providers, dict):
+        active = provider.strip() if isinstance(provider, str) and provider.strip() else "openai"
+        entry = providers.get(active)
+        if isinstance(entry, dict):
+            base_url = entry.get("base_url")
+            if base_url not in (None, "") and not _same_codex_endpoint(base_url, target):
+                return "Codex config.toml"
+    return None
+
+
 def _with_tokenpak_proxy_route(
-    args: list[str], *, session_id: str | None = None
+    args: list[str],
+    *,
+    session_id: str | None = None,
+    env: dict[str, str] | None = None,
+    config_path: Path | None = None,
 ) -> tuple[list[str], bool]:
     """Route native Codex through a healthy local proxy unless user-overridden."""
-    if _has_model_route_override(args):
+    if _existing_codex_gateway(args, env=env, config_path=config_path) is not None:
         return list(args), False
     if not _local_proxy_is_healthy():
         _audit_guard_bypassed_proxy_unhealthy(session_id)
@@ -1088,7 +1193,10 @@ def main(
             env,
         )
         forwarded, proxy_routed = _with_tokenpak_proxy_route(
-            forwarded, session_id=run_id or session_dir.name
+            forwarded,
+            session_id=run_id or session_dir.name,
+            env=env,
+            config_path=paths.config,
         )
         setup["traffic_routing"] = "tokenpak_local_proxy" if proxy_routed else "client_default"
         env["TOKENPAK_FORECAST_PROXY"] = _tokenpak_openai_base_url()
@@ -1104,7 +1212,10 @@ def main(
             forwarded = [*_native_footer.options(), *forwarded]
             # The footer shows how Codex pays. A route of the user can pay otherwise.
             connection = _native_footer.CONNECTION
-            if not env.get(connection, "").strip() and not _has_model_route_override(args):
+            if (
+                not env.get(connection, "").strip()
+                and _existing_codex_gateway(args, env=env, config_path=paths.config) is None
+            ):
                 if way := _native_footer.sign_in(binary="codex", home=paths.home, environ=env):
                     env[connection] = way
         if mcp_registered:

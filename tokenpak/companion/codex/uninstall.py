@@ -23,6 +23,7 @@ from . import _files
 from . import agents_md as _agents_md
 from . import hooks as _hooks
 from .hooks import TOKENPAK_HOOK_MARKER as TOKENPAK_HOOK_MARKER
+from .mcp_config import _MCP_NOT_CHECKED as _MCP_NOT_CHECKED
 from .mcp_config import SERVER_NAME
 from .mcp_config import _unregister as mcp_unregister
 from .rates_snapshot import default_snapshot_path

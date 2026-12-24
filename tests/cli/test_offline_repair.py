@@ -336,13 +336,21 @@ def test_growing_past_read_limit_refuses_before_backup_or_replacement(
 def test_oversized_repair_result_cannot_be_confirmed(home, monkeypatch, client):
     target, receipt = repair._paths(client)
     old = b"https://prior.invalid/" + b"x" * 1800
-    target.write_bytes(
+    prior = (
         b"openai-api-base: " + old + b"\n"
         if client == "aider"
         else b'{"models":[{"title":"tokenpak-opus","apiBase":"' + old + b'"}]}\n'
     )
-    applied = CALLS[client](URL)
-    assert applied.ok
+    # Seed a legacy pre-TRU-02 installation over a prior custom gateway so
+    # oversized-restore protection remains verified while new installs refuse it.
+    target.write_bytes(prior)
+    assert not CALLS[client](URL).ok
+    assert target.read_bytes() == prior
+    backup = target.with_name(target.name + ".bak.1000")
+    backup.write_bytes(prior)
+    applied = repair.installed(client, prior, URL)
+    target.write_bytes(applied)
+    receipt.write_bytes(repair._json(repair._entry(client, backup, URL, applied)))
     target.write_bytes(target.read_bytes() + b" " * 2048)
     old_token = repair._inspect(client)["confirmation"]
     before = snapshot(home)
@@ -575,3 +583,369 @@ def test_evidence_rechecked_after_settings_flush(home, client, monkeypatch, oper
         assert not CALLS[client](address).ok
     assert count >= 2 and target.read_bytes() == before
     assert to_edit.read_bytes() == b"unrelated edit"
+
+
+def test_cursor_offline_repair_preview_confirm_interrupted_and_unknown(
+    tmp_path, monkeypatch, capsys
+):
+    """Cursor supports offline preview, scoped confirmation, interruption recovery, and unknown safety."""
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / ".tpk"))
+    cursor_path = tmp_path / "Cursor" / "User" / "settings.json"
+    cursor_path.parent.mkdir(parents=True)
+    monkeypatch.setattr(integrate, "_cursor_settings_path", lambda: cursor_path)
+    monkeypatch.setattr(repair, "_cursor_settings_path", lambda: cursor_path)
+
+    original = b'{"editor.fontSize": 14, "workbench.colorTheme": "Nord"}\n'
+    cursor_path.write_bytes(original)
+    assert integrate._apply_cursor(URL).ok
+    assert integrate._apply_cursor("http://127.0.0.1:57963").ok
+
+    # Preview via CLI is read-only and reports 2 owned Cursor keys.
+    before_preview = snapshot(tmp_path)
+    preview = command(capsys, "--client", "cursor")
+    assert snapshot(tmp_path) == before_preview
+    assert preview["routes"] == [
+        {
+            "client": "cursor",
+            "status": "preview",
+            "changes": 2,
+            "unresolved": 0,
+            "confirmation": preview["routes"][0]["confirmation"],
+        }
+    ]
+
+    # Simulated interruption during repair requires a fresh preview and still restores cleanly.
+    token = preview["routes"][0]["confirmation"]
+    real_replace = repair._replace
+    calls = 0
+
+    def fail_second(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("simulated interruption")
+        return real_replace(*args)
+
+    with monkeypatch.context() as m:
+        m.setattr(repair, "_replace", fail_second)
+        with pytest.raises(OSError):
+            repair._inspect("cursor", token, target=cursor_path)
+
+    repreview = command(capsys, "--client", "cursor")
+    repaired = command(
+        capsys, "--client", "cursor", "--confirm", repreview["routes"][0]["confirmation"]
+    )
+    assert repaired["routes"][0]["status"] == "restored"
+    assert cursor_path.read_bytes() == original
+    assert not repair.has_managed_route("cursor", cursor_path.read_bytes())
+
+    # Unknown ownership (no receipt) stays untouched byte-for-byte.
+    _, receipt = repair._paths("cursor", target=cursor_path)
+    receipt.unlink()
+    unowned = repair.installed("cursor", original, URL)
+    cursor_path.write_bytes(unowned)
+    before_unowned = snapshot(tmp_path)
+    unverified = command(capsys, "--client", "cursor", expected=1)
+    assert unverified["routes"][0]["status"] == "unverified"
+    assert snapshot(tmp_path) == before_unowned
+
+
+def test_runtime_offline_proof_via_sys_addaudithook(tmp_path, monkeypatch):
+    """Subprocess proof with sys.addaudithook: zero network/DNS/subprocess events during repair."""
+    import sqlite3
+    import sys
+    from contextlib import closing
+
+    home = tmp_path / "home"
+    home.mkdir()
+    cursor_dir = (
+        home / "AppData" / "Cursor" / "User"
+        if os.name == "nt"
+        else home / ".config" / "Cursor" / "User"
+    )
+    cursor_dir.mkdir(parents=True)
+    cursor_settings = cursor_dir / "settings.json"
+    cursor_original = b'{"editor.fontSize": 16}\n'
+    cursor_settings.write_bytes(cursor_original)
+
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("APPDATA", str(home / "AppData"))
+    monkeypatch.setenv("TOKENPAK_HOME", str(home / ".tpk"))
+    monkeypatch.setattr(integrate, "_cursor_settings_path", lambda: cursor_settings)
+
+    for client, original in FILES.items():
+        path, _ = repair._paths(client)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(original)
+        assert CALLS[client](URL).ok
+    assert integrate._apply_cursor(URL).ok
+
+    # Populate offline SQLite stores and upstream recovery JSON so inventory exercises all readers.
+    tpk = home / ".tpk"
+    tpk.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(tpk / "spend_guard.db")) as db:
+        db.execute(
+            "CREATE TABLE pending_requests(status TEXT, expires_at REAL, raw_request_blob BLOB)"
+        )
+        db.execute("INSERT INTO pending_requests VALUES ('expired', 1, ?)", (b"fixture",))
+        db.commit()
+    rec_dir = tpk / "recovery" / "upstream"
+    rec_dir.mkdir(parents=True, exist_ok=True)
+    (rec_dir / "req-1.json").write_text(
+        json.dumps({"request_id": "req-1", "body_bytes": 4, "body_sha256": "a" * 64}),
+        encoding="utf-8",
+    )
+
+    repo_root = str(Path(__file__).resolve().parents[2])
+    probe = """
+import contextlib, io, json, sys
+
+FORBIDDEN = (
+    "socket.connect",
+    "socket.create_connection",
+    "socket.getaddrinfo",
+    "subprocess.Popen",
+    "os.system",
+    "urllib.Request",
+)
+events = []
+
+def hook(name, args):
+    if name in FORBIDDEN:
+        events.append(name)
+
+sys.addaudithook(hook)
+
+from tokenpak import _offline_repair as repair
+
+def run_cli(argv):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = repair.main(argv)
+    return code, json.loads(buf.getvalue())
+
+inv_code, inv = run_cli([])
+results = {"inventory_code": inv_code, "clients": {}}
+for client in ("aider", "continue", "cursor"):
+    p_code, preview = run_cli(["--client", client])
+    token = preview["routes"][0]["confirmation"]
+    c_code, confirmed = run_cli(["--client", client, "--confirm", token])
+    results["clients"][client] = {
+        "preview_code": p_code,
+        "confirm_code": c_code,
+        "status": confirmed["routes"][0]["status"],
+        "changes": confirmed["routes"][0]["changes"],
+    }
+results["forbidden_events"] = events
+print(json.dumps(results))
+"""
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "APPDATA": str(home / "AppData"),
+        "TOKENPAK_HOME": str(home / ".tpk"),
+        "PYTHONPATH": repo_root,
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["forbidden_events"] == [], (
+        f"Unexpected external audit events: {data['forbidden_events']}"
+    )
+    assert data["clients"]["aider"] == {
+        "preview_code": 0,
+        "confirm_code": 0,
+        "status": "restored",
+        "changes": 2,
+    }
+    assert data["clients"]["continue"] == {
+        "preview_code": 0,
+        "confirm_code": 0,
+        "status": "restored",
+        "changes": 3,
+    }
+    assert data["clients"]["cursor"] == {
+        "preview_code": 0,
+        "confirm_code": 0,
+        "status": "restored",
+        "changes": 2,
+    }
+    assert (home / ".aider.conf.yml").read_bytes() == FILES["aider"]
+    assert (home / ".continue" / "config.json").read_bytes() == FILES["continue"]
+    assert cursor_settings.read_bytes() == cursor_original
+
+
+def test_audit_hook_probe_is_not_vacuous():
+    """Negative self-check proving sys.addaudithook catches socket/subprocess calls."""
+    import sys
+
+    probe = """
+import json, socket, subprocess, sys
+events = []
+def hook(name, args):
+    if name in ("socket.connect", "socket.create_connection", "socket.getaddrinfo", "subprocess.Popen"):
+        events.append(name)
+sys.addaudithook(hook)
+try:
+    socket.getaddrinfo("127.0.0.1", 80)
+except OSError:
+    pass
+try:
+    s = socket.socket()
+    s.settimeout(0.01)
+    try:
+        s.connect(("127.0.0.1", 1))
+    except OSError:
+        pass
+    finally:
+        s.close()
+except OSError:
+    pass
+try:
+    subprocess.Popen([sys.executable, "-c", "pass"]).wait(timeout=5)
+except OSError:
+    pass
+print(json.dumps(sorted(set(events))))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    caught = set(json.loads(proc.stdout))
+    assert {"socket.connect", "socket.getaddrinfo", "subprocess.Popen"} <= caught
+
+
+def test_all_six_clients_zero_stale_owned_routes_and_user_bytes_preserved(
+    tmp_path, monkeypatch, capsys
+):
+    """TRU-03 matrix across Aider (2), Continue (3), Cursor (2), Claude, Codex, and Gemini."""
+    from tokenpak.cli.commands import install, uninstall
+    from tokenpak.companion.codex import agents_md as codex_agents_md
+    from tokenpak.companion.codex import mcp_config as codex_mcp
+    from tokenpak.companion.codex import uninstall as codex_uninstall
+    from tokenpak.companion.config import CompanionConfig
+    from tokenpak.companion.gemini import launcher as gemini_launcher
+    from tokenpak.companion.gemini import uninstall as gemini_uninstall
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("APPDATA", str(home / "AppData"))
+    monkeypatch.setenv("TOKENPAK_HOME", str(home / ".tpk"))
+    monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "shared")
+    monkeypatch.setenv("TOKENPAK_GEMINI_CONFIG_DIR", str(home / ".gemini"))
+    monkeypatch.setenv("TOKENPAK_ANTIGRAVITY_CONFIG_DIR", str(home / ".gemini" / "config"))
+    monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", str(home / ".tpk" / "companion"))
+    for var in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "ANTHROPIC_API_BASE", "OPENAI_API_BASE"):
+        monkeypatch.delenv(var, raising=False)
+
+    # 1. Aider (2 routes) + 2. Continue (3 entries) + 3. Cursor (2 routes)
+    cursor_path = home / "Cursor" / "User" / "settings.json"
+    cursor_path.parent.mkdir(parents=True)
+    monkeypatch.setattr(integrate, "_cursor_settings_path", lambda: cursor_path)
+    monkeypatch.setattr(repair, "_cursor_settings_path", lambda: cursor_path)
+    cursor_prior = b'{"editor.fontSize": 15}\n'
+    cursor_path.write_bytes(cursor_prior)
+    for client, raw in FILES.items():
+        p, _ = repair._paths(client)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(raw)
+        assert CALLS[client](URL).ok
+        assert CALLS[client]("http://127.0.0.1:57964").ok
+    assert integrate._apply_cursor(URL).ok
+    assert integrate._apply_cursor("http://127.0.0.1:57964").ok
+    for client in ("aider", "continue", "cursor"):
+        prev = command(capsys, "--client", client)
+        res = command(capsys, "--client", client, "--confirm", prev["routes"][0]["confirmation"])
+        assert res["routes"][0]["status"] == "restored"
+    assert (home / ".aider.conf.yml").read_bytes() == FILES["aider"]
+    assert (home / ".continue" / "config.json").read_bytes() == FILES["continue"]
+    assert cursor_path.read_bytes() == cursor_prior
+    assert not repair.has_managed_route("aider", (home / ".aider.conf.yml").read_bytes())
+    assert not repair.has_managed_route(
+        "continue", (home / ".continue" / "config.json").read_bytes()
+    )
+    assert not repair.has_managed_route("cursor", cursor_path.read_bytes())
+
+    # 4. Claude (install twice with tier -> user edit unrelated key -> soft uninstall -> zero owned keys)
+    claude_path = home / ".claude" / "settings.json"
+    claude_path.parent.mkdir(parents=True)
+    claude_path.write_text(
+        json.dumps({"env": {"KEEP": "yes"}, "permissions": {"defaultMode": "plan"}})
+    )
+    args = Namespace(
+        client="claude-code",
+        proxy_url=URL,
+        apply=True,
+        revert=False,
+        all=False,
+        tier="strict",
+        yes=True,
+    )
+    assert integrate.run_integrate(args) == 0
+    assert integrate.run_integrate(args) == 0
+    live_claude = json.loads(claude_path.read_bytes())
+    live_claude["theme"] = "light"
+    claude_path.write_text(json.dumps(live_claude))
+    status, _ = uninstall._unroute_settings()
+    assert status == "done"
+    after_claude = json.loads(claude_path.read_bytes())
+    assert after_claude == {
+        "env": {"KEEP": "yes"},
+        "permissions": {"defaultMode": "plan"},
+        "theme": "light",
+    }
+
+    # 5. Codex (appended user rule in AGENTS.md survives install + uninstall even when codex raises OSError)
+    codex_home = home / ".codex"
+    codex_home.mkdir(parents=True)
+    agents_file = codex_agents_md._install_agents_md(target="global", codex_home=codex_home)
+    user_rule = "\n# User appended rule\nAlways keep this rule intact.\n"
+    agents_file.write_text(agents_file.read_text(encoding="utf-8") + user_rule, encoding="utf-8")
+    codex_agents_md._install_agents_md(target="global", codex_home=codex_home)
+    monkeypatch.setattr(
+        codex_mcp.subprocess,
+        "run",
+        lambda *a, **kw: (_ for _ in ()).throw(PermissionError("unreadable PATH")),
+    )
+    rc = codex_uninstall._run_global()
+    assert rc is None  # local cleanup succeeded, MCP reported as unchecked
+    remaining_agents = agents_file.read_text(encoding="utf-8")
+    assert "Always keep this rule intact." in remaining_agents
+    assert "TokenPak" not in remaining_agents
+
+    # 6. Gemini (provision MCP + hooks + GEMINI.md with user text -> uninstall -> zero TokenPak entries)
+    gemini_dir = home / ".gemini"
+    gemini_dir.mkdir(parents=True)
+    gemini_settings = gemini_dir / "settings.json"
+    gemini_settings.write_text(
+        json.dumps({"theme": "dark", "mcpServers": {"user-mcp": {"command": "echo"}}})
+    )
+    gemini_md = gemini_dir / "GEMINI.md"
+    gemini_md.write_text("# My Gemini Rules\nNever delete me.\n", encoding="utf-8")
+    cfg = CompanionConfig.from_env()
+    gemini_launcher.provision_client("gemini", cfg, proxy_url=URL)
+    assert gemini_uninstall.run(client="gemini") == 0
+    after_gemini = json.loads(gemini_settings.read_bytes())
+    assert after_gemini.get("theme") == "dark"
+    assert list(after_gemini.get("mcpServers", {})) == ["user-mcp"]
+    assert "hooks" not in after_gemini
+    assert gemini_md.read_text(encoding="utf-8") == "# My Gemini Rules\nNever delete me.\n"
