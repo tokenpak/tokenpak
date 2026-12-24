@@ -189,6 +189,7 @@ from .provider_paths import (
     ambiguous_provider_path_error,
     has_explicit_vendor_signal,
     has_unsafe_short_path,
+    is_azure_api_key_target,
     is_dlp_scanned_target,
     is_model_inference_target,
     is_models_catalog_path,
@@ -4881,11 +4882,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     and _custom_provider.format == "google-generative-ai"
                 )
             )
+            _azure_key_fits = is_azure_api_key_target(target_url, custom_provider=_custom_provider)
             auth_err = validate_auth(
                 {
                     name: value
                     for name, value in self.headers.items()
-                    if _google_key_fits or name.lower() != "x-goog-api-key"
+                    if (_google_key_fits or name.lower() != "x-goog-api-key")
+                    and (_azure_key_fits or name.lower() != "api-key")
                 }
             )[1]
         if auth_err:
@@ -5364,6 +5367,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                             sse_buffer += chunk
                                         try:
                                             if _raw_chunked:
+                                                # Defensive guard: never emit a premature
+                                                # 0-length terminator frame mid-stream.
+                                                if not chunk:
+                                                    continue
                                                 self.wfile.write(
                                                     f"{len(chunk):x}\r\n".encode("ascii")
                                                     + chunk

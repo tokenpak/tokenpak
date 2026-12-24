@@ -41,9 +41,11 @@ _RESPONSES_RESERVED_SUBPATHS = frozenset({"input_tokens", "compact"})
 # Explicit compatibility subpaths under /v1/messages/ used by durable-guard forwarding tests.
 _ANTHROPIC_MESSAGES_COMPAT_SUBPATHS = frozenset({"missing-cache", "partial", "retry"})
 
-# Versioned/provider API anchors (matches v1, v1beta, v1beta1, v1alpha, v2, codex, openai).
+# API version segments (e.g. v1, v1beta, v1beta1, v1alpha, v2).
 _API_VERSION_RE = re.compile(r"^v\d+(?:(?:alpha|beta)\d*)?$", re.IGNORECASE)
-_RESOURCE_CONTAINER_SEGMENTS = frozenset({"threads", "responses", "batches", "files"})
+_NAMESPACE_ROOT_EXCLUSIONS = frozenset(
+    {"messages", "completions", "threads", "responses", "batches", "files"}
+)
 _UNVERSIONED_NON_GATEWAY_PREFIXES = frozenset(
     {"threads", "batches", "files", "responses", "messages", "chat"}
 )
@@ -297,21 +299,16 @@ def _is_safe_id_segment(segment: str) -> bool:
     return True
 
 
-def _is_api_anchor(segment: str) -> bool:
-    """Return True for API version segments (``v1``, ``v1beta1``, ...) or ``codex``/``openai``."""
-    return segment in ("codex", "openai") or bool(_API_VERSION_RE.fullmatch(segment))
-
-
 def _is_catalog_model_id(segment: str) -> bool:
     """Return True for a valid single-segment model ID (including OpenAI ``ft:...`` IDs),
-    excluding non-``ft:`` colon segments and Gemini RPC ``{model}:{operation}`` suffixes."""
+    excluding bare ``ft:``, non-``ft:`` colon segments, and Gemini RPC ``{model}:{operation}``."""
     if not _is_safe_id_segment(segment):
         return False
     if ":" in segment:
-        if not segment.startswith("ft:"):
+        if not segment.startswith("ft:") or len(segment) <= 3 or segment.endswith(":"):
             return False
         _, _, suffix = segment.rpartition(":")
-        if suffix in _GEMINI_POST_OPERATIONS:
+        if not suffix or suffix in _GEMINI_POST_OPERATIONS:
             return False
     return True
 
@@ -522,17 +519,51 @@ def is_token_count_target(target_url: str) -> bool:
     return "/models/" in decoded and _gemini_operation_name(decoded) == "countTokens"
 
 
-def _is_resource_subpath_context(parts: list[str], tail_len: int) -> bool:
-    """Return True when the segments before a terminal inference token indicate a
-    non-inference resource subpath (stored-completion metadata or ``{resource}/{id}/...``)."""
-    prefix_len = len(parts) - tail_len
-    if prefix_len >= 2 and parts[prefix_len - 2 : prefix_len] == ["chat", "completions"]:
+def is_azure_api_key_target(target_url: str, custom_provider: object | None = None) -> bool:
+    """Return True when *target_url* (or *custom_provider*) targets Azure OpenAI / AI Foundry,
+    where native ``api-key`` header authentication is valid."""
+    host = (urlsplit(target_url).hostname or "").lower()
+    if host.endswith(".openai.azure.com") or host.endswith(".cognitiveservices.azure.com"):
         return True
-    if (
-        prefix_len >= 2
-        and parts[prefix_len - 2] in _RESOURCE_CONTAINER_SEGMENTS
-        and not _is_api_anchor(parts[prefix_len - 1])
-    ):
+    parts = [p for p in _normalized_outbound_path(target_url).split("/") if p]
+    if parts and parts[0] == "openai":
+        return True
+    for idx, seg in enumerate(parts[:-1]):
+        if seg == "openai" and parts[idx + 1] == "deployments":
+            return True
+    if custom_provider is not None:
+        base_url = getattr(custom_provider, "base_url", "") or ""
+        base_host = (urlsplit(str(base_url)).hostname or "").lower()
+        if base_host.endswith(".openai.azure.com") or base_host.endswith(
+            ".cognitiveservices.azure.com"
+        ):
+            return True
+    return False
+
+
+def _is_inside_non_inference_namespace(parts: list[str], tail_len: int) -> bool:
+    """Return True when the path enters a recognized resource or endpoint namespace
+    (``messages``, ``completions``, ``chat/completions``, ``threads``, ``responses``,
+    ``batches``, ``files``) before the terminal inference segment(s).
+
+    Evaluated relative to the rightmost API version segment (``v1``, ``v1beta1``, ...)
+    so upstream mount prefixes before ``v1`` (``/threads/v1/chat/completions``) and
+    Cloudflare AI Gateway names at index 1 after ``v1``
+    (``/v1/{acct}/files/groq/chat/completions``) are never misclassified as resource
+    containers.
+    """
+    ver_idx = -1
+    for idx in range(len(parts) - 1, -1, -1):
+        if _API_VERSION_RE.fullmatch(parts[idx]):
+            ver_idx = idx
+            break
+    scope = parts[ver_idx + 1 :] if ver_idx >= 0 else parts
+    if len(scope) <= tail_len:
+        return False
+    prefix = scope[:-tail_len]
+    if prefix[0] in _NAMESPACE_ROOT_EXCLUSIONS:
+        return True
+    if len(prefix) >= 2 and prefix[:2] == ["chat", "completions"]:
         return True
     return False
 
@@ -543,13 +574,14 @@ def is_model_inference_target(method: str, target_url: str) -> bool:
     Operates on the single-decoded, RFC 3986 normalized outbound path (never query text).
     Covers canonical OpenAI, Anthropic, Codex, Gemini, Vertex (``v1``/``v1beta1``,
     ``publishers/*``, ``endpoints/openapi/chat/completions``), Azure (``/openai/deployments/*``,
-    ``/openai/responses``), Mistral (``/v1/fim/completions``), Cloudflare AI Gateway,
+    ``/openai/responses``), Mistral (``/v1/fim/completions``), Cloudflare AI Gateway
+    (including gateway names matching resource words like ``files``/``batches``),
     multi-segment custom gateways, and explicit durable-guard compatibility subpaths.
 
-    Excludes token counts and non-inference resource subpaths such as stored-completion
-    metadata updates (``/v1/chat/completions/{id}``, including IDs named ``messages`` or
-    ``completions``), thread messages (``/v1/threads/{id}/messages``), batches, cancels,
-    files, and unknown ``/v1/messages/*`` subpaths.
+    Excludes token counts and subpaths inside recognized resource or endpoint namespaces
+    such as ``/v1/messages/{responses,completions,unknown}``,
+    ``/v1/chat/completions/{id}[/messages]``, ``/v1/threads/{id}/messages[/responses]``,
+    ``/v1/responses/{id}/*``, ``/v1/batches/{id}/*``, and ``/v1/files/{id}/*``.
     """
     if method != "POST" or is_token_count_target(target_url):
         return False
@@ -563,7 +595,7 @@ def is_model_inference_target(method: str, target_url: str) -> bool:
         if len(parts) == 1:
             return True
         if parts[-2] in ("models", "tunedModels", "endpoints"):
-            return True
+            return not _is_inside_non_inference_namespace(parts, 2)
         if len(parts) == 2 and parts[0] not in _UNVERSIONED_NON_GATEWAY_PREFIXES:
             return True
         return False
@@ -572,9 +604,9 @@ def is_model_inference_target(method: str, target_url: str) -> bool:
     if len(parts) >= 2:
         last_two = tuple(parts[-2:])
         if last_two in {("chat", "completions"), ("fim", "completions")}:
-            return not _is_resource_subpath_context(parts, 2)
+            return not _is_inside_non_inference_namespace(parts, 2)
         if last_two == ("responses", "compact"):
-            return not _is_resource_subpath_context(parts, 2)
+            return not _is_inside_non_inference_namespace(parts, 2)
         if (
             parts[-2] == "messages"
             and parts[-1] in _ANTHROPIC_MESSAGES_COMPAT_SUBPATHS
@@ -586,9 +618,7 @@ def is_model_inference_target(method: str, target_url: str) -> bool:
     # 3. Single-segment terminal inference endpoints: messages, completions, responses
     last = parts[-1]
     if last in ("messages", "completions", "responses"):
-        if last == "messages" and len(parts) >= 2 and parts[-2] == "messages":
-            return False
-        return not _is_resource_subpath_context(parts, 1)
+        return not _is_inside_non_inference_namespace(parts, 1)
 
     return False
 

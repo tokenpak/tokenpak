@@ -208,8 +208,11 @@ class CredentialPassthrough:
 
         lower_headers = {k.lower(): v for k, v in headers.items()}
 
-        # Accept a raw key (no format constraints)
-        raw_keys = [name for name in ("x-api-key", "x-goog-api-key") if name in lower_headers]
+        # Accept a raw key (no format constraints); callers scope vendor-specific
+        # headers (x-goog-api-key for Google, api-key for Azure) before calling.
+        raw_keys = [
+            name for name in ("x-api-key", "x-goog-api-key", "api-key") if name in lower_headers
+        ]
         if any(lower_headers[name].strip() for name in raw_keys):
             return True, None
 

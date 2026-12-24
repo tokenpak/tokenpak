@@ -2999,10 +2999,48 @@ class TestDR2Round4Regressions:
         )
         assert status == 200
         assert loopback_env.proxy.session["requests"] == 1
+        assert loopback_env.proxy.session["output_tokens"] > 0
+
+        # Negative control in the same forward-proxy setup: thread message POST does not bill.
+        loopback_env.reset_all()
+        loopback_env.openai.behavior = FakeVendorBehavior(
+            status=200,
+            body=b'{"id":"msg_1","object":"thread.message","usage":{"prompt_tokens":10,"completion_tokens":5}}',
+        )
+        neg_status, _, _ = loopback_env.request(
+            "POST",
+            f"{loopback_env.openai.base_url}/v1/threads/t/messages",
+            body={"role": "user", "content": "note"},
+            headers=OPENAI_HEADERS,
+        )
+        assert neg_status == 200
+        assert loopback_env.proxy.session["requests"] == 0
 
     def test_google_catalog_rejects_unrecognized_colon_ops_and_ft_ids_while_openai_allows_ft(
         self, loopback_env: LoopbackEnv
     ) -> None:
+        # Positive OpenAI catalog checks directly in this test: ft: fine-tuned & dotted IDs -> 200.
+        for oai_model_id in ("ft:gpt-4o-mini-2024-07-18:example:demo:abc123", "gpt-4.1"):
+            loopback_env.reset_all()
+            loopback_env.openai.behavior = FakeVendorBehavior(
+                status=200,
+                body=json.dumps({"id": oai_model_id, "object": "model"}).encode(),
+            )
+            status, _, raw = loopback_env.request(
+                "GET", f"/v1/models/{oai_model_id}", headers=OPENAI_HEADERS
+            )
+            assert status == 200, oai_model_id
+            assert json.loads(raw)["id"] == oai_model_id
+            assert len(loopback_env.openai.recorded) == 1
+
+        # Bare "ft:" (missing model suffix) is rejected with 404.
+        assert not is_models_catalog_path("/v1/models/ft:")
+        loopback_env.reset_all()
+        status, _, raw = loopback_env.request("GET", "/v1/models/ft:", headers=OPENAI_HEADERS)
+        assert status == 404
+        assert json.loads(raw)["error"]["type"] == "unsupported_path"
+        assert loopback_env.total_upstream_requests() == 0
+
         # Google routes must strictly reject unrecognized colon ops & ft: IDs with 404.
         for bad_google_path in (
             "/v1/models/m:predictLongRunning",
@@ -3087,3 +3125,186 @@ class TestDR2Round4Regressions:
         finally:
             conn.close()
         assert len(loopback_env.anthropic.recorded) == 1
+
+
+# ---------------------------------------------------------------------------
+# 10. DR-2 Round 5 regressions: Azure api-key auth, resource-namespace
+#     exclusions vs Cloudflare gateway names, positive Google GETs & ?key= strip
+# ---------------------------------------------------------------------------
+
+
+class TestDR2Round5Regressions:
+    def test_azure_native_api_key_forwards_and_records_inference_accounting(
+        self, loopback_env: LoopbackEnv, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS", "127.0.0.1")
+        azure_key = "azure-test-key-synthetic-0001"
+
+        # 1. Azure Responses preview with native api-key header -> 200, preserved, billed.
+        for path, req_body, resp_body in (
+            (
+                "/openai/responses?api-version=2025-04-01-preview",
+                {"model": "gpt-4o", "input": "hello azure"},
+                {
+                    "id": "resp_az_key",
+                    "object": "response",
+                    "output": [],
+                    "usage": {"input_tokens": 11, "output_tokens": 7},
+                },
+            ),
+            (
+                "/openai/deployments/gpt-4o/chat/completions?api-version=2024-10-21",
+                {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi azure"}]},
+                {
+                    "id": "chatcmpl-az-key",
+                    "object": "chat.completion",
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                    "usage": {"prompt_tokens": 13, "completion_tokens": 5},
+                },
+            ),
+        ):
+            loopback_env.reset_all()
+            loopback_env.openai.behavior = FakeVendorBehavior(
+                status=200, body=json.dumps(resp_body).encode()
+            )
+            status, _, _ = loopback_env.request(
+                "POST",
+                f"{loopback_env.openai.base_url}{path}",
+                body=req_body,
+                headers={"api-key": azure_key},
+            )
+            assert status == 200, path
+            assert len(loopback_env.openai.recorded) == 1
+            assert loopback_env.openai.recorded[0].headers.get("api-key") == azure_key
+            assert loopback_env.proxy.session["requests"] == 1
+
+        # 2. Non-Azure OpenAI Platform /v1/responses rejects bare api-key with 401 (0 sends).
+        loopback_env.reset_all()
+        status, _, raw = loopback_env.request(
+            "POST",
+            "/v1/responses",
+            body={"model": "gpt-4o", "input": "hello"},
+            headers={"api-key": azure_key},
+        )
+        assert status == 401
+        assert azure_key.encode() not in raw
+        assert loopback_env.total_upstream_requests() == 0
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/v1/messages/responses",
+            "/v1/messages/completions",
+            "/v1/threads/thread_1/messages/responses",
+            "/v1/chat/completions/cm_1/messages",
+        ],
+    )
+    def test_resource_namespace_post_subpaths_excluded_from_inference_and_accounting(
+        self, loopback_env: LoopbackEnv, monkeypatch, path: str
+    ) -> None:
+        assert not is_model_inference_target("POST", f"https://api.openai.com{path}")
+
+        loopback_env.reset_all()
+        monkeypatch.setenv("TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS", "127.0.0.1")
+        loopback_env.openai.behavior = FakeVendorBehavior(
+            status=200,
+            body=json.dumps(
+                {
+                    "id": "res_1",
+                    "usage": {"prompt_tokens": 25, "completion_tokens": 10},
+                }
+            ).encode(),
+        )
+        status, _, _ = loopback_env.request(
+            "POST",
+            f"{loopback_env.openai.base_url}{path}",
+            body={"note": "resource update"},
+            headers=OPENAI_HEADERS,
+        )
+        assert status == 200, path
+        assert len(loopback_env.openai.recorded) == 1
+        assert loopback_env.proxy.session["requests"] == 0
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/v1/acct123/files/groq/chat/completions",
+            "/v1/acct123/batches/groq/chat/completions",
+            "/v1/acct123/threads/groq/chat/completions",
+            "/v1/acct123/responses/groq/chat/completions",
+        ],
+    )
+    def test_cloudflare_gateway_names_matching_resource_words_still_bill_inference(
+        self, loopback_env: LoopbackEnv, monkeypatch, path: str
+    ) -> None:
+        assert is_model_inference_target("POST", f"https://gateway.ai.cloudflare.com{path}")
+
+        loopback_env.reset_all()
+        monkeypatch.setenv("TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS", "127.0.0.1")
+        loopback_env.openai.behavior = FakeVendorBehavior(
+            status=200,
+            body=json.dumps(
+                {
+                    "id": "chatcmpl-cf-gw",
+                    "object": "chat.completion",
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                    "usage": {"prompt_tokens": 18, "completion_tokens": 6},
+                }
+            ).encode(),
+        )
+        status, _, _ = loopback_env.request(
+            "POST",
+            f"{loopback_env.openai.base_url}{path}",
+            body={"model": "llama-3.3-70b", "messages": [{"role": "user", "content": "hi"}]},
+            headers=OPENAI_HEADERS,
+        )
+        assert status == 200, path
+        assert len(loopback_env.openai.recorded) == 1
+        assert loopback_env.proxy.session["requests"] == 1
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/v1beta/models",
+            "/v1beta/models/gemini-2.5-pro",
+            "/v1beta/models?pageSize=10&pageToken=abc",
+            "/v1beta/cachedContents/cc_1",
+            "/v1beta/operations/op_1",
+            "/v1beta/batches/b_1",
+            "/v1beta/files/file_g_1",
+        ],
+    )
+    def test_positive_google_get_short_paths_forward_cleanly_with_200(
+        self, loopback_env: LoopbackEnv, path: str
+    ) -> None:
+        loopback_env.reset_all()
+        loopback_env.google.behavior = FakeVendorBehavior(
+            status=200,
+            body=b'{"ok":true}',
+            extra_headers=[("X-Request-ID", "goog-get-ok")],
+        )
+        status, hdrs, raw = loopback_env.request("GET", path, headers=GOOGLE_HEADERS)
+        assert status == 200, (path, status, raw)
+        assert json.loads(raw) == {"ok": True}
+        assert hdrs.get_all("X-Request-ID") == ["goog-get-ok"]
+        assert len(loopback_env.google.recorded) == 1
+        assert loopback_env.google.recorded[0].method == "GET"
+        assert loopback_env.google.recorded[0].path == path
+        assert loopback_env.openai.recorded == []
+        assert loopback_env.anthropic.recorded == []
+
+    def test_google_404_error_strips_query_key_and_never_leaks_secret(
+        self, loopback_env: LoopbackEnv
+    ) -> None:
+        secret_key = "AIzaSySecretTestKeyDoNotEcho12345"
+        loopback_env.reset_all()
+        status, hdrs, raw = loopback_env.request(
+            "GET", f"/v1/models/m:otherOp?key={secret_key}", headers={}
+        )
+        assert status == 404
+        assert secret_key.encode() not in raw
+        err = json.loads(raw)["error"]
+        assert err["type"] == "unsupported_path"
+        assert err["path"] == "/v1/models/m:otherOp"
+        assert hdrs.get(PROXY_ID_HEADER)
+        assert loopback_env.total_upstream_requests() == 0
