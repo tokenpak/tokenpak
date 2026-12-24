@@ -963,6 +963,82 @@ def test_async_proxy_scans_body_and_honors_config_dlp_mode(tmp_path, monkeypatch
     assert json.loads(resp_bad.body)["error"]["type"] == "dlp_invalid_mode"
     assert forwarded == []
 
+    # 5. Gzip-compressed body with secret is decoded BEFORE DLP scan (block & redact) and 415 on unsupported encoding.
+    import gzip
+
+    def make_raw_req(raw: bytes, headers: list[tuple[bytes, bytes]]) -> server_async.Request:
+        async def _recv() -> dict[str, object]:
+            return {"type": "http.request", "body": raw, "more_body": False}
+
+        return server_async.Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/messages",
+                "headers": headers,
+                "query_string": b"",
+            },
+            _recv,
+        )
+
+    gz_secret = gzip.compress(json.dumps(secret_payload).encode())
+    cfg.write_text("security:\n  dlp_mode: block\n", encoding="utf-8")
+    forwarded.clear()
+    resp_gz_block = asyncio.run(
+        server_async._forward_request(
+            make_raw_req(
+                gz_secret,
+                [(b"content-type", b"application/json"), (b"content-encoding", b"gzip")],
+            ),
+            "https://api.anthropic.com/v1/messages",
+        )
+    )
+    assert resp_gz_block.status_code == 403
+    assert json.loads(resp_gz_block.body)["error"]["type"] == "dlp_block"
+    assert forwarded == []
+
+    cfg.write_text("security:\n  dlp_mode: redact\n", encoding="utf-8")
+    forwarded.clear()
+    resp_gz_redact = asyncio.run(
+        server_async._forward_request(
+            make_raw_req(
+                gz_secret,
+                [(b"content-type", b"application/json"), (b"content-encoding", b"gzip")],
+            ),
+            "https://api.anthropic.com/v1/messages",
+        )
+    )
+    assert resp_gz_redact.status_code == 200
+    assert len(forwarded) == 1
+    assert SYNTH_AWS_KEY.encode() not in forwarded[0]
+
+    resp_bad_enc = asyncio.run(
+        server_async._forward_request(
+            make_raw_req(
+                b"compressed-bytes",
+                [(b"content-type", b"application/json"), (b"content-encoding", b"br")],
+            ),
+            "https://api.anthropic.com/v1/messages",
+        )
+    )
+    assert resp_bad_enc.status_code == 415
+    assert json.loads(resp_bad_enc.body)["error"]["type"] == "unsupported_request_encoding"
+
+    # 6. Invalid UTF-8 bytes in redact mode fail closed (403) rather than corrupting via replacement.
+    forwarded.clear()
+    resp_bad_utf8 = asyncio.run(
+        server_async._forward_request(
+            make_raw_req(
+                b"\xff\xfeinvalid-utf8-" + SYNTH_AWS_KEY.encode(),
+                [(b"content-type", b"application/octet-stream")],
+            ),
+            "https://api.anthropic.com/v1/messages",
+        )
+    )
+    assert resp_bad_utf8.status_code == 403
+    assert json.loads(resp_bad_utf8.body)["error"]["type"] == "dlp_block"
+    assert forwarded == []
+
 
 def test_guard_approval_replay_rejects_invalid_dlp_mode_fail_closed(
     recording_proxy, tmp_path, monkeypatch
@@ -1072,6 +1148,137 @@ def test_cli_diagnostics_report_invalid_dlp_mode_without_traceback(tmp_path) -> 
         assert "Traceback" not in (res.stdout + res.stderr), f"traceback in {cmd}: {res.stderr}"
         if expect_nonzero:
             assert res.returncode != 0
+
+    # `config set` can repair an invalid security.dlp_mode cleanly without traceback.
+    repair = subprocess.run(
+        [sys.executable, "-m", "tokenpak", "config", "set", "security.dlp_mode", "block"],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert repair.returncode == 0, repair.stderr
+    assert "Traceback" not in (repair.stdout + repair.stderr)
+    recheck = subprocess.run(
+        [sys.executable, "-m", "tokenpak", "config", "validate"],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert recheck.returncode == 0
+
+
+def test_policy_resolves_config_overrides_readonly_monitor_and_unreadable_stores(
+    tmp_path, monkeypatch
+) -> None:
+    """P2: policy reads YAML guard DB, telemetry override, companion/capsules, read-only monitor, and reports OSError."""
+    from tokenpak import _paths
+    from tokenpak.security.retention_policy import managed_stores
+
+    home = tmp_path / "home"
+    home.mkdir()
+    custom_guard = tmp_path / "custom_guard.db"
+    custom_telem = tmp_path / "custom_telem.db"
+    monitor_path = home / "monitor.db"
+    with closing(sqlite3.connect(monitor_path)) as db, db:
+        db.execute("CREATE TABLE requests(timestamp TEXT)")
+
+    cfg = home / "config.yaml"
+    cfg.write_text(f"spend_guard:\n  audit_db_path: {custom_guard.as_posix()}\n", encoding="utf-8")
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(cfg))
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    monkeypatch.setenv("TOKENPAK_TELEMETRY_DB", str(custom_telem))
+    monkeypatch.setattr(config_loader, "_config", None)
+
+    # Verify monitor.db probe uses strictly read-only SQLite URI (?mode=ro).
+    connect_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    real_connect = _paths.sqlite3.connect
+
+    def spy_connect(*args: object, **kwargs: object):
+        connect_calls.append((args, kwargs))
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(_paths.sqlite3, "connect", spy_connect)
+
+    stores = {s.store_id: s for s in managed_stores()}
+    assert Path(stores["tokenpak_guard_db"].location) == custom_guard
+    assert Path(stores["telemetry_db"].location) == custom_telem
+    assert Path(stores["session_capsules"].location) == home / "companion" / "capsules"
+    assert "delete spend_guard.db" in stores["tokenpak_guard_db"].removal
+    assert connect_calls, "expected read-only probe of monitor.db"
+    for args, kwargs in connect_calls:
+        assert kwargs.get("uri") is True
+        assert "mode=ro" in str(args[0])
+
+    # Unreadable store reports exists=None and exists_error rather than False ("not created").
+    real_lstat = Path.lstat
+
+    def fail_guard_stat(self: Path):
+        if self == custom_guard:
+            raise PermissionError("denied")
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", fail_guard_stat)
+    policy = build_retention_redaction_policy()
+    guard_entry = next(s for s in policy["stores"] if s["store_id"] == "tokenpak_guard_db")
+    assert guard_entry["exists"] is None
+    assert guard_entry["exists_error"] == "PermissionError"
+    rendered = format_retention_redaction_policy(policy)
+    assert "[unknown (PermissionError)]" in rendered
+
+
+def test_check_transfer_allowed_honors_supplied_pii_env_deterministically(monkeypatch) -> None:
+    """P2: check_transfer_allowed honors supplied env PII setting instead of ambient os.environ."""
+    email_text = "Reach out to alice@example.com for details."
+
+    monkeypatch.setenv("TOKENPAK_DLP_PII_EMAIL", "1")
+    allow_when_off = check_transfer_allowed(
+        email_text,
+        destination="https://api.anthropic.com/v1/messages",
+        recipient_scope="external_provider",
+        mode="block",
+        env={"TOKENPAK_DLP_PII_EMAIL": "0"},
+    )
+    assert allow_when_off.allowed is True
+
+    allow_export_off = check_transfer_allowed(
+        email_text,
+        destination="bundle.json",
+        recipient_scope="export",
+        privacy_class="team_shared",
+        may_redact=False,
+        env={"TOKENPAK_DLP_PII_EMAIL": "0"},
+    )
+    assert allow_export_off.allowed is True
+
+    monkeypatch.setenv("TOKENPAK_DLP_PII_EMAIL", "0")
+    block_when_on = check_transfer_allowed(
+        email_text,
+        destination="https://api.anthropic.com/v1/messages",
+        recipient_scope="external_provider",
+        mode="block",
+        env={"TOKENPAK_DLP_PII_EMAIL": "1"},
+    )
+    assert block_when_on.allowed is False
+    assert "email" in block_when_on.rule_ids
+
+    block_export_on = check_transfer_allowed(
+        email_text,
+        destination="bundle.json",
+        recipient_scope="export",
+        privacy_class="team_shared",
+        may_redact=False,
+        env={"TOKENPAK_DLP_PII_EMAIL": "1"},
+    )
+    assert block_export_on.allowed is False
+    assert "email" in block_export_on.rule_ids
 
 
 def test_retention_policy_never_creates_directories(tmp_path, monkeypatch, capsys) -> None:

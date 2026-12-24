@@ -79,13 +79,15 @@ class StoreRetentionRule:
     name: str
     purpose: str
     location: str
-    exists: bool
+    exists: Optional[bool]
     legacy_location: Optional[str]
-    legacy_exists: bool
+    legacy_exists: Optional[bool]
     stores_prompt_content: str
     retention: str
     redaction: str
     removal: str
+    exists_error: Optional[str] = None
+    legacy_exists_error: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -169,6 +171,16 @@ OUTSIDE_MANAGED_STORAGE_DISCLOSURES: tuple[OutsideStorageDisclosure, ...] = (
 )
 
 
+def _resolve_pii_email(env: Mapping[str, str], mode: str) -> bool:
+    """Resolve email PII scanning deterministically from *env* and *mode*."""
+    raw_email = env.get("TOKENPAK_DLP_PII_EMAIL", "").strip().lower()
+    if raw_email in ("1", "true", "yes", "on"):
+        return True
+    if raw_email in ("0", "false", "no", "off"):
+        return False
+    return mode == "redact"
+
+
 def resolve_redaction_policy(
     *,
     mode: Optional[str] = None,
@@ -185,13 +197,7 @@ def resolve_redaction_policy(
         config=config,
         read_config_file=read_config_file,
     )
-    raw_email = source_env.get("TOKENPAK_DLP_PII_EMAIL", "").strip().lower()
-    if raw_email in ("1", "true", "yes", "on"):
-        pii_email = True
-    elif raw_email in ("0", "false", "no", "off"):
-        pii_email = False
-    else:
-        pii_email = validated_mode == "redact"
+    pii_email = _resolve_pii_email(source_env, validated_mode)
     return RedactionPolicy(
         enabled=enabled,
         mode=validated_mode,
@@ -208,28 +214,86 @@ def resolve_redaction_policy(
     )
 
 
-def _legacy_pair(active_home: Path, *parts: str) -> tuple[Optional[Path], bool]:
+def _probe_exists(path: Path) -> tuple[Optional[bool], Optional[str]]:
+    """Return ``(exists, error_name)`` without conflating unreadable paths with absent ones."""
+    try:
+        path.lstat()
+        return True, None
+    except FileNotFoundError:
+        return False, None
+    except OSError as exc:
+        return None, type(exc).__name__
+
+
+def _legacy_pair(
+    active_home: Path, env: Mapping[str, str], *parts: str
+) -> tuple[Optional[Path], Optional[bool], Optional[str]]:
     """Return a distinct legacy-home candidate path when TOKENPAK_HOME is unset."""
-    if os.environ.get(_paths.ENV_VAR, "").strip():
-        return None, False
+    if env.get(_paths.ENV_VAR, "").strip():
+        return None, False, None
     legacy = _paths.legacy_home()
     if legacy == active_home:
-        return None, False
+        return None, False, None
     candidate = legacy.joinpath(*parts)
-    try:
-        return candidate, candidate.exists()
-    except OSError:
-        return candidate, False
+    present, err = _probe_exists(candidate)
+    return candidate, present, err
 
 
-def _resolve_guard_db_path(active_home: Path, env: Mapping[str, str]) -> Path:
+def _read_config_guard_db(
+    config: Optional[Mapping[str, Any]], *, read_config_file: bool
+) -> Optional[str]:
+    """Read configured ``audit_db_path`` from *config* or the active config file read-only."""
+    data: Optional[Mapping[str, Any]] = config
+    if data is None and read_config_file:
+        try:
+            from tokenpak.core.config_loader import read_current
+
+            data = read_current()
+        except Exception:
+            data = None
+    if not isinstance(data, Mapping):
+        return None
+    for section_name in ("tokenpak_guard", "spend_guard", "tip_spend_guard"):
+        section = data.get(section_name)
+        if isinstance(section, Mapping):
+            raw = section.get("audit_db_path")
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+        flat = data.get(f"{section_name}.audit_db_path")
+        if isinstance(flat, str) and flat.strip():
+            return flat.strip()
+    return None
+
+
+def _resolve_guard_db_path(
+    active_home: Path,
+    env: Mapping[str, str],
+    *,
+    config: Optional[Mapping[str, Any]] = None,
+    read_config_file: bool = True,
+) -> Path:
     override = (
         env.get("TOKENPAK_GUARD_AUDIT_DB", "").strip()
         or env.get("TOKENPAK_SPEND_GUARD_AUDIT_DB", "").strip()
     )
     if override:
         return Path(override).expanduser()
+    configured = _read_config_guard_db(config, read_config_file=read_config_file)
+    if configured:
+        return Path(configured).expanduser()
     return active_home / "spend_guard.db"
+
+
+def _resolve_telemetry_db_path(active_home: Path, env: Mapping[str, str]) -> Path:
+    override = (
+        env.get("TOKENPAK_TELEMETRY_DB", "").strip() or env.get("TOKENPAK_DB_PATH", "").strip()
+    )
+    if override:
+        return Path(override).expanduser()
+    if env.get(_paths.ENV_VAR, "").strip():
+        return active_home / "telemetry.db"
+    existing = _paths.resolve_existing("telemetry.db")
+    return existing if existing is not None else active_home / "telemetry.db"
 
 
 def _resolve_recovery_dir_path(active_home: Path, env: Mapping[str, str]) -> Path:
@@ -302,16 +366,23 @@ def _legacy_home_inventory(active_home: Path, env: Mapping[str, str]) -> dict[st
     }
 
 
-def managed_stores(*, env: Optional[Mapping[str, str]] = None) -> tuple[StoreRetentionRule, ...]:
+def managed_stores(
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    read_config_file: bool = True,
+) -> tuple[StoreRetentionRule, ...]:
     """Return the primary managed storage inventory with purpose, retention, and removal."""
     source_env = os.environ if env is None else env
     active_home = _paths.write_home()
-    guard_db = _resolve_guard_db_path(active_home, source_env)
+    guard_db = _resolve_guard_db_path(
+        active_home, source_env, config=config, read_config_file=read_config_file
+    )
     recovery_dir = _resolve_recovery_dir_path(active_home, source_env)
     monitor_db = _resolve_monitor_db_path(active_home, source_env)
-    telemetry_db = active_home / "telemetry.db"
+    telemetry_db = _resolve_telemetry_db_path(active_home, source_env)
     companion_dir = _paths.companion_write_dir()
-    capsules_dir = active_home / "capsules"
+    capsules_dir = companion_dir / "capsules"
     handoffs_dir = active_home / "handoffs"
     paks_dir = active_home / "paks"
     ctx_db = active_home / "ctx_store.db"
@@ -331,13 +402,12 @@ def managed_stores(*, env: Optional[Mapping[str, str]] = None) -> tuple[StoreRet
         redaction: str,
         removal: str,
     ) -> StoreRetentionRule:
-        leg_path, leg_exists = (
-            _legacy_pair(active_home, *legacy_parts) if legacy_parts else (None, False)
+        leg_path, leg_exists, leg_err = (
+            _legacy_pair(active_home, source_env, *legacy_parts)
+            if legacy_parts
+            else (None, False, None)
         )
-        try:
-            present = location.exists()
-        except OSError:
-            present = False
+        present, err = _probe_exists(location)
         return StoreRetentionRule(
             store_id=store_id,
             name=name,
@@ -350,6 +420,8 @@ def managed_stores(*, env: Optional[Mapping[str, str]] = None) -> tuple[StoreRet
             retention=retention,
             redaction=redaction,
             removal=removal,
+            exists_error=err,
+            legacy_exists_error=leg_err,
         )
 
     return (
@@ -377,7 +449,10 @@ def managed_stores(*, env: Optional[Mapping[str, str]] = None) -> tuple[StoreRet
                 "Stop proxy and run `tokenpak cleanup --guard-record=<pending_id> --apply` "
                 "(or `<pending_id>@<store>` / `--guard-store=<path>` when multiple stores exist) "
                 "for legacy terminal holds; rerun `tokenpak cleanup --scrub-guard --apply` if "
-                "physical scrub was deferred while readers were active."
+                "physical scrub was deferred while readers were active. Ineligible rows (such as "
+                "oversized, malformed, or hash-mismatched records) cannot be selectively disposed; "
+                "if full removal is required after settling active holds, stop the proxy and "
+                "delete spend_guard.db."
             ),
         ),
         _entry(
@@ -440,14 +515,14 @@ def managed_stores(*, env: Optional[Mapping[str, str]] = None) -> tuple[StoreRet
         ),
         _entry(
             "session_capsules",
-            "Session capsules (capsules/)",
-            "Persisted session capsules and compressed context snapshots created by capsule workflows.",
+            "Session capsules (companion/capsules/)",
+            "Persisted session capsules and compressed context snapshots created by companion capsule workflows.",
             capsules_dir,
-            ("capsules",),
+            ("companion", "capsules"),
             "yes_session_context_snapshots",
             "Retained locally until removed by the user (not auto-pruned by `tokenpak cleanup`).",
             "Stored locally in the TokenPak home; review contents before sharing or exporting.",
-            "Delete unneeded capsule files under `capsules/` directly.",
+            "Delete unneeded capsule files under `companion/capsules/` directly.",
         ),
         _entry(
             "handoffs",
@@ -552,7 +627,7 @@ def build_retention_redaction_policy(
         read_config_file=read_config_file,
     )
     active_home = _paths.write_home()
-    stores = managed_stores(env=source_env)
+    stores = managed_stores(env=source_env, config=config, read_config_file=read_config_file)
     return {
         "schema_version": POLICY_SCHEMA_VERSION,
         "inventory_scope": "primary_managed_stores",
@@ -657,7 +732,11 @@ def check_transfer_allowed(
     # Exports, backups, and handoffs always enforce secret protection even if
     # an operator disabled provider DLP or chose warn mode for provider traffic.
     if recipient_scope in _ARTIFACT_SCOPES:
-        scanner = DLPScanner(mode="redact" if may_redact else "block")
+        artifact_mode = "redact" if may_redact else "block"
+        scanner = DLPScanner(
+            mode=artifact_mode,
+            pii_email=_resolve_pii_email(source_env, artifact_mode),
+        )
         findings = scanner.scan_request_text(text)
         if findings:
             rule_ids = tuple(sorted({f.rule_id for f in findings}))
@@ -715,7 +794,10 @@ def check_transfer_allowed(
             reason="DLP explicitly disabled by TOKENPAK_DLP_ENABLED=0.",
         )
 
-    scanner = DLPScanner(mode=validated_mode)
+    scanner = DLPScanner(
+        mode=validated_mode,
+        pii_email=_resolve_pii_email(source_env, validated_mode),
+    )
     if validated_mode == "redact" and may_redact:
         redacted = scanner._redact_request_text(text)
         if redacted != text:
@@ -839,11 +921,20 @@ def format_retention_redaction_policy(policy: Mapping[str, Any]) -> str:
             lines.append(f"  Legacy warnings : could not inspect {errs}")
     lines.extend(["", "Primary managed stores"])
     for store in policy["stores"]:
-        presence = "present" if store["exists"] else "not created"
+        if store["exists"] is True:
+            presence = "present"
+        elif store["exists"] is False:
+            presence = "not created"
+        else:
+            presence = f"unknown ({store.get('exists_error') or 'unreadable'})"
         lines.append(f"  {store['name']} [{presence}]")
         lines.append(f"    Location  : {store['location']}")
-        if store.get("legacy_location") and store.get("legacy_exists"):
-            lines.append(f"    Legacy    : {store['legacy_location']} [present]")
+        if store.get("legacy_location"):
+            if store.get("legacy_exists") is True:
+                lines.append(f"    Legacy    : {store['legacy_location']} [present]")
+            elif store.get("legacy_exists") is None:
+                leg_err = store.get("legacy_exists_error") or "unreadable"
+                lines.append(f"    Legacy    : {store['legacy_location']} [unknown ({leg_err})]")
         lines.append(f"    Purpose   : {store['purpose']}")
         lines.append(f"    Prompts   : {store['stores_prompt_content']}")
         lines.append(f"    Retention : {store['retention']}")

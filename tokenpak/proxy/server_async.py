@@ -490,8 +490,34 @@ async def _forward_request(request: Request, target_url: str) -> Response:
     should_log = _should_intercept(target_url)
     is_messages = _is_messages_endpoint(target_url)
 
-    # Read body
-    body = scrub_request_body(await request.body())
+    # Read and decode body (matching sync proxy Content-Encoding handling)
+    raw_body = await request.body()
+    decoded_request_encoding = False
+    raw_content_encoding = request.headers.get("content-encoding", "")
+    if raw_body and raw_content_encoding:
+        from .request_body import BodyTooLarge, decode_body
+
+        try:
+            raw_body, decoded_request_encoding = decode_body(raw_body, raw_content_encoding)
+        except BodyTooLarge as exc:
+            return JSONResponse(
+                {"error": {"type": "request_too_large", "message": str(exc)}},
+                status_code=413,
+            )
+        except ValueError:
+            return JSONResponse(
+                {
+                    "error": {
+                        "type": "unsupported_request_encoding",
+                        "message": (
+                            "TokenPak could not decode the compressed request body. "
+                            "Reinstall TokenPak or send identity, gzip, or zstd content."
+                        ),
+                    }
+                },
+                status_code=415,
+            )
+    body = scrub_request_body(raw_body)
     request_id = request.headers.get("x-request-id") or str(uuid.uuid4())[:8]
     retry_policy = UpstreamRetryPolicy.from_env(
         body=body,
@@ -590,7 +616,12 @@ async def _forward_request(request: Request, target_url: str) -> Response:
             from tokenpak.security.dlp import DLPScanner, _warn_findings
 
             scanner = DLPScanner(mode=dlp_mode)
-            decoded = body.decode("utf-8", errors="replace")
+            try:
+                decoded = body.decode("utf-8")
+                valid_utf8 = True
+            except UnicodeDecodeError:
+                valid_utf8 = False
+                decoded = body.decode("utf-8", errors="replace")
             if dlp_mode == "warn":
                 findings = scanner.scan_request_text(decoded)
                 if findings:
@@ -600,6 +631,19 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                         hint=" (async proxy warn mode)",
                     )
             elif dlp_mode == "redact":
+                if not valid_utf8:
+                    return JSONResponse(
+                        {
+                            "error": {
+                                "type": "dlp_block",
+                                "message": (
+                                    "Request blocked by outbound DLP scanner: non-UTF-8 "
+                                    "request body cannot be safely redacted."
+                                ),
+                            }
+                        },
+                        status_code=403,
+                    )
                 redacted = scanner._redact_request_text(decoded)
                 remaining = scanner.scan_request_text(redacted)
                 if remaining:
@@ -656,6 +700,9 @@ async def _forward_request(request: Request, target_url: str) -> Response:
 
     # Build forward headers
     fwd_headers = _build_forward_headers(request, target_url)
+    if decoded_request_encoding:
+        for hdr_key in [k for k in fwd_headers if k.lower() in {"content-encoding", "content-md5"}]:
+            del fwd_headers[hdr_key]
     if google_key and not fwd_headers.get("x-goog-api-key"):
         fwd_headers["x-goog-api-key"] = google_key
     if body is not None:

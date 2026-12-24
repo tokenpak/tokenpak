@@ -152,6 +152,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         # bytes. So write the file again, and empty the WAL, which the shared writer
         # would leave as it is until a later automatic checkpoint.
         try:
+            conn.execute("PRAGMA temp_store=MEMORY")
             conn.execute("VACUUM")
             (busy, *_) = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             if not busy:
@@ -165,10 +166,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     # those records requires a separate selection and confirmation.
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
-    expired = _expire(conn)
+    _expire(conn)
     conn.commit()
-    if expired > 0:
-        _sqlite._truncate_wal(conn)
+    _sqlite._truncate_wal_startup(conn)
 
 
 _MAX_EXPIRED_BODY_BYTES = 16 * 1024 * 1024

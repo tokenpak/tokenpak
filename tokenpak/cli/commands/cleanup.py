@@ -12,6 +12,7 @@ import functools
 import json
 import os
 import re
+import shlex
 import signal
 import sqlite3
 import stat
@@ -130,7 +131,10 @@ def run_cleanup(
         guard_id_counts = Counter(
             item.pending_id for item in targets if isinstance(item, _GuardRecord)
         )
-        multi_store = len(guard_stores) > 1
+        has_unverifiable_guard = any(
+            item.kind == _GUARD_HISTORY and item.state == UNVERIFIABLE for item in targets
+        )
+        multi_store = len(guard_stores) > 1 or has_unverifiable_guard
         for item in targets:
             if isinstance(item, _Preview) and item.state == RECLAIMABLE:
                 item.state = RETAINED
@@ -138,7 +142,9 @@ def run_cleanup(
             elif isinstance(item, _GuardRecord) and item.state == RECLAIMABLE:
                 item.state = RETAINED
                 if multi_store or guard_id_counts[item.pending_id] > 1:
-                    item.reason = f"select with --guard-record={item.pending_id}@{item.path}"
+                    item.reason = (
+                        f"select with --guard-record={_quote_cli(f'{item.pending_id}@{item.path}')}"
+                    )
                 else:
                     item.reason = f"select with --guard-record={item.pending_id}"
     ready = [target for target in targets if target.state == RECLAIMABLE]
@@ -153,7 +159,7 @@ def run_cleanup(
                     "Nothing was changed.",
                     output_json,
                 )
-            _show(targets, first_day, older_than)
+            _show(targets, first_day, older_than, guard_store=guard_store)
             if not _ask(ready, first_day):
                 print("  Cancelled. Nothing was changed.")
                 return 1
@@ -165,10 +171,17 @@ def run_cleanup(
     if output_json:
         print(json.dumps(_receipt(targets, apply, first_day), indent=2))
     else:
-        _show(targets, first_day, older_than, applied=apply)
+        _show(targets, first_day, older_than, applied=apply, guard_store=guard_store)
     if stopped:
         return 130
-    return int(any(target.outcome in (_plan.FAILED, _PARTIAL) for target in targets))
+    if any(target.outcome in (_plan.FAILED, _PARTIAL) for target in targets):
+        return 1
+    if apply and scrub_guard:
+        if any(target.state == UNVERIFIABLE for target in targets):
+            return 1
+        if guard_store is not None and not any(target.outcome == _plan.DONE for target in targets):
+            return 1
+    return 0
 
 
 def _first_day(older_than: Optional[str]) -> Optional[str]:
@@ -274,10 +287,24 @@ class _GuardIneligible(Target):
 
 class _GuardScrubTarget(Target):
     # Retry target for physical WAL truncation and freelist compaction.
-    def __init__(self, path: Path, proxy: Optional[str]):
+    def __init__(
+        self,
+        path: Path,
+        proxy: Optional[str],
+        identity: tuple[str, int, int],
+    ):
         super().__init__(_GUARD_SCRUB, path, BUSY if proxy else RECLAIMABLE, proxy or "")
+        self.identity = identity
         self.scrub_status = ""
         self.scrub_detail = ""
+
+
+_SAFE_CLI_TOKEN = re.compile(r"^[A-Za-z0-9_./:\\@+-]+$")
+
+
+def _quote_cli(value: str) -> str:
+    """Quote a CLI argument value when it contains spaces or shell metacharacters."""
+    return value if _SAFE_CLI_TOKEN.fullmatch(value) else shlex.quote(value)
 
 
 def _norm_path(path: Path) -> str:
@@ -550,6 +577,15 @@ def _select_guard_records(
                 f"Specify --guard-store=<path> or --guard-record={req_id}@<path>. "
                 "Nothing was changed."
             )
+        if req_store is None and unverifiable:
+            stores = ", ".join(str(u.path) for u in unverifiable)
+            chosen_path = _quote_cli(str(matches[0].path))
+            chosen_spec = _quote_cli(f"{req_id}@{matches[0].path}")
+            return (
+                f"Guard record {req_id!r} matched {matches[0].path}, but another candidate "
+                f"store could not be verified ({stores}). Specify --guard-store={chosen_path} "
+                f"or --guard-record={chosen_spec}. Nothing was changed."
+            )
         chosen = matches[0]
         tkey = (chosen.pending_id, _norm_path(chosen.path))
         if tkey not in seen_targets:
@@ -562,6 +598,8 @@ def _look_at_guard_scrub(
     proxy: Optional[str], *, guard_store: Optional[str] = None
 ) -> list[Target] | str:
     """Build retry targets for physical WAL truncation and freelist compaction."""
+    from tokenpak.proxy.tokenpak_guard import _historical
+
     if guard_store is not None:
         explicit = _to_candidate_path(guard_store)
         if not (explicit.exists() or is_link(explicit)):
@@ -578,7 +616,19 @@ def _look_at_guard_scrub(
                     Target(_GUARD_SCRUB, db_path, UNVERIFIABLE, "not a TokenPakGuard database")
                 )
             continue
-        targets.append(_GuardScrubTarget(db_path, proxy))
+        try:
+            identity = _historical.verify_store(db_path)
+        except OSError:
+            targets.append(
+                Target(
+                    _GUARD_SCRUB,
+                    db_path,
+                    UNVERIFIABLE,
+                    "not a verified TokenPakGuard database",
+                )
+            )
+            continue
+        targets.append(_GuardScrubTarget(db_path, proxy, identity))
     return targets
 
 
@@ -715,7 +765,9 @@ def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) 
         from tokenpak.proxy.tokenpak_guard import _historical
 
         try:
-            scrub_result = _historical.scrub(scrub_target.path)
+            scrub_result = _historical.scrub(
+                scrub_target.path, expected_identity=scrub_target.identity
+            )
             scrub_target.scrub_status = scrub_result.status
             scrub_target.scrub_detail = scrub_result.detail
             if scrub_result.status == _historical.SCRUB_CLEAN:
@@ -863,6 +915,7 @@ def _show(
     older_than: Optional[str],
     *,
     applied: bool = False,
+    guard_store: Optional[str] = None,
 ) -> None:
     print("TokenPak cleanup" + ("" if applied else " (a look only, nothing changes)"))
     for kind, title in _TITLES.items():
@@ -882,13 +935,21 @@ def _show(
     if applied:
         freed = sum(target.bytes for target in targets if target.outcome == _plan.DONE)
         print(f"\nFreed: {_size(freed)}")
-        if any(target.outcome == _PARTIAL for target in targets):
+        partial_paths = list(
+            dict.fromkeys(target.path for target in targets if target.outcome == _PARTIAL)
+        )
+        if partial_paths:
             print(
-                "\nPhysical scrub pending for one or more Guard stores: close open readers "
-                "and run `tokenpak cleanup --scrub-guard --apply --yes`."
+                "\nPhysical scrub pending for one or more Guard stores: close open readers and run:"
             )
+            for path in partial_paths:
+                print(
+                    f"  tokenpak cleanup --scrub-guard --apply --yes "
+                    f"--guard-store={_quote_cli(str(path))}"
+                )
         return
     if any(target.state == RECLAIMABLE for target in targets):
+        default_guard_keys = {_norm_path(p) for p in _guard_history_db_paths()}
         selected = "".join(
             f" --recovery-record={target.path.name}"
             for target in targets
@@ -899,15 +960,44 @@ def _show(
             for target in targets
             if isinstance(target, _GuardRecord) and target.state == RECLAIMABLE
         ]
-        multi_guard_stores = len({_norm_path(t.path) for t in ready_guards}) > 1
-        selected += "".join(
-            f" --guard-record={target.pending_id}@{target.path}"
-            if multi_guard_stores
-            else f" --guard-record={target.pending_id}"
-            for target in ready_guards
-        )
-        if any(isinstance(t, _GuardScrubTarget) and t.state == RECLAIMABLE for t in targets):
-            selected += " --scrub-guard"
+        if ready_guards:
+            ready_store_keys = {_norm_path(t.path) for t in ready_guards}
+            needs_store = (
+                guard_store is not None
+                or len(ready_store_keys) > 1
+                or len(default_guard_keys) > 1
+                or not ready_store_keys <= default_guard_keys
+            )
+            if guard_store is not None and len(ready_store_keys) == 1:
+                selected += f" --guard-store={_quote_cli(str(ready_guards[0].path))}"
+                selected += "".join(
+                    f" --guard-record={target.pending_id}" for target in ready_guards
+                )
+            elif needs_store:
+                selected += "".join(
+                    f" --guard-record={_quote_cli(f'{target.pending_id}@{target.path}')}"
+                    for target in ready_guards
+                )
+            else:
+                selected += "".join(
+                    f" --guard-record={target.pending_id}" for target in ready_guards
+                )
+        ready_scrubs = [
+            target
+            for target in targets
+            if isinstance(target, _GuardScrubTarget) and target.state == RECLAIMABLE
+        ]
+        if ready_scrubs:
+            ready_scrub_keys = {_norm_path(t.path) for t in ready_scrubs}
+            scrub_needs_store = (
+                guard_store is not None
+                or not ready_scrub_keys <= default_guard_keys
+                or (len(ready_scrub_keys) == 1 and len(default_guard_keys) > 1)
+            )
+            if scrub_needs_store and len(ready_scrubs) == 1:
+                selected += f" --scrub-guard --guard-store={_quote_cli(str(ready_scrubs[0].path))}"
+            else:
+                selected += " --scrub-guard"
         print("\nTo do this: tokenpak cleanup --apply" + _older(older_than) + selected)
     elif targets:
         print("\nThere is nothing to do now.")

@@ -960,14 +960,17 @@ def is_legacy() -> bool:
 
 
 def _is_valid_monitor_db(p: Path) -> bool:
-    """Check whether *p* is a usable monitor DB (exists, SQLite, has schema)."""
+    """Check whether *p* is a usable monitor DB (exists, SQLite, has schema) read-only."""
     try:
         resolved = p.resolve() if p.is_symlink() else p
         if not resolved.is_file():
             return False
         if resolved.stat().st_size < 100:
             return False
-        with closing(sqlite3.connect(str(resolved), timeout=2)) as conn:
+        uri = f"{resolved.absolute().as_uri()}?mode=ro"
+        if not resolved.with_name(resolved.name + "-wal").exists():
+            uri += "&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
             cur = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
                 (_MONITOR_TABLE,),
@@ -988,7 +991,11 @@ def _is_unreadable_monitor_db(p: Path) -> bool:
     try:
         if p.stat().st_size < 100 and p.is_file():
             return False
-        with closing(sqlite3.connect(str(p), timeout=2)) as conn:
+        resolved = p.resolve() if p.is_symlink() else p
+        uri = f"{resolved.absolute().as_uri()}?mode=ro"
+        if not resolved.with_name(resolved.name + "-wal").exists():
+            uri += "&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
             conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
         return False
     except (FileNotFoundError, NotADirectoryError):
