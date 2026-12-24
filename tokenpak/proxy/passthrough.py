@@ -150,7 +150,7 @@ _DEFAULT_CONFIG = PassthroughConfig()
 
 # Patterns for auth header validation (format check only — values not inspected)
 _BEARER_RE = re.compile(r"^Bearer\s+\S+$", re.IGNORECASE)
-_AUTH_HEADERS = frozenset({"authorization", "x-api-key", "x-goog-api-key"})
+_AUTH_HEADERS = frozenset({"authorization", "x-api-key", "x-goog-api-key", "api-key"})
 
 
 # ---------------------------------------------------------------------------
