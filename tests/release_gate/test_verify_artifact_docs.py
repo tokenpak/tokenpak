@@ -417,157 +417,46 @@ def test_accepts_rejects_unverified_remainder_under_suppressed_subparsers():
     assert worker._accepts(nested, ["--flag", "outer", "--opt", "leaf", "--bogus"]) is False
 
 
-def test_accepts_rejects_prebound_and_mixed_nested_suppressed_subparsers():
-    class Prebound(argparse._SubParsersAction):
-        __call__ = argparse._SubParsersAction.__call__
-
-    # Exact single-level Prebound counterexample (dest=argparse.SUPPRESS)
-    single = argparse.ArgumentParser()
-    sp = single.add_subparsers(action=Prebound)
-    fwd = sp.add_parser("fwd")
-    fwd.add_argument("rest", nargs=argparse.REMAINDER)
-    ok = sp.add_parser("ok")
-    ok.add_argument("--json", action="store_true")
-    assert worker._accepts(single, ["fwd"]) is True
-    assert worker._accepts(single, ["fwd", "sub", "--obsolete", "value"]) is False
-    assert worker._accepts(single, ["ok", "--json"]) is True
-    assert worker._accepts(single, ["ok", "--bogus"]) is False
-
-    # Mixed nested: Prebound outer -> default suppressed mid -> named inner REMAINDER
-    mixed = argparse.ArgumentParser()
-    outer = mixed.add_subparsers(action=Prebound).add_parser("outer")
-    mid = outer.add_subparsers().add_parser("mid")
-    inner_sp = mid.add_subparsers(dest="leaf_cmd")
-    inner = inner_sp.add_parser("inner")
-    inner.add_argument("rest", nargs=argparse.REMAINDER)
-    plain = inner_sp.add_parser("plain")
-    plain.add_argument("--ok", action="store_true")
-    assert worker._accepts(mixed, ["outer", "mid", "inner"]) is True
-    assert worker._accepts(mixed, ["outer", "mid", "inner", "sub", "--obsolete", "value"]) is False
-    assert worker._accepts(mixed, ["outer", "mid", "plain", "--ok"]) is True
-    assert worker._accepts(mixed, ["outer", "mid", "plain", "--bogus"]) is False
-
-
-def test_accepts_handles_mixin_subparser_continuous_path_and_option_value_collision():
-    class PreboundMixin:
-        __call__ = argparse._SubParsersAction.__call__
-
-    class Mixed(PreboundMixin, argparse._SubParsersAction):
-        pass
-
-    # B3: mixin-inherited __call__ on single-level suppressed subparsers
+def test_accepts_handles_suppressed_colliding_dests_and_option_value_collision():
+    # Option value matching a subcommand name must not be falsely rejected.
     single = argparse.ArgumentParser()
     single.add_argument("--label")
-    fwd = single.add_subparsers(action=Mixed).add_parser("fwd")
+    sp = single.add_subparsers()
+    fwd = sp.add_parser("fwd")
     fwd.add_argument("rest", nargs=argparse.REMAINDER)
-    assert worker._accepts(single, ["fwd"]) is True
-    assert worker._accepts(single, ["fwd", "sub", "--obsolete", "value"]) is False
-    # R1: option value equal to a subcommand name must not be falsely rejected
     assert worker._accepts(single, ["--label", "fwd"]) is True
     assert worker._accepts(single, ["--label", "x", "fwd"]) is True
     assert worker._accepts(single, ["--label", "x", "fwd", "sub", "--obsolete", "value"]) is False
-    assert "__call__" not in Mixed.__dict__
+    assert sp.dest is argparse.SUPPRESS
 
-    # B3: outer PreboundMixin cannot be skipped to let nested `creds` masquerade as root `creds`
-    nested = argparse.ArgumentParser()
-    outer = nested.add_subparsers(action=Mixed).add_parser("outer")
-    creds = outer.add_subparsers(dest="sub").add_parser("creds")
+    # Colliding named dests across nested stdlib subparsers are tracked cleanly and restored.
+    colliding = argparse.ArgumentParser()
+    outer_sp = colliding.add_subparsers(dest="cmd")
+    outer_sp.default = "outer"
+    outer = outer_sp.add_parser("outer")
+    inner_sp = outer.add_subparsers(dest="cmd")
+    creds = inner_sp.add_parser("creds")
     creds.add_argument("args", nargs=argparse.REMAINDER)
-    assert worker._accepts(nested, ["outer", "creds"]) is True
-    assert worker._accepts(nested, ["outer", "creds", "list"]) is False
-    assert "__call__" not in Mixed.__dict__
+    plain = inner_sp.add_parser("plain")
+    plain.add_argument("--ok", action="store_true")
+    assert worker._accepts(colliding, ["outer", "creds"]) is True
+    assert worker._accepts(colliding, ["outer", "creds", "list"]) is False
+    assert worker._accepts(colliding, ["outer", "plain", "--ok"]) is True
+    assert worker._accepts(colliding, ["outer", "plain", "--bogus"]) is False
+    assert outer_sp.dest == "cmd" and outer_sp.default == "outer"
+    assert inner_sp.dest == "cmd" and inner_sp.default is None
 
 
-def test_accepts_fails_closed_on_discontinuous_subparser_chain(monkeypatch):
-    root = argparse.ArgumentParser()
-    outer = root.add_subparsers().add_parser("outer")
-    creds = outer.add_subparsers().add_parser("creds")
-    creds.add_argument("args", nargs=argparse.REMAINDER)
+def test_accepts_fails_closed_without_mutation_on_custom_parser_or_action_subclasses():
+    class Prebound(argparse._SubParsersAction):
+        __call__ = argparse._SubParsersAction.__call__
 
-    # Simulate a missed outer hop so the recorded chain starts at `outer` instead of `root`.
-    monkeypatch.setattr(
-        worker,
-        "_parse_with_selected_subparsers",
-        lambda _p, _a: (argparse.Namespace(args=["list"]), [(outer, "creds", creds)]),
-    )
-    assert worker._accepts(root, ["outer", "creds", "list"]) is False
-
-
-def test_accepts_restores_wrappers_on_partial_install_and_parse_errors():
     class PreboundMixin:
         __call__ = argparse._SubParsersAction.__call__
 
     class Mixed(PreboundMixin, argparse._SubParsersAction):
         pass
 
-    class ReadOnlyCallMeta(type):
-        def __setattr__(cls, name, value):
-            if name == "__call__":
-                raise TypeError("cannot mutate __call__")
-            super().__setattr__(name, value)
-
-    class FrozenSubParsers(argparse._SubParsersAction, metaclass=ReadOnlyCallMeta):
-        pass
-
-    # B4: partial install failure restores already-wrapped classes and fails closed
-    partial = argparse.ArgumentParser()
-    branch = partial.add_subparsers(action=Mixed).add_parser("branch")
-    leaf = branch.add_subparsers(action=FrozenSubParsers).add_parser("leaf")
-    leaf.add_argument("rest", nargs=argparse.REMAINDER)
-    orig_base_call = argparse._SubParsersAction.__call__
-    assert worker._accepts(partial, ["branch", "leaf", "sub", "--obsolete"]) is False
-    assert "__call__" not in Mixed.__dict__
-    assert argparse._SubParsersAction.__call__ is orig_base_call
-
-    # B4: parse failure (SystemExit) and unexpected parse exception restore wrappers cleanly
-    failing = argparse.ArgumentParser()
-    sub = failing.add_subparsers(action=Mixed).add_parser("sub")
-    sub.add_argument("--flag", action="store_true")
-    assert worker._accepts(failing, ["sub", "--bogus"]) is False
-    assert "__call__" not in Mixed.__dict__
-    assert argparse._SubParsersAction.__call__ is orig_base_call
-
-    class ExplodingParser(argparse.ArgumentParser):
-        def parse_args(self, *a, **kw):
-            raise RuntimeError("boom")
-
-    exploding = ExplodingParser()
-    exploding.add_subparsers(action=Mixed).add_parser("sub")
-    with pytest.raises(RuntimeError, match="boom"):
-        worker._accepts(exploding, ["sub"])
-    assert "__call__" not in Mixed.__dict__
-    assert argparse._SubParsersAction.__call__ is orig_base_call
-
-
-def test_accepts_handles_lazy_parser_silent_ignore_and_mutate_then_raise():
-    class PreboundMixin:
-        __call__ = argparse._SubParsersAction.__call__
-
-    class LazyMixed(PreboundMixin, argparse._SubParsersAction):
-        pass
-
-    # B3: LazyParser adding standard subparsers inside parse_args
-    class LazyStdParser(argparse.ArgumentParser):
-        def parse_args(self, args=None, namespace=None):
-            if not any(isinstance(a, argparse._SubParsersAction) for a in self._actions):
-                fwd = self.add_subparsers().add_parser("fwd")
-                fwd.add_argument("rest", nargs=argparse.REMAINDER)
-            return super().parse_args(args, namespace)
-
-    assert worker._accepts(LazyStdParser(), ["fwd"]) is True
-    assert worker._accepts(LazyStdParser(), ["fwd", "sub", "--obsolete", "value"]) is False
-
-    # B3: LazyParser adding an uninstrumented mixin subclass inside parse_args fails closed
-    class LazyMixinParser(argparse.ArgumentParser):
-        def parse_args(self, args=None, namespace=None):
-            if not any(isinstance(a, argparse._SubParsersAction) for a in self._actions):
-                fwd = self.add_subparsers(action=LazyMixed).add_parser("fwd")
-                fwd.add_argument("rest", nargs=argparse.REMAINDER)
-            return super().parse_args(args, namespace)
-
-    assert worker._accepts(LazyMixinParser(), ["fwd", "sub", "--obsolete", "value"]) is False
-
-    # B3: silent-ignore metaclass (setattr silently ignored) fails closed
     class SilentIgnoreMeta(type):
         def __setattr__(cls, name, value):
             if name == "__call__":
@@ -577,48 +466,70 @@ def test_accepts_handles_lazy_parser_silent_ignore_and_mutate_then_raise():
     class SilentSubParsers(PreboundMixin, argparse._SubParsersAction, metaclass=SilentIgnoreMeta):
         pass
 
-    silent_parser = argparse.ArgumentParser()
-    silent_fwd = silent_parser.add_subparsers(action=SilentSubParsers).add_parser("fwd")
-    silent_fwd.add_argument("rest", nargs=argparse.REMAINDER)
-    assert worker._accepts(silent_parser, ["fwd", "sub", "--obsolete", "value"]) is False
-    assert "__call__" not in SilentSubParsers.__dict__
-
-    # B4: MutateThenRaise metaclass — both inherited and locally-defined __call__ cleanly unwound
     class MutateThenRaiseMeta(type):
-        fail_next = False
-
         def __setattr__(cls, name, value):
-            super().__setattr__(name, value)
-            if name == "__call__" and cls.fail_next:
-                cls.fail_next = False
-                raise TypeError("mutated before raising")
+            pytest.fail(f"must not mutate metaclass attribute {cls.__name__}.{name}")
 
     class MutateInherited(PreboundMixin, argparse._SubParsersAction, metaclass=MutateThenRaiseMeta):
         pass
 
-    MutateInherited.fail_next = True
-    p_inh = argparse.ArgumentParser()
-    p_inh.add_subparsers(action=MutateInherited).add_parser("fwd").add_argument(
-        "rest", nargs=argparse.REMAINDER
-    )
-    assert worker._accepts(p_inh, ["fwd", "sub", "--obsolete"]) is False
+    class TransformThenRaiseMeta(type):
+        def __setattr__(cls, name, value):
+            pytest.fail(f"must not mutate metaclass attribute {cls.__name__}.{name}")
+
+    class TransformSubParsers(argparse._SubParsersAction, metaclass=TransformThenRaiseMeta):
+        pass
+
+    class LazyParser(argparse.ArgumentParser):
+        def parse_args(self, *a, **kw):
+            pytest.fail("must reject custom ArgumentParser subclass before calling parse_args")
+
+    class TransientLazyParser(argparse.ArgumentParser):
+        def parse_args(self, *a, **kw):
+            pytest.fail("must reject TransientLazyParser before calling parse_args")
+
+    class CustomAction(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            pytest.fail("must reject custom Action subclass before parse_args")
+
+    orig_base_call = argparse._SubParsersAction.__call__
+
+    for action_cls in (
+        Prebound,
+        Mixed,
+        SilentSubParsers,
+        MutateInherited,
+        TransformSubParsers,
+    ):
+        p = argparse.ArgumentParser()
+        fwd = p.add_subparsers(action=action_cls).add_parser("fwd")
+        fwd.add_argument("rest", nargs=argparse.REMAINDER)
+        assert worker._accepts(p, ["fwd"]) is False
+        assert worker._accepts(p, ["fwd", "sub", "--obsolete", "value"]) is False
+        assert worker._accepts(p, ["fwd", "--help"]) is False
+
+    assert worker._accepts(LazyParser(), ["fwd"]) is False
+    assert worker._accepts(TransientLazyParser(), ["fwd", "sub", "--obsolete"]) is False
+
+    custom_act_parser = argparse.ArgumentParser()
+    custom_act_parser.add_argument("--custom", action=CustomAction)
+    assert worker._accepts(custom_act_parser, ["--custom", "x"]) is False
+
+    # Instance-level parse_args monkeypatch also fails closed.
+    patched = argparse.ArgumentParser()
+    patched.parse_args = lambda *a, **kw: pytest.fail("must reject instance-overridden parse_args")
+    assert worker._accepts(patched, ["anything"]) is False
+
+    assert "__call__" not in Mixed.__dict__
+    assert "__call__" not in SilentSubParsers.__dict__
     assert "__call__" not in MutateInherited.__dict__
+    assert argparse._SubParsersAction.__call__ is orig_base_call
 
-    def _local_call(self, parser_obj, namespace, values, option_string=None):
-        return argparse._SubParsersAction.__call__(
-            self, parser_obj, namespace, values, option_string
-        )
 
-    class MutateLocal(argparse._SubParsersAction, metaclass=MutateThenRaiseMeta):
-        __call__ = _local_call
+def test_real_tokenpak_parser_tree_uses_only_stdlib_argparse_types():
+    from tokenpak import _cli_core
 
-    MutateLocal.fail_next = True
-    p_loc = argparse.ArgumentParser()
-    p_loc.add_subparsers(action=MutateLocal).add_parser("fwd").add_argument(
-        "rest", nargs=argparse.REMAINDER
-    )
-    assert worker._accepts(p_loc, ["fwd", "sub", "--obsolete"]) is False
-    assert MutateLocal.__dict__.get("__call__") is _local_call
+    assert worker._validate_and_collect_subparsers(_cli_core.build_parser()) is not None
 
 
 def test_creds_validation_has_zero_side_effects(tmp_path, monkeypatch):
