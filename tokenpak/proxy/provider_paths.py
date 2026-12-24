@@ -41,8 +41,9 @@ _RESPONSES_RESERVED_SUBPATHS = frozenset({"input_tokens", "compact"})
 # Explicit compatibility subpaths under /v1/messages/ used by durable-guard forwarding tests.
 _ANTHROPIC_MESSAGES_COMPAT_SUBPATHS = frozenset({"missing-cache", "partial", "retry"})
 
-# Rightmost API anchor segments used to match complete provider endpoint structures.
-_API_ANCHOR_SEGMENTS = frozenset({"v1", "v1beta", "v1alpha", "codex", "openai"})
+# Versioned/provider API anchors (matches v1, v1beta, v1beta1, v1alpha, v2, codex, openai).
+_API_VERSION_RE = re.compile(r"^v\d+(?:(?:alpha|beta)\d*)?$", re.IGNORECASE)
+_RESOURCE_CONTAINER_SEGMENTS = frozenset({"threads", "responses", "batches", "files"})
 _UNVERSIONED_NON_GATEWAY_PREFIXES = frozenset(
     {"threads", "batches", "files", "responses", "messages", "chat"}
 )
@@ -296,12 +297,19 @@ def _is_safe_id_segment(segment: str) -> bool:
     return True
 
 
+def _is_api_anchor(segment: str) -> bool:
+    """Return True for API version segments (``v1``, ``v1beta1``, ...) or ``codex``/``openai``."""
+    return segment in ("codex", "openai") or bool(_API_VERSION_RE.fullmatch(segment))
+
+
 def _is_catalog_model_id(segment: str) -> bool:
     """Return True for a valid single-segment model ID (including OpenAI ``ft:...`` IDs),
-    while excluding Gemini RPC ``{model}:{operation}`` suffixes."""
+    excluding non-``ft:`` colon segments and Gemini RPC ``{model}:{operation}`` suffixes."""
     if not _is_safe_id_segment(segment):
         return False
     if ":" in segment:
+        if not segment.startswith("ft:"):
+            return False
         _, _, suffix = segment.rpartition(":")
         if suffix in _GEMINI_POST_OPERATIONS:
             return False
@@ -341,6 +349,17 @@ def _normalized_outbound_path(target_url: str) -> str:
     else:
         raw_path = target_url.partition("?")[0]
     return normal_path(raw_path)
+
+
+def _repeatedly_decoded_outbound_path(target_url: str) -> str:
+    """Decode percent-encoding repeatedly (bounded) for fail-safe outbound DLP matching."""
+    path = _normalized_outbound_path(target_url)
+    for _ in range(2):
+        next_path = normal_path(path)
+        if next_path == path:
+            break
+        path = next_path
+    return path
 
 
 def match_short_resource_path(target: str) -> ResourcePathSpec | None:
@@ -503,18 +522,34 @@ def is_token_count_target(target_url: str) -> bool:
     return "/models/" in decoded and _gemini_operation_name(decoded) == "countTokens"
 
 
+def _is_resource_subpath_context(parts: list[str], tail_len: int) -> bool:
+    """Return True when the segments before a terminal inference token indicate a
+    non-inference resource subpath (stored-completion metadata or ``{resource}/{id}/...``)."""
+    prefix_len = len(parts) - tail_len
+    if prefix_len >= 2 and parts[prefix_len - 2 : prefix_len] == ["chat", "completions"]:
+        return True
+    if (
+        prefix_len >= 2
+        and parts[prefix_len - 2] in _RESOURCE_CONTAINER_SEGMENTS
+        and not _is_api_anchor(parts[prefix_len - 1])
+    ):
+        return True
+    return False
+
+
 def is_model_inference_target(method: str, target_url: str) -> bool:
-    """Return True only for complete supported POST model-inference endpoint structures.
+    """Return True for supported POST model-inference endpoint structures.
 
     Operates on the single-decoded, RFC 3986 normalized outbound path (never query text).
-    Matches complete endpoint tails anchored from API version/provider segments
-    (``v1``, ``v1beta``, ``v1alpha``, ``codex``, ``openai``), Azure deployment routes,
-    Vertex AI routes, explicit durable-guard compatibility subpaths, and single-prefix
-    unversioned gateway paths. Prefix segments before an API anchor (e.g.
-    ``/threads/v1/chat/completions``) never suppress legitimate inference billing, while
-    stored-completion metadata (``/v1/chat/completions/{id}``, including IDs like
-    ``messages`` or ``completions``), thread messages (``/v1/threads/{id}/messages``),
-    batches, cancels, files, and token counts return ``False``.
+    Covers canonical OpenAI, Anthropic, Codex, Gemini, Vertex (``v1``/``v1beta1``,
+    ``publishers/*``, ``endpoints/openapi/chat/completions``), Azure (``/openai/deployments/*``,
+    ``/openai/responses``), Mistral (``/v1/fim/completions``), Cloudflare AI Gateway,
+    multi-segment custom gateways, and explicit durable-guard compatibility subpaths.
+
+    Excludes token counts and non-inference resource subpaths such as stored-completion
+    metadata updates (``/v1/chat/completions/{id}``, including IDs named ``messages`` or
+    ``completions``), thread messages (``/v1/threads/{id}/messages``), batches, cancels,
+    files, and unknown ``/v1/messages/*`` subpaths.
     """
     if method != "POST" or is_token_count_target(target_url):
         return False
@@ -523,86 +558,38 @@ def is_model_inference_target(method: str, target_url: str) -> bool:
     if not parts:
         return False
 
-    # Explicit Azure OpenAI deployment structures (works even if deployment name is an anchor word).
-    if (
-        len(parts) >= 5
-        and parts[-5] == "openai"
-        and parts[-4] == "deployments"
-        and parts[-2:] == ["chat", "completions"]
-    ):
-        return True
-    if (
-        len(parts) >= 4
-        and parts[-4] == "openai"
-        and parts[-3] == "deployments"
-        and parts[-1] == "completions"
-    ):
-        return True
-
-    # Anchor on the rightmost API version/provider segment so upstream path prefixes
-    # (e.g. /threads/v1/chat/completions) do not suppress inference matching.
-    anchor_idx = -1
-    for idx in range(len(parts) - 1, -1, -1):
-        if parts[idx] in _API_ANCHOR_SEGMENTS:
-            anchor_idx = idx
-            break
-
-    if anchor_idx >= 0:
-        anchor = parts[anchor_idx]
-        tail = tuple(parts[anchor_idx + 1 :])
-        if anchor == "codex":
-            return tail in {("responses",), ("responses", "compact")}
-        if anchor == "openai":
-            return tail in {("chat", "completions"), ("completions",)}
-        # Versioned API anchors: v1, v1beta, v1alpha
-        if tail in {
-            ("messages",),
-            ("chat", "completions"),
-            ("completions",),
-            ("responses",),
-            ("responses", "compact"),
-        }:
+    # 1. Gemini / Vertex inference RPC operations (:generateContent / :streamGenerateContent)
+    if _is_gemini_inference_segment(parts[-1]):
+        if len(parts) == 1:
             return True
-        if (
-            len(tail) == 2
-            and tail[0] == "messages"
-            and tail[1] in _ANTHROPIC_MESSAGES_COMPAT_SUBPATHS
-        ):
+        if parts[-2] in ("models", "tunedModels", "endpoints"):
             return True
-        if (
-            len(tail) == 2
-            and tail[0] in ("models", "tunedModels")
-            and _is_gemini_inference_segment(tail[1])
-        ):
-            return True
-        if (
-            len(tail) >= 6
-            and tail[0] == "projects"
-            and tail[2] == "locations"
-            and _is_gemini_inference_segment(tail[-1])
-        ):
+        if len(parts) == 2 and parts[0] not in _UNVERSIONED_NON_GATEWAY_PREFIXES:
             return True
         return False
 
-    # Unversioned custom gateway paths (no API anchor in path).
-    exact = tuple(parts)
-    if exact in {
-        ("messages",),
-        ("chat", "completions"),
-        ("completions",),
-        ("responses",),
-        ("responses", "compact"),
-    }:
-        return True
-    if len(parts) == 2 and parts[0] not in _UNVERSIONED_NON_GATEWAY_PREFIXES:
-        return parts[1] in ("messages", "completions", "responses") or _is_gemini_inference_segment(
-            parts[1]
-        )
-    if len(parts) == 3 and parts[0] not in _UNVERSIONED_NON_GATEWAY_PREFIXES:
-        if tuple(parts[1:]) in {("chat", "completions"), ("responses", "compact")}:
+    # 2. Multi-segment terminal inference endpoints: chat/completions, fim/completions, responses/compact
+    if len(parts) >= 2:
+        last_two = tuple(parts[-2:])
+        if last_two in {("chat", "completions"), ("fim", "completions")}:
+            return not _is_resource_subpath_context(parts, 2)
+        if last_two == ("responses", "compact"):
+            return not _is_resource_subpath_context(parts, 2)
+        if (
+            parts[-2] == "messages"
+            and parts[-1] in _ANTHROPIC_MESSAGES_COMPAT_SUBPATHS
+            and len(parts) >= 3
+            and _API_VERSION_RE.fullmatch(parts[-3]) is not None
+        ):
             return True
-        if parts[1] in ("models", "tunedModels") and _is_gemini_inference_segment(parts[2]):
-            return True
+
+    # 3. Single-segment terminal inference endpoints: messages, completions, responses
+    last = parts[-1]
+    if last in ("messages", "completions", "responses"):
+        if last == "messages" and len(parts) >= 2 and parts[-2] == "messages":
+            return False
+        return not _is_resource_subpath_context(parts, 1)
+
     return False
 
 
@@ -611,8 +598,8 @@ def is_dlp_scanned_target(method: str, target_url: str) -> bool:
 
     Separated from inference billing so non-billed prompt endpoints (native token
     counts, Anthropic ``POST /v1/messages/batches``, stored-completion/thread prompt
-    POSTs, Gemini ``:batchGenerateContent``/``:predict``, and single-decoded variants)
-    still receive full outbound DLP scanning without the ``_DLP_MAX_OTHER_BODY`` cap.
+    POSTs, Gemini ``:batchGenerateContent``/``:predict``, and single- or double-decoded
+    variants) receive full outbound DLP scanning without the ``_DLP_MAX_OTHER_BODY`` cap.
     Other text bodies (e.g. ``/v1/embeddings``, file uploads) continue to be scanned
     via ``_is_scanned_text(body)``.
     """
@@ -620,21 +607,22 @@ def is_dlp_scanned_target(method: str, target_url: str) -> bool:
         return False
     if is_model_inference_target(method, target_url) or is_token_count_target(target_url):
         return True
-    lower = _normalized_outbound_path(target_url).lower()
-    return any(
-        marker in lower
-        for marker in (
-            "/messages",
-            "/chat/completions",
-            "/completions",
-            "/responses",
-            ":generatecontent",
-            ":streamgeneratecontent",
-            ":batchgeneratecontent",
-            ":counttokens",
-            ":predict",
-        )
+    candidates = (
+        _normalized_outbound_path(target_url).lower(),
+        _repeatedly_decoded_outbound_path(target_url).lower(),
     )
+    markers = (
+        "/messages",
+        "/chat/completions",
+        "/completions",
+        "/responses",
+        ":generatecontent",
+        ":streamgeneratecontent",
+        ":batchgeneratecontent",
+        ":counttokens",
+        ":predict",
+    )
+    return any(marker in candidate for candidate in candidates for marker in markers)
 
 
 def resource_stream_mode(method: str, target_url: str) -> tuple[bool, bool]:

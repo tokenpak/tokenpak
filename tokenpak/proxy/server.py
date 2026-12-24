@@ -2407,7 +2407,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     self._send_503_shutdown()
                     return
                 g_spec = match_google_short_path(path)
-                if g_spec is not None and "GET" not in g_spec.allowed_methods:
+                if g_spec is None:
+                    self._send_json_error(404, unsupported_path_error("GET", path))
+                    return
+                if "GET" not in g_spec.allowed_methods:
                     body, allow_header = method_not_allowed_error("GET", path, g_spec)
                     self._send_json_error(405, body, extra_headers={"Allow": allow_header})
                     return
@@ -2604,7 +2607,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             try:
                 _route = self._ps.router.route(self.path, dict(self.headers))
                 _use_google_spec = _route.provider == "google"
-            except ValueError:
+            except Exception as exc:
+                log_safely(
+                    logger.debug,
+                    "tokenpak.proxy: route lookup during %s 405 fell back to heuristic (%s)",
+                    method,
+                    type(exc).__name__,
+                )
                 _use_google_spec = (
                     self.path.startswith(("/v1beta/", "/v1alpha/", "/upload/"))
                     or bool(self.headers.get("x-goog-api-key"))
@@ -5133,6 +5142,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 sse_observation_buffer = b""
                 sse_content_encoding = ""
                 _stream_wrote_to_client = False
+                _raw_spool_started = False
                 for _ustream_attempt in range(_retry_policy.max_attempts):
                     _stream_retry = False
                     _stream_request_started = False
@@ -5252,12 +5262,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                         _raw_chunked = True
                                         self.protocol_version = "HTTP/1.1"
                                         self.close_connection = True
-                                    else:
+                                    elif not is_model_request:
                                         # HTTP/1.0 cannot use Transfer-Encoding: chunked, and an
                                         # EOF-delimited 200 response silently masks mid-stream
-                                        # truncation. Spool raw bytes before committing headers
-                                        # so interruption yields 502 and clean completion sends
-                                        # an exact Content-Length.
+                                        # truncation of chunked upstream downloads. Spool raw
+                                        # non-model downloads before committing headers so
+                                        # chunked interruption yields 502 (without hidden retries)
+                                        # and clean completion sends an exact Content-Length.
+                                        _raw_spool_started = True
                                         _spooled_raw_body = bytearray()
                                         for _sp_chunk in resp.iter_raw():
                                             if not _sp_chunk:
@@ -5319,7 +5331,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     _ttfb_ms = int((_stream_first_byte_time - t0) * 1000)
                                     try:
                                         if _spooled_raw_body:
-                                            self.wfile.write(bytes(_spooled_raw_body))
+                                            self.wfile.write(memoryview(_spooled_raw_body))
                                             self.wfile.flush()
                                         _guard_response_complete = True
                                     except _CLIENT_GONE:
@@ -5352,8 +5364,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                             sse_buffer += chunk
                                         try:
                                             if _raw_chunked:
-                                                if not chunk:
-                                                    continue
                                                 self.wfile.write(
                                                     f"{len(chunk):x}\r\n".encode("ascii")
                                                     + chunk
@@ -5425,7 +5435,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             _retry_decision = _retry_policy.retry_for_exception(
                                 _stream_exc,
                                 _ustream_attempt,
-                                stream_started=_stream_wrote_to_client,
+                                stream_started=_stream_wrote_to_client or _raw_spool_started,
                                 answer=_send.answer,
                             )
                             _stream_retry = _retry_decision.should_retry
