@@ -82,6 +82,181 @@ def _installed(request):
     return scripts
 
 
+class _ParsedValid(Exception):
+    """Raised by parse-only sentinels immediately after downstream argument validation."""
+
+
+def _selected_subparser(parser, ns):
+    """Return `(command_path, subparser)` selected by `ns`."""
+    current = parser
+    path = []
+    while True:
+        sp = next(
+            (
+                action
+                for action in current._actions
+                if isinstance(action, argparse._SubParsersAction)
+            ),
+            None,
+        )
+        if sp is None:
+            return tuple(path), current
+        chosen = getattr(ns, sp.dest, None)
+        if not chosen or chosen not in sp.choices:
+            return tuple(path), current
+        path.append(chosen)
+        current = sp.choices[chosen]
+
+
+def _validate_creds_args(remainder):
+    """Validate `tokenpak creds ...` via the installed creds CLI without dispatching I/O."""
+    if not remainder:
+        return True
+    sub, *rest = remainder
+    if sub in ("list", "ls", "doctor"):
+        return not rest
+    if sub in ("test", "remove", "rm"):
+        return len(rest) == 1 and not rest[0].startswith("-")
+    if sub not in ("route", "add"):
+        return False
+    if sub == "add" and not rest:
+        return True
+
+    from tokenpak.creds import cli as creds_cli
+    from tokenpak.creds import router as creds_router
+
+    def _stop_valid(*_args, **_kwargs):
+        raise _ParsedValid()
+
+    saved = (
+        creds_router.select,
+        creds_cli.discover_all,
+        creds_cli.store.add,
+        creds_cli.store.remove,
+        creds_cli._prompt,
+        creds_cli._prompt_secret,
+    )
+    creds_router.select = _stop_valid
+    creds_cli.discover_all = lambda: []
+    creds_cli.store.add = _stop_valid
+    creds_cli.store.remove = _stop_valid
+    creds_cli._prompt = lambda label, default="", required=False: default or "placeholder"
+    creds_cli._prompt_secret = lambda label, required=False: "placeholder"
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                return creds_cli.main(list(remainder)) == 0
+            except _ParsedValid:
+                return True
+    finally:
+        (
+            creds_router.select,
+            creds_cli.discover_all,
+            creds_cli.store.add,
+            creds_cli.store.remove,
+            creds_cli._prompt,
+            creds_cli._prompt_secret,
+        ) = saved
+
+
+def _validate_claude_args(ns, remainder):
+    """Validate TokenPak-owned `claude` flags and reject unverified client passthrough."""
+    from tokenpak import _cli_core as cli_core
+
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            budget = getattr(ns, "budget", None)
+            if budget is not None:
+                cli_core._parse_companion_budget(str(budget), "claude")
+            rest = cli_core._claude_namespace_from_tail(list(remainder))
+        except SystemExit:
+            return False
+    return not rest.args
+
+
+def _validate_codex_args(ns, remainder):
+    """Validate TokenPak-owned `codex` flags/subcommands and reject unverified passthrough."""
+    from tokenpak import _cli_core as cli_core
+
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            budget = getattr(ns, "budget", None)
+            if budget is not None:
+                cli_core._parse_companion_budget(str(budget), "codex")
+            rest = cli_core._codex_namespace_from_tail(list(remainder))
+            if rest.budget is not None:
+                cli_core._parse_companion_budget(str(rest.budget), "codex")
+        except SystemExit:
+            return False
+    install_only = bool(getattr(ns, "install_only", False) or rest.install_only)
+    receipt_only = bool(getattr(ns, "receipt_only", False) or rest.receipt_only)
+    receipt_out = rest.receipt_out or getattr(ns, "receipt_out", None)
+    run_id = rest.run_id or getattr(ns, "run_id", None)
+    if receipt_only and (not (receipt_out and run_id) or install_only):
+        return False
+    forwarded = list(rest.args)
+    if not forwarded:
+        return True
+    if forwarded[0] == "doctor":
+        return all(tok == "--refresh-rates" for tok in forwarded[1:])
+    if forwarded[0] == "uninstall":
+        return len(forwarded) == 1
+    return False
+
+
+def _validate_gemini_args(ns, remainder):
+    """Validate TokenPak-owned `gemini` flags/subcommands and reject unverified passthrough."""
+    from tokenpak import _cli_core as cli_core
+    from tokenpak.companion.gemini import clients as gemini_clients
+    from tokenpak.companion.gemini import doctor as gemini_doctor
+    from tokenpak.companion.gemini import uninstall as gemini_uninstall
+
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            budget = getattr(ns, "budget", None)
+            if budget is not None:
+                budget = cli_core._parse_companion_budget(str(budget), "gemini")
+            rest = cli_core._gemini_namespace_from_tail(list(remainder))
+            if rest.budget is not None:
+                budget = rest.budget
+            client = rest.client if rest.client is not None else getattr(ns, "client", None)
+            install_only = bool(getattr(ns, "install_only", False) or rest.install_only)
+            before, native = list(rest.args), list(rest.native_args)
+            if before and before[0] in ("doctor", "uninstall"):
+                if budget is not None or install_only:
+                    return False
+                sub_args = [*before[1:], *(["--", *native] if native else [])]
+                parse_fn = (
+                    gemini_doctor._parse_args
+                    if before[0] == "doctor"
+                    else gemini_uninstall._parse_args
+                )
+                selected, stop = parse_fn(sub_args)
+                if stop not in (None, 0):
+                    return False
+                gemini_clients.normalize_client_choice(selected or client, allow_all=True)
+                return True
+            if before or native:
+                return False
+            gemini_clients.normalize_client_choice(client, allow_all=install_only)
+            return True
+        except (SystemExit, ValueError):
+            return False
+
+
+def _validate_remainder_command(path, ns, remainder):
+    """Validate REMAINDER-forwarded subcommands; fail closed on unverified remainders."""
+    if path == ("creds",):
+        return _validate_creds_args(remainder)
+    if path == ("claude",):
+        return _validate_claude_args(ns, remainder)
+    if path == ("codex",):
+        return _validate_codex_args(ns, remainder)
+    if path == ("gemini",):
+        return _validate_gemini_args(ns, remainder)
+    return not remainder
+
+
 def _accepts(parser, args, *, verified_top_flags=frozenset()):
     """Parse examples as data. Never dispatch a command taken from a guide."""
     if not args:
@@ -103,7 +278,7 @@ def _accepts(parser, args, *, verified_top_flags=frozenset()):
         return any(args[-1] in action.option_strings for action in parser._actions)
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         try:
-            parser.parse_args(args)
+            ns = parser.parse_args(args)
         except SystemExit as exc:
             return (
                 exc.code == 0
@@ -115,6 +290,13 @@ def _accepts(parser, args, *, verified_top_flags=frozenset()):
             )
         except argparse.ArgumentError:
             return False
+    path, subparser = _selected_subparser(parser, ns)
+    remainder_actions = [
+        action for action in subparser._actions if action.nargs == argparse.REMAINDER
+    ]
+    if remainder_actions:
+        remainder = list(getattr(ns, remainder_actions[0].dest, ()) or ())
+        return _validate_remainder_command(path, ns, remainder)
     return True
 
 
