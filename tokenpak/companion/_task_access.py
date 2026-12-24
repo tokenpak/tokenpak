@@ -292,6 +292,27 @@ class TaskSession:
             finally:
                 active = False
 
+    def _audit_review_integrity(self) -> None:
+        """Record a review integrity/witness/divergence failure while inside _review."""
+        service = self.__service
+        binding = self.__binding
+        if not getattr(service._thread, "busy", False):
+            raise PermissionError("Review transaction ended")
+        actor = binding.assignment.actor
+        root = service._resources.get(service._policy.task.task_id)
+        now, signal = service._now()
+        event = Decision(
+            now,
+            service._policy.task,
+            service._policy.version,
+            actor,
+            "review_integrity",
+            root.resource_id if root else None,
+            False,
+            binding_version=binding.version,
+        )
+        service._audit_events((event,), signal)
+
     def read_evidence(
         self,
         sender: Actor,

@@ -12,10 +12,25 @@ from dataclasses import astuple, dataclass, field
 from hashlib import sha256
 
 from ._task_access import Actor, Task, _positive
-from ._task_events import _EVENT_ID, TaskMailbox, _event_id, _key, _transaction
+from ._task_events import (
+    _EVENT_ID,
+    MailboxUnavailableError,
+    TaskMailbox,
+    _event_id,
+    _key,
+    _transaction,
+)
 
 __all__: list[str] = []
 _MAX_AGE_SECONDS = 5
+
+
+class ReviewIntegrityError(PermissionError):
+    """Review checkpoint, store, or witness integrity check failed."""
+
+
+class CheckpointDivergenceError(ReviewIntegrityError):
+    """Checkpoint persistence was attempted but the review transaction did not commit."""
 
 
 def _require(condition: bool) -> None:
@@ -183,7 +198,7 @@ def _read_holds(db: sqlite3.Connection, scope: str) -> tuple[tuple, ...]:
         )
         return tuple(tuple(r) for r in rows)
     except sqlite3.OperationalError:
-        raise PermissionError("Private review unavailable") from None
+        raise ReviewIntegrityError("Private review unavailable") from None
 
 
 def _load_book(db: sqlite3.Connection, scope: str) -> tuple[str, int, str, str, tuple[tuple, ...]]:
@@ -194,10 +209,11 @@ def _load_book(db: sqlite3.Connection, scope: str) -> tuple[str, int, str, str, 
             (scope,),
         ).fetchone()
     except sqlite3.OperationalError:
-        raise PermissionError("Private review unavailable") from None
-    _require(row is not None)
+        raise ReviewIntegrityError("Private review unavailable") from None
+    if row is None:
+        raise ReviewIntegrityError("Private review unavailable")
     identity, generation, previous, stored = row
-    _require(
+    if not (
         type(identity) is str
         and bool(identity)
         and type(generation) is int
@@ -206,10 +222,12 @@ def _load_book(db: sqlite3.Connection, scope: str) -> tuple[str, int, str, str, 
         and (previous == "" if generation == 0 else bool(_EVENT_ID.fullmatch(previous)))
         and type(stored) is str
         and bool(_EVENT_ID.fullmatch(stored))
-    )
+    ):
+        raise ReviewIntegrityError("Private review unavailable")
     holds = _read_holds(db, scope)
     computed = _book_digest(scope, identity, generation, previous, holds)
-    _require(computed == stored)
+    if computed != stored:
+        raise ReviewIntegrityError("Private review unavailable")
     return identity, generation, previous, computed, holds
 
 
@@ -223,6 +241,7 @@ class ReviewBook:
         *,
         persist_checkpoint: Callable[[str], None] | None = None,
         verify_checkpoint: Callable[[str, int], bool] | None = None,
+        require_witness: bool = False,
     ) -> None:
         _event_id(checkpoint)
         if not callable(observe):
@@ -231,10 +250,13 @@ class ReviewBook:
             raise ValueError("Invalid checkpoint persistence callback")
         if verify_checkpoint is not None and not callable(verify_checkpoint):
             raise ValueError("Invalid checkpoint verifier callback")
+        if type(require_witness) is not bool:
+            raise ValueError("Invalid witness requirement")
         self._checkpoint = checkpoint
         self._observe = observe
         self._persist_checkpoint = persist_checkpoint
         self._verify_checkpoint = verify_checkpoint
+        self._require_witness = require_witness
         self._generation: int | None = None
         self._diverged = False
 
@@ -250,6 +272,10 @@ class ReviewBook:
     def diverged(self) -> bool:
         return self._diverged
 
+    @property
+    def require_witness(self) -> bool:
+        return self._require_witness
+
     @classmethod
     def create(
         cls,
@@ -258,6 +284,7 @@ class ReviewBook:
         *,
         persist_checkpoint: Callable[[str], None] | None = None,
         verify_checkpoint: Callable[[str, int], bool] | None = None,
+        require_witness: bool = False,
     ) -> ReviewBook:
         """Explicit first enrollment only. Reopening never creates a fresh review."""
         if not callable(observe):
@@ -266,13 +293,21 @@ class ReviewBook:
             raise ValueError("Invalid checkpoint persistence callback")
         if verify_checkpoint is not None and not callable(verify_checkpoint):
             raise ValueError("Invalid checkpoint verifier callback")
+        if type(require_witness) is not bool:
+            raise ValueError("Invalid witness requirement")
         scope = _scope(mailbox._task)
 
         def create(check: Callable[[], float]) -> ReviewBook:
-            persisted = False
-            result: ReviewBook | None = None
+            attempted = False
+            observed: list[str] = []
+            allow_create = mailbox._create_if_missing and mailbox._store_id is None
             try:
-                with _transaction(mailbox._path) as db:
+                with _transaction(
+                    mailbox._path,
+                    create=allow_create,
+                    expected_store_id=mailbox._store_id,
+                    observed_store_id=observed,
+                ) as db:
                     db.execute(
                         """CREATE TABLE IF NOT EXISTS task_review_books (
                            scope TEXT PRIMARY KEY, identity TEXT NOT NULL,
@@ -298,16 +333,23 @@ class ReviewBook:
                         observe,
                         persist_checkpoint=persist_checkpoint,
                         verify_checkpoint=verify_checkpoint,
+                        require_witness=require_witness,
                     )
                     result._generation = 0
                     check()
                     if persist_checkpoint is not None:
+                        attempted = True
                         persist_checkpoint(checkpoint)
-                        persisted = True
-            except BaseException:
-                if persisted and result is not None:
-                    result._diverged = True
+            except BaseException as exc:
+                if attempted:
+                    mailbox.session._audit_review_integrity()
+                    if isinstance(exc, Exception):
+                        raise CheckpointDivergenceError(
+                            "Enrollment checkpoint persistence outcome uncertain; reconciliation required"
+                        ) from exc
                 raise
+            if mailbox._store_id is None and observed:
+                mailbox._store_id = observed[0]
             return result
 
         return mailbox.session._review(create)
@@ -338,13 +380,15 @@ class ReviewBook:
         event_id: str | None,
     ) -> None:
         _require(
-            not self._diverged
-            and type(target) is Candidate
+            type(target) is Candidate
             and (target.task, target.version) == (mailbox._task, mailbox._version)
-            and mailbox._path.is_file()
         )
         scope = _scope(target.task)
         candidate = _digest(astuple(target))
+
+        def fail_integrity(exc_type: type[ReviewIntegrityError] = ReviewIntegrityError) -> None:
+            mailbox.session._audit_review_integrity()
+            raise exc_type("Private review unavailable")
 
         def observe() -> Authority:
             challenge = secrets.token_hex(32)
@@ -375,36 +419,65 @@ class ReviewBook:
             )
             return state
 
+        def preflight(_check: Callable[[], float]) -> None:
+            if self._diverged:
+                fail_integrity(CheckpointDivergenceError)
+            if not mailbox._path.is_file():
+                fail_integrity()
+
         # The preflight can race a new hold. Always re-read the private record
         # and public authority inside the serialized decision below.
-        mailbox.session._review(lambda _: None)
+        mailbox.session._review(preflight)
         initial = observe()
 
         def inspect(check: Callable[[], float]) -> None:
-            persisted = False
+            if self._diverged:
+                fail_integrity(CheckpointDivergenceError)
+            if not mailbox._path.is_file():
+                fail_integrity()
+            attempted = False
+            observed_store: list[str] = []
             try:
-                with _transaction(mailbox._path) as db:
-                    identity, generation, _previous, current_cp, holds = _load_book(db, scope)
-                    _require(
-                        not self._diverged
-                        and current_cp == self._checkpoint
-                        and (self._generation is None or generation >= self._generation)
-                    )
+                with _transaction(
+                    mailbox._path,
+                    create=False,
+                    expected_store_id=mailbox._store_id,
+                    observed_store_id=observed_store,
+                ) as db:
+                    try:
+                        identity, generation, _previous, current_cp, holds = _load_book(db, scope)
+                    except ReviewIntegrityError:
+                        fail_integrity()
+                    if (
+                        self._diverged
+                        or current_cp != self._checkpoint
+                        or (self._generation is not None and generation < self._generation)
+                    ):
+                        fail_integrity()
                     state = observe()
                     _require(initial.account == state.account)
-                    if state.expected_checkpoint is not None:
-                        _require(state.expected_checkpoint == current_cp)
-                    if (
-                        initial.expected_checkpoint is not None
-                        and state.expected_checkpoint is not None
+                    has_initial_cp = initial.expected_checkpoint is not None
+                    has_state_cp = state.expected_checkpoint is not None
+                    if has_initial_cp != has_state_cp:
+                        fail_integrity()
+                    if has_initial_cp and (
+                        initial.expected_checkpoint != current_cp
+                        or state.expected_checkpoint != current_cp
                     ):
-                        _require(initial.expected_checkpoint == state.expected_checkpoint)
+                        fail_integrity()
+                    if (
+                        self._require_witness
+                        and self._verify_checkpoint is None
+                        and not has_state_cp
+                    ):
+                        fail_integrity()
                     if self._verify_checkpoint is not None:
                         try:
                             witness_ok = self._verify_checkpoint(current_cp, generation) is True
                         except Exception:
                             witness_ok = False
-                        _require(witness_ok)
+                        if not witness_ok:
+                            fail_integrity()
                     valid_until = None
                     mutated = False
                     if operation == "hold":
@@ -474,12 +547,27 @@ class ReviewBook:
                     )
                     _require(valid_until is None or now < valid_until)
                     if mutated and self._persist_checkpoint is not None:
+                        attempted = True
                         self._persist_checkpoint(checkpoint)
-                        persisted = True
-            except BaseException:
-                if persisted:
+            except MailboxUnavailableError:
+                if attempted:
                     self._diverged = True
+                    mailbox.session._audit_review_integrity()
+                    raise CheckpointDivergenceError(
+                        "Checkpoint persistence outcome uncertain; reconciliation required"
+                    ) from None
+                fail_integrity()
+            except BaseException as exc:
+                if attempted:
+                    self._diverged = True
+                    mailbox.session._audit_review_integrity()
+                    if isinstance(exc, Exception):
+                        raise CheckpointDivergenceError(
+                            "Checkpoint persistence outcome uncertain; reconciliation required"
+                        ) from exc
                 raise
+            if mailbox._store_id is None and observed_store:
+                mailbox._store_id = observed_store[0]
             self._checkpoint = checkpoint
             self._generation = next_generation
 

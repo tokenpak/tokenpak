@@ -153,6 +153,8 @@ class TaskMessages:
         presentation: Callable[[str], bool] | None = None,
         evidence: TaskEvidence | None = None,
         updates: UpdateOptions | None = None,
+        store_id: str | None = None,
+        create_if_missing: bool | None = None,
     ) -> None:
         # An alias is only a routing hint. It cannot add rights or change identity.
         if not isinstance(recipients, Mapping):
@@ -179,7 +181,14 @@ class TaskMessages:
         self._recipients = routes
         self._aliases = {peer: alias for alias, peer in routes.items()}
         self.mailbox = TaskMailbox(
-            path, service, task, actor, version, current_session=current_session
+            path,
+            service,
+            task,
+            actor,
+            version,
+            current_session=current_session,
+            store_id=store_id,
+            create_if_missing=create_if_missing,
         )
         self._task = task
         self._actor = actor

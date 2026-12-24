@@ -100,12 +100,14 @@ verified identity and current grants. The task scope also includes the
 organization, workspace, project, repository and work item.
 
 An offline draft keeps its original assignment version. It has no effect
-before acceptance. A sender reuses the same retry ID for an identical request.
-The service rechecks the sender's assignment and sending rights and the
-recipient's reading rights on every submission, including retries. It rejects
-a changed recipient, message, kind, revision or reply link under the same key.
-A busy or failed transaction gives no receipt. Retrying a committed message
-returns its original event ID even if the first response was lost.
+before acceptance. A sender reuses the same retry ID for an identical request
+within the same assignment version. The service rechecks the sender's
+assignment and sending rights and the recipient's reading rights on every
+submission, including retries. It rejects a changed recipient, message, kind,
+revision, reply link or assignment version under the same retry key. A busy or
+failed transaction gives no receipt. Retrying a committed message under the
+same assignment version returns its original event ID even if the first
+response was lost; after reassignment to a new version, submit a fresh retry ID.
 
 The log assigns acceptance order within each task. A sender can calculate the
 parent event ID before uploading a draft. A reply names that exact parent and
@@ -167,22 +169,44 @@ The trusted host enrolls a work item once in its private mailbox database.
 The organization, workspace, project, repository and work item identify
 this record across PR creation, replacement task IDs and rebases. Each
 state-changing transition increments a monotonic generation counter and
-hash-chains the previous checkpoint into the book record alongside the
-ordered hold state. Retain the book's latest checkpoint independently after
-enrollment and each accepted transition, or supply `persist_checkpoint` so
-checkpoint persistence runs inside the review transaction before commit. If
-`persist_checkpoint` fails, SQLite rolls back cleanly without changing either
-store; if SQLite commit fails after `persist_checkpoint` has succeeded, the
-in-process `ReviewBook` latches diverged (`diverged=True`) and refuses all
-further operations while restart detects the DB-versus-checkpoint mismatch.
-On restart supply that checkpoint to `ReviewBook`. Missing records, failed
-transactions, tampered hold rows and mismatched checkpoints block a
-successful rehearsal. Never enroll again as recovery. To detect joint
-rollback of both the database and local checkpoint together, the host must
-supply an independent witness via `verify_checkpoint` or
-`Authority.expected_checkpoint` stored outside the rolled-back storage
-domain; without an external witness, purely local joint rollback of both
-stores to an earlier consistent pair cannot be detected locally.
+computes a chained checkpoint commitment (an unkeyed SHA-256 digest over
+scope, book identity, generation, previous checkpoint and the ordered hold
+rows). No retrospective transition history is stored and `identity` lives in
+the same database, so a writer with direct database access could rewrite both
+tables consistently; tamper detection therefore relies on the host retaining
+the latest checkpoint outside SQLite.
+
+Retain the book's latest checkpoint independently after enrollment and each
+accepted transition, or supply `persist_checkpoint` so checkpoint persistence
+is invoked inside the review transaction after `check()` and before SQLite
+commit. Because a persistence callback can write durably before raising (or
+SQLite commit can fail after the callback returns), any exception during or
+after `persist_checkpoint` is treated as an uncertain persistence outcome:
+SQLite rolls back, `review_integrity` is audited, `CheckpointDivergenceError`
+is raised, and an existing `ReviewBook` latches `diverged=True` so no further
+operations can succeed on that instance. On enrollment (`create`),
+`CheckpointDivergenceError` signals that the external checkpoint store may
+hold an uncommitted checkpoint and must be reconciled against the database
+before proceeding. Never enroll again as recovery; reconcile the database and
+external checkpoint explicitly before opening a fresh `ReviewBook`.
+
+On restart supply the retained checkpoint to `ReviewBook`. Missing records,
+failed transactions, tampered hold rows and mismatched checkpoints audit
+`review_integrity` and block a successful rehearsal (raising
+`ReviewIntegrityError` on `hold`/`verify`). Operating modes are explicit:
+- **Unwitnessed mode (`require_witness=False`, default):** detects single-side
+  rollback, database tampering relative to the retained external checkpoint,
+  and preflight/in-lock witness inconsistency (if either observation supplies
+  `Authority.expected_checkpoint`, both must supply it and match the database
+  checkpoint). Purely local simultaneous rollback of both SQLite and the local
+  checkpoint store to an earlier mutually consistent pair cannot be detected
+  without an external witness.
+- **Witnessed mode (`require_witness=True`):** requires an independent witness
+  outside the rolled-back storage domain on every operation — either
+  `verify_checkpoint(checkpoint, generation) -> True` or non-`None` matching
+  `Authority.expected_checkpoint` across both preflight and in-lock
+  observations. Missing, inconsistent or unreachable witness state audits
+  `review_integrity` and fails closed.
 
 Each operation requires current read and review rights from the existing
 task service. The host supplies the verified actor's numeric account, the
@@ -217,9 +241,19 @@ a later change to an external authority or stand in for live qualification.
 
 ## Local storage
 
-The database stores message text locally in plain text. Treat it as private
-and treat received text as untrusted. The host must protect the file and its
-SQLite side files. Direct file access or a shared OS account defeats this
-isolation. Revocation prevents future service reads and retries but cannot
-recall copies already delivered. There is no automatic pruning, evidence
-export, cross-machine transport or client wake-up in this storage layer.
+The database stores message text locally in plain text and requires SQLite
+3.15 or later (row values, partial/expression indexes and `INDEXED BY`). Treat
+it as private and treat received text as untrusted. The host must protect the
+file and its SQLite side files; on Windows, POSIX `0o600` mode bits are
+ignored, so file privacy relies on the directory ACLs configured by the host.
+Direct file access or a shared OS account defeats this isolation.
+
+To distinguish initial provisioning from loss or replacement of an established
+database across restarts, call `TaskMailbox.provision(path)` once to create
+the store and record its random `store_id` independently, then reopen with
+`store_id=...` (or `create_if_missing=False`). Once a mailbox is established
+or reopened with `store_id`, missing, uninitialized or mismatched database
+files raise `MailboxUnavailableError` without creating an empty database.
+Revocation prevents future service reads and retries but cannot recall copies
+already delivered. There is no automatic pruning, evidence export,
+cross-machine transport or client wake-up in this storage layer.

@@ -492,8 +492,10 @@ def test_missing_or_rolled_back_store_cannot_look_clean(review, loss):
         assert not review.path.exists()
 
 
-def test_persist_checkpoint_failure_rolls_back_db_cleanly_without_clearing_hold(tmp_path):
-    """If checkpoint persistence fails before commit, DB and checkpoint stay consistent."""
+def test_persist_checkpoint_failure_rolls_back_db_and_latches_diverged(tmp_path):
+    """Any exception during persist_checkpoint leaves an uncertain outcome and latches diverged."""
+    from tokenpak.companion._task_review import CheckpointDivergenceError
+
     path = tmp_path / "private.db"
     audit = []
     state = SimpleNamespace(now=100, current=authority(), active=True)
@@ -505,49 +507,134 @@ def test_persist_checkpoint_failure_rolls_back_db_cleanly_without_clearing_hold(
     def observe(challenge):
         return replace(state.current, challenge=challenge)
 
-    # 1. Failure during create() leaves no partial book row behind.
+    # 1. Failure during create() after writing externally raises CheckpointDivergenceError
+    #    and leaves no partial book row in SQLite; reopening with that checkpoint fails closed.
     persisted = []
-    fail_persist = [True]
+    fail_after_write = [True]
 
     def persist(cp: str) -> None:
-        if fail_persist[0]:
-            raise OSError("checkpoint disk full")
         persisted.append(cp)
+        if fail_after_write[0]:
+            raise OSError("fsync failed after write")
 
-    with pytest.raises(OSError, match="checkpoint disk full"):
+    with pytest.raises(CheckpointDivergenceError) as create_err:
         ReviewBook.create(reviewer, observe, persist_checkpoint=persist)
-    assert persisted == []
-    fail_persist[0] = False
+    assert isinstance(create_err.value.__cause__, OSError)
+    assert len(persisted) == 1
+    assert any(e.action == "review_integrity" and not e.allowed for e in audit)
+    # Reopening with the externally persisted uncommitted enrollment checkpoint fails closed.
+    assert not ReviewBook(persisted[0], observe).rehearse(reviewer, TARGET).checks_satisfied
+
+    # After host reconciliation, clean enrollment succeeds.
+    persisted.clear()
+    audit.clear()
+    fail_after_write[0] = False
     book = ReviewBook.create(reviewer, observe, persist_checkpoint=persist)
     assert persisted == [book.checkpoint] and book.generation == 0 and not book.diverged
 
-    # 2. Failure during hold() rolls back the hold and keeps checkpoint intact; retry succeeds.
+    # 2. Failure during hold() after writing externally rolls back DB AND latches diverged=True.
     event = reviewer.send(
         Draft(TASK, REVIEWER, 1, BUILDER, "f-persist", SECRET, "finding", TARGET.head)
     )
     cp0 = book.checkpoint
-    fail_persist[0] = True
-    with pytest.raises(OSError, match="checkpoint disk full"):
+    fail_after_write[0] = True
+    with pytest.raises(CheckpointDivergenceError) as hold_err:
         book.hold(reviewer, TARGET, event)
-    assert book.checkpoint == cp0 and book.generation == 0 and not book.diverged
+    assert isinstance(hold_err.value.__cause__, OSError)
+    assert book.checkpoint == cp0 and book.generation == 0 and book.diverged is True
+    assert persisted[-1] != cp0
+    assert any(e.action == "review_integrity" and not e.allowed for e in audit)
+    # DB rolled back, yet the diverged in-process book refuses rehearse/hold/verify!
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("SELECT count(*) FROM task_review_holds").fetchone() == (0,)
-    fail_persist[0] = False
-    book.hold(reviewer, TARGET, event)
-    cp1 = book.checkpoint
-    assert cp1 != cp0 and persisted[-1] == cp1 and book.generation == 1
     assert not book.rehearse(reviewer, TARGET).checks_satisfied
+    with pytest.raises(CheckpointDivergenceError):
+        book.hold(reviewer, TARGET, event)
+    # Restart with the externally saved checkpoint also fails closed against the rolled-back DB.
+    assert not ReviewBook(persisted[-1], observe).rehearse(reviewer, TARGET).checks_satisfied
 
-    # 3. Failure during verify() leaves the hold UNVERIFIED and blocks rehearsal.
+    # 3. After host reconciles to cp0, a fresh book advances cleanly; verify() failure after
+    #    writing leaves the hold UNVERIFIED in DB AND latches diverged=True.
+    fail_after_write[0] = False
+    reconciled = ReviewBook(cp0, observe, persist_checkpoint=persist)
+    reconciled.hold(reviewer, TARGET, event)
+    cp1 = reconciled.checkpoint
+    assert cp1 != cp0 and persisted[-1] == cp1 and reconciled.generation == 1
+    assert not reconciled.rehearse(reviewer, TARGET).checks_satisfied
+
     state.current = authority(finding=event)
-    fail_persist[0] = True
-    with pytest.raises(OSError, match="checkpoint disk full"):
-        book.verify(reviewer, TARGET, event)
-    assert book.checkpoint == cp1 and book.generation == 1 and not book.diverged
+    fail_after_write[0] = True
+    with pytest.raises(CheckpointDivergenceError):
+        reconciled.verify(reviewer, TARGET, event)
+    assert (
+        reconciled.checkpoint == cp1 and reconciled.generation == 1 and reconciled.diverged is True
+    )
     state.current = authority()
-    assert not book.rehearse(reviewer, TARGET).checks_satisfied
+    assert not reconciled.rehearse(reviewer, TARGET).checks_satisfied
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("SELECT verifier FROM task_review_holds").fetchone() == (None,)
+
+
+def test_witness_must_be_consistent_across_observations_and_mandatory_when_required(review):
+    """Preflight/in-lock witness mismatch and missing witness in witnessed mode must fail closed."""
+    from tokenpak.companion._task_review import ReviewIntegrityError
+
+    cp0 = review.book.checkpoint
+    event = finding(review, "witness-consistency")
+
+    # 1. Preflight has expected_checkpoint, in-lock returns None -> MUST fail closed (even unwitnessed).
+    seen = []
+
+    def drop_second_witness(challenge):
+        seen.append(challenge)
+        cp = cp0 if len(seen) % 2 == 1 else None
+        return replace(authority(), challenge=challenge, expected_checkpoint=cp)
+
+    book_drop = ReviewBook(cp0, drop_second_witness)
+    review.audit.clear()
+    check(review, False, book=book_drop)
+    assert any(e.action == "review_integrity" and not e.allowed for e in review.audit)
+    seen.clear()
+    with pytest.raises(ReviewIntegrityError):
+        book_drop.hold(review.reviewer, TARGET, event)
+
+    # 2. Preflight returns None, in-lock supplies expected_checkpoint -> MUST also fail closed.
+    seen.clear()
+
+    def drop_first_witness(challenge):
+        seen.append(challenge)
+        cp = None if len(seen) % 2 == 1 else cp0
+        return replace(authority(), challenge=challenge, expected_checkpoint=cp)
+
+    book_late = ReviewBook(cp0, drop_first_witness)
+    check(review, False, book=book_late)
+
+    # 3. require_witness=True with neither verify_checkpoint nor expected_checkpoint -> MUST fail closed.
+    witnessed = ReviewBook(cp0, review.observe, require_witness=True)
+    assert witnessed.require_witness is True
+    review.current = authority()  # expected_checkpoint is None
+    review.audit.clear()
+    check(review, False, book=witnessed)
+    assert any(e.action == "review_integrity" and not e.allowed for e in review.audit)
+    with pytest.raises(ReviewIntegrityError):
+        witnessed.hold(review.reviewer, TARGET, event)
+
+    # 4. require_witness=True succeeds when BOTH observations carry matching expected_checkpoint,
+    #    or when verify_checkpoint returns True.
+    review.current = replace(authority(), expected_checkpoint=cp0)
+    check(review, True, book=witnessed)
+    witnessed_cb = ReviewBook(
+        cp0,
+        review.observe,
+        verify_checkpoint=lambda cp, gen: cp == cp0 and gen == 0,
+        require_witness=True,
+    )
+    review.current = authority()
+    check(review, True, book=witnessed_cb)
+
+    # 5. require_witness rejects non-bool values.
+    with pytest.raises(ValueError):
+        ReviewBook(cp0, review.observe, require_witness=1)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("operation", ["hold", "verify"])
@@ -558,6 +645,7 @@ def test_commit_failure_after_checkpoint_persist_latches_diverged_and_blocks_res
     from contextlib import contextmanager
 
     from tokenpak.companion import _task_review
+    from tokenpak.companion._task_review import CheckpointDivergenceError
 
     event = finding(review, f"div-{operation}")
     persisted = []
@@ -570,19 +658,20 @@ def test_commit_failure_after_checkpoint_persist_latches_diverged_and_blocks_res
     real_tx = _task_review._transaction
 
     @contextmanager
-    def failing_commit(db_path):
-        with real_tx(db_path) as db:
+    def failing_commit(db_path, **kwargs):
+        with real_tx(db_path, **kwargs) as db:
             yield db
             # Force rollback and simulate a post-persist commit failure.
             raise sqlite3.OperationalError("simulated commit I/O error")
 
     with monkeypatch.context() as patch:
         patch.setattr(_task_review, "_transaction", failing_commit)
-        with pytest.raises(sqlite3.OperationalError, match="simulated commit I/O error"):
+        with pytest.raises(CheckpointDivergenceError) as caught:
             if operation == "hold":
                 book.hold(review.reviewer, TARGET, event)
             else:
                 book.verify(review.reviewer, TARGET, event)
+        assert isinstance(caught.value.__cause__, sqlite3.OperationalError)
 
     # External store received the new checkpoint while DB rolled back.
     assert len(persisted) >= 1 and persisted[-1] != before_cp
@@ -592,9 +681,9 @@ def test_commit_failure_after_checkpoint_persist_latches_diverged_and_blocks_res
     # In-process: diverged latch blocks rehearse, hold, and verify even though DB == before_cp.
     review.current = authority()
     check(review, False, book=book)
-    with pytest.raises(PermissionError):
+    with pytest.raises(CheckpointDivergenceError):
         book.hold(review.reviewer, TARGET, finding(review, "after-div"))
-    with pytest.raises(PermissionError):
+    with pytest.raises(CheckpointDivergenceError):
         book.verify(review.reviewer, TARGET, event)
 
     # Restart with the externally persisted checkpoint detects divergence against rolled-back DB.
