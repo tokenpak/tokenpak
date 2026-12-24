@@ -292,14 +292,21 @@ def log_error(
 
 
 def _parse_error_timestamp(value: str) -> datetime:
-    """Read UTC timestamps with the same microsecond precision on Python 3.10."""
-    if isinstance(value, str) and value.endswith("Z"):
-        # Python 3.10 needs an explicit UTC offset and three or six fractional
-        # digits. Limit this conversion to timestamps with a time of day.
-        match = re.fullmatch(r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d)(?:\.(\d+))?Z", value)
+    """Read timestamps with the same microsecond precision on Python 3.10."""
+    if isinstance(value, str):
+        # Python 3.10 needs an explicit ±HH:MM offset and three or six fractional
+        # digits. Normalize Z and arbitrary fractional lengths on full
+        # date-time strings before calling datetime.fromisoformat().
+        match = re.fullmatch(
+            r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)?",
+            value,
+            re.ASCII,
+        )
         if match:
-            stamp, fraction = match.groups("")
-            value = f"{stamp}.{fraction[:6].ljust(6, '0')}+00:00"
+            stamp, fraction, tz = match.groups()
+            frac_part = f".{fraction[:6].ljust(6, '0')}" if fraction else ""
+            tz_part = "+00:00" if tz == "Z" else (tz or "")
+            value = f"{stamp}{frac_part}{tz_part}"
     return datetime.fromisoformat(value)
 
 

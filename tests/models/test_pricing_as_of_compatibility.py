@@ -310,6 +310,10 @@ def test_missing_time_and_explicit_none_preserve_scalar_defaults(registry):
         "2027-01-12T00:00:00+24:00",
         "2027-01-12T00:00:00-24:00",
         "2027-01-12T00:00:00+25:00",
+        "2027-01-12T00:30:00+01:0000",
+        "2027-01-12T00:30:00+0100:00",
+        "2027-01-12T00:30.5Z",
+        "2027-01-12T00:00:00ZZ",
         "2027-01-12\ud80000:00:00Z",
     ],
 )
@@ -342,7 +346,26 @@ def test_out_of_range_timezone_offsets_are_rejected_everywhere(registry, bad_off
         ("2027-01-12T00:30:00+05:30", datetime(2027, 1, 11, 19, 0, tzinfo=timezone.utc)),
         ("2027-01-12T00:30:00+0100", datetime(2027, 1, 11, 23, 30, tzinfo=timezone.utc)),
         ("2027-01-12T00:30:00+01", datetime(2027, 1, 11, 23, 30, tzinfo=timezone.utc)),
+        ("2027-01-12T00:30:00+010000", datetime(2027, 1, 11, 23, 30, tzinfo=timezone.utc)),
+        ("2027-01-12T00:30:00+010030", datetime(2027, 1, 11, 23, 29, 30, tzinfo=timezone.utc)),
         ("2027-01-12T00:30:00+23:59:59", datetime(2027, 1, 11, 0, 30, 1, tzinfo=timezone.utc)),
+        (
+            "2027-01-12T00:30:00.5Z",
+            datetime(2027, 1, 12, 0, 30, 0, 500_000, tzinfo=timezone.utc),
+        ),
+        (
+            "2027-01-12T00:30:00.123456789Z",
+            datetime(2027, 1, 12, 0, 30, 0, 123_456, tzinfo=timezone.utc),
+        ),
+        (
+            "2027-01-12T00:30:00.5+01:00",
+            datetime(2027, 1, 11, 23, 30, 0, 500_000, tzinfo=timezone.utc),
+        ),
+        (
+            "2027-01-12T00:30:00+01:00:59.5",
+            datetime(2027, 1, 11, 23, 29, 0, 500_000, tzinfo=timezone.utc),
+        ),
+        ("2027-01-12T00:30+01:00", datetime(2027, 1, 11, 23, 30, tzinfo=timezone.utc)),
         ("2027-01-12T00:30:00Z", datetime(2027, 1, 12, 0, 30, tzinfo=timezone.utc)),
     ],
 )
