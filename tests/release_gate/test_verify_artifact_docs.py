@@ -177,6 +177,11 @@ def test_source_receipt_needs_exact_text_fields(tmp_path, monkeypatch, field, ba
     ("key", "claim"),
     [
         ("SECURITY.md", "| 1.30.x (latest minor) | ✅ Security fixes |\n"),
+        (
+            "SECURITY.md",
+            "| 1.37.x (latest minor) | ✅ Security fixes |\n"
+            "| < 1.30 | ❌ Unsupported — please upgrade |\n",
+        ),
         ("SECURITY.md", ""),
         ("tag", ""),
         ("tag", "7" * 40),
@@ -217,6 +222,42 @@ def test_one_install_disagrees(tmp_path, monkeypatch):
     report = json.loads(out.read_bytes())
     assert report["installed"]["sdist"]["unsupported_examples"] == ["README.md:1 tokenpak doctor"]
     assert not report["installed"]["wheel"]["unsupported_examples"]
+
+
+def test_gate_fails_on_deliberate_stale_cli_examples_against_real_parser(tmp_path, monkeypatch):
+    from tokenpak import _cli_core
+
+    argv, files, out = _fixture(tmp_path, monkeypatch)
+    stale = [
+        "tokenpak trace --last",
+        "tokenpak service install",
+        "tokenpak teacher generate",
+        "tokenpak cost --today",
+        "tokenpak prune --older-than 30d",
+        "tokenpak debug on --requests 1",
+    ]
+    files["docs/faq.md"] = GUIDE + "\n".join(stale) + "\n"
+    parser = _cli_core.build_parser()
+    pro_only = getattr(_cli_core, "PRO_COMMANDS", ())
+
+    def real_parser_probe(_python, _artifact, _pin, _version, _payload, examples):
+        bad = [
+            idx
+            for idx, (_, args) in enumerate(examples)
+            if args[0] in pro_only or not worker._accepts(parser, args)
+        ]
+        return {"errors": [], "examples_checked": len(examples)}, bad
+
+    monkeypatch.setattr(gate, "_probe", real_parser_probe)
+    assert gate.main(argv) == 1
+    report = json.loads(out.read_bytes())
+    assert "wheel failed installed checks or documentation examples" in report["errors"]
+    assert "sdist failed installed checks or documentation examples" in report["errors"]
+    for role in ("wheel", "sdist"):
+        found = report["installed"][role]["unsupported_examples"]
+        assert len(found) == len(stale)
+        for cmd in stale:
+            assert any(item.endswith(cmd) for item in found)
 
 
 def test_direct_examples_inline_examples_and_shell_syntax():
