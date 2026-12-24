@@ -42,7 +42,7 @@ from typing import Any, Callable, NamedTuple, Optional, Sequence
 from tokenpak.core.runtime import _installation
 from tokenpak.core.runtime import _storage_safety as _storage
 
-from ._loopback_url import matches_any, same_endpoint
+from ._loopback_url import same_endpoint
 from .install import _DEFAULT_CLAUDE_PROXY_URL
 
 # ANSI markers, gated on a TTY so piped/JSON output stays clean.
@@ -181,9 +181,10 @@ def _routing_keys(env: Any) -> list[str]:
 
     The profile alone does not make ``ANTHROPIC_BASE_URL`` TokenPak's: the user
     may have pointed Claude Code at their own gateway since. See
-    ``_owns_base_url``.
+    ``_owns_base_url``. ``OPENAI_BASE_URL`` always requires affirmative
+    receipt ownership via ``TOKENPAK_INSTALLED_OPENAI_BASE_URL``.
     """
-    from . import install, setup
+    from . import install
 
     if not isinstance(env, dict):
         return []
@@ -196,15 +197,7 @@ def _routing_keys(env: Any) -> list[str]:
         keys.append(install._INSTALLED_OPENAI_BASE_URL_KEY)
     if _owns_base_url(env):
         keys.append("ANTHROPIC_BASE_URL")
-    openai_url = env.get("OPENAI_BASE_URL")
-    recorded_openai = env.get(install._INSTALLED_OPENAI_BASE_URL_KEY)
-    if isinstance(recorded_openai, str):
-        if install._owns_openai_base_url(env):
-            keys.append("OPENAI_BASE_URL")
-    elif openai_url == setup.OPENAI_PROXY_URL or matches_any(
-        openai_url,
-        ("http://127.0.0.1:8767", _DEFAULT_CLAUDE_PROXY_URL, f"{_DEFAULT_CLAUDE_PROXY_URL}/v1"),
-    ):
+    if install._owns_openai_base_url(env):
         keys.append("OPENAI_BASE_URL")
     return keys
 

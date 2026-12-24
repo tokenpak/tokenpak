@@ -18,6 +18,11 @@ _MODELS = {
     "tokenpak-opus": ("anthropic", "claude-opus-4-7"),
     "tokenpak-gpt4o": ("openai", "gpt-4o"),
 }
+MAX_MANAGED_ITEMS: dict[str, int] = {
+    "aider": len((_OPENAI, _ANTHROPIC)),
+    "continue": len(_MODELS),
+    "cursor": len(_CURSOR_KEYS),
+}
 
 
 def _text(raw: bytes) -> str:

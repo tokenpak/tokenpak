@@ -21,7 +21,7 @@ from ._repair_inventory import (
 from ._repair_inventory import _read as _safe_read
 from ._repair_inventory import cursor_settings_path as _default_cursor_settings_path
 from ._repair_inventory import inventory as _inventory
-from ._repair_routes import has_managed_route, installed, restore
+from ._repair_routes import MAX_MANAGED_ITEMS, has_managed_route, installed, restore
 
 _CLIENTS = {"aider": ".aider.conf.yml", "continue": ".continue/config.json"}
 _ALL_CLIENTS = ("aider", "continue", "cursor")
@@ -317,16 +317,27 @@ def _verified(client: str, record: dict, target: Path | None = None) -> tuple[Pa
     applied = installed(client, prior, proxy)
     expected = _entry(client, backup, proxy, applied, target=resolved)
     fields = set(expected)
+    max_items = MAX_MANAGED_ITEMS[client]
     state = record.get("state")
     if state == "repairing":
         fields.update(("result", "input", "changes", "unresolved"))
+        changes = record.get("changes")
+        unresolved = record.get("unresolved")
+        if (
+            type(changes) is not int
+            or type(unresolved) is not int
+            or changes < 0
+            or unresolved < 0
+            or changes + unresolved > max_items
+        ):
+            raise ValueError("invalid repairing recovery counts")
     elif state == "partial":
         fields.update(("current", "unresolved"))
         unresolved = record.get("unresolved")
         current_digest = record.get("current")
         if (
             type(unresolved) is not int
-            or not 1 <= unresolved <= 3
+            or not 1 <= unresolved <= max_items
             or not isinstance(current_digest, str)
             or not re.fullmatch(r"[a-f0-9]{64}", current_digest)
         ):
@@ -351,17 +362,29 @@ def _plan(client: str, target: Path | None = None):
     ):
         raise ValueError("no active installation")
     resolved, prior, applied = _verified(client, record, target=resolved)
+    max_items = MAX_MANAGED_ITEMS[client]
     current = _read(resolved)
     if record["state"] == "repairing" and record.get("result") == _hash(current):
         result = current
         count, unresolved = record.get("changes"), record.get("unresolved")
-        if any(type(n) is not int or n < 0 or n > 3 for n in (count, unresolved)):
+        if (
+            any(type(n) is not int or n < 0 or n > max_items for n in (count, unresolved))
+            or count + unresolved > max_items
+        ):
             raise ValueError("invalid recovery counts")
     else:
         result, count, unresolved = restore(client, prior, applied, current)
         if client in ("continue", "cursor") and not result:
             result = b"{}\n"
         _bounded(result)
+        if (
+            type(count) is not int
+            or type(unresolved) is not int
+            or count < 0
+            or unresolved < 0
+            or count + unresolved > max_items
+        ):
+            raise ValueError("invalid recovery counts")
         if not count or result == current:
             raise ValueError("nothing safely repairable")
         if record["state"] == "repairing" and (
@@ -433,14 +456,21 @@ def _inspect(client: str, confirmation: str | None = None, target: Path | None =
         if _plan(client, target=resolved)[0] != confirmation:
             raise ValueError("client changed")
         base_record = json.loads(raw)
-        core = {
-            "client": client,
-            "version": base_record["version"],
-            "proxy": base_record["proxy"],
-            "backup": base_record["backup"],
-            "before": base_record["before"],
-            "after": base_record["after"],
-        }
+        resolved_target, _, applied_bytes = _verified(client, base_record, target=resolved)
+        backup_path, _ = _original_backup(resolved_target, base_record)
+        expected_entry = _entry(
+            client, backup_path, base_record["proxy"], applied_bytes, target=resolved_target
+        )
+        core = {k: expected_entry[k] for k in expected_entry if k != "state"}
+        max_items = MAX_MANAGED_ITEMS[client]
+        if (
+            type(count) is not int
+            or type(unresolved) is not int
+            or count < 0
+            or unresolved < 0
+            or count + unresolved > max_items
+        ):
+            raise ValueError("invalid recovery counts")
         repairing = {
             **core,
             "state": "repairing",

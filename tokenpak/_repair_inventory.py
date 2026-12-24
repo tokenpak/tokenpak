@@ -115,24 +115,53 @@ def _checked(path: Path, *, directory: bool = False) -> os.stat_result | None:
 def cursor_settings_path() -> Path | None:
     """Canonical local Cursor User/settings.json resolver.
 
-    Validates every candidate location (including APPDATA on Windows) against
-    UNC/network paths and reparse/symlink ancestors BEFORE touching the
-    filesystem. Raises ``ValueError`` for indirect or network-backed locations.
+    Validates every candidate location (including APPDATA on Windows and
+    XDG_CONFIG_HOME / ~/.config on Linux) against UNC/network paths and
+    reparse/symlink ancestors BEFORE touching the filesystem. Prefers any
+    candidate directory containing ``settings.json`` or an ownership receipt so
+    an empty ``Cursor/User`` never shadows ``cursor/User/settings.json``.
+    Raises ``ValueError`` for indirect/network locations or ambiguous multiple
+    Cursor configurations.
     """
     home = Path.home()
-    candidates: list[Path] = []
+    raw_candidates: list[Path] = []
     if sys.platform == "darwin":
-        candidates.append(home / "Library/Application Support/Cursor/User/settings.json")
+        raw_candidates.append(home / "Library/Application Support/Cursor/User/settings.json")
     elif sys.platform == "win32":
         appdata = os.environ.get("APPDATA", "").strip()
         if appdata:
-            candidates.append(Path(appdata) / "Cursor" / "User" / "settings.json")
+            raw_candidates.append(Path(appdata) / "Cursor" / "User" / "settings.json")
     else:
-        candidates.append(home / ".config/Cursor/User/settings.json")
-        candidates.append(home / ".config/cursor/User/settings.json")
+        xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        if xdg:
+            xdg_root = Path(xdg)
+            raw_candidates.append(xdg_root / "Cursor" / "User" / "settings.json")
+            raw_candidates.append(xdg_root / "cursor" / "User" / "settings.json")
+        raw_candidates.append(home / ".config" / "Cursor" / "User" / "settings.json")
+        raw_candidates.append(home / ".config" / "cursor" / "User" / "settings.json")
+
+    candidates: list[Path] = list(dict.fromkeys(raw_candidates))
+    existing_dirs: list[tuple[os.stat_result, Path]] = []
+    active_configs: list[tuple[os.stat_result, Path]] = []
     for candidate in candidates:
-        if _checked(candidate.parent, directory=True) is not None:
-            return candidate
+        parent_info = _checked(candidate.parent, directory=True)
+        if parent_info is None:
+            continue
+        if not any(os.path.samestat(info, parent_info) for info, _ in existing_dirs):
+            existing_dirs.append((parent_info, candidate))
+        receipt = candidate.with_name(candidate.name + ".tokenpak-repair.json")
+        has_cfg = _checked(candidate) is not None
+        has_receipt = _checked(receipt) is not None
+        if has_cfg or has_receipt:
+            if not any(os.path.samestat(info, parent_info) for info, _ in active_configs):
+                active_configs.append((parent_info, candidate))
+
+    if len(active_configs) > 1:
+        raise ValueError("Ambiguous multiple Cursor configurations")
+    if len(active_configs) == 1:
+        return active_configs[0][1]
+    if existing_dirs:
+        return existing_dirs[0][1]
     return None
 
 

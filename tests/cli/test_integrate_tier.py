@@ -539,10 +539,17 @@ def test_repeated_revert_uses_previous_apply_each_time(tmp_home, tier):
     assert run_integrate(_args(tier="strict")) == 0
     first = json.loads(path.read_bytes())
     assert run_integrate(_args(tier=tier, yes=True)) == 0
-    assert run_integrate(_args(apply=False, revert=True)) == 0
-    assert json.loads(path.read_bytes()) == first
-    assert run_integrate(_args(apply=False, revert=True)) == 0
-    assert json.loads(path.read_bytes()) == original
+    if tier == "standard":
+        # Changing tiers pushes a distinct undo step: first revert restores strict, second restores original.
+        assert run_integrate(_args(apply=False, revert=True)) == 0
+        assert json.loads(path.read_bytes()) == first
+        assert run_integrate(_args(apply=False, revert=True)) == 0
+        assert json.loads(path.read_bytes()) == original
+    else:
+        # Identical reapply (same tier or no-op route reapply) must NOT push a no-op revert point.
+        assert json.loads(path.read_bytes()) == first
+        assert run_integrate(_args(apply=False, revert=True)) == 0
+        assert json.loads(path.read_bytes()) == original
 
 
 @pytest.mark.parametrize("edit", ["clear", "replace", "remove"])

@@ -263,7 +263,11 @@ def test_soft_uninstall_walks_each_route_back_on_its_own(settings_path, cycle_bo
         # The snapshot an install records when it found no settings file.
         settings_path.with_name("settings.json.bak.2").write_bytes(b"{}")
     mixed = {
-        "env": {"ANTHROPIC_BASE_URL": CUSTOM_GATEWAY, "OPENAI_BASE_URL": "http://127.0.0.1:8767"}
+        "env": {
+            "ANTHROPIC_BASE_URL": CUSTOM_GATEWAY,
+            "OPENAI_BASE_URL": "http://127.0.0.1:8767",
+            install._INSTALLED_OPENAI_BASE_URL_KEY: "http://127.0.0.1:8767",
+        }
     }
     install._atomic_write_settings(mixed)
     seed_legacy_claude_route("install", DEFAULT_PROXY)
@@ -1143,6 +1147,7 @@ def test_soft_uninstall_preserves_default_edit_with_malformed_record(
     _set_endpoint(edit)
     live = install._load_settings_for_update()
     live["env"]["OPENAI_BASE_URL"] = setup.OPENAI_PROXY_URL
+    live["env"][install._INSTALLED_OPENAI_BASE_URL_KEY] = setup.OPENAI_PROXY_URL
     install._atomic_write_settings(live)
     if history == "snapshot":
         _route(router, OTHER_PROXY)
