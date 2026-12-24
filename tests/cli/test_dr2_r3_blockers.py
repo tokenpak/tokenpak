@@ -407,7 +407,7 @@ def test_r3_b5_receipt_only_codex_routing_checks_default_home_when_codex_home_un
         encoding="utf-8",
     )
     monkeypatch.setattr(
-        codex_launcher, "_local_proxy_is_healthy", lambda: pytest.fail("must not probe")
+        codex_launcher, "_local_proxy_is_healthy", lambda *a, **kw: pytest.fail("must not probe")
     )
     # Direct call with CODEX_HOME unset & config_path=None must inspect default ~/.codex/config.toml.
     argv, routed = codex_launcher._with_tokenpak_proxy_route(["exec", "hi"])

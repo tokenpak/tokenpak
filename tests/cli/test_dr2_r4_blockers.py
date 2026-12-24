@@ -119,8 +119,10 @@ def test_r4_b1_consecutive_interruptions_during_final_receipt_write_recover(
     monkeypatch.setattr(repair, "_replace", interrupt_final_receipt)
 
     # First attempt: target is replaced, crash before final receipt write.
+    orig_input_hash = repair._hash(target.read_bytes())
     p1 = repair._inspect(client, target=target)
     assert p1["status"] == "preview"
+    expected_changes = p1["changes"]
     with pytest.raises(OSError, match="simulated crash"):
         repair._inspect(client, p1["confirmation"], target=target)
 
@@ -130,11 +132,16 @@ def test_r4_b1_consecutive_interruptions_during_final_receipt_write_recover(
     assert p2["status"] == "preview"
     with pytest.raises(OSError, match="simulated crash"):
         repair._inspect(client, p2["confirmation"], target=target)
+    pending_after_second = json.loads(receipt.read_bytes())
+    assert pending_after_second["state"] == "repairing"
+    assert pending_after_second["input"] == orig_input_hash
+    assert pending_after_second["changes"] == expected_changes
 
-    # Third attempt: succeeds cleanly!
+    # Third attempt: succeeds cleanly and preserves original changes count!
     p3 = repair._inspect(client, target=target)
     assert p3["status"] == "preview"
     final = repair._inspect(client, p3["confirmation"], target=target)
+    assert final["changes"] == expected_changes
     if partial:
         assert final["status"] == "partial" and final["unresolved"] == 1
     else:
@@ -178,8 +185,9 @@ def test_r4_t1_recount_rejects_valid_counts_and_distinct_digests_when_routes_sti
 def test_r4_b2_receipt_only_uses_intended_parent_proxy_url_consistently(
     isolated: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Parent env selects proxy 9766, while OPENAI_BASE_URL selects existing 8766/v1!
-    monkeypatch.setenv("TOKENPAK_PROXY_URL", PROXY_2)
+    # Explicit proxy_base_url=PROXY_2 (with ambient TOKENPAK_PROXY_URL unset)
+    # must govern comparison against stripped env OPENAI_BASE_URL=PROXY_1/v1.
+    monkeypatch.delenv("TOKENPAK_PROXY_URL", raising=False)
     monkeypatch.setenv("OPENAI_BASE_URL", f"{PROXY_1}/v1")
 
     stripped = codex_launcher._vanilla_receipt_env()
@@ -187,12 +195,13 @@ def test_r4_b2_receipt_only_uses_intended_parent_proxy_url_consistently(
     assert stripped["OPENAI_BASE_URL"] == f"{PROXY_1}/v1"
 
     monkeypatch.setattr(
-        codex_launcher, "_local_proxy_is_healthy", lambda **kw: pytest.fail("must not probe")
+        codex_launcher, "_local_proxy_is_healthy", lambda *a, **kw: pytest.fail("must not probe")
     )
     argv, routed = codex_launcher._with_tokenpak_proxy_route(
         ["exec", "hi"],
         env=stripped,
         config_path=isolated / ".codex" / "config.toml",
+        proxy_base_url=PROXY_2,
     )
     assert routed is False
     assert argv == ["exec", "hi"]
@@ -220,7 +229,9 @@ def test_r4_b2_attached_short_s_and_a_permission_flags_suppress_launcher_default
 def test_r4_t2_receipt_only_main_wires_selected_env_config_and_parent_proxy_url(
     isolated: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    codex_home = isolated / ".codex"
+    # Place selected Codex home at a NON-default path (NOT ~/.codex) so omitting
+    # config_path=paths.config or env=env in receipt-only main() fails immediately.
+    codex_home = isolated / "custom_codex_home"
     codex_home.mkdir(parents=True, exist_ok=True)
     cfg = codex_home / "config.toml"
     cfg.write_text(
@@ -249,6 +260,8 @@ def test_r4_t2_receipt_only_main_wires_selected_env_config_and_parent_proxy_url(
             return {**base, "CODEX_HOME": str(self.home)}
 
     class _FakeLease:
+        home_fd = None
+
         def assert_home_binding(self):
             pass
 
@@ -268,12 +281,17 @@ def test_r4_t2_receipt_only_main_wires_selected_env_config_and_parent_proxy_url(
         InvalidSessionMode=ValueError,
         SessionLease=SimpleNamespace(acquire=lambda *a, **kw: _FakeLease()),
         select_paths=lambda *a, **kw: _FakePaths(),
-        provision_home=lambda *a, **kw: SimpleNamespace(seeded=[], linked_credentials=[]),
+        provision=lambda *a, **kw: SimpleNamespace(seeded=[], linked_credentials=[]),
+        _generated_tokenpak_root=lambda _p: None,
+        cleanup_isolated_homes=lambda *a, **kw: SimpleNamespace(removed=(), errors=()),
     )
 
     import sys
 
+    import tokenpak.companion.codex as codex_pkg
+
     monkeypatch.setitem(sys.modules, "tokenpak.companion.codex.session_home", fake_session_home)
+    monkeypatch.setattr(codex_pkg, "session_home", fake_session_home, raising=False)
     monkeypatch.setattr(
         codex_launcher,
         "_local_proxy_is_healthy",
@@ -477,6 +495,7 @@ def test_r4_b5_full_copy_fallback_rejects_backup_tampering_after_validation(
     monkeypatch.setattr(install, "_atomic_replacement", tamper_backup_before_commit)
     rev = integrate._revert_integration(integrate._find("claude-code"))
     assert rev.ok is False
+    assert "backup changed during revert" in (rev.error or "")
     assert json.loads(settings.read_bytes()) == {}
 
 
@@ -500,7 +519,7 @@ def test_r4_b5_full_copy_fallback_rejects_when_current_contains_permissions(
 # ---------------------------------------------------------------------------
 
 
-def test_r4_b1_windows_path_prefers_pathext_cmd_over_extensionless_and_skips_relative(
+def test_r4_claude_b1_windows_path_prefers_pathext_cmd_over_extensionless_and_skips_relative(
     isolated: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     work = isolated / "repo"
@@ -576,7 +595,7 @@ def test_r4_b6_exact_server_name_matching_rejects_suffixes_and_prefixes(
 # ---------------------------------------------------------------------------
 
 
-def test_r4_b4_restore_backup_public_signature_is_unchanged() -> None:
+def test_r4_claude_b4_restore_backup_public_signature_is_unchanged() -> None:
     sig = inspect.signature(install.restore_backup)
     assert list(sig.parameters) == ["bak"]
 

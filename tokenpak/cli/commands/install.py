@@ -220,8 +220,11 @@ def _claude_lock_dir() -> Path:
     cur = home
     for part in (".cache", "tokenpak", "locks"):
         cur = cur / part
-        cur.mkdir(mode=0o700 if part == "locks" else 0o755, exist_ok=True)
-        info = cur.lstat()
+        try:
+            info = cur.lstat()
+        except FileNotFoundError:
+            cur.mkdir(mode=0o700 if part == "locks" else 0o755, exist_ok=True)
+            info = cur.lstat()
         if (
             stat.S_ISLNK(info.st_mode)
             or (getattr(info, "st_file_attributes", 0) or 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
@@ -238,7 +241,9 @@ def _claude_lock_dir() -> Path:
             else:
                 if info.st_uid not in (uid, 0):
                     raise _SettingsChangedError(f"Unsafe lock directory owner: {cur}")
-                if (mode & 0o022) and not (mode & stat.S_ISVTX):
+                # Reject world-writable parents lacking sticky bit; permit
+                # group-writable 0o775 ~/.cache under user-private-group umask 002.
+                if (mode & 0o002) and not (mode & stat.S_ISVTX):
                     raise _SettingsChangedError(f"Unsafe lock directory permissions: {cur}")
     return lock_dir
 
@@ -606,14 +611,39 @@ _UNKNOWN_MODE_NOTE = (
 )
 
 
-def _route_mode_note(settings: Dict[str, Any]) -> str:
+def _has_legacy_mode_in_chain(
+    settings: Dict[str, Any], *, settings_path: Optional[Path] = None
+) -> bool:
+    """Return True if *settings* or any backup along its ``route:`` chain has a legacy mode record."""
+    if _legacy_unverified_mode_record(settings) is not None:
+        return True
+    path = settings_path if settings_path is not None else _settings_path()
+    seen: set[str] = set()
+    cur = settings
+    while (stamp := _route_stamp(cur)) is not None:
+        if stamp == "0" or stamp in seen:
+            return False
+        seen.add(stamp)
+        backup = path.with_name(f"{path.name}.bak.{stamp}")
+        try:
+            if backup.is_symlink() or not backup.is_file():
+                return False
+            cur = _load_settings_for_update(backup)
+        except (OSError, ClaudeSettingsError, RecursionError):
+            return False
+        if _legacy_unverified_mode_record(cur) is not None:
+            return True
+    return False
+
+
+def _route_mode_note(settings: Dict[str, Any], *, settings_path: Optional[Path] = None) -> str:
     """Follow only this route's backups for a warning, never for permission ownership."""
     if _legacy_unverified_mode_record(settings) is not None:
         return _UNKNOWN_MODE_NOTE
     perms = settings.get("permissions")
     if not isinstance(perms, dict) or "defaultMode" not in perms:
         return ""
-    path = _settings_path()
+    path = settings_path if settings_path is not None else _settings_path()
     seen: set[str] = set()
     while (stamp := _route_stamp(settings)) is not None:
         if stamp == "0":
@@ -732,7 +762,7 @@ def _undo_integrated_mode(
     previous = original.get("permissions")
     legacy_tail = (
         f"; {_UNKNOWN_MODE_NOTE}"
-        if reverting and _legacy_unverified_mode_record(original) is not None
+        if _has_legacy_mode_in_chain(original, settings_path=settings_path)
         else ""
     )
     if isinstance(previous, dict) and "defaultMode" in previous:
@@ -830,17 +860,40 @@ def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[st
         settings, expected_bytes = _load_settings_snapshot(settings_p)
         _check_claude_gateway(settings, proxy_url)
         env = settings.setdefault("env", {})
+        prev_base = env.get("ANTHROPIC_BASE_URL")
+        prev_profile = env.get("TOKENPAK_PROFILE")
+        previous_marker = env.get(_INSTALLED_BASE_URL_KEY)
+        prev_mode_key = env.get(_INSTALLED_MODE_KEY)
+        profile = MODE_PROFILE_MAP[mode]
+
+        _retire_stale_mode(settings)
+        mode_retired = env.get(_INSTALLED_MODE_KEY) != prev_mode_key
+        route_changed = (
+            prev_base != proxy_url or prev_profile != profile or previous_marker != proxy_url
+        )
+        had_record = _routing_backup_stamp(settings) is not None
+        needs_advance = not had_record or route_changed
+        if not needs_advance and not mode_retired:
+            return settings
+
         env["ANTHROPIC_BASE_URL"] = proxy_url
         env[_INSTALLED_BASE_URL_KEY] = proxy_url
-        env["TOKENPAK_PROFILE"] = MODE_PROFILE_MAP[mode]
+        env["TOKENPAK_PROFILE"] = profile
         # An empty snapshot stops uninstall from walking into an older cycle
         # when there was no settings file to back up for this install.
         record_missing = expected_bytes is None
-        backup = _backup_settings(
-            settings_p, record_missing=record_missing, expected_bytes=expected_bytes
-        )
+        backup: Optional[Path] = None
+        if needs_advance:
+            backup = _backup_settings(
+                settings_p, record_missing=record_missing, expected_bytes=expected_bytes
+            )
+            try:
+                _advance_route_record(settings, backup, integrating=True, settings_path=settings_p)
+            except BaseException:
+                if record_missing and backup is not None:
+                    backup.unlink(missing_ok=True)
+                raise
         try:
-            _advance_route_record(settings, backup)
             _atomic_write_settings(settings, settings_p, expected_bytes=expected_bytes)
         except BaseException:
             if record_missing and backup is not None:

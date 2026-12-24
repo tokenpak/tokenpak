@@ -202,12 +202,15 @@ def _routing_keys(env: Any) -> list[str]:
     return keys
 
 
-def _backup_envs(settings_path: Path) -> "list[dict[str, Any]]":
+def _backup_envs(
+    settings_path: Path, *, before_stamp: Optional[int] = None
+) -> "list[dict[str, Any]]":
     """Return the ``env`` of each readable settings snapshot, newest first.
 
     Timestamped backups come first by numeric suffix, then the legacy fixed
-    name. Unreadable backups and backups whose ``env`` is not an object are
-    skipped.
+    name. When ``before_stamp`` is set, only snapshots strictly older than
+    that timestamp (plus legacy ``.json.bak``) are included. Unreadable backups
+    and backups whose ``env`` is not an object are skipped.
     """
     from . import install
 
@@ -216,7 +219,10 @@ def _backup_envs(settings_path: Path) -> "list[dict[str, Any]]":
         (
             path
             for path in legacy.parent.glob(f"{legacy.name}.*")
-            if path.suffix[1:].isascii() and path.suffix[1:].isdigit() and path.is_file()
+            if path.suffix[1:].isascii()
+            and path.suffix[1:].isdigit()
+            and path.is_file()
+            and (before_stamp is None or int(path.suffix[1:]) < before_stamp)
         ),
         key=lambda path: int(path.suffix[1:]),
         reverse=True,
@@ -232,6 +238,119 @@ def _backup_envs(settings_path: Path) -> "list[dict[str, Any]]":
         if isinstance(env, dict):
             envs.append(env)
     return envs
+
+
+class _AmbiguousRouteHistoryError(ValueError):
+    """A pinned Claude routing backup is missing, unreadable, or cyclic."""
+
+
+def _pinned_backup_envs(
+    data: Optional[dict[str, Any]], settings_path: Path
+) -> "Optional[list[dict[str, Any]]]":
+    """Follow pinned Claude routing provenance instead of scanning unrelated backups.
+
+    Returns ``None`` when ``data`` carries no pinned routing provenance (letting
+    callers fall back to recency scan for genuinely pre-stamp installs). When
+    provenance is present, walks each pinned backup strictly in chain order and
+    never consults unrelated newer backups (e.g. ``.2000`` when ``.1000`` is
+    pinned). If the chain ends cleanly at a pre-stamp routed backup, appends
+    strictly older snapshots (``ts < min_stamp``) to locate the pre-install value.
+    """
+    from . import install
+
+    if not isinstance(data, dict):
+        return None
+    initial_stamp = install._routing_backup_stamp(data)
+    if initial_stamp is None:
+        return None
+
+    chain: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    cursor: dict[str, Any] = data
+    min_stamp: Optional[int] = None
+    has_legacy = install._legacy_unverified_mode_record(data) is not None
+
+    # If a pre-route-stamp installer later wrote a backup on top of settings
+    # carrying the exact same route marker (without advancing it), include
+    # those same-marker snapshots first without consulting unrelated backups.
+    initial_env = data.get("env")
+    initial_marker = (
+        initial_env.get(install._INSTALLED_MODE_KEY) if isinstance(initial_env, dict) else None
+    )
+    if (
+        isinstance(initial_marker, str)
+        and install._route_stamp(data) is not None
+        and initial_stamp != "0"
+    ):
+        legacy = settings_path.with_suffix(".json.bak")
+        newer_candidates = sorted(
+            (
+                path
+                for path in legacy.parent.glob(f"{legacy.name}.*")
+                if path.suffix[1:].isascii()
+                and path.suffix[1:].isdigit()
+                and int(path.suffix[1:]) > int(initial_stamp)
+                and path.is_file()
+            ),
+            key=lambda path: int(path.suffix[1:]),
+            reverse=True,
+        )
+        for cand in newer_candidates:
+            try:
+                cand_doc = install._load_settings_for_update(cand)
+            except install.ClaudeSettingsError:
+                continue
+            cand_env = cand_doc.get("env")
+            if (
+                isinstance(cand_env, dict)
+                and cand_env.get(install._INSTALLED_MODE_KEY) == initial_marker
+            ):
+                chain.append(cand_env)
+
+    while True:
+        hop = install._routing_backup_stamp(cursor)
+        if hop is None:
+            break
+        if hop == "0":
+            chain.append({})
+            return chain
+        if hop in seen:
+            if has_legacy:
+                raise _AmbiguousRouteHistoryError(
+                    f"Cannot verify prior Claude Code route: backup cycle at {settings_path.name}.bak.{hop}."
+                )
+            # Broken route-only history: never consult unrelated backups.
+            return chain
+        seen.add(hop)
+        hop_int = int(hop)
+        min_stamp = hop_int if min_stamp is None else min(min_stamp, hop_int)
+        bak = settings_path.with_name(f"{settings_path.name}.bak.{hop}")
+        if not bak.is_file() or bak.is_symlink():
+            if has_legacy:
+                raise _AmbiguousRouteHistoryError(
+                    f"Cannot verify prior Claude Code route: pinned backup {bak.name} is unavailable."
+                )
+            return chain
+        try:
+            cursor = install._load_settings_for_update(bak)
+        except install.ClaudeSettingsError as exc:
+            if has_legacy:
+                raise _AmbiguousRouteHistoryError(
+                    f"Cannot verify prior Claude Code route: pinned backup {bak.name} is unreadable."
+                ) from exc
+            return chain
+        if install._legacy_unverified_mode_record(cursor) is not None:
+            has_legacy = True
+        bak_env = cursor.get("env", {})
+        if isinstance(bak_env, dict):
+            chain.append(bak_env)
+
+    # If the pinned chain terminated cleanly at a pre-stamp routed backup,
+    # only snapshots strictly older than min_stamp may be consulted (never
+    # unrelated newer backups).
+    if chain and _routing_keys(chain[-1]) and min_stamp is not None:
+        chain.extend(_backup_envs(settings_path, before_stamp=min_stamp))
+    return chain
 
 
 def _unrouted_backup_values(
@@ -267,7 +386,12 @@ _KEPT_RECORD = (
 )
 
 
-def _unroute_changes(env: Any, settings_path: Path) -> "tuple[dict[str, Any], str]":
+def _unroute_changes(
+    env: Any,
+    settings_path: Path,
+    *,
+    settings_data: Optional[dict[str, Any]] = None,
+) -> "tuple[dict[str, Any], str]":
     """Compute the un-route once, for both the plan and the run.
 
     Returns each TokenPak key with its prior value, or ``_DELETE``, and a note
@@ -286,7 +410,9 @@ def _unroute_changes(env: Any, settings_path: Path) -> "tuple[dict[str, Any], st
     if not keys:
         endpoint = env.get("ANTHROPIC_BASE_URL") if isinstance(env, dict) else None
         return {}, _KEPT_ENDPOINT if setup._is_http_url(endpoint) else ""
-    previous = _unrouted_backup_values(_backup_envs(settings_path), keys)
+    pinned = _pinned_backup_envs(settings_data, settings_path)
+    backups = _backup_envs(settings_path) if pinned is None else pinned
+    previous = _unrouted_backup_values(backups, keys)
     targets = {key: previous[key][0] if key in previous else _DELETE for key in keys}
     # The endpoint left after un-routing, and the entry that decided it stays.
     if "ANTHROPIC_BASE_URL" in keys:
@@ -318,11 +444,14 @@ def _unroute_settings() -> "tuple[str, str]":
         with install._claude_settings_lock(settings_path):
             data, expected_bytes = install._load_settings_snapshot(settings_path)
             env = data.get("env")
-            changes, note = _unroute_changes(env, settings_path)
+            try:
+                changes, note = _unroute_changes(env, settings_path, settings_data=data)
+            except _AmbiguousRouteHistoryError as exc:
+                return _OUTCOME_FAIL, str(exc)
             outcome = _OUTCOME_DONE
             has_record = install._mode_record(data) or install._route_stamp(data)
             try:
-                mode_note = install._undo_integrated_mode(data)
+                mode_note = install._undo_integrated_mode(data, settings_path=settings_path)
             except install._ModeRecoveryError as exc:
                 # Detach the client before the proxy stops, but keep the mode record
                 # and a failing exit status so restoration is safely retryable.
@@ -364,10 +493,14 @@ def _routing_status() -> "tuple[str, str]":
         data = _install._load_settings_for_update()
     except _install.ClaudeSettingsError as exc:
         return "unreadable → left unchanged", str(exc)
-    changes, note = _unroute_changes(data.get("env"), _install._settings_path())
+    settings_path = _install._settings_path()
+    try:
+        changes, note = _unroute_changes(data.get("env"), settings_path, settings_data=data)
+    except _AmbiguousRouteHistoryError as exc:
+        return "routing recovery incomplete", str(exc)
     has_record = _install._mode_record(data) or _install._route_stamp(data)
     try:
-        mode_note = _install._undo_integrated_mode(data)
+        mode_note = _install._undo_integrated_mode(data, settings_path=settings_path)
     except _install._ModeRecoveryError as exc:
         return "permission recovery incomplete", str(exc)
     if changes or has_record:
