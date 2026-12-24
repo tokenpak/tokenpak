@@ -63,7 +63,7 @@ The preview (`tokenpak reroute pack`, the local endpoint and the `402` answer) a
 - **Progress.** The last statements of the assistant, marked as not verified, and the names of tool calls that have a recorded result.
 - **Limits, unfinished work and uncertain tool effects.** Limits that you wrote, open items of the last plan, and tool calls that have no result or returned an error. Check these calls before you repeat them.
 
-TokenPak redacts known credential formats. It leaves out reasoning, tool output, tool arguments and earlier approvals. A tool call shows only its name with a file, a description or the names of the programs.
+TokenPak omits the handoff when its credential check finds a credential and redacts personal contact details. It leaves out reasoning, tool output, tool arguments and earlier approvals. A tool call shows only its name with a file, a description or the names of the programs.
 
 If two requests have no clear relation, or if no request is visible, the handoff does not choose one. It says `Not selected` and lists the requests, and `reroute_metadata.objective_status` is `needs_selection`. To start a new task clearly, begin with words such as `New task:` or `Switch gears to`. A request without a visible task does not replace the saved handoff of its session.
 

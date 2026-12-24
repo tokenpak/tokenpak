@@ -907,6 +907,10 @@ def _handoff_parts(
     )
 
     seed = select_handoff_seed(body)
+    if seed.reported_state:
+        # Joining lines can assemble a credential that was split across lines;
+        # check the assembled state even when budget truncation omits it from seed_prompt.
+        check_json(json.dumps(list(seed.reported_state), ensure_ascii=False))
     # A name from the raw conversation goes in only if the redacted seed has it too.
     safe_files = {name.lower() for name in seed.files}
     drift = topic_drift.to_dict()

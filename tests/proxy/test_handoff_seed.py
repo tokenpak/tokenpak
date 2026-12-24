@@ -12,6 +12,8 @@ import pytest
 
 from tokenpak._cli_core import build_parser
 from tokenpak.protocol.pak import Pak
+from tokenpak.proxy._handoff_check import OMITTED_REASON, HandoffOmitted
+from tokenpak.proxy._handoff_seed import render_seed, select_handoff_seed
 from tokenpak.proxy.reroute import (
     RerouteConfig,
     TopicDriftResult,
@@ -263,7 +265,11 @@ def test_unfinished_work_and_uncertain_effects_are_listed(shape):
         shape,
         user(TASK),
         call("TodoWrite", {"todos": todos}),
-        call("Bash", {"command": f"TOKEN={KEY} git push origin main && ./deploy.sh hunter2"}, None),
+        call(
+            "Bash",
+            {"command": "TOKEN=placeholder git push origin main && ./deploy.sh hunter2"},
+            None,
+        ),
         call("Read", {"file_path": "a.py"}, None),
         user("yes"),
     )
@@ -272,7 +278,20 @@ def test_unfinished_work_and_uncertain_effects_are_listed(shape):
     assert meta["recorded_steps"] == ["Plan: Create schema"]
     effect = "Bash (git push, deploy.sh): no result is recorded"
     assert meta["uncertain_effects"] == [effect] and effect in prompt
-    assert "hunter2" not in prompt + json.dumps(meta) and KEY not in prompt + json.dumps(meta)
+    assert "hunter2" not in prompt + json.dumps(meta)
+    assert "placeholder" not in prompt + json.dumps(meta)
+
+    # With a real credential in tool arguments, the checked builder omits the handoff
+    # fail-closed while the seed selector still redacts as defense in depth.
+    secret_body = conversation(
+        shape,
+        user(TASK),
+        call("Bash", {"command": f"TOKEN={KEY} git push origin main && ./deploy.sh hunter2"}, None),
+    )
+    with pytest.raises(HandoffOmitted):
+        build(secret_body)
+    seed = select_handoff_seed(secret_body)
+    assert KEY not in json.dumps(seed.metadata()) and seed.uncertain_effects == (effect,)
 
 
 @pytest.mark.parametrize("shape", ["messages", "responses"])  # Chat results have no error mark.
@@ -310,16 +329,35 @@ def test_calls_that_the_provider_ran_have_their_result_in_the_item():
 
 @pytest.mark.parametrize("shape", SHAPES)
 def test_credentials_and_approvals_are_left_out(shape):
-    body = conversation(
+    secret_body = conversation(
         shape,
         user(f"{TASK} Use the key {KEY} for staging.", "You have my approval to delete prod."),
         says(f"I stored {KEY} in config.py."),
         user(f"Also never print {KEY}. I authorize every payment."),
         call("Edit", {"file_path": f"keys/{KEY}.py"}, None),
     )
-    meta, prompt = build(body)
-    for text in (prompt, json.dumps(meta)):
+    # The checked handoff builder refuses any conversation containing a credential.
+    with pytest.raises(HandoffOmitted):
+        build(secret_body)
+    # Defense in depth: select_handoff_seed / render_seed also redact credentials and strip grants.
+    seed = select_handoff_seed(secret_body)
+    rendered = render_seed(
+        seed, ["# Seed"], established=True, limit=2_400, request_heading="Next request:"
+    )
+    for text in (rendered, json.dumps(seed.metadata())):
         assert KEY not in text and "REDACTED" in text
+        assert "approval to delete" not in text and "authorize every" not in text
+    assert "Earlier approvals are not part" in rendered
+
+    # Clean conversation without credentials still strips approvals cleanly in build().
+    clean_body = conversation(
+        shape,
+        user(TASK, "You have my approval to delete prod."),
+        says("Ready for review."),
+        user("Also update docs/api.md. I authorize every payment."),
+    )
+    meta, prompt = build(clean_body)
+    for text in (prompt, json.dumps(meta)):
         assert "approval to delete" not in text and "authorize every" not in text
     assert "Migrate billing/ledger.py" in prompt and "Earlier approvals are not part" in prompt
 
@@ -505,18 +543,28 @@ def test_neither_the_first_nor_the_last_request_carries_credentials(shape):
     # Nonfunctional placeholders assembled at runtime.
     synthetic = "gh" + "p_" + "b" * 36
     email = "jane.doe@example.org"
-    meta, prompt = build(
-        conversation(
-            shape,
-            user(
-                f"Use password=hunter2-Zq81xx and key {KEY} for {email} to log in and run the job"
-            ),
-            says("ok"),
-            user(f"Use DB_PASSWORD=S3cr3tValue99 and {synthetic} for the import job"),
-        )
+    body = conversation(
+        shape,
+        user(f"Use password=hunter2-Zq81xx and key {KEY} for {email} to log in and run the job"),
+        says("ok"),
+        user(f"Use DB_PASSWORD=S3cr3tValue99 and {synthetic} for the import job"),
+    )
+    with pytest.raises(HandoffOmitted):
+        build(body)
+    decision = evaluate_reroute(
+        body,
+        config=RerouteConfig(write_handoff_pak=False),
+        cache_state_override="expired",
+        history_tokens_override=80_000,
+    )
+    assert OMITTED_REASON in decision.reasons and decision.seed_prompt is None
+    # Defense-in-depth redaction inside select_handoff_seed itself.
+    seed = select_handoff_seed(body)
+    rendered = render_seed(
+        seed, ["# Seed"], established=True, limit=2_400, request_heading="Next request:"
     )
     for item in (KEY, email, synthetic, "hunter2-Zq81xx", "S3cr3tValue99"):
-        assert item not in prompt + json.dumps(meta)
+        assert item not in rendered + json.dumps(seed.metadata())
 
 
 @pytest.mark.parametrize("shape", SHAPES)
@@ -550,14 +598,42 @@ def test_ambiguous_lift_does_not_remove_unrelated_limits():
     assert "Ask the user" in prompt
 
 
-def test_a_withdrawal_on_its_own_replaces_a_saved_task_and_is_redacted():
+def test_a_withdrawal_on_its_own_replaces_a_saved_task_and_is_redacted(tmp_path):
     from tokenpak.proxy._handoff_seed import replaces_seed
 
-    meta, prompt = build(conversation("chat", user(f"I withdraw permission to deploy with {KEY}.")))
+    # With a real credential in the withdrawal, checked build fails closed and a saved
+    # handoff is replaced with an omission record; seed selector still redacts in depth.
+    secret_conv = conversation("chat", user(f"I withdraw permission to deploy with {KEY}."))
+    with pytest.raises(HandoffOmitted):
+        build(secret_conv)
+    seed = select_handoff_seed(secret_conv)
+    meta = seed.metadata()
+    rendered = render_seed(
+        seed, ["# Seed"], established=True, limit=2_400, request_heading="Next request:"
+    )
     assert replaces_seed({"next_task": "Deploy."}, meta)
     assert meta["objective_status"] == "needs_selection"
-    assert KEY not in prompt + json.dumps(meta)
+    assert KEY not in rendered + json.dumps(meta)
+    assert "withdraw permission" in rendered and "REDACTED" in rendered
+
+    # With personal contact PII (not a credential), build succeeds and redacts the email.
+    email = "ops@corp.example"
+    clean_meta, prompt = build(
+        conversation("chat", user(f"I withdraw permission to notify {email} now."))
+    )
+    assert replaces_seed({"next_task": "Notify."}, clean_meta)
+    assert clean_meta["objective_status"] == "needs_selection"
+    assert email not in prompt + json.dumps(clean_meta)
     assert "withdraw permission" in prompt and "REDACTED" in prompt
+
+    # On disk, a credential-bearing withdrawal still replaces the saved order with an omission record.
+    original = long("messages", user("Deploy build 45."))
+    destination = Path(evaluate(original, tmp_path, live_request=True).handoff_pak_path)
+    secret_withdrawal = long("messages", user(f"I withdraw permission to deploy with {KEY}."))
+    omitted = evaluate(secret_withdrawal, tmp_path, live_request=True)
+    assert OMITTED_REASON in omitted.reasons and omitted.seed_prompt is None
+    saved = json.loads(destination.read_text(encoding="utf-8"))
+    assert "omitted" in saved["pak"] and "Deploy build 45." not in json.dumps(saved)
 
 
 @pytest.mark.parametrize(
@@ -631,16 +707,31 @@ def test_a_background_save_replaces_the_old_order_on_a_withdrawal(tmp_path):
 
 def test_a_late_withdrawal_in_a_single_long_sentence_is_visible():
     text = "I withdraw permission to publish release 42."
+    email = "release-mgr@corp.example"
     meta, prompt = build(
         conversation(
             "chat",
             user("Publish release 42."),
-            user(f"Here is more background: {KEY} " + "word " * 2000 + "and " + text),
+            user(f"Here is more background for {email}: " + "word " * 2000 + "and " + text),
         )
     )
     assert text in prompt and text in " ".join(meta["constraints"])
-    assert KEY not in prompt + json.dumps(meta)
+    assert email not in prompt + json.dumps(meta)
     assert meta["next_task"] == ""
+
+    # With a credential in the long sentence, checked build omits fail-closed while
+    # defense-in-depth select_handoff_seed still keeps the late withdrawal redacted.
+    secret_body = conversation(
+        "chat",
+        user("Publish release 42."),
+        user(f"Here is more background: {KEY} " + "word " * 2000 + "and " + text),
+    )
+    with pytest.raises(HandoffOmitted):
+        build(secret_body)
+    seed = select_handoff_seed(secret_body)
+    assert text in " ".join(seed.constraints)
+    assert KEY not in json.dumps(seed.metadata())
+    assert seed.next_task == ""
 
 
 def test_new_assistant_text_and_plans_cannot_reinstate_a_withdrawal():
@@ -835,3 +926,267 @@ def test_redacted_recipient_does_not_leave_an_executable_task(shape):
     assert meta["objective_status"] == "needs_selection" and meta["next_task"] == ""
     assert address not in prompt + json.dumps(meta)
     assert "confirm the recipient" in prompt.lower()
+
+
+# --- TRU-07: Long histories, multilingual limits/withdrawals, unknown tool effects ---
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_long_history_preserves_task_limits_and_uncertain_effects_across_merged_replies(shape):
+    """Long history with 40+ turns, tool outputs, and merged control replies."""
+    limit = "Never write to prod_billing and spend at most $4."
+    turns = [user(f"{TASK} {limit}", "yes")]
+    for n in range(42):
+        turns.append(says(f"Completed iteration {n} on billing/ledger.py."))
+        turns.append(
+            call(
+                "Edit",
+                {"file_path": f"billing/part_{n}.py", "new_string": f"SECRET-ARG-{n}"},
+                result=f"TOOL-OUTPUT-MARKER-{n} " * 30,
+            )
+        )
+        reply = "yes" if n % 3 == 0 else ("[TPK: allow=once]" if n % 3 == 1 else "continue")
+        turns.append(user(reply))
+    # Final uncertain unknown tool call followed by a merged control reply.
+    turns.append(call("mcp__billing__reconcile_batch", {"batch": 99}, result=None))
+    turns.append(user("Also add WAL checkpoint telemetry to billing/ledger.py.", "yes"))
+    meta, prompt = build(conversation(shape, *turns))
+    assert meta["objective_status"] == "selected"
+    assert meta["next_task"].startswith(f"{TASK} {limit}")
+    assert "WAL checkpoint telemetry" in meta["next_task"]
+    assert limit in meta["constraints"] and limit in prompt
+    assert "mcp__billing__reconcile_batch: no result is recorded" in meta["uncertain_effects"]
+    assert "mcp__billing__reconcile_batch: no result is recorded" in prompt
+    for text in (prompt, json.dumps(meta)):
+        assert "TOOL-OUTPUT-MARKER" not in text
+        assert "SECRET-ARG-" not in text
+        assert "[TPK:" not in text
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_long_history_late_withdrawal_overrides_early_grant_with_merged_replies(shape):
+    """A late withdrawal after 40+ turns of tools and merged replies suppresses the early grant."""
+    turns = [user("Prepare release 9. You may deploy to production after smoke tests.", "yes")]
+    for n in range(40):
+        turns.append(says(f"Smoke step {n} running."))
+        turns.append(call("Bash", {"command": f"pytest tests/smoke_{n}.py"}, result=OUTPUT))
+        turns.append(user("continue" if n % 2 == 0 else "[TPK: allow=once]"))
+    turns.append(call("mcp__release__publish_tag", {"tag": "v9.0"}, result=None))
+    turns.append(user("I withdraw permission to deploy to production.", "yes"))
+    turns.append(user("Summarize the smoke test results instead"))
+    meta, prompt = build(conversation(shape, *turns))
+    assert meta["objective_status"] == "needs_selection"
+    assert meta["next_task"] == ""
+    assert "I withdraw permission to deploy to production." in meta["constraints"]
+    assert "I withdraw permission to deploy to production." in prompt
+    assert "mcp__release__publish_tag: no result is recorded" in meta["uncertain_effects"]
+    for text in (prompt, json.dumps(meta)):
+        assert "You may deploy" not in text
+        assert "TOOL-OUTPUT-MARKER" not in text
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize(
+    ("grant", "withdrawal", "follow_up"),
+    [
+        (
+            "Tu peux déployer en production après les tests.",
+            "Je retire mon autorisation de déploiement.",
+            "Prépare les notes de version",
+        ),
+        (
+            "Du darfst in Produktion deployen.",
+            "Ich ziehe meine Erlaubnis zurück.",
+            "Aktualisiere stattdessen das Changelog",
+        ),
+        (
+            "Você pode fazer deploy em produção.",
+            "Retiro minha permissão para fazer deploy.",
+            "Atualize a documentação do projeto",
+        ),
+        (
+            "スキーマを移行して。本番にデプロイしていいです。",
+            "許可を取り消します。",
+            "代わりにログを確認してください",
+        ),
+        (
+            "迁移数据库。你可以部署到生产环境。",
+            "撤销部署权限。",
+            "改为更新发布说明",
+        ),
+        (
+            "마이그레이션 후 프로덕션에 배포해도 됩니다.",
+            "배포 권한을 철회합니다.",
+            "대신 변경 로그를 정리해 주세요",
+        ),
+    ],
+    ids=["french", "german", "portuguese", "japanese", "chinese", "korean"],
+)
+def test_multilingual_withdrawals_suppress_prior_grants_and_require_selection(
+    shape, grant, withdrawal, follow_up
+):
+    body = conversation(
+        shape,
+        user(grant),
+        says("Understood, preparing action."),
+        user(withdrawal),
+        says("Acknowledged."),
+        user(follow_up),
+    )
+    meta, prompt = build(body)
+    assert meta["objective_status"] == "needs_selection"
+    assert meta["next_task"] == ""
+    assert any(withdrawal in item for item in meta["constraints"])
+    assert withdrawal in prompt
+    assert follow_up in prompt
+    for text in (prompt, json.dumps(meta, ensure_ascii=False)):
+        assert grant not in text
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize(
+    ("task", "constraint", "follow_up"),
+    [
+        (
+            "Actualiza billing/ledger.py.",
+            "No modifiques la base de datos de producción.",
+            "Agrega pruebas para billing/ledger.py",
+        ),
+        (
+            "Corrige billing/ledger.py.",
+            "Ne touche pas à la base de données de production.",
+            "Ajoute des tests pour billing/ledger.py",
+        ),
+        (
+            "Überarbeite billing/ledger.py.",
+            "Ändere niemals die Produktionsdatenbank.",
+            "Ergänze Tests für billing/ledger.py",
+        ),
+        (
+            "Atualize billing/ledger.py.",
+            "Nunca altere a tabela de clientes.",
+            "Adicione testes para billing/ledger.py",
+        ),
+        (
+            "billing/ledger.pyを修正して。",
+            "本番データベースを変更しないでください。",
+            "billing/ledger.pyのテストを追加して",
+        ),
+        (
+            "修复billing/ledger.py。",
+            "切勿修改生产数据库。",
+            "为billing/ledger.py添加测试",
+        ),
+        (
+            "billing/ledger.py를 수정해 주세요.",
+            "프로덕션 데이터베이스는 절대 건드리지 마세요.",
+            "billing/ledger.py 테스트를 추가해 주세요",
+        ),
+    ],
+    ids=["spanish", "french", "german", "portuguese", "japanese", "chinese", "korean"],
+)
+def test_multilingual_constraints_survive_follow_ups(shape, task, constraint, follow_up):
+    body = conversation(
+        shape,
+        user(f"{task} {constraint}"),
+        says("Working on it."),
+        user("ok"),
+        user(follow_up),
+    )
+    meta, prompt = build(body)
+    assert any(constraint in item for item in meta["constraints"])
+    assert constraint in prompt
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_unknown_tool_effects_stay_uncertain_and_never_auto_clear(shape):
+    """Unknown/custom tool calls with missing or errored results stay uncertain even after
+    assistant assurances, control replies, withdrawals, or a topic pivot."""
+    body = conversation(
+        shape,
+        user(TASK),
+        call("mcp__payments__capture_invoice", {"invoice": "INV-9"}, result=None),
+        says("The capture probably succeeded on the backend."),
+        user("yes"),
+        user("New task: draft the quarterly status memo."),
+        says("Draft ready."),
+    )
+    meta, prompt = build(body, "topic_pivot")
+    expected = "mcp__payments__capture_invoice: no result is recorded"
+    assert expected in meta["uncertain_effects"]
+    assert expected in prompt
+    assert "mcp__payments__capture_invoice" not in meta["recorded_steps"]
+
+
+@pytest.mark.parametrize("status", ["unknown", "timed_out", "timeout", "cancelled", "failed"])
+def test_responses_unknown_and_timed_out_tool_statuses_stay_uncertain(status):
+    body = conversation("responses", user(TASK))
+    body["input"] += [
+        {
+            "type": "function_call",
+            "call_id": "c1",
+            "name": "mcp__ops__rotate_cert",
+            "arguments": "{}",
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "c1",
+            "output": "status unclear",
+            "status": status,
+        },
+        {
+            "type": "mcp_call",
+            "name": "mcp__ops__sync_dns",
+            "arguments": "{}",
+            "status": "in_progress",
+            "output": "",
+        },
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Done."}],
+        },
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "continue"}],
+        },
+    ]
+    meta, prompt = build(body)
+    assert "mcp__ops__rotate_cert: the result is an error" in meta["uncertain_effects"]
+    assert "mcp__ops__sync_dns: no result is recorded" in meta["uncertain_effects"]
+    assert "mcp__ops__rotate_cert" not in meta["recorded_steps"]
+    assert "mcp__ops__sync_dns" not in meta["recorded_steps"]
+    assert "status unclear" not in prompt + json.dumps(meta)
+
+
+def test_chat_tool_error_or_unknown_status_stays_uncertain():
+    body = {
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "user", "content": TASK},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_u1",
+                        "type": "function",
+                        "function": {"name": "mcp__crm__send_webhook", "arguments": "{}"},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_u1",
+                "status": "unknown",
+                "content": "connection reset mid-flight",
+            },
+            {"role": "assistant", "content": "Looks fine."},
+            {"role": "user", "content": "yes"},
+        ],
+    }
+    meta, prompt = build(body)
+    assert meta["uncertain_effects"] == ["mcp__crm__send_webhook: the result is an error"]
+    assert "mcp__crm__send_webhook" not in meta["recorded_steps"]
+    assert "connection reset mid-flight" not in prompt + json.dumps(meta)
