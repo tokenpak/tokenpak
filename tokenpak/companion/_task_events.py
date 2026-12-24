@@ -148,12 +148,25 @@ class Message:
     answered: bool
 
 
-def _is_busy_or_locked(error: sqlite3.DatabaseError) -> bool:
+def _sqlite_primary_code(error: sqlite3.DatabaseError) -> int | None:
     code = getattr(error, "sqlite_errorcode", None)
-    if code in (5, 6):  # SQLITE_BUSY, SQLITE_LOCKED
-        return True
+    return (code & 0xFF) if type(code) is int else None
+
+
+def _is_busy_or_locked(error: sqlite3.DatabaseError) -> bool:
+    primary = _sqlite_primary_code(error)
+    if primary is not None:
+        return primary in (5, 6)  # SQLITE_BUSY, SQLITE_LOCKED
     text = str(error).lower()
     return "locked" in text or "busy" in text
+
+
+def _is_corruption_or_notadb(error: sqlite3.DatabaseError) -> bool:
+    primary = _sqlite_primary_code(error)
+    if primary is not None:
+        return primary in (11, 26)  # SQLITE_CORRUPT, SQLITE_NOTADB
+    text = str(error).lower()
+    return "database disk image is malformed" in text or "file is not a database" in text
 
 
 @contextmanager
@@ -222,13 +235,15 @@ def _transaction(
                 verified = True
                 yield db
         except sqlite3.DatabaseError as error:
-            if (
-                not create
-                and not verified
-                and not isinstance(error, MailboxUnavailableError)
-                and not _is_busy_or_locked(error)
-            ):
-                raise MailboxUnavailableError("Established mailbox store unavailable") from error
+            if not create and not isinstance(error, MailboxUnavailableError):
+                if _is_corruption_or_notadb(error):
+                    raise MailboxUnavailableError(
+                        "Established mailbox store unavailable"
+                    ) from error
+                if not verified and not _is_busy_or_locked(error):
+                    raise MailboxUnavailableError(
+                        "Established mailbox store unavailable"
+                    ) from error
             raise
 
 
@@ -301,10 +316,9 @@ class TaskMailbox:
             fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
         except OSError as error:
             raise sqlite3.OperationalError("Unable to create the message log") from error
-        else:
-            os.close(fd)
-        store_id = secrets.token_hex(32)
         try:
+            os.close(fd)
+            store_id = secrets.token_hex(32)
             with closing(_sqlite.connect(staged.resolve(strict=True), wait_ms=1000)) as db:
                 db.execute("PRAGMA journal_mode=DELETE")
                 db.execute("PRAGMA synchronous=FULL")

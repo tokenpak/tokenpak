@@ -952,27 +952,27 @@ def test_unreachable_authority_observation_audits_integrity_in_both_phases_when_
 
     book = ReviewBook(cp0, flaky_observe, require_witness=True)
 
-    # 1. rehearse() fails closed and emits review_integrity audit.
+    # 1. rehearse() fails closed and emits exactly one review_integrity audit.
     review.audit.clear()
     calls.clear()
     check(review, False, book=book)
-    assert any(e.action == "review_integrity" and not e.allowed for e in review.audit)
+    assert sum(1 for e in review.audit if e.action == "review_integrity" and not e.allowed) == 1
     assert len(calls) == (1 if phase == "preflight" else 2)
 
-    # 2. hold() raises ReviewIntegrityError (without leaking backend error text) and audits review_integrity.
+    # 2. hold() raises ReviewIntegrityError (without leaking backend error text) and audits exactly once.
     review.audit.clear()
     calls.clear()
     with pytest.raises(ReviewIntegrityError) as denied:
         book.hold(review.reviewer, TARGET, event)
     assert "secret-witness-host" not in repr(denied.value)
     assert denied.value.__cause__ is None and denied.value.__context__ is None
-    assert any(e.action == "review_integrity" and not e.allowed for e in review.audit)
+    assert sum(1 for e in review.audit if e.action == "review_integrity" and not e.allowed) == 1
     assert len(calls) == (1 if phase == "preflight" else 2)
 
 
 @pytest.mark.parametrize("corruption", ["garbage_file", "swapped_store"])
 def test_swapped_garbage_file_and_store_id_mismatch_trigger_review_integrity(review, corruption):
-    """Non-SQLite replacement bytes or a swapped mailbox store fail closed with review_integrity audit."""
+    """Non-SQLite replacement bytes or a swapped mailbox store fail closed with exactly one audit."""
     from tokenpak.companion._task_review import ReviewIntegrityError
 
     event = finding(review, f"corrupt-{corruption}")
@@ -987,8 +987,158 @@ def test_swapped_garbage_file_and_store_id_mismatch_trigger_review_integrity(rev
 
     review.audit.clear()
     check(review, False)
-    assert any(e.action == "review_integrity" and not e.allowed for e in review.audit)
+    assert sum(1 for e in review.audit if e.action == "review_integrity" and not e.allowed) == 1
     review.audit.clear()
-    with pytest.raises(ReviewIntegrityError):
+    with pytest.raises(ReviewIntegrityError) as denied:
         review.book.hold(review.reviewer, TARGET, event)
-    assert any(e.action == "review_integrity" and not e.allowed for e in review.audit)
+    assert denied.value.__cause__ is None and denied.value.__context__ is None
+    assert sum(1 for e in review.audit if e.action == "review_integrity" and not e.allowed) == 1
+
+
+@pytest.mark.parametrize(
+    "scenario", ["create_div", "hold_div", "verify_div", "integrity", "primary_signal"]
+)
+def test_secondary_base_exception_in_audit_never_masks_primary_failure(tmp_path, scenario):
+    """Secondary BaseException (e.g. asyncio.CancelledError) in audit must never mask primary errors."""
+    import asyncio
+
+    from tokenpak.companion._task_review import CheckpointDivergenceError, ReviewIntegrityError
+
+    path = tmp_path / f"sec-base-{scenario}.db"
+    state = SimpleNamespace(now=100, current=authority(), fail_audit=False, fail_persist=None)
+    audit_events = []
+
+    def audit(event):
+        audit_events.append(event)
+        if state.fail_audit and event.action == "review_integrity":
+            raise asyncio.CancelledError("secondary audit cancellation")
+
+    def observe(challenge):
+        return replace(state.current, challenge=challenge)
+
+    def persist(cp: str) -> None:
+        if state.fail_persist is not None:
+            raise state.fail_persist
+
+    service = TaskService(policy(), audit=audit, clock=lambda: state.now)
+    reviewer = TaskMailbox(
+        path, service, TASK, REVIEWER, 1, current_session=lambda: REVIEWER.session
+    )
+
+    if scenario == "create_div":
+        state.fail_persist = OSError("persist write then fsync fail")
+        state.fail_audit = True
+        with pytest.raises(CheckpointDivergenceError):
+            ReviewBook.create(reviewer, observe, persist_checkpoint=persist)
+        assert sum(1 for e in audit_events if e.action == "review_integrity" and not e.allowed) == 1
+        return
+
+    book = ReviewBook.create(reviewer, observe, persist_checkpoint=persist)
+    event = reviewer.send(
+        Draft(TASK, REVIEWER, 1, BUILDER, f"sec-{scenario}", SECRET, "finding", TARGET.head)
+    )
+
+    if scenario == "integrity":
+        # Mismatched checkpoint + secondary CancelledError in audit -> ReviewIntegrityError wins.
+        stale = ReviewBook("0" * 64, observe)
+        audit_events.clear()
+        state.fail_audit = True
+        with pytest.raises(ReviewIntegrityError):
+            stale.hold(reviewer, TARGET, event)
+        assert sum(1 for e in audit_events if e.action == "review_integrity" and not e.allowed) == 1
+        audit_events.clear()
+        assert stale.rehearse(reviewer, TARGET).checks_satisfied is False
+        assert sum(1 for e in audit_events if e.action == "review_integrity" and not e.allowed) == 1
+        return
+
+    if scenario == "verify_div":
+        book.hold(reviewer, TARGET, event)
+        state.current = authority(finding=event)
+
+    audit_events.clear()
+    state.fail_audit = True
+    if scenario == "primary_signal":
+        signal = KeyboardInterrupt("primary shutdown")
+        state.fail_persist = signal
+        with pytest.raises(KeyboardInterrupt) as caught:
+            book.hold(reviewer, TARGET, event)
+        assert caught.value is signal
+        assert book.diverged is True
+        assert sum(1 for e in audit_events if e.action == "review_integrity" and not e.allowed) == 1
+        return
+
+    state.fail_persist = OSError("persist fail")
+    with pytest.raises(CheckpointDivergenceError):
+        if scenario == "hold_div":
+            book.hold(reviewer, TARGET, event)
+        else:
+            book.verify(reviewer, TARGET, event)
+    assert book.diverged is True
+    assert sum(1 for e in audit_events if e.action == "review_integrity" and not e.allowed) == 1
+
+
+def test_integrity_audit_runs_after_sqlite_write_lock_is_released(tmp_path):
+    """Audit callback can acquire a zero-timeout SQLite write transaction, proving lock release."""
+    from tokenpak.companion._task_review import ReviewIntegrityError
+
+    path = tmp_path / "lock-release.db"
+    state = SimpleNamespace(now=100, current=authority())
+    lock_probe_results = []
+
+    def audit(event):
+        if event.action == "review_integrity":
+            with closing(sqlite3.connect(path, timeout=0.0)) as probe:
+                probe.execute("BEGIN IMMEDIATE")
+                probe.rollback()
+            lock_probe_results.append("unlocked")
+
+    def observe(challenge):
+        return replace(state.current, challenge=challenge)
+
+    service = TaskService(policy(), audit=audit, clock=lambda: state.now)
+    reviewer = TaskMailbox(
+        path, service, TASK, REVIEWER, 1, current_session=lambda: REVIEWER.session
+    )
+    book = ReviewBook.create(reviewer, observe)
+    event = reviewer.send(
+        Draft(TASK, REVIEWER, 1, BUILDER, "lock-probe", SECRET, "finding", TARGET.head)
+    )
+    stale = ReviewBook("0" * 64, observe)
+    with pytest.raises(ReviewIntegrityError):
+        stale.hold(reviewer, TARGET, event)
+    assert lock_probe_results == ["unlocked"]
+
+
+def test_post_metadata_corruption_during_review_hold_audits_once_and_denies(review, monkeypatch):
+    """Mid-file SQLITE_CORRUPT hit after metadata verification maps to ReviewIntegrityError + 1 audit."""
+    from tokenpak.companion import _task_review
+    from tokenpak.companion._task_review import ReviewIntegrityError
+
+    event = finding(review, "mid-corrupt")
+    real_tx = _task_review._transaction
+
+    from contextlib import contextmanager
+
+    class _CorruptProxy:
+        def __init__(self, db):
+            self._db = db
+
+        def execute(self, sql, *args, **kwargs):
+            if "FROM task_events" in sql:
+                err = sqlite3.DatabaseError("database disk image is malformed")
+                err.sqlite_errorcode = 11  # SQLITE_CORRUPT
+                raise err
+            return self._db.execute(sql, *args, **kwargs)
+
+    @contextmanager
+    def corrupt_after_meta(db_path, **kwargs):
+        with real_tx(db_path, **kwargs) as db:
+            yield _CorruptProxy(db)
+
+    review.audit.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(_task_review, "_transaction", corrupt_after_meta)
+        with pytest.raises(ReviewIntegrityError) as denied:
+            review.book.hold(review.reviewer, TARGET, event)
+    assert denied.value.__cause__ is None and denied.value.__context__ is None
+    assert sum(1 for e in review.audit if e.action == "review_integrity" and not e.allowed) == 1
