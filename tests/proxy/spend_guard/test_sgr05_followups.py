@@ -71,8 +71,11 @@ def rig(tmp_path: Path):
 
 
 @pytest.mark.parametrize("stored_route", ["", None], ids=["empty", "none"])
-def test_item1_replay_pause_guards_empty_or_none_held_route(stored_route: Any):
+def test_item1_replay_pause_guards_empty_or_none_held_route(
+    monkeypatch: pytest.MonkeyPatch, stored_route: Any
+):
     """``_replay_pause`` handles empty or ``None`` ``held_route`` without crashing."""
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
     body = json.dumps(_request()).encode()
     held = PendingRequest(
         pending_id="tpg_item1_unit",
@@ -100,6 +103,38 @@ def test_item1_replay_pause_guards_empty_or_none_held_route(stored_route: Any):
     assert payload["bypass_directive"] == "[TPK: allow=once reroute=skip]"
     assert advice["X-TokenPak-Reroute"] == "reroute"
     assert advice["X-TokenPak-Reroute-Mode"] == "enforce"
+
+
+@pytest.mark.parametrize(
+    ("initial", "expected"),
+    [
+        ("__unset__", '["", "", {}]'),
+        ("", ""),
+        (None, None),
+        (
+            '["/v1/chat/completions", "https://api.openai.com/v1/chat/completions", {}]',
+            '["/v1/chat/completions", "https://api.openai.com/v1/chat/completions", {}]',
+        ),
+        (
+            '["/v1/chat/completions", "https://api.openai.com/v1/chat/completions", {}, "reroute=skip"]',
+            '["/v1/chat/completions", "https://api.openai.com/v1/chat/completions", {}]',
+        ),
+    ],
+    ids=["unset", "empty", "none", "without-skip", "with-skip"],
+)
+def test_item1_forget_spent_skip_handles_unset_empty_none_and_populated(
+    initial: Any, expected: Any
+):
+    """``_forget_spent_skip`` guards unset/empty/None HELD_ROUTE and drops only a trailing skip."""
+    from tokenpak.proxy.tokenpak_guard.pending import HELD_ROUTE
+
+    token = None if initial == "__unset__" else HELD_ROUTE.set(initial)
+    try:
+        held_route._forget_spent_skip()
+        assert HELD_ROUTE.get() == expected
+    finally:
+        if token is not None:
+            HELD_ROUTE.reset(token)
 
 
 # ---------------------------------------------------------------------------
@@ -229,7 +264,7 @@ def test_item4_unusable_monitor_db_falls_back_to_history_free_pause(
         raise PermissionError("monitor directory unavailable")
 
     monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
-    monkeypatch.delattr(config, "MONITOR_DB")
+    monkeypatch.delattr(config, "MONITOR_DB", raising=False)
     monkeypatch.setattr(config, "_resolve_monitor_db", unavailable)
 
     reply = _request(messages=[{"role": "user", "content": "yes"}])
@@ -651,3 +686,164 @@ def test_item9_mandatory_limit_on_held_replay_emits_no_reroute_headers(
     assert _error(resp)["type"] == "tokenpak_spend_guard_hard_blocked"
     assert not any(k.lower().startswith("x-tokenpak-reroute") for k in resp.headers)
     assert (r.holds, r.sent) == (["pending"], [])
+
+
+# ---------------------------------------------------------------------------
+# DR-2 review follow-ups: held-body DLP ordering, identity routing, and limits
+# ---------------------------------------------------------------------------
+
+_SYNTHETIC_SECRET = "AKIA" + "IOSFODNN7EXAMPLE"
+
+
+def test_dr2_passthrough_clean_yes_not_blocked_by_unreleased_held_secret(
+    rig, monkeypatch: pytest.MonkeyPatch
+):
+    """A passthrough replacement forwarding a clean short 'yes' is not blocked by a held secret."""
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")
+    r = rig()
+    assert _error(r.post(_request(f"key={_SYNTHETIC_SECRET} audit")))["type"] == SOFT
+
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setattr(
+        guard,
+        "evaluate",
+        lambda body, *_a, **_k: guard.GuardOutcome(kind="forward", body=body),
+    )
+    short_yes = _request(messages=[{"role": "user", "content": "yes"}])
+    resp = r.post(short_yes)
+    assert resp.status_code == 200
+    assert r.holds == ["pending"]
+    assert [json.loads(raw) for raw in r.sent] == [short_yes]
+
+
+def test_dr2_wrapped_matching_route_replay_blocked_by_held_dlp(
+    rig, monkeypatch: pytest.MonkeyPatch
+):
+    """Wrapped matching-route replay of a now-ineligible held secret blocks with 403 DLP."""
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")
+    r = rig()
+    assert (
+        _error(r.post(_request(f"[TPK: reroute=skip] key={_SYNTHETIC_SECRET} audit")))["type"]
+        == SOFT
+    )
+
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    resp = r.post(_request(messages=[{"role": "user", "content": "yes"}]))
+    assert resp.status_code == 403
+    err = resp.json()["error"]
+    assert err["type"] == "dlp_block"
+    assert "No approval was used" in err["message"]
+    assert (r.holds, r.sent) == (["pending"], [])
+
+
+@pytest.mark.parametrize("case", ["mismatch", "legacy"])
+def test_dr2_wrapped_route_mismatch_and_legacy_hold_precede_held_dlp(
+    rig, monkeypatch: pytest.MonkeyPatch, case: str
+):
+    """Destination check and legacy-route retirement run before held-body DLP scanning."""
+    import sqlite3
+    from contextlib import closing
+
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")
+    r = rig()
+    first = _error(r.post(_request(f"key={_SYNTHETIC_SECRET} audit")))
+    assert first["type"] == SOFT
+
+    if case == "mismatch":
+        r.url = r.url + "?other=1"
+    else:
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+            db.execute("UPDATE pending_requests SET held_route = ''")
+            db.commit()
+
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    resp = r.post(_request(messages=[{"role": "user", "content": "yes"}]))
+    error = _error(resp)
+    assert error["type"] == ROUTE_MISMATCH
+    assert error["pending_id"] == first["pending_id"]
+    assert r.sent == []
+    assert r.holds == (["pending"] if case == "mismatch" else ["retired"])
+
+
+def test_dr2_wrapper_synthesized_block_does_not_inherit_replay_advice_headers(
+    rig, monkeypatch: pytest.MonkeyPatch
+):
+    """Only the proxy's own replay refusal object receives replay reroute headers."""
+    original = guard.evaluate
+
+    def replacing_wrapper(*args: Any, **kwargs: Any) -> guard.GuardOutcome:
+        outcome = original(*args, **kwargs)
+        if outcome.kind == "block" and outcome.pending_id:
+            return guard.GuardOutcome(
+                kind="block",
+                response_body=json.dumps(
+                    {"error": {"type": "custom_wrapper_block", "message": "wrapper blocked"}}
+                ).encode(),
+                http_status=402,
+            )
+        return outcome
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    monkeypatch.setattr(guard, "evaluate", replacing_wrapper)
+    resp = r.post(_request(messages=[{"role": "user", "content": "yes"}]))
+    assert _error(resp)["type"] == "custom_wrapper_block"
+    assert not any(k.lower().startswith("x-tokenpak-reroute") for k in resp.headers)
+    assert (r.holds, r.sent) == (["pending"], [])
+
+
+@pytest.mark.parametrize(
+    ("directive", "expect_max"),
+    [
+        ("[TPK: max=$0.0001 reroute=skip] Go on.", 0.0001),
+        ("[TPK: estimate=on reroute=skip] Go on.", None),
+    ],
+    ids=["max-ceiling", "estimate-on"],
+)
+def test_dr2_passthrough_costly_reply_preserves_tip_directive_and_enforces_mandatory_limits(
+    rig, monkeypatch: pytest.MonkeyPatch, directive: str, expect_max: float | None
+):
+    """Passthrough costly replies enforce mandatory caps without dropping tip audit metadata."""
+    import sqlite3
+    from contextlib import closing
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    monkeypatch.setenv("TOKENPAK_GUARD_SESSION_BLOCK_COST_USD", "0.01")
+    monkeypatch.setattr(
+        guard,
+        "evaluate",
+        lambda body, *_a, **_k: guard.GuardOutcome(kind="forward", body=body),
+    )
+    resp = r.post(_request(directive))
+    error = _error(resp)
+    assert error["type"] == SOFT
+    assert error["reason"] == "session_cumulative_cost_exceeded"
+    assert (r.holds, r.sent) == (["pending"], [])
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        (tip_json,) = db.execute(
+            "SELECT tip_directive_json FROM spend_guard_audit ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    parsed = json.loads(tip_json)
+    assert parsed["reroute_skip"] is True
+    if expect_max is not None:
+        assert parsed["max_cost_usd"] == pytest.approx(expect_max)

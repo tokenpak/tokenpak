@@ -399,7 +399,8 @@ def test_a_held_body_with_a_secret_keeps_its_hold(
     status, answer = _post(proxy, _chat(reply))
     assert (status, bodies) == (403, [])
     assert answer["error"]["type"] == "dlp_block"
-    assert calls == [held]
+    assert "No approval was used" in answer["error"]["message"]
+    assert calls == [held, _chat(reply)]
     assert _guard_rows(tmp_path) == (["pending"], 0)
     # The hold still works under a mode that accepts it.
     monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")

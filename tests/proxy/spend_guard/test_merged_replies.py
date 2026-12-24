@@ -490,6 +490,47 @@ def test_no_records_one_cancel_for_the_original_hold(cfg, monkeypatch, elapsed, 
     assert rows == [("s", "cancel", "pending_intent_resolved:negative", hold.pending_id, projected)]
 
 
+@pytest.mark.parametrize("field", ["messages", "input"])
+@pytest.mark.parametrize("merged", [False, True], ids=["standalone", "merged-behind-question"])
+def test_expired_hold_conflicting_allow_and_no_never_replays(cfg, monkeypatch, field, merged):
+    """An expired hold receiving conflicting allow + negative cancels and never replays."""
+    question = wire(BIG, ANSWER, user("question"), field=field)
+    hold = run(question, cfg)
+    assert hold.kind == "block" and hold.pending_id
+    later(monkeypatch, 700)
+    reply_body = (
+        wire(BIG, ANSWER, user("question\n", "[TPK: allow=once] go\n", "no"), field=field)
+        if merged
+        else wire(user("[TPK: allow=once] no"), field=field)
+    )
+    reply = run(reply_body, cfg)
+    assert (reply.kind, reply.http_status, reply.pending_id) == ("cancel", 200, hold.pending_id)
+    assert reply.body is None
+    audit.flush_audit_queue()
+    with closing(sqlite3.connect(cfg.audit_db_path)) as db:
+        [(status, projected)] = db.execute(
+            "SELECT status, projected_tokens FROM pending_requests WHERE pending_id = ?",
+            (hold.pending_id,),
+        ).fetchall()
+        assert status == "discarded" and projected > 0
+        rows = db.execute(
+            "SELECT session_id, decision, reason, pending_id, projected_tokens "
+            "FROM spend_guard_audit WHERE event_type = 'cancel'"
+        ).fetchall()
+    assert rows == [("s", "cancel", "pending_intent_resolved:negative", hold.pending_id, projected)]
+
+
+def test_expired_hold_standalone_allow_then_no_never_replays_expired_bytes(cfg, monkeypatch):
+    """A new standalone message with allow+no after expiry never replays the expired hold."""
+    question = wire(BIG, ANSWER, user("question"))
+    hold = run(question, cfg)
+    assert hold.kind == "block" and hold.pending_id
+    later(monkeypatch, 700)
+    reply = run(wire(user("[TPK: allow=once] go", "no")), cfg)
+    assert reply.kind != "replay"
+    assert reply.body != question
+
+
 def test_a_directive_with_a_limit_approves_no_text_after_its_hold_has_expired(cfg, monkeypatch):
     """The next request asks for a shorter answer, so it is within the limit."""
     question = "[TIP: allow=once max=$1] Q"
