@@ -67,27 +67,38 @@ _QUERY_ERROR_HINTS = (
 )
 
 _SERVER_RE = re.escape(SERVER_NAME.lower())
+_EXACT_SERVER = (
+    rf"(?:'{_SERVER_RE}'|\"{_SERVER_RE}\"|`{_SERVER_RE}`|"
+    rf"(?<![\w.-]){_SERVER_RE}(?![\w.-]))"
+)
 _ABSENT_PATTERNS = (
-    re.compile(rf"\bno\s+mcp\s+server\s+named\s+['\"`]?{_SERVER_RE}['\"`]?(?:\s+found)?\b"),
+    re.compile(rf"\bno\s+mcp\s+server\s+named\s+{_EXACT_SERVER}(?:\s+found)?(?=$|[\s.,;!?)])"),
     re.compile(
-        rf"\bmcp\s+server\s+['\"`]?{_SERVER_RE}['\"`]?\s+"
-        r"(?:not\s+found|does\s+not\s+exist|is\s+not\s+(?:registered|configured))\b"
+        rf"\bmcp\s+server\s+{_EXACT_SERVER}\s+"
+        r"(?:not\s+found|does\s+not\s+exist|is\s+not\s+(?:registered|configured))(?=$|[\s.,;!?)])"
     ),
-    re.compile(rf"\bno\s+such\s+mcp\s+server\s*:?\s*['\"`]?{_SERVER_RE}['\"`]?\b"),
+    re.compile(rf"\bno\s+such\s+mcp\s+server\s*:?\s*{_EXACT_SERVER}(?=$|[\s.,;!?)])"),
 )
 
 
+def _is_windows() -> bool:
+    """Platform seam so tests can verify Windows resolution without mutating os.name."""
+    return os.name == "nt"
+
+
 def _search_windows_path_excluding_cwd(name: str) -> str | None:
-    """Search explicit PATH entries for *name*, ignoring the current working directory."""
+    """Search absolute PATH entries for *name* using PATHEXT only, excluding CWD."""
     cwd = os.path.normcase(os.path.realpath(str(Path.cwd())))
     pathext = [
-        ext.strip()
-        for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep)
-        if ext.strip()
+        ext if ext.startswith(".") else f".{ext}"
+        for raw in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
+        if (ext := raw.strip())
     ]
+    if not pathext:
+        pathext = [".COM", ".EXE", ".BAT", ".CMD"]
     for entry in os.environ.get("PATH", "").split(os.pathsep):
         cleaned = entry.strip().strip('"')
-        if not cleaned or cleaned == ".":
+        if not cleaned or not os.path.isabs(cleaned):
             continue
         try:
             resolved_dir = os.path.normcase(os.path.realpath(cleaned))
@@ -96,7 +107,7 @@ def _search_windows_path_excluding_cwd(name: str) -> str | None:
         if resolved_dir == cwd:
             continue
         directory = Path(cleaned)
-        for ext in ("", *pathext):
+        for ext in pathext:
             candidate = directory / f"{name}{ext}"
             try:
                 if candidate.is_file():
@@ -107,19 +118,30 @@ def _search_windows_path_excluding_cwd(name: str) -> str | None:
 
 
 def _codex_executable() -> str | None:
-    """Resolve the Codex CLI executable via PATH, ignoring CWD-planted shims on Windows."""
+    """Resolve the Codex CLI executable via PATH, ignoring CWD and relative PATH entries."""
     resolved = shutil.which("codex")
-    if resolved is None:
-        return "codex"
-    if os.name == "nt":
+    if _is_windows():
+        if resolved is None:
+            return None
         try:
             cwd = os.path.normcase(os.path.realpath(str(Path.cwd())))
+            if not os.path.isabs(resolved):
+                return _search_windows_path_excluding_cwd("codex")
             resolved_parent = os.path.normcase(os.path.realpath(str(Path(resolved).parent)))
-            if resolved_parent == cwd:
+            relative_dirs = set()
+            for entry in os.environ.get("PATH", "").split(os.pathsep):
+                cleaned = entry.strip().strip('"')
+                if cleaned and not os.path.isabs(cleaned):
+                    try:
+                        relative_dirs.add(os.path.normcase(os.path.realpath(cleaned)))
+                    except OSError:
+                        pass
+            if resolved_parent == cwd or resolved_parent in relative_dirs:
                 return _search_windows_path_excluding_cwd("codex")
         except OSError:
             return None
-    return resolved
+        return resolved
+    return resolved or "codex"
 
 
 def _is_recognized_absence_diagnostic(stdout: str | None, stderr: str | None) -> bool:

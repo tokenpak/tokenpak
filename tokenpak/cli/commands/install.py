@@ -206,34 +206,40 @@ def _load_settings_for_update(path: Optional[Path] = None) -> Dict[str, Any]:
     return _load_settings_snapshot(path)[0]
 
 
+def _geteuid() -> Optional[int]:
+    """Return effective UID on POSIX, or None on platforms without geteuid."""
+    fn = getattr(os, "geteuid", None)
+    return int(fn()) if fn is not None else None
+
+
 def _claude_lock_dir() -> Path:
     """Return a validated per-user lock directory outside shared temp and ~/.claude."""
     home = Path.home()
     lock_dir = home / ".cache" / "tokenpak" / "locks"
-    getuid = getattr(os, "geteuid", None)
-    uid = getuid() if getuid is not None else None
+    uid = _geteuid()
     cur = home
     for part in (".cache", "tokenpak", "locks"):
         cur = cur / part
-        try:
-            info = cur.lstat()
-        except FileNotFoundError:
-            cur.mkdir(mode=0o700 if part == "locks" else 0o755, exist_ok=True)
-            if os.name != "nt" and part == "locks":
-                os.chmod(cur, 0o700)
-            info = cur.lstat()
+        cur.mkdir(mode=0o700 if part == "locks" else 0o755, exist_ok=True)
+        info = cur.lstat()
         if (
             stat.S_ISLNK(info.st_mode)
             or (getattr(info, "st_file_attributes", 0) or 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
             or not stat.S_ISDIR(info.st_mode)
         ):
             raise _SettingsChangedError(f"Unsafe lock directory: {cur}")
-        if part == "locks" and uid is not None and info.st_uid != uid:
-            raise _SettingsChangedError(f"Lock directory not owned by current user: {cur}")
-    if os.name != "nt":
-        mode = stat.S_IMODE(lock_dir.lstat().st_mode)
-        if mode & 0o077:
-            os.chmod(lock_dir, 0o700)
+        mode = stat.S_IMODE(info.st_mode)
+        if uid is not None:
+            if part == "locks":
+                if info.st_uid != uid:
+                    raise _SettingsChangedError(f"Lock directory not owned by current user: {cur}")
+                if os.name != "nt" and (mode & 0o077):
+                    os.chmod(cur, 0o700)
+            else:
+                if info.st_uid not in (uid, 0):
+                    raise _SettingsChangedError(f"Unsafe lock directory owner: {cur}")
+                if (mode & 0o022) and not (mode & stat.S_ISVTX):
+                    raise _SettingsChangedError(f"Unsafe lock directory permissions: {cur}")
     return lock_dir
 
 
@@ -262,11 +268,11 @@ def _claude_settings_lock(path: Optional[Path] = None) -> Iterator[None]:
         raise _SettingsChangedError(f"Could not acquire lock for {p.name}: {exc}") from exc
     try:
         info = os.fstat(fd)
-        getuid = getattr(os, "geteuid", None)
+        uid = _geteuid()
         if (
             not stat.S_ISREG(info.st_mode)
             or info.st_nlink != 1
-            or (getuid is not None and info.st_uid != getuid())
+            or (uid is not None and info.st_uid != uid)
         ):
             raise _SettingsChangedError(f"Unsafe lock file identity for {p.name}")
         try:
@@ -556,13 +562,14 @@ def _advance_route_record(
     settings_path: Optional[Path] = None,
 ) -> None:
     """Preserve the route undo chain independently of permission ownership."""
-    if _legacy_unverified_mode_record(settings) is not None:
-        # Preserve digest-less legacy permission evidence for manual reconciliation;
-        # never overwrite or upgrade it from a mutable backup.
-        return
     _retire_stale_mode(settings)
     record = _mode_record(settings)
-    if not (integrating or record or _route_stamp(settings) is not None):
+    if not (
+        integrating
+        or record
+        or _route_stamp(settings) is not None
+        or _legacy_unverified_mode_record(settings) is not None
+    ):
         return
     stamp = backup.suffix[1:] if backup else "0"
     if not _valid_mode_stamp(stamp) or (stamp == "0" and (backup or not integrating)):
@@ -583,6 +590,10 @@ def _previous_route(env: Dict[str, Any], original: Optional[Dict[str, Any]]) -> 
     """Pop the current step without reviving previously relinquished permissions."""
     env.pop(_INSTALLED_MODE_KEY, None)
     if original is not None:
+        if _legacy_unverified_mode_record(original) is not None:
+            # Preserve legacy permission uncertainty and its pinned backup stamp.
+            env[_INSTALLED_MODE_KEY] = original["env"][_INSTALLED_MODE_KEY]
+            return
         previous = _mode_record(original)
         stamp = previous[2] if previous else _route_stamp(original)
         if stamp is not None:
@@ -614,6 +625,8 @@ def _route_mode_note(settings: Dict[str, Any]) -> str:
             seen.add(stamp)
             settings = _load_settings_for_update(backup)
         except (OSError, ClaudeSettingsError, RecursionError):
+            return _UNKNOWN_MODE_NOTE
+        if _legacy_unverified_mode_record(settings) is not None:
             return _UNKNOWN_MODE_NOTE
         prior = settings.get("permissions")
         if (
@@ -717,21 +730,32 @@ def _undo_integrated_mode(
         env[_INSTALLED_MODE_KEY] = original["env"][_INSTALLED_MODE_KEY]
 
     previous = original.get("permissions")
+    legacy_tail = (
+        f"; {_UNKNOWN_MODE_NOTE}"
+        if reverting and _legacy_unverified_mode_record(original) is not None
+        else ""
+    )
     if isinstance(previous, dict) and "defaultMode" in previous:
         perms["defaultMode"] = previous["defaultMode"]
-        return "restored permissions.defaultMode"
+        return f"restored permissions.defaultMode{legacy_tail}"
     del perms["defaultMode"]
     if not perms and "permissions" not in original:
         del settings["permissions"]
-    return "removed permissions.defaultMode"
+    return f"removed permissions.defaultMode{legacy_tail}"
 
 
-def restore_backup(
+def _restore_backup_atomic(
     bak: Optional[Path],
     *,
     expected_bytes: Any = _UNSET,
     _already_locked: bool = False,
 ) -> bool:
+    """Atomically restore *bak* over Claude Code settings.json with CAS.
+
+    Callers that have already inspected the target file should pass
+    ``expected_bytes`` captured before deciding to restore; otherwise the
+    baseline is snapshotted upon lock acquisition to protect the copy step.
+    """
     if bak and bak.exists():
         target = _settings_path()
         lock_ctx = nullcontext() if _already_locked else _claude_settings_lock(target)
@@ -755,6 +779,11 @@ def restore_backup(
                     os.fsync(staged.fileno())
         return True
     return False
+
+
+def restore_backup(bak: Optional[Path]) -> bool:
+    """Restore *bak* atomically over Claude Code settings.json."""
+    return _restore_backup_atomic(bak)
 
 
 def detect_claude_binary() -> Optional[str]:

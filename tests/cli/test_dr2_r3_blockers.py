@@ -159,10 +159,10 @@ def test_r3_b1_restore_backup_performs_cas_and_supports_already_locked(
         install.restore_backup(bak)
     assert settings.read_bytes() == intervening
 
-    # (b) restore_backup called while _claude_settings_lock is already held must succeed with _already_locked=True.
+    # (b) _restore_backup_atomic called while _claude_settings_lock is already held succeeds with _already_locked=True.
     monkeypatch.setattr(install.shutil, "copyfile", real_copyfile)
     with install._claude_settings_lock(settings):
-        assert install.restore_backup(bak, _already_locked=True) is True
+        assert install._restore_backup_atomic(bak, _already_locked=True) is True
     assert settings.read_bytes() == bak.read_bytes()
 
 
@@ -477,6 +477,7 @@ def test_r3_b6_mcp_absence_requires_exact_server_specific_diagnostic(
             return subprocess.CompletedProcess(cmd, 1, "", stderr)
         return subprocess.CompletedProcess(cmd, 1, "", "list unavailable")
 
+    monkeypatch.setattr(codex_mcp, "_codex_executable", lambda: "/usr/bin/codex")
     monkeypatch.setattr(
         codex_mcp,
         "subprocess",
@@ -501,6 +502,7 @@ def test_r3_b6_post_remove_unreadable_config_reports_unavailable_not_removed(
             return subprocess.CompletedProcess(cmd, 0, "", "")
         raise AssertionError(cmd)
 
+    monkeypatch.setattr(codex_mcp, "_codex_executable", lambda: "/usr/bin/codex")
     monkeypatch.setattr(
         codex_mcp,
         "subprocess",
@@ -518,7 +520,7 @@ def test_r3_note6_windows_codex_executable_ignores_planted_cwd_shim(
     planted = work / "codex.cmd"
     planted.write_text("@echo evil\n", encoding="utf-8")
     monkeypatch.chdir(work)
-    monkeypatch.setattr(codex_mcp.os, "name", "nt")
+    monkeypatch.setattr(codex_mcp, "_is_windows", lambda: True)
     monkeypatch.setenv("PATH", str(isolated / "empty_bin"))
     monkeypatch.setattr(codex_mcp.shutil, "which", lambda _name, **_kw: str(planted))
 
@@ -539,29 +541,35 @@ def test_r3_note1_lock_rejects_symlink_dir_wrong_owner_and_hardlink(
     settings.parent.mkdir(parents=True)
     settings.write_text("{}", encoding="utf-8")
 
-    # (a) Root-owned ~/.cache parent is allowed, while wrong-owner locks subdir is rejected.
+    # (a) Root-owned ~/.cache parent (0o755) is allowed, while wrong-owner locks subdir is rejected.
     lock_dir = isolated / ".cache" / "tokenpak" / "locks"
     lock_dir.mkdir(parents=True)
+    if os.name != "nt":
+        os.chmod(lock_dir, 0o700)
     real_lstat = Path.lstat
 
     def fake_parent_root_owner(self):
         st = real_lstat(self)
         if self == isolated / ".cache":
             return os.stat_result(
-                (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size, 0, 0, 0)
+                (0o40755, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size, 0, 0, 0)
+            )
+        if self == isolated / ".cache" / "tokenpak":
+            return os.stat_result(
+                (0o40755, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size, 0, 0, 0)
             )
         if self == lock_dir:
             return os.stat_result(
-                (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 1000, 1000, st.st_size, 0, 0, 0)
+                (0o40700, st.st_ino, st.st_dev, st.st_nlink, 1000, 1000, st.st_size, 0, 0, 0)
             )
         return st
 
-    monkeypatch.setattr(install.os, "geteuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(install, "_geteuid", lambda: 1000)
     monkeypatch.setattr(Path, "lstat", fake_parent_root_owner)
     assert install._claude_lock_dir() == lock_dir
 
-    # Wrong owner on locks subdir itself MUST fail.
-    monkeypatch.setattr(install.os, "geteuid", lambda: 2000, raising=False)
+    # Wrong owner on locks subdir itself MUST fail even when parents are root-owned.
+    monkeypatch.setattr(install, "_geteuid", lambda: 2000)
     with pytest.raises(install._SettingsChangedError, match="not owned"):
         install._claude_lock_dir()
 
@@ -578,7 +586,7 @@ def test_r3_note1_lock_rejects_symlink_dir_wrong_owner_and_hardlink(
 
     # (c) Hard-linked lock file (st_nlink > 1) MUST fail.
     monkeypatch.setattr(Path, "lstat", real_lstat)
-    monkeypatch.delattr(install.os, "geteuid", raising=False)
+    monkeypatch.setattr(install, "_geteuid", lambda: None)
     with install._claude_settings_lock(settings):
         pass
     [lock_file] = list(lock_dir.glob("claude-settings-*.lock"))

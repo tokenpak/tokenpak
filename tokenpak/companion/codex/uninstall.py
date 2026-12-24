@@ -25,14 +25,20 @@ from . import hooks as _hooks
 from .hooks import TOKENPAK_HOOK_MARKER as TOKENPAK_HOOK_MARKER
 from .mcp_config import _MCP_NOT_CHECKED as _MCP_NOT_CHECKED
 from .mcp_config import (
-    MCP_STATUS_ABSENT,
-    MCP_STATUS_FAILED,
-    MCP_STATUS_REMOVED,
-    MCP_STATUS_UNAVAILABLE,
-    SERVER_NAME,
+    MCP_STATUS_ABSENT as _MCP_STATUS_ABSENT,
 )
+from .mcp_config import (
+    MCP_STATUS_FAILED as _MCP_STATUS_FAILED,
+)
+from .mcp_config import (
+    MCP_STATUS_REMOVED as _MCP_STATUS_REMOVED,
+)
+from .mcp_config import (
+    MCP_STATUS_UNAVAILABLE as _MCP_STATUS_UNAVAILABLE,
+)
+from .mcp_config import SERVER_NAME
 from .mcp_config import _unregister as mcp_unregister
-from .mcp_config import _unregister_status as mcp_unregister_status
+from .mcp_config import _unregister_status as _mcp_unregister_status
 from .rates_snapshot import default_snapshot_path
 from .skills_installer import _clean_skills_config, uninstall_skills
 
@@ -57,7 +63,7 @@ def _remove_mcp(codex_home: Path | None = None) -> bool:
 
 def _remove_mcp_status(codex_home: Path | None = None) -> str:
     """Return explicit MCP removal status for one internally selected Codex home."""
-    return mcp_unregister_status(codex_home)
+    return _mcp_unregister_status(codex_home)
 
 
 def clean_hooks_json(path: Path | None = None) -> "tuple[bool, str]":
@@ -257,7 +263,7 @@ def _run_selected(
             return 1
 
     errors: list[str] = []
-    mcp_status = MCP_STATUS_UNAVAILABLE
+    mcp_status = _MCP_STATUS_UNAVAILABLE
 
     print("tokenpak codex uninstall:")
     for label, value in paths.report_rows():
@@ -267,17 +273,17 @@ def _run_selected(
     try:
         try:
             mcp_status = _remove_mcp_status(paths.home)
-            if mcp_status == MCP_STATUS_REMOVED:
+            if mcp_status == _MCP_STATUS_REMOVED:
                 print(f"  [ok] MCP registration: removed {SERVER_NAME}")
-            elif mcp_status == MCP_STATUS_ABSENT:
+            elif mcp_status == _MCP_STATUS_ABSENT:
                 print(f"  [—] MCP registration: absent ({SERVER_NAME})")
-            elif mcp_status == MCP_STATUS_FAILED:
+            elif mcp_status == _MCP_STATUS_FAILED:
                 errors.append("MCP removal failed")
                 print(f"  [!!] MCP registration: removal failed ({SERVER_NAME})")
             else:
                 print(f"  [?] MCP registration: not checked ({SERVER_NAME})")
         except Exception:
-            mcp_status = MCP_STATUS_FAILED
+            mcp_status = _MCP_STATUS_FAILED
             errors.append("MCP unregister")
             print("  [!!] MCP registration: unexpected error")
 
@@ -323,7 +329,7 @@ def _run_selected(
     if errors:
         print(f"{len(errors)} errors during uninstall", file=sys.stderr)
         return 1
-    if mcp_status in (MCP_STATUS_REMOVED, MCP_STATUS_ABSENT):
+    if mcp_status in (_MCP_STATUS_REMOVED, _MCP_STATUS_ABSENT):
         return 0
     return None
 

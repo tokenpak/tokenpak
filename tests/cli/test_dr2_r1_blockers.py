@@ -516,6 +516,7 @@ def test_b9_codex_missing_binary_is_unavailable_not_confirmed_absent(
     def missing(*args, **kwargs):
         raise FileNotFoundError("codex not found")
 
+    monkeypatch.setattr(codex_mcp, "_codex_executable", lambda: "codex")
     monkeypatch.setattr(
         codex_mcp,
         "subprocess",
@@ -546,6 +547,7 @@ def test_b9_codex_failed_remove_is_error_not_skip(
             return subprocess.CompletedProcess(cmd, 0, "ok", "")
         return subprocess.CompletedProcess(cmd, 1, "", "permission denied")
 
+    monkeypatch.setattr(codex_mcp, "_codex_executable", lambda: "codex")
     monkeypatch.setattr(
         codex_mcp,
         "subprocess",

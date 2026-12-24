@@ -550,6 +550,7 @@ def test_r2_b9_unrecognized_exit_1_diagnostic_reports_unavailable_not_absent(
             return subprocess.CompletedProcess(cmd, 1, "", "list also unavailable")
         raise AssertionError(f"unexpected cmd: {cmd}")
 
+    monkeypatch.setattr(codex_mcp, "_codex_executable", lambda: "codex")
     monkeypatch.setattr(
         codex_mcp,
         "subprocess",
@@ -570,6 +571,7 @@ def test_r2_b9_structured_json_list_affirmatively_confirms_absence(
             return subprocess.CompletedProcess(cmd, 0, json.dumps([{"name": "other-server"}]), "")
         raise AssertionError(f"unexpected cmd: {cmd}")
 
+    monkeypatch.setattr(codex_mcp, "_codex_executable", lambda: "codex")
     monkeypatch.setattr(
         codex_mcp,
         "subprocess",

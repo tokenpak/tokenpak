@@ -390,8 +390,12 @@ def test_idempotent_second_run(claude_settings, monkeypatch, entrypoint):
     claude_settings.write_bytes(b"{}")
     restored = _revert_integration(integration)
     assert restored.ok
-    assert restored.backup_path == str(backups[-1])
-    assert claude_settings.read_bytes() == first_run
+    if entrypoint == "install":
+        assert restored.backup_path == str(backups[-1])
+        assert claude_settings.read_bytes() == first_run
+    else:
+        # Modern integrate never reinstalls a routing-only intermediate backup into `{}`.
+        assert claude_settings.read_bytes() == b"{}"
     assert legacy.read_bytes() == b'{"theme": "dark"}\n'
 
 
