@@ -417,6 +417,37 @@ def test_accepts_rejects_unverified_remainder_under_suppressed_subparsers():
     assert worker._accepts(nested, ["--flag", "outer", "--opt", "leaf", "--bogus"]) is False
 
 
+def test_accepts_rejects_prebound_and_mixed_nested_suppressed_subparsers():
+    class Prebound(argparse._SubParsersAction):
+        __call__ = argparse._SubParsersAction.__call__
+
+    # Exact single-level Prebound counterexample (dest=argparse.SUPPRESS)
+    single = argparse.ArgumentParser()
+    sp = single.add_subparsers(action=Prebound)
+    fwd = sp.add_parser("fwd")
+    fwd.add_argument("rest", nargs=argparse.REMAINDER)
+    ok = sp.add_parser("ok")
+    ok.add_argument("--json", action="store_true")
+    assert worker._accepts(single, ["fwd"]) is True
+    assert worker._accepts(single, ["fwd", "sub", "--obsolete", "value"]) is False
+    assert worker._accepts(single, ["ok", "--json"]) is True
+    assert worker._accepts(single, ["ok", "--bogus"]) is False
+
+    # Mixed nested: Prebound outer -> default suppressed mid -> named inner REMAINDER
+    mixed = argparse.ArgumentParser()
+    outer = mixed.add_subparsers(action=Prebound).add_parser("outer")
+    mid = outer.add_subparsers().add_parser("mid")
+    inner_sp = mid.add_subparsers(dest="leaf_cmd")
+    inner = inner_sp.add_parser("inner")
+    inner.add_argument("rest", nargs=argparse.REMAINDER)
+    plain = inner_sp.add_parser("plain")
+    plain.add_argument("--ok", action="store_true")
+    assert worker._accepts(mixed, ["outer", "mid", "inner"]) is True
+    assert worker._accepts(mixed, ["outer", "mid", "inner", "sub", "--obsolete", "value"]) is False
+    assert worker._accepts(mixed, ["outer", "mid", "plain", "--ok"]) is True
+    assert worker._accepts(mixed, ["outer", "mid", "plain", "--bogus"]) is False
+
+
 def test_creds_validation_has_zero_side_effects(tmp_path, monkeypatch):
     from tokenpak import _cli_core
     from tokenpak.creds import cli as creds_cli
@@ -435,6 +466,9 @@ def test_creds_validation_has_zero_side_effects(tmp_path, monkeypatch):
     orig_select = creds_router.select
     orig_discover = creds_cli.discover_all
     orig_add = creds_cli.store.add
+    orig_remove = creds_cli.store.remove
+    orig_prompt = creds_cli._prompt
+    orig_prompt_secret = creds_cli._prompt_secret
     parser = _cli_core.build_parser()
 
     cases = [
@@ -481,6 +515,9 @@ def test_creds_validation_has_zero_side_effects(tmp_path, monkeypatch):
     assert creds_router.select is orig_select
     assert creds_cli.discover_all is orig_discover
     assert creds_cli.store.add is orig_add
+    assert creds_cli.store.remove is orig_remove
+    assert creds_cli._prompt is orig_prompt
+    assert creds_cli._prompt_secret is orig_prompt_secret
 
 
 @pytest.mark.parametrize(
