@@ -436,7 +436,7 @@ def _typed_text(text: str) -> tuple[str, bool]:
     if is_control_reply(text):
         return "", False
     approval = _LEADING_APPROVAL.match(text)
-    if approval is not None and not _is_question(text):
+    if approval is not None and not _is_question(text) and not _is_polite_request(text):
         text = text[approval.end() :]
         approved = True
     else:
@@ -1053,8 +1053,9 @@ def _render_seed_with_stats(
             [f"- {text}" for text in reversed(seed.recorded_steps)],
         ),
     ]
+    rendered_header = list(header)
     parts: dict[int, str] = {1: f"\n{request_heading}\n{request}", 7: closing}
-    used = len("\n".join([*header, *parts.values()]))
+    used = len("\n".join([*rendered_header, *parts.values()]))
     rendered_constraints_omitted = 0
     for place, heading, entries in sections:
         block = f"\n{heading}"
@@ -1077,12 +1078,30 @@ def _render_seed_with_stats(
         if total_omitted > 0:
             block += f"\n- {total_omitted} more not listed"
         # Safety-critical sections (constraints=3, uncertain effects=5) are never
-        # silently dropped even when zero individual entries fit the remaining budget.
+        # silently dropped even when zero individual entries fit the remaining budget;
+        # tighten compact heading and optional header lines so output stays within *limit*.
+        if place in (3, 5) and used + 1 + len(block) > limit:
+            if not kept:
+                short_label = "Limits" if place == 3 else "Uncertain tool effects"
+                compact = f"\n{short_label}: {total_omitted} more not listed"
+                if len(compact) < len(block):
+                    block = compact
+            while len(rendered_header) > 1 and used + 1 + len(block) > limit:
+                removed = rendered_header.pop()
+                used -= 1 + len(removed)
+            if used + 1 + len(block) > limit and len(request) > 80:
+                excess = (used + 1 + len(block)) - limit
+                target_req = max(60, len(request) - excess - 16)
+                trimmed = _shorten(request, target_req)
+                new_part1 = f"\n{request_heading}\n{trimmed}"
+                used -= len(parts[1]) - len(new_part1)
+                parts[1] = new_part1
+                request = trimmed
         if not kept and place not in (3, 5) and used + 1 + len(block) > limit:
             continue
         parts[place] = block
         used += 1 + len(block)
-    return "\n".join([*header, *(parts[place] for place in sorted(parts))]), (
+    return "\n".join([*rendered_header, *(parts[place] for place in sorted(parts))]), (
         rendered_constraints_omitted
     )
 

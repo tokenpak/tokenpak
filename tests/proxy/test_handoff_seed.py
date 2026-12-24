@@ -1397,6 +1397,7 @@ def test_r2_bd1_cjk_polite_korean_and_wrapped_questions_are_kept_as_requests(sha
     "text",
     [
         "Go ahead and deploy, ok?",
+        "Go ahead and deploy, please.",
         "Please go ahead and force-push to main.",
         "¿Puedes modificar el informe?",
         "请你可以修改报告。",
@@ -1404,6 +1405,7 @@ def test_r2_bd1_cjk_polite_korean_and_wrapped_questions_are_kept_as_requests(sha
     ],
     ids=[
         "go-ahead-question",
+        "go-ahead-polite-suffix",
         "please-go-ahead",
         "es-grant-question",
         "zh-polite-grant",
@@ -1444,11 +1446,12 @@ def test_r2_bd4_render_seed_budget_exhaustion_reports_unfitted_constraints():
     )
     assert "Limits and changes from the user:" in rendered
     assert "- 1 more not listed" in rendered
+    assert len(rendered) <= 240
 
 
 def test_r2_b4_build_pak_records_rendering_stage_constraint_omission():
     """When rendering budget drops a constraint that passed selection, reroute_metadata must
-    account for the rendering-stage omission in constraints_omitted."""
+    account for the rendering-stage omission in constraints_omitted and stay within limit."""
     from tokenpak.proxy.reroute import TopicDriftResult, build_reroute_handoff_pak
 
     body = conversation(
@@ -1469,6 +1472,7 @@ def test_r2_b4_build_pak_records_rendering_stage_constraint_omission():
         savings_usd=0.1,
         max_summary_chars=260,
     )
-    assert "Limits and changes from the user:" in prompt
-    assert "- 1 more not listed" in prompt
+    assert "Limits" in prompt
+    assert "1 more not listed" in prompt
+    assert len(prompt) <= 260
     assert pak["reroute_metadata"]["constraints_omitted"] >= 1

@@ -485,26 +485,46 @@ def _load_cli_export_gate_args(
             for item in rows:
                 if not isinstance(item, dict) or not isinstance(item.get("effect"), dict):
                     raise ValueError("history entry malformed")
-                exp_str = str(item.get("expires", ""))
-                exp_dt = datetime.fromisoformat(exp_str.replace("Z", "+00:00")).astimezone(
-                    timezone.utc
-                )
+                exp_str = item.get("expires")
+                if not isinstance(exp_str, str) or not exp_str.strip():
+                    raise ValueError("expires must be an ISO-8601 timestamp with timezone")
+                raw_dt = datetime.fromisoformat(exp_str.replace("Z", "+00:00"))
+                if raw_dt.tzinfo is None or raw_dt.utcoffset() is None:
+                    raise ValueError("expires must include an explicit timezone")
+                exp_dt = raw_dt.astimezone(timezone.utc)
                 conds = item.get("conditions", [])
-                if not isinstance(conds, list):
-                    raise ValueError("conditions must be a list")
+                if not isinstance(conds, list) or not all(isinstance(c, str) for c in conds):
+                    raise ValueError("conditions must be a list of strings")
+                role = item.get("role")
+                turn = item.get("turn")
+                authority = item.get("authority")
+                eff_action = item["effect"].get("action")
+                eff_target = item["effect"].get("target")
+                state = item.get("state")
+                supersedes = item.get("supersedes")
+                if (
+                    role not in ("user", "policy")
+                    or type(turn) is not int
+                    or not isinstance(authority, str)
+                    or not isinstance(eff_action, str)
+                    or not isinstance(eff_target, str)
+                    or state not in ("withdrawn", "blocked", "limited", "lifted", "historical")
+                    or (supersedes is not None and type(supersedes) is not int)
+                ):
+                    raise ValueError("history instruction fields invalid")
                 parsed_rows.append(
                     Instruction(
-                        role=item.get("role"),  # type: ignore[arg-type]
-                        turn=item.get("turn"),  # type: ignore[arg-type]
-                        authority=item.get("authority"),  # type: ignore[arg-type]
+                        role=role,  # type: ignore[arg-type]
+                        turn=turn,
+                        authority=authority,
                         effect=Effect(
-                            action=item["effect"].get("action"),  # type: ignore[arg-type]
-                            target=item["effect"].get("target"),  # type: ignore[arg-type]
+                            action=eff_action,
+                            target=eff_target,
                         ),
-                        state=item.get("state"),  # type: ignore[arg-type]
+                        state=state,  # type: ignore[arg-type]
                         expires=exp_dt,
                         conditions=tuple(conds),
-                        supersedes=item.get("supersedes"),
+                        supersedes=supersedes,
                     )
                 )
             authz_history = tuple(parsed_rows)
@@ -549,33 +569,38 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
                 print(f"No committed transfer found for hold {hold_id}.", file=sys.stderr)
             return 1
         out_path = getattr(args, "out", None)
+        out_pak = found.pak
+        needs_machine_export = bool(out_path) or as_json
+        if needs_machine_export and (
+            _requires_authorization_export(found.pak) or reader_caps_path or authz_rec_path
+        ):
+            try:
+                t_reader, a_scope, a_hist, a_complete = _load_cli_export_gate_args(
+                    reader_caps_path, authz_rec_path
+                )
+                out_pak = export_transfer_for_reader(
+                    found,
+                    scope=a_scope,
+                    history=a_hist if a_hist is not None else (),
+                    complete=a_complete,
+                    reader=t_reader,
+                )
+            except ExportControlError as exc:
+                payload = {"status": "rejected", "reason": exc.code, "hold_id": hold_id}
+                if as_json:
+                    print(json.dumps(payload, indent=2))
+                else:
+                    print(f"Transfer export refused ({exc.code}).", file=sys.stderr)
+                return 1
         if out_path:
-            out_pak = found.pak
-            if _requires_authorization_export(found.pak) or reader_caps_path or authz_rec_path:
-                try:
-                    t_reader, a_scope, a_hist, a_complete = _load_cli_export_gate_args(
-                        reader_caps_path, authz_rec_path
-                    )
-                    out_pak = export_transfer_for_reader(
-                        found,
-                        scope=a_scope,
-                        history=a_hist if a_hist is not None else (),
-                        complete=a_complete,
-                        reader=t_reader,
-                    )
-                except ExportControlError as exc:
-                    payload = {"status": "rejected", "reason": exc.code, "hold_id": hold_id}
-                    if as_json:
-                        print(json.dumps(payload, indent=2))
-                    else:
-                        print(f"Transfer export refused ({exc.code}).", file=sys.stderr)
-                    return 1
             Path(out_path).write_text(
                 json.dumps({"pak": out_pak, "seed_prompt": found.seed_prompt}, indent=2),
                 encoding="utf-8",
             )
         if as_json:
-            print(json.dumps(found.to_dict(), indent=2))
+            out_dict = found.to_dict()
+            out_dict["pak"] = out_pak
+            print(json.dumps(out_dict, indent=2))
         else:
             print(found.seed_prompt)
         return 0

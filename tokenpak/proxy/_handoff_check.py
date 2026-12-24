@@ -198,10 +198,10 @@ def remove_stale_files(folder: Path) -> None:
 
 
 def write_private_text(path: Path, text: str) -> None:
-    """Replace *path* with *text* in one step, in a file that only the owner can read (POSIX).
+    """Replace *path* with *text* atomically in a file that only the owner can read (POSIX).
 
-    Flushes and fsyncs the temporary file before atomic replacement (and fsyncs the
-    parent directory on POSIX) so committed artifacts survive sudden power loss.
+    Provides process-crash consistency by flushing and fsyncing the temporary file
+    before atomic ``os.replace``, with best-effort POSIX parent-directory fsync.
     A failure leaves the old file as it was.
     """
     # ``mkstemp`` creates the file for its owner only.

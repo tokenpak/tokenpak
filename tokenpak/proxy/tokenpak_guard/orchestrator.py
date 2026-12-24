@@ -374,7 +374,12 @@ def _resolve_pending_step(
         elif expired:
             if intent == Intent.NEGATIVE:
                 store.discard(existing_pending.pending_id)
-                approvals.revoke_session(session_scope_key, approval_key, session_id=session_id)
+                approvals.revoke_session(
+                    session_scope_key,
+                    approval_key,
+                    session_id=session_id,
+                    cancelled_pending_id=existing_pending.pending_id,
+                )
                 return (
                     GuardOutcome(
                         kind="cancel",
@@ -422,7 +427,12 @@ def _resolve_pending_step(
             )
         if outcome is not None:
             if outcome.kind == "cancel":
-                approvals.revoke_session(session_scope_key, approval_key, session_id=session_id)
+                approvals.revoke_session(
+                    session_scope_key,
+                    approval_key,
+                    session_id=session_id,
+                    cancelled_pending_id=existing_pending.pending_id,
+                )
             write = partial(
                 _audit,
                 cfg,

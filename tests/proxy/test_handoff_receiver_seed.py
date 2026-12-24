@@ -156,5 +156,6 @@ def test_r2_b4_rendering_stage_omitted_constraint_stops_receiver_prompt(tmp_path
         savings_usd=0.5,
         max_summary_chars=260,
     )
+    assert len(_prompt) <= 260
     assert pak["reroute_metadata"]["constraints_omitted"] >= 1
     assert decision(tmp_path, pak) == (False, "stop")
