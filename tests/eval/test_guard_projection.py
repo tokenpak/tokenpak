@@ -14,7 +14,13 @@ import pytest
 
 from scripts.eval import guard_cases as cases
 from scripts.eval import guard_projection as replay
-from tokenpak.proxy.tokenpak_guard import estimator, orchestrator, policy, usage_anchor
+from tokenpak.proxy.tokenpak_guard import (
+    estimator,
+    orchestrator,
+    policy,
+    shadow_projection,
+    usage_anchor,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -61,7 +67,7 @@ def test_cli_is_offline_and_output_failure_is_fatal(tmp_path):
     assert output.read_text(encoding="utf8") == "keep"
 
 
-def test_measurements_have_zero_new_hard_misses_and_no_promotion(results):
+def test_measurements_report_denominators_bidirectional_safety_and_no_promotion(results):
     assert results["sample_counts"] == dict(
         public_fixture=4,
         sgr03_stub=2,
@@ -74,12 +80,39 @@ def test_measurements_have_zero_new_hard_misses_and_no_promotion(results):
         codex_observation=6,
     )
     assert len({(p["route"], p["source"], p["shape"]) for p in results["pairs"]}) == 220
+    assert results["coverage_denominators"] == {
+        "total_cases": 220,
+        "labeled_cases": 146,
+        "unlabeled_cases": 74,
+        "hard_miss_eligible_cases": 34,
+        "false_hard_eligible_cases": 69,
+    }
+    assert results["safety_summary"] == {
+        "new_misses": 0,
+        "hard_miss_eligible_cases": 34,
+        "new_false_hards": 10,
+        "false_hard_eligible_cases": 69,
+        "fixed_hard_misses": 20,
+    }
     for name, route in results["route_decisions"].items():
         assert route["decision"] == "retain"
-        assert route["new_misses"] == 0
-        assert "synthetic_hard_misses" not in route["reasons"]
         assert route["provider_observations"] == 0
         assert route["context_rejections"] is None
+        assert route["labeled_cases"] + route["unlabeled_cases"] == route["total_cases"]
+        if name == cases.DOCUMENTS.name:
+            # Unlabeled document route reports unmeasured (None), never 0 misses.
+            assert route["labeled_cases"] == 0
+            assert route["hard_miss_eligible_cases"] == 0
+            assert route["false_hard_eligible_cases"] == 0
+            assert route["new_misses"] is None
+            assert route["new_false_hards"] is None
+            assert "no_labeled_cases" in route["reasons"]
+        else:
+            assert route["new_misses"] == 0
+            assert route["new_false_hards"] == 2
+            assert route["fixed_hard_misses"] == 4
+            assert "synthetic_hard_misses" not in route["reasons"]
+            assert "synthetic_new_false_hard_blocks" in route["reasons"]
         if name == cases.CODEX.name:
             assert route["held_observations"] == 6
             assert route["held_observations_actual_input_known"] == 0
@@ -100,24 +133,33 @@ def test_measurements_have_zero_new_hard_misses_and_no_promotion(results):
         )
 
 
-def test_all_boundaries_and_adversarial_densities_have_zero_new_hard_misses(results):
+def test_all_boundaries_and_adversarial_densities_report_bidirectional_tradeoffs(results):
     misses = [row for row in results["pairs"] if row["new_miss"]]
+    false_hards = [row for row in results["pairs"] if row["new_false_hard"]]
+    fixed_misses = [row for row in results["pairs"] if row["fixed_hard_miss"]]
     assert misses == []
+    assert len(false_hards) == 10
+    assert {r["source"] for r in false_hards} == {"adversarial_boundary"}
+    assert {r["shape"] for r in false_hards} == {"ultra_dense_hard_-1", "cjk_dense_hard_-1"}
+    assert len(fixed_misses) == 20
 
     for group in results["distributions"]:
         if group["source"] == "boundary":
             assert group["n"] == 6
             assert group["new_miss"] == 0
+            assert group["new_false_hard"] == 0
             assert group["shadow"]["mae"] <= group["baseline"]["mae"]
             assert group["shadow"]["crossings"].get("hard->soft", 0) == 0
             assert group["shadow"]["crossings"].get("hard->hard", 0) == 2
         elif group["source"] == "adversarial_boundary":
-            # Byte-bounded suffix fixes all 20 baseline hard-limit misses on
-            # 1-byte/token punctuation and multi-byte CJK suffixes.
+            # Byte-bounded suffix fixes 2 baseline hard misses per group at the
+            # disclosed cost of 1 new false hard block at hard_-1 (+8 framing).
             assert group["n"] == 3
             assert group["new_miss"] == 0
-            assert group["baseline"]["crossings"]["hard->soft"] == 2
-            assert group["shadow"]["crossings"]["hard->hard"] == 2
+            assert group["fixed_hard_miss"] == 2
+            assert group["new_false_hard"] == 1
+            assert group["baseline"]["crossings"] == {"soft->soft": 1, "hard->soft": 2}
+            assert group["shadow"]["crossings"] == {"soft->hard": 1, "hard->hard": 2}
             assert group["shadow"]["mae"] < group["baseline"]["mae"]
 
 
@@ -126,6 +168,7 @@ def test_opaque_prefix_anchoring_reduces_error_without_missing_hard_limits(resul
     assert opaque_groups
     for group in opaque_groups:
         assert group["new_miss"] == 0
+        assert group["new_false_hard"] == 0
         assert group["shadow"]["mae"] < group["baseline"]["mae"] / 40
         if group["shape"] in ("uniform", "dense", "ultra_dense"):
             assert group["shadow"]["crossings"]["hard->hard"] == 2
@@ -153,7 +196,7 @@ def test_opaque_prefix_controls_stay_conservatively_bounded(results):
         assert row["shadow_band"] == "soft"
 
 
-def test_codex_observations_preserve_unknown_fields_and_show_disclosed_sensitivity(results):
+def test_codex_observations_never_fabricate_cache_or_output_and_isolate_counterfactuals(results):
     obs_pairs = [p for p in results["pairs"] if p["source"] == "codex_observation"]
     obs_report = results["codex_observations"]
     assert len(obs_pairs) == len(obs_report) == 6
@@ -163,9 +206,12 @@ def test_codex_observations_preserve_unknown_fields_and_show_disclosed_sensitivi
     expected_opaque_chars = [1_042_088, 1_113_064, 966_352, 1_116_200, 1_110_512, 1_103_116]
 
     for idx, (pair, entry) in enumerate(zip(obs_pairs, obs_report)):
-        # Exact counts reproduced; unknown ground truth is NEVER fabricated (DR-6).
+        # Observed rows NEVER synthesize cached_tokens or output_tokens (DR-6).
         assert pair["baseline"] == entry["projected_input"] == expected_projected[idx]
-        assert pair["prior_count"] == entry["previous_request_input"] == expected_previous[idx]
+        assert entry["previous_request_input"] == expected_previous[idx]
+        assert pair["observation_meta"]["previous_request_input"] == expected_previous[idx]
+        assert pair["prior_count"] is None
+        assert pair["prior_cache_read"] is None
         assert entry["opaque_chars"] == expected_opaque_chars[idx]
         assert pair["opaque"] == expected_opaque_chars[idx] // 4
         assert pair["label"] is None and pair["expected"] is None
@@ -173,20 +219,32 @@ def test_codex_observations_preserve_unknown_fields_and_show_disclosed_sensitivi
         assert pair["reason"] == "prefix_continuity_unknown"
         assert pair["shadow"] == pair["baseline"]
 
-        for field in ("actual_held_input", "opaque_prefix_unchanged", "true_threshold_crossing"):
+        for field in (
+            "prior_cache_read",
+            "prior_output_tokens",
+            "actual_held_input",
+            "opaque_prefix_unchanged",
+            "true_threshold_crossing",
+        ):
             assert entry[field] == "unknown"
             assert pair["observation_meta"][field] == "unknown"
 
-        # Row 1 had a stored anchor (233,006), reproducing the live max() rule.
+        # Row 1 had a stored prior input count (233,006), yielding a fixture-derived
+        # anchor projection (233,041) without fabricating cache/output metadata.
         if idx == 0:
             assert entry["proxy_had_prior_anchor"] is True
-            assert pair["anchor"] is not None and pair["anchor"] < pair["baseline"]
+            assert pair["anchor"] == 233_041
+            assert entry["observed_shadow"]["fixture_anchor_projection"] == 233_041
         else:
             assert entry["proxy_had_prior_anchor"] == "unknown"
+            assert pair["anchor"] is None
+            assert entry["observed_shadow"]["fixture_anchor_projection"] is None
 
-        # Disclosed counterfactual sensitivity stays bounded across all 3 scenarios.
-        sens = entry["disclosed_sensitivity"]
+        # Synthetic cache/output/suffix assumptions are confined to disclosed counterfactuals.
+        sens = entry["disclosed_counterfactual_illustrations"]
         unchanged = sens["if_prefix_verified_100pct_unchanged"]
+        assert unchanged["synthetic_assumptions"]["cache"] == "warm_50pct_synthetic"
+        assert unchanged["synthetic_assumptions"]["output_tokens"] == 7
         assert unchanged["reason"] == "paired"
         assert unchanged["shadow_band"] == "clear"
         assert unchanged["shadow"] < 240_000
@@ -201,6 +259,273 @@ def test_codex_observations_preserve_unknown_fields_and_show_disclosed_sensitivi
         assert all_new["reason"] == "unsupported_suffix"
         assert all_new["shadow"] == all_new["baseline"]
         assert all_new["shadow_band"] == "soft"
+
+
+def test_nested_lookalike_encrypted_content_in_tools_never_bypasses_suffix_bound():
+    """Arbitrary encrypted_content keys inside tool_use/tool calls stay visible (Codex B1)."""
+    # 1. Oversized Anthropic tool_use.input carrying lookalike encrypted_content must hit suffix_over_bound.
+    prefix_items = [
+        cases.MESSAGES.turn("X" * 40_000),
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "redacted_thinking", "data": "R" * 200_000},
+                {"type": "text", "text": "ok"},
+            ],
+        },
+    ]
+    tool_msg_huge = {
+        "role": "assistant",
+        "content": [
+            {
+                "type": "tool_use",
+                "id": "tu_1",
+                "name": "store_blob",
+                "input": {"encrypted_content": "A" * 40_000},
+            }
+        ],
+    }
+    assert shadow_projection.opaque_tokens_in_items([tool_msg_huge], "messages") == 0
+    prev_bytes = cases.encode({"model": cases.MESSAGES.model, "messages": prefix_items})
+    body_bytes = cases.encode(
+        {"model": cases.MESSAGES.model, "messages": prefix_items + [tool_msg_huge]}
+    )
+    breakdown = shadow_projection.decompose_request(
+        body_bytes, cases.MESSAGES.model, window=cases.MESSAGES.window
+    )
+    assert breakdown.opaque == 50_000  # ONLY redacted_thinking, never tool_use.input
+    assert breakdown.tool_history >= 10_000
+    row_huge = replay.compare(
+        cases.Case(
+            cases.MESSAGES,
+            "control",
+            "tool_use_lookalike_huge",
+            body_bytes,
+            previous=prev_bytes,
+            usage=cases.MESSAGES.usage(10_000),
+            cache="warm",
+            prefix_continuity="verified",
+        )
+    )
+    assert row_huge["reason"] == "suffix_over_bound"
+    assert row_huge["new_opaque_bounded"] == 0
+    assert row_huge["shadow"] == row_huge["baseline"]
+
+    # 2. Moderate tool_use.input lookalike at hard boundary must stay byte-bounded (0 hard miss).
+    tool_msg_dense = {
+        "role": "assistant",
+        "content": [
+            {
+                "type": "tool_use",
+                "id": "tu_2",
+                "name": "store_blob",
+                "input": {"encrypted_content": "!" * 200},
+            }
+        ],
+    }
+    prior = 200_000 - 200
+    prev_hard = cases.encode(
+        {
+            "model": cases.MESSAGES.model,
+            "messages": [
+                cases.MESSAGES.turn("X" * (4 * prior)),
+                {
+                    "role": "assistant",
+                    "content": [{"type": "redacted_thinking", "data": "R" * 200_000}],
+                },
+            ],
+        }
+    )
+    body_hard = cases.encode(
+        {
+            "model": cases.MESSAGES.model,
+            "messages": json.loads(prev_hard)["messages"] + [tool_msg_dense],
+        }
+    )
+    row_hard = replay.compare(
+        cases.Case(
+            cases.MESSAGES,
+            "opaque_boundary",
+            "tool_use_lookalike_hard",
+            body_hard,
+            previous=prev_hard,
+            usage=cases.MESSAGES.usage(prior),
+            cache="warm",
+            label=200_000,
+            prefix_continuity="verified",
+        )
+    )
+    assert row_hard["new_opaque_bounded"] == 0
+    assert row_hard["shadow"] >= 200_000
+    assert row_hard["shadow_band"] == "hard"
+    assert row_hard["new_miss"] is False
+
+    # 3. Responses custom_tool_call / custom_tool_call_output lookalike stays visible.
+    resp_prev_items = [
+        cases.CODEX.turn("X" * 40_000),
+        {"type": "reasoning", "encrypted_content": "E" * 1_080_000},
+    ]
+    resp_tool_suffix = [
+        {
+            "type": "custom_tool_call",
+            "call_id": "c1",
+            "name": "emit",
+            "input": {"encrypted_content": "B" * 40_000},
+        }
+    ]
+    assert shadow_projection.opaque_tokens_in_items(resp_tool_suffix, "input") == 0
+    resp_row = replay.compare(
+        cases.Case(
+            cases.CODEX,
+            "control",
+            "responses_tool_lookalike_huge",
+            cases.encode({"model": cases.CODEX.model, "input": resp_prev_items + resp_tool_suffix}),
+            previous=cases.encode({"model": cases.CODEX.model, "input": resp_prev_items}),
+            usage=cases.CODEX.usage(10_000),
+            cache="warm",
+            prefix_continuity="verified",
+        )
+    )
+    assert resp_row["reason"] == "suffix_over_bound"
+    assert resp_row["new_opaque_bounded"] == 0
+    assert resp_row["shadow"] == resp_row["baseline"]
+
+
+def test_mixed_density_alphanumeric_and_small_opaque_dense_suffix_stay_unclamped():
+    """Mixed alphanumeric ('a1'*64) is not low-density prose; dense suffixes stay unclamped."""
+    assert shadow_projection._is_low_density_ascii("next" * 32) is True
+    assert shadow_projection._is_low_density_ascii("a1" * 64) is False
+    assert shadow_projection._is_low_density_ascii("!" * 128) is False
+    assert shadow_projection._is_low_density_ascii("中" * 40) is False
+
+    # Branch A: 'a1' * 64 at hard_+0 (true suffix = 128) catches hard stop where baseline misses.
+    for route in (cases.MESSAGES, cases.CHAT, cases.CODEX):
+        output = estimator.estimate(
+            cases.continuation(route).body, route.model
+        ).projected_output_tokens
+        label = route.thresholds[1] - (0 if route.window else output)
+        prior = label - 128
+        case = replace(
+            cases.continuation(route, 4 * (prior + 80), suffix_text="a1" * 64),
+            source="adversarial_boundary",
+            shape="mixed_dense_hard_+0",
+            usage=route.usage(prior),
+            label=label,
+        )
+        row = replay.compare(case)
+        assert row["baseline_band"] == "soft"
+        assert row["shadow_band"] == "hard"
+        assert row["shadow"] == label + 8
+        assert row["new_miss"] is False
+
+    # Branch B: tiny opaque prefix (10 tokens) + dense '!' * 128 suffix stays unclamped.
+    prior_b = 200_000 - 128
+    prev_b = cases.encode(
+        {
+            "model": cases.MESSAGES.model,
+            "messages": [
+                cases.MESSAGES.turn("X" * (4 * (prior_b + 80))),
+                {"role": "assistant", "content": [{"type": "redacted_thinking", "data": "R" * 40}]},
+            ],
+        }
+    )
+    body_b = cases.encode(
+        {
+            "model": cases.MESSAGES.model,
+            "messages": json.loads(prev_b)["messages"] + [cases.MESSAGES.turn("!" * 128)],
+        }
+    )
+    row_b = replay.compare(
+        cases.Case(
+            cases.MESSAGES,
+            "opaque_boundary",
+            "tiny_opaque_dense_hard",
+            body_b,
+            previous=prev_b,
+            usage=cases.MESSAGES.usage(prior_b),
+            cache="warm",
+            label=200_000,
+            prefix_continuity="verified",
+        )
+    )
+    assert row_b["shadow"] >= 200_000
+    assert row_b["shadow_band"] == "hard"
+    assert row_b["capped_by_baseline"] is False
+
+
+def test_project_shadow_fail_safe_default_and_invalid_payload_safety():
+    """prefix_continuity defaults to unknown; lone surrogates and deep nesting fall back."""
+    chat = cases.continuation(cases.CHAT)
+    proj = shadow_projection.project_shadow(
+        body=chat.body,
+        route=chat.route.spec,
+        baseline=1056,
+        projection=None,
+        previous=chat.previous,
+        prior_counts=(800, 400, 7),
+        linked=True,
+        cache="warm",
+    )
+    assert proj.reason == "prefix_continuity_unknown"
+    assert proj.projected_input_tokens == 1056
+
+    # Escaped lone surrogate in valid JSON triggers UnicodeEncodeError inside canonical_encode.
+    surrogate_prev = b'{"model":"gpt-4o-mini","messages":[{"role":"user","content":"\\ud800"}]}'
+    surrogate_body = (
+        b'{"model":"gpt-4o-mini","messages":'
+        b'[{"role":"user","content":"\\ud800"},{"role":"user","content":"next"}]}'
+    )
+    surrogate_res = shadow_projection.project_shadow(
+        body=surrogate_body,
+        route=cases.CHAT.spec,
+        baseline=500,
+        projection=None,
+        previous=surrogate_prev,
+        prior_counts=(100, 50, 7),
+        linked=True,
+        cache="warm",
+        prefix_continuity="verified",
+    )
+    assert surrogate_res.reason == "invalid_payload"
+    assert surrogate_res.projected_input_tokens == 500
+
+    # Deeply nested JSON triggers RecursionError and falls back cleanly.
+    depth = max(sys.getrecursionlimit() + 500, 5000)
+    deep = ('{"a":' * depth) + "0" + ("}" * depth)
+    deep_bytes = deep.encode("ascii")
+    deep_res = shadow_projection.project_shadow(
+        body=deep_bytes,
+        route=cases.CHAT.spec,
+        baseline=500,
+        projection=None,
+        previous=deep_bytes,
+        prior_counts=(100, 50, 7),
+        linked=True,
+        cache="warm",
+        prefix_continuity="verified",
+    )
+    assert deep_res.reason == "invalid_payload"
+    assert deep_res.projected_input_tokens == 500
+
+
+def test_openai_chat_tool_and_function_role_messages_attribute_to_tool_history():
+    body = cases.encode(
+        {
+            "model": cases.CHAT.model,
+            "messages": [
+                {"role": "user", "content": "Run lookup"},
+                {"role": "tool", "tool_call_id": "call_1", "content": "tool result " * 200},
+                {"role": "function", "name": "legacy_fn", "content": "func result " * 200},
+            ],
+        }
+    )
+    breakdown = shadow_projection.decompose_request(
+        body, cases.CHAT.model, window=cases.CHAT.window
+    )
+    standalone = estimator.estimate(body, cases.CHAT.model).projected_input_tokens
+    assert breakdown.standalone_input == standalone
+    assert breakdown.tool_history == 1200
+    assert breakdown.visible_and_structure == 2
 
 
 def test_trace_reproduces_standalone_opaque_and_tool_estimates(results):
@@ -277,16 +602,16 @@ def test_route_rollback_preserves_wire_and_other_route():
     assert codex_opaque.body == codex_body
     assert replay.compare(replace(chat, usage=None))["anchor"] is None
 
-    # Codex sensitivity analysis also obeys per-route rollback byte-for-byte.
+    # Codex counterfactual illustrations also obey per-route rollback byte-for-byte.
     rolled_back_obs = replay.codex_observation_sensitivity(disabled_codex)
     for entry in rolled_back_obs:
-        for scenario in entry["disclosed_sensitivity"].values():
+        for scenario in entry["disclosed_counterfactual_illustrations"].values():
             assert scenario["reason"] == "rolled_back"
             assert scenario["shadow"] == scenario["baseline"]
 
 
-def test_shadow_non_interference_with_live_guard_admission(tmp_path):
-    """Running shadow comparisons never changes live admission decisions or wire bytes."""
+def test_shadow_non_interference_with_live_guard_admission_and_anchors(tmp_path):
+    """Running shadow comparisons cleans up temporary scopes and leaves live admission intact."""
     codex_case = next(
         c
         for c in cases.opaque_boundaries()
@@ -305,6 +630,7 @@ def test_shadow_non_interference_with_live_guard_admission(tmp_path):
         provider=codex_case.route.provider,
         started_at=1.0,
     )
+    anchors_before = dict(usage_anchor._ANCHORS)
     proj_before = usage_anchor.project_or_none(
         codex_case.body, codex_case.route.model, "live-session"
     )
@@ -319,7 +645,8 @@ def test_shadow_non_interference_with_live_guard_admission(tmp_path):
     assert shadow_row["shadow"] < 240_000 and shadow_row["shadow_band"] == "clear"
     assert shadow_row["baseline_band"] == "soft"
 
-    # Live estimator, anchor table, admission decision, and wire bytes remain identical.
+    # Temporary scope is cleaned up: anchor table, live estimator, admission, and bytes match.
+    assert dict(usage_anchor._ANCHORS) == anchors_before
     assert codex_case.body == body_before
     proj_after = usage_anchor.project_or_none(
         codex_case.body, codex_case.route.model, "live-session"
@@ -352,11 +679,13 @@ def test_repeated_cases_preserve_unrelated_anchors():
         started_at=1.0,
     )
     before = usage_anchor.project(case.body, case.route.model, "other")
+    anchors_before = dict(usage_anchor._ANCHORS)
     assert before and before.counted_tokens == 800
-    # Exercising fixture helpers repeatedly must not reset the anchor table.
+    # Exercising fixture helpers repeatedly must not reset or pollute the anchor table.
     replay.compare(case)
     replay.compare(replace(case, usage=None))
     assert usage_anchor.project(case.body, case.route.model, "other") == before
+    assert dict(usage_anchor._ANCHORS) == anchors_before
 
 
 def test_new_opaque_and_file_items_fall_back_even_with_a_known_window():

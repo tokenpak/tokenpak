@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare projections offline with synthetic fixtures and count-only observations.
 
-Run as a standalone process. Only the local usage-anchor cache is exercised.
-Reports contain counts and enumerated labels. They cannot enable a route.
+Run as a standalone process. Temporary usage-anchor entries created for each
+fixture scope are cleaned up immediately after comparison so unrelated anchors
+remain untouched. Reports contain counts and enumerated labels. They cannot
+enable a route.
 """
 
 from __future__ import annotations
@@ -84,7 +86,7 @@ def counts(route, usage):
 
 def shadow(case, prior, projection, baseline, disabled):
     """Evaluate the safety-first route-calibrated shadow candidate."""
-    result = shadow_projection.project_shadow(
+    return shadow_projection.project_shadow(
         body=case.body,
         route=case.route.spec,
         baseline=baseline,
@@ -97,7 +99,6 @@ def shadow(case, prior, projection, baseline, disabled):
         prefix_continuity=case.prefix_continuity,
         disabled_routes=disabled,
     )
-    return result
 
 
 def components(body, model, *, window=None):
@@ -117,20 +118,29 @@ def components(body, model, *, window=None):
 def compare(case, disabled=frozenset()):
     route, previous = case.route, case.previous_route or case.route
     model, window = route.model, route.window
-    # A repeated case with missing usage must not find an earlier run's anchor.
+    # A repeated case with missing usage must not find an earlier run's anchor,
+    # and the temporary fixture scope is cleaned up immediately on exit.
     scope = f"projection-fixture-{next(_SESSIONS)}"
     prior = counts(previous, case.usage)
-    if case.previous and case.linked is True and type(case.usage) is dict:
-        usage_anchor.record_completed(
-            case.previous,
-            previous.model,
-            scope,
-            case.usage,
-            provider=previous.provider,
-            started_at=1.0,
-        )
-    standalone = estimator.estimate(case.body, model)
-    projection = usage_anchor.project_or_none(case.body, model, scope)
+    recorded = False
+    try:
+        if case.previous and case.linked is True and type(case.usage) is dict:
+            usage_anchor.record_completed(
+                case.previous,
+                previous.model,
+                scope,
+                case.usage,
+                provider=previous.provider,
+                started_at=1.0,
+            )
+            recorded = True
+        standalone = estimator.estimate(case.body, model)
+        projection = usage_anchor.project_or_none(case.body, model, scope)
+    finally:
+        if recorded:
+            with usage_anchor._LOCK:
+                usage_anchor._ANCHORS.pop((scope, previous.model), None)
+
     actual = estimator.estimate(case.body, model, projection=projection)
     baseline = actual.projected_input_tokens
     shadow_result = shadow(case, prior, projection, baseline, disabled)
@@ -184,6 +194,13 @@ def compare(case, disabled=frozenset()):
         shadow_band=proposed,
         changed=original != proposed,
         new_miss=expected == "hard" and original == "hard" and proposed != "hard",
+        new_false_hard=(
+            expected is not None
+            and expected != "hard"
+            and original != "hard"
+            and proposed == "hard"
+        ),
+        fixed_hard_miss=expected == "hard" and original != "hard" and proposed == "hard",
     )
     if case.observation_meta is not None:
         row["observation_meta"] = dict(case.observation_meta)
@@ -223,22 +240,29 @@ def fixtures():
 
 
 def codex_observation_sensitivity(disabled=frozenset()):
-    """Report count-only Codex observations plus disclosed counterfactual sensitivity.
+    """Report count-only Codex observations plus disclosed counterfactual illustrations.
 
-    Ground-truth fields that were not observed (``actual_held_input``,
+    Unavailable usage fields (``prior_cache_read``, ``prior_output_tokens``) and
+    unobserved held-request fields (``actual_held_input``,
     ``opaque_prefix_unchanged``, ``true_threshold_crossing``) stay explicitly
-    ``"unknown"``.
+    ``"unknown"``. Synthetic cache/output/suffix assumptions are confined
+    strictly to ``disclosed_counterfactual_illustrations``.
     """
     entries = []
     for obs in cases.CODEX_OBSERVATIONS:
         prev_full, body_full = cases.build_codex_observation_bodies(obs, new_opaque_fraction=0.0)
+        observed_usage = (
+            {"input_tokens": obs.previous_request_input}
+            if obs.proxy_had_prior_anchor is True
+            else None
+        )
         observed_case = cases.Case(
             cases.CODEX,
             "codex_observation",
             f"obs_{obs.observation}",
             body_full,
             previous=prev_full,
-            usage=cases.CODEX.usage(obs.previous_request_input),
+            usage=observed_usage,
             cache="unknown",
             linked=obs.proxy_had_prior_anchor is True,
             label=None,
@@ -255,7 +279,7 @@ def codex_observation_sensitivity(disabled=frozenset()):
             prev_s, body_s = cases.build_codex_observation_bodies(obs, new_opaque_fraction=new_frac)
             sim_case = cases.Case(
                 cases.CODEX,
-                "codex_observation_sensitivity",
+                "codex_observation_counterfactual",
                 f"obs_{obs.observation}_{scenario_name}",
                 body_s,
                 previous=prev_s,
@@ -267,6 +291,12 @@ def codex_observation_sensitivity(disabled=frozenset()):
             )
             sim_row = compare(sim_case, disabled)
             scenarios[scenario_name] = {
+                "synthetic_assumptions": {
+                    "cache": "warm_50pct_synthetic",
+                    "output_tokens": 7,
+                    "suffix_bytes": 128,
+                    "new_opaque_fraction": new_frac,
+                },
                 "baseline": sim_row["baseline"],
                 "shadow": sim_row["shadow"],
                 "delta_vs_baseline": sim_row["shadow"] - sim_row["baseline"],
@@ -297,17 +327,20 @@ def codex_observation_sensitivity(disabled=frozenset()):
                 "difference": diff,
                 "difference_minus_chars_over_4": diff - opaque_tokens_4,
                 "proxy_had_prior_anchor": obs.proxy_had_prior_anchor,
+                "prior_cache_read": obs.prior_cache_read,
+                "prior_output_tokens": obs.prior_output_tokens,
                 "actual_held_input": obs.actual_held_input,
                 "opaque_prefix_unchanged": obs.opaque_prefix_unchanged,
                 "true_threshold_crossing": obs.true_threshold_crossing,
                 "observed_shadow": {
                     "baseline": observed_row["baseline"],
                     "shadow": observed_row["shadow"],
+                    "fixture_anchor_projection": observed_row["anchor"],
                     "baseline_band": observed_row["baseline_band"],
                     "shadow_band": observed_row["shadow_band"],
                     "reason": observed_row["reason"],
                 },
-                "disclosed_sensitivity": scenarios,
+                "disclosed_counterfactual_illustrations": scenarios,
             }
         )
     return entries
@@ -336,6 +369,8 @@ def distributions(rows):
             paired=sum(row["reason"] in ("paired", "paired_with_new_opaque") for row in group),
             changed=sum(row["changed"] for row in group),
             new_miss=sum(row["new_miss"] for row in group),
+            new_false_hard=sum(row["new_false_hard"] for row in group),
+            fixed_hard_miss=sum(row["fixed_hard_miss"] for row in group),
         )
         for side in ("baseline", "shadow"):
             errors = [row[side + "_error"] for row in group]
@@ -352,16 +387,48 @@ def distributions(rows):
         yield summary
 
 
+def _denominators(samples):
+    labeled = [row for row in samples if row["label"] is not None]
+    hard_miss_eligible = [
+        row for row in labeled if row["expected"] == "hard" and row["baseline_band"] == "hard"
+    ]
+    false_hard_eligible = [
+        row for row in labeled if row["expected"] != "hard" and row["baseline_band"] != "hard"
+    ]
+    return dict(
+        total_cases=len(samples),
+        labeled_cases=len(labeled),
+        unlabeled_cases=len(samples) - len(labeled),
+        hard_miss_eligible_cases=len(hard_miss_eligible),
+        false_hard_eligible_cases=len(false_hard_eligible),
+    )
+
+
 def report(disabled):
     rows = [compare(case, disabled) for case in fixtures()]
     decisions = {}
     for route in cases.ROUTES:
         samples = [r for r in rows if r["route"] == route.name]
-        misses = sum(row["new_miss"] for row in samples)
+        denoms = _denominators(samples)
+        misses = (
+            sum(row["new_miss"] for row in samples)
+            if denoms["hard_miss_eligible_cases"] > 0
+            else None
+        )
+        false_hards = (
+            sum(row["new_false_hard"] for row in samples)
+            if denoms["false_hard_eligible_cases"] > 0
+            else None
+        )
+        fixed_misses = sum(row["fixed_hard_miss"] for row in samples)
         held_obs = sum(row["source"] == "codex_observation" for row in samples)
         reasons = ["no_held_out_provider_usage", "context_rejections_unmeasured"]
+        if denoms["labeled_cases"] == 0:
+            reasons.append("no_labeled_cases")
         if misses:
             reasons.append("synthetic_hard_misses")
+        if false_hards:
+            reasons.append("synthetic_new_false_hard_blocks")
         if route.window is None:
             reasons.append("unknown_window")
         if held_obs:
@@ -373,7 +440,10 @@ def report(disabled):
             basis="input" if route.window else "input+output",
             thresholds=list(route.thresholds),
             paired=sum(row["reason"] in ("paired", "paired_with_new_opaque") for row in samples),
+            **denoms,
             new_misses=misses,
+            new_false_hards=false_hards,
+            fixed_hard_misses=fixed_misses,
             reasons=reasons,
             decision="retain",
             rolled_back=route.name in disabled,
@@ -382,14 +452,23 @@ def report(disabled):
             held_observations_actual_input_known=0,
             context_rejections=None,
         )
+    overall_denoms = _denominators(rows)
     return dict(
         evidence=(
             "synthetic fixtures plus 6 count-only Codex held-request observations "
-            "(actual_held_input unknown); no held-out completed provider usage pairs "
-            "or context rejection measurements"
+            "(actual_held_input, prior_cache_read, and prior_output_tokens unknown); "
+            "no held-out completed provider usage pairs or context rejection measurements"
         ),
         catalog_sha256=hashlib.sha256(cases.CATALOG.read_bytes()).hexdigest(),
         sample_counts=dict(Counter(row["source"] for row in rows)),
+        coverage_denominators=overall_denoms,
+        safety_summary=dict(
+            new_misses=sum(row["new_miss"] for row in rows),
+            hard_miss_eligible_cases=overall_denoms["hard_miss_eligible_cases"],
+            new_false_hards=sum(row["new_false_hard"] for row in rows),
+            false_hard_eligible_cases=overall_denoms["false_hard_eligible_cases"],
+            fixed_hard_misses=sum(row["fixed_hard_miss"] for row in rows),
+        ),
         route_decisions=decisions,
         distributions=list(distributions(rows)),
         codex_observations=codex_observation_sensitivity(disabled),

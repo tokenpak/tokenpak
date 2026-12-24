@@ -102,8 +102,8 @@ ROUTES = (MESSAGES, CHAT, GENERATE, CODEX, RESPONSES, DOCUMENTS)
 class CodexObservation:
     """Count-only held-request observation from live 1.37.0 Codex sessions (21-23 Dec 2026).
 
-    Unknown held-request ground-truth fields are preserved verbatim as ``"unknown"``
-    and never fabricated (DR-6).
+    Unavailable usage and held-request ground-truth fields are preserved verbatim
+    as ``"unknown"`` and never fabricated (DR-6).
     """
 
     observation: int
@@ -111,6 +111,8 @@ class CodexObservation:
     previous_request_input: int
     opaque_chars: int
     proxy_had_prior_anchor: bool | str = "unknown"
+    prior_cache_read: str = "unknown"
+    prior_output_tokens: str = "unknown"
     actual_held_input: str = "unknown"
     opaque_prefix_unchanged: str = "unknown"
     true_threshold_crossing: str = "unknown"
@@ -141,7 +143,7 @@ class Case:
     previous_route: Route | None = None
     target_cache: int | None = None
     target_output: int | None = None
-    prefix_continuity: str = "verified"
+    prefix_continuity: str = "unknown"
     observation_meta: dict | None = None
 
 
@@ -154,7 +156,16 @@ def padding(length):
 def continuation(route, length=4096, *, suffix_text="next" * 32):
     before = {"model": route.model, route.field: [route.turn(padding(length))]}
     after = {**before, route.field: before[route.field] + [route.turn(suffix_text)]}
-    return Case(route, "control", "warm", encode(after), encode(before), route.usage(800), "warm")
+    return Case(
+        route,
+        "control",
+        "warm",
+        encode(after),
+        encode(before),
+        route.usage(800),
+        "warm",
+        prefix_continuity="verified",
+    )
 
 
 def boundaries(route):
@@ -247,6 +258,7 @@ def opaque_boundaries():
             route.usage(mid_prior),
             "warm",
             label=mid_prior + 32,
+            prefix_continuity="verified",
         )
 
         # 2. Boundary sweeps around soft and hard thresholds with unchanged prefix opaque items.
@@ -275,6 +287,7 @@ def opaque_boundaries():
                         route.usage(prior),
                         "warm",
                         label=label,
+                        prefix_continuity="verified",
                     )
 
         # 3. Verified unchanged prefix opaque + small NEW opaque item in suffix (kept bounded).
@@ -292,6 +305,7 @@ def opaque_boundaries():
             route.usage(mid_prior),
             "warm",
             label=mid_prior + 100,
+            prefix_continuity="verified",
         )
 
     # 4. Multi-item Responses tool-loop continuations with unchanged encrypted reasoning prefix.
@@ -315,6 +329,7 @@ def opaque_boundaries():
             route.usage(prior),
             "warm",
             label=prior + 160,
+            prefix_continuity="verified",
         )
 
 
@@ -331,6 +346,7 @@ def opaque_controls():
         encode(prefix),
         CODEX.usage(prior),
         "warm",
+        prefix_continuity="verified",
     )
 
     # Huge NEW opaque item in suffix must still trigger a conservative soft hold.
@@ -415,16 +431,27 @@ def build_codex_observation_bodies(
 
 
 def codex_observations():
-    """Labeled cases for the 6 real Codex holds from observations.csv (DR-6 compliant)."""
+    """Count-only cases for the 6 live Codex holds from observations.csv (DR-6 compliant).
+
+    No cache hit count or output token count is fabricated on observed rows:
+    only row 1 carries the observed input_tokens anchor recorded by the proxy
+    (with no synthesized cached_tokens or output_tokens), while rows 2-6 carry
+    ``usage=None``. All unavailable fields remain explicitly ``"unknown"``.
+    """
     for obs in CODEX_OBSERVATIONS:
         previous_body, current_body = build_codex_observation_bodies(obs, new_opaque_fraction=0.0)
+        observed_usage = (
+            {"input_tokens": obs.previous_request_input}
+            if obs.proxy_had_prior_anchor is True
+            else None
+        )
         yield Case(
             CODEX,
             "codex_observation",
             f"obs_{obs.observation}",
             current_body,
             previous=previous_body,
-            usage=CODEX.usage(obs.previous_request_input),
+            usage=observed_usage,
             cache="unknown",
             linked=obs.proxy_had_prior_anchor is True,
             label=None,
@@ -435,6 +462,8 @@ def codex_observations():
                 "previous_request_input": obs.previous_request_input,
                 "opaque_chars": obs.opaque_chars,
                 "proxy_had_prior_anchor": obs.proxy_had_prior_anchor,
+                "prior_cache_read": obs.prior_cache_read,
+                "prior_output_tokens": obs.prior_output_tokens,
                 "actual_held_input": obs.actual_held_input,
                 "opaque_prefix_unchanged": obs.opaque_prefix_unchanged,
                 "true_threshold_crossing": obs.true_threshold_crossing,
