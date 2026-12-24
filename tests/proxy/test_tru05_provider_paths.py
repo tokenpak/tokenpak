@@ -3385,6 +3385,23 @@ class TestDR2Round6Regressions:
                 assert status == 401
                 assert b"groq-bogus-key-synthetic" not in raw
                 assert groq_recorded == []
+
+                # Positive control: valid Bearer auth reaches the mocked Groq transport with 200.
+                status_ok, _, _ = loopback_env.request(
+                    "POST",
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    body={
+                        "model": "llama-3.3-70b-versatile",
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                    headers={"Authorization": "Bearer gsk_synthetic_test_token_0001"},
+                )
+                assert status_ok == 200
+                assert len(groq_recorded) == 1
+                assert (
+                    groq_recorded[0].headers.get("authorization")
+                    == "Bearer gsk_synthetic_test_token_0001"
+                )
             finally:
                 with pool._lock:
                     mock_client = pool._clients.pop("api.groq.com", None)
@@ -3442,18 +3459,25 @@ class TestDR2Round6Regressions:
             status=200,
             body=b'{"id":"msg_1","object":"thread.message","content":[]}',
         )
+        sid = f"sess-r6-noninf-{uuid.uuid4().hex[:6]}"
         status, _, _ = loopback_env.request(
             "POST",
             f"{loopback_env.openai.base_url}{loopback_path}",
             body={"role": "user", "content": "hello thread"},
-            headers=req_headers,
+            headers={**req_headers, "X-TokenPak-Session": sid},
         )
         assert status == 200, loopback_path
         assert len(loopback_env.openai.recorded) == 1
+        deadline = time.monotonic() + 2.0
+        rec = loopback_env.proxy.get_session_receipt(sid)
+        while rec is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+            rec = loopback_env.proxy.get_session_receipt(sid)
+        assert rec is not None and rec.outcome == "forwarded"
         assert loopback_env.proxy.session["requests"] == 0
 
-    def test_scope_anchors_preserve_all_legitimate_inference_routes_and_reject_empty_ft_segments(
-        self,
+    def test_scope_anchors_preserve_all_legitimate_inference_routes_and_ft_empty_suffix_ids(
+        self, loopback_env: LoopbackEnv
     ) -> None:
         for url in (
             "https://gateway.ai.cloudflare.com/v1/acct123/files/groq/chat/completions",
@@ -3471,6 +3495,43 @@ class TestDR2Round6Regressions:
         ):
             assert is_model_inference_target("POST", url), url
 
-        assert not is_models_catalog_path("/v1/models/ft:")
-        assert not is_models_catalog_path("/v1/models/ft::x")
-        assert is_models_catalog_path("/v1/models/ft:gpt-4o-mini-2024-07-18:example:demo:abc123")
+        # Unversioned resource container with openai/codex as ID stays excluded from inference.
+        assert not is_model_inference_target(
+            "POST", "https://custom.example.com/threads/openai/messages"
+        )
+        assert not is_model_inference_target(
+            "POST", "https://custom.example.com/threads/codex/messages"
+        )
+
+        # OpenAI fine-tuned IDs with empty optional suffix (::) and checkpoint suffix are allowed.
+        valid_ft_ids = (
+            "ft:gpt-4.1-mini-2025-04-14:openai::7p4lURel",
+            "ft:gpt-3.5-turbo-0613:personal::7qtq1Ylb",
+            "ft:gpt-4o-mini-2024-07-18:personal::abc123:ckpt-step-100",
+            "ft:gpt-4o-mini-2024-07-18:example:demo:abc123",
+        )
+        for ft_id in valid_ft_ids:
+            assert is_models_catalog_path(f"/v1/models/{ft_id}"), ft_id
+            loopback_env.reset_all()
+            loopback_env.openai.behavior = FakeVendorBehavior(
+                status=200,
+                body=json.dumps({"id": ft_id, "object": "model"}).encode(),
+            )
+            status, _, raw = loopback_env.request(
+                "GET", f"/v1/models/{ft_id}", headers=OPENAI_HEADERS
+            )
+            assert status == 200, (ft_id, raw)
+            assert json.loads(raw)["id"] == ft_id
+            assert len(loopback_env.openai.recorded) == 1
+            assert loopback_env.openai.recorded[0].path == f"/v1/models/{ft_id}"
+
+        # Malformed ft: IDs (missing base or trailing colon) remain rejected with 404.
+        for bad_ft in ("ft:", "ft::x", "ft:x:"):
+            assert not is_models_catalog_path(f"/v1/models/{bad_ft}"), bad_ft
+            loopback_env.reset_all()
+            status, _, raw = loopback_env.request(
+                "GET", f"/v1/models/{bad_ft}", headers=OPENAI_HEADERS
+            )
+            assert status == 404, (bad_ft, raw)
+            assert json.loads(raw)["error"]["type"] == "unsupported_path"
+            assert loopback_env.total_upstream_requests() == 0

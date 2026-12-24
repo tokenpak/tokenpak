@@ -327,13 +327,21 @@ def _is_safe_id_segment(segment: str) -> bool:
 
 def _is_catalog_model_id(segment: str) -> bool:
     """Return True for a valid single-segment model ID (including OpenAI ``ft:...`` IDs),
-    excluding bare ``ft:``, empty colon segments, non-``ft:`` colon segments, and
-    Gemini RPC ``{model}:{operation}``."""
+    allowing empty optional ``{suffix}`` (``::``) while excluding bare ``ft:``, empty base
+    or trailing segments (``ft::x``, ``ft:x:``), non-``ft:`` colon segments, and Gemini RPC
+    ``{model}:{operation}``."""
     if not _is_safe_id_segment(segment):
         return False
     if ":" in segment:
         colon_parts = segment.split(":")
-        if colon_parts[0] != "ft" or len(colon_parts) < 2 or any(not p for p in colon_parts):
+        # OpenAI ft:{base}:{org}:{suffix}:{id}[:ckpt-step-N] — optional {suffix} is
+        # empty (``::``) when omitted.
+        if (
+            colon_parts[0] != "ft"
+            or len(colon_parts) < 2
+            or not colon_parts[1]
+            or not colon_parts[-1]
+        ):
             return False
         if colon_parts[-1] in _GEMINI_POST_OPERATIONS:
             return False
@@ -621,6 +629,16 @@ def _is_inside_non_inference_namespace(parts: list[str], tail_len: int) -> bool:
                 ]:
                     return True
         if _is_scope_anchor(parts[idx]):
+            # When an unversioned path starts directly with a resource container
+            # (e.g. /threads/openai/messages), only a version segment (like v1 in
+            # /threads/v1/chat/completions) acts as an anchor, not openai/codex IDs.
+            if (
+                anchor_idx < 0
+                and idx > 0
+                and parts[0] in _NAMESPACE_ROOT_EXCLUSIONS
+                and not _API_VERSION_RE.fullmatch(parts[idx])
+            ):
+                continue
             anchor_idx = idx
 
     ns_start = anchor_idx + 1 if anchor_idx >= 0 else 0
