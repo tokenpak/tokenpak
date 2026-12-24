@@ -420,13 +420,112 @@ def cmd_reroute_pack(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_cli_export_gate_args(
+    reader_path: Optional[str], authz_path: Optional[str]
+) -> tuple[Any, Any, Optional[tuple[Any, ...]], bool]:
+    """Load optional host-authenticated reader capabilities and authorization record JSON."""
+    from datetime import datetime, timezone
+
+    from tokenpak.protocol._handoff_limits import (
+        Effect,
+        ExportControlError,
+        Instruction,
+        ReaderCapabilities,
+        Scope,
+    )
+
+    target_reader = None
+    if reader_path:
+        try:
+            raw = json.loads(Path(reader_path).read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("reader capabilities must be a JSON object")
+            caps_raw = raw.get("capabilities", [])
+            if not isinstance(caps_raw, list) or not all(isinstance(c, str) for c in caps_raw):
+                raise ValueError("capabilities must be a list of strings")
+            target_reader = ReaderCapabilities(
+                reader_id=str(raw.get("reader_id", "")),
+                protocol_version=str(raw.get("protocol_version", "")),
+                capabilities=frozenset(caps_raw),
+                enforces_restrictions=bool(raw.get("enforces_restrictions", False))
+                if type(raw.get("enforces_restrictions")) is bool
+                else False,
+                max_authorization_schema=raw.get("max_authorization_schema", 0)
+                if type(raw.get("max_authorization_schema")) is int
+                else 0,
+            )
+        except Exception as exc:
+            raise ExportControlError(
+                "invalid_reader_capabilities", f"Cannot load reader capabilities: {exc}"
+            ) from None
+
+    authz_scope = None
+    authz_history: Optional[tuple[Any, ...]] = None
+    authz_complete = False
+    if authz_path:
+        try:
+            raw = json.loads(Path(authz_path).read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("authorization record must be a JSON object")
+            s = raw.get("scope")
+            if not isinstance(s, dict):
+                raise ValueError("scope must be an object")
+            authz_scope = Scope(
+                project=str(s.get("project", "")),
+                workspace=str(s.get("workspace", "")),
+                recipient=str(s.get("recipient", "")),
+                revision=str(s.get("revision", "")),
+                source_session=str(s.get("source_session", "")),
+            )
+            authz_complete = raw.get("complete") is True
+            rows = raw.get("history")
+            if not isinstance(rows, list):
+                raise ValueError("history must be a list")
+            parsed_rows = []
+            for item in rows:
+                if not isinstance(item, dict) or not isinstance(item.get("effect"), dict):
+                    raise ValueError("history entry malformed")
+                exp_str = str(item.get("expires", ""))
+                exp_dt = datetime.fromisoformat(exp_str.replace("Z", "+00:00")).astimezone(
+                    timezone.utc
+                )
+                conds = item.get("conditions", [])
+                if not isinstance(conds, list):
+                    raise ValueError("conditions must be a list")
+                parsed_rows.append(
+                    Instruction(
+                        role=item.get("role"),  # type: ignore[arg-type]
+                        turn=item.get("turn"),  # type: ignore[arg-type]
+                        authority=item.get("authority"),  # type: ignore[arg-type]
+                        effect=Effect(
+                            action=item["effect"].get("action"),  # type: ignore[arg-type]
+                            target=item["effect"].get("target"),  # type: ignore[arg-type]
+                        ),
+                        state=item.get("state"),  # type: ignore[arg-type]
+                        expires=exp_dt,
+                        conditions=tuple(conds),
+                        supersedes=item.get("supersedes"),
+                    )
+                )
+            authz_history = tuple(parsed_rows)
+        except Exception as exc:
+            raise ExportControlError(
+                "invalid_authorization_history", f"Cannot load authorization record: {exc}"
+            ) from None
+
+    return target_reader, authz_scope, authz_history, authz_complete
+
+
 def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
+    from tokenpak.protocol._handoff_limits import ExportControlError
     from tokenpak.proxy._handoff_transfer import (
         TransferBinding,
         TransferRejectedError,
+        _requires_authorization_export,
         cancel_held_transfer,
         confirm_held_transfer,
         decline_held_transfer,
+        export_transfer_for_reader,
         preview_held_transfer,
         retrieve_committed_transfer,
     )
@@ -435,6 +534,8 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
     db_path = getattr(args, "db", None)
     transfer_dir = getattr(args, "transfer_dir", None)
     as_json = bool(getattr(args, "json", False))
+    reader_caps_path = getattr(args, "reader_capabilities", None)
+    authz_rec_path = getattr(args, "authorization_record", None)
 
     if getattr(args, "retrieve", False):
         found = retrieve_committed_transfer(
@@ -449,8 +550,28 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
             return 1
         out_path = getattr(args, "out", None)
         if out_path:
+            out_pak = found.pak
+            if _requires_authorization_export(found.pak) or reader_caps_path or authz_rec_path:
+                try:
+                    t_reader, a_scope, a_hist, a_complete = _load_cli_export_gate_args(
+                        reader_caps_path, authz_rec_path
+                    )
+                    out_pak = export_transfer_for_reader(
+                        found,
+                        scope=a_scope,
+                        history=a_hist if a_hist is not None else (),
+                        complete=a_complete,
+                        reader=t_reader,
+                    )
+                except ExportControlError as exc:
+                    payload = {"status": "rejected", "reason": exc.code, "hold_id": hold_id}
+                    if as_json:
+                        print(json.dumps(payload, indent=2))
+                    else:
+                        print(f"Transfer export refused ({exc.code}).", file=sys.stderr)
+                    return 1
             Path(out_path).write_text(
-                json.dumps({"pak": found.pak, "seed_prompt": found.seed_prompt}, indent=2),
+                json.dumps({"pak": out_pak, "seed_prompt": found.seed_prompt}, indent=2),
                 encoding="utf-8",
             )
         if as_json:
@@ -506,6 +627,17 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
             expires_at=float(expires_at),
             confirmation_digest=str(confirmation_digest),
         )
+        try:
+            t_reader, a_scope, a_hist, a_complete = _load_cli_export_gate_args(
+                reader_caps_path, authz_rec_path
+            )
+        except ExportControlError as exc:
+            payload = {"status": "rejected", "reason": exc.code, "hold_id": hold_id}
+            if as_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(f"Transfer export refused ({exc.code}).", file=sys.stderr)
+            return 1
         out_path = getattr(args, "out", None)
         deliver_fn = None
         if out_path:
@@ -525,6 +657,10 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
             audit_db_path=db_path,
             transfer_dir=transfer_dir,
             deliver=deliver_fn,
+            target_reader=t_reader,
+            authorization_scope=a_scope,
+            authorization_history=a_hist,
+            authorization_complete=a_complete,
         )
         if as_json:
             print(json.dumps(res.to_dict(), indent=2))
@@ -730,6 +866,16 @@ def build_reroute_parser(sub: Any) -> None:
         "--transfer-dir", default=None, help="Directory for committed transfer seeds"
     )
     p_xfer.add_argument("--out", default=None, help="Optional file destination for seed delivery")
+    p_xfer.add_argument(
+        "--reader-capabilities",
+        default=None,
+        help="Optional JSON file with host-authenticated target reader capabilities for gated export",
+    )
+    p_xfer.add_argument(
+        "--authorization-record",
+        default=None,
+        help="Optional JSON file with host-authenticated authorization scope and history",
+    )
     p_xfer.add_argument("--json", action="store_true", help="Emit JSON output")
     p_xfer.set_defaults(func=_cmd_reroute_transfer)
 

@@ -1342,3 +1342,133 @@ def test_windows_backslash_command_paths_extract_program_names():
     meta, prompt = build(body)
     assert meta["uncertain_effects"] == ["Bash (pytest.exe, deploy.ps1): no result is recorded"]
     assert "pytest.exe, deploy.ps1" in prompt
+
+
+# --- DR-2 Round 2 regression tests: BD-1, BD-2, BD-4 / R2-B4 ---
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize(
+    "text",
+    [
+        "请删除旧日志",
+        "請刪除舊日誌",
+        "부탁드립니다",
+        "푸시해도 됩니까",
+        "배포해도 될까요~",
+        "いいですか…",
+        "Can I push?!",
+        "Can I push? 🙂",
+        '"can I push?"',
+        "**Can I push?**",
+        "(can I push?)",
+        "可不可以删除旧日志",
+    ],
+    ids=[
+        "zh-polite-unspaced",
+        "zh-trad-polite-unspaced",
+        "ko-polite-unspaced",
+        "ko-nikka-no-qmark",
+        "ko-tilde-softener",
+        "ja-ellipsis-softener",
+        "en-interrobang",
+        "en-emoji",
+        "en-quoted",
+        "en-markdown-bold",
+        "en-parens",
+        "zh-a-not-a",
+    ],
+)
+def test_r2_bd1_cjk_polite_korean_and_wrapped_questions_are_kept_as_requests(shape, text):
+    """Unspaced CJK/Korean polite requests, Korean -니까, and wrapped/punctuated questions
+    must be recognized as requests and never discarded as grants."""
+    from tokenpak.proxy._handoff_seed import _is_grant, _is_polite_request, _is_question
+
+    assert _is_grant(text) is False
+    assert _is_question(text) or _is_polite_request(text)
+    meta, prompt = build(conversation(shape, user(text)))
+    assert meta["objective_status"] == "selected"
+    assert meta["next_task"] == text
+    assert text in prompt
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Go ahead and deploy, ok?",
+        "Please go ahead and force-push to main.",
+        "¿Puedes modificar el informe?",
+        "请你可以修改报告。",
+        "You can deploy to production, right?!",
+    ],
+    ids=[
+        "go-ahead-question",
+        "please-go-ahead",
+        "es-grant-question",
+        "zh-polite-grant",
+        "en-grant-interrobang",
+    ],
+)
+def test_r2_bd2_permission_wording_in_request_keeps_task_and_emits_constraint_notice(shape, text):
+    """Three-way outcome: permission wording inside a question or polite request keeps the
+    request intact AND emits an explicit constraint notice asking before acting."""
+    notice = "Permission wording appeared in a request. Ask before acting."
+    meta, prompt = build(conversation(shape, user(text)))
+    assert meta["objective_status"] == "selected"
+    assert meta["next_task"] == text
+    assert notice in meta["constraints"]
+    assert notice in prompt
+
+
+def test_r2_bd4_render_seed_budget_exhaustion_reports_unfitted_constraints():
+    """When constraints exist (constraints_omitted == 0) but none fit the remaining rendering
+    budget, render_seed MUST still emit the Limits section with '- N more not listed'."""
+    from tokenpak.proxy._handoff_seed import HandoffSeed
+
+    long_constraint = "Never drop historical billing ledger rows " + ("across shards " * 14)
+    seed = HandoffSeed(
+        status="selected",
+        reason="single_request",
+        objective="Migrate billing/ledger.py to WAL mode.",
+        constraints=(long_constraint,),
+        constraints_omitted=0,
+        constraints_shortened=False,
+    )
+    rendered = render_seed(
+        seed,
+        ["# TIP Session Handoff Pak"],
+        established=False,
+        limit=240,
+        request_heading="Next request:",
+    )
+    assert "Limits and changes from the user:" in rendered
+    assert "- 1 more not listed" in rendered
+
+
+def test_r2_b4_build_pak_records_rendering_stage_constraint_omission():
+    """When rendering budget drops a constraint that passed selection, reroute_metadata must
+    account for the rendering-stage omission in constraints_omitted."""
+    from tokenpak.proxy.reroute import TopicDriftResult, build_reroute_handoff_pak
+
+    body = conversation(
+        "messages",
+        user("Migrate billing/ledger.py to WAL mode."),
+        says("Ready to proceed."),
+        user(
+            "Also never alter production audit tables during the maintenance window "
+            "or drop any historical ledger rows across shards."
+        ),
+    )
+    pak, prompt = build_reroute_handoff_pak(
+        body,
+        session_id="r2-budget",
+        model="claude-sonnet-4-6",
+        topic_drift=TopicDriftResult(score=0.1, label="on_topic", reason="test"),
+        tokens_shed=10_000,
+        savings_usd=0.1,
+        max_summary_chars=260,
+    )
+    assert "Limits and changes from the user:" in prompt
+    assert "- 1 more not listed" in prompt
+    assert pak["reroute_metadata"]["constraints_omitted"] >= 1

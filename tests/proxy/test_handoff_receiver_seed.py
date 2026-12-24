@@ -119,3 +119,42 @@ def test_b2_omitted_or_shortened_constraints_stop_receiver_prompt(tmp_path, patc
     pak = build("chat", user("Publish the example."))
     pak["reroute_metadata"].update(patch)
     assert decision(tmp_path, pak) == (False, "stop")
+
+
+@pytest.mark.parametrize(
+    "missing_keys",
+    [
+        ("constraints_omitted",),
+        ("constraints_shortened",),
+        ("constraints_omitted", "constraints_shortened"),
+    ],
+)
+def test_r2_bd3_missing_constraint_accounting_fields_stop_receiver_prompt(tmp_path, missing_keys):
+    """Receiver MUST fail closed when a reroute Pak lacks constraints_omitted or constraints_shortened."""
+    pak = build("chat", user("Publish the example."))
+    for key in missing_keys:
+        pak["reroute_metadata"].pop(key, None)
+    assert decision(tmp_path, pak) == (False, "stop")
+
+
+def test_r2_b4_rendering_stage_omitted_constraint_stops_receiver_prompt(tmp_path):
+    """Receiver stops when a tight rendering budget omitted a constraint from the rendered prompt."""
+    pak, _prompt = build_reroute_handoff_pak(
+        conversation(
+            "chat",
+            user("Publish the example."),
+            says("Ready."),
+            user(
+                "Also never alter production audit tables during the maintenance window "
+                "or drop any historical rows."
+            ),
+        ),
+        session_id=SCOPE.source_session,
+        model="test",
+        topic_drift=TopicDriftResult(score=0.1, label="on_topic", reason="test"),
+        tokens_shed=50_000,
+        savings_usd=0.5,
+        max_summary_chars=260,
+    )
+    assert pak["reroute_metadata"]["constraints_omitted"] >= 1
+    assert decision(tmp_path, pak) == (False, "stop")

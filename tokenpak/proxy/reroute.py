@@ -890,7 +890,7 @@ def _handoff_parts(
     savings_usd: float,
     max_summary_chars: int = 2400,
 ) -> tuple[dict[str, Any], str]:
-    from tokenpak.proxy._handoff_seed import render_seed, select_handoff_seed
+    from tokenpak.proxy._handoff_seed import _render_seed_with_stats, select_handoff_seed
     from tokenpak.tip.pak import (
         Pak,
         PakAuthority,
@@ -934,7 +934,7 @@ def _handoff_parts(
     if listed:
         header.append(("Active files: " if pivot else "Referenced files: ") + listed)
 
-    seed_prompt = render_seed(
+    seed_prompt, rendered_constraints_omitted = _render_seed_with_stats(
         seed,
         header,
         established=not pivot,
@@ -968,6 +968,11 @@ def _handoff_parts(
         privacy=PakPrivacy(class_=PakPrivacyClass.LOCAL_ONLY),
     )
     pak_dict = pak.to_dict()
+    seed_meta = seed.metadata()
+    if rendered_constraints_omitted:
+        seed_meta["constraints_omitted"] = (
+            int(seed_meta["constraints_omitted"]) + rendered_constraints_omitted
+        )
     pak_dict["reroute_metadata"] = {
         "source_session_id": session_id,
         "model": model,
@@ -976,7 +981,7 @@ def _handoff_parts(
         "next_task": seed.next_task,
         "tokens_shed": tokens_shed,
         "estimated_savings_usd": round(savings_usd, 6),
-        **seed.metadata(),
+        **seed_meta,
     }
     return pak_dict, seed_prompt
 

@@ -200,6 +200,8 @@ def remove_stale_files(folder: Path) -> None:
 def write_private_text(path: Path, text: str) -> None:
     """Replace *path* with *text* in one step, in a file that only the owner can read (POSIX).
 
+    Flushes and fsyncs the temporary file before atomic replacement (and fsyncs the
+    parent directory on POSIX) so committed artifacts survive sudden power loss.
     A failure leaves the old file as it was.
     """
     # ``mkstemp`` creates the file for its owner only.
@@ -207,6 +209,8 @@ def write_private_text(path: Path, text: str) -> None:
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
         for attempt in range(10):
             try:
                 os.replace(name, path)
@@ -216,6 +220,13 @@ def write_private_text(path: Path, text: str) -> None:
                 if os.name != "nt" or attempt == 9:
                     raise
                 time.sleep(0.02)
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                dir_fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(name)

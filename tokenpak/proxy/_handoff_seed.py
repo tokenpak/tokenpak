@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import unicodedata
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -197,29 +198,76 @@ _CONSTRAINT = re.compile(
     r"|(?:하지\s*마|금지|만\s*사용|절대)",
     re.I,
 )
+_LEADING_WRAPPERS = frozenset("\"'([{*_`“‘«「『《【")
+_TRAILING_WRAPPERS = frozenset("!！~〜～….。\"'”’»」』》】)]}）*_`")
 _CJK_QUESTION_END = re.compile(
-    r"(?:吗|呢|ですか|ますか|でしょうか|나요|까요|습니까)\s*[.!?。！？]*$"
+    r"(?:吗|呢|么|嘛|ですか|ますか|でしょうか|かな|かしら"
+    r"|(?:いい|よい|できる|できます)か"
+    r"|나요|까요|니까|[가-힣](?:까|나|니|냐))$"
 )
-_POLITE_REQUEST = re.compile(
-    r"^\s*(?:por favor|please|s['’]il vous plaît|s['’]il te plaît|bitte|お願(?:いします|い)|请|부탁)\b",
+_CJK_QUESTION_MARKER = re.compile(r"(?:可不可以|能不能|行不行|是否)")
+_POLITE_PREFIX = re.compile(
+    r"^(?:(?:por favor|please|s['’]il vous pla[îi]t|s['’]il te pla[îi]t|bitte)\b"
+    r"|お願(?:いします|い)|请|請|부탁)",
     re.I,
 )
+_POLITE_SUFFIX = re.compile(
+    r"(?:(?:,\s*|\s+)(?:por favor|please|s['’]il vous pla[îi]t|s['’]il te pla[îi]t|bitte)"
+    r"|てください|て下さい|ていただけますか|てもらえますか|お願いします|お願いいたします"
+    r"|해\s*주세요|부탁드립니다|부탁해요|부탁합니다)$",
+    re.I,
+)
+_REQUEST_PERMISSION_WORDING = re.compile(r"\bgo ahead (?:and|with)\b", re.I)
+_PERMISSION_WORDING_NOTICE = "Permission wording appeared in a request. Ask before acting."
 _WIN_BACKSLASH = re.compile(r"(?:[A-Za-z]:\\|\.\\|\.\.\\)")
+
+
+def _strip_question_wrappers(text: str) -> tuple[str, str]:
+    """Strip outer quotes, brackets, markdown emphasis, softeners, and trailing emoji in O(N)."""
+    s = text.strip()
+    start = 0
+    while start < len(s) and (s[start].isspace() or s[start] in _LEADING_WRAPPERS):
+        start += 1
+    end = len(s)
+    while end > start:
+        ch = s[end - 1]
+        if ch in ("?", "？", "؟"):
+            break
+        if (
+            ch.isspace()
+            or ch in _TRAILING_WRAPPERS
+            or unicodedata.category(ch) in ("So", "Sk", "Cf", "Mn")
+        ):
+            end -= 1
+        else:
+            break
+    return s[start:], s[start:end]
 
 
 def _is_question(text: str) -> bool:
     """Whether *text* is phrased as a question rather than an affirmative permission grant."""
-    stripped = text.strip()
+    head, tail = _strip_question_wrappers(text)
+    if not tail:
+        return False
     return (
-        stripped.startswith(("¿", "؟"))
-        or stripped.endswith(("?", "？"))
-        or bool(_CJK_QUESTION_END.search(stripped))
+        head.startswith("¿")
+        or tail.endswith(("?", "？", "؟"))
+        or bool(_CJK_QUESTION_END.search(tail[-32:]))
+        or bool(_CJK_QUESTION_MARKER.search(tail))
     )
+
+
+def _is_polite_request(text: str) -> bool:
+    """Whether *text* carries an explicit polite request marker (prefix or suffix)."""
+    head, tail = _strip_question_wrappers(text)
+    if not tail:
+        return False
+    return bool(_POLITE_PREFIX.match(head)) or bool(_POLITE_SUFFIX.search(tail[-80:]))
 
 
 def _is_grant(text: str) -> bool:
     """Whether *text* is an affirmative permission grant rather than an interrogative/polite request."""
-    if _is_question(text) or _POLITE_REQUEST.match(text):
+    if _is_question(text) or _is_polite_request(text):
         return False
     return _GRANT.search(text) is not None
 
@@ -388,10 +436,13 @@ def _typed_text(text: str) -> tuple[str, bool]:
     if is_control_reply(text):
         return "", False
     approval = _LEADING_APPROVAL.match(text)
-    if approval is not None:
+    if approval is not None and not _is_question(text):
         text = text[approval.end() :]
+        approved = True
+    else:
+        approved = False
     text = text.strip()
-    return ("" if is_control_reply(text) else text), approval is not None
+    return ("" if is_control_reply(text) else text), approved
 
 
 def _blocks(content: object) -> Iterator[Mapping[str, Any]]:
@@ -713,25 +764,37 @@ def _counted(texts: list[str]) -> tuple[str, ...]:
     return tuple(f"{text} (×{count})" if count > 1 else text for text, count in counts.items())
 
 
-def _change_notice(text: str) -> str:
+def _shorten_with_flag(text: str, limit: int) -> tuple[str, bool]:
+    if len(text) <= limit:
+        return text, False
+    return text[:limit].rstrip() + " [shortened]", True
+
+
+def _change_notice(text: str) -> tuple[str, bool]:
     """Redact the whole sentence before clipping around a late correction."""
     safe = " ".join(redact_handoff_text(text).split())
+    clipped_head = False
     marker = _WITHDRAWAL.search(safe)
     if marker and marker.start() > 120:
         safe = "[shortened] " + safe[marker.start() - 20 :]
-    return _shorten(safe, 240)
+        clipped_head = True
+    short, clipped_tail = _shorten_with_flag(safe, 240)
+    return short, clipped_head or clipped_tail
 
 
-def _limit_notice(text: str) -> str:
+def _limit_notice(text: str) -> tuple[str, bool]:
     """Keep a late constraint visible when it sits far into one long sentence."""
     safe = " ".join(redact_handoff_text(text).split())
+    clipped_head = False
     marker = _CONSTRAINT.search(safe)
     if marker and marker.start() > 120:
         safe = "[shortened] " + safe[marker.start() - 20 :]
-    return _shorten(safe, 240)
+        clipped_head = True
+    short, clipped_tail = _shorten_with_flag(safe, 240)
+    return short, clipped_head or clipped_tail
 
 
-def _current_requests(found: _Conversation) -> tuple[list[str], list[str], int]:
+def _current_requests(found: _Conversation) -> tuple[list[str], list[str], int, set[str]]:
     """Separate changes of authority from requests before selecting or clipping text.
 
     Do not infer a new right from a later message. After a correction, old
@@ -741,6 +804,7 @@ def _current_requests(found: _Conversation) -> tuple[list[str], list[str], int]:
     limits: dict[str, None] = {}
     edit_limits: dict[str, set[str]] = {}
     changes: list[str] = []
+    shortened_items: set[str] = set()
     requests: list[_Reply] = []
     since = 0
     saw_grant = False
@@ -767,7 +831,10 @@ def _current_requests(found: _Conversation) -> tuple[list[str], list[str], int]:
                 if _is_grant(text):
                     changes.append("Conflicting permission statements. Ask before acting.")
                 else:
-                    changes.append(_change_notice(text))
+                    notice, was_shortened = _change_notice(text)
+                    changes.append(notice)
+                    if was_shortened:
+                        shortened_items.add(notice)
             elif _is_grant(text):
                 saw_grant = True
                 changed = True
@@ -793,11 +860,20 @@ def _current_requests(found: _Conversation) -> tuple[list[str], list[str], int]:
                 else:
                     changes.append("A limit may have changed. Confirm the applicable limits.")
             else:
+                if (
+                    _GRANT.search(text) is not None
+                    or _REQUEST_PERMISSION_WORDING.search(text) is not None
+                ):
+                    limits[_PERMISSION_WORDING_NOTICE] = None
                 if _CONSTRAINT.search(text):
-                    limit = _limit_notice(text)
+                    limit, was_shortened = _limit_notice(text)
                     limits[limit] = None
-                    if edit and limit == text:
-                        edit_limits.setdefault(edit[1], set()).add(limit)
+                    if was_shortened:
+                        shortened_items.add(limit)
+                    if edit and not was_shortened:
+                        normalized_text = " ".join(redact_handoff_text(text).split())
+                        if limit == normalized_text:
+                            edit_limits.setdefault(edit[1], set()).add(limit)
                 keep.append(part)
                 continue
             changed = True
@@ -809,7 +885,7 @@ def _current_requests(found: _Conversation) -> tuple[list[str], list[str], int]:
                 reply.text = " ".join(keep)
             requests.append(reply)
     found.replies = requests
-    return list(limits), changes, since
+    return list(limits), changes, since, shortened_items
 
 
 def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
@@ -821,7 +897,7 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
     from tokenpak.proxy.reroute import _iter_file_paths
 
     found = _read(body)
-    limits, changes, changed_at = _current_requests(found)
+    limits, changes, changed_at, shortened_items = _current_requests(found)
     # The next client may have different private instructions. Do not export
     # them, or present an incomplete task as ready for execution.
     if (
@@ -876,7 +952,7 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
     all_constraints = _unique([*reversed(changes), *limits])
     constraints = all_constraints[:12]
     constraints_omitted = max(0, len(all_constraints) - len(constraints))
-    constraints_shortened = any("[shortened]" in item for item in constraints)
+    constraints_shortened = any(item in shortened_items for item in constraints)
     # Even a later assistant reply or proposed plan can quote an obsolete
     # instruction. Keep actual tool outcomes, never resubmit those proposals.
     statements = (
@@ -925,16 +1001,10 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
     )
 
 
-def render_seed(
+def _render_seed_with_stats(
     seed: HandoffSeed, header: list[str], *, established: bool, limit: int, request_heading: str
-) -> str:
-    """The text for the fresh session, at most *limit* characters.
-
-    When it is too long, whole entries go, the least important first. The objective and
-    the uncertain effects stay longest. With *established*, the statements of the assistant
-    are included. Only they stand under ``Recent established state:``, before the request,
-    because the evidence check of a handoff reads them there.
-    """
+) -> tuple[str, int]:
+    """Render *seed* and return ``(rendered_text, rendered_constraints_omitted)``."""
     if seed.status == "selected":
         request = _shorten(seed.objective, 1_000)
     elif seed.candidates:
@@ -985,6 +1055,7 @@ def render_seed(
     ]
     parts: dict[int, str] = {1: f"\n{request_heading}\n{request}", 7: closing}
     used = len("\n".join([*header, *parts.values()]))
+    rendered_constraints_omitted = 0
     for place, heading, entries in sections:
         block = f"\n{heading}"
         kept = 0
@@ -997,15 +1068,39 @@ def render_seed(
             block += f"\n{entry}"
             kept += 1
         extra_omitted = seed.constraints_omitted if place == 3 else 0
-        if not kept and place != 5 and not extra_omitted:
+        if not entries and not extra_omitted:
             continue
-        total_omitted = (len(entries) - kept) + extra_omitted
+        dropped_here = len(entries) - kept
+        if place == 3:
+            rendered_constraints_omitted = dropped_here
+        total_omitted = dropped_here + extra_omitted
         if total_omitted > 0:
             block += f"\n- {total_omitted} more not listed"
-        if entries or extra_omitted:
-            parts[place] = block
-            used += 1 + len(block)
-    return "\n".join([*header, *(parts[place] for place in sorted(parts))])
+        # Safety-critical sections (constraints=3, uncertain effects=5) are never
+        # silently dropped even when zero individual entries fit the remaining budget.
+        if not kept and place not in (3, 5) and used + 1 + len(block) > limit:
+            continue
+        parts[place] = block
+        used += 1 + len(block)
+    return "\n".join([*header, *(parts[place] for place in sorted(parts))]), (
+        rendered_constraints_omitted
+    )
+
+
+def render_seed(
+    seed: HandoffSeed, header: list[str], *, established: bool, limit: int, request_heading: str
+) -> str:
+    """The text for the fresh session, at most *limit* characters.
+
+    When it is too long, whole entries go, the least important first. The objective,
+    constraints, and uncertain effects stay longest. With *established*, the statements
+    of the assistant are included. Only they stand under ``Recent established state:``,
+    before the request, because the evidence check of a handoff reads them there.
+    """
+    rendered, _ = _render_seed_with_stats(
+        seed, header, established=established, limit=limit, request_heading=request_heading
+    )
+    return rendered
 
 
 def replaces_seed(old: Mapping[str, Any], new: Mapping[str, Any]) -> bool:
