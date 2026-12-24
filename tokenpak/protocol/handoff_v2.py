@@ -30,6 +30,7 @@ from tokenpak.protocol.signer import (
 )
 
 HANDOFF_V2_PROFILE = "tokenpak.local.handoff.v2"
+_HANDOFF_V2_AUTHZ_PROFILE = "tokenpak.local.handoff.v2.authz"
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _MANIFEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
@@ -156,9 +157,24 @@ class HandoffManifestV2:
     required_facts: Mapping[str, str] = field(default_factory=dict)
     profile: str = HANDOFF_V2_PROFILE
     continuation_pak_sha256: str = ""
+    authorization_control: Optional[Mapping[str, Any]] = None
 
     def __post_init__(self) -> None:
-        if self.profile != HANDOFF_V2_PROFILE:
+        if self.authorization_control is not None:
+            if self.profile != _HANDOFF_V2_AUTHZ_PROFILE:
+                raise HandoffVerificationError(
+                    "invalid_profile",
+                    f"Authorization-controlled manifest requires {_HANDOFF_V2_AUTHZ_PROFILE!r}",
+                )
+            if (
+                not isinstance(self.authorization_control, Mapping)
+                or not self.authorization_control
+            ):
+                raise HandoffVerificationError(
+                    "invalid_authorization_control",
+                    "authorization_control must be a non-empty object",
+                )
+        elif self.profile != HANDOFF_V2_PROFILE:
             raise HandoffVerificationError(
                 "invalid_profile", f"Unsupported profile: {self.profile!r}"
             )
@@ -226,7 +242,7 @@ class HandoffManifestV2:
                 )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "profile": self.profile,
             "manifest_id": self.manifest_id,
             "issuer": self.issuer,
@@ -242,6 +258,9 @@ class HandoffManifestV2:
             "artifacts": [a.to_dict() for a in self.artifacts],
             "required_facts": dict(self.required_facts),
         }
+        if self.authorization_control is not None:
+            payload["authorization_control"] = dict(self.authorization_control)
+        return payload
 
     def to_wire(self) -> str:
         """Serialize to canonical JSON bytes-as-UTF-8 string for deterministic signing."""
@@ -267,10 +286,13 @@ class HandoffManifestV2:
             "artifacts",
             "required_facts",
         }
-        if set(data.keys()) != required_keys:
+        authz_keys = required_keys | {"authorization_control"}
+        raw_profile = data.get("profile")
+        expected_keys = authz_keys if raw_profile == _HANDOFF_V2_AUTHZ_PROFILE else required_keys
+        if set(data.keys()) != expected_keys:
             raise HandoffVerificationError(
                 "invalid_manifest",
-                f"Manifest keys mismatch: expected {sorted(required_keys)}",
+                f"Manifest keys mismatch: expected {sorted(expected_keys)}",
             )
         scope = data["scope"]
         if not isinstance(scope, Mapping) or set(scope.keys()) != {"project"}:
@@ -303,6 +325,12 @@ class HandoffManifestV2:
                 )
         if not isinstance(scope["project"], str):
             raise HandoffVerificationError("invalid_scope", "scope.project must be a string")
+        authz_ctrl = data.get("authorization_control")
+        if raw_profile == _HANDOFF_V2_AUTHZ_PROFILE and not isinstance(authz_ctrl, Mapping):
+            raise HandoffVerificationError(
+                "invalid_authorization_control",
+                "authorization_control must be an object",
+            )
         return cls(
             profile=data["profile"],
             manifest_id=data["manifest_id"],
@@ -318,6 +346,7 @@ class HandoffManifestV2:
             continuation_pak_sha256=data["continuation_pak_sha256"],
             artifacts=tuple(ArtifactBinding.from_dict(a) for a in raw_artifacts),
             required_facts=dict(raw_facts),
+            authorization_control=dict(authz_ctrl) if authz_ctrl is not None else None,
         )
 
 
@@ -328,10 +357,11 @@ class SignedHandoffEnvelopeV2:
     wire: str
     signature: str
     manifest_sha256: str
+    profile: str = HANDOFF_V2_PROFILE
 
     def to_dict(self) -> dict[str, str]:
         return {
-            "profile": HANDOFF_V2_PROFILE,
+            "profile": self.profile,
             "wire": self.wire,
             "signature": self.signature,
             "manifest_sha256": self.manifest_sha256,
@@ -341,7 +371,8 @@ class SignedHandoffEnvelopeV2:
     def from_dict(cls, data: Mapping[str, Any]) -> "SignedHandoffEnvelopeV2":
         if not isinstance(data, Mapping):
             raise HandoffVerificationError("invalid_envelope", "Envelope must be an object")
-        if data.get("profile") not in (None, HANDOFF_V2_PROFILE):
+        raw_profile = data.get("profile")
+        if raw_profile not in (None, HANDOFF_V2_PROFILE, _HANDOFF_V2_AUTHZ_PROFILE):
             raise HandoffVerificationError("invalid_profile", "Envelope profile mismatch")
         wire = data.get("wire")
         sig = data.get("signature")
@@ -350,7 +381,12 @@ class SignedHandoffEnvelopeV2:
             raise HandoffVerificationError(
                 "invalid_envelope", "wire, signature, and manifest_sha256 are required strings"
             )
-        return cls(wire=wire, signature=sig, manifest_sha256=sha)
+        return cls(
+            wire=wire,
+            signature=sig,
+            manifest_sha256=sha,
+            profile=raw_profile or HANDOFF_V2_PROFILE,
+        )
 
 
 def build_handoff_manifest_v2(
@@ -395,6 +431,51 @@ def build_handoff_manifest_v2(
     )
 
 
+def _build_authorized_handoff_manifest_v2(
+    *,
+    issuer: str,
+    recipient: str,
+    scope_project: str,
+    workspace: str,
+    source_session: str,
+    revision: str,
+    continuation_pak: Mapping[str, Any],
+    authorization_control: Mapping[str, Any],
+    artifacts: Sequence[ArtifactBinding] = (),
+    required_facts: Optional[Mapping[str, str]] = None,
+    ttl_seconds: int = 3600,
+    manifest_id: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> HandoffManifestV2:
+    """Construct an authorization-controlled ``v2.authz`` manifest that older readers reject."""
+    if type(ttl_seconds) is not int or ttl_seconds <= 0:
+        raise HandoffVerificationError("invalid_ttl", "ttl_seconds must be a positive integer")
+    issued_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    expires_dt = issued_dt + timedelta(seconds=ttl_seconds)
+    pak_copy = dict(continuation_pak)
+    pak_scope = (
+        dict(pak_copy.get("scope") or {}) if isinstance(pak_copy.get("scope"), Mapping) else {}
+    )
+    pak_scope["project"] = scope_project
+    pak_copy["scope"] = pak_scope
+    return HandoffManifestV2(
+        manifest_id=manifest_id or f"tpk-hv2-{uuid.uuid4().hex}",
+        issuer=issuer,
+        recipient=recipient,
+        scope_project=scope_project,
+        workspace=workspace,
+        source_session=source_session,
+        revision=revision,
+        issued=_format_utc(issued_dt),
+        expires=_format_utc(expires_dt),
+        continuation_pak=pak_copy,
+        artifacts=tuple(artifacts),
+        required_facts=dict(required_facts or {}),
+        profile=_HANDOFF_V2_AUTHZ_PROFILE,
+        authorization_control=dict(authorization_control),
+    )
+
+
 def sign_handoff_v2(
     manifest: HandoffManifestV2,
     signer: LocalSigner,
@@ -419,6 +500,7 @@ def sign_handoff_v2(
         wire=wire,
         signature=signature,
         manifest_sha256=manifest_sha,
+        profile=manifest.profile,
     )
 
 
@@ -522,7 +604,17 @@ def _verify_handoff_v2_envelope(
 
     manifest = HandoffManifestV2.from_dict(parsed)
 
-    if not allow_authorization_control and "authorization_control" in manifest.continuation_pak:
+    if env.profile != manifest.profile:
+        raise HandoffVerificationError(
+            "invalid_profile",
+            f"Envelope profile {env.profile!r} does not match manifest profile {manifest.profile!r}",
+        )
+    has_authz_ctrl = (
+        manifest.profile == _HANDOFF_V2_AUTHZ_PROFILE
+        or manifest.authorization_control is not None
+        or "authorization_control" in manifest.continuation_pak
+    )
+    if not allow_authorization_control and has_authz_ctrl:
         raise HandoffVerificationError(
             "unsupported_authorization_control",
             "Handoff requires a policy-enforcing reader supporting authorization_control",

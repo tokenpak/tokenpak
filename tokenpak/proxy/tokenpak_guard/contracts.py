@@ -75,7 +75,7 @@ class PendingRequest:
     model: str
     projected_tokens: int
     projected_cost_usd: float
-    raw_request_blob: bytes  # gzipped original body — replay verbatim
+    raw_request_blob: bytes  # decompressed original body (gzipped in SQLite) — replay verbatim
     raw_request_headers: dict[str, str]  # forwarded as-is on replay (auth etc.)
     target_url: str  # provider URL to replay to
     status: Literal["pending", "consumed", "discarded", "expired", "retired", "transferred"] = (

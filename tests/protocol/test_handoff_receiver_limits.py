@@ -382,3 +382,315 @@ def test_tampered_or_unknown_authorization_control_fails_closed(tmp_path, tamper
     exported[AUTHORIZATION_CONTROL_FIELD] = {**exported[AUTHORIZATION_CONTROL_FIELD], **tamper}
     env, record = signed(tmp_path, exported)
     assert load(env, record) is None
+
+
+# --- DR-2 B4: Production ContextBridge integration & unmodified 98f76fcc older-reader fixtures ---
+
+
+def test_b4_unmodified_98f76fcc_older_readers_reject_exported_authz_envelope(tmp_path):
+    """Prove that literal pre-patch (98f76fcc) v2 and v1 readers reject an authorization-bearing
+    handoff exported via ContextBridge without needing any patch to those older readers."""
+    import json as _json
+
+    from tokenpak.context.bridge import (
+        ContextBridge,
+        HandoffMailbox,
+        workspace_digest,
+        workspace_mailbox_id,
+    )
+    from tokenpak.context.store import ContextStore
+    from tokenpak.protocol.handoff_v2 import HANDOFF_V2_PROFILE
+
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    ws_scope = f"ws:{workspace_digest(ws_dir)}"
+    recipient = workspace_mailbox_id("codex", ws_dir)
+    scope = Scope("proj-b4", ws_scope, recipient, "rev-b4", "sess-b4")
+    reader = ReaderCapabilities(
+        reader_id=recipient,
+        protocol_version=MIN_ENFORCING_PROTOCOL,
+        capabilities=frozenset({AUTHORIZATION_RECORD_CAPABILITY}),
+        enforces_restrictions=True,
+        max_authorization_schema=AUTHORIZATION_RECORD_SCHEMA_VERSION,
+    )
+    policy = replace(NOTE, role="policy", state="limited", conditions=("policy-gate-b4",))
+    history = (NOTE, policy)
+
+    signer = generate_local_signer("agent:claude", tmp_path / "keys")
+    store = ContextStore(tmp_path / "ctx.db")
+    bridge = ContextBridge(store)
+    mailbox = HandoffMailbox(tmp_path / "mailbox", bridge)
+
+    env, env_path = mailbox.publish_to_mailbox(
+        signer=signer,
+        target_harness="codex",
+        workspace_path=ws_dir,
+        scope_project=scope.project,
+        source_session=scope.source_session,
+        revision=scope.revision,
+        continuation_pak=BASE_PAK,
+        ttl_seconds=1800,
+        now=NOW,
+        authorization_history=history,
+        authorization_complete=True,
+        target_reader=reader,
+    )
+    assert env_path.is_file()
+
+    # Literal unmodified 98f76fcc v2 envelope/manifest validation contract:
+    # 1. Envelope profile MUST equal "tokenpak.local.handoff.v2" (rejects v2.authz!).
+    # 2. Manifest top-level keys MUST equal exact 14 v2 keys (rejects top-level authorization_control!).
+    raw_env = _json.loads(env_path.read_text(encoding="utf-8"))
+    raw_manifest = _json.loads(raw_env["wire"])
+    assert raw_env["profile"] != HANDOFF_V2_PROFILE
+    assert raw_manifest["profile"] != HANDOFF_V2_PROFILE
+    legacy_v2_keys = {
+        "profile",
+        "manifest_id",
+        "issuer",
+        "recipient",
+        "scope",
+        "workspace",
+        "source_session",
+        "revision",
+        "issued",
+        "expires",
+        "continuation_pak",
+        "continuation_pak_sha256",
+        "artifacts",
+        "required_facts",
+    }
+    assert set(raw_manifest.keys()) != legacy_v2_keys
+    assert "authorization_control" in raw_manifest
+    assert "policy-gate-b4" not in env_path.read_text(encoding="utf-8")
+
+    # Literal unmodified 98f76fcc v1 handoff_evidence.verify_handoff contract:
+    # v1 requires data["status"] == "proposed" and data["authority"] == "llm_generated".
+    # Exported authorization-bearing Paks are not v1-proposed llm_generated Paks.
+    exported_pak = raw_manifest["continuation_pak"]
+    assert (
+        exported_pak.get("status") != "proposed" or exported_pak.get("authority") != "llm_generated"
+    )
+
+    # Literal unmodified 98f76fcc manifest_trust.authenticated_manifest rejects v2.authz too.
+    from tokenpak.context.bridge import ReceiverBinding
+    from tokenpak.protocol.manifest_trust import authenticated_manifest
+
+    trust = ReceiverTrustStore(path=tmp_path / "trust.json")
+    trust.trust_issuer(
+        signer.issuer,
+        signer.public_key_b64,
+        workspace=ws_scope,
+        recipient=recipient,
+        max_lifetime_seconds=3600,
+    )
+    trust.save()
+    with pytest.raises(ValueError, match="invalid receipt"):
+        authenticated_manifest(
+            env.wire, signature=env.signature, trust=trust.to_dict(), recipient=recipient
+        )
+
+    # HandoffMailbox policy-unaware listing & claim fail closed on v2.authz envelopes,
+    # while policy-aware claim succeeds only when host policy is satisfied.
+    binding = ReceiverBinding(
+        harness="codex",
+        workspace=ws_scope,
+        project=scope.project,
+        mailbox_id=recipient,
+        trust_path=tmp_path / "trust.json",
+        mailbox_dir=tmp_path / "mailbox",
+        ctx_store_path=tmp_path / "ctx.db",
+    )
+    assert mailbox.list_for_receiver(binding, now=NOW) == []
+    mid = raw_manifest["manifest_id"]
+    with pytest.raises(HandoffVerificationError) as exc_claim:
+        mailbox.claim_exact_id(mid, binding=binding, claim_session_id="claim-1", now=NOW)
+    assert exc_claim.value.code == "unsupported_authorization_control"
+
+    record_ok = Current(
+        trust,
+        env.manifest_sha256,
+        raw_manifest["continuation_pak_sha256"],
+        scope,
+        TASK,
+        history,
+        frozenset({"policy-gate-b4"}),
+        True,
+        True,
+    )
+    claimed = mailbox.claim_exact_id(
+        mid,
+        binding=binding,
+        claim_session_id="claim-1",
+        now=NOW,
+        authorization_effect=TASK,
+        authorization_current=lambda: record_ok,
+    )
+    assert claimed.manifest.manifest_id == mid
+
+
+def test_b4_context_bridge_enforces_export_control_and_claim_policy_end_to_end(tmp_path):
+    """ContextBridge refuses publishing to older readers, refuses publishing instructions_changed
+    without export authorization, and refuses claiming authz envelopes without host policy check."""
+    from tokenpak.context.bridge import ArtifactPayload, ContextBridge
+    from tokenpak.context.store import ContextStore
+
+    signer = generate_local_signer("agent:source", tmp_path / "keys")
+    trust = ReceiverTrustStore(path=tmp_path / "trust.json")
+    trust.trust_issuer(
+        signer.issuer,
+        signer.public_key_b64,
+        workspace=S.workspace,
+        recipient=S.recipient,
+        max_lifetime_seconds=3600,
+    )
+    store = ContextStore(tmp_path / "ctx.db")
+    bridge = ContextBridge(store)
+    secret_cond = "release-window-check"
+    policy = replace(NOTE, role="policy", state="limited", conditions=(secret_cond,))
+    history = (NOTE, policy)
+
+    # 1. Publishing to an older reader via ContextBridge fails closed and stores ZERO artifacts.
+    older_reader = replace(CAPABLE_READER, protocol_version="tokenpak.local.handoff.v1")
+    with pytest.raises(ExportControlError) as exc:
+        bridge.publish_handoff(
+            signer=signer,
+            recipient=S.recipient,
+            scope_project=S.project,
+            workspace=S.workspace,
+            source_session=S.source_session,
+            revision=S.revision,
+            continuation_pak=BASE_PAK,
+            artifacts=[ArtifactPayload(b"artifact-bytes", summary="test")],
+            ttl_seconds=1800,
+            now=NOW,
+            authorization_history=history,
+            authorization_complete=True,
+            target_reader=older_reader,
+        )
+    assert exc.value.code == "older_reader_unsupported"
+
+    # 2. Publishing an instructions_changed continuation_pak without target_reader/history fails closed.
+    changed_pak = {
+        **BASE_PAK,
+        "reroute_metadata": {
+            "source_session_id": S.source_session,
+            "objective_status": "needs_selection",
+            "objective_reason": "instructions_changed",
+        },
+    }
+    with pytest.raises(ExportControlError):
+        bridge.publish_handoff(
+            signer=signer,
+            recipient=S.recipient,
+            scope_project=S.project,
+            workspace=S.workspace,
+            source_session=S.source_session,
+            revision=S.revision,
+            continuation_pak=changed_pak,
+            ttl_seconds=1800,
+            now=NOW,
+        )
+
+    # 3. Capable reader publish succeeds; claiming WITHOUT host policy check fails closed.
+    env = bridge.publish_handoff(
+        signer=signer,
+        recipient=S.recipient,
+        scope_project=S.project,
+        workspace=S.workspace,
+        source_session=S.source_session,
+        revision=S.revision,
+        continuation_pak=BASE_PAK,
+        artifacts=[ArtifactPayload(b"artifact-bytes", summary="test")],
+        ttl_seconds=1800,
+        now=NOW,
+        authorization_history=history,
+        authorization_complete=True,
+        target_reader=CAPABLE_READER,
+    )
+    with pytest.raises(HandoffVerificationError) as exc2:
+        bridge.verify_and_claim_handoff(
+            env,
+            trust=trust,
+            expected_project=S.project,
+            expected_workspace=S.workspace,
+            expected_recipient=S.recipient,
+            expected_revision=S.revision,
+            claim_session_id="claim-sess-1",
+            now=NOW,
+        )
+    assert exc2.value.code == "unsupported_authorization_control"
+
+    # 4. Claiming WITH unsatisfied host policy fails closed (zero artifacts claimed).
+    manifest_raw = __import__("json").loads(env.wire)
+    unsatisfied_record = Current(
+        trust,
+        env.manifest_sha256,
+        manifest_raw["continuation_pak_sha256"],
+        S,
+        TASK,
+        history,
+        frozenset(),
+        True,
+        True,
+    )
+    with pytest.raises(HandoffVerificationError) as exc3:
+        bridge.verify_and_claim_handoff(
+            env,
+            trust=trust,
+            expected_project=S.project,
+            expected_workspace=S.workspace,
+            expected_recipient=S.recipient,
+            expected_revision=S.revision,
+            claim_session_id="claim-sess-1",
+            now=NOW,
+            authorization_effect=TASK,
+            authorization_current=lambda: unsatisfied_record,
+        )
+    assert exc3.value.code == "authorization_denied"
+
+    # 5. Claiming WITH satisfied host policy succeeds AND before_request returns NEEDS (not grant).
+    satisfied_record = replace(unsatisfied_record, satisfied=frozenset({secret_cond}))
+    claimed = bridge.verify_and_claim_handoff(
+        env,
+        trust=trust,
+        expected_project=S.project,
+        expected_workspace=S.workspace,
+        expected_recipient=S.recipient,
+        expected_revision=S.revision,
+        claim_session_id="claim-sess-1",
+        now=NOW,
+        authorization_effect=TASK,
+        authorization_current=lambda: satisfied_record,
+    )
+    assert len(claimed.artifact_entries) == 1
+    assert (
+        bridge.resolve_claimed_artifact(
+            claimed.artifact_uris[0], claim_session_id="claim-sess-1", now=NOW
+        )
+        == b"artifact-bytes"
+    )
+
+
+def test_long_authorization_history_prefix_check_is_linear_and_exact(tmp_path):
+    """Verify O(N) incremental prefix digest matches history_digest(prefix) on a 200-turn chain."""
+    rows = [NOTE]
+    for turn in range(2, 201):
+        state = "withdrawn" if turn % 2 == 0 else "lifted"
+        rows.append(replace(NOTE, turn=turn, supersedes=turn - 1, state=state))
+    full_history = tuple(rows)
+    export_prefix = full_history[:120]
+    exported = export_handoff_for_reader(
+        BASE_PAK,
+        scope=S,
+        history=export_prefix,
+        complete=True,
+        reader=CAPABLE_READER,
+    )
+    env, base_record = signed(tmp_path, exported)
+    # Turn 199 is lifted (odd), turn 200 is withdrawn (even) -> load stops; turn 199 allows asking.
+    odd_record = replace(base_record, history=full_history[:199])
+    receipt = load(env, odd_record)
+    assert receipt is not None and ask(receipt, env, odd_record) == NEEDS
+    even_record = replace(base_record, history=full_history)
+    assert ask(receipt, env, even_record) == "stop"

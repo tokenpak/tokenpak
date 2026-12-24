@@ -26,7 +26,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from tokenpak.context.codec import HandoffCodecError
 from tokenpak.context.store import ChunkManifestEntry, ContextStore
@@ -37,6 +37,8 @@ from tokenpak.protocol.handoff_v2 import (
     HandoffManifestV2,
     HandoffVerificationError,
     SignedHandoffEnvelopeV2,
+    _build_authorized_handoff_manifest_v2,
+    _verify_handoff_v2_envelope,
     build_handoff_manifest_v2,
     sign_handoff_v2,
     verify_handoff_v2,
@@ -218,6 +220,9 @@ class ContextBridge:
         ttl_seconds: int = 3600,
         manifest_id: Optional[str] = None,
         now: Optional[datetime] = None,
+        authorization_history: Optional[tuple[Any, ...]] = None,
+        authorization_complete: bool = False,
+        target_reader: Any = None,
     ) -> tuple[SignedHandoffEnvelopeV2, HandoffManifestV2, dict[str, Any]]:
         """Validate and sign a v2 handoff without committing grants yet."""
         if not isinstance(recipient, str) or not recipient.strip() or recipient.strip() == "*":
@@ -227,6 +232,50 @@ class ContextBridge:
         issued_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         ts = None if now is None else issued_dt.timestamp()
         mid = manifest_id or f"tpk-hv2-{uuid.uuid4().hex}"
+
+        pak_meta = (
+            continuation_pak.get("reroute_metadata")
+            if isinstance(continuation_pak, Mapping)
+            else None
+        )
+        needs_authz_export = (
+            authorization_history is not None
+            or target_reader is not None
+            or authorization_complete
+            or (
+                isinstance(continuation_pak, Mapping)
+                and "authorization_control" in continuation_pak
+            )
+            or (
+                isinstance(pak_meta, Mapping)
+                and pak_meta.get("objective_reason") == "instructions_changed"
+            )
+        )
+        authz_ctrl: Optional[dict[str, Any]] = None
+        pak_for_manifest: Mapping[str, Any] = continuation_pak
+        if needs_authz_export:
+            from tokenpak.protocol._handoff_limits import (
+                AUTHORIZATION_CONTROL_FIELD,
+                Scope,
+                export_handoff_for_reader,
+            )
+
+            export_scope = Scope(
+                project=scope_project,
+                workspace=workspace,
+                recipient=recipient.strip(),
+                revision=revision,
+                source_session=source_session,
+            )
+            exported_pak = export_handoff_for_reader(
+                continuation_pak,
+                scope=export_scope,
+                history=authorization_history if authorization_history is not None else (),
+                complete=authorization_complete,
+                reader=target_reader,
+            )
+            pak_for_manifest = exported_pak
+            authz_ctrl = dict(exported_pak[AUTHORIZATION_CONTROL_FIELD])
 
         bindings: list[ArtifactBinding] = []
         raw_items: list[tuple[bytes, str, str]] = []
@@ -252,20 +301,37 @@ class ContextBridge:
                 )
             )
 
-        manifest = build_handoff_manifest_v2(
-            issuer=signer.issuer,
-            recipient=recipient.strip(),
-            scope_project=scope_project,
-            workspace=workspace,
-            source_session=source_session,
-            revision=revision,
-            continuation_pak=continuation_pak,
-            artifacts=tuple(bindings),
-            required_facts=required_facts,
-            ttl_seconds=ttl_seconds,
-            manifest_id=mid,
-            now=issued_dt,
-        )
+        if authz_ctrl is not None:
+            manifest = _build_authorized_handoff_manifest_v2(
+                issuer=signer.issuer,
+                recipient=recipient.strip(),
+                scope_project=scope_project,
+                workspace=workspace,
+                source_session=source_session,
+                revision=revision,
+                continuation_pak=pak_for_manifest,
+                authorization_control=authz_ctrl,
+                artifacts=tuple(bindings),
+                required_facts=required_facts,
+                ttl_seconds=ttl_seconds,
+                manifest_id=mid,
+                now=issued_dt,
+            )
+        else:
+            manifest = build_handoff_manifest_v2(
+                issuer=signer.issuer,
+                recipient=recipient.strip(),
+                scope_project=scope_project,
+                workspace=workspace,
+                source_session=source_session,
+                revision=revision,
+                continuation_pak=pak_for_manifest,
+                artifacts=tuple(bindings),
+                required_facts=required_facts,
+                ttl_seconds=ttl_seconds,
+                manifest_id=mid,
+                now=issued_dt,
+            )
         envelope = sign_handoff_v2(manifest, signer)
         commit_kwargs = {
             "raw_items": raw_items,
@@ -308,6 +374,9 @@ class ContextBridge:
         ttl_seconds: int = 3600,
         manifest_id: Optional[str] = None,
         now: Optional[datetime] = None,
+        authorization_history: Optional[tuple[Any, ...]] = None,
+        authorization_complete: bool = False,
+        target_reader: Any = None,
     ) -> SignedHandoffEnvelopeV2:
         """Validate, sign, and atomically store a v2 handoff and its isolated artifact grants."""
         envelope, _manifest, commit_kwargs = self._prepare_handoff(
@@ -323,6 +392,9 @@ class ContextBridge:
             ttl_seconds=ttl_seconds,
             manifest_id=manifest_id,
             now=now,
+            authorization_history=authorization_history,
+            authorization_complete=authorization_complete,
+            target_reader=target_reader,
         )
         self._commit_prepared_handoff(commit_kwargs)
         return envelope
@@ -339,6 +411,8 @@ class ContextBridge:
         expected_revision: Optional[str] = None,
         expected_manifest_id: Optional[str] = None,
         now: Optional[datetime] = None,
+        authorization_effect: Any = None,
+        authorization_current: Optional[Callable[[], Any]] = None,
     ) -> ClaimedHandoff:
         """Verify *envelope* fail-closed, then atomically bind every artifact claim."""
         if (
@@ -353,15 +427,60 @@ class ContextBridge:
         check_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         store_now = None if now is None else check_dt.timestamp()
 
-        manifest = verify_handoff_v2(
-            envelope,
-            trust=trust,
-            expected_project=expected_project,
-            expected_workspace=expected_workspace,
-            expected_recipient=expected_recipient,
-            expected_revision=expected_revision,
-            now=check_dt,
-        )
+        if authorization_effect is not None or authorization_current is not None:
+            if authorization_effect is None or authorization_current is None:
+                raise HandoffVerificationError(
+                    "authorization_denied",
+                    "Both authorization_effect and authorization_current are required",
+                )
+            env_obj = (
+                envelope
+                if isinstance(envelope, SignedHandoffEnvelopeV2)
+                else SignedHandoffEnvelopeV2.from_dict(envelope)
+            )
+            manifest = _verify_handoff_v2_envelope(
+                env_obj,
+                trust=trust,
+                expected_project=expected_project,
+                expected_workspace=expected_workspace,
+                expected_recipient=expected_recipient,
+                expected_revision=expected_revision,
+                now=check_dt,
+                allow_authorization_control=True,
+            )
+            from tokenpak.protocol._handoff_limits import Scope, load_for_review
+
+            review_scope = Scope(
+                project=expected_project,
+                workspace=expected_workspace,
+                recipient=expected_recipient,
+                revision=manifest.revision,
+                source_session=manifest.source_session,
+            )
+            if (
+                load_for_review(
+                    env_obj,
+                    review_scope,
+                    authorization_effect,
+                    authorization_current,
+                    now=check_dt,
+                )
+                is None
+            ):
+                raise HandoffVerificationError(
+                    "authorization_denied",
+                    "Host authorization policy denied claiming this handoff",
+                )
+        else:
+            manifest = verify_handoff_v2(
+                envelope,
+                trust=trust,
+                expected_project=expected_project,
+                expected_workspace=expected_workspace,
+                expected_recipient=expected_recipient,
+                expected_revision=expected_revision,
+                now=check_dt,
+            )
         if expected_manifest_id is not None and manifest.manifest_id != expected_manifest_id:
             raise HandoffVerificationError(
                 "manifest_id_mismatch",
@@ -555,6 +674,9 @@ class HandoffMailbox:
         ttl_seconds: int = 3600,
         manifest_id: Optional[str] = None,
         now: Optional[datetime] = None,
+        authorization_history: Optional[tuple[Any, ...]] = None,
+        authorization_complete: bool = False,
+        target_reader: Any = None,
     ) -> tuple[SignedHandoffEnvelopeV2, Path]:
         """Publish a signed v2 handoff to ``agent:<target_harness>@<workspace-digest>``."""
         if self.bridge is None:
@@ -586,6 +708,9 @@ class HandoffMailbox:
             ttl_seconds=ttl_seconds,
             manifest_id=mid,
             now=now,
+            authorization_history=authorization_history,
+            authorization_complete=authorization_complete,
+            target_reader=target_reader,
         )
         # Serialize same-ID publications with an interprocess lock before
         # writing the envelope and committing SQLite grants, so concurrent
@@ -733,6 +858,8 @@ class HandoffMailbox:
         expected_revision: Optional[str] = None,
         extra_pak_dirs: Sequence[Path] = (),
         now: Optional[datetime] = None,
+        authorization_effect: Any = None,
+        authorization_current: Optional[Callable[[], Any]] = None,
     ) -> ClaimedHandoff:
         """Verify an exact-ID signed v2 handoff against *binding* and claim into *claim_session_id*."""
         if self.bridge is None:
@@ -775,6 +902,8 @@ class HandoffMailbox:
             expected_revision=expected_revision,
             expected_manifest_id=exact_id,
             now=now,
+            authorization_effect=authorization_effect,
+            authorization_current=authorization_current,
         )
 
 

@@ -155,6 +155,22 @@ def _validate_history(
     return active
 
 
+def _serialize_instruction(row: Instruction) -> str:
+    """Canonical JSON encoding of one validated Instruction row."""
+    item = [
+        row.role,
+        row.turn,
+        row.authority,
+        row.effect.action,
+        row.effect.target,
+        list(row.conditions),
+        row.expires.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+        row.state,
+        row.supersedes,
+    ]
+    return json.dumps(item, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
 def history_digest(history: tuple[Instruction, ...]) -> str:
     """Canonical SHA-256 digest binding a validated host authorization history without disclosure."""
     if _validate_history(history) is None:
@@ -162,22 +178,13 @@ def history_digest(history: tuple[Instruction, ...]) -> str:
             "invalid_authorization_history",
             "Authorization history is incomplete or malformed.",
         )
-    rows = [
-        [
-            row.role,
-            row.turn,
-            row.authority,
-            row.effect.action,
-            row.effect.target,
-            list(row.conditions),
-            row.expires.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
-            row.state,
-            row.supersedes,
-        ]
-        for row in history
-    ]
-    wire = json.dumps(rows, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-    return hashlib.sha256(wire.encode("utf-8")).hexdigest()
+    hasher = hashlib.sha256(b"[")
+    for idx, row in enumerate(history):
+        if idx:
+            hasher.update(b",")
+        hasher.update(_serialize_instruction(row).encode("utf-8"))
+    hasher.update(b"]")
+    return hasher.hexdigest()
 
 
 def export_handoff_for_reader(
@@ -236,6 +243,9 @@ def export_handoff_for_reader(
         )
 
     exported = dict(pak)
+    # Mark authority as host-policy-gated so pre-patch v1 handoff_evidence readers
+    # (which require authority == "llm_generated") also fail closed without updates.
+    exported["authority"] = "host_policy_gated"
     exported[AUTHORIZATION_CONTROL_FIELD] = {
         "schema_version": AUTHORIZATION_RECORD_SCHEMA_VERSION,
         "required_capability": AUTHORIZATION_RECORD_CAPABILITY,
@@ -249,11 +259,18 @@ def export_handoff_for_reader(
     return exported
 
 
-def _check_authorization_control(pak: Mapping[str, Any], history: tuple[Instruction, ...]) -> bool:
-    """Verify wire-level ``authorization_control`` against the host's append-only history."""
-    if AUTHORIZATION_CONTROL_FIELD not in pak:
+def _check_authorization_control(
+    pak: Mapping[str, Any],
+    history: tuple[Instruction, ...],
+    manifest_ctrl: Mapping[str, Any] | None = None,
+) -> bool:
+    """Verify wire-level ``authorization_control`` in O(N) against append-only host history."""
+    pak_ctrl = pak.get(AUTHORIZATION_CONTROL_FIELD)
+    if manifest_ctrl is None and pak_ctrl is None:
         return True
-    ctrl = pak[AUTHORIZATION_CONTROL_FIELD]
+    if manifest_ctrl is not None and pak_ctrl is not None and dict(manifest_ctrl) != dict(pak_ctrl):
+        return False
+    ctrl = manifest_ctrl if manifest_ctrl is not None else pak_ctrl
     if not isinstance(ctrl, Mapping) or set(ctrl.keys()) != _CONTROL_KEYS:
         return False
     if (
@@ -266,13 +283,21 @@ def _check_authorization_control(pak: Mapping[str, Any], history: tuple[Instruct
         or type(ctrl["history_digest"]) is not str
     ):
         return False
+    if _validate_history(history) is None:
+        return False
     expected = ctrl["history_digest"]
-    for prefix_len in range(1, len(history) + 1):
-        prefix = history[:prefix_len]
-        if history_digest(prefix) == expected:
-            if ctrl["restriction_present"] and not any(
-                row.state in ("withdrawn", "blocked", "limited") for row in prefix
-            ):
+    hasher = hashlib.sha256(b"[")
+    saw_restriction = False
+    for idx, row in enumerate(history):
+        if idx:
+            hasher.update(b",")
+        hasher.update(_serialize_instruction(row).encode("utf-8"))
+        if row.state in ("withdrawn", "blocked", "limited"):
+            saw_restriction = True
+        snapshot = hasher.copy()
+        snapshot.update(b"]")
+        if snapshot.hexdigest() == expected:
+            if ctrl["restriction_present"] and not saw_restriction:
                 return False
             return True
     return False
@@ -331,9 +356,14 @@ def _usable_task(pak: Mapping[str, Any], scope: Scope) -> bool:
         and data.get("objective_shortened") is False
         and complete(task)
         and data.get("uncertain_effects") == []
+        and data.get("constraints_shortened", False) is False
         and all(
             type(data.get(key)) is int and data[key] == 0
             for key in ("candidates_omitted", "attachments_omitted", "follow_ups_omitted")
+        )
+        and (
+            "constraints_omitted" not in data
+            or (type(data.get("constraints_omitted")) is int and data["constraints_omitted"] == 0)
         )
     )
 
@@ -380,7 +410,9 @@ def load_for_review(
             manifest.source_session != scope.source_session
             or manifest.continuation_pak_sha256 != record.pak_sha256
             or not _usable_task(manifest.continuation_pak, scope)
-            or not _check_authorization_control(manifest.continuation_pak, record.history)
+            or not _check_authorization_control(
+                manifest.continuation_pak, record.history, manifest.authorization_control
+            )
             or not _may_request(record, at)
         ):
             return None

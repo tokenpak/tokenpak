@@ -484,9 +484,17 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
         generation = getattr(args, "generation", None)
         seed_digest = getattr(args, "seed_digest", None) or ""
         expires_at = getattr(args, "expires_at", None)
-        if generation is None or not seed_digest or not destination or expires_at is None:
+        confirmation_digest = getattr(args, "confirmation_digest", None) or ""
+        if (
+            generation is None
+            or not seed_digest
+            or not destination
+            or expires_at is None
+            or not confirmation_digest
+        ):
             print(
-                "Error: --confirm requires --destination, --generation, --seed-digest, and --expires-at.",
+                "Error: --confirm requires --destination, --generation, --seed-digest, "
+                "--expires-at, and --confirmation-digest.",
                 file=sys.stderr,
             )
             return 2
@@ -496,6 +504,7 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
             seed_digest=str(seed_digest),
             destination=str(destination),
             expires_at=float(expires_at),
+            confirmation_digest=str(confirmation_digest),
         )
         out_path = getattr(args, "out", None)
         deliver_fn = None
@@ -512,6 +521,7 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
             deliver_fn = _deliver_file
         res = confirm_held_transfer(
             binding,
+            expected_destination=str(destination),
             audit_db_path=db_path,
             transfer_dir=transfer_dir,
             deliver=deliver_fn,
@@ -710,6 +720,11 @@ def build_reroute_parser(sub: Any) -> None:
     p_xfer.add_argument("--generation", type=int, default=None, help="Bound hold generation")
     p_xfer.add_argument("--seed-digest", default="", help="Bound SHA-256 seed digest")
     p_xfer.add_argument("--expires-at", type=float, default=None, help="Bound hold expiry epoch")
+    p_xfer.add_argument(
+        "--confirmation-digest",
+        default="",
+        help="Authoritative SHA-256 binding hold ID, generation, seed digest, destination, and expiry",
+    )
     p_xfer.add_argument("--db", default=None, help="Path to spend_guard.db")
     p_xfer.add_argument(
         "--transfer-dir", default=None, help="Directory for committed transfer seeds"

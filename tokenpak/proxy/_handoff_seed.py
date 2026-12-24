@@ -197,6 +197,33 @@ _CONSTRAINT = re.compile(
     r"|(?:하지\s*마|금지|만\s*사용|절대)",
     re.I,
 )
+_CJK_QUESTION_END = re.compile(
+    r"(?:吗|呢|ですか|ますか|でしょうか|나요|까요|습니까)\s*[.!?。！？]*$"
+)
+_POLITE_REQUEST = re.compile(
+    r"^\s*(?:por favor|please|s['’]il vous plaît|s['’]il te plaît|bitte|お願(?:いします|い)|请|부탁)\b",
+    re.I,
+)
+_WIN_BACKSLASH = re.compile(r"(?:[A-Za-z]:\\|\.\\|\.\.\\)")
+
+
+def _is_question(text: str) -> bool:
+    """Whether *text* is phrased as a question rather than an affirmative permission grant."""
+    stripped = text.strip()
+    return (
+        stripped.startswith(("¿", "؟"))
+        or stripped.endswith(("?", "？"))
+        or bool(_CJK_QUESTION_END.search(stripped))
+    )
+
+
+def _is_grant(text: str) -> bool:
+    """Whether *text* is an affirmative permission grant rather than an interrogative/polite request."""
+    if _is_question(text) or _POLITE_REQUEST.match(text):
+        return False
+    return _GRANT.search(text) is not None
+
+
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[。！？；])\s*|\n+|;\s*")
 _INLINE_REASONING = re.compile(r"<(think|thinking|reasoning)>.*?(?:</\1>|\Z)", re.S | re.I)
 
@@ -230,6 +257,8 @@ class HandoffSeed:
     candidates: tuple[str, ...] = ()
     candidates_omitted: int = 0
     constraints: tuple[str, ...] = ()
+    constraints_omitted: int = 0
+    constraints_shortened: bool = False
     reported_state: tuple[str, ...] = ()
     recorded_steps: tuple[str, ...] = ()
     unfinished_work: tuple[str, ...] = ()
@@ -253,6 +282,8 @@ class HandoffSeed:
             "candidates": list(self.candidates),
             "candidates_omitted": self.candidates_omitted,
             "constraints": list(self.constraints),
+            "constraints_omitted": self.constraints_omitted,
+            "constraints_shortened": self.constraints_shortened,
             "recorded_steps": list(self.recorded_steps),
             "unfinished_work": list(self.unfinished_work),
             "uncertain_effects": list(self.uncertain_effects),
@@ -289,6 +320,7 @@ class _Conversation:
     replies: list[_Reply] = field(default_factory=list)
     statements: list[tuple[int, str]] = field(default_factory=list)
     calls: list[_Call] = field(default_factory=list)
+    attachments: list[tuple[int, int]] = field(default_factory=list)
     hidden: bool = False  # the request does not hold its earlier messages
 
 
@@ -483,8 +515,10 @@ def _read(body: Mapping[str, Any]) -> _Conversation:
                 elif str(block.get("type")).endswith(("image", "file", "document", "image_url")):
                     attachments += 1
             replies = [_Reply(at, text, approved) for text, approved in texts if text]
-            if replies:
-                replies[0].attachments = attachments
+            if attachments:
+                found.attachments.append((at, attachments))
+                if replies:
+                    replies[0].attachments = attachments
             found.replies.extend(replies)
         elif role == "assistant":
             parts = []
@@ -600,7 +634,10 @@ def _programs(command: object) -> str:
         command = command[-1] if len(command) > 2 and command[1].startswith("-") else command[0]
     if not isinstance(command, str):
         return ""
-    lexer = shlex.shlex(command[:2_000], posix=True, punctuation_chars=True)
+    win_mode = _WIN_BACKSLASH.search(command[:2_000]) is not None
+    lexer = shlex.shlex(command[:2_000], posix=not win_mode, punctuation_chars=True)
+    if win_mode:
+        lexer.wordchars += r":\/.-+@~="
     names: list[str] = []
     first = True  # the next word starts a command
     parent = ""
@@ -611,14 +648,16 @@ def _programs(command: object) -> str:
             if set(word) <= set("();<>|&"):
                 first, parent = not set(word) & set("<>"), ""
             elif first and not _ASSIGNMENT.match(word):
-                name = re.split(r"[\\/]", word)[-1]
+                clean_word = word.strip("\"'") if win_mode else word
+                name = re.split(r"[\\/]", clean_word)[-1]
                 if not _PROGRAM.fullmatch(name):
                     break
                 names.append(name)
                 first, parent = False, name if name in _SUBCOMMANDS else ""
             elif parent:
-                if re.fullmatch(r"[a-z][a-z-]{1,20}", word):
-                    names[-1] = f"{parent} {word}"
+                clean_word = word.strip("\"'") if win_mode else word
+                if re.fullmatch(r"[a-z][a-z-]{1,20}", clean_word):
+                    names[-1] = f"{parent} {clean_word}"
                 parent = ""
     except ValueError:
         pass  # An open quote. The names before it are known.
@@ -665,10 +704,28 @@ def _unique(texts: Iterator[str] | list[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(text for text in texts if text))
 
 
+def _counted(texts: list[str]) -> tuple[str, ...]:
+    """Preserve multiplicity for repeated identical unresolved tool calls."""
+    counts: dict[str, int] = {}
+    for text in texts:
+        if text:
+            counts[text] = counts.get(text, 0) + 1
+    return tuple(f"{text} (×{count})" if count > 1 else text for text, count in counts.items())
+
+
 def _change_notice(text: str) -> str:
     """Redact the whole sentence before clipping around a late correction."""
     safe = " ".join(redact_handoff_text(text).split())
     marker = _WITHDRAWAL.search(safe)
+    if marker and marker.start() > 120:
+        safe = "[shortened] " + safe[marker.start() - 20 :]
+    return _shorten(safe, 240)
+
+
+def _limit_notice(text: str) -> str:
+    """Keep a late constraint visible when it sits far into one long sentence."""
+    safe = " ".join(redact_handoff_text(text).split())
+    marker = _CONSTRAINT.search(safe)
     if marker and marker.start() > 120:
         safe = "[shortened] " + safe[marker.start() - 20 :]
     return _shorten(safe, 240)
@@ -707,11 +764,11 @@ def _current_requests(found: _Conversation) -> tuple[list[str], list[str], int]:
             ):
                 if keep and keep[-1].strip().lower() in {"stop.", "stop!"}:
                     text = keep[-1].strip() + " " + text
-                if _GRANT.search(text):
+                if _is_grant(text):
                     changes.append("Conflicting permission statements. Ask before acting.")
                 else:
                     changes.append(_change_notice(text))
-            elif _GRANT.search(text):
+            elif _is_grant(text):
                 saw_grant = True
                 changed = True
                 deadline = _GRANT_DEADLINE.search(text)
@@ -737,7 +794,7 @@ def _current_requests(found: _Conversation) -> tuple[list[str], list[str], int]:
                     changes.append("A limit may have changed. Confirm the applicable limits.")
             else:
                 if _CONSTRAINT.search(text):
-                    limit = _line(text, 240)
+                    limit = _limit_notice(text)
                     limits[limit] = None
                     if edit and limit == text:
                         edit_limits.setdefault(edit[1], set()).add(limit)
@@ -813,10 +870,13 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
     else:
         reason = "earlier_messages_missing" if found.hidden else "request_refers_to_something_else"
 
-    replies = [reply for thread in choices for reply in thread.replies]
     # Keep the most recent change ahead of ordinary limits, even when the
-    # conversation has outgrown the handoff.
-    constraints = _unique([*reversed(changes), *limits])[:12]
+    # conversation has outgrown the handoff, and explicitly account for any
+    # omitted or shortened restrictions.
+    all_constraints = _unique([*reversed(changes), *limits])
+    constraints = all_constraints[:12]
+    constraints_omitted = max(0, len(all_constraints) - len(constraints))
+    constraints_shortened = any("[shortened]" in item for item in constraints)
     # Even a later assistant reply or proposed plan can quote an obsolete
     # instruction. Keep actual tool outcomes, never resubmit those proposals.
     statements = (
@@ -849,6 +909,8 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
         candidates=candidates,
         candidates_omitted=max(0, len(openers) - _MOST_CANDIDATES),
         constraints=constraints,
+        constraints_omitted=constraints_omitted,
+        constraints_shortened=constraints_shortened,
         reported_state=_unique(
             [
                 _shorten(" ".join([s.strip() for s in t.splitlines() if s.strip()][:3]), 320)
@@ -857,9 +919,9 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
         ),
         recorded_steps=_unique([*(f"Plan: {item}" for item in completed), *recorded])[-20:],
         unfinished_work=_unique(open_items)[:20],
-        uncertain_effects=_unique(uncertain),
+        uncertain_effects=_counted(uncertain),
         files=_unique([path for text in texts for path in _iter_file_paths(text)])[:20],
-        attachments_omitted=sum(reply.attachments for reply in replies),
+        attachments_omitted=sum(count for at, count in found.attachments if at >= since),
     )
 
 
@@ -888,12 +950,14 @@ def render_seed(
         request = (
             "Instructions changed. Ask the user to confirm the current task and limits.\n" + request
         )
-    shown = "\n".join([request, *seed.follow_ups])
     closing = "\nEarlier approvals are not part of this handoff."
     if seed.attachments_omitted:
         closing = f"\nAttachments that are not included: {seed.attachments_omitted}." + closing
 
     follow_ups = [f"- {_shorten(text, 400)}" for text in reversed(seed.follow_ups)]
+    # Deduplicate limits strictly against the rendered request text in parts[1],
+    # never against unrendered 600-char follow-up metadata that may be clipped or dropped.
+    shown = request
     # (place in the text, heading, entries), the most important first.
     sections: list[tuple[int, str, list[str]]] = [
         (
@@ -932,11 +996,13 @@ def render_seed(
                 break
             block += f"\n{entry}"
             kept += 1
-        if not kept and place != 5:
+        extra_omitted = seed.constraints_omitted if place == 3 else 0
+        if not kept and place != 5 and not extra_omitted:
             continue
-        if kept < len(entries):
-            block += f"\n- {len(entries) - kept} more not listed"
-        if entries:
+        total_omitted = (len(entries) - kept) + extra_omitted
+        if total_omitted > 0:
+            block += f"\n- {total_omitted} more not listed"
+        if entries or extra_omitted:
             parts[place] = block
             used += 1 + len(block)
     return "\n".join([*header, *(parts[place] for place in sorted(parts))])

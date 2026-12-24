@@ -65,7 +65,7 @@ The preview (`tokenpak reroute pack`, the local endpoint and the `402` answer) a
 
 TokenPak omits the handoff when its credential check finds a credential and redacts personal contact details. It leaves out reasoning, tool output, tool arguments and earlier approvals. A tool call shows only its name with a file, a description or the names of the programs.
 
-If two requests have no clear relation, or if no request is visible, the handoff does not choose one. It says `Not selected` and lists the requests, and `reroute_metadata.objective_status` is `needs_selection`. To start a new task clearly, begin with words such as `New task:` or `Switch gears to`. A request without a visible task does not replace the saved handoff of its session.
+If two requests have no clear relation, or if no request is visible, the handoff does not choose one. It says `Not selected` and lists the requests, and `reroute_metadata.objective_status` is `needs_selection`. To start a new task clearly, begin with words such as `New task:` or `Switch gears to`. A request without a visible task does not replace a saved handoff of the same session that already holds a task or candidate requests (an older file that stored only a control reply such as `yes` is replaced).
 
 ---
 
@@ -131,7 +131,7 @@ Optional fields:
 | `session_id` | The session that the ledger looks up: at most 256 printable characters, another value gives HTTP 400. A header that names a session, such as `X-TokenPak-Session`, wins |
 | `horizon_turns`, `drift`, `history_tokens`, `system_tokens` | Numbers that replace the ones TokenPak finds |
 
-If you send both names of a field, the first one counts, unless it is `null`. A request from a web page, or from a program with the `User-Agent` of a browser, gets an answer, but TokenPak writes no file for it. A question about a session that has only one message does not replace the Handoff Pak that a live request of this session wrote. A live request replaces it, unless that request shows no task.
+If you send both names of a field, the first one counts, unless it is `null`. A request from a web page, or from a program with the `User-Agent` of a browser, gets an answer, but TokenPak writes no file for it. A question about a session that has only one message does not replace the Handoff Pak that a live request of this session wrote. A live request replaces it, unless that request shows no task and the saved handoff of this session already holds a task or candidate requests.
 
 ### Credentials in a handoff
 
