@@ -248,6 +248,8 @@ class _Connection:
         evidence: TaskEvidence | None = None,
         updates: UpdateOptions | None = None,
         independent_review: bool = True,
+        store_id: str | None = None,
+        create_if_missing: bool | None = None,
     ) -> _Connection:
         """Only the host can create this dedicated local task connection."""
         from tokenpak.companion._task_discovery import TaskDiscovery
@@ -265,6 +267,8 @@ class _Connection:
             presentation=presentation,
             evidence=evidence,
             updates=updates,
+            store_id=store_id,
+            create_if_missing=create_if_missing,
         )
         connection._discovery = TaskDiscovery(messages.mailbox.session, source, independent_review)
         connection._messages = messages

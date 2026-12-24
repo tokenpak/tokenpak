@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
@@ -27,7 +28,16 @@ _T = TypeVar("_T")
 _EVENT_ID = re.compile("[a-f0-9]{64}")
 _PAGE = 50
 
+
+class MailboxUnavailableError(sqlite3.OperationalError):
+    """An established task mailbox store is missing, uninitialized, or mismatched."""
+
+
 _SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS task_store_meta (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        store_id TEXT NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS task_events (
         scope TEXT NOT NULL, seq INTEGER NOT NULL,
         event_id TEXT NOT NULL, thread_id TEXT NOT NULL, parent_id TEXT,
@@ -139,27 +149,67 @@ class Message:
 
 
 @contextmanager
-def _transaction(path: Path) -> Iterator[sqlite3.Connection]:
+def _transaction(
+    path: Path,
+    *,
+    create: bool = True,
+    expected_store_id: str | None = None,
+    observed_store_id: list[str] | None = None,
+) -> Iterator[sqlite3.Connection]:
     # Serialize duplicate detection, per-task sequence allocation and linking,
     # including simultaneous first use from separate SQLite connections.
     # The host supplies a private directory. Also restrict the new file on
     # systems where a permissive umask would otherwise allow other users.
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-    except FileExistsError:
-        pass
-    except OSError as error:
-        raise sqlite3.OperationalError("Unable to create the message log") from error
+    if expected_store_id is not None:
+        create = False
+    if create:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        except FileExistsError:
+            pass
+        except OSError as error:
+            raise sqlite3.OperationalError("Unable to create the message log") from error
+        else:
+            os.close(fd)
+        resolved = path.resolve(strict=True)
+        conn = _sqlite.connect(resolved, wait_ms=1000)
     else:
-        os.close(fd)
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError as error:
+            raise MailboxUnavailableError("Established mailbox store unavailable") from error
+        if not resolved.is_file():
+            raise MailboxUnavailableError("Established mailbox store unavailable")
+        try:
+            conn = _sqlite.connect(f"{resolved.as_uri()}?mode=rw", wait_ms=1000, uri=True)
+        except sqlite3.OperationalError as error:
+            raise MailboxUnavailableError("Established mailbox store unavailable") from error
+
     # Keep the wait short under the policy lock. A busy writer gets a visible
     # error and can retry the same ID. Use one WAL path for aliases.
-    with closing(_sqlite.connect(path.resolve(strict=True), wait_ms=1000)) as db:
+    with closing(conn) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA synchronous=FULL")
         with _sqlite._write_transaction(db):
-            for statement in _SCHEMA:
-                db.execute(statement)
+            if create:
+                for statement in _SCHEMA:
+                    db.execute(statement)
+                db.execute(
+                    "INSERT OR IGNORE INTO task_store_meta(singleton,store_id) VALUES (1,?)",
+                    (secrets.token_hex(32),),
+                )
+            try:
+                meta = db.execute(
+                    "SELECT store_id FROM task_store_meta WHERE singleton=1"
+                ).fetchone()
+            except sqlite3.OperationalError as error:
+                raise MailboxUnavailableError("Established mailbox store unavailable") from error
+            if meta is None or type(meta[0]) is not str or not _EVENT_ID.fullmatch(meta[0]):
+                raise MailboxUnavailableError("Established mailbox store unavailable")
+            if expected_store_id is not None and meta[0] != expected_store_id:
+                raise MailboxUnavailableError("Mailbox store identity mismatch")
+            if observed_store_id is not None:
+                observed_store_id.append(meta[0])
             yield db
 
 
@@ -167,9 +217,10 @@ def _append(db: sqlite3.Connection, draft: Draft) -> str:
     scope, sender, recipient = _key(draft.task), _key(draft.sender), _key(draft.recipient)
     event = draft.event_id
     thread = draft.thread_id or event
-    content = (recipient, draft.kind, draft.body, draft.revision, draft.parent_id, thread)
+    version = str(draft.version)
+    content = (recipient, draft.kind, draft.body, draft.revision, draft.parent_id, thread, version)
     existing = db.execute(
-        """SELECT recipient,kind,body,revision,parent_id,thread_id
+        """SELECT recipient,kind,body,revision,parent_id,thread_id,version
            FROM task_events WHERE scope=? AND sender=? AND retry=?""",
         (scope, sender, draft.retry_id),
     ).fetchone()
@@ -183,9 +234,9 @@ def _append(db: sqlite3.Connection, draft: Draft) -> str:
     ).fetchone()[0]
     db.execute(
         """INSERT INTO task_events
-           (scope,seq,event_id,sender,retry,version,recipient,kind,body,revision,parent_id,thread_id)
+           (scope,seq,event_id,sender,retry,recipient,kind,body,revision,parent_id,thread_id,version)
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (scope, sequence, event, sender, draft.retry_id, str(draft.version), *content),
+        (scope, sequence, event, sender, draft.retry_id, *content),
     )
     # Unknown, inaccessible and mismatched parents all leave the reply private.
     # Once a chain reaches its root, make it visible together at the current
@@ -216,6 +267,31 @@ def _append(db: sqlite3.Connection, draft: Draft) -> str:
 class TaskMailbox:
     """A private handler for one verified task binding and an explicit local database."""
 
+    @classmethod
+    def provision(cls, path: Path) -> str:
+        """Explicitly provision a brand-new private mailbox database and return its store ID."""
+        if not isinstance(path, Path) or not path.is_absolute():
+            raise ValueError("Expected an absolute path in the host's private directory")
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        except FileExistsError:
+            raise FileExistsError("Mailbox database already exists") from None
+        except OSError as error:
+            raise sqlite3.OperationalError("Unable to create the message log") from error
+        else:
+            os.close(fd)
+        observed: list[str] = []
+        try:
+            with _transaction(path, create=True, observed_store_id=observed):
+                pass
+        except BaseException:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return observed[0]
+
     def __init__(
         self,
         path: Path,
@@ -225,23 +301,50 @@ class TaskMailbox:
         version: int,
         *,
         current_session: Callable[[], str],
+        store_id: str | None = None,
+        create_if_missing: bool | None = None,
     ) -> None:
         if not isinstance(path, Path) or not path.is_absolute():
             raise ValueError("Expected an absolute path in the host's private directory")
+        if store_id is not None:
+            _event_id(store_id)
+        if create_if_missing is not None and type(create_if_missing) is not bool:
+            raise ValueError("Invalid mailbox provisioning flag")
+        if store_id is not None and create_if_missing is True:
+            raise ValueError("Cannot provision when reopening an established store ID")
         self._session: TaskSession = service.bind(
             task, actor, version, current_session=current_session
         )
         self._path = path
         self._task, self._actor, self._version = task, actor, version
         self._scope, self._recipient = _key(task), _key(actor)
+        self._store_id: str | None = store_id
+        self._create_if_missing: bool = (
+            (store_id is None) if create_if_missing is None else create_if_missing
+        )
         self._last_hint: tuple[tuple[str, ...], int] = ((), 0)
+
+    @property
+    def store_id(self) -> str | None:
+        """Stable store identity once provisioned or observed."""
+        return self._store_id
 
     def _run(
         self, operation: Callable[[sqlite3.Connection], _T], recipient: Actor | None = None
     ) -> _T:
         def checked() -> _T:
-            with _transaction(self._path) as db:
-                return operation(db)
+            observed: list[str] = []
+            allow_create = self._create_if_missing and self._store_id is None
+            with _transaction(
+                self._path,
+                create=allow_create,
+                expected_store_id=self._store_id,
+                observed_store_id=observed,
+            ) as db:
+                result = operation(db)
+            if self._store_id is None and observed:
+                self._store_id = observed[0]
+            return result
 
         right = Right.READ if recipient is None else Right.SEND
         return self._session.run(right, self._task.task_id, checked, recipient=recipient)
@@ -377,7 +480,7 @@ class TaskMailbox:
     def unread_hint(self, *, repeat: bool = False) -> dict | None:
         """Probe only current unread IDs. The ninth row signals a larger backlog."""
 
-        def check(db: sqlite3.Connection) -> dict | None:
+        def check(db: sqlite3.Connection) -> tuple[tuple[str, ...], int]:
             events = tuple(
                 row[0]
                 for row in db.execute(
@@ -390,13 +493,13 @@ class TaskMailbox:
             )
             for event in events:
                 _event_id(event)
-            snapshot = events[:8], len(events)
-            previous, self._last_hint = self._last_hint, snapshot
-            if not events or (not repeat and snapshot == previous):
-                return None
-            return {"event_ids": list(events[:8]), "unread_at_least": len(events)}
+            return events[:8], len(events)
 
-        return self._run(check)
+        snapshot = self._run(check)
+        previous, self._last_hint = self._last_hint, snapshot
+        if not snapshot[1] or (not repeat and snapshot == previous):
+            return None
+        return {"event_ids": list(snapshot[0]), "unread_at_least": snapshot[1]}
 
     def pull(self, event_id: str) -> Message:
         """An ID from a hint grants no rights. Recheck the incoming audience."""
@@ -467,7 +570,34 @@ class TaskMailbox:
         def advance(db):
             position = self._position(db, device)
             if position == ids[-1]:
-                return  # The commit succeeded but the response could have been lost.
+                pos_row = db.execute(
+                    """SELECT linked_at,depth,seq FROM task_events
+                       WHERE scope=? AND recipient=? AND event_id=? AND linked_at IS NOT NULL""",
+                    (self._scope, self._recipient, position),
+                ).fetchone()
+                if pos_row is None:
+                    raise ValueError("Page changed or incomplete, synchronize again")
+                recent = tuple(
+                    row[0]
+                    for row in db.execute(
+                        """SELECT event_id FROM task_events
+                           WHERE scope=? AND recipient=? AND linked_at IS NOT NULL
+                             AND (linked_at,depth,seq) <= (?,?,?)
+                           ORDER BY linked_at DESC,depth DESC,seq DESC
+                           LIMIT ?""",
+                        (
+                            self._scope,
+                            self._recipient,
+                            pos_row[0],
+                            pos_row[1],
+                            pos_row[2],
+                            len(ids),
+                        ),
+                    )
+                )[::-1]
+                if recent != ids:
+                    raise ValueError("Page changed or incomplete, synchronize again")
+                return  # The commit succeeded and the full contiguous page matches.
             batch = self._page(db, limit=len(ids), after=position)
             if tuple(message.event_id for message in batch) != ids:
                 raise ValueError("Page changed or incomplete, synchronize again")

@@ -289,13 +289,17 @@ def test_expiry_reassignment_and_offline_retries_recheck_rights(path):
     with pytest.raises(PermissionError):
         fresh.send(replace(FIRST, version=2))
     service.replace(policy(version=3))
-    assert (
-        mailbox(path, service=service, version=3).send(replace(FIRST, version=3)) == FIRST.event_id
-    )
+    v3_sender = mailbox(path, service=service, version=3)
+    # Cross-version reuse of a committed retry ID must conflict rather than returning a v1 event.
+    with pytest.raises(ValueError, match="Conflicting retry"):
+        v3_sender.send(replace(FIRST, version=3))
+    v3_draft = replace(FIRST, retry_id="retry-v3", version=3)
+    assert v3_sender.send(v3_draft) == v3_draft.event_id
+    assert v3_sender.send(v3_draft) == v3_draft.event_id
     with pytest.raises(PermissionError):
         reader.inbox()
     new = mailbox(path, B, service=service, version=3)
-    assert ids(new.inbox()) == (FIRST.event_id,)
+    assert ids(new.inbox()) == (FIRST.event_id, v3_draft.event_id)
     clock[0] = 200
     with pytest.raises(PermissionError):
         new.inbox()
@@ -463,3 +467,122 @@ def test_bounds_and_ambiguous_links(path):
         with pytest.raises(ValueError):
             box.confirm_sync("desktop", batch)
     assert not path.exists()
+
+
+def test_cross_version_retry_conflict_rejected_while_same_version_stays_idempotent(path):
+    """Same-version retries stay idempotent; cross-version reuse of a committed retry ID conflicts."""
+    service = authority()
+    v1_sender = mailbox(path, A, service=service, version=1)
+    assert v1_sender.send(FIRST) == FIRST.event_id
+    # Same version, identical draft -> idempotent.
+    assert v1_sender.send(FIRST) == FIRST.event_id
+
+    service.replace(policy(version=2))
+    v2_sender = mailbox(path, A, service=service, version=2)
+    with pytest.raises(ValueError, match="Conflicting retry"):
+        v2_sender.send(replace(FIRST, version=2))
+    # Original v1 row remains intact; v2 evidence_target cannot match the v1 event.
+    v2_reader = mailbox(path, B, service=service, version=2)
+    with pytest.raises(PermissionError):
+        v2_reader.evidence_target(FIRST.event_id)
+
+
+def test_established_mailbox_disappearance_and_swap_fail_without_recreating_db(path):
+    """Once provisioned or established, a missing or replaced DB errors instead of becoming empty."""
+    from tokenpak.companion._task_events import MailboxUnavailableError
+
+    # 1. Explicit provisioning returns a stable store_id; re-provisioning fails.
+    store_id = TaskMailbox.provision(path)
+    assert len(store_id) == 64
+    with pytest.raises(FileExistsError):
+        TaskMailbox.provision(path)
+
+    service = authority()
+    sender = TaskMailbox(
+        path, service, TASK, A, 1, current_session=lambda: A.session, store_id=store_id
+    )
+    reader = TaskMailbox(
+        path, service, TASK, B, 1, current_session=lambda: B.session, store_id=store_id
+    )
+    assert sender.store_id == store_id == reader.store_id
+    sender.send(FIRST)
+    assert ids(reader.inbox()) == (FIRST.event_id,)
+
+    # 2. Delete the established DB: reads, hints, syncs, and sends MUST raise and NOT recreate the file.
+    for suffix in ("", "-wal", "-shm"):
+        target = path.with_name(path.name + suffix)
+        if target.exists():
+            target.unlink()
+    assert not path.exists()
+    for op in (
+        reader.inbox,
+        lambda: reader.sync("laptop"),
+        reader.unread_hint,
+        lambda: sender.send(replace(FIRST, retry_id="after-loss")),
+    ):
+        with pytest.raises(MailboxUnavailableError):
+            op()
+    assert not path.exists()
+
+    # 3. Reopening with persisted store_id or create_if_missing=False across restart also fails closed.
+    restarted = TaskMailbox(
+        path, service, TASK, B, 1, current_session=lambda: B.session, store_id=store_id
+    )
+    with pytest.raises(MailboxUnavailableError):
+        restarted.inbox()
+    assert not path.exists()
+
+    no_create = TaskMailbox(
+        path, service, TASK, B, 1, current_session=lambda: B.session, create_if_missing=False
+    )
+    with pytest.raises(MailboxUnavailableError):
+        no_create.inbox()
+    assert not path.exists()
+
+    # 4. Replacing the missing DB with a brand-new empty DB fails store-identity verification!
+    replacement_id = TaskMailbox.provision(path)
+    assert replacement_id != store_id
+    with pytest.raises(MailboxUnavailableError):
+        restarted.inbox()
+    with pytest.raises(MailboxUnavailableError):
+        reader.sync("laptop")
+
+
+def test_confirm_sync_validates_full_contiguous_page_on_idempotent_retry(path):
+    """Idempotent confirm_sync must reject bogus prefixes even when the final event ID matches."""
+    sender, reader = mailbox(path), mailbox(path, B)
+    one, two, three = [sender.send(replace(FIRST, retry_id=f"c-{i}")) for i in range(3)]
+    reader.confirm_sync("phone", (one, two))
+    # Exact contiguous page retry succeeds.
+    reader.confirm_sync("phone", (one, two))
+    # Forged / non-contiguous prefixes ending at `two` MUST be rejected.
+    for bogus in (("0" * 64, two), (two, two), (three, two), (one, three, two)):
+        with pytest.raises(ValueError, match="incomplete"):
+            reader.confirm_sync("phone", bogus)
+    assert ids(reader.sync("phone")) == (three,)
+
+
+def test_unread_hint_does_not_advance_suppression_state_on_transaction_failure(path, monkeypatch):
+    """A failed transaction inside unread_hint must not suppress the next successful hint."""
+    from tokenpak.companion import _task_events
+
+    sender, reader = mailbox(path), mailbox(path, B)
+    event = sender.send(FIRST)
+    real_tx = _task_events._transaction
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def fail_on_commit(db_path, **kwargs):
+        with real_tx(db_path, **kwargs) as db:
+            yield db
+            raise sqlite3.OperationalError("simulated hint read failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_task_events, "_transaction", fail_on_commit)
+        with pytest.raises(sqlite3.OperationalError, match="simulated hint read failure"):
+            reader.unread_hint()
+
+    # Subsequent healthy unread_hint MUST still emit the event (not suppressed!).
+    assert reader.unread_hint() == {"event_ids": [event], "unread_at_least": 1}
+    assert reader.unread_hint() is None

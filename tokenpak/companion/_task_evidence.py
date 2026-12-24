@@ -156,7 +156,7 @@ class TaskEvidence:
         body = bridge.resolve_claimed_artifact(
             pin.artifact, claim_session_id=claim, max_bytes=_MAX_BYTES
         )
-        if len(body) != manifest.artifacts[0].bytes_len:
+        if len(body) != manifest.artifacts[0].bytes_len or sha256(body).hexdigest() != pin.artifact:
             raise PermissionError("Evidence unavailable")
         # Include source withdrawals and trust changes during the bounded pull.
         claim_all()

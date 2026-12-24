@@ -366,3 +366,14 @@ def test_orphan_reply_is_not_retrievable_until_linked_to_its_parent(setup):
     assert claims(case) == 0
     case.client.connection._messages.mailbox.send(parent)
     assert case.client.call("cli", "evidence", ARGS)["body"] == TEXT
+
+
+def test_resolve_verifies_body_sha256_locally_against_pinned_artifact(setup, monkeypatch):
+    """Local SHA-256 verification rejects substituted bytes even when byte length matches."""
+    case = setup()
+    original_bytes = TEXT.encode("utf-8")
+    tampered = b"X" * len(original_bytes)
+    assert len(tampered) == len(original_bytes) and tampered != original_bytes
+    monkeypatch.setattr(ContextBridge, "resolve_claimed_artifact", lambda self, *a, **kw: tampered)
+    case.client.call("cli", "evidence", ARGS, denied=True)
+    assert not case.records[-1].allowed and case.records[-1].action == "evidence"
