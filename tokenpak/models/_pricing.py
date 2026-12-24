@@ -15,8 +15,15 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from math import isfinite
 
-_ISO_OFFSET_SUFFIX = re.compile(
-    r"[+-](\d{2})(?::?(\d{2})(?::?(\d{2})(?:[.,]\d+)?)?)?$",
+_PRICING_TIMESTAMP_RE = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2})[Tt ]"
+    r"(?P<time>\d{2}:\d{2}(?::\d{2}(?:[.,](?P<time_frac>\d+))?)?)"
+    r"(?P<tz>Z|"
+    r"(?P<sign>[+-])(?P<tz_h>\d{2})"
+    r"(?:"
+    r":(?P<tz_m_ext>\d{2})(?::(?P<tz_s_ext>\d{2})(?:[.,](?P<tz_f_ext>\d+))?)?"
+    r"|(?P<tz_m_bas>\d{2})(?:(?P<tz_s_bas>\d{2})(?:[.,](?P<tz_f_bas>\d+))?)?"
+    r")?)$",
     re.ASCII,
 )
 
@@ -366,31 +373,62 @@ class RateBand:
 
 
 def parse_pricing_timestamp(value: object) -> datetime:
-    """Parse an explicit timezone-aware source timestamp."""
+    """Parse an explicit timezone-aware source timestamp across Python 3.10+."""
     if not isinstance(value, str):
         raise ValueError("pricing timestamp must be an ISO string with timezone")
     try:
         value.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ValueError("pricing timestamp must be an ISO string with timezone") from exc
-    normalized = f"{value[:-1]}+00:00" if value.endswith("Z") else value
+    match = _PRICING_TIMESTAMP_RE.fullmatch(value)
+    if match is None:
+        raise ValueError("pricing timestamp must be an ISO string with timezone")
+
+    date_part = match.group("date")
+    raw_time = match.group("time")
+    time_frac = match.group("time_frac")
+    if time_frac is not None:
+        base_time = raw_time[:8]  # HH:MM:SS
+        time_part = f"{base_time}.{time_frac[:6].ljust(6, '0')}"
+    else:
+        time_part = raw_time
+
+    if match.group("tz") == "Z":
+        tz_part = "+00:00"
+    else:
+        sign = match.group("sign")
+        hours = int(match.group("tz_h"))
+        tz_m = (
+            match.group("tz_m_ext")
+            if match.group("tz_m_ext") is not None
+            else match.group("tz_m_bas")
+        )
+        tz_s = (
+            match.group("tz_s_ext")
+            if match.group("tz_s_ext") is not None
+            else match.group("tz_s_bas")
+        )
+        tz_f = (
+            match.group("tz_f_ext")
+            if match.group("tz_f_ext") is not None
+            else match.group("tz_f_bas")
+        )
+        minutes = int(tz_m) if tz_m is not None else 0
+        seconds = int(tz_s) if tz_s is not None else 0
+        if hours > 23 or minutes > 59 or seconds > 59:
+            raise ValueError("pricing timestamp has an out-of-range UTC offset")
+        tz_part = f"{sign}{hours:02d}:{minutes:02d}"
+        if tz_s is not None:
+            tz_part += f":{seconds:02d}"
+        if tz_f is not None:
+            tz_part += f".{tz_f[:6].ljust(6, '0')}"
+
     try:
-        result = datetime.fromisoformat(normalized)
+        result = datetime.fromisoformat(f"{date_part}T{time_part}{tz_part}")
     except ValueError as exc:
         raise ValueError("pricing timestamp must be an ISO string with timezone") from exc
     if result.tzinfo is None or result.utcoffset() is None:
         raise ValueError("pricing timestamp must include a timezone")
-    if not value.endswith("Z"):
-        # Python's datetime.fromisoformat normalizes offset minutes/seconds >= 60
-        # (for example +00:60 -> +01:00) instead of rejecting them.
-        match = _ISO_OFFSET_SUFFIX.search(value)
-        if match is None:
-            raise ValueError("pricing timestamp must include a valid UTC offset")
-        hours = int(match.group(1))
-        minutes = int(match.group(2)) if match.group(2) is not None else 0
-        seconds = int(match.group(3)) if match.group(3) is not None else 0
-        if hours > 23 or minutes > 59 or seconds > 59:
-            raise ValueError("pricing timestamp has an out-of-range UTC offset")
     return result
 
 

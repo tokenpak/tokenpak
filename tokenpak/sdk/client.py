@@ -116,7 +116,7 @@ class SessionRerouteError(TokenPakAdapterError):
         self.retryable = True
 
 
-_CONTRACT_VERSION_RE = re.compile(r"^(\d+)\.(\d+)$", re.ASCII)
+_CONTRACT_VERSION_RE = re.compile(r"^(\d{1,9})\.(\d{1,9})$", re.ASCII)
 _SUPPORTED_CONTROL_PLANE_MAJORS: dict[int, int] = {1: 1, 2: 0}
 _KNOWN_CONTROL_PLANE_ACTION_IDS: frozenset[str] = frozenset(
     {
@@ -151,18 +151,23 @@ def _classify_contract_version(raw: Any) -> tuple[str, str]:
     if raw is None:
         return ("ok", "1.0")
     if not isinstance(raw, str):
-        return ("unsupported_major", str(raw))
+        text = str(raw)
+        return ("unsupported_major", text[:64] + "..." if len(text) > 64 else text)
+    display = raw[:64] + "..." if len(raw) > 64 else raw
     match = _CONTRACT_VERSION_RE.fullmatch(raw)
     if match is None:
-        return ("unsupported_major", raw)
-    major = int(match.group(1))
-    minor = int(match.group(2))
+        return ("unsupported_major", display)
+    try:
+        major = int(match.group(1))
+        minor = int(match.group(2))
+    except ValueError:
+        return ("unsupported_major", display)
     known_minor = _SUPPORTED_CONTROL_PLANE_MAJORS.get(major)
     if known_minor is None:
-        return ("unsupported_major", raw)
+        return ("unsupported_major", display)
     if minor > known_minor:
-        return ("unknown_minor", raw)
-    return ("ok", raw)
+        return ("unknown_minor", display)
+    return ("ok", display)
 
 
 def _filter_control_plane_actions(

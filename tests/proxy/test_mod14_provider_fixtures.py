@@ -731,6 +731,11 @@ def test_endpoint_identity_separate_from_delegated_wire_format_and_grants(tmp_pa
     resp_sent = json.loads(resp_res["sent"][0]["body"])
     assert "system" not in chat_sent and chat_sent["messages"][0]["role"] == "system"
     assert "system" not in resp_sent and "[VAULT-CTX]" in resp_sent["instructions"]
+    assert chat_res["sent"][0]["headers"]["authorization"] == f"Bearer {ALPHA_CRED}"
+    assert "x-api-key" not in chat_res["sent"][0]["headers"]
+    # Client-supplied gateway key is preserved (not overwritten by configured credential).
+    assert resp_res["sent"][0]["headers"]["x-api-key"] == "foreign-gateway-header"
+    assert "authorization" not in resp_res["sent"][0]["headers"]
     assert (
         chat_res["plan_provider"]
         == chat_res["row"]["provider_usage_provider"]
@@ -742,29 +747,42 @@ def test_endpoint_identity_separate_from_delegated_wire_format_and_grants(tmp_pa
         == "custom-mod14_openai"
     )
 
-    # Google-format custom provider injects into systemInstruction with x-goog-api-key.
+    # Google-format custom provider injects into systemInstruction and sends x-goog-api-key
+    # (preserving a client header when supplied, or injecting api_key_env otherwise).
     google_cfg = _yaml("beta") + ENTRIES["alpha"].replace("format: openai", "format: google")
-    (goog_res,) = _run_proxy(
+    goog_client_res, goog_injected_res = _run_proxy(
         tmp_path / "goog",
         google_cfg,
         [
             {
-                "label": "goog",
+                "label": "goog_client_hdr",
                 "path": "http://127.0.0.1:{A}/gateway/gemini-2.5-pro:generateContent",
                 "body": GEMINI_BODY,
                 "headers": {"Host": "127.0.0.1:{A}", "x-goog-api-key": "custom-goog-hdr"},
-            }
+            },
+            {
+                "label": "goog_injected_key",
+                "path": "http://127.0.0.1:{A}/v1beta/models/gemini-2.5-pro:generateContent",
+                "body": GEMINI_BODY,
+                "headers": {"Host": "127.0.0.1:{A}"},
+            },
         ],
     )
-    assert goog_res["status"] == 200
-    goog_sent = json.loads(goog_res["sent"][0]["body"])
-    assert "[VAULT-CTX]" in json.dumps(goog_sent["systemInstruction"])
-    assert (
-        goog_res["plan_provider"]
-        == goog_res["row"]["provider_usage_provider"]
-        == "custom-mod14_openai"
-    )
-    assert goog_res["row"]["provider_usage_source"] == "unavailable"
+    for goog_res, expected_goog_key in (
+        (goog_client_res, "custom-goog-hdr"),
+        (goog_injected_res, ALPHA_CRED),
+    ):
+        assert goog_res["status"] == 200
+        goog_sent = json.loads(goog_res["sent"][0]["body"])
+        assert "[VAULT-CTX]" in json.dumps(goog_sent["systemInstruction"])
+        assert goog_res["sent"][0]["headers"]["x-goog-api-key"] == expected_goog_key
+        assert "authorization" not in goog_res["sent"][0]["headers"]
+        assert (
+            goog_res["plan_provider"]
+            == goog_res["row"]["provider_usage_provider"]
+            == "custom-mod14_openai"
+        )
+        assert goog_res["row"]["provider_usage_source"] == "unavailable"
 
 
 # ── 6. Negative / ambiguous routing & credential selection fail closed ───────
@@ -839,6 +857,8 @@ def test_negative_ambiguous_routing_and_credentials_fail_closed_before_send(
         },
     ]
     results = _run_proxy(tmp_path / "neg", _yaml(), negative_requests)
+    assert len(results) == len(negative_requests)
+    assert [r["label"] for r in results] == [req["label"] for req in negative_requests]
     for res in results:
         assert res["sent"] == [], f"{res['label']} unexpectedly sent upstream: {res['sent']}"
         assert res["status"] in (0, 400, 401, 403), (res["label"], res["status"], res["response"])

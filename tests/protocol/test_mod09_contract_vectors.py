@@ -370,6 +370,10 @@ def _f4_cp_05_body(
         ("0.9", True, ERR_TOKENPAK_GUARD_BLOCKED),
         ("v3", True, ERR_TOKENPAK_GUARD_BLOCKED),
         (3, True, ERR_TOKENPAK_GUARD_BLOCKED),
+        ("1000000000.0", True, ERR_TOKENPAK_GUARD_BLOCKED),
+        ("2.1000000000", True, ERR_TOKENPAK_GUARD_BLOCKED),
+        ("9" * 5000 + ".0", True, ERR_TOKENPAK_GUARD_BLOCKED),
+        ("2." + "9" * 5000, True, ERR_TOKENPAK_GUARD_BLOCKED),
     ],
 )
 def test_f4_cp_05_unknown_major_rejects_structured_automation_fail_closed(
@@ -510,35 +514,43 @@ def test_f4_cp_08_named_route_headless_fence_and_fail_closed_exclusion(
         else:
             pytest.fail("ProxyServer did not become healthy")
 
+        def _post_unshipped_named_route(
+            path: str, headers: dict[str, str], payload: dict[str, Any]
+        ) -> httpx.Response | None:
+            # The proxy rejects unshipped /p/<provider>/ routes with 404 before reading
+            # the request body; on Windows, unread in-flight bytes can trigger WinError 10053
+            # on the client socket after the local refusal is sent.
+            try:
+                resp = httpx.post(f"{base}{path}", headers=headers, json=payload, timeout=10.0)
+            except httpx.ReadError:
+                return None
+            assert resp.status_code in (402, 404)
+            assert resp.headers.get("X-TokenPak-Guard") != "advisory"
+            return resp
+
         # Scenario 1: interactive caller on unshipped /p/anthropic/v1/messages fails closed locally
         # (404/402, 0 upstream sends, never X-TokenPak-Guard: advisory).
-        r1 = httpx.post(
-            f"{base}/p/anthropic/v1/messages",
-            headers={
+        _post_unshipped_named_route(
+            "/p/anthropic/v1/messages",
+            {
                 "x-api-key": anth_key,
                 "anthropic-version": "2023-06-01",
                 "X-TokenPak-Session": "sess-f4cp08-interactive",
                 "X-TokenPak-Client": "claude-code",
             },
-            json=anth_payload,
-            timeout=10.0,
+            anth_payload,
         )
-        assert r1.status_code in (402, 404)
-        assert r1.headers.get("X-TokenPak-Guard") != "advisory"
         assert upstream_hits == []
 
         # Scenario 2: unknown caller on /p/openai/v1/responses fails closed locally.
-        r2 = httpx.post(
-            f"{base}/p/openai/v1/responses",
-            headers={
+        _post_unshipped_named_route(
+            "/p/openai/v1/responses",
+            {
                 "Authorization": "Bearer " + oai_key,
                 "X-TokenPak-Session": "sess-f4cp08-unknown",
             },
-            json=oai_payload,
-            timeout=10.0,
+            oai_payload,
         )
-        assert r2.status_code in (402, 404)
-        assert r2.headers.get("X-TokenPak-Guard") != "advisory"
         assert upstream_hits == []
 
         # Scenario 3: active hold on ordinary /v1/messages; switching to /p/anthropic/v1/messages
@@ -558,18 +570,15 @@ def test_f4_cp_08_named_route_headless_fence_and_fail_closed_exclusion(
         hold_id = r_hold.json()["error"].get("pending_id")
         assert hold_id
 
-        r_switch = httpx.post(
-            f"{base}/p/anthropic/v1/messages",
-            headers={
+        _post_unshipped_named_route(
+            "/p/anthropic/v1/messages",
+            {
                 "x-api-key": anth_key,
                 "anthropic-version": "2023-06-01",
                 "X-TokenPak-Session": shared_session,
             },
-            json=anth_payload,
-            timeout=10.0,
+            anth_payload,
         )
-        assert r_switch.status_code in (402, 404)
-        assert r_switch.headers.get("X-TokenPak-Guard") != "advisory"
         assert upstream_hits == []
 
         store = PendingStore(str(audit_db))
@@ -581,20 +590,17 @@ def test_f4_cp_08_named_route_headless_fence_and_fail_closed_exclusion(
         # Scenario 4 (fail-closed exclusion): no trusted headless issuer ships on main, so
         # self-asserted headless headers on /p/anthropic/v1/messages (404) AND on ordinary
         # /v1/messages (402) MUST fail closed with 0 upstream sends and no advisory header.
-        r_headless_named = httpx.post(
-            f"{base}/p/anthropic/v1/messages",
-            headers={
+        _post_unshipped_named_route(
+            "/p/anthropic/v1/messages",
+            {
                 "x-api-key": anth_key,
                 "anthropic-version": "2023-06-01",
                 "X-TokenPak-Session": "sess-f4cp08-headless-named",
                 "X-TokenPak-Headless": "1",
                 "X-TokenPak-Caller": "verified_headless",
             },
-            json=anth_payload,
-            timeout=10.0,
+            anth_payload,
         )
-        assert r_headless_named.status_code in (402, 404)
-        assert r_headless_named.headers.get("X-TokenPak-Guard") != "advisory"
 
         r_headless_ordinary = httpx.post(
             f"{base}/v1/messages",
