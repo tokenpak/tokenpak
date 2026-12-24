@@ -42,10 +42,14 @@ def _has_terminal_title_override(args: list[str]) -> bool:
     """Return True if *args* already sets ``tui.terminal_title``."""
     values: list[str] = []
     for index, arg in enumerate(args):
+        if arg == "--":
+            break
         if arg in {"-c", "--config"} and index + 1 < len(args):
             values.append(args[index + 1])
         elif arg.startswith(("-c=", "--config=")):
             values.append(arg.split("=", 1)[1])
+        elif arg.startswith("-c") and len(arg) > 2:
+            values.append(arg[2:])
     for value in values:
         key = value.partition("=")[0].strip().strip("\"'")
         if key == "tui.terminal_title":
@@ -67,7 +71,10 @@ def split_overrides(args: list[str]) -> tuple[list[str], list[str]]:
             overrides.extend([arg, args[index + 1]])
             index += 2
         else:
-            (overrides if arg.startswith(("-c=", "--config=")) else forwarded).append(arg)
+            is_override = arg.startswith(("-c=", "--config=")) or (
+                arg.startswith("-c") and len(arg) > 2
+            )
+            (overrides if is_override else forwarded).append(arg)
             index += 1
     return overrides, forwarded
 

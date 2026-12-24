@@ -135,7 +135,7 @@ def configure_claude_code(
             )
             try:
                 if route_changed:
-                    _advance_route_record(settings, backup)
+                    _advance_route_record(settings, backup, settings_path=settings_path)
                 _atomic_write_settings(settings, settings_path, expected_bytes=expected_bytes)
             except BaseException:
                 if record_missing and backup is not None:

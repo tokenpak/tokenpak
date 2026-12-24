@@ -177,48 +177,16 @@ def _has_option(args: list[str], long_name: str, short_name: str) -> bool:
     )
 
 
-def _has_terminal_title_override(args: list[str]) -> bool:
-    """Return True when argv explicitly sets ``tui.terminal_title``."""
-    values: list[str] = []
-    for index, arg in enumerate(args):
-        if arg in {"-c", "--config"} and index + 1 < len(args):
-            values.append(args[index + 1])
-        elif arg.startswith(("-c=", "--config=")):
-            values.append(arg.split("=", 1)[1])
-    for value in values:
-        key = value.partition("=")[0].strip().strip("\"'")
-        if key == "tui.terminal_title":
-            return True
-    return False
+def _parse_codex_cli_overrides(args: list[str]) -> tuple[list[str], list[str], bool]:
+    """Extract ``-c/--config`` and ``-p/--profile`` args before ``--``.
 
-
-def _has_model_route_override(args: list[str]) -> bool:
-    """Return true when argv explicitly owns the Codex model route."""
-    values: list[str] = []
-    for index, arg in enumerate(args):
-        if arg == "--":
-            break
-        if arg in {"-c", "--config"} and index + 1 < len(args):
-            values.append(args[index + 1])
-        elif arg.startswith(("-c=", "--config=")):
-            values.append(arg.split("=", 1)[1])
-    route_keys = {"openai_base_url", "model_provider"}
-    for value in values:
-        key = value.partition("=")[0].strip().strip("\"'")
-        if key in route_keys or key.startswith("model_providers."):
-            return True
-        if key.startswith("profiles.") and (
-            key.endswith(".model_provider")
-            or key.endswith(".openai_base_url")
-            or ".model_providers." in key
-        ):
-            return True
-    return False
-
-
-def _extract_cli_profile(args: list[str]) -> tuple[str | None, bool]:
-    """Return ``(profile_name, ambiguous)`` from CLI ``-p/--profile`` or ``-c profile=...``."""
-    selected: str | None = None
+    Handles separate values (``-p work``, ``-c key=val``), ``=`` values
+    (``--profile=work``, ``-c=key=val``), and clap-style attached short options
+    (``-pwork``, ``-cmodel_provider=corp``). Returns ``(configs, profiles, ambiguous)``.
+    """
+    configs: list[str] = []
+    profiles: list[str] = []
+    ambiguous = False
     index = 0
     while index < len(args):
         arg = args[index]
@@ -226,30 +194,88 @@ def _extract_cli_profile(args: list[str]) -> tuple[str | None, bool]:
             break
         if arg in {"-p", "--profile"}:
             if index + 1 >= len(args):
-                return None, True
+                ambiguous = True
+                break
             val = args[index + 1].strip()
             if not val or val.startswith("-"):
-                return None, True
-            selected = val
+                ambiguous = True
+            else:
+                profiles.append(val)
             index += 2
             continue
         if arg.startswith(("-p=", "--profile=")):
             val = arg.split("=", 1)[1].strip()
             if not val:
-                return None, True
-            selected = val
+                ambiguous = True
+            else:
+                profiles.append(val)
             index += 1
             continue
-        raw_cfg: str | None = None
-        if arg in {"-c", "--config"} and index + 1 < len(args):
-            raw_cfg = args[index + 1]
+        if arg.startswith("-p") and len(arg) > 2:
+            val = arg[2:].strip()
+            if not val:
+                ambiguous = True
+            else:
+                profiles.append(val)
+            index += 1
+            continue
+        if arg in {"-c", "--config"}:
+            if index + 1 >= len(args):
+                ambiguous = True
+                break
+            configs.append(args[index + 1])
             index += 2
-        elif arg.startswith(("-c=", "--config=")):
-            raw_cfg = arg.split("=", 1)[1]
-            index += 1
-        else:
+            continue
+        if arg.startswith(("-c=", "--config=")):
+            configs.append(arg.split("=", 1)[1])
             index += 1
             continue
+        if arg.startswith("-c") and len(arg) > 2:
+            configs.append(arg[2:])
+            index += 1
+            continue
+        index += 1
+    return configs, profiles, ambiguous
+
+
+def _has_terminal_title_override(args: list[str]) -> bool:
+    """Return True when argv explicitly sets ``tui.terminal_title``."""
+    values, _, _ = _parse_codex_cli_overrides(args)
+    for value in values:
+        key = value.partition("=")[0].strip().strip("\"'")
+        if key == "tui.terminal_title":
+            return True
+    return False
+
+
+_MODEL_ROUTE_OVERRIDE_HEADS = frozenset(
+    {"profile", "profiles", "model_provider", "model_providers", "openai_base_url"}
+)
+
+
+def _has_model_route_override(args: list[str]) -> bool:
+    """Return true when argv explicitly owns or overrides the Codex model route/profile."""
+    values, _, _ = _parse_codex_cli_overrides(args)
+    for value in values:
+        key = value.partition("=")[0].strip().strip("\"'")
+        head = key.split(".", 1)[0].strip().strip("\"'")
+        if head in _MODEL_ROUTE_OVERRIDE_HEADS:
+            return True
+    return False
+
+
+def _extract_cli_profile(args: list[str]) -> tuple[str | None, bool]:
+    """Return ``(profile_name, ambiguous)`` from CLI ``-p/--profile`` or ``-c profile=...``.
+
+    Recognizes attached short flags (``-pwork``, ``-cprofile=work``) before ``--``
+    and fails closed (``ambiguous=True``) on conflicting or malformed profile
+    selectors across ``-p/--profile`` and ``-c/--config``.
+    """
+    configs, explicit_profiles, ambiguous = _parse_codex_cli_overrides(args)
+    if ambiguous:
+        return None, True
+    config_profiles: list[str] = []
+    for raw_cfg in configs:
         key, sep, val = raw_cfg.partition("=")
         if sep and key.strip().strip("\"'") == "profile":
             cleaned = val.strip()
@@ -258,8 +284,18 @@ def _extract_cli_profile(args: list[str]) -> tuple[str | None, bool]:
             cleaned = cleaned.strip()
             if not cleaned:
                 return None, True
-            selected = cleaned
-    return selected, False
+            config_profiles.append(cleaned)
+    unique_explicit = set(explicit_profiles)
+    unique_config = set(config_profiles)
+    if len(unique_explicit) > 1 or len(unique_config) > 1:
+        return None, True
+    if unique_explicit and unique_config and unique_explicit != unique_config:
+        return None, True
+    if explicit_profiles:
+        return explicit_profiles[0], False
+    if config_profiles:
+        return config_profiles[0], False
+    return None, False
 
 
 def _tokenpak_openai_base_url() -> str:

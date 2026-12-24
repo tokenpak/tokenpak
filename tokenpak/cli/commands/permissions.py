@@ -501,7 +501,9 @@ def _apply_claude_tier(
                 changes.append("cleared the integration's permission record")
             if prev != new:
                 if integration_stamp is not None:
-                    _record_integrated_mode(settings, new, integration_stamp)
+                    _record_integrated_mode(
+                        settings, new, integration_stamp, settings_path=settings_p
+                    )
                 perms["defaultMode"] = new
                 changes.append(
                     f"permissions.defaultMode: {prev or '(unset)'} → {new} (tier: {tier})"

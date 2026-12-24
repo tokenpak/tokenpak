@@ -28,19 +28,24 @@ def home(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _stub(monkeypatch, step, failure):
+def _stub(monkeypatch, step, failure, *, absent_message: str | None = None):
     calls = []
 
     def run(cmd, **kwargs):
-        assert cmd[:2] == ["codex", "mcp"]
+        assert Path(cmd[0]).stem.lower() == "codex" and cmd[1] == "mcp"
         calls.append(cmd[2])
         if cmd[2] == step:
             if failure is subprocess.TimeoutExpired:
                 raise failure(cmd + [PRIVATE], kwargs["timeout"])
             if failure is not None:
                 raise failure(PRIVATE)
-            return subprocess.CompletedProcess(cmd, 1, "", PRIVATE)
-        return subprocess.CompletedProcess(cmd, int(step == "add" and cmd[2] == "get"), "", "")
+            stderr = absent_message if absent_message is not None else PRIVATE
+            return subprocess.CompletedProcess(cmd, 1, "", stderr)
+        if step == "add" and cmd[2] == "get":
+            return subprocess.CompletedProcess(
+                cmd, 1, "", f"No MCP server named '{mcp_config.SERVER_NAME}' found"
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(
         mcp_config,
@@ -113,7 +118,12 @@ def test_uninstall_continues_and_reports_unchecked_mcp(
 
 
 def test_confirmed_missing_registration_stays_a_quiet_noop(home, monkeypatch, capsys):
-    calls = _stub(monkeypatch, "get", None)
+    calls = _stub(
+        monkeypatch,
+        "get",
+        None,
+        absent_message=f"No MCP server named '{mcp_config.SERVER_NAME}' found",
+    )
     assert mcp_config.is_registered() is False
     assert mcp_config.unregister() is True
     assert cli.run_uninstall(soft=True, output_json=True) == 0
@@ -123,6 +133,27 @@ def test_confirmed_missing_registration_stays_a_quiet_noop(home, monkeypatch, ca
     receipt = json.loads(captured.out)
     codex = next(row for row in receipt["operations"] if "Codex" in row["op"])
     assert codex["outcome"] == "done"
+
+
+def test_unrecognized_exit_1_from_get_reports_unavailable(home, monkeypatch, capsys):
+    calls = []
+
+    def run(cmd, **kwargs):
+        assert Path(cmd[0]).stem.lower() == "codex" and cmd[1] == "mcp"
+        calls.append(cmd[2])
+        return subprocess.CompletedProcess(cmd, 1, "", PRIVATE)
+
+    monkeypatch.setattr(
+        mcp_config,
+        "subprocess",
+        SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired),
+    )
+    assert mcp_config.is_registered() is False
+    assert mcp_config.unregister() is False
+    assert uninstall.run() == 1
+    captured = capsys.readouterr()
+    assert calls == ["get", "list"] * 3
+    assert "not checked" in _safe(captured)
 
 
 def test_missing_codex_binary_reports_unavailable_verification(home, monkeypatch, capsys):

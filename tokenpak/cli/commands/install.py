@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -205,22 +206,79 @@ def _load_settings_for_update(path: Optional[Path] = None) -> Dict[str, Any]:
     return _load_settings_snapshot(path)[0]
 
 
+def _claude_lock_dir() -> Path:
+    """Return a validated per-user lock directory outside shared temp and ~/.claude."""
+    home = Path.home()
+    lock_dir = home / ".cache" / "tokenpak" / "locks"
+    getuid = getattr(os, "geteuid", None)
+    uid = getuid() if getuid is not None else None
+    cur = home
+    for part in (".cache", "tokenpak", "locks"):
+        cur = cur / part
+        try:
+            info = cur.lstat()
+        except FileNotFoundError:
+            cur.mkdir(mode=0o700 if part == "locks" else 0o755)
+            if os.name != "nt" and part == "locks":
+                os.chmod(cur, 0o700)
+            info = cur.lstat()
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not stat.S_ISDIR(info.st_mode)
+        ):
+            raise _SettingsChangedError(f"Unsafe lock directory: {cur}")
+        if uid is not None and info.st_uid != uid:
+            raise _SettingsChangedError(f"Lock directory not owned by current user: {cur}")
+    if os.name != "nt":
+        mode = stat.S_IMODE(lock_dir.lstat().st_mode)
+        if mode & 0o077:
+            os.chmod(lock_dir, 0o700)
+    return lock_dir
+
+
 @contextmanager
 def _claude_settings_lock(path: Optional[Path] = None) -> Iterator[None]:
     """Coordinate concurrent TokenPak writers to Claude Code ``settings.json``.
 
-    Placed in the system temporary directory keyed by the canonical target path
-    so ``~/.claude/`` never accumulates lock artifacts.
+    Uses a per-user lock directory (independent of TMPDIR/TEMP/TOKENPAK_HOME)
+    and keys the lock by ``os.path.normcase(os.path.realpath(str(p)))`` so all
+    path spellings, symlinks, and case variants serialize on one canonical lock.
     """
     p = path if path is not None else _settings_path()
-    key = hashlib.sha256(os.path.abspath(str(p)).encode("utf-8")).hexdigest()[:16]
-    lock_path = Path(tempfile.gettempdir()) / f"tokenpak-claude-settings-{key}.lock"
+    canonical = os.path.normcase(os.path.realpath(str(p)))
+    key = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+    try:
+        lock_dir = _claude_lock_dir()
+    except OSError as exc:
+        raise _SettingsChangedError(
+            f"Could not prepare lock directory for {p.name}: {exc}"
+        ) from exc
+    lock_path = lock_dir / f"claude-settings-{key}.lock"
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(lock_path, flags, 0o600)
     except OSError as exc:
         raise _SettingsChangedError(f"Could not acquire lock for {p.name}: {exc}") from exc
     try:
+        info = os.fstat(fd)
+        getuid = getattr(os, "geteuid", None)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or (getuid is not None and info.st_uid != getuid())
+        ):
+            raise _SettingsChangedError(f"Unsafe lock file identity for {p.name}")
+        try:
+            on_disk = lock_path.lstat()
+        except OSError as exc:
+            raise _SettingsChangedError(f"Lock file disappeared for {p.name}: {exc}") from exc
+        if (
+            stat.S_ISLNK(on_disk.st_mode)
+            or getattr(on_disk, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not os.path.samestat(info, on_disk)
+        ):
+            raise _SettingsChangedError(f"Lock file identity changed for {p.name}")
         try:
             if os.name == "nt":
                 import msvcrt
@@ -270,6 +328,7 @@ def _atomic_write_settings(
     path: Optional[Path] = None,
     *,
     expected_bytes: Any = _UNSET,
+    trailing_newline: bool = False,
 ) -> None:
     p = path if path is not None else _settings_path()
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -286,6 +345,8 @@ def _atomic_write_settings(
     with _atomic_replacement(p, before_replace=_revalidate) as tmp:
         with tmp.open("w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
+            if trailing_newline:
+                f.write("\n")
             f.flush()
             os.fsync(f.fileno())
 
@@ -374,10 +435,8 @@ def _backup_digest(backup: Optional[Path]) -> str:
     return hashlib.sha256(backup.read_bytes()).hexdigest()
 
 
-def _mode_evidence(
-    settings: Dict[str, Any],
-) -> tuple[str, str, str, Optional[str], Optional[str]] | None:
-    """Return ``(mode, first_stamp, latest_stamp, first_sha256, latest_sha256)``."""
+def _legacy_unverified_mode_record(settings: Dict[str, Any]) -> tuple[str, str, str] | None:
+    """Detect digest-less legacy 2- or 3-field mode records for manual reconciliation only."""
     from .permissions import CLAUDE_MODE_TO_TIER
 
     env = settings.get("env")
@@ -388,17 +447,37 @@ def _mode_evidence(
     if len(parts) == 2:
         mode, first = parts
         latest = first
-        first_hash = latest_hash = None
     elif len(parts) == 3:
         mode, first, latest = parts
-        first_hash = latest_hash = None
-    elif len(parts) == 5:
-        mode, first, latest, first_hash, latest_hash = parts
-        if not _valid_backup_digest(first_hash) or not _valid_backup_digest(latest_hash):
-            return None
-        if (first == "0") != (first_hash == "0") or (latest == "0") != (latest_hash == "0"):
-            return None
     else:
+        return None
+    if mode in CLAUDE_MODE_TO_TIER and _valid_mode_stamp(first) and _valid_mode_stamp(latest):
+        return mode, first, latest
+    return None
+
+
+def _mode_evidence(
+    settings: Dict[str, Any],
+) -> tuple[str, str, str, str, str] | None:
+    """Return verified ``(mode, first_stamp, latest_stamp, first_sha256, latest_sha256)``.
+
+    Requires installation-time SHA-256 digests (5-field format). Digest-less
+    legacy 2- or 3-field records are NOT accepted for automatic permission
+    restoration and are preserved for manual reconciliation instead.
+    """
+    from .permissions import CLAUDE_MODE_TO_TIER
+
+    env = settings.get("env")
+    raw = env.get(_INSTALLED_MODE_KEY) if isinstance(env, dict) else None
+    if not isinstance(raw, str):
+        return None
+    parts = raw.split(":")
+    if len(parts) != 5:
+        return None
+    mode, first, latest, first_hash, latest_hash = parts
+    if not _valid_backup_digest(first_hash) or not _valid_backup_digest(latest_hash):
+        return None
+    if (first == "0") != (first_hash == "0") or (latest == "0") != (latest_hash == "0"):
         return None
     if mode in CLAUDE_MODE_TO_TIER and _valid_mode_stamp(first) and _valid_mode_stamp(latest):
         return mode, first, latest, first_hash, latest_hash
@@ -426,26 +505,19 @@ def _record_integrated_mode(
     stamp: str,
     *,
     backup_digest: Optional[str] = None,
+    settings_path: Optional[Path] = None,
 ) -> None:
     """Save the ownership marker and backup content digests in the same atomic write."""
     ev = _mode_evidence(settings)
+    target = settings_path if settings_path is not None else _settings_path()
     latest_hash = "0" if stamp == "0" else backup_digest
     if latest_hash is None:
-        latest_hash = _backup_digest(
-            _settings_path().with_name(f"{_settings_path().name}.bak.{stamp}")
-        )
+        latest_hash = _backup_digest(target.with_name(f"{target.name}.bak.{stamp}"))
     first = stamp
     first_hash = latest_hash
     if ev and settings["permissions"].get("defaultMode") == ev[0]:
         first = ev[1]
-        if ev[3] is not None:
-            first_hash = ev[3]
-        elif first == "0":
-            first_hash = "0"
-        else:
-            first_hash = _backup_digest(
-                _settings_path().with_name(f"{_settings_path().name}.bak.{first}")
-            )
+        first_hash = ev[3]
     settings["env"][_INSTALLED_MODE_KEY] = f"{mode}:{first}:{stamp}:{first_hash}:{latest_hash}"
 
 
@@ -458,7 +530,11 @@ def _retire_stale_mode(settings: Dict[str, Any]) -> None:
 
 
 def _advance_route_record(
-    settings: Dict[str, Any], backup: Optional[Path], *, integrating: bool = False
+    settings: Dict[str, Any],
+    backup: Optional[Path],
+    *,
+    integrating: bool = False,
+    settings_path: Optional[Path] = None,
 ) -> None:
     """Preserve the route undo chain independently of permission ownership."""
     _retire_stale_mode(settings)
@@ -469,7 +545,13 @@ def _advance_route_record(
     if not _valid_mode_stamp(stamp) or (stamp == "0" and (backup or not integrating)):
         raise _ModeRecoveryError("Cannot record a route change without a valid settings backup.")
     if record:
-        _record_integrated_mode(settings, record[0], stamp, backup_digest=_backup_digest(backup))
+        _record_integrated_mode(
+            settings,
+            record[0],
+            stamp,
+            backup_digest=_backup_digest(backup),
+            settings_path=settings_path,
+        )
     else:
         settings["env"][_INSTALLED_MODE_KEY] = f"route:{stamp}"
 
@@ -528,6 +610,7 @@ def _undo_integrated_mode(
     original: Optional[Dict[str, Any]] = None,
     *,
     backup_bytes: Optional[bytes] = None,
+    settings_path: Optional[Path] = None,
 ) -> str:
     """Undo the latest apply for --revert, or the whole integration for uninstall."""
     ev = _mode_evidence(settings)
@@ -539,6 +622,10 @@ def _undo_integrated_mode(
             note = _route_mode_note(settings)
             _previous_route(env, original)
             return note
+        if _legacy_unverified_mode_record(settings) is not None:
+            # Digest-less legacy 2- or 3-field record cannot prove original backup
+            # integrity; keep permissions.defaultMode and record for manual review.
+            return _UNKNOWN_MODE_NOTE
         if (
             isinstance(env, dict)
             and _INSTALLED_BASE_URL_KEY in env
@@ -561,7 +648,7 @@ def _undo_integrated_mode(
 
     reverting = original is not None
     if reverting:
-        if latest_stamp != "0" and latest_hash is not None:
+        if latest_stamp != "0":
             if backup_bytes is None or hashlib.sha256(backup_bytes).hexdigest() != latest_hash:
                 raise _ModeRecoveryError(
                     "permissions.defaultMode unchanged. Settings backup was modified after "
@@ -570,7 +657,7 @@ def _undo_integrated_mode(
     else:
         original = {}
         if stamp != "0":
-            path = _settings_path()
+            path = settings_path if settings_path is not None else _settings_path()
             backup = path.with_name(f"{path.name}.bak.{stamp}")
             try:
                 if not backup.is_file() or backup.is_symlink():
@@ -582,7 +669,7 @@ def _undo_integrated_mode(
                 original = json.loads(raw_backup)
                 if not isinstance(original, dict):
                     raise TypeError("invalid settings backup")
-                if first_hash is not None and hashlib.sha256(raw_backup).hexdigest() != first_hash:
+                if hashlib.sha256(raw_backup).hexdigest() != first_hash:
                     raise _ModeRecoveryError(
                         f"permissions.defaultMode unchanged. Backup {backup.name} was modified "
                         "after installation; restore the original backup and retry uninstall."
@@ -616,8 +703,10 @@ def _undo_integrated_mode(
 
 def restore_backup(bak: Optional[Path]) -> bool:
     if bak and bak.exists():
-        with _atomic_replacement(_settings_path()) as tmp:
-            shutil.copyfile(bak, tmp)
+        target = _settings_path()
+        with _claude_settings_lock(target):
+            with _atomic_replacement(target) as tmp:
+                shutil.copyfile(bak, tmp)
         return True
     return False
 

@@ -22,7 +22,9 @@ __all__ = (
     "unregister",
 )
 
+import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -60,7 +62,86 @@ _QUERY_ERROR_HINTS = (
     "unrecognized",
     "unexpected argument",
     "panic",
+    "config.toml",
 )
+
+_ABSENT_EXPLICIT_HINTS = (
+    "no mcp server named",
+    "mcp server not found",
+    "no mcp server found",
+    "no such mcp server",
+)
+_ABSENT_SERVER_HINTS = (
+    "not found",
+    "does not exist",
+    "no such server",
+    "not registered",
+    "not configured",
+)
+
+
+def _codex_executable() -> str:
+    """Resolve the Codex CLI executable via PATH (supports Windows ``codex.cmd``)."""
+    return shutil.which("codex") or "codex"
+
+
+def _is_recognized_absence_diagnostic(stdout: str | None, stderr: str | None) -> bool:
+    """Return True only when ``codex mcp get`` affirmatively reports server absence."""
+    diag = f"{stderr or ''}\n{stdout or ''}".lower()
+    if any(hint in diag for hint in _QUERY_ERROR_HINTS):
+        return False
+    if any(hint in diag for hint in _ABSENT_EXPLICIT_HINTS):
+        return True
+    return SERVER_NAME.lower() in diag and any(hint in diag for hint in _ABSENT_SERVER_HINTS)
+
+
+def _query_list_json(executable: str, codex_home: Path | None = None) -> str | None:
+    """Fallback structured enumeration via ``codex mcp list --json``."""
+    try:
+        result = subprocess.run(
+            [executable, "mcp", "list", "--json"],
+            capture_output=True,
+            env=_codex_env(codex_home),
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        parsed = json.loads(result.stdout or "")
+    except ValueError:
+        return None
+    names: set[str] = set()
+    if isinstance(parsed, list):
+        for item in parsed:
+            if isinstance(item, str):
+                names.add(item)
+            elif isinstance(item, dict) and isinstance(item.get("name"), str):
+                names.add(item["name"])
+            else:
+                return None
+    elif isinstance(parsed, dict):
+        if isinstance(parsed.get("mcp_servers"), dict):
+            names.update(str(k) for k in parsed["mcp_servers"])
+        elif isinstance(parsed.get("servers"), list):
+            for item in parsed["servers"]:
+                if isinstance(item, str):
+                    names.add(item)
+                elif isinstance(item, dict) and isinstance(item.get("name"), str):
+                    names.add(item["name"])
+                else:
+                    return None
+        else:
+            return None
+    else:
+        return None
+    if SERVER_NAME in names:
+        return "registered"
+    if _config_has_mcp_entry(codex_home) is False:
+        return MCP_STATUS_ABSENT
+    return None
 
 
 def _codex_env(codex_home: Path | None = None) -> dict[str, str]:
@@ -101,12 +182,16 @@ def _config_has_mcp_entry(codex_home: Path | None = None) -> bool | None:
 def _query_registration(codex_home: Path | None = None) -> str:
     """Return ``'registered'``, ``'absent'``, or ``'unavailable'``.
 
-    ``FileNotFoundError`` (missing ``codex`` binary) and ambiguous/failing
-    queries are treated as ``'unavailable'`` rather than confirmed absence.
+    Requires either a positively recognized absence diagnostic from
+    ``codex mcp get`` or a valid structured enumeration from
+    ``codex mcp list --json`` (both cross-checked against ``config.toml``)
+    before reporting ``'absent'``. Missing binaries, timeouts, and unrecognized
+    exit-1 diagnostics report ``'unavailable'``.
     """
+    exe = _codex_executable()
     try:
         result = subprocess.run(
-            ["codex", "mcp", "get", SERVER_NAME],
+            [exe, "mcp", "get", SERVER_NAME],
             capture_output=True,
             env=_codex_env(codex_home),
             text=True,
@@ -117,14 +202,17 @@ def _query_registration(codex_home: Path | None = None) -> str:
         return MCP_STATUS_UNAVAILABLE
     if result.returncode == 0:
         return "registered"
-    stderr_lower = (result.stderr or "").lower()
-    if result.returncode != 1 or any(hint in stderr_lower for hint in _QUERY_ERROR_HINTS):
-        print(_MCP_NOT_CHECKED, file=sys.stderr)
-        return MCP_STATUS_UNAVAILABLE
-    if _config_has_mcp_entry(codex_home) is not False:
-        print(_MCP_NOT_CHECKED, file=sys.stderr)
-        return MCP_STATUS_UNAVAILABLE
-    return MCP_STATUS_ABSENT
+    if result.returncode == 1:
+        if (
+            _is_recognized_absence_diagnostic(result.stdout, result.stderr)
+            and _config_has_mcp_entry(codex_home) is False
+        ):
+            return MCP_STATUS_ABSENT
+    listed = _query_list_json(exe, codex_home)
+    if listed is not None:
+        return listed
+    print(_MCP_NOT_CHECKED, file=sys.stderr)
+    return MCP_STATUS_UNAVAILABLE
 
 
 def is_registered() -> bool:
@@ -165,7 +253,7 @@ def _register(
         return True
 
     cmd = [
-        "codex",
+        _codex_executable(),
         "mcp",
         "add",
         SERVER_NAME,
@@ -214,7 +302,7 @@ def _unregister_status(codex_home: Path | None = None) -> str:
 
     try:
         result = subprocess.run(
-            ["codex", "mcp", "remove", SERVER_NAME],
+            [_codex_executable(), "mcp", "remove", SERVER_NAME],
             capture_output=True,
             env=_codex_env(codex_home),
             text=True,
@@ -224,6 +312,9 @@ def _unregister_status(codex_home: Path | None = None) -> str:
         print(_MCP_NOT_CHECKED, file=sys.stderr)
         return MCP_STATUS_UNAVAILABLE
     if result.returncode == 0:
+        if _config_has_mcp_entry(codex_home) is True:
+            print(_MCP_REMOVE_FAILED, file=sys.stderr)
+            return MCP_STATUS_FAILED
         return MCP_STATUS_REMOVED
     print(_MCP_REMOVE_FAILED, file=sys.stderr)
     return MCP_STATUS_FAILED
