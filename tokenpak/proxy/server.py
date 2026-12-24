@@ -143,6 +143,10 @@ from .circuit_breaker import (
     provider_from_url,
 )
 from .connection_pool import ConnectionPool, PoolConfig
+from .creds_injection import (
+    _client_has_credentials as _creds_client_has_credentials,
+)
+from .creds_injection import enabled as _creds_router_enabled
 from .creds_injection import maybe_inject as _creds_router_inject
 from .degradation import DegradationEventType, get_degradation_tracker
 from .error_response import normalize_upstream_error, replacement_for_error
@@ -179,6 +183,22 @@ from .passthrough import (
     validate_auth,
 )
 from .prompt_builder import apply_stable_cache_control, is_anthropic_messages_url
+from .provider_paths import (
+    TOKEN_COUNT_SOURCE_HEADER,
+    TOKEN_COUNTER_HEADER,
+    ambiguous_provider_path_error,
+    has_explicit_vendor_signal,
+    has_unsafe_short_path,
+    is_models_catalog_path,
+    is_token_count_target,
+    match_short_resource_path,
+    method_not_allowed_error,
+    provider_path_mismatch_error,
+    resolve_count_tokens_mode,
+    resource_stream_mode,
+    unsupported_codex_path_error,
+    unsupported_path_error,
+)
 from .proxy_auth import (
     _is_proxy_credential,
 )
@@ -2368,7 +2388,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             session_result["models"] = models
             self._send_json(session_result)
             return
-        if path.startswith("/v1/models"):
+        if is_models_catalog_path(path):
             try:
                 route = ps.router.route(path, dict(self.headers))
             except ValueError as exc:
@@ -2391,7 +2411,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # current without the proxy maintaining its own copy.
             self._proxy_to(route.full_url, "GET")
             return
-        self._forward_full_url_or_google_path("GET")
+        self._forward_resource_path("GET")
 
     def do_POST(self) -> None:
         if not self._admit_request():
@@ -2460,23 +2480,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         elif self.path.split("?")[0] == "/v1/messages/reroute":
             self._handle_session_reroute()
         elif self.path.startswith("/v1/messages/"):
-            # Default passthrough for unrecognised /v1/messages/* subpaths.
-            # Forwards body + headers to upstream untouched (guards future Anthropic API additions).
-            ps = self._ps
-            try:
-                route = ps.router.route(self.path, dict(self.headers))
-            except ValueError as exc:
-                self._send_policy_refusal(400, "invalid_request", str(exc))
-                return
-            self._proxy_to(route.full_url, "POST")
+            # Allowlisted /v1/messages/* subpaths and default passthrough for
+            # future Anthropic POST additions (rejecting GET/DELETE-only shapes).
+            self._forward_short_post()
         elif self.path.startswith(("/v1/", *GOOGLE_PATHS)):
-            ps = self._ps
-            try:
-                route = ps.router.route(self.path, dict(self.headers))
-            except ValueError as exc:
-                self._send_policy_refusal(400, "invalid_request", str(exc))
-                return
-            self._proxy_to(route.full_url, "POST")
+            self._forward_short_post()
         elif self.path.startswith("/codex/"):
             # ChatGPT Codex subscription backend. OpenClaw's
             # tokenpak-openai-codex provider posts to /codex/responses
@@ -2485,7 +2493,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # rewrites the upstream to chatgpt.com/backend-api.
             self._proxy_to(f"https://chatgpt.com/backend-api{self.path}", "POST")
         else:
-            self.send_error(404)
+            self._send_json_error(404, unsupported_path_error("POST", self.path))
 
     def do_PUT(self) -> None:
         self._forward_resource_request("PUT")
@@ -2496,34 +2504,144 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         self._forward_resource_request("DELETE")
 
+    def do_HEAD(self) -> None:
+        self._refuse_unsupported_verb("HEAD")
+
+    def do_OPTIONS(self) -> None:
+        self._refuse_unsupported_verb("OPTIONS")
+
+    def _send_json_error(
+        self,
+        status: int,
+        body: bytes,
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> None:
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            if extra_headers:
+                for key, value in extra_headers.items():
+                    if value:
+                        self.send_header(key, value)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if getattr(self, "command", None) != "HEAD" and status not in (204, 304):
+                self.wfile.write(body)
+        except Exception:
+            pass
+        self.close_connection = True
+
+    def _refuse_unsupported_verb(self, method: str) -> None:
+        if not self._admit_request():
+            return
+        spec = None if self.path.startswith("http") else match_short_resource_path(self.path)
+        body, allow_header = method_not_allowed_error(method, self.path, spec)
+        extra = {"Allow": allow_header} if allow_header else None
+        self._send_json_error(405, body, extra_headers=extra)
+
+    def _forward_short_post(self) -> None:
+        """Validate and forward a short-path POST under /v1/* or Google prefixes."""
+        ps = self._ps
+        if has_unsafe_short_path(self.path):
+            self._send_json_error(404, unsupported_path_error("POST", self.path))
+            return
+        try:
+            route = ps.router.route(self.path, dict(self.headers))
+        except ValueError as exc:
+            self._send_policy_refusal(400, "invalid_request", str(exc))
+            return
+        if route.provider != "google":
+            spec = match_short_resource_path(self.path)
+            if spec is not None:
+                if "POST" not in spec.allowed_methods:
+                    body, allow_header = method_not_allowed_error("POST", self.path, spec)
+                    self._send_json_error(
+                        405, body, extra_headers={"Allow": allow_header} if allow_header else None
+                    )
+                    return
+                if route.provider == "openai-codex" and spec.reject_codex_oauth:
+                    self._send_json_error(
+                        404, unsupported_codex_path_error("POST", self.path, spec)
+                    )
+                    return
+                if (
+                    spec.providers is not None
+                    and not route.provider.startswith("custom-")
+                    and route.provider not in spec.providers
+                ):
+                    self._send_json_error(
+                        400,
+                        provider_path_mismatch_error("POST", self.path, spec, route.provider),
+                    )
+                    return
+        self._proxy_to(route.full_url, "POST")
+
     def _forward_resource_request(self, method: str) -> None:
         if self._admit_request():
-            self._forward_full_url_or_google_path(method)
+            self._forward_resource_path(method)
 
-    def _forward_full_url_or_google_path(self, method: str) -> None:
-        """Forward a full URL, or a path that is for the Gemini API.
+    def _forward_resource_path(self, method: str) -> None:
+        """Forward an absolute provider URL, a Google short path, or an allowlisted
+        OpenAI/Anthropic short provider resource path.
 
-        Google's clients read, change and delete files and cached contents with
-        a short path, such as ``/v1/files/<name>``. Another short path gets 404.
+        Unsupported short paths return actionable 404 JSON; unsupported methods on
+        known resource paths return actionable 405 JSON with an ``Allow`` header.
         """
         ps = self._ps
         target_url = self.path
         if not target_url.startswith("http"):
-            route = None
-            if target_url.startswith(("/v1/", *GOOGLE_PATHS)):
-                try:
-                    route = ps.router.route(target_url, dict(self.headers))
-                except ValueError as exc:
-                    self._send_policy_refusal(400, "invalid_request", str(exc))
-                    return
-            if route is None or route.provider != "google":
-                self.send_error(404)
+            if not target_url.startswith(("/v1/", *GOOGLE_PATHS)) or has_unsafe_short_path(
+                target_url
+            ):
+                self._send_json_error(404, unsupported_path_error(method, target_url))
                 return
+            try:
+                route = ps.router.route(target_url, dict(self.headers))
+            except ValueError as exc:
+                self._send_policy_refusal(400, "invalid_request", str(exc))
+                return
+            if route.provider != "google":
+                spec = match_short_resource_path(target_url)
+                if spec is None:
+                    self._send_json_error(404, unsupported_path_error(method, target_url))
+                    return
+                if method not in spec.allowed_methods:
+                    body, allow_header = method_not_allowed_error(method, target_url, spec)
+                    self._send_json_error(
+                        405, body, extra_headers={"Allow": allow_header} if allow_header else None
+                    )
+                    return
+                if spec.shared_provider and not has_explicit_vendor_signal(
+                    target_url, dict(self.headers), route.provider
+                ):
+                    self._send_json_error(
+                        400, ambiguous_provider_path_error(method, target_url, spec)
+                    )
+                    return
+                if route.provider == "openai-codex" and spec.reject_codex_oauth:
+                    self._send_json_error(
+                        404, unsupported_codex_path_error(method, target_url, spec)
+                    )
+                    return
+                if (
+                    spec.providers is not None
+                    and not route.provider.startswith("custom-")
+                    and route.provider not in spec.providers
+                ):
+                    self._send_json_error(
+                        400,
+                        provider_path_mismatch_error(method, target_url, spec, route.provider),
+                    )
+                    return
             target_url = route.full_url
         if ps.shutdown.is_shutting_down:
             self._send_503_shutdown()
             return
         self._proxy_to(target_url, method)
+
+    _forward_full_url_or_google_path = _forward_resource_path
 
     def _send_503_shutdown(self) -> None:
         """Return 503 Service Unavailable during graceful shutdown drain."""
@@ -2556,8 +2674,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         sent = []
         ids = set()
         for name, value in client_headers(headers, decoded=decoded):
-            if name == "x-tokenpak-request-id":
-                continue  # end_headers stamps this hop's own ID.
+            if name in {
+                "x-tokenpak-request-id",
+                "x-tokenpak-token-count-source",
+                "x-tokenpak-token-counter",
+            }:
+                continue  # TokenPak stamps its own hop ID and count-source headers.
             if name in {"x-request-id", "request-id"}:
                 if name in ids or not value.strip():
                     continue
@@ -2953,14 +3075,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         )
         # Only the path is decoded: an encoded address in the query is a value.
         _endpoint_text = f"{unquote(urlsplit(target_url).path)}?{parsed.query}"
-        is_model_request = any(
-            endpoint in _endpoint_text
-            for endpoint in (
-                "/messages",
-                "/chat/completions",
-                "/responses",
-                ":generateContent",
-                ":streamGenerateContent",
+        _is_token_count_path = method == "POST" and is_token_count_target(target_url)
+        is_model_request = (
+            method == "POST"
+            and not _is_token_count_path
+            and any(
+                endpoint in _endpoint_text
+                for endpoint in (
+                    "/messages",
+                    "/chat/completions",
+                    "/responses",
+                    ":generateContent",
+                    ":streamGenerateContent",
+                )
             )
         )
 
@@ -3187,7 +3314,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # What the handoff needs. It is built when nothing can refuse the request any more.
         _reroute_handoff: Any = None
         _dlp_scanned: tuple[str, Any] = ("", None)
-        _url_is_streaming = "streamGenerateContent" in target_url or "alt=sse" in target_url
+        _resource_stream, _resource_is_sse = resource_stream_mode(method, target_url)
+        _url_is_streaming = (
+            "streamGenerateContent" in target_url
+            or "alt=sse" in target_url
+            or (_resource_stream and _resource_is_sse)
+        )
+        if _url_is_streaming or _resource_stream:
+            is_streaming = True
+        _stream_is_sse = not (_resource_stream and not _resource_is_sse)
 
         _sg_inbound_malformed = False
 
@@ -5009,11 +5144,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     if h_key == "cache-control":
                                         has_cache_control = True
                                     self.send_header(h_key, h_val)
-                                # SSE-required headers: enforce even if upstream omits them
-                                if not has_content_type:
-                                    self.send_header("Content-Type", "text/event-stream")
-                                if not has_cache_control:
-                                    self.send_header("Cache-Control", "no-cache")
+                                # SSE-required headers: enforce only for SSE streams (never
+                                # fabricate text/event-stream on raw file/JSONL downloads).
+                                if _stream_is_sse:
+                                    if not has_content_type:
+                                        self.send_header("Content-Type", "text/event-stream")
+                                    if not has_cache_control:
+                                        self.send_header("Cache-Control", "no-cache")
+                                if _is_token_count_path and 200 <= resp.status_code < 300:
+                                    self.send_header(TOKEN_COUNT_SOURCE_HEADER, "provider")
                                 # Always disable nginx buffering for streaming
                                 self.send_header("X-Accel-Buffering", "no")
                                 for _rk, _rv in _reroute_response_headers.items():
@@ -5274,6 +5413,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _ph = _compute_stable_prefix_hash(body)
                     if _ph:
                         self.send_header("X-Tokenpak-Cache-Prefix-Hash", _ph)
+                if _is_token_count_path and 200 <= resp.status_code < 300:
+                    self.send_header(TOKEN_COUNT_SOURCE_HEADER, "provider")
                 for _rk, _rv in _reroute_response_headers.items():
                     self.send_header(_rk, _rv)
                 self.end_headers()
@@ -6106,7 +6247,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     # canonical mid-stream error signal) so the CLI's SSE reader
                     # sees a well-formed frame instead of raw HTTP bytes.
                     # A compressed stream only ends: plain text would damage it.
-                    if is_streaming and sse_content_encoding in ("", "identity"):
+                    if is_streaming and _stream_is_sse and sse_content_encoding in ("", "identity"):
                         try:
                             # Prepend `\n\n` to terminate any partial SSE frame
                             # that was in flight when upstream disconnected. Without
@@ -6238,14 +6379,64 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         # swallow to keep the handler fail-safe.
                         pass
 
-    def _handle_count_tokens(self) -> None:
-        """Handle POST /v1/messages/count_tokens — compute token count locally.
+    def _has_native_count_credential(self, ps: Any, route: Any) -> bool:
+        """Return True when a request can authenticate to an upstream count endpoint."""
+        raw_headers = dict(self.headers)
+        filtered = {
+            k: v
+            for k, v in raw_headers.items()
+            if not (str(k).lower() == "authorization" and _is_proxy_credential(str(v)))
+        }
+        if _creds_client_has_credentials(filtered):
+            return True
+        if _is_from_web_page(self.headers):
+            return False
+        custom = ps._custom_provider_credentials.get(route.provider)
+        if custom is not None:
+            return bool(custom.has_api_key or custom.api_key_env == "")
+        if _creds_router_enabled() and urlparse(route.full_url).scheme.lower() == "https":
+            probe: dict[str, str] = {}
+            try:
+                return bool(_creds_router_inject(probe, route.full_url, raw_headers))
+            except Exception:
+                return False
+        return False
 
-        Accepts Messages, Chat Completions and Responses JSON. Estimates text tokens
-        via the local count_tokens() helper, and returns {"input_tokens": N}.
-        No upstream round-trip. Honors anthropic-version and anthropic-beta headers
-        (they do not affect local computation).
+    def _handle_count_tokens(self) -> None:
+        """Handle POST /v1/messages/count_tokens — local estimate or native forwarding.
+
+        Mode is controlled by ``X-TokenPak-Count-Mode`` header or
+        ``TOKENPAK_NATIVE_COUNT_TOKENS`` env var (default ``local``):
+        - ``local``: compute locally without upstream I/O; label response with
+          ``X-TokenPak-Token-Count-Source: local-estimate`` and ``X-TokenPak-Token-Counter``.
+        - ``native``: always forward to upstream Anthropic (preserving query string,
+          headers, errors, and vendor isolation); label 2xx responses with
+          ``X-TokenPak-Token-Count-Source: provider``.
+        - ``auto``: forward natively when upstream Anthropic credentials or a custom
+          provider route are present; otherwise fall back to clearly labelled
+          ``local-estimate``. Wrong-vendor credentials always fail closed with 400.
         """
+        ps = getattr(self, "_ps", None)
+        raw_path = getattr(self, "path", "")
+        if ps is not None and raw_path:
+            try:
+                count_mode = resolve_count_tokens_mode(self.headers)
+            except ValueError as exc:
+                self._send_policy_refusal(400, "invalid_count_mode", str(exc))
+                return
+            if count_mode in ("native", "auto"):
+                try:
+                    route = ps.router.route(raw_path, dict(self.headers))
+                except ValueError as exc:
+                    self._send_policy_refusal(400, "invalid_request", str(exc))
+                    return
+                if count_mode == "native" or self._has_native_count_credential(ps, route):
+                    if ps.shutdown.is_shutting_down:
+                        self._send_503_shutdown()
+                        return
+                    self._proxy_to(route.full_url, "POST")
+                    return
+
         from tokenpak.proxy._request_text import has_request_content
         from tokenpak.proxy.forecast_endpoint import count_request_tokens
         from tokenpak.proxy.token_cache import counter_name
@@ -6291,8 +6482,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp)))
-        self.send_header("X-TokenPak-Token-Counter", counter_name())
-        self.send_header("X-TokenPak-Token-Count-Source", "local-estimate")
+        self.send_header(TOKEN_COUNTER_HEADER, counter_name())
+        self.send_header(TOKEN_COUNT_SOURCE_HEADER, "local-estimate")
         self.end_headers()
         self.wfile.write(resp)
 
