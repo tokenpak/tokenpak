@@ -97,7 +97,10 @@ def test_uninstall_continues_and_reports_unchecked_mcp(
     captured = capsys.readouterr()
     output = _safe(captured)
     assert calls == (["get"] if step == "get" else ["get", "remove"])
-    assert cleaned == ["rates"] and rc == 0
+    assert cleaned == ["rates"]
+    # Standalone codex uninstall preserves non-zero incomplete exit status (B9);
+    # top-level uninstall records MCP as skipped/not-checked and continues.
+    assert rc == (1 if surface == "codex" else 0)
     assert "warning" in output and "mcp" in output and "not checked" in output
     assert "[ok] mcp registration" not in output
     assert "codex companion install reversed" not in output
@@ -109,9 +112,8 @@ def test_uninstall_continues_and_reports_unchecked_mcp(
         assert "not checked" in codex["detail"] and "MCP" in codex["detail"]
 
 
-@pytest.mark.parametrize("failure", [FileNotFoundError, None])
-def test_missing_client_or_registration_stays_a_quiet_noop(home, monkeypatch, capsys, failure):
-    calls = _stub(monkeypatch, "get", failure)
+def test_confirmed_missing_registration_stays_a_quiet_noop(home, monkeypatch, capsys):
+    calls = _stub(monkeypatch, "get", None)
     assert mcp_config.is_registered() is False
     assert mcp_config.unregister() is True
     assert cli.run_uninstall(soft=True, output_json=True) == 0
@@ -121,6 +123,21 @@ def test_missing_client_or_registration_stays_a_quiet_noop(home, monkeypatch, ca
     receipt = json.loads(captured.out)
     codex = next(row for row in receipt["operations"] if "Codex" in row["op"])
     assert codex["outcome"] == "done"
+
+
+def test_missing_codex_binary_reports_unavailable_verification(home, monkeypatch, capsys):
+    calls = _stub(monkeypatch, "get", FileNotFoundError)
+    assert mcp_config.is_registered() is False
+    assert mcp_config.unregister() is False
+    assert uninstall.run() == 1
+    capsys.readouterr()
+    assert cli.run_uninstall(soft=True, output_json=True) == 0
+    captured = capsys.readouterr()
+    assert calls == ["get"] * 4
+    assert "not checked" in _safe(captured)
+    receipt = json.loads(captured.out)
+    codex = next(row for row in receipt["operations"] if "Codex" in row["op"])
+    assert codex["outcome"] == "skip" and "not checked" in codex["detail"]
 
 
 def test_completed_removal_is_still_reported(home, monkeypatch, capsys):
@@ -139,13 +156,17 @@ def test_failed_remove_after_successful_lookup_is_not_a_clean_uninstall(
     home, monkeypatch, capsys, failure
 ):
     calls = _stub(monkeypatch, "remove", failure)
-    assert cli.run_uninstall(soft=True, output_json=True) == 0
+    expected_rc = 0 if failure is FileNotFoundError else 1
+    assert cli.run_uninstall(soft=True, output_json=True) == expected_rc
     captured = capsys.readouterr()
     _safe(captured)
     assert calls == ["get", "remove"]
     receipt = json.loads(captured.out)
     codex = next(row for row in receipt["operations"] if "Codex" in row["op"])
-    assert codex["outcome"] == "skip" and "not checked" in codex["detail"]
+    if failure is FileNotFoundError:
+        assert codex["outcome"] == "skip" and "not checked" in codex["detail"]
+    else:
+        assert codex["outcome"] == "fail" and receipt["errors"] == 1
 
 
 def test_unchecked_mcp_does_not_stop_hard_cleanup(home, monkeypatch, capsys):

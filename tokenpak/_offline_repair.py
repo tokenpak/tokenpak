@@ -9,12 +9,17 @@ import json
 import os
 import re
 import stat
-import sys
 import tempfile
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
+from ._repair_inventory import (
+    _checked,
+    _checked_ancestors,
+)
+from ._repair_inventory import _read as _safe_read
+from ._repair_inventory import cursor_settings_path as _default_cursor_settings_path
 from ._repair_inventory import inventory as _inventory
 from ._repair_routes import has_managed_route, installed, restore
 
@@ -33,17 +38,7 @@ def _json(data: dict) -> bytes:
 
 
 def _plain(path: Path) -> bool:
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return False
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or info.st_nlink != 1
-        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    ):
-        raise ValueError("indirect file")
-    return True
+    return _checked(path) is not None
 
 
 def _bounded(data: bytes) -> bytes:
@@ -54,29 +49,15 @@ def _bounded(data: bytes) -> bytes:
 
 
 def _read(path: Path) -> bytes:
-    if not _plain(path):
+    before = _checked(path)
+    if before is None:
         raise FileNotFoundError
-    with path.open("rb") as stream:
-        return _bounded(stream.read(_LIMIT + 1))
+    return _bounded(_safe_read(path, before, _LIMIT))
 
 
 def _cursor_settings_path() -> Path | None:
-    """Return the platform's Cursor user settings.json path when Cursor is installed."""
-    home = Path.home()
-    candidates: list[Path] = []
-    if sys.platform == "darwin":
-        candidates.append(home / "Library/Application Support/Cursor/User/settings.json")
-    elif sys.platform == "win32":
-        appdata = os.environ.get("APPDATA", "")
-        if appdata:
-            candidates.append(Path(appdata) / "Cursor" / "User" / "settings.json")
-    else:
-        candidates.append(home / ".config/Cursor/User/settings.json")
-        candidates.append(home / ".config/cursor/User/settings.json")
-    for candidate in candidates:
-        if candidate.parent.exists():
-            return candidate
-    return None
+    """Delegate to the single canonical local Cursor settings resolver."""
+    return _default_cursor_settings_path()
 
 
 def _paths(client: str, target: Path | None = None) -> tuple[Path, Path]:
@@ -88,13 +69,10 @@ def _paths(client: str, target: Path | None = None) -> tuple[Path, Path]:
             target = resolved
         else:
             target = Path.home() / _CLIENTS[client]
-    if target.parent != Path.home() and target.parent.exists():
-        info = target.parent.lstat()
-        if (
-            not stat.S_ISDIR(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-        ):
-            raise ValueError("indirect directory")
+    # Validate full ancestor chain (including Path.home() and APPDATA) before any access.
+    _checked_ancestors(target)
+    if target.parent.exists():
+        _checked(target.parent, directory=True)
     return target, target.with_name(target.name + ".tokenpak-repair.json")
 
 
@@ -103,9 +81,16 @@ def _lock(client: str, target: Path | None = None):
     """Use a separate advisory lock. An interrupted process releases the lock."""
     resolved_target, receipt = _paths(client, target)
     lock = receipt.with_name(receipt.name + ".lock")
+    _checked_ancestors(lock)
     _plain(lock)
     fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("indirect lock file")
+        on_disk = _checked(lock)
+        if on_disk is None or not os.path.samestat(info, on_disk):
+            raise ValueError("lock file identity changed")
         if os.name == "nt":
             import msvcrt
 
@@ -121,11 +106,28 @@ def _lock(client: str, target: Path | None = None):
         os.close(fd)
 
 
+def _sync_parent_dir(parent: Path) -> None:
+    """Best-effort directory fsync on POSIX for crash durability."""
+    if os.name == "nt":
+        return
+    try:
+        dir_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 def _replace(
     path: Path, data: bytes, previous: bytes | None, validate: Callable[[], None] | None = None
 ) -> None:
     """Flush a protected same-directory replacement and compare again at commit."""
     _bounded(data)
+    _checked(path.parent, directory=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".tokenpak-repair-")
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -137,6 +139,7 @@ def _replace(
         if (_read(path) if _plain(path) else None) != previous:
             raise ValueError("input changed")
         os.replace(name, path)
+        _sync_parent_dir(path.parent)
         if _read(path) != data:
             raise OSError("replacement not verified")
     finally:
@@ -314,8 +317,20 @@ def _verified(client: str, record: dict, target: Path | None = None) -> tuple[Pa
     applied = installed(client, prior, proxy)
     expected = _entry(client, backup, proxy, applied, target=resolved)
     fields = set(expected)
-    if record.get("state") == "repairing":
+    state = record.get("state")
+    if state == "repairing":
         fields.update(("result", "input", "changes", "unresolved"))
+    elif state == "partial":
+        fields.update(("current", "unresolved"))
+        unresolved = record.get("unresolved")
+        current_digest = record.get("current")
+        if (
+            type(unresolved) is not int
+            or not 1 <= unresolved <= 3
+            or not isinstance(current_digest, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", current_digest)
+        ):
+            raise ValueError("invalid partial recovery record")
     if (
         set(record) != fields
         or any(record.get(k) != value for k, value in expected.items() if k != "state")
@@ -332,7 +347,7 @@ def _plan(client: str, target: Path | None = None):
     if (
         not isinstance(record, dict)
         or _json(record) != record_bytes
-        or record.get("state") not in ("installed", "repairing")
+        or record.get("state") not in ("installed", "repairing", "partial")
     ):
         raise ValueError("no active installation")
     resolved, prior, applied = _verified(client, record, target=resolved)
@@ -381,6 +396,28 @@ def _inspect(client: str, confirmation: str | None = None, target: Path | None =
         {"client": client, "state": "restored", "current": _hash(_read(resolved))}
     ):
         return {"client": client, "status": "restored"}
+    parsed = json.loads(previous)
+    if isinstance(parsed, dict) and parsed.get("state") == "partial" and _json(parsed) == previous:
+        _, prior, applied = _verified(client, parsed, target=resolved)
+        current = _read(resolved)
+        _, count, unresolved = restore(client, prior, applied, current)
+        if count == 0 and unresolved == 0:
+            if confirmation is not None:
+                raise ValueError("stale confirmation")
+            return {"client": client, "status": "restored", "changes": 0, "unresolved": 0}
+        if count == 0 and unresolved > 0:
+            if confirmation is not None:
+                raise ValueError("manual review required; no remaining automatic changes")
+            return {
+                "client": client,
+                "status": "partial",
+                "changes": 0,
+                "unresolved": unresolved,
+                "manual_review_only": True,
+                "reason": (
+                    "Owned routes already removed; remaining edited items require manual review."
+                ),
+            }
     token, raw, current, result, count, unresolved = _plan(client, target=resolved)
     if confirmation is None:
         return {
@@ -395,14 +432,23 @@ def _inspect(client: str, confirmation: str | None = None, target: Path | None =
     with _lock(client, target=resolved):
         if _plan(client, target=resolved)[0] != confirmation:
             raise ValueError("client changed")
-        repairing = dict(
-            json.loads(raw),
-            state="repairing",
-            input=_hash(current),
-            result=_hash(result),
-            changes=count,
-            unresolved=unresolved,
-        )
+        base_record = json.loads(raw)
+        core = {
+            "client": client,
+            "version": base_record["version"],
+            "proxy": base_record["proxy"],
+            "backup": base_record["backup"],
+            "before": base_record["before"],
+            "after": base_record["after"],
+        }
+        repairing = {
+            **core,
+            "state": "repairing",
+            "input": _hash(current),
+            "result": _hash(result),
+            "changes": count,
+            "unresolved": unresolved,
+        }
         pending = _json(repairing)
         _replace(receipt, pending, raw)
         if result != current:
@@ -414,13 +460,23 @@ def _inspect(client: str, confirmation: str | None = None, target: Path | None =
             )
         if _read(resolved) != result:
             raise OSError("verification failed")
-        done = _json(
-            {
-                "client": client,
-                "state": "restored" if not unresolved else "partial",
-                "current": _hash(result),
-            }
-        )
+        if unresolved:
+            done = _json(
+                {
+                    **core,
+                    "state": "partial",
+                    "current": _hash(result),
+                    "unresolved": unresolved,
+                }
+            )
+        else:
+            done = _json(
+                {
+                    "client": client,
+                    "state": "restored",
+                    "current": _hash(result),
+                }
+            )
         _replace(
             receipt,
             done,
@@ -462,28 +518,46 @@ def main(argv=None) -> int:
         not args.client or not re.fullmatch("[a-f0-9]{64}", args.confirm)
     ):
         parser.error("Confirmation requires one client and its current preview ID")
-    if args.client:
-        selected = [args.client]
-    else:
-        selected = list(_CLIENTS)
-        try:
-            _, cursor_receipt = _paths("cursor")
-            if _plain(cursor_receipt):
-                selected.append("cursor")
-        except (OSError, ValueError):
-            pass
     reports = []
-    for client in selected:
+    if args.client:
         try:
-            reports.append(_inspect(client, args.confirm))
+            reports.append(_inspect(args.client, args.confirm))
         except (OSError, ValueError, RecursionError):
             reports.append(
                 {
-                    "client": client,
+                    "client": args.client,
                     "status": "partial",
                     "reason": "unverified, edited or interrupted. Preview again.",
                 }
             )
+    else:
+        for client in _CLIENTS:
+            try:
+                reports.append(_inspect(client, args.confirm))
+            except (OSError, ValueError, RecursionError):
+                reports.append(
+                    {
+                        "client": client,
+                        "status": "partial",
+                        "reason": "unverified, edited or interrupted. Preview again.",
+                    }
+                )
+        # Always inspect Cursor explicitly using the canonical resolver.
+        # Omit only when genuinely absent on clean local paths; report any
+        # existing, unreceipted, corrupt, or inaccessible/network config.
+        try:
+            cursor_report = _inspect("cursor", args.confirm)
+        except (OSError, ValueError, RecursionError):
+            reports.append(
+                {
+                    "client": "cursor",
+                    "status": "partial",
+                    "reason": "inaccessible, indirect or unverified Cursor configuration.",
+                }
+            )
+        else:
+            if cursor_report["status"] != "absent":
+                reports.append(cursor_report)
     inventory = _inventory()
     partial = any(
         item["status"] in ("partial", "unverified") or item.get("unresolved") for item in reports

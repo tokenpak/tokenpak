@@ -26,6 +26,7 @@ CALLS = {"aider": integrate._apply_aider, "continue": integrate._apply_continue}
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "AppData"))
     monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / ".tpk"))
     for client, original in FILES.items():
         path, _ = repair._paths(client)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -10,7 +11,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional, cast
+from typing import Any, Callable, Dict, Iterator, Optional, cast
 
 _DEFAULT_CLAUDE_PROXY_URL = "http://127.0.0.1:8766"
 PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", _DEFAULT_CLAUDE_PROXY_URL)
@@ -18,7 +19,9 @@ PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", _DEFAULT_CLAUDE_PROXY_URL)
 # Records the ANTHROPIC_BASE_URL value TokenPak wrote, so uninstall can tell it
 # apart from a gateway the user points Claude Code at afterwards.
 _INSTALLED_BASE_URL_KEY = "TOKENPAK_INSTALLED_BASE_URL"
+_INSTALLED_OPENAI_BASE_URL_KEY = "TOKENPAK_INSTALLED_OPENAI_BASE_URL"
 _INSTALLED_MODE_KEY = "TOKENPAK_INSTALLED_CLAUDE_MODE"
+_UNSET: Any = object()
 
 MODE_PROFILE_MAP: Dict[str, str] = {
     "cli": "balanced",
@@ -74,9 +77,31 @@ def _check_claude_gateway(settings: Dict[str, Any], proxy_url: str) -> None:
     )
 
 
+def _owns_openai_base_url(env: Any) -> bool:
+    """Whether TokenPak affirmatively owns ``OPENAI_BASE_URL`` via its receipt."""
+    from .setup import _is_http_url
+
+    if not isinstance(env, dict):
+        return False
+    current = env.get("OPENAI_BASE_URL")
+    recorded = env.get(_INSTALLED_OPENAI_BASE_URL_KEY)
+    return (
+        isinstance(current, str)
+        and isinstance(recorded, str)
+        and _is_http_url(recorded)
+        and not any(char in recorded for char in "@?#")
+        and current == recorded
+    )
+
+
 def _check_openai_gateway(settings: Dict[str, Any], openai_proxy_url: str) -> None:
-    """Require a deliberate routing choice before replacing an OpenAI gateway."""
-    from ._loopback_url import matches_any, same_endpoint
+    """Require affirmative ownership before replacing an existing OpenAI gateway.
+
+    An identical endpoint without a receipt is treated as a no-op by callers
+    without acquiring ownership; any differing unreceipted endpoint is refused
+    even if it uses a loopback default port.
+    """
+    from ._loopback_url import same_endpoint
     from .setup import _is_http_url
 
     def usable(url: str) -> bool:
@@ -89,19 +114,22 @@ def _check_openai_gateway(settings: Dict[str, Any], openai_proxy_url: str) -> No
         raise ValueError("Cannot apply routing. Claude Code's env setting must be an object.")
     current = env.get("OPENAI_BASE_URL")
     inherited = os.environ.get("OPENAI_BASE_URL")
-    known_tokenpak = (
-        openai_proxy_url,
-        "http://127.0.0.1:8767",
-        _DEFAULT_CLAUDE_PROXY_URL,
-        f"{_DEFAULT_CLAUDE_PROXY_URL}/v1",
-    )
-    if current not in (None, "") and (
-        not usable(current) or not matches_any(current, known_tokenpak)
-    ):
-        source = "Claude Code settings"
-    elif inherited and (not usable(inherited) or not same_endpoint(inherited, openai_proxy_url)):
-        source = "the current environment"
+    if current not in (None, ""):
+        if not usable(current):
+            source = "Claude Code settings"
+        elif _owns_openai_base_url(env) or same_endpoint(current, openai_proxy_url):
+            source = ""
+        else:
+            source = "Claude Code settings"
     else:
+        source = ""
+    if (
+        not source
+        and inherited
+        and (not usable(inherited) or not same_endpoint(inherited, openai_proxy_url))
+    ):
+        source = "the current environment"
+    if not source:
         return
     raise ValueError(
         f"OPENAI_BASE_URL in {source} selects an existing gateway. "
@@ -143,6 +171,29 @@ def _read_settings() -> Dict[str, Any]:
         return {}
 
 
+class _SettingsChangedError(ValueError):
+    """Live ``settings.json`` changed between snapshot load and atomic commit."""
+
+
+def _load_settings_snapshot(
+    path: Optional[Path] = None,
+) -> tuple[Dict[str, Any], Optional[bytes]]:
+    """Read ``settings.json`` and retain its exact raw bytes for CAS commit."""
+    p = path if path is not None else _settings_path()
+    if not p.exists():
+        return {}, None
+    try:
+        raw = p.read_bytes()
+        data = json.loads(raw)
+    except (OSError, ValueError) as exc:
+        raise ClaudeSettingsError(p, str(exc)) from exc
+    if not isinstance(data, dict):
+        raise ClaudeSettingsError(
+            p, f"expected a JSON object at the top level, found {type(data).__name__}"
+        )
+    return cast(Dict[str, Any], data), raw
+
+
 def _load_settings_for_update(path: Optional[Path] = None) -> Dict[str, Any]:
     """Read ``settings.json`` as the starting point of a read-modify-write.
 
@@ -151,48 +202,110 @@ def _load_settings_for_update(path: Optional[Path] = None) -> Dict[str, Any]:
     ``{}`` made every writer replace the user's file — hand-edited settings
     with one stray comma included — with a fresh one holding only our keys.
     """
-    p = path if path is not None else _settings_path()
-    if not p.exists():
-        return {}
-    try:
-        # Bytes, not locale-decoded text: json detects UTF-8/16/32 and a BOM
-        # itself, so a valid file is never reported as unparseable just because
-        # the platform's default encoding is not the one it was saved in.
-        data = json.loads(p.read_bytes())
-    except (OSError, ValueError) as exc:
-        raise ClaudeSettingsError(p, str(exc)) from exc
-    if not isinstance(data, dict):
-        raise ClaudeSettingsError(
-            p, f"expected a JSON object at the top level, found {type(data).__name__}"
-        )
-    return cast(Dict[str, Any], data)
+    return _load_settings_snapshot(path)[0]
 
 
 @contextmanager
-def _atomic_replacement(path: Path) -> Iterator[Path]:
+def _claude_settings_lock(path: Optional[Path] = None) -> Iterator[None]:
+    """Coordinate concurrent TokenPak writers to Claude Code ``settings.json``.
+
+    Placed in the system temporary directory keyed by the canonical target path
+    so ``~/.claude/`` never accumulates lock artifacts.
+    """
+    p = path if path is not None else _settings_path()
+    key = hashlib.sha256(os.path.abspath(str(p)).encode("utf-8")).hexdigest()[:16]
+    lock_path = Path(tempfile.gettempdir()) / f"tokenpak-claude-settings-{key}.lock"
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        raise _SettingsChangedError(f"Could not acquire lock for {p.name}: {exc}") from exc
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise _SettingsChangedError(
+                "Claude Code settings.json is being modified by another TokenPak process; "
+                "no changes were written."
+            ) from exc
+        yield
+    finally:
+        if os.name == "nt":
+            try:
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+@contextmanager
+def _atomic_replacement(
+    path: Path, *, before_replace: Optional[Callable[[], None]] = None
+) -> Iterator[Path]:
     """Stage a replacement beside its destination and clean up on failure."""
     fd, name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     tmp = Path(name)
     try:
         os.close(fd)
         yield tmp
+        if before_replace is not None:
+            before_replace()
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 
 
-def _atomic_write_settings(data: Dict[str, Any], path: Optional[Path] = None) -> None:
+def _atomic_write_settings(
+    data: Dict[str, Any],
+    path: Optional[Path] = None,
+    *,
+    expected_bytes: Any = _UNSET,
+) -> None:
     p = path if path is not None else _settings_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    with _atomic_replacement(p) as tmp, tmp.open("w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+
+    def _revalidate() -> None:
+        if expected_bytes is _UNSET:
+            return
+        live = p.read_bytes() if p.exists() else None
+        if live != expected_bytes:
+            raise _SettingsChangedError(
+                "Claude Code settings.json changed during update; no changes were written."
+            )
+
+    with _atomic_replacement(p, before_replace=_revalidate) as tmp:
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
 
 
 def _backup_settings(
-    path: Optional[Path] = None, *, record_missing: bool = False
+    path: Optional[Path] = None,
+    *,
+    record_missing: bool = False,
+    expected_bytes: Any = _UNSET,
 ) -> Optional[Path]:
     p = path if path is not None else _settings_path()
-    exists = p.exists()
+    if expected_bytes is not _UNSET:
+        live = p.read_bytes() if p.exists() else None
+        if live != expected_bytes:
+            raise _SettingsChangedError(
+                "Claude Code settings.json changed before backup; no changes were written."
+            )
+        exists = expected_bytes is not None
+    else:
+        exists = p.exists()
     if not exists and not record_missing:
         return None
     latest = _latest_settings_backup(p)
@@ -213,12 +326,17 @@ def _backup_settings(
     try:
         with os.fdopen(fd, "wb") as backup:
             if exists:
-                with p.open("rb") as source:
-                    shutil.copyfileobj(source, backup)
+                if expected_bytes is not _UNSET:
+                    backup.write(expected_bytes)
+                else:
+                    with p.open("rb") as source:
+                        shutil.copyfileobj(source, backup)
             else:
                 backup.write(b"{}")
+            backup.flush()
+            os.fsync(backup.fileno())
     except BaseException:
-        bak.unlink()
+        bak.unlink(missing_ok=True)
         raise
     return bak
 
@@ -246,21 +364,51 @@ def _valid_mode_stamp(stamp: str) -> bool:
     return stamp.isascii() and stamp.isdigit() and len(stamp) <= 20
 
 
-def _mode_record(settings: Dict[str, Any]) -> tuple[str, str, str] | None:
-    """Return installed mode, first backup for uninstall and current backup for revert."""
+def _valid_backup_digest(digest: str) -> bool:
+    return digest == "0" or (len(digest) == 64 and all(ch in "0123456789abcdef" for ch in digest))
+
+
+def _backup_digest(backup: Optional[Path]) -> str:
+    if backup is None:
+        return "0"
+    return hashlib.sha256(backup.read_bytes()).hexdigest()
+
+
+def _mode_evidence(
+    settings: Dict[str, Any],
+) -> tuple[str, str, str, Optional[str], Optional[str]] | None:
+    """Return ``(mode, first_stamp, latest_stamp, first_sha256, latest_sha256)``."""
     from .permissions import CLAUDE_MODE_TO_TIER
 
     env = settings.get("env")
     raw = env.get(_INSTALLED_MODE_KEY) if isinstance(env, dict) else None
     if not isinstance(raw, str):
         return None
-    mode, _, stamps = raw.partition(":")
-    first, sep, latest = stamps.partition(":")
-    if not sep:
+    parts = raw.split(":")
+    if len(parts) == 2:
+        mode, first = parts
         latest = first
+        first_hash = latest_hash = None
+    elif len(parts) == 3:
+        mode, first, latest = parts
+        first_hash = latest_hash = None
+    elif len(parts) == 5:
+        mode, first, latest, first_hash, latest_hash = parts
+        if not _valid_backup_digest(first_hash) or not _valid_backup_digest(latest_hash):
+            return None
+        if (first == "0") != (first_hash == "0") or (latest == "0") != (latest_hash == "0"):
+            return None
+    else:
+        return None
     if mode in CLAUDE_MODE_TO_TIER and _valid_mode_stamp(first) and _valid_mode_stamp(latest):
-        return mode, first, latest
+        return mode, first, latest, first_hash, latest_hash
     return None
+
+
+def _mode_record(settings: Dict[str, Any]) -> tuple[str, str, str] | None:
+    """Return installed mode, first backup for uninstall and current backup for revert."""
+    ev = _mode_evidence(settings)
+    return (ev[0], ev[1], ev[2]) if ev is not None else None
 
 
 def _route_stamp(settings: Dict[str, Any]) -> str | None:
@@ -272,13 +420,33 @@ def _route_stamp(settings: Dict[str, Any]) -> str | None:
     return None
 
 
-def _record_integrated_mode(settings: Dict[str, Any], mode: str, stamp: str) -> None:
-    """Save the ownership marker in the same atomic write as the new mode."""
-    record = _mode_record(settings)
+def _record_integrated_mode(
+    settings: Dict[str, Any],
+    mode: str,
+    stamp: str,
+    *,
+    backup_digest: Optional[str] = None,
+) -> None:
+    """Save the ownership marker and backup content digests in the same atomic write."""
+    ev = _mode_evidence(settings)
+    latest_hash = "0" if stamp == "0" else backup_digest
+    if latest_hash is None:
+        latest_hash = _backup_digest(
+            _settings_path().with_name(f"{_settings_path().name}.bak.{stamp}")
+        )
     first = stamp
-    if record and settings["permissions"].get("defaultMode") == record[0]:
-        first = record[1]
-    settings["env"][_INSTALLED_MODE_KEY] = f"{mode}:{first}:{stamp}"
+    first_hash = latest_hash
+    if ev and settings["permissions"].get("defaultMode") == ev[0]:
+        first = ev[1]
+        if ev[3] is not None:
+            first_hash = ev[3]
+        elif first == "0":
+            first_hash = "0"
+        else:
+            first_hash = _backup_digest(
+                _settings_path().with_name(f"{_settings_path().name}.bak.{first}")
+            )
+    settings["env"][_INSTALLED_MODE_KEY] = f"{mode}:{first}:{stamp}:{first_hash}:{latest_hash}"
 
 
 def _retire_stale_mode(settings: Dict[str, Any]) -> None:
@@ -301,7 +469,7 @@ def _advance_route_record(
     if not _valid_mode_stamp(stamp) or (stamp == "0" and (backup or not integrating)):
         raise _ModeRecoveryError("Cannot record a route change without a valid settings backup.")
     if record:
-        _record_integrated_mode(settings, record[0], stamp)
+        _record_integrated_mode(settings, record[0], stamp, backup_digest=_backup_digest(backup))
     else:
         settings["env"][_INSTALLED_MODE_KEY] = f"route:{stamp}"
 
@@ -356,13 +524,16 @@ def _route_mode_note(settings: Dict[str, Any]) -> str:
 
 
 def _undo_integrated_mode(
-    settings: Dict[str, Any], original: Optional[Dict[str, Any]] = None
+    settings: Dict[str, Any],
+    original: Optional[Dict[str, Any]] = None,
+    *,
+    backup_bytes: Optional[bytes] = None,
 ) -> str:
     """Undo the latest apply for --revert, or the whole integration for uninstall."""
-    record = _mode_record(settings)
+    ev = _mode_evidence(settings)
     env = settings.get("env")
     perms = settings.get("permissions")
-    if not record:
+    if not ev:
         if _route_stamp(settings) is not None:
             assert isinstance(env, dict)
             note = _route_mode_note(settings)
@@ -382,14 +553,21 @@ def _undo_integrated_mode(
             # integration from a later independent user choice.
             return _UNKNOWN_MODE_NOTE
         return ""
-    mode, stamp, _ = record
+    mode, stamp, latest_stamp, first_hash, latest_hash = ev
     assert isinstance(env, dict)
     if not isinstance(perms, dict) or perms.get("defaultMode") != mode:
         _previous_route(env, original)
         return "kept the user's later permission setting"
 
     reverting = original is not None
-    if original is None:
+    if reverting:
+        if latest_stamp != "0" and latest_hash is not None:
+            if backup_bytes is None or hashlib.sha256(backup_bytes).hexdigest() != latest_hash:
+                raise _ModeRecoveryError(
+                    "permissions.defaultMode unchanged. Settings backup was modified after "
+                    "installation; restore the original backup and retry revert."
+                )
+    else:
         original = {}
         if stamp != "0":
             path = _settings_path()
@@ -399,10 +577,18 @@ def _undo_integrated_mode(
                     raise _ModeRecoveryError(
                         f"permissions.defaultMode unchanged. Restore unavailable {backup.name} and retry uninstall."
                     )
+                raw_backup = backup.read_bytes()
                 # Missing files must never be interpreted as empty backups.
-                original = json.loads(backup.read_bytes())
+                original = json.loads(raw_backup)
                 if not isinstance(original, dict):
                     raise TypeError("invalid settings backup")
+                if first_hash is not None and hashlib.sha256(raw_backup).hexdigest() != first_hash:
+                    raise _ModeRecoveryError(
+                        f"permissions.defaultMode unchanged. Backup {backup.name} was modified "
+                        "after installation; restore the original backup and retry uninstall."
+                    )
+            except _ModeRecoveryError:
+                raise
             except (OSError, TypeError, json.JSONDecodeError, UnicodeError) as exc:
                 raise _ModeRecoveryError(
                     f"permissions.defaultMode unchanged. Repair unreadable {backup.name} and retry uninstall."
@@ -475,23 +661,27 @@ def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[st
     ``settings.json`` cannot be parsed; the file is left byte-for-byte intact.
     """
     mode = select_mode(mode)
-    settings = _load_settings_for_update()
-    _check_claude_gateway(settings, proxy_url)
-    env = settings.setdefault("env", {})
-    env["ANTHROPIC_BASE_URL"] = proxy_url
-    env[_INSTALLED_BASE_URL_KEY] = proxy_url
-    env["TOKENPAK_PROFILE"] = MODE_PROFILE_MAP[mode]
-    # An empty snapshot stops uninstall from walking into an older cycle
-    # when there was no settings file to back up for this install.
-    record_missing = not _settings_path().exists()
-    backup = _backup_settings(record_missing=record_missing)
-    try:
-        _advance_route_record(settings, backup)
-        _atomic_write_settings(settings)
-    except BaseException:
-        if record_missing and backup is not None:
-            backup.unlink(missing_ok=True)
-        raise
+    settings_p = _settings_path()
+    with _claude_settings_lock(settings_p):
+        settings, expected_bytes = _load_settings_snapshot(settings_p)
+        _check_claude_gateway(settings, proxy_url)
+        env = settings.setdefault("env", {})
+        env["ANTHROPIC_BASE_URL"] = proxy_url
+        env[_INSTALLED_BASE_URL_KEY] = proxy_url
+        env["TOKENPAK_PROFILE"] = MODE_PROFILE_MAP[mode]
+        # An empty snapshot stops uninstall from walking into an older cycle
+        # when there was no settings file to back up for this install.
+        record_missing = expected_bytes is None
+        backup = _backup_settings(
+            settings_p, record_missing=record_missing, expected_bytes=expected_bytes
+        )
+        try:
+            _advance_route_record(settings, backup)
+            _atomic_write_settings(settings, settings_p, expected_bytes=expected_bytes)
+        except BaseException:
+            if record_missing and backup is not None:
+                backup.unlink(missing_ok=True)
+            raise
     return settings
 
 

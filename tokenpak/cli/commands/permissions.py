@@ -468,7 +468,8 @@ def _apply_claude_tier(
             _INSTALLED_MODE_KEY,
             _atomic_write_settings,
             _backup_settings,
-            _load_settings_for_update,
+            _claude_settings_lock,
+            _load_settings_snapshot,
             _mode_record,
             _record_integrated_mode,
             _settings_path,
@@ -481,31 +482,34 @@ def _apply_claude_tier(
     bak: Optional[Path] = None
     try:
         settings_p = _settings_path()
-        settings = _load_settings_for_update(settings_p)
-        perms = settings.setdefault("permissions", {})
-        if not isinstance(perms, dict):
-            return TierApplyResult(
-                ok=False,
-                summary="settings.json 'permissions' is not an object — refusing to touch.",
-                error="permissions_not_dict",
-            )
-        if backup:
-            bak = _backup_settings(settings_p)
-        prev = perms.get("defaultMode")
-        new = CLAUDE_TIER_TO_MODE[tier]
-        changes: list[str] = []
-        record = _mode_record(settings)
-        if integration_stamp is None and record:
-            # A later explicit 'permissions set' owns the value, even on a same-tier set.
-            settings["env"][_INSTALLED_MODE_KEY] = f"route:{record[2]}"
-            changes.append("cleared the integration's permission record")
-        if prev != new:
-            if integration_stamp is not None:
-                _record_integrated_mode(settings, new, integration_stamp)
-            perms["defaultMode"] = new
-            changes.append(f"permissions.defaultMode: {prev or '(unset)'} → {new} (tier: {tier})")
-        if changes:
-            _atomic_write_settings(settings, settings_p)
+        with _claude_settings_lock(settings_p):
+            settings, expected_bytes = _load_settings_snapshot(settings_p)
+            perms = settings.setdefault("permissions", {})
+            if not isinstance(perms, dict):
+                return TierApplyResult(
+                    ok=False,
+                    summary="settings.json 'permissions' is not an object — refusing to touch.",
+                    error="permissions_not_dict",
+                )
+            prev = perms.get("defaultMode")
+            new = CLAUDE_TIER_TO_MODE[tier]
+            changes: list[str] = []
+            record = _mode_record(settings)
+            if integration_stamp is None and record:
+                # A later explicit 'permissions set' owns the value, even on a same-tier set.
+                settings["env"][_INSTALLED_MODE_KEY] = f"route:{record[2]}"
+                changes.append("cleared the integration's permission record")
+            if prev != new:
+                if integration_stamp is not None:
+                    _record_integrated_mode(settings, new, integration_stamp)
+                perms["defaultMode"] = new
+                changes.append(
+                    f"permissions.defaultMode: {prev or '(unset)'} → {new} (tier: {tier})"
+                )
+            if changes:
+                if backup:
+                    bak = _backup_settings(settings_p, expected_bytes=expected_bytes)
+                _atomic_write_settings(settings, settings_p, expected_bytes=expected_bytes)
         # Integration owns its mode in settings.json. Do not leave a second
         # preference behind after the integration is reverted or removed.
         if integration_stamp is None:
@@ -539,7 +543,8 @@ def reset_claude_tier() -> TierApplyResult:
             _INSTALLED_MODE_KEY,
             _atomic_write_settings,
             _backup_settings,
-            _load_settings_for_update,
+            _claude_settings_lock,
+            _load_settings_snapshot,
             _mode_record,
             _settings_path,
         )
@@ -556,19 +561,20 @@ def reset_claude_tier() -> TierApplyResult:
             return TierApplyResult(
                 ok=True, summary="Claude Code settings.json absent — nothing to reset."
             )
-        bak = _backup_settings()
-        settings = _load_settings_for_update()
-        perms = settings.get("permissions")
-        changes: list[str] = []
-        if isinstance(perms, dict) and "defaultMode" in perms:
-            prev = perms.pop("defaultMode", None)
-            changes.append(f"removed permissions.defaultMode (was: {prev})")
-        record = _mode_record(settings)
-        if record:
-            settings["env"][_INSTALLED_MODE_KEY] = f"route:{record[2]}"
-            changes.append("cleared the integration's permission record")
-        if changes:
-            _atomic_write_settings(settings)
+        with _claude_settings_lock(settings_p):
+            settings, expected_bytes = _load_settings_snapshot(settings_p)
+            perms = settings.get("permissions")
+            changes: list[str] = []
+            if isinstance(perms, dict) and "defaultMode" in perms:
+                prev = perms.pop("defaultMode", None)
+                changes.append(f"removed permissions.defaultMode (was: {prev})")
+            record = _mode_record(settings)
+            if record:
+                settings["env"][_INSTALLED_MODE_KEY] = f"route:{record[2]}"
+                changes.append("cleared the integration's permission record")
+            if changes:
+                bak = _backup_settings(settings_p, expected_bytes=expected_bytes)
+                _atomic_write_settings(settings, settings_p, expected_bytes=expected_bytes)
         _clear_last_set_tier("claude-code")
         return TierApplyResult(
             ok=True,

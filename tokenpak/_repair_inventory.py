@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
 import sqlite3
 import stat
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -46,9 +48,52 @@ _MAX_TOTAL = 2 * 1024 * 1024
 _SKIP = (OSError, ValueError, RecursionError, sqlite3.Error, OverflowError)
 
 
+def _is_remote_windows_drive(path: Path) -> bool:
+    """Return True when *path* sits on a Windows network-mapped drive (DRIVE_REMOTE)."""
+    if os.name != "nt":
+        return False
+    drive = path.drive
+    if len(drive) == 2 and drive[1] == ":":
+        try:
+            # DRIVE_REMOTE == 4; local kernel query performs no network I/O.
+            return int(ctypes.windll.kernel32.GetDriveTypeW(drive + "\\")) == 4
+        except (AttributeError, OSError, ValueError):
+            return True
+    return False
+
+
+def _assert_local_path(path: Path) -> None:
+    """Reject relative, traversal, UNC/network, and remote-drive paths before any stat."""
+    raw = str(path)
+    if (
+        not path.is_absolute()
+        or raw.startswith(("\\\\", "//"))
+        or path.drive.startswith(("\\\\", "//"))
+        or ".." in path.parts
+        or _is_remote_windows_drive(path)
+    ):
+        raise ValueError("Indirect or network location")
+
+
+def _checked_ancestors(path: Path) -> None:
+    """Validate every existing ancestor of *path* is a real, non-reparse local directory."""
+    _assert_local_path(path)
+    for part in reversed(path.parents):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            return
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError("Indirect location")
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("Unexpected parent")
+
+
 def _checked(path: Path, *, directory: bool = False) -> os.stat_result | None:
-    if not path.is_absolute() or path.drive.startswith("\\\\") or ".." in path.parts:
-        raise ValueError("Indirect location")
+    _assert_local_path(path)
     for part in (*reversed(path.parents), path):
         try:
             info = part.lstat()
@@ -65,6 +110,30 @@ def _checked(path: Path, *, directory: bool = False) -> os.stat_result | None:
         elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("Indirect or non-regular record")
     return info
+
+
+def cursor_settings_path() -> Path | None:
+    """Canonical local Cursor User/settings.json resolver.
+
+    Validates every candidate location (including APPDATA on Windows) against
+    UNC/network paths and reparse/symlink ancestors BEFORE touching the
+    filesystem. Raises ``ValueError`` for indirect or network-backed locations.
+    """
+    home = Path.home()
+    candidates: list[Path] = []
+    if sys.platform == "darwin":
+        candidates.append(home / "Library/Application Support/Cursor/User/settings.json")
+    elif sys.platform == "win32":
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            candidates.append(Path(appdata) / "Cursor" / "User" / "settings.json")
+    else:
+        candidates.append(home / ".config/Cursor/User/settings.json")
+        candidates.append(home / ".config/cursor/User/settings.json")
+    for candidate in candidates:
+        if _checked(candidate.parent, directory=True) is not None:
+            return candidate
+    return None
 
 
 def _same(before: os.stat_result, after: os.stat_result | None) -> bool:
@@ -289,6 +358,18 @@ def inventory() -> dict:
             checks.append(client)
             if "indirect_client_settings" not in limits:
                 limits.append("indirect_client_settings")
+    try:
+        cursor_cfg = cursor_settings_path()
+        if cursor_cfg is not None:
+            cursor_receipt = cursor_cfg.with_name(cursor_cfg.name + ".tokenpak-repair.json")
+            if _checked(cursor_cfg) or _checked(cursor_receipt):
+                if "cursor" not in checks:
+                    checks.append("cursor")
+    except _SKIP:
+        if "cursor" not in checks:
+            checks.append("cursor")
+        if "indirect_client_settings" not in limits:
+            limits.append("indirect_client_settings")
     locations = {"canonical": root / ".tpk", "legacy": root / ".tokenpak"}
     selected = os.environ.get("TOKENPAK_HOME", "").strip()
     if selected:

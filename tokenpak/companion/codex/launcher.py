@@ -196,6 +196,8 @@ def _has_model_route_override(args: list[str]) -> bool:
     """Return true when argv explicitly owns the Codex model route."""
     values: list[str] = []
     for index, arg in enumerate(args):
+        if arg == "--":
+            break
         if arg in {"-c", "--config"} and index + 1 < len(args):
             values.append(args[index + 1])
         elif arg.startswith(("-c=", "--config=")):
@@ -205,7 +207,59 @@ def _has_model_route_override(args: list[str]) -> bool:
         key = value.partition("=")[0].strip().strip("\"'")
         if key in route_keys or key.startswith("model_providers."):
             return True
+        if key.startswith("profiles.") and (
+            key.endswith(".model_provider")
+            or key.endswith(".openai_base_url")
+            or ".model_providers." in key
+        ):
+            return True
     return False
+
+
+def _extract_cli_profile(args: list[str]) -> tuple[str | None, bool]:
+    """Return ``(profile_name, ambiguous)`` from CLI ``-p/--profile`` or ``-c profile=...``."""
+    selected: str | None = None
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            break
+        if arg in {"-p", "--profile"}:
+            if index + 1 >= len(args):
+                return None, True
+            val = args[index + 1].strip()
+            if not val or val.startswith("-"):
+                return None, True
+            selected = val
+            index += 2
+            continue
+        if arg.startswith(("-p=", "--profile=")):
+            val = arg.split("=", 1)[1].strip()
+            if not val:
+                return None, True
+            selected = val
+            index += 1
+            continue
+        raw_cfg: str | None = None
+        if arg in {"-c", "--config"} and index + 1 < len(args):
+            raw_cfg = args[index + 1]
+            index += 2
+        elif arg.startswith(("-c=", "--config=")):
+            raw_cfg = arg.split("=", 1)[1]
+            index += 1
+        else:
+            index += 1
+            continue
+        key, sep, val = raw_cfg.partition("=")
+        if sep and key.strip().strip("\"'") == "profile":
+            cleaned = val.strip()
+            if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+                cleaned = cleaned[1:-1]
+            cleaned = cleaned.strip()
+            if not cleaned:
+                return None, True
+            selected = cleaned
+    return selected, False
 
 
 def _tokenpak_openai_base_url() -> str:
@@ -315,11 +369,16 @@ def _existing_codex_gateway(
 ) -> str | None:
     """Return where an unowned Codex gateway is configured, or None.
 
-    Checks CLI overrides, process env ``OPENAI_BASE_URL``, and ``config.toml``
-    without touching any files or making network/DNS requests. Never returns
-    the raw gateway address or credentials.
+    Checks CLI overrides (including ``-p/--profile``), process env
+    ``OPENAI_BASE_URL``, and effective ``config.toml`` profile/provider
+    configuration without touching any files or making network/DNS requests.
+    Fails closed whenever effective configuration cannot be established
+    confidently. Never returns the raw gateway address or credentials.
     """
     if _has_model_route_override(args):
+        return "command-line arguments"
+    cli_profile, ambiguous_profile = _extract_cli_profile(args)
+    if ambiguous_profile:
         return "command-line arguments"
     src_env = os.environ if env is None else env
     target = (
@@ -335,6 +394,9 @@ def _existing_codex_gateway(
         if codex_home:
             cfg_path = Path(codex_home).expanduser() / "config.toml"
     if cfg_path is None or not cfg_path.exists():
+        # A requested CLI profile cannot be verified without a readable config.toml.
+        if cli_profile is not None:
+            return "command-line arguments"
         return None
     try:
         try:
@@ -347,20 +409,59 @@ def _existing_codex_gateway(
         return "Codex config.toml"
     if not isinstance(cfg, dict):
         return "Codex config.toml"
-    openai_base = cfg.get("openai_base_url")
-    if openai_base not in (None, "") and not _same_codex_endpoint(openai_base, target):
-        return "Codex config.toml"
-    provider = cfg.get("model_provider")
-    if provider is not None:
-        if not isinstance(provider, str) or (
-            provider.strip() and provider.strip() not in ("openai", "tokenpak", "tokenpak_local")
+
+    # Resolve effective profile (CLI -p/--profile overrides top-level profile).
+    effective_profile: str | None = cli_profile
+    if effective_profile is None and "profile" in cfg:
+        raw_profile = cfg.get("profile")
+        if raw_profile is not None:
+            if not isinstance(raw_profile, str):
+                return "Codex config.toml"
+            effective_profile = raw_profile.strip() or None
+
+    profile_cfg: dict[str, object] = {}
+    if effective_profile is not None:
+        profiles = cfg.get("profiles")
+        if (
+            not isinstance(profiles, dict)
+            or effective_profile not in profiles
+            or not isinstance(profiles[effective_profile], dict)
         ):
             return "Codex config.toml"
-    providers = cfg.get("model_providers")
-    if isinstance(providers, dict):
-        active = provider.strip() if isinstance(provider, str) and provider.strip() else "openai"
-        entry = providers.get(active)
-        if isinstance(entry, dict):
+        profile_cfg = _cast(dict[str, object], profiles[effective_profile])
+
+    for container in (profile_cfg, cfg):
+        openai_base = container.get("openai_base_url")
+        if openai_base not in (None, "") and not _same_codex_endpoint(openai_base, target):
+            return "Codex config.toml"
+
+    effective_provider = (
+        profile_cfg["model_provider"]
+        if "model_provider" in profile_cfg
+        else cfg.get("model_provider")
+    )
+    if effective_provider is not None:
+        if not isinstance(effective_provider, str) or (
+            effective_provider.strip()
+            and effective_provider.strip() not in ("openai", "tokenpak", "tokenpak_local")
+        ):
+            return "Codex config.toml"
+
+    active = (
+        effective_provider.strip()
+        if isinstance(effective_provider, str) and effective_provider.strip()
+        else "openai"
+    )
+    for container in (profile_cfg, cfg):
+        if "model_providers" not in container:
+            continue
+        providers = container.get("model_providers")
+        if not isinstance(providers, dict):
+            return "Codex config.toml"
+        if active in providers:
+            entry = providers[active]
+            if not isinstance(entry, dict):
+                return "Codex config.toml"
             base_url = entry.get("base_url")
             if base_url not in (None, "") and not _same_codex_endpoint(base_url, target):
                 return "Codex config.toml"
