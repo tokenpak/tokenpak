@@ -478,7 +478,7 @@ def _check_issuer_policy(
     return key.strip()
 
 
-def verify_handoff_v2(
+def _verify_handoff_v2_envelope(
     envelope: SignedHandoffEnvelopeV2 | Mapping[str, Any],
     *,
     trust: ReceiverTrustStore | Mapping[str, Any],
@@ -487,13 +487,9 @@ def verify_handoff_v2(
     expected_recipient: str,
     expected_revision: Optional[str] = None,
     now: Optional[datetime] = None,
+    allow_authorization_control: bool = False,
 ) -> HandoffManifestV2:
-    """Fail-closed verification of a signed ``tokenpak.local.handoff.v2`` envelope.
-
-    Refuses tampered payloads, invalid signatures, untrusted issuers, revoked
-    manifests, expired or not-yet-valid timestamps, wrong project/workspace/
-    recipient/revision bindings, and mismatched continuation-Pak digests.
-    """
+    """Internal verifier with explicit authorization-control opt-in for policy-enforcing readers."""
     exp_project = _require_non_wildcard(expected_project, "expected_project", "invalid_scope")
     exp_workspace = _require_non_wildcard(expected_workspace, "expected_workspace", "invalid_scope")
     exp_recipient = _require_non_wildcard(expected_recipient, "expected_recipient", "invalid_scope")
@@ -525,6 +521,12 @@ def verify_handoff_v2(
         raise HandoffVerificationError("invalid_json", str(exc)) from exc
 
     manifest = HandoffManifestV2.from_dict(parsed)
+
+    if not allow_authorization_control and "authorization_control" in manifest.continuation_pak:
+        raise HandoffVerificationError(
+            "unsupported_authorization_control",
+            "Handoff requires a policy-enforcing reader supporting authorization_control",
+        )
 
     trust_dict = trust.to_dict() if isinstance(trust, ReceiverTrustStore) else trust
     if not isinstance(trust_dict, Mapping):
@@ -574,6 +576,35 @@ def verify_handoff_v2(
         raise HandoffVerificationError("invalid_signature", "Ed25519 signature verification failed")
 
     return manifest
+
+
+def verify_handoff_v2(
+    envelope: SignedHandoffEnvelopeV2 | Mapping[str, Any],
+    *,
+    trust: ReceiverTrustStore | Mapping[str, Any],
+    expected_project: str,
+    expected_workspace: str,
+    expected_recipient: str,
+    expected_revision: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> HandoffManifestV2:
+    """Fail-closed verification of a signed ``tokenpak.local.handoff.v2`` envelope.
+
+    Refuses tampered payloads, invalid signatures, untrusted issuers, revoked
+    manifests, expired or not-yet-valid timestamps, wrong project/workspace/
+    recipient/revision bindings, mismatched continuation-Pak digests, and
+    authorization-controlled handoffs loaded by a non-enforcing reader.
+    """
+    return _verify_handoff_v2_envelope(
+        envelope,
+        trust=trust,
+        expected_project=expected_project,
+        expected_workspace=expected_workspace,
+        expected_recipient=expected_recipient,
+        expected_revision=expected_revision,
+        now=now,
+        allow_authorization_control=False,
+    )
 
 
 __all__ = [

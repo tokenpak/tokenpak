@@ -42,8 +42,12 @@ def verify_handoff(
     if any(manifest[k] != v for k, v in scope.items()) or digest(wire) != manifest["sha256"]:
         raise ValueError("scope or file mismatch")
     data = parse_json(wire)
+    if "authorization_control" in data:
+        raise ValueError("unsupported authorization control for v1 reader")
     pak = Pak.from_dict(data)
     meta = data["reroute_metadata"]
+    if isinstance(meta, dict) and meta.get("objective_reason") == "instructions_changed":
+        raise ValueError("authorization change requires policy-aware v2 reader")
     if (
         data["pak_type"] != "handoff"
         or data["status"] != "proposed"

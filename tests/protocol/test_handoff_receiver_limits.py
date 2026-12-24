@@ -7,14 +7,23 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from tokenpak.protocol._handoff_limits import (
+    AUTHORIZATION_CONTROL_FIELD,
+    AUTHORIZATION_RECORD_CAPABILITY,
+    AUTHORIZATION_RECORD_SCHEMA_VERSION,
+    MIN_ENFORCING_PROTOCOL,
     Current,
     Effect,
+    ExportControlError,
     Instruction,
+    ReaderCapabilities,
     Scope,
     before_request,
+    export_handoff_for_reader,
+    history_digest,
     load_for_review,
 )
 from tokenpak.protocol.handoff_v2 import (
+    HandoffVerificationError,
     build_handoff_manifest_v2,
     sign_handoff_v2,
     verify_handoff_v2,
@@ -204,3 +213,172 @@ def test_legacy_verification_does_not_supply_host_policy(sample):
     assert calls == [1]
     record.trust.revoke_manifest(v2.manifest_id)
     assert ask(receipt, env, record) == "stop"
+
+
+# --- TRU-08: Older-reader and export-control protection --------------------------
+
+CAPABLE_READER = ReaderCapabilities(
+    reader_id=S.recipient,
+    protocol_version=MIN_ENFORCING_PROTOCOL,
+    capabilities=frozenset({AUTHORIZATION_RECORD_CAPABILITY}),
+    enforces_restrictions=True,
+    max_authorization_schema=AUTHORIZATION_RECORD_SCHEMA_VERSION,
+)
+
+BASE_PAK = {
+    "pak_type": "handoff",
+    "pak_id": "pak-export",
+    "summary": "Exported handoff fixture",
+    "next_task": "Publish the example",
+}
+
+
+@pytest.mark.parametrize(
+    "bad_reader",
+    [
+        replace(CAPABLE_READER, protocol_version="tokenpak.local.handoff.v1"),
+        replace(CAPABLE_READER, protocol_version="1.0"),
+        replace(CAPABLE_READER, protocol_version=""),
+        replace(CAPABLE_READER, capabilities=frozenset()),
+        replace(CAPABLE_READER, capabilities=frozenset({"other.capability.v1"})),
+        replace(CAPABLE_READER, enforces_restrictions=False),
+        replace(CAPABLE_READER, max_authorization_schema=0),
+        replace(CAPABLE_READER, max_authorization_schema=False),
+    ],
+    ids=[
+        "v1-protocol",
+        "legacy-1.0",
+        "empty-protocol",
+        "no-capabilities",
+        "wrong-capability",
+        "cannot-enforce",
+        "older-schema-0",
+        "bool-schema",
+    ],
+)
+def test_export_refuses_older_or_non_enforcing_reader_without_leaking_conditions(bad_reader):
+    secret_condition = "eu-residency-policy-42"
+    policy_limit = replace(NOTE, role="policy", state="limited", conditions=(secret_condition,))
+    with pytest.raises(ExportControlError) as exc:
+        export_handoff_for_reader(
+            BASE_PAK,
+            scope=S,
+            history=(NOTE, policy_limit),
+            complete=True,
+            reader=bad_reader,
+        )
+    assert exc.value.code == "older_reader_unsupported"
+    assert secret_condition not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_code"),
+    [
+        ({"complete": False}, "incomplete_authorization_history"),
+        ({"history": ()}, "incomplete_authorization_history"),
+        (
+            {"reader": replace(CAPABLE_READER, reader_id="agent:other")},
+            "untrusted_export_recipient",
+        ),
+        (
+            {"reader": replace(CAPABLE_READER, reader_id="*")},
+            "untrusted_export_recipient",
+        ),
+    ],
+)
+def test_export_refuses_incomplete_history_or_mismatched_recipient(kwargs, expected_code):
+    params = {
+        "scope": S,
+        "history": (NOTE,),
+        "complete": True,
+        "reader": CAPABLE_READER,
+        **kwargs,
+    }
+    with pytest.raises(ExportControlError) as exc:
+        export_handoff_for_reader(BASE_PAK, **params)
+    assert exc.value.code == expected_code
+
+
+def test_exported_authorization_controlled_handoff_blocks_older_v2_reader(tmp_path):
+    """An older v2 reader calling verify_handoff_v2 directly fails closed when
+    authorization_control is present, while a policy-enforcing reader validates it."""
+    secret_condition = "prod-window-policy-99"
+    policy = replace(NOTE, role="policy", state="limited", conditions=(secret_condition,))
+    history = (NOTE, policy)
+    exported = export_handoff_for_reader(
+        BASE_PAK,
+        scope=S,
+        history=history,
+        complete=True,
+        reader=CAPABLE_READER,
+    )
+    assert AUTHORIZATION_CONTROL_FIELD in exported
+    ctrl = exported[AUTHORIZATION_CONTROL_FIELD]
+    assert ctrl["schema_version"] == AUTHORIZATION_RECORD_SCHEMA_VERSION
+    assert ctrl["required_capability"] == AUTHORIZATION_RECORD_CAPABILITY
+    assert ctrl["requires_host_policy_check"] is True
+    assert ctrl["restriction_present"] is True
+    assert ctrl["grants_transferred"] is False
+    assert ctrl["history_digest"] == history_digest(history)
+    # Zero sensitive condition text appears anywhere in the exported Pak or wire bytes.
+    env, base_record = signed(tmp_path, exported)
+    assert secret_condition not in repr(exported) + env.wire
+
+    # Older v2 reader without host policy enforcement fails closed.
+    with pytest.raises(HandoffVerificationError) as exc:
+        verify_handoff_v2(
+            env,
+            trust=base_record.trust,
+            expected_project=S.project,
+            expected_workspace=S.workspace,
+            expected_recipient=S.recipient,
+            expected_revision=S.revision,
+            now=NOW,
+        )
+    assert exc.value.code == "unsupported_authorization_control"
+
+    # Policy-enforcing receiver validates condition satisfaction and supersession on load & action.
+    unsatisfied = replace(base_record, history=history, satisfied=frozenset())
+    assert load(env, unsatisfied) is None
+
+    satisfied = replace(unsatisfied, satisfied=frozenset({secret_condition}))
+    receipt = load(env, satisfied)
+    assert receipt is not None
+    assert ask(receipt, env, satisfied) == NEEDS
+
+    # A withdrawal appended AFTER export still validates history_digest prefix and stops on load & action.
+    withdrawn_history = (*history, replace(NOTE, turn=2, supersedes=1, state="withdrawn"))
+    withdrawn_record = replace(satisfied, history=withdrawn_history)
+    assert load(env, withdrawn_record) is None
+    assert ask(receipt, env, withdrawn_record) == "stop"
+
+    # Erasing or downgrading the export-time history fails history_digest verification.
+    dropped_policy = replace(satisfied, history=(NOTE,))
+    assert load(env, dropped_policy) is None
+    assert ask(receipt, env, dropped_policy) == "stop"
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        {"schema_version": 2},
+        {"schema_version": True},
+        {"required_capability": "tokenpak.handoff.unknown.v2"},
+        {"requires_host_policy_check": False},
+        {"grants_transferred": True},
+        {"restriction_present": "yes"},
+        {"history_digest": "0" * 64},
+        {"extra_key": "injected"},
+    ],
+)
+def test_tampered_or_unknown_authorization_control_fails_closed(tmp_path, tamper):
+    exported = export_handoff_for_reader(
+        BASE_PAK,
+        scope=S,
+        history=(NOTE,),
+        complete=True,
+        reader=CAPABLE_READER,
+    )
+    exported[AUTHORIZATION_CONTROL_FIELD] = {**exported[AUTHORIZATION_CONTROL_FIELD], **tamper}
+    env, record = signed(tmp_path, exported)
+    assert load(env, record) is None
