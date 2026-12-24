@@ -281,6 +281,9 @@ def _log_omission(session: int, reason: str) -> None:
 
 
 _LEDGER_RETRY_S = 5
+# Maximum bytes spooled before committing headers for HTTP/1.0 raw downloads whose
+# upstream omits Content-Length (prevents silent EOF truncation on HTTP/1.0 clients).
+_RAW_HTTP10_SPOOL_LIMIT = 16 * 1024 * 1024
 
 if TYPE_CHECKING:
     from tokenpak.proxy.admission import AgentConcurrencyGate
@@ -1640,7 +1643,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # so every request on a connection starts from a clean baseline.
         self._tokenpak_request_id: str | None = None
         self._answered = False
-        self.protocol_version = "HTTP/1.0"
+        self.protocol_version = type(self).protocol_version
         super().handle_one_request()
         # The call above ends quietly after a timeout. A client that sent nothing needs no
         # answer. With this status, the usual clients send their request again.
@@ -2597,14 +2600,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             return
         spec = None
         if not self.path.startswith("http"):
-            _is_google_hint = (
-                self.path.startswith(("/v1beta/", "/v1alpha/", "/upload/"))
-                or bool(self.headers.get("x-goog-api-key"))
-                or has_google_key(self.path)
-            )
+            _use_google_spec = False
+            try:
+                _route = self._ps.router.route(self.path, dict(self.headers))
+                _use_google_spec = _route.provider == "google"
+            except ValueError:
+                _use_google_spec = (
+                    self.path.startswith(("/v1beta/", "/v1alpha/", "/upload/"))
+                    or bool(self.headers.get("x-goog-api-key"))
+                    or has_google_key(self.path)
+                )
             spec = (
                 match_google_short_path(self.path) or match_short_resource_path(self.path)
-                if _is_google_hint
+                if _use_google_spec
                 else match_short_resource_path(self.path) or match_google_short_path(self.path)
             )
         body, allow_header = method_not_allowed_error(method, self.path, spec)
@@ -2773,12 +2781,20 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     def _send_token_count_source_headers(self, upstream_headers: httpx.Headers) -> None:
         """Stamp count-source attribution without upgrading a chained local-estimate."""
-        upstream_source = upstream_headers.get(TOKEN_COUNT_SOURCE_HEADER, "").strip().lower()
-        if upstream_source == "local-estimate":
+        upstream_sources = [
+            v.strip().lower()
+            for v in upstream_headers.get_list(TOKEN_COUNT_SOURCE_HEADER, split_commas=True)
+            if v.strip()
+        ]
+        if "local-estimate" in upstream_sources:
             self.send_header(TOKEN_COUNT_SOURCE_HEADER, "local-estimate")
-            upstream_counter = upstream_headers.get(TOKEN_COUNTER_HEADER, "").strip()
-            if upstream_counter and not any(ch in upstream_counter for ch in ("\r", "\n", "\0")):
-                self.send_header(TOKEN_COUNTER_HEADER, upstream_counter)
+            upstream_counters = [
+                v.strip()
+                for v in upstream_headers.get_list(TOKEN_COUNTER_HEADER, split_commas=True)
+                if v.strip() and not any(ch in v for ch in ("\r", "\n", "\0"))
+            ]
+            if upstream_counters:
+                self.send_header(TOKEN_COUNTER_HEADER, upstream_counters[0])
         else:
             self.send_header(TOKEN_COUNT_SOURCE_HEADER, "provider")
 
@@ -3751,12 +3767,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # - In redact/block modes, scanner exceptions fail CLOSED (HTTP 403,
         #   0 upstream dispatches); warn mode continues to fail open.
         _clean: set[str] = set()  # texts without a finding, for the final scan
-        _is_scanned_model = should_log and is_dlp_scanned_target(method, target_url)
+        _is_unbounded_dlp_target = should_log and (
+            is_model_request or _is_token_count_path or is_dlp_scanned_target(method, target_url)
+        )
         if (
             os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0"
             and not _is_guard_replay
             and body
-            and (_is_scanned_model or _is_scanned_text(body))
+            and (_is_unbounded_dlp_target or _is_scanned_text(body))
         ):
             import logging as _dlp_log
 
@@ -3765,7 +3783,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _dlp = _dlp_scan(body, _clean, may_redact=_may_redact)
             if (
                 _dlp.redacted is not None
-                and not _is_scanned_model
+                and not _is_unbounded_dlp_target
                 and _canonical_guard_model(_dlp.redacted, target_url, strict=True)[1]
             ):
                 # JSONL, a form or a text file: the guard refuses such a body after a
@@ -5209,19 +5227,24 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 self.end_headers()
                                 self.wfile.write(_err_body)
                             else:
-                                _stream_wrote_to_client = True
-                                _client_headers_sent = True
                                 _raw_content_length: str | None = None
                                 _raw_chunked = False
+                                _spooled_raw_body: bytearray | None = None
                                 if not _stream_is_sse and resp.status_code not in (204, 304):
                                     _cl_vals = [
                                         v.strip()
                                         for v in resp.headers.get_list("content-length")
                                         if v.strip()
                                     ]
+                                    # _provider_response_headers(..., decoded=False) preserves
+                                    # Content-Encoding unchanged and the loop forwards exact wire
+                                    # bytes via resp.iter_raw(), so a single ASCII numeric
+                                    # Content-Length (without Transfer-Encoding) matches the wire
+                                    # byte count for both uncompressed and compressed downloads.
                                     if (
                                         not resp.headers.get("transfer-encoding")
                                         and len(_cl_vals) == 1
+                                        and _cl_vals[0].isascii()
                                         and _cl_vals[0].isdigit()
                                     ):
                                         _raw_content_length = _cl_vals[0]
@@ -5229,6 +5252,34 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                         _raw_chunked = True
                                         self.protocol_version = "HTTP/1.1"
                                         self.close_connection = True
+                                    else:
+                                        # HTTP/1.0 cannot use Transfer-Encoding: chunked, and an
+                                        # EOF-delimited 200 response silently masks mid-stream
+                                        # truncation. Spool raw bytes before committing headers
+                                        # so interruption yields 502 and clean completion sends
+                                        # an exact Content-Length.
+                                        _spooled_raw_body = bytearray()
+                                        for _sp_chunk in resp.iter_raw():
+                                            if not _sp_chunk:
+                                                continue
+                                            if (
+                                                len(_spooled_raw_body) + len(_sp_chunk)
+                                                > _RAW_HTTP10_SPOOL_LIMIT
+                                            ):
+                                                _stream_wrote_to_client = True
+                                                _client_headers_sent = True
+                                                self._send_policy_refusal(
+                                                    502,
+                                                    "raw_stream_requires_http11",
+                                                    "Upstream raw download has no Content-Length "
+                                                    "and exceeds the HTTP/1.0 spool limit. "
+                                                    "Retry with HTTP/1.1 for chunked streaming.",
+                                                )
+                                                return
+                                            _spooled_raw_body.extend(_sp_chunk)
+                                        _raw_content_length = str(len(_spooled_raw_body))
+                                _stream_wrote_to_client = True
+                                _client_headers_sent = True
                                 self.send_response(resp.status_code)
                                 has_content_type = False
                                 has_cache_control = False
@@ -5263,59 +5314,73 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
                                 sse_content_encoding = resp.headers.get("content-encoding", "")
                                 _stream_first_byte_time: float | None = None
-                                if should_log and is_model_request and not sse_content_encoding:
-                                    from .streaming import IncrementalUsageTracker
-
-                                    # Incremental (mid-stream) parsing only covers
-                                    # cleartext SSE — see IncrementalUsageTracker's
-                                    # docstring for why a gzip-encoded stream can't
-                                    # be tracked chunk-by-chunk. The persisted,
-                                    # end-of-stream count below is unaffected.
-                                    _inflight_tracker = IncrementalUsageTracker()
-                                for chunk in resp.iter_raw():
-                                    if not chunk:
-                                        continue
-                                    if _stream_first_byte_time is None:
-                                        _stream_first_byte_time = time.time()
-                                        _ttfb_ms = int((_stream_first_byte_time - t0) * 1000)
-                                        if should_log and is_model_request:
-                                            from .inflight_registry import (
-                                                mark_ttfb as _inflight_ttfb,
-                                            )
-
-                                            _inflight_ttfb(_req_id)
-                                    # The provider made this part, also when the
-                                    # client is gone and does not read it.
-                                    if should_log and is_model_request:
-                                        sse_buffer += chunk
+                                if _spooled_raw_body is not None:
+                                    _stream_first_byte_time = time.time()
+                                    _ttfb_ms = int((_stream_first_byte_time - t0) * 1000)
                                     try:
-                                        if _raw_chunked:
-                                            self.wfile.write(
-                                                f"{len(chunk):x}\r\n".encode("ascii")
-                                                + chunk
-                                                + b"\r\n"
-                                            )
-                                        else:
-                                            self.wfile.write(chunk)
-                                        self.wfile.flush()
+                                        if _spooled_raw_body:
+                                            self.wfile.write(bytes(_spooled_raw_body))
+                                            self.wfile.flush()
+                                        _guard_response_complete = True
                                     except _CLIENT_GONE:
-                                        break
-                                    if should_log and is_model_request:
-                                        if _inflight_tracker is not None:
-                                            _live_output_tokens = _inflight_tracker.feed(chunk)
-                                            from .inflight_registry import (
-                                                update_output_tokens as _inflight_update,
-                                            )
-
-                                            _inflight_update(_req_id, _live_output_tokens)
+                                        pass
                                 else:
-                                    if _raw_chunked:
+                                    if should_log and is_model_request and not sse_content_encoding:
+                                        from .streaming import IncrementalUsageTracker
+
+                                        # Incremental (mid-stream) parsing only covers
+                                        # cleartext SSE — see IncrementalUsageTracker's
+                                        # docstring for why a gzip-encoded stream can't
+                                        # be tracked chunk-by-chunk. The persisted,
+                                        # end-of-stream count below is unaffected.
+                                        _inflight_tracker = IncrementalUsageTracker()
+                                    for chunk in resp.iter_raw():
+                                        if not chunk:
+                                            continue
+                                        if _stream_first_byte_time is None:
+                                            _stream_first_byte_time = time.time()
+                                            _ttfb_ms = int((_stream_first_byte_time - t0) * 1000)
+                                            if should_log and is_model_request:
+                                                from .inflight_registry import (
+                                                    mark_ttfb as _inflight_ttfb,
+                                                )
+
+                                                _inflight_ttfb(_req_id)
+                                        # The provider made this part, also when the
+                                        # client is gone and does not read it.
+                                        if should_log and is_model_request:
+                                            sse_buffer += chunk
                                         try:
-                                            self.wfile.write(b"0\r\n\r\n")
+                                            if _raw_chunked:
+                                                if not chunk:
+                                                    continue
+                                                self.wfile.write(
+                                                    f"{len(chunk):x}\r\n".encode("ascii")
+                                                    + chunk
+                                                    + b"\r\n"
+                                                )
+                                            else:
+                                                self.wfile.write(chunk)
                                             self.wfile.flush()
                                         except _CLIENT_GONE:
-                                            pass
-                                    _guard_response_complete = True
+                                            break
+                                        if should_log and is_model_request:
+                                            if _inflight_tracker is not None:
+                                                _live_output_tokens = _inflight_tracker.feed(chunk)
+                                                from .inflight_registry import (
+                                                    update_output_tokens as _inflight_update,
+                                                )
+
+                                                _inflight_update(_req_id, _live_output_tokens)
+                                    else:
+                                        _chunk_done = True
+                                        if _raw_chunked:
+                                            try:
+                                                self.wfile.write(b"0\r\n\r\n")
+                                                self.wfile.flush()
+                                            except _CLIENT_GONE:
+                                                _chunk_done = False
+                                        _guard_response_complete = _chunk_done
                                 if _stream_first_byte_time is not None:
                                     _stream_duration_ms = int(
                                         (time.time() - _stream_first_byte_time) * 1000
