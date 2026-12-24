@@ -606,11 +606,27 @@ def test_accepts_closes_option_string_actions_and_missing_parser_map():
         delattr(sp, attr)
         assert worker._accepts(p_mal, ["ok"]) is False
 
-    for attr in ("nargs", "dest", "option_strings"):
+    for attr in (
+        "nargs",
+        "dest",
+        "option_strings",
+        "default",
+        "required",
+        "const",
+        "type",
+        "choices",
+    ):
         p_act = argparse.ArgumentParser()
         act = p_act.add_argument("--flag", action="store_true")
         delattr(act, attr)
         assert worker._accepts(p_act, ["--flag"]) is False
+        assert worker._accepts(p_act, []) is False
+
+    # Malformed parser missing internal parse state also fails closed (no AttributeError)
+    p_broken = argparse.ArgumentParser()
+    p_broken.add_argument("--flag", action="store_true")
+    del p_broken._mutually_exclusive_groups
+    assert worker._accepts(p_broken, ["--flag"]) is False
 
 
 def test_creds_validation_has_zero_side_effects(tmp_path, monkeypatch):
