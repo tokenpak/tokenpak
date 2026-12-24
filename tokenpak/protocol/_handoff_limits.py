@@ -268,6 +268,10 @@ def _check_authorization_control(
     pak_ctrl = pak.get(AUTHORIZATION_CONTROL_FIELD)
     if manifest_ctrl is None and pak_ctrl is None:
         return True
+    if manifest_ctrl is not None and not isinstance(manifest_ctrl, Mapping):
+        return False
+    if pak_ctrl is not None and not isinstance(pak_ctrl, Mapping):
+        return False
     if manifest_ctrl is not None and pak_ctrl is not None and dict(manifest_ctrl) != dict(pak_ctrl):
         return False
     ctrl = manifest_ctrl if manifest_ctrl is not None else pak_ctrl
@@ -297,7 +301,7 @@ def _check_authorization_control(
         snapshot = hasher.copy()
         snapshot.update(b"]")
         if snapshot.hexdigest() == expected:
-            if ctrl["restriction_present"] and not saw_restriction:
+            if ctrl["restriction_present"] != saw_restriction:
                 return False
             return True
     return False
@@ -356,14 +360,15 @@ def _usable_task(pak: Mapping[str, Any], scope: Scope) -> bool:
         and data.get("objective_shortened") is False
         and complete(task)
         and data.get("uncertain_effects") == []
-        and data.get("constraints_shortened", False) is False
+        and data.get("constraints_shortened") is False
         and all(
             type(data.get(key)) is int and data[key] == 0
-            for key in ("candidates_omitted", "attachments_omitted", "follow_ups_omitted")
-        )
-        and (
-            "constraints_omitted" not in data
-            or (type(data.get("constraints_omitted")) is int and data["constraints_omitted"] == 0)
+            for key in (
+                "candidates_omitted",
+                "attachments_omitted",
+                "follow_ups_omitted",
+                "constraints_omitted",
+            )
         )
     )
 

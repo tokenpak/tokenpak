@@ -45,6 +45,56 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     )
 
 
+def _revoke_session_in_tx(
+    conn: sqlite3.Connection,
+    session_scope_key: str,
+    key: str = "",
+    *,
+    session_id: str = "",
+) -> None:
+    """Revoke persistent grants in ``session_scope_key`` (across all models) plus ``key``
+    inside an existing SQLite write transaction."""
+    keys_to_delete: set[str] = set()
+    if key:
+        keys_to_delete.add(key)
+    if session_scope_key:
+        rows = conn.execute(
+            "SELECT reply_hash FROM expired_approval_uses "
+            "WHERE scope_key = ? AND reply_hash LIKE 'grant:%'",
+            (session_scope_key,),
+        ).fetchall()
+        for row in rows:
+            rhash = row[0] if not isinstance(row, sqlite3.Row) else row["reply_hash"]
+            if isinstance(rhash, str) and rhash.startswith("grant:"):
+                keys_to_delete.add(rhash[len("grant:") :])
+        conn.execute(
+            "DELETE FROM expired_approval_uses WHERE scope_key = ? AND reply_hash LIKE 'grant:%'",
+            (session_scope_key,),
+        )
+    if session_id and session_scope_key:
+        try:
+            pending_rows = conn.execute(
+                "SELECT DISTINCT model, raw_request_headers FROM pending_requests "
+                "WHERE session_id = ?",
+                (session_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            pending_rows = []
+        for prow in pending_rows:
+            pmodel = prow[0] if not isinstance(prow, sqlite3.Row) else prow["model"]
+            raw_hdrs = prow[1] if not isinstance(prow, sqlite3.Row) else prow["raw_request_headers"]
+            try:
+                parsed_hdrs = json.loads(raw_hdrs) if isinstance(raw_hdrs, str) else {}
+            except Exception:
+                parsed_hdrs = {}
+            if not isinstance(parsed_hdrs, dict):
+                parsed_hdrs = {}
+            if scope_key(session_id, "", parsed_hdrs) == session_scope_key:
+                keys_to_delete.add(scope_key(session_id, str(pmodel or ""), parsed_hdrs))
+    for grant_key in keys_to_delete:
+        conn.execute("DELETE FROM context_approvals WHERE scope_key = ?", (grant_key,))
+
+
 class ReplyClaimLost(Exception):
     """Another request already used this reply; the transaction rolled back."""
 
@@ -146,6 +196,7 @@ class ContextApprovals:
         key: str = "",
         *,
         session_id: str = "",
+        conn: sqlite3.Connection | None = None,
     ) -> None:
         """Revoke persistent grants in ``session_scope_key`` (across all models) plus ``key``.
 
@@ -154,51 +205,11 @@ class ContextApprovals:
         belonging to the same principal ``scope_key`` so
         legacy grants created after a hold are also revoked across models.
         """
-        with self._connect() as conn:
-            keys_to_delete: set[str] = set()
-            if key:
-                keys_to_delete.add(key)
-            if session_scope_key:
-                rows = conn.execute(
-                    "SELECT reply_hash FROM expired_approval_uses "
-                    "WHERE scope_key = ? AND reply_hash LIKE 'grant:%'",
-                    (session_scope_key,),
-                ).fetchall()
-                for row in rows:
-                    rhash = row[0] if not isinstance(row, sqlite3.Row) else row["reply_hash"]
-                    if isinstance(rhash, str) and rhash.startswith("grant:"):
-                        keys_to_delete.add(rhash[len("grant:") :])
-                conn.execute(
-                    "DELETE FROM expired_approval_uses "
-                    "WHERE scope_key = ? AND reply_hash LIKE 'grant:%'",
-                    (session_scope_key,),
-                )
-            if session_id and session_scope_key:
-                try:
-                    pending_rows = conn.execute(
-                        "SELECT DISTINCT model, raw_request_headers FROM pending_requests "
-                        "WHERE session_id = ?",
-                        (session_id,),
-                    ).fetchall()
-                except sqlite3.OperationalError:
-                    pending_rows = []
-                for prow in pending_rows:
-                    pmodel = prow[0] if not isinstance(prow, sqlite3.Row) else prow["model"]
-                    raw_hdrs = (
-                        prow[1]
-                        if not isinstance(prow, sqlite3.Row)
-                        else prow["raw_request_headers"]
-                    )
-                    try:
-                        parsed_hdrs = json.loads(raw_hdrs) if isinstance(raw_hdrs, str) else {}
-                    except Exception:
-                        parsed_hdrs = {}
-                    if not isinstance(parsed_hdrs, dict):
-                        parsed_hdrs = {}
-                    if scope_key(session_id, "", parsed_hdrs) == session_scope_key:
-                        keys_to_delete.add(scope_key(session_id, str(pmodel or ""), parsed_hdrs))
-            for grant_key in keys_to_delete:
-                conn.execute("DELETE FROM context_approvals WHERE scope_key = ?", (grant_key,))
+        if conn is not None:
+            _revoke_session_in_tx(conn, session_scope_key, key, session_id=session_id)
+            return
+        with self._connect() as tx_conn:
+            _revoke_session_in_tx(tx_conn, session_scope_key, key, session_id=session_id)
 
     def redeem(self, key: str, risk: RiskEstimate, keep: bool = False) -> bool:
         """Use the grant for a request. One above its ``max`` ends it, except with ``keep``."""
