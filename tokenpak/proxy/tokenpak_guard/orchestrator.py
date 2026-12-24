@@ -378,8 +378,10 @@ def _resolve_pending_step(
             approving = False
             tip_directive = None
         # A negative reply cancels even after expiry. Use the normal cancel
-        # path below so revocation and the audit record stay together.
-        if expired and intent != Intent.NEGATIVE:
+        # path below so revocation and the audit record stay together. An
+        # expired hold must never fall through into ``elif approving:`` to
+        # replay expired bytes.
+        if expired and (approving or intent != Intent.NEGATIVE):
             outcome = None  # Expired bytes are never replayed.
             if approving:
                 late_pending = existing_pending

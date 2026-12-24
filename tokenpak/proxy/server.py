@@ -4275,6 +4275,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 if isinstance(_sg_actual, _sg_mod.GuardOutcome):
                                     _sg_bodies = _sg_actual
                                 elif _sg_actual.held is not None:
+                                    if (
+                                        _sg_actual.limits.tip_directive is None
+                                        and _sg_bodies.limits.tip_directive is not None
+                                    ):
+                                        from dataclasses import replace as _sg_replace
+
+                                        _sg_actual = _sg_replace(
+                                            _sg_actual,
+                                            limits=_sg_replace(
+                                                _sg_actual.limits,
+                                                tip_directive=_sg_bodies.limits.tip_directive,
+                                            ),
+                                        )
                                     _sg_bodies = _sg_actual
                         if not isinstance(_sg_bodies, _sg_mod.GuardOutcome):
                             _sg_wrapped_hold = _sg_bodies.held is not None
@@ -4325,21 +4338,28 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
                     if _sg_custom_evaluate is not None:
                         _sg_expected = _sg_bodies.expected
+                        _sg_scanned_expected = None
                         _sg_replay_refusal = None
-                        if _sg_expected is not None:
-                            # Before the evaluator can use an approval.
+                        if _sg_expected is not None and _sg_bodies.held is None:
+                            # Scan an expected stripped fresh body before the
+                            # evaluator can use an approval. Held-body DLP
+                            # waits for _sg_before_replay so an unreleased hold
+                            # never blocks a passthrough replacement and route
+                            # checks precede held-body DLP.
                             _sg_refusal = self._scan_evaluator_body(
                                 _sg_expected,
                                 may_redact=_route_plan.permits(Transform.DLP_REDACT),
                                 evaluated=False,
                             )
+                            if _sg_refusal is None:
+                                _sg_scanned_expected = _sg_expected
                         if _sg_refusal is None:
-                            # Check destination and reroute pause only when the
-                            # replacement actually calls the built-in evaluator and
-                            # prepares to release a hold, never for a passthrough
-                            # replacement that leaves the hold untouched.
+                            # Check destination, held-body DLP, and reroute pause
+                            # only when the replacement actually calls the built-in
+                            # evaluator and prepares to release a hold, never for a
+                            # passthrough replacement that leaves the hold untouched.
                             def _sg_before_replay(_ctx: Any) -> Any:
-                                nonlocal _sg_replay_refusal
+                                nonlocal _sg_replay_refusal, _sg_scanned_expected
                                 _sg_replay_refusal = None
                                 if _ctx.scope_replay is not None:
                                     _replay_advice.clear()
@@ -4349,6 +4369,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     if _ref is not None:
                                         _sg_replay_refusal = _ref
                                         return _ref
+                                    _ref = self._scan_evaluator_body(
+                                        _ctx.forward_body,
+                                        may_redact=_route_plan.permits(Transform.DLP_REDACT),
+                                        evaluated=False,
+                                    )
+                                    if _ref is not None:
+                                        _sg_replay_refusal = _ref
+                                        return _ref
+                                    _sg_scanned_expected = _ctx.forward_body
                                     _ref = held_route._replay_pause(
                                         _ctx.scope_replay,
                                         _ctx.forward_body,
@@ -4466,7 +4495,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     "it was given, that body without its control directive, or "
                                     "the held request that was approved.",
                                 )
-                            elif _sg_next != _sg_expected:
+                            elif _sg_next != _sg_scanned_expected:
                                 _sg_refusal = self._scan_evaluator_body(
                                     _sg_next,
                                     may_redact=_route_plan.permits(Transform.DLP_REDACT),
@@ -4520,8 +4549,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         ):
                             from dataclasses import replace as _sg_replace
 
+                            _reply_tip = _sg_bodies.limits.tip_directive
+                            if _reply_tip is not None and _reply_tip.estimate_only:
+                                _reply_tip = _sg_replace(_reply_tip, estimate_only=False)
                             _limit = self._mandatory_refusal(
-                                _sg_replace(_sg_bodies.limits, tip_directive=None),
+                                _sg_replace(_sg_bodies.limits, tip_directive=_reply_tip),
                                 body,
                                 _sg_guard_model,
                             )
@@ -4544,7 +4576,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         if (
                             _sg_custom_evaluate is not None
                             and _sg_replay_refusal is not None
-                            and _sg_outcome.kind in ("block", "hard_block")
+                            and _sg_outcome is _sg_replay_refusal
                         ):
                             if _replay_advice:
                                 self._write_accounting_block(
