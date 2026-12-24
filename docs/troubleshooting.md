@@ -302,36 +302,69 @@ suppressed):
 
 ### Supported short provider resource paths (404 / 405 / 400 explanations)
 
-TokenPak forwards only allowlisted short provider resource paths and HTTP
-methods (preserving query strings, headers, streaming/binary downloads, errors,
-and credential-to-vendor isolation):
+TokenPak distinguishes strictly allowlisted non-POST resource forwarding from
+short `POST` routing (while preserving query strings, headers, streaming/binary
+downloads, outbound DLP scanning, errors, and credential-to-vendor isolation):
+
+- **Non-POST short resource paths (`GET`, `DELETE`, `PUT`, `PATCH`)** are
+  strictly allowlisted to the table below. Any other non-POST short path
+  returns `404 unsupported_path`, and any disallowed method on a known path
+  returns `405 method_not_allowed` with an `Allow` header.
+- **Short `POST` paths** support the documented model, token-counting, and
+  resource endpoints (including `/v1/messages`, `/v1/messages/count_tokens`,
+  `/v1/messages/batches`, `/v1/messages/batches/{id}/cancel`,
+  `/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
+  `/v1/responses/compact`, `/v1/responses/input_tokens`,
+  `/v1/responses/{id}/cancel`, `/v1/embeddings`, `/v1/moderations`,
+  `/v1/images/*`, `/v1/audio/*`, `/v1/files`, `/v1/batches`,
+  `/v1/batches/{id}/cancel`, `/codex/*`, and Google `/v1beta/*` / `/upload/v1*`
+  / `:generateContent` / `:streamGenerateContent` / `:countTokens` /
+  `:embedContent`), while rejecting `POST` on `GET`/`DELETE`-only resource
+  subpaths with `405 method_not_allowed` and preserving forward-compatible
+  passthrough for unrecognized `/v1/*` and `/v1/messages/*` `POST` subpaths.
+- **`HEAD`, `OPTIONS`, and unknown HTTP verbs (`TRACE`, etc.)** are never
+  forwarded (`405 method_not_allowed` with an `Allow` header and empty body on
+  `HEAD`, or `501` JSON for unknown verbs).
 
 | Resource family | Short paths | Allowed methods |
 |---|---|---|
 | Files (OpenAI / Anthropic / Google) | `/v1/files`, `/v1/files/{id}`, `/v1/files/{id}/content` | `GET`/`POST` (list/upload), `GET`/`DELETE` (metadata/delete), `GET` (content stream) |
 | OpenAI Batches | `/v1/batches`, `/v1/batches/{id}`, `/v1/batches/{id}/cancel` | `GET`/`POST`, `GET`, `POST` |
 | Anthropic Message Batches | `/v1/messages/batches`, `/v1/messages/batches/{id}`, `/v1/messages/batches/{id}/results`, `/v1/messages/batches/{id}/cancel` | `GET`/`POST`, `GET`/`DELETE`, `GET` (JSONL stream), `POST` |
-| OpenAI Responses (API-key route) | `/v1/responses/{id}`, `/v1/responses/{id}/input_items`, `/v1/responses/{id}/cancel`, `/v1/responses/input_tokens` | `GET` (buffered or `?stream=true` SSE)/`DELETE`, `GET`, `POST`, `POST` |
-| Models & Google short paths | `/v1/models`, `/v1/models/{id}`, `/v1beta/*`, `/v1alpha/*`, `/upload/v1*` | `GET` (catalog), Google methods on Google routes |
+| OpenAI Responses | `/v1/responses`, `/v1/responses/compact`, `/v1/responses/input_tokens`, `/v1/responses/{id}`, `/v1/responses/{id}/input_items`, `/v1/responses/{id}/cancel` | `POST`, `POST` (API key or Codex OAuth), `POST` (API key), `GET` (buffered or `?stream=true` SSE)/`DELETE` (API key), `GET` (API key), `POST` (API key) |
+| Models & Google short paths | `/v1/models`, `/v1/models/{id}`, `/{v1,v1beta,v1alpha}/models/{m}:{op}`, `/{v1,v1beta}/cachedContents[/{id}]`, `/upload/{v1,v1beta}/files` | `GET` (catalog), `POST` (Gemini RPC ops), `GET`/`POST` & `GET`/`PATCH`/`DELETE` (cachedContents), `POST`/`PUT` (upload) |
 
-Requests outside this allowlist are never routed around policy and return
-structured JSON errors with `X-TokenPak-Request-ID`:
+Requests refused locally return structured JSON errors with
+`X-TokenPak-Request-ID`:
 
 - **`404 unsupported_path`** — short path is not allowlisted (or contains path
-  traversal/fragments); send an absolute URL to an allowed provider host for
-  other endpoints.
+  traversal, invalid ID characters, or fragments); send an absolute URL to an
+  allowed provider host for other endpoints.
 - **`404 unsupported_provider_path`** — OpenAI Platform `/v1/responses/*`
-  subpaths (including `/v1/responses/input_tokens` and `/v1/responses/{id}`)
-  were called with a ChatGPT Codex OAuth bearer token; send an OpenAI API key
-  (`Authorization: Bearer sk-...`) instead.
-- **`405 method_not_allowed`** (with `Allow` header) — HTTP method is not
-  permitted on that resource path (for example `PUT /v1/files/{id}`,
-  `DELETE /v1/batches/{id}`, `HEAD`, or `OPTIONS`).
-- **`400 ambiguous_provider_path`** — shared `/v1/files*` path called without
-  any provider-identifying header (`x-api-key`/`anthropic-version`/`anthropic-beta`,
-  `Authorization: Bearer`, or `x-goog-api-key`/`?key=`).
+  subpaths (`/v1/responses/input_tokens`, `/v1/responses/{id}`,
+  `/v1/responses/{id}/input_items`, `/v1/responses/{id}/cancel`) were called
+  with a ChatGPT Codex OAuth bearer token; send an OpenAI API key
+  (`Authorization: Bearer sk-...`) instead. (`POST /v1/responses` and
+  `POST /v1/responses/compact` are supported on Codex OAuth.)
+- **`405 method_not_allowed`** (always includes an `Allow` header; zero body on
+  `HEAD`) — HTTP method is not permitted on that resource path (for example
+  `PUT /v1/files/{id}`, `DELETE /v1/batches/{id}`, `GET` on Gemini `:countTokens`,
+  `HEAD`, or `OPTIONS`).
+- **`400 ambiguous_provider_path`** — shared `/v1/files*` path (`GET`, `POST`,
+  or `DELETE`) called without a provider-identifying header (`x-api-key` /
+  `anthropic-version` / `anthropic-beta`, `Authorization: Bearer`, or
+  `x-goog-api-key` / `?key=`), custom provider, or configured credential.
 - **`400 credential_vendor_mismatch`** — credential prefix belongs to a
   different vendor than the resolved destination.
+- **`400 provider_path_mismatch`** — short path belongs to a different built-in
+  provider than the resolved route.
+- **`400 invalid_count_mode`** — unrecognized value in `X-TokenPak-Count-Mode`
+  or `TOKENPAK_NATIVE_COUNT_TOKENS` (valid values: `local`, `native`, `auto`).
+- **`400 invalid_request`** — malformed framing (such as `Content-Length`
+  mismatch) or invalid request parameters.
+- **`500 credential_resolution_error`** — unexpected credential-router failure
+  during `auto` token counting (fails closed instead of returning an unrequested
+  local estimate).
 
 ### Missing upstream recovery record
 

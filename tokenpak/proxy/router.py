@@ -499,6 +499,9 @@ class ProviderRouter:
         if provider == "openai-codex" and path.split("?", 1)[0] == "/v1/responses":
             suffix = "?" + path.split("?", 1)[1] if "?" in path else ""
             upstream_path = "/codex/responses" + suffix
+        elif provider == "openai-codex" and path.split("?", 1)[0] == "/v1/responses/compact":
+            suffix = "?" + path.split("?", 1)[1] if "?" in path else ""
+            upstream_path = "/codex/responses/compact" + suffix
         elif provider == "openai-codex" and path.split("?", 1)[0] == "/v1/models":
             suffix = "?" + path.split("?", 1)[1] if "?" in path else ""
             upstream_path = "/codex/models" + suffix

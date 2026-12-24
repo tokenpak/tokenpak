@@ -96,7 +96,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, cast
-from urllib.parse import parse_qsl, unquote, urlparse, urlsplit
+from urllib.parse import parse_qsl, urlparse
 
 import httpx
 
@@ -189,8 +189,10 @@ from .provider_paths import (
     ambiguous_provider_path_error,
     has_explicit_vendor_signal,
     has_unsafe_short_path,
+    is_model_inference_target,
     is_models_catalog_path,
     is_token_count_target,
+    match_google_short_path,
     match_short_resource_path,
     method_not_allowed_error,
     provider_path_mismatch_error,
@@ -264,6 +266,7 @@ from .url_credentials import (
     has_duplicate_auth_headers,
     is_placeholder_credential,
     take_google_key,
+    usable_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -2392,8 +2395,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             try:
                 route = ps.router.route(path, dict(self.headers))
             except ValueError as exc:
-                self._send_policy_refusal(400, "invalid_request", str(exc))
+                self._send_route_error(exc)
                 return
+            if route.provider == "google":
+                if ps.shutdown.is_shutting_down:
+                    self._send_503_shutdown()
+                    return
+                g_spec = match_google_short_path(path)
+                if g_spec is not None and "GET" not in g_spec.allowed_methods:
+                    body, allow_header = method_not_allowed_error("GET", path, g_spec)
+                    self._send_json_error(405, body, extra_headers={"Allow": allow_header})
+                    return
             if route.auth_type == "oauth" and route.provider != "openai-codex":
                 # A subscription OAuth bearer cannot list API-platform
                 # models, and this request matched no subscription catalog
@@ -2510,6 +2522,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:
         self._refuse_unsupported_verb("OPTIONS")
 
+    def _send_route_error(self, exc: ValueError) -> None:
+        msg = str(exc)
+        err_type = (
+            "credential_vendor_mismatch"
+            if msg.startswith("Credential vendor mismatch:")
+            else "invalid_request"
+        )
+        self._send_policy_refusal(400, err_type, msg)
+
     def _send_json_error(
         self,
         status: int,
@@ -2523,7 +2544,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             if extra_headers:
                 for key, value in extra_headers.items():
-                    if value:
+                    if value is not None:
                         self.send_header(key, value)
             self.send_header("Connection", "close")
             self.end_headers()
@@ -2536,10 +2557,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def _refuse_unsupported_verb(self, method: str) -> None:
         if not self._admit_request():
             return
-        spec = None if self.path.startswith("http") else match_short_resource_path(self.path)
+        spec = None
+        if not self.path.startswith("http"):
+            spec = match_google_short_path(self.path) or match_short_resource_path(self.path)
         body, allow_header = method_not_allowed_error(method, self.path, spec)
-        extra = {"Allow": allow_header} if allow_header else None
-        self._send_json_error(405, body, extra_headers=extra)
+        self._send_json_error(405, body, extra_headers={"Allow": allow_header})
 
     def _forward_short_post(self) -> None:
         """Validate and forward a short-path POST under /v1/* or Google prefixes."""
@@ -2550,17 +2572,44 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         try:
             route = ps.router.route(self.path, dict(self.headers))
         except ValueError as exc:
-            self._send_policy_refusal(400, "invalid_request", str(exc))
+            self._send_route_error(exc)
             return
-        if route.provider != "google":
+        if route.provider == "google":
+            g_spec = match_google_short_path(self.path)
+            if g_spec is not None and "POST" not in g_spec.allowed_methods:
+                body, allow_header = method_not_allowed_error("POST", self.path, g_spec)
+                self._send_json_error(405, body, extra_headers={"Allow": allow_header})
+                return
+        else:
             spec = match_short_resource_path(self.path)
             if spec is not None:
                 if "POST" not in spec.allowed_methods:
                     body, allow_header = method_not_allowed_error("POST", self.path, spec)
-                    self._send_json_error(
-                        405, body, extra_headers={"Allow": allow_header} if allow_header else None
-                    )
+                    self._send_json_error(405, body, extra_headers={"Allow": allow_header})
                     return
+                if spec.shared_provider and not has_explicit_vendor_signal(
+                    self.path, dict(self.headers), route.provider
+                ):
+                    try:
+                        has_configured = self._has_configured_upstream_credential(ps, route)
+                    except Exception as exc:
+                        log_safely(
+                            logger.warning,
+                            "tokenpak.proxy: credential resolution failed on shared POST %s (%s)",
+                            spec.template,
+                            type(exc).__name__,
+                        )
+                        self._send_policy_refusal(
+                            500,
+                            "credential_resolution_error",
+                            "Failed to inspect configured credentials for this resource path.",
+                        )
+                        return
+                    if not has_configured:
+                        self._send_json_error(
+                            400, ambiguous_provider_path_error("POST", self.path, spec)
+                        )
+                        return
                 if route.provider == "openai-codex" and spec.reject_codex_oauth:
                     self._send_json_error(
                         404, unsupported_codex_path_error("POST", self.path, spec)
@@ -2600,18 +2649,25 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             try:
                 route = ps.router.route(target_url, dict(self.headers))
             except ValueError as exc:
-                self._send_policy_refusal(400, "invalid_request", str(exc))
+                self._send_route_error(exc)
                 return
-            if route.provider != "google":
+            if ps.shutdown.is_shutting_down:
+                self._send_503_shutdown()
+                return
+            if route.provider == "google":
+                g_spec = match_google_short_path(target_url)
+                if g_spec is not None and method not in g_spec.allowed_methods:
+                    body, allow_header = method_not_allowed_error(method, target_url, g_spec)
+                    self._send_json_error(405, body, extra_headers={"Allow": allow_header})
+                    return
+            else:
                 spec = match_short_resource_path(target_url)
                 if spec is None:
                     self._send_json_error(404, unsupported_path_error(method, target_url))
                     return
                 if method not in spec.allowed_methods:
                     body, allow_header = method_not_allowed_error(method, target_url, spec)
-                    self._send_json_error(
-                        405, body, extra_headers={"Allow": allow_header} if allow_header else None
-                    )
+                    self._send_json_error(405, body, extra_headers={"Allow": allow_header})
                     return
                 if spec.shared_provider and not has_explicit_vendor_signal(
                     target_url, dict(self.headers), route.provider
@@ -2636,7 +2692,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     )
                     return
             target_url = route.full_url
-        if ps.shutdown.is_shutting_down:
+        elif ps.shutdown.is_shutting_down:
             self._send_503_shutdown()
             return
         self._proxy_to(target_url, method)
@@ -2661,7 +2717,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Retry-After", "5")
         self.end_headers()
-        self.wfile.write(body)
+        if getattr(self, "command", None) != "HEAD":
+            self.wfile.write(body)
 
     # ------------------------------------------------------------------
     # Core forwarding
@@ -3073,23 +3130,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         should_log = should_intercept(
             target_url, ps._intercept_hosts if ps._intercept_hosts is not None else INTERCEPT_HOSTS
         )
-        # Only the path is decoded: an encoded address in the query is a value.
-        _endpoint_text = f"{unquote(urlsplit(target_url).path)}?{parsed.query}"
         _is_token_count_path = method == "POST" and is_token_count_target(target_url)
-        is_model_request = (
-            method == "POST"
-            and not _is_token_count_path
-            and any(
-                endpoint in _endpoint_text
-                for endpoint in (
-                    "/messages",
-                    "/chat/completions",
-                    "/responses",
-                    ":generateContent",
-                    ":streamGenerateContent",
-                )
-            )
-        )
+        is_model_request = is_model_inference_target(method, target_url)
 
         content_length = int(self.headers.get("Content-Length", 0))
         body: bytes | None = self.rfile.read(content_length) if content_length > 0 else None
@@ -3673,7 +3715,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # - In redact/block modes, scanner exceptions fail CLOSED (HTTP 403,
         #   0 upstream dispatches); warn mode continues to fail open.
         _clean: set[str] = set()  # texts without a finding, for the final scan
-        _is_scanned_model = should_log and is_model_request
+        _is_scanned_model = should_log and (is_model_request or _is_token_count_path)
         if (
             os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0"
             and not _is_guard_replay
@@ -6073,6 +6115,36 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         cost_saved=round(cost_saved, 6),
                     )
                     print(render_footer_oneline(req_stats), file=sys.stderr)
+            elif should_log:
+                # Read-only per-session route receipt for forwarded non-model
+                # requests (zero billing, zero monitor.db rows, zero session
+                # token/cost increments).
+                try:
+                    from tokenpak.proxy.request_pipeline import (
+                        _resolve_session_id as _rsi_non_model,
+                    )
+
+                    _nm_session_id = _rsi_non_model(self.headers, "")
+                    if _nm_session_id:
+                        _nm_resp_ok = (
+                            isinstance(_final_upstream_status, int)
+                            and 200 <= _final_upstream_status < 300
+                            and _guard_response_complete
+                        )
+                        ps._record_execution_receipt(
+                            RouteExecutionReceipt(
+                                route_plan=_route_plan,
+                                outcome="forwarded" if _nm_resp_ok else "error",
+                                applied_transforms=tuple(_applied_transforms),
+                                skipped_transforms=tuple(_skipped_transforms),
+                                decision_reason=_route_plan.policy_reason,
+                                session_id=_nm_session_id,
+                                connection_class=_final_connection_class,
+                                directive_stripped=_directive_stripped,
+                            )
+                        )
+                except Exception:
+                    pass
 
             # ── Circuit breaker: record outcome ───────────────────────────
             if _cb_registry is not None and _cb_provider is not None:
@@ -6379,6 +6451,39 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         # swallow to keep the handler fail-safe.
                         pass
 
+    def _has_configured_upstream_credential(self, ps: Any, route: Any) -> bool:
+        """Return True when a configured custom-provider or creds-router credential applies.
+
+        Raises unexpected credential-router errors rather than misclassifying
+        them as "credential absent"; only ``NoRoute`` and ``AmbiguousRoute``
+        indicate absence.
+        """
+        if _is_from_web_page(self.headers):
+            return False
+        custom = ps._custom_provider_credentials.get(route.provider)
+        if custom is not None:
+            return bool(custom.has_api_key or custom.api_key_env == "")
+        if _creds_router_enabled() and urlparse(route.full_url).scheme.lower() == "https":
+            from tokenpak.creds.providers import resolve_secret
+            from tokenpak.creds.router import AmbiguousRoute, NoRoute, RouteContext, select
+
+            raw_headers = dict(self.headers)
+            lower_headers = {str(k).lower(): str(v) for k, v in raw_headers.items()}
+            dest_host = urlparse(route.full_url).netloc or ""
+            if not dest_host:
+                return False
+            ctx = RouteContext(
+                destination_host=dest_host,
+                caller_identity=lower_headers.get("x-tokenpak-caller"),
+                explicit_tag=lower_headers.get("x-tokenpak-credential"),
+            )
+            try:
+                decision = select(ctx)
+            except (NoRoute, AmbiguousRoute):
+                return False
+            return bool(usable_key(resolve_secret(decision.credential)))
+        return False
+
     def _has_native_count_credential(self, ps: Any, route: Any) -> bool:
         """Return True when a request can authenticate to an upstream count endpoint."""
         raw_headers = dict(self.headers)
@@ -6389,18 +6494,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         }
         if _creds_client_has_credentials(filtered):
             return True
-        if _is_from_web_page(self.headers):
-            return False
-        custom = ps._custom_provider_credentials.get(route.provider)
-        if custom is not None:
-            return bool(custom.has_api_key or custom.api_key_env == "")
-        if _creds_router_enabled() and urlparse(route.full_url).scheme.lower() == "https":
-            probe: dict[str, str] = {}
-            try:
-                return bool(_creds_router_inject(probe, route.full_url, raw_headers))
-            except Exception:
-                return False
-        return False
+        return self._has_configured_upstream_credential(ps, route)
 
     def _handle_count_tokens(self) -> None:
         """Handle POST /v1/messages/count_tokens — local estimate or native forwarding.
@@ -6414,7 +6508,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
           ``X-TokenPak-Token-Count-Source: provider``.
         - ``auto``: forward natively when upstream Anthropic credentials or a custom
           provider route are present; otherwise fall back to clearly labelled
-          ``local-estimate``. Wrong-vendor credentials always fail closed with 400.
+          ``local-estimate``. Wrong-vendor credentials always fail closed with 400;
+          unexpected credential-router failures fail closed with 500 rather than
+          silently substituting a local estimate.
         """
         ps = getattr(self, "_ps", None)
         raw_path = getattr(self, "path", "")
@@ -6428,9 +6524,26 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 try:
                     route = ps.router.route(raw_path, dict(self.headers))
                 except ValueError as exc:
-                    self._send_policy_refusal(400, "invalid_request", str(exc))
+                    self._send_route_error(exc)
                     return
-                if count_mode == "native" or self._has_native_count_credential(ps, route):
+                if count_mode == "native":
+                    should_forward = True
+                else:
+                    try:
+                        should_forward = self._has_native_count_credential(ps, route)
+                    except Exception as exc:
+                        log_safely(
+                            logger.warning,
+                            "tokenpak.proxy: credential resolution failed during auto count_tokens (%s)",
+                            type(exc).__name__,
+                        )
+                        self._send_policy_refusal(
+                            500,
+                            "credential_resolution_error",
+                            "Failed to inspect configured credentials for native token counting.",
+                        )
+                        return
+                if should_forward:
                     if ps.shutdown.is_shutting_down:
                         self._send_503_shutdown()
                         return
