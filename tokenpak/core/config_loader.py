@@ -377,7 +377,13 @@ def get(
     # Check env var first
     if env_var:
         env_val = os.environ.get(env_var)
-        if env_val is not None and (env_val.strip() or cast not in (int, float)):
+        if env_val is not None and (
+            env_val.strip() or cast not in (int, float) or key == "security.dlp_mode"
+        ):
+            if key == "security.dlp_mode":
+                from tokenpak.security.dlp import normalize_dlp_mode
+
+                return normalize_dlp_mode(env_val, source=env_var)
             if cast is bool:
                 return _bool_env(env_val)
             return _converted(env_var, env_val, cast) if cast else env_val
@@ -389,11 +395,20 @@ def get(
         # port overrides continue to win when both formats are present.
         file_val = _nested_proxy_port(cfg)
     if file_val is not None:
+        if key == "security.dlp_mode":
+            from tokenpak.security.dlp import normalize_dlp_mode
+
+            return normalize_dlp_mode(file_val, source=key)
         if cast is bool and isinstance(file_val, str):
             return _bool_env(file_val)
         if cast is not None and isinstance(cast, type) and not isinstance(file_val, cast):
             return _converted(key, file_val, cast)
         return file_val
+
+    if key == "security.dlp_mode" and default is not None:
+        from tokenpak.security.dlp import normalize_dlp_mode
+
+        return normalize_dlp_mode(default, source=key)
 
     return default
 
@@ -949,6 +964,9 @@ def _all_settings(get: Callable[..., Any]) -> ConfigDict:
     result["validation.strict"] = get(
         "validation.strict", False, "TOKENPAK_VALIDATION_STRICT", bool
     )
+
+    # Security / DLP
+    result["security.dlp_mode"] = get("security.dlp_mode", "block", "TOKENPAK_DLP_MODE", str)
 
     # Plugins (merged from legacy config.json)
     result["plugins.enabled"] = get("plugins.enabled", [], None, list)

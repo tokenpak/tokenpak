@@ -7030,6 +7030,8 @@ def cmd_cleanup(args: CommandArgs) -> int:
         older_than=getattr(args, "older_than", None),
         output_json=getattr(args, "json", False),
         recovery_records=getattr(args, "recovery_record", None),
+        guard_records=getattr(args, "guard_record", None),
+        show_policy=getattr(args, "policy", False),
     )
 
 
@@ -7415,6 +7417,23 @@ def _build_cleanup_parser(sub: Subparsers) -> None:
         action="append",
         metavar="NAME.json",
         help="Limit cleanup to this listed failed request record. Repeat to select more.",
+    )
+    p.add_argument(
+        "--guard-record",
+        action="append",
+        metavar="PENDING_ID",
+        help=(
+            "Limit cleanup to this listed legacy TokenPakGuard held request record. "
+            "Repeat to select more."
+        ),
+    )
+    p.add_argument(
+        "--policy",
+        action="store_true",
+        help=(
+            "Show the validated retention and redaction policy, storage locations "
+            "(including legacy homes), removal options, and external copy disclosures."
+        ),
     )
     p.set_defaults(func=cmd_cleanup)
 

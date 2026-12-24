@@ -461,6 +461,27 @@ async def _forward_request(request: Request, target_url: str) -> Response:
     if refused is not None:
         error = {"type": _compliance_route.ERROR_TYPE, "message": refused}
         return JSONResponse({"error": error}, status_code=400)
+    if os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0":
+        try:
+            from tokenpak.security.dlp import resolve_dlp_mode
+
+            resolve_dlp_mode(read_config_file=True)
+        except Exception as exc:
+            is_invalid = type(exc).__name__ == "InvalidDLPModeError"
+            return JSONResponse(
+                {
+                    "error": {
+                        "type": "dlp_invalid_mode" if is_invalid else "dlp_scan_error",
+                        "message": (
+                            "Request blocked: invalid DLP scanner mode configured "
+                            "(fail-closed). Valid modes: block, redact, warn."
+                            if is_invalid
+                            else "Request blocked: DLP scanner unavailable (fail-closed)."
+                        ),
+                    }
+                },
+                status_code=403,
+            )
     ps = _ps()
     t0 = time.monotonic()
     target_url, google_key = take_google_key(target_url)
