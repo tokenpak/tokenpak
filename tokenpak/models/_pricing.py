@@ -386,6 +386,8 @@ def parse_pricing_timestamp(value: object) -> datetime:
 
     date_part = match.group("date")
     raw_time = match.group("time")
+    if int(raw_time[:2]) > 23:
+        raise ValueError("pricing timestamp hour out of range")
     time_frac = match.group("time_frac")
     if time_frac is not None:
         base_time = raw_time[:8]  # HH:MM:SS

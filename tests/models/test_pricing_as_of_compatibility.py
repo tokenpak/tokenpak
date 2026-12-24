@@ -314,6 +314,8 @@ def test_missing_time_and_explicit_none_preserve_scalar_defaults(registry):
         "2027-01-12T00:30:00+0100:00",
         "2027-01-12T00:30.5Z",
         "2027-01-12T00:00:00ZZ",
+        "2027-01-12T24:00:00Z",
+        "2027-01-12T24:00Z",
         "2027-01-12\ud80000:00:00Z",
     ],
 )
@@ -405,39 +407,93 @@ def test_subsecond_zero_second_offsets_select_exact_pricing_band_boundary(regist
     assert _quote(registry, parse_pricing_timestamp(just_after)).band == LATE
 
 
+def test_cache_pricing_normalize_as_of_rejects_malformed_offsets_and_hour_24():
+    """_normalize_as_of must not normalize invalid compact/extended offsets or hour 24."""
+    from tokenpak.models._cache_pricing import _normalize_as_of
+
+    for bad in (
+        "2027-01-12T00:30:00+0060",
+        "2027-01-12T00:30:00+00:60",
+        "2027-01-12T00:30:00-00:60",
+        "2027-01-12T00:30:00+00:00:60",
+        "2027-01-12T00:00:00+24:00",
+        "2027-01-12T24:00:00Z",
+        "2027-01-12T24:00:00",
+        "2027-01-12T00:30:00+01:0000",
+        "2027-01-12\ud80000:00:00Z",
+    ):
+        assert _normalize_as_of(bad) is None, bad
+
+    # Valid naive local timestamp with arbitrary fractional digits still normalizes cleanly.
+    assert _normalize_as_of("2027-01-12T12:00:00.5") is not None
+    assert _normalize_as_of("2027-01-12T00:00:00+00:00:00.5") == "2027-01-11T23:59:59.500000Z"
+    assert _normalize_as_of("2027-01-12T00:30:00+0100") == "2027-01-11T23:30:00Z"
+
+
 def test_quote_workload_overflow_as_of_raises_unavailable_never_raw_overflow(registry):
     """Boundary UTC conversions in quote_workload must never leak raw OverflowError."""
     # String as_of fails validation cleanly with PricingQuoteUnavailable.
     with pytest.raises(PricingQuoteUnavailable):
         _quote(registry, "9999-12-31T23:59:59-01:00")  # type: ignore[arg-type]
 
-    # Datetime as_of whose UTC conversion overflows datetime.MAX / datetime.MIN.
-    high_band = replace(
+    # Exercise valid_until.astimezone(timezone.utc) overflow directly:
+    # verified=20:00-02:00 <= as_of=21:30-02:00 < valid_until=22:00-02:00 (= 10000-01-01T00:00Z).
+    near_max_band = replace(
         LATE,
-        band_id="max-year",
-        verified_at="9999-12-30T00:00:00Z",
+        band_id="max-valid-until",
+        verified_at="9999-12-31T20:00:00-02:00",
         effective_from=None,
         expires_at=None,
     )
-    registry.info = _model(bands=(high_band,))
-    with pytest.raises(PricingQuoteUnavailable):
-        _quote(
-            registry,
-            datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone(timedelta(hours=-1))),
+    registry.info = _model(bands=(near_max_band,))
+    with pytest.raises(PricingQuoteUnavailable, match="date value out of range"):
+        models.quote_workload(
+            provider="openai",
+            model=MODEL,
+            registry=registry,
+            **asdict(CONTEXT),
+            as_of=datetime(9999, 12, 31, 21, 30, 0, tzinfo=timezone(timedelta(hours=-2))),
+            max_age_seconds=7200,
         )
 
+    # Exercise as_of.astimezone(timezone.utc) overflow directly:
+    # verified=22:00-02:00 <= as_of=22:30-02:00 < valid_until=23:00-02:00.
+    over_max_band = replace(
+        LATE,
+        band_id="max-as-of",
+        verified_at="9999-12-31T22:00:00-02:00",
+        effective_from=None,
+        expires_at=None,
+    )
+    registry.info = _model(bands=(over_max_band,))
+    with pytest.raises(PricingQuoteUnavailable, match="date value out of range"):
+        models.quote_workload(
+            provider="openai",
+            model=MODEL,
+            registry=registry,
+            **asdict(CONTEXT),
+            as_of=datetime(9999, 12, 31, 22, 30, 0, tzinfo=timezone(timedelta(hours=-2))),
+            max_age_seconds=3600,
+        )
+
+    # Exercise low-year as_of.astimezone(timezone.utc) overflow directly:
+    # verified=00:00+02:00 <= as_of=00:30+02:00 < valid_until=01:00+02:00 (UTC < year 1).
     low_band = replace(
         LATE,
         band_id="min-year",
-        verified_at="0001-01-01T00:00:00Z",
+        verified_at="0001-01-01T00:00:00+02:00",
         effective_from=None,
         expires_at=None,
     )
     registry.info = _model(bands=(low_band,))
-    with pytest.raises(PricingQuoteUnavailable):
-        _quote(
-            registry,
-            datetime(1, 1, 1, 0, 0, 0, tzinfo=timezone(timedelta(hours=1))),
+    with pytest.raises(PricingQuoteUnavailable, match="date value out of range"):
+        models.quote_workload(
+            provider="openai",
+            model=MODEL,
+            registry=registry,
+            **asdict(CONTEXT),
+            as_of=datetime(1, 1, 1, 0, 30, 0, tzinfo=timezone(timedelta(hours=2))),
+            max_age_seconds=3600,
         )
 
 

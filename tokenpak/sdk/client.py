@@ -20,6 +20,7 @@ Also provides:
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import warnings
@@ -151,6 +152,62 @@ def _safe_text(value: Any, *, default: str = "", max_len: int | None = None) -> 
     return f"<{type(value).__name__}>"
 
 
+def _safe_optional_text(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    return _safe_text(value)
+
+
+def _safe_float(value: Any, *, default: Optional[float] = 0.0) -> Optional[float]:
+    """Parse a finite float or raise ValueError on malformed/overflowing values."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError("boolean is not a numeric field")
+    if isinstance(value, str) and len(value) > 64:
+        raise ValueError("numeric string exceeds bound")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("invalid float field") from exc
+    if not math.isfinite(parsed):
+        raise ValueError("non-finite float field")
+    return parsed
+
+
+def _safe_int(value: Any, *, default: Optional[int] = 0) -> Optional[int]:
+    """Parse a bounded integer or raise ValueError on malformed/overflowing values."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError("boolean is not an integer field")
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError("non-integer float field")
+        value = int(value)
+    elif isinstance(value, str):
+        if len(value) > 32:
+            raise ValueError("integer string exceeds bound")
+        try:
+            value = int(value)
+        except ValueError as exc:
+            raise ValueError("invalid integer field") from exc
+    elif not isinstance(value, int):
+        raise ValueError("invalid integer field")
+    if abs(value) > 10**18:
+        raise ValueError("integer field out of range")
+    return value
+
+
+def _safe_mapping(value: Any) -> dict[str, Any]:
+    """Require None or Mapping; raise ValueError on non-mapping structures."""
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError("expected mapping field")
+    return dict(value)
+
+
 def _classify_contract_version(raw: Any) -> tuple[str, str]:
     """Classify a control-plane ``contract_version`` value.
 
@@ -246,20 +303,41 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
             if isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, (str, bytes))
             else ()
         )
+        try:
+            continue_horizon_usd = _safe_float(err.get("continue_horizon_usd"), default=0.0)
+            cold_start_horizon_usd = _safe_float(err.get("cold_start_horizon_usd"), default=0.0)
+            savings_usd = _safe_float(err.get("savings_usd"), default=0.0)
+            savings_pct = _safe_float(err.get("savings_pct"), default=0.0)
+            break_even_turns = _safe_int(err.get("break_even_turns"), default=None)
+            tokens_shed = _safe_int(err.get("tokens_shed"), default=0)
+            topic_drift = _safe_mapping(err.get("topic_drift"))
+        except ValueError:
+            warnings.warn(
+                "Malformed numeric or mapping field in TokenPak reroute 402 payload; "
+                "falling back to plain error message.",
+                UserWarning,
+                stacklevel=2,
+            )
+            return TokenPakAdapterError(msg, status_code=402, raw=body)
+        assert continue_horizon_usd is not None
+        assert cold_start_horizon_usd is not None
+        assert savings_usd is not None
+        assert savings_pct is not None
+        assert tokens_shed is not None
         result: TokenPakAdapterError = SessionRerouteError(
             msg,
             action=_safe_text(err.get("action"), default="reroute"),
             cache_state=_safe_text(err.get("cache_state"), default="unknown"),
-            continue_horizon_usd=float(err.get("continue_horizon_usd") or 0.0),
-            cold_start_horizon_usd=float(err.get("cold_start_horizon_usd") or 0.0),
-            savings_usd=float(err.get("savings_usd") or 0.0),
-            savings_pct=float(err.get("savings_pct") or 0.0),
-            break_even_turns=err.get("break_even_turns"),
-            tokens_shed=int(err.get("tokens_shed") or 0),
-            topic_drift=dict(err.get("topic_drift") or {}),
+            continue_horizon_usd=continue_horizon_usd,
+            cold_start_horizon_usd=cold_start_horizon_usd,
+            savings_usd=savings_usd,
+            savings_pct=savings_pct,
+            break_even_turns=break_even_turns,
+            tokens_shed=tokens_shed,
+            topic_drift=topic_drift,
             reasons=reasons,
-            handoff_pak_path=err.get("handoff_pak_path"),
-            seed_prompt=err.get("seed_prompt"),
+            handoff_pak_path=_safe_optional_text(err.get("handoff_pak_path")),
+            seed_prompt=_safe_optional_text(err.get("seed_prompt")),
             bypass_directive=_safe_text(err.get("bypass_directive"), default="[TIP: reroute=skip]"),
             raw=body,
         )
@@ -267,16 +345,28 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
         result._skipped_action_ids = skipped_action_ids  # type: ignore[attr-defined]
         return result
 
+    try:
+        projected_input_tokens = _safe_int(err.get("projected_input_tokens"), default=None)
+        projected_output_tokens = _safe_int(err.get("projected_output_tokens"), default=None)
+        projected_cost_usd = _safe_float(err.get("projected_cost_usd"), default=None)
+    except ValueError:
+        warnings.warn(
+            "Malformed numeric field in TokenPak guard 402 payload; "
+            "falling back to plain error message.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return TokenPakAdapterError(msg, status_code=402, raw=body)
     result = SpendGuardBlockedError(
         msg,
         error_type=err_type,
         reason=_safe_text(err.get("reason")),
-        threshold_hit=err.get("threshold_hit"),
-        projected_input_tokens=err.get("projected_input_tokens"),
-        projected_output_tokens=err.get("projected_output_tokens"),
-        projected_cost_usd=err.get("projected_cost_usd"),
-        pending_id=err.get("pending_id"),
-        approval_prompt=err.get("approval_prompt"),
+        threshold_hit=_safe_optional_text(err.get("threshold_hit")),
+        projected_input_tokens=projected_input_tokens,
+        projected_output_tokens=projected_output_tokens,
+        projected_cost_usd=projected_cost_usd,
+        pending_id=_safe_optional_text(err.get("pending_id")),
+        approval_prompt=_safe_optional_text(err.get("approval_prompt")),
         retryable=bool(err.get("retryable", err_type != "tokenpak_spend_guard_hard_blocked")),
         raw=body,
     )
