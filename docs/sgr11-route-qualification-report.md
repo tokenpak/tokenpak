@@ -63,10 +63,12 @@ between the observed projection and the prior completed request input:
    unknown).
 2. `estimator.estimate()` computes `max(standalone, prior_count + suffix_est)`.
    For observation 1, where the proxy already held the prior provider count
-   (`233,006`), `standalone` (`497,358`) dominated the anchored projection and
-   triggered a soft hold (in a count-matched synthetic replay with a 128-byte
-   suffix, `usage_anchor` yields a fixture-derived `233,041`, while `max()`
-   still selects `497,358`).
+   (`233,006`), the observed projection (`497,358`) and soft hold are
+   consistent with `standalone` dominating an anchored projection under the
+   synthetic replay (separate live `standalone` and live anchored operands were
+   not recorded in the count-only observation; in a count-matched synthetic
+   replay with a 128-byte suffix, `usage_anchor` yields a fixture-derived
+   `233,041`, while `max()` selects `497,358`).
 
 In addition, the earlier shadow candidate unconditionally skipped routes with
 `window = None` (`codex_responses` and `astra_responses`).
@@ -85,10 +87,13 @@ replayed offline by `scripts/eval/guard_projection.py`:
   and `role="function"` messages are attributed to `tool_history`.
 - **Provider-validated opaque recognition:** Opaque reasoning detection is
   restricted strictly to validated provider structures — top-level Responses
-  `{"type": "reasoning", "encrypted_content": ...}` in `input` and direct
-  Anthropic `{"type": "redacted_thinking", ...}` content blocks in `messages`.
-  Lookalike `encrypted_content` keys inside tool arguments or results remain
-  in the visible byte budget.
+  `{"type": "reasoning", "encrypted_content": "<str>"}` in `input`, and direct
+  Anthropic assistant `{"type": "redacted_thinking", "data": "<str>"}` content
+  blocks (with no `text` key, Anthropic routes only) in `messages`. Counting
+  and clearing operate on the exact same validated string field; lookalike
+  `encrypted_content` keys inside tool arguments/results, malformed or mixed
+  `data`/`text` blocks, non-string payloads, non-assistant roles, and OpenAI
+  Chat messages remain in the visible byte budget.
 - **Fail-safe prefix verification:** `prefix_continuity` defaults to
   `"unknown"`. Anchoring activates ONLY when `prefix_continuity == "verified"`,
   route, model, complete prior provider usage, warm cache
@@ -132,7 +137,7 @@ Reproduced offline via `python -m scripts.eval.guard_projection --output <path>`
 | Labeled synthetic cases (`label != None`) | 146 | 220 | Ground-truth labels exist only on synthetic fixtures |
 | Unlabeled cases (`label == None`) | 74 | 220 | 58 `control` + 4 `file` + 6 `opaque_control` + 6 `codex_observation` |
 | Newly missed hard limits (`new_miss`) | **0** | **34** | Eligible: labeled cases with `expected == "hard"` and `baseline == "hard"` (all 6 prior misses resolved) |
-| Baseline hard misses fixed (`fixed_hard_miss`) | **20** | 20 | All 20 `hard_+0`/`hard_+1` cases in `adversarial_boundary` (`ultra_dense` + `cjk_dense`) |
+| Baseline hard misses fixed (`fixed_hard_miss`) | **20** | **20** | Eligible (`baseline_hard_miss_eligible_cases`): labeled cases with `expected == "hard"` and `baseline != "hard"` (all 20 `hard_+0`/`hard_+1` cases in `adversarial_boundary`) |
 | Newly introduced false hard blocks (`new_false_hard`) | **10** | **69** | Eligible: labeled cases with `expected != "hard"` and `baseline != "hard"`; all 10 occur on `adversarial_boundary` `hard_-1` (`expected=soft`, `+8` framing crosses to `hard`) |
 
 ### 3.1 Synthetic plain-text and adversarial boundaries (90 labeled cases)
@@ -279,7 +284,10 @@ with `socket.getaddrinfo` and `socket.socket.connect` blocked:
   3. On extreme dense/CJK suffixes at `hard - 1`, the `+8` framing margin
      introduces non-overridable false hard blocks (10 / 69 eligible cases in
      this synthetic suite) as the tradeoff for catching 20 / 20 baseline hard
-     misses at `hard + 0` and `hard + 1`.
+     misses at `hard + 0` and `hard + 1`. Note also that synthetic
+     `adversarial_boundary` labels are `prior + suffix_bytes` without turn
+     framing, so the 10 `hard - 1` false hard blocks reflect the `+8` framing
+     margin against unframed synthetic labels.
   4. Strict canonical byte-exact prefix matching and single-turn plain-text
      gating in Branch A are intentionally conservative; multi-turn chat
      continuations (`assistant + user`), non-compact client JSON, and
@@ -295,9 +303,9 @@ with `socket.getaddrinfo` and `socket.socket.connect` blocked:
 
 | Route | Model | Verified window | Labeled / total cases | New hard misses (eligible) | Fixed baseline hard misses | New false hard blocks (eligible) | Held-out completed provider pairs | Context rejections measured | SGR-11 recommendation | Promotion gate |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
-| `codex_responses` | `gpt-5.3-codex` | `None` (`500k`/`1M` fallback) | 40 / 64 | **0 / 10** | 4 | 2 / 21 (`hard_-1`) | 0 (6 count-only holds, `actual_held_input=unknown`) | No | **Retain baseline** (top priority for live shadow telemetry) | Collect completed Responses usage pairs + prefix-continuity trace + rejection counts; keep `window=None` unless provider publishes `max_input_tokens`. |
-| `astra_responses` | `gpt-6.3-astra` | `None` (`500k`/`1M` fallback) | 35 / 47 | **0 / 8** | 4 | 2 / 19 (`hard_-1`) | 0 | No | **Retain baseline** (priority shadow telemetry for opaque tool loops) | Collect completed Responses usage pairs + prefix-continuity trace + rejection counts. |
-| `anthropic_messages` | `claude-3-5-sonnet-20241022` | `200,000` | 33 / 43 | **0 / 8** | 4 | 2 / 11 (`hard_-1`) | 0 | No | **Retain baseline** (shadow-qualified for `redacted_thinking` once live pairs exist) | Collect held-out Anthropic usage pairs (with and without `redacted_thinking`) + rejection counts. |
-| `openai_chat` | `gpt-4o-mini` | `128,000` | 19 / 33 | **0 / 4** | 4 | 2 / 9 (`hard_-1`) | 0 | No | **Retain baseline** | Collect live pairs covering multi-turn continuations and mixed/CJK suffixes before promoting. |
-| `google_generate` | `gemini-2.0-flash` | `1,000,000` | 19 / 29 | **0 / 4** | 4 | 2 / 9 (`hard_-1`) | 0 | No | **Retain baseline** | Thought signatures are already modeled as allowances; collect live pairs and validate SentencePiece NFKC behavior before promoting. |
-| `sonnet_documents` | `claude-sonnet-4-5` | `200,000` | **0 / 4** | **unmeasured (0 labeled)** | 0 | **unmeasured (0 labeled)** | 0 | No | **Retain baseline** (TRU-06 explanation active) | Preserve unverified document allowances; evaluate native token-counting endpoints under TRU-05 before reducing allowances. |
+| `codex_responses` | `gpt-5.3-codex` | `None` (`500k`/`1M` fallback) | 40 / 64 | **0 / 10** | 4 / 4 | 2 / 21 (`hard_-1`) | 0 (6 count-only holds, `actual_held_input=unknown`) | No | **Retain baseline** (top priority for live shadow telemetry) | Collect completed Responses usage pairs + prefix-continuity trace + rejection counts; keep `window=None` unless provider publishes `max_input_tokens`. |
+| `astra_responses` | `gpt-6.3-astra` | `None` (`500k`/`1M` fallback) | 35 / 47 | **0 / 8** | 4 / 4 | 2 / 19 (`hard_-1`) | 0 | No | **Retain baseline** (priority shadow telemetry for opaque tool loops) | Collect completed Responses usage pairs + prefix-continuity trace + rejection counts. |
+| `anthropic_messages` | `claude-3-5-sonnet-20241022` | `200,000` | 33 / 43 | **0 / 8** | 4 / 4 | 2 / 11 (`hard_-1`) | 0 | No | **Retain baseline** (shadow-qualified for `redacted_thinking` once live pairs exist) | Collect held-out Anthropic usage pairs (with and without `redacted_thinking`) + rejection counts. |
+| `openai_chat` | `gpt-4o-mini` | `128,000` | 19 / 33 | **0 / 4** | 4 / 4 | 2 / 9 (`hard_-1`) | 0 | No | **Retain baseline** | Collect live pairs covering multi-turn continuations and mixed/CJK suffixes before promoting. |
+| `google_generate` | `gemini-2.0-flash` | `1,000,000` | 19 / 29 | **0 / 4** | 4 / 4 | 2 / 9 (`hard_-1`) | 0 | No | **Retain baseline** | Thought signatures are already modeled as allowances; collect live pairs and validate SentencePiece NFKC behavior before promoting. |
+| `sonnet_documents` | `claude-sonnet-4-5` | `200,000` | **0 / 4** | **unmeasured (0 labeled)** | **unmeasured (0 labeled)** | **unmeasured (0 labeled)** | 0 | No | **Retain baseline** (TRU-06 explanation active) | Preserve unverified document allowances; evaluate native token-counting endpoints under TRU-05 before reducing allowances. |

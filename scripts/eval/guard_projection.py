@@ -101,10 +101,10 @@ def shadow(case, prior, projection, baseline, disabled):
     )
 
 
-def components(body, model, *, window=None):
+def components(body, model, *, window=None, provider=""):
     # Deltas are on private copies for diagnostics only. Neither comparison path
     # strips encrypted items, tool schemas, or unknown-size files from the input.
-    breakdown = shadow_projection.decompose_request(body, model, window=window)
+    breakdown = shadow_projection.decompose_request(body, model, window=window, provider=provider)
     return dict(
         visible_and_structure=breakdown.visible_and_structure,
         opaque=breakdown.opaque,
@@ -161,6 +161,8 @@ def compare(case, disabled=frozenset()):
         if label is None
         else band(replace(actual, projected_input_tokens=label, unreadable_input_tokens=0))
     )
+    is_observation = case.source == "codex_observation"
+    fixture_anchor = projection.input_tokens if projection else None
     row = dict(
         route=route.name,
         source=case.source,
@@ -170,14 +172,15 @@ def compare(case, disabled=frozenset()):
         prefix_continuity=case.prefix_continuity,
         prior_count=prior[0] if prior else None,
         prior_cache_read=prior[1] if prior else None,
-        **components(case.body, model, window=window),
+        **components(case.body, model, window=window, provider=route.provider),
         allowance=actual.unreadable_input_tokens,
         estimated_cached=actual.current_context_tokens,
         target_cache_read=case.target_cache,
         output_label=case.target_output,
         output_budget=actual.projected_output_tokens,
         standalone=standalone.projected_input_tokens,
-        anchor=projection.input_tokens if projection else None,
+        # Keep observed rows distinct from fixture-derived anchor projections (DR-6).
+        anchor=None if is_observation else fixture_anchor,
         baseline=baseline,
         shadow=candidate,
         prefix_opaque_anchored=shadow_result.prefix_opaque_tokens,
@@ -203,7 +206,10 @@ def compare(case, disabled=frozenset()):
         fixed_hard_miss=expected == "hard" and original != "hard" and proposed == "hard",
     )
     if case.observation_meta is not None:
-        row["observation_meta"] = dict(case.observation_meta)
+        meta = dict(case.observation_meta)
+        if is_observation:
+            meta["fixture_anchor_projection"] = fixture_anchor
+        row["observation_meta"] = meta
     return row
 
 
@@ -267,6 +273,7 @@ def codex_observation_sensitivity(disabled=frozenset()):
             linked=obs.proxy_had_prior_anchor is True,
             label=None,
             prefix_continuity="unknown",
+            observation_meta={"observation": obs.observation},
         )
         observed_row = compare(observed_case, disabled)
 
@@ -277,24 +284,29 @@ def codex_observation_sensitivity(disabled=frozenset()):
             ("if_100pct_opaque_new", 1.0),
         ):
             prev_s, body_s = cases.build_codex_observation_bodies(obs, new_opaque_fraction=new_frac)
+            sim_usage = cases.CODEX.usage(obs.previous_request_input)
             sim_case = cases.Case(
                 cases.CODEX,
                 "codex_observation_counterfactual",
                 f"obs_{obs.observation}_{scenario_name}",
                 body_s,
                 previous=prev_s,
-                usage=cases.CODEX.usage(obs.previous_request_input),
+                usage=sim_usage,
                 cache="warm",
                 linked=True,
                 label=None,
                 prefix_continuity="verified",
             )
             sim_row = compare(sim_case, disabled)
+            last_turn = json.loads(body_s)["input"][-1]
+            suffix_text_bytes = len(str(last_turn.get("content", "")).encode("utf-8"))
+            cached_tokens = sim_usage["input_tokens_details"]["cached_tokens"]
             scenarios[scenario_name] = {
                 "synthetic_assumptions": {
-                    "cache": "warm_50pct_synthetic",
-                    "output_tokens": 7,
-                    "suffix_bytes": 128,
+                    "cache": sim_case.cache,
+                    "prior_cache_read_tokens": cached_tokens,
+                    "output_tokens": sim_usage["output_tokens"],
+                    "suffix_text_bytes": suffix_text_bytes,
                     "new_opaque_fraction": new_frac,
                 },
                 "baseline": sim_row["baseline"],
@@ -335,7 +347,9 @@ def codex_observation_sensitivity(disabled=frozenset()):
                 "observed_shadow": {
                     "baseline": observed_row["baseline"],
                     "shadow": observed_row["shadow"],
-                    "fixture_anchor_projection": observed_row["anchor"],
+                    "fixture_anchor_projection": observed_row["observation_meta"][
+                        "fixture_anchor_projection"
+                    ],
                     "baseline_band": observed_row["baseline_band"],
                     "shadow_band": observed_row["shadow_band"],
                     "reason": observed_row["reason"],
@@ -392,6 +406,9 @@ def _denominators(samples):
     hard_miss_eligible = [
         row for row in labeled if row["expected"] == "hard" and row["baseline_band"] == "hard"
     ]
+    baseline_hard_miss_eligible = [
+        row for row in labeled if row["expected"] == "hard" and row["baseline_band"] != "hard"
+    ]
     false_hard_eligible = [
         row for row in labeled if row["expected"] != "hard" and row["baseline_band"] != "hard"
     ]
@@ -400,6 +417,7 @@ def _denominators(samples):
         labeled_cases=len(labeled),
         unlabeled_cases=len(samples) - len(labeled),
         hard_miss_eligible_cases=len(hard_miss_eligible),
+        baseline_hard_miss_eligible_cases=len(baseline_hard_miss_eligible),
         false_hard_eligible_cases=len(false_hard_eligible),
     )
 
@@ -420,7 +438,11 @@ def report(disabled):
             if denoms["false_hard_eligible_cases"] > 0
             else None
         )
-        fixed_misses = sum(row["fixed_hard_miss"] for row in samples)
+        fixed_misses = (
+            sum(row["fixed_hard_miss"] for row in samples)
+            if denoms["baseline_hard_miss_eligible_cases"] > 0
+            else None
+        )
         held_obs = sum(row["source"] == "codex_observation" for row in samples)
         reasons = ["no_held_out_provider_usage", "context_rejections_unmeasured"]
         if denoms["labeled_cases"] == 0:
@@ -468,6 +490,7 @@ def report(disabled):
             new_false_hards=sum(row["new_false_hard"] for row in rows),
             false_hard_eligible_cases=overall_denoms["false_hard_eligible_cases"],
             fixed_hard_misses=sum(row["fixed_hard_miss"] for row in rows),
+            baseline_hard_miss_eligible_cases=overall_denoms["baseline_hard_miss_eligible_cases"],
         ),
         route_decisions=decisions,
         distributions=list(distributions(rows)),

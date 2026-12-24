@@ -85,6 +85,7 @@ def test_measurements_report_denominators_bidirectional_safety_and_no_promotion(
         "labeled_cases": 146,
         "unlabeled_cases": 74,
         "hard_miss_eligible_cases": 34,
+        "baseline_hard_miss_eligible_cases": 20,
         "false_hard_eligible_cases": 69,
     }
     assert results["safety_summary"] == {
@@ -93,6 +94,7 @@ def test_measurements_report_denominators_bidirectional_safety_and_no_promotion(
         "new_false_hards": 10,
         "false_hard_eligible_cases": 69,
         "fixed_hard_misses": 20,
+        "baseline_hard_miss_eligible_cases": 20,
     }
     for name, route in results["route_decisions"].items():
         assert route["decision"] == "retain"
@@ -103,14 +105,17 @@ def test_measurements_report_denominators_bidirectional_safety_and_no_promotion(
             # Unlabeled document route reports unmeasured (None), never 0 misses.
             assert route["labeled_cases"] == 0
             assert route["hard_miss_eligible_cases"] == 0
+            assert route["baseline_hard_miss_eligible_cases"] == 0
             assert route["false_hard_eligible_cases"] == 0
             assert route["new_misses"] is None
             assert route["new_false_hards"] is None
+            assert route["fixed_hard_misses"] is None
             assert "no_labeled_cases" in route["reasons"]
         else:
             assert route["new_misses"] == 0
             assert route["new_false_hards"] == 2
             assert route["fixed_hard_misses"] == 4
+            assert route["baseline_hard_miss_eligible_cases"] == 4
             assert "synthetic_hard_misses" not in route["reasons"]
             assert "synthetic_new_false_hard_blocks" in route["reasons"]
         if name == cases.CODEX.name:
@@ -120,6 +125,11 @@ def test_measurements_report_denominators_bidirectional_safety_and_no_promotion(
         else:
             assert route["held_observations"] == 0
     for row in results["pairs"]:
+        # N2 + N3: only codex_observation rows may report unknown continuity,
+        # and zero fixtures may silently trip invalid_json / invalid_payload.
+        assert row["reason"] not in ("invalid_json", "invalid_payload")
+        if row["source"] != "codex_observation":
+            assert row["reason"] != "prefix_continuity_unknown"
         if row["reason"] not in ("paired", "paired_with_new_opaque"):
             assert row["shadow"] == row["baseline"] and not row["changed"]
         assert (
@@ -229,22 +239,28 @@ def test_codex_observations_never_fabricate_cache_or_output_and_isolate_counterf
             assert entry[field] == "unknown"
             assert pair["observation_meta"][field] == "unknown"
 
-        # Row 1 had a stored prior input count (233,006), yielding a fixture-derived
-        # anchor projection (233,041) without fabricating cache/output metadata.
+        # Observed rows keep pairs[].anchor as None; fixture-derived anchor lives
+        # strictly in fixture_anchor_projection (Codex B3).
+        assert pair["anchor"] is None
         if idx == 0:
             assert entry["proxy_had_prior_anchor"] is True
-            assert pair["anchor"] == 233_041
+            assert pair["observation_meta"]["fixture_anchor_projection"] == 233_041
             assert entry["observed_shadow"]["fixture_anchor_projection"] == 233_041
         else:
             assert entry["proxy_had_prior_anchor"] == "unknown"
-            assert pair["anchor"] is None
+            assert pair["observation_meta"]["fixture_anchor_projection"] is None
             assert entry["observed_shadow"]["fixture_anchor_projection"] is None
 
-        # Synthetic cache/output/suffix assumptions are confined to disclosed counterfactuals.
+        # Synthetic cache/output/suffix assumptions are derived and confined to counterfactuals.
         sens = entry["disclosed_counterfactual_illustrations"]
         unchanged = sens["if_prefix_verified_100pct_unchanged"]
-        assert unchanged["synthetic_assumptions"]["cache"] == "warm_50pct_synthetic"
-        assert unchanged["synthetic_assumptions"]["output_tokens"] == 7
+        assert unchanged["synthetic_assumptions"] == {
+            "cache": "warm",
+            "prior_cache_read_tokens": expected_previous[idx] // 2,
+            "output_tokens": 7,
+            "suffix_text_bytes": 128,
+            "new_opaque_fraction": 0.0,
+        }
         assert unchanged["reason"] == "paired"
         assert unchanged["shadow_band"] == "clear"
         assert unchanged["shadow"] < 240_000
@@ -285,7 +301,10 @@ def test_nested_lookalike_encrypted_content_in_tools_never_bypasses_suffix_bound
             }
         ],
     }
-    assert shadow_projection.opaque_tokens_in_items([tool_msg_huge], "messages") == 0
+    assert (
+        shadow_projection.opaque_tokens_in_items([tool_msg_huge], "messages", provider="anthropic")
+        == 0
+    )
     prev_bytes = cases.encode({"model": cases.MESSAGES.model, "messages": prefix_items})
     body_bytes = cases.encode(
         {"model": cases.MESSAGES.model, "messages": prefix_items + [tool_msg_huge]}
@@ -373,7 +392,10 @@ def test_nested_lookalike_encrypted_content_in_tools_never_bypasses_suffix_bound
             "input": {"encrypted_content": "B" * 40_000},
         }
     ]
-    assert shadow_projection.opaque_tokens_in_items(resp_tool_suffix, "input") == 0
+    assert (
+        shadow_projection.opaque_tokens_in_items(resp_tool_suffix, "input", provider="openai-codex")
+        == 0
+    )
     resp_row = replay.compare(
         cases.Case(
             cases.CODEX,
@@ -389,6 +411,135 @@ def test_nested_lookalike_encrypted_content_in_tools_never_bypasses_suffix_bound
     assert resp_row["reason"] == "suffix_over_bound"
     assert resp_row["new_opaque_bounded"] == 0
     assert resp_row["shadow"] == resp_row["baseline"]
+
+
+def test_malformed_or_non_anthropic_redacted_thinking_never_bypasses_suffix_bound():
+    """Codex B1 + Claude N1: redacted_thinking requires Anthropic assistant string data, no text."""
+    valid_prefix = [
+        cases.MESSAGES.turn("X" * 40_000),
+        {
+            "role": "assistant",
+            "content": [{"type": "redacted_thinking", "data": "R" * 200_000}],
+        },
+    ]
+    prev_bytes = cases.encode({"model": cases.MESSAGES.model, "messages": valid_prefix})
+
+    # 1. Mixed data + text block: never counted as opaque, never cleared from visible bytes.
+    mixed_block = {"type": "redacted_thinking", "data": "R" * 40, "text": "!" * 40_000}
+    mixed_msg = {"role": "assistant", "content": [mixed_block]}
+    assert (
+        shadow_projection.opaque_tokens_in_items([mixed_msg], "messages", provider="anthropic") == 0
+    )
+    mixed_row = replay.compare(
+        cases.Case(
+            cases.MESSAGES,
+            "control",
+            "mixed_redacted_thinking",
+            cases.encode({"model": cases.MESSAGES.model, "messages": valid_prefix + [mixed_msg]}),
+            previous=prev_bytes,
+            usage=cases.MESSAGES.usage(10_000),
+            cache="warm",
+            prefix_continuity="verified",
+        )
+    )
+    assert mixed_row["reason"] == "suffix_over_bound"
+    assert mixed_row["new_opaque_bounded"] == 0
+    assert mixed_row["shadow"] == mixed_row["baseline"]
+
+    # 2. Non-string data payloads (dict and list) are never treated as opaque or cleared.
+    for bad_data in ({"blob": "!" * 40_000}, ["!" * 40_000]):
+        bad_msg = {
+            "role": "assistant",
+            "content": [{"type": "redacted_thinking", "data": bad_data}],
+        }
+        assert (
+            shadow_projection.opaque_tokens_in_items([bad_msg], "messages", provider="anthropic")
+            == 0
+        )
+        bad_row = replay.compare(
+            cases.Case(
+                cases.MESSAGES,
+                "control",
+                "non_string_redacted_thinking",
+                cases.encode({"model": cases.MESSAGES.model, "messages": valid_prefix + [bad_msg]}),
+                previous=prev_bytes,
+                usage=cases.MESSAGES.usage(10_000),
+                cache="warm",
+                prefix_continuity="verified",
+            )
+        )
+        assert bad_row["reason"] == "suffix_over_bound"
+        assert bad_row["new_opaque_bounded"] == 0
+        assert bad_row["shadow"] == bad_row["baseline"]
+
+    # 3. Non-assistant role (user) carrying redacted_thinking is never opaque.
+    user_redacted = {
+        "role": "user",
+        "content": [{"type": "redacted_thinking", "data": "R" * 40_000}],
+    }
+    assert (
+        shadow_projection.opaque_tokens_in_items([user_redacted], "messages", provider="anthropic")
+        == 0
+    )
+
+    # 4. OpenAI Chat (provider="openai", field="messages") never treats redacted_thinking as opaque.
+    asst_redacted = {
+        "role": "assistant",
+        "content": [{"type": "redacted_thinking", "data": "R" * 40_000}],
+    }
+    assert (
+        shadow_projection.opaque_tokens_in_items([asst_redacted], "messages", provider="openai")
+        == 0
+    )
+    chat_body = cases.encode({"model": cases.CHAT.model, "messages": [asst_redacted]})
+    assert (
+        shadow_projection.decompose_request(
+            chat_body, cases.CHAT.model, window=cases.CHAT.window, provider="openai"
+        ).opaque
+        == 0
+    )
+
+    # 5. Dense reasoning.summary is never skipped as low-density ASCII in Branch B.
+    dense_summary_suffix = [
+        {"type": "reasoning", "encrypted_content": "", "summary": [{"text": "!" * 128}]},
+        cases.CODEX.turn("next" * 32),
+    ]
+    assert (
+        shadow_projection._visible_suffix_is_low_density_ascii(
+            dense_summary_suffix, "input", provider="openai-codex"
+        )
+        is False
+    )
+
+
+def test_plain_turn_extra_keys_are_rejected_and_malformed_json_reports_invalid_json():
+    """Claude N3 & N12: extra keys cannot hide in Branch A; JSON decode errors stay invalid_json."""
+    assert (
+        shadow_projection._extract_plain_turn_text(
+            {"role": "user", "content": "next", "name": "!" * 200}, "messages"
+        )
+        is None
+    )
+    chat = cases.continuation(cases.CHAT)
+    parsed = json.loads(chat.body)
+    parsed["messages"][-1]["name"] = "!" * 200
+    extra_row = replay.compare(replace(chat, body=cases.encode(parsed)))
+    assert extra_row["reason"] == "unsupported_suffix"
+    assert extra_row["shadow"] == extra_row["baseline"]
+
+    bad_json = shadow_projection.project_shadow(
+        body=b"{not valid json",
+        route=cases.CHAT.spec,
+        baseline=500,
+        projection=None,
+        previous=chat.previous,
+        prior_counts=(100, 50, 7),
+        linked=True,
+        cache="warm",
+        prefix_continuity="verified",
+    )
+    assert bad_json.reason == "invalid_json"
+    assert bad_json.projected_input_tokens == 500
 
 
 def test_mixed_density_alphanumeric_and_small_opaque_dense_suffix_stay_unclamped():

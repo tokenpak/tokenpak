@@ -526,7 +526,7 @@ def test_proxy_returns_the_breakdown_and_preserves_approved_wire_bytes(
 
 
 def test_earlier_hold_expired_message_requires_live_pending_and_approval(cfg):
-    """V1: earlier_hold_expired override never says 'reply yes' without a live approvable hold."""
+    """V1: earlier_hold_expired override fires only with requires_approval=True and a live pending row."""
     import sqlite3
 
     from tokenpak.proxy.tokenpak_guard import block_response
@@ -543,7 +543,7 @@ def test_earlier_hold_expired_message_requires_live_pending_and_approval(cfg):
         rates={"input": 3.0, "output": 15.0, "cached": 0.3},
         unreadable_input_tokens=200_000,
     )
-    # Without a live pending row or approval, never instruct the user to reply yes.
+    # Without a live pending row, the earlier_hold_expired override never fires.
     for req_approval in (False, True):
         dec = PreflightDecision(
             decision="block",
@@ -575,9 +575,9 @@ def test_earlier_hold_expired_message_requires_live_pending_and_approval(cfg):
     assert err["input_breakdown"]["allowance_tokens"] == 200_000
 
 
-def test_describe_input_is_crash_proof_and_handles_singular_and_thought_signatures():
-    """V2 + V4 + grammar: _describe_input never raises, keeps thought signatures, scopes hard text."""
-    from tokenpak.proxy.tokenpak_guard import block_response
+def test_describe_input_is_crash_proof_including_unhashable_reasons_and_all_v4_reasons():
+    """V2 + Codex B2 + V4 + N4: _describe_input handles unhashable reasons and all 3 hard reasons."""
+    from tokenpak.proxy.tokenpak_guard import block_response, policy
     from tokenpak.proxy.tokenpak_guard.contracts import PreflightDecision, RiskEstimate
 
     one_allowance = RiskEstimate(
@@ -591,16 +591,26 @@ def test_describe_input_is_crash_proof_and_handles_singular_and_thought_signatur
         rates={"input": 3.0, "output": 15.0, "cached": 0.3},
         unreadable_input_tokens=1,
     )
-    # V2: malformed or partial response dicts never raise KeyError/TypeError.
-    for malformed in (None, {}, {"message": 123}, {"type": block_response.ERR_BLOCKED}):
+    # V2 + Codex B2: malformed dicts and unhashable list/dict reasons never raise.
+    for malformed in (
+        None,
+        {},
+        {"message": 123},
+        {"type": block_response.ERR_BLOCKED},
+        {"type": block_response.ERR_HARD_BLOCKED, "message": "Blocked.", "reason": []},
+        {"type": block_response.ERR_HARD_BLOCKED, "message": "Blocked.", "reason": {}},
+    ):
         block_response._describe_input(malformed, one_allowance, 1)
+        if isinstance(malformed, dict) and isinstance(malformed.get("message"), str):
+            assert "even without the allowance" not in malformed["message"]
 
     # Singular grammar + Gemini thought signatures retained.
     payload = {"type": block_response.ERR_BLOCKED, "message": "Blocked."}
     block_response._describe_input(payload, one_allowance, None)
     assert "1 token is an allowance for files, images, thought signatures" in payload["message"]
 
-    # V4: hard-block without-allowance sentence appears ONLY for allowance-excluding hard reasons.
+    # V4 + N4: hard-block without-allowance sentence appears ONLY for allowance-excluding reasons,
+    # and policy.decide() excludes unreadable_input_tokens for all three.
     custom_hard = PreflightDecision(
         decision="hard_block",
         reason="custom_non_allowance_hard_stop",
@@ -611,24 +621,105 @@ def test_describe_input_is_crash_proof_and_handles_singular_and_thought_signatur
     assert custom_body["input_breakdown"]["allowance_tokens"] == 1
     assert "even without the allowance" not in custom_body["message"]
 
-    token_hard = PreflightDecision(
-        decision="hard_block",
-        reason="projected_exceeds_context_window_hard_stop",
-        requires_approval=False,
-        risk=one_allowance,
+    for reason in (
+        "projected_exceeds_context_window_hard_stop",
+        "projected_tokens_exceed_hard_block",
+        "projected_cost_exceeds_hard_block",
+    ):
+        dec = PreflightDecision(
+            decision="hard_block",
+            reason=reason,
+            requires_approval=False,
+            risk=one_allowance,
+        )
+        body = json.loads(block_response.hard_block(dec))["error"]
+        assert "even without the allowance" in body["message"]
+
+    # Confirm policy.decide() excludes allowance for cost hard-block too (N4).
+    cost_cfg = SpendGuardConfig(hard_block_cost_usd=0.10)
+    allowance_only_cost = RiskEstimate(
+        model=MODEL,
+        current_context_tokens=0,
+        request_tokens=200_001,
+        projected_input_tokens=200_001,
+        projected_output_tokens=10,
+        projected_cost_usd=0.600153,  # 200k * $3/MTok = $0.60 from allowance alone
+        cache_hit_ratio=0.0,
+        rates={"input": 3.0, "output": 15.0, "cached": 0.3},
+        unreadable_input_tokens=200_000,
     )
-    token_body = json.loads(block_response.hard_block(token_hard))["error"]
-    assert "even without the allowance" in token_body["message"]
+    assert (
+        policy.decide(allowance_only_cost, cost_cfg, model_max_context_tokens=200_000).decision
+        == "block"
+    )
+    known_cost_hard = RiskEstimate(
+        model=MODEL,
+        current_context_tokens=0,
+        request_tokens=250_000,
+        projected_input_tokens=250_000,
+        projected_output_tokens=10,
+        projected_cost_usd=0.75015,  # 50k known * $3/MTok = $0.15 >= $0.10 even without allowance
+        cache_hit_ratio=0.0,
+        rates={"input": 3.0, "output": 15.0, "cached": 0.3},
+        unreadable_input_tokens=200_000,
+    )
+    cost_dec = policy.decide(known_cost_hard, cost_cfg, model_max_context_tokens=1_000_000)
+    assert cost_dec.decision == "hard_block"
+    assert cost_dec.reason == "projected_cost_exceeds_hard_block"
 
 
-def test_request_accounting_admit_preserves_prior_count_on_precomputed_hard_block(cfg):
+def test_repeat_block_preserves_input_breakdown_and_mandatory_refusal_keeps_prior_count(cfg):
+    """N5 + N6: _repeat_block keeps input_breakdown via _json_output; mandatory_refusal keeps prior_count."""
     from types import SimpleNamespace
 
     from tokenpak.proxy.tokenpak_guard.contracts import PreflightDecision, RiskEstimate
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
     from tokenpak.proxy.tokenpak_guard.request_accounting import RequestAccounting
 
+    # N6: _repeat_block preserves cached input_breakdown as UTF-8 JSON bytes.
+    held_val = request(FILE)
+    held_out = run(held_val, cfg)
+    assert held_out.kind == "block" and held_out.pending_id is not None
+    pending_row = PendingStore(cfg.audit_db_path).get_by_id(held_out.pending_id)
+    assert pending_row is not None
+    repeated_bytes = orchestrator._repeat_block(pending_row)
+    assert isinstance(repeated_bytes, bytes)
+    repeated_err = json.loads(repeated_bytes)["error"]
+    assert repeated_err["reason"] == "anti_loop_cache"
+    assert repeated_err["input_breakdown"] == {
+        "estimated_input_without_allowance": 1,
+        "allowance_tokens": 200_000,
+        "prior_provider_input_tokens": None,
+    }
+
+    # N5: end-to-end mandatory_refusal preserves prior_count on anchored hard_block.
+    first_val = request(FILE, text="x" * 400)
+    usage_anchor.record_completed(
+        json.dumps(first_val).encode(),
+        MODEL,
+        "s-mandatory",
+        {"input_tokens": 9_000},
+        provider="anthropic",
+        started_at=1.0,
+    )
+    hard_val = json.loads(json.dumps(first_val))
+    hard_val["messages"] += [
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "a" * 800_000},
+    ]
+    hard_bytes = json.dumps(hard_val).encode()
+    prep = orchestrator.prepare_inbound(hard_bytes, MODEL, "s-mandatory", {}, config=cfg)
+    assert prep.context is not None
     acct = RequestAccounting(SimpleNamespace(_guard_serving_basis=None), {})
     acct.config = cfg
+    refused = orchestrator.mandatory_refusal(
+        prep.context, hard_bytes, MODEL, accounting=acct, headers={}, request_id="req-m1"
+    )
+    assert refused is not None and refused.kind == "hard_block"
+    ref_err = json.loads(refused.response_body)["error"]
+    assert ref_err["input_breakdown"]["prior_provider_input_tokens"] == 9_000
+
+    # Direct precomputed admit() preserves caller prior_count; non-precomputed ignores stale caller prior_count.
     risk = RiskEstimate(
         model=MODEL,
         current_context_tokens=0,
@@ -660,3 +751,15 @@ def test_request_accounting_admit_preserves_prior_count_on_precomputed_hard_bloc
     err = json.loads(outcome.response_body)["error"]
     assert err["input_breakdown"]["prior_provider_input_tokens"] == 9_000
     assert "9,000" in err["message"]
+
+    fresh_outcome = acct.admit(
+        json.dumps(request(URL, text="a" * 800_000)).encode(),
+        MODEL,
+        "req-2",
+        {},
+        prior_count=99_999,
+        preview=True,
+    )
+    assert fresh_outcome is not None and fresh_outcome.kind == "hard_block"
+    fresh_err = json.loads(fresh_outcome.response_body)["error"]
+    assert fresh_err["input_breakdown"]["prior_provider_input_tokens"] is None

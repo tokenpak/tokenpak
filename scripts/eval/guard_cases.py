@@ -582,5 +582,6 @@ def loopback():
             linked=False,
             label=220000,
             target_output=5,
+            prefix_continuity="verified",
         )
         previous = body

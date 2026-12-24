@@ -158,6 +158,7 @@ class RequestAccounting:
         if precomputed_estimate is not None:
             est = precomputed_estimate
         else:
+            prior_count = None
             try:
                 # The same projection as the question to the user, so an approved
                 # request is not refused here for an estimate that is out of date.
