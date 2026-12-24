@@ -537,11 +537,7 @@ def _with_tokenpak_proxy_route(
         is not None
     ):
         return list(args), False
-    if proxy_base_url is not None and resolved_base_url != _endpoint.proxy_base_url():
-        healthy = _local_proxy_is_healthy(proxy_base_url=resolved_base_url)
-    else:
-        healthy = _local_proxy_is_healthy()
-    if not healthy:
+    if not _local_proxy_is_healthy(proxy_base_url=resolved_base_url):
         _audit_guard_bypassed_proxy_unhealthy(session_id)
         return list(args), False
     provider = _TOKENPAK_MODEL_PROVIDER

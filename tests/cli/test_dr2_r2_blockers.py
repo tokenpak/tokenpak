@@ -177,7 +177,7 @@ def test_r2_d2_b3_codex_attached_conflicting_and_table_overrides_fail_closed_bot
     cfg.write_text(toml_text, encoding="utf-8")
 
     monkeypatch.setattr(
-        codex_launcher, "_local_proxy_is_healthy", lambda: pytest.fail("must not probe")
+        codex_launcher, "_local_proxy_is_healthy", lambda *a, **kw: pytest.fail("must not probe")
     )
     argv, routed = codex_launcher._with_tokenpak_proxy_route(cli_args, config_path=cfg)
     assert routed is False

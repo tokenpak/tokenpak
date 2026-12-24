@@ -1478,6 +1478,7 @@ def _surgical_revert_claude_code(
     bak: Optional[Path],
     *,
     _locked_snapshot: Optional[tuple[dict[str, Any], Optional[bytes]]] = None,
+    _validated_backup_out: Optional[list[tuple[bytes, dict[str, Any]]]] = None,
 ) -> Optional[ApplyResult]:
     """Use this apply's snapshot, even if a later or older backup is present."""
     from contextlib import nullcontext
@@ -1517,6 +1518,8 @@ def _surgical_revert_claude_code(
 
         backup_bytes: Optional[bytes] = None
         if bak is not None:
+            if bak.is_symlink() or not bak.is_file():
+                raise ValueError(f"Backup {bak.name} is not a regular file.")
             backup_bytes = bak.read_bytes()
             original = json.loads(backup_bytes)
             if not isinstance(original, dict):
@@ -1531,6 +1534,8 @@ def _surgical_revert_claude_code(
             and bak.suffix == ".bak"
             and not {"env", "permissions"}.intersection(current.keys() | original.keys())
         ):
+            if _validated_backup_out is not None and backup_bytes is not None:
+                _validated_backup_out.append((backup_bytes, original))
             return None
 
         orig_env = original.get("env") if isinstance(original.get("env"), dict) else {}
@@ -1544,6 +1549,8 @@ def _surgical_revert_claude_code(
             and set(orig_env) == route_keys
             and _owns_base_url(orig_env)
         ):
+            if _validated_backup_out is not None and backup_bytes is not None:
+                _validated_backup_out.append((backup_bytes, original))
             return None
         changes: list[str] = []
         mode_note = _undo_integrated_mode(
@@ -1782,24 +1789,30 @@ def _revert_integration(integration: Integration) -> ApplyResult:
                         ok=True, summary="Kept the user's removed Claude Code settings file."
                     )
                 current, expected_bytes = _load_settings_snapshot(target)
+                validated_backup: list[tuple[bytes, dict[str, Any]]] = []
                 surgical = _surgical_revert_claude_code(
-                    target, bak, _locked_snapshot=(current, expected_bytes)
+                    target,
+                    bak,
+                    _locked_snapshot=(current, expected_bytes),
+                    _validated_backup_out=validated_backup,
                 )
                 if surgical is not None:
                     return surgical
 
-                # Read and validate the backup bytes ONCE in memory, then stage
-                # those exact bytes and revalidate both target and backup before
-                # commit. Never restore a full backup when either current or
-                # backup holds permissions or any mode record.
-                try:
-                    if bak.is_symlink() or not bak.is_file():
-                        raise ValueError("unverified backup file")
-                    bak_bytes = bak.read_bytes()
-                    bak_obj = json.loads(bak_bytes)
-                except (OSError, ValueError):
-                    bak_bytes = None
-                    bak_obj = None
+                # Carry the exact validated backup bytes from surgical
+                # classification (never re-reading bak as a new baseline).
+                # Only read bak once here if a test stub bypassed surgical read.
+                if validated_backup:
+                    bak_bytes, bak_obj = validated_backup[0]
+                else:
+                    try:
+                        if bak.is_symlink() or not bak.is_file():
+                            raise ValueError("unverified backup file")
+                        bak_bytes = bak.read_bytes()
+                        bak_obj = json.loads(bak_bytes)
+                    except (OSError, ValueError, RecursionError):
+                        bak_bytes = None
+                        bak_obj = None
                 has_mode_or_perms = (
                     bak_bytes is None
                     or "permissions" in current

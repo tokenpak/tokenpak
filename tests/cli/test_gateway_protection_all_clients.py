@@ -433,7 +433,9 @@ def test_codex_posix_and_windows_keep_existing_gateway_two_receivers(
 
         # POSIX launcher helper must not probe or override.
         monkeypatch.setattr(
-            codex_launcher, "_local_proxy_is_healthy", lambda: pytest.fail("must not probe")
+            codex_launcher,
+            "_local_proxy_is_healthy",
+            lambda *a, **kw: pytest.fail("must not probe"),
         )
         argv, routed = codex_launcher._with_tokenpak_proxy_route(["exec", "hi"], config_path=cfg)
         assert routed is False

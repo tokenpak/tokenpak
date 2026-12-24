@@ -23,6 +23,7 @@ __all__ = (
 )
 
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -66,18 +67,20 @@ _QUERY_ERROR_HINTS = (
     "config.toml",
 )
 
-_SERVER_RE = re.escape(SERVER_NAME.lower())
+_SERVER_RE = re.escape(SERVER_NAME)
 _EXACT_SERVER = (
     rf"(?:'{_SERVER_RE}'|\"{_SERVER_RE}\"|`{_SERVER_RE}`|"
     rf"(?<![\w.-]){_SERVER_RE}(?![\w.-]))"
 )
 _ABSENT_PATTERNS = (
-    re.compile(rf"\bno\s+mcp\s+server\s+named\s+{_EXACT_SERVER}(?:\s+found)?(?=$|[\s.,;!?)])"),
     re.compile(
-        rf"\bmcp\s+server\s+{_EXACT_SERVER}\s+"
-        r"(?:not\s+found|does\s+not\s+exist|is\s+not\s+(?:registered|configured))(?=$|[\s.,;!?)])"
+        rf"(?i:\bno\s+mcp\s+server\s+named\s+){_EXACT_SERVER}(?i:(?:\s+found)?)(?=$|[\s.,;!?)])"
     ),
-    re.compile(rf"\bno\s+such\s+mcp\s+server\s*:?\s*{_EXACT_SERVER}(?=$|[\s.,;!?)])"),
+    re.compile(
+        rf"(?i:\bmcp\s+server\s+){_EXACT_SERVER}"
+        r"(?i:\s+(?:not\s+found|does\s+not\s+exist|is\s+not\s+(?:registered|configured)))(?=$|[\s.,;!?)])"
+    ),
+    re.compile(rf"(?i:\bno\s+such\s+mcp\s+server\s*:?\s*){_EXACT_SERVER}(?=$|[\s.,;!?)])"),
 )
 
 
@@ -86,19 +89,41 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
-def _search_windows_path_excluding_cwd(name: str) -> str | None:
-    """Search absolute PATH entries for *name* using PATHEXT only, excluding CWD."""
-    cwd = os.path.normcase(os.path.realpath(str(Path.cwd())))
+def _windows_pathext() -> list[str]:
+    """Return normalized lowercase PATHEXT extensions (always starting with '.')."""
     pathext = [
-        ext if ext.startswith(".") else f".{ext}"
+        (ext if ext.startswith(".") else f".{ext}").lower()
         for raw in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
         if (ext := raw.strip())
     ]
-    if not pathext:
-        pathext = [".COM", ".EXE", ".BAT", ".CMD"]
+    return pathext or [".com", ".exe", ".bat", ".cmd"]
+
+
+def _is_safe_absolute_windows_path(cleaned: str) -> bool:
+    """Accept only drive-qualified (or POSIX-absolute in simulated tests) paths.
+
+    Rejects relative entries (``node_modules\\.bin``), drive-relative paths
+    (``C:foo``), and drive-relative rooted paths (``\\tools\\codex.CMD``).
+    """
+    if not cleaned:
+        return False
+    if cleaned.startswith("\\") and not cleaned.startswith("\\\\"):
+        return False
+    drive, tail = ntpath.splitdrive(cleaned)
+    if os.name == "nt":
+        return bool(drive) and tail.startswith(("\\", "/"))
+    if drive:
+        return tail.startswith(("\\", "/"))
+    return cleaned.startswith("/") and not cleaned.startswith("//")
+
+
+def _search_windows_path_excluding_cwd(name: str) -> str | None:
+    """Search safe absolute PATH entries for *name* using PATHEXT only, excluding CWD."""
+    cwd = os.path.normcase(os.path.realpath(str(Path.cwd())))
+    pathext = _windows_pathext()
     for entry in os.environ.get("PATH", "").split(os.pathsep):
         cleaned = entry.strip().strip('"')
-        if not cleaned or not os.path.isabs(cleaned):
+        if not _is_safe_absolute_windows_path(cleaned):
             continue
         try:
             resolved_dir = os.path.normcase(os.path.realpath(cleaned))
@@ -107,13 +132,16 @@ def _search_windows_path_excluding_cwd(name: str) -> str | None:
         if resolved_dir == cwd:
             continue
         directory = Path(cleaned)
+        # Match Windows case-insensitive filename semantics even when run on
+        # case-sensitive POSIX filesystems during cross-platform tests.
+        try:
+            files_by_lower = {p.name.lower(): p for p in directory.iterdir() if p.is_file()}
+        except OSError:
+            continue
         for ext in pathext:
-            candidate = directory / f"{name}{ext}"
-            try:
-                if candidate.is_file():
-                    return str(candidate)
-            except OSError:
-                continue
+            candidate = files_by_lower.get(f"{name}{ext}".lower())
+            if candidate is not None:
+                return str(candidate)
     return None
 
 
@@ -125,18 +153,22 @@ def _codex_executable() -> str | None:
             return None
         try:
             cwd = os.path.normcase(os.path.realpath(str(Path.cwd())))
-            if not os.path.isabs(resolved):
+            pathext = set(_windows_pathext())
+            if (
+                not _is_safe_absolute_windows_path(resolved)
+                or Path(resolved).suffix.lower() not in pathext
+            ):
                 return _search_windows_path_excluding_cwd("codex")
             resolved_parent = os.path.normcase(os.path.realpath(str(Path(resolved).parent)))
-            relative_dirs = set()
+            unsafe_dirs = set()
             for entry in os.environ.get("PATH", "").split(os.pathsep):
                 cleaned = entry.strip().strip('"')
-                if cleaned and not os.path.isabs(cleaned):
+                if cleaned and not _is_safe_absolute_windows_path(cleaned):
                     try:
-                        relative_dirs.add(os.path.normcase(os.path.realpath(cleaned)))
+                        unsafe_dirs.add(os.path.normcase(os.path.realpath(cleaned)))
                     except OSError:
                         pass
-            if resolved_parent == cwd or resolved_parent in relative_dirs:
+            if resolved_parent == cwd or resolved_parent in unsafe_dirs:
                 return _search_windows_path_excluding_cwd("codex")
         except OSError:
             return None
@@ -146,10 +178,10 @@ def _codex_executable() -> str | None:
 
 def _is_recognized_absence_diagnostic(stdout: str | None, stderr: str | None) -> bool:
     """Return True only when ``codex mcp get`` unambiguously reports *SERVER_NAME* absent."""
-    diag = f"{stderr or ''}\n{stdout or ''}".lower()
-    if any(hint in diag for hint in _QUERY_ERROR_HINTS):
+    raw_diag = f"{stderr or ''}\n{stdout or ''}"
+    if any(hint in raw_diag.lower() for hint in _QUERY_ERROR_HINTS):
         return False
-    return any(pattern.search(diag) for pattern in _ABSENT_PATTERNS)
+    return any(pattern.search(raw_diag) for pattern in _ABSENT_PATTERNS)
 
 
 def _query_list_json(executable: str, codex_home: Path | None = None) -> str | None:
