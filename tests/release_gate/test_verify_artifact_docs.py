@@ -598,12 +598,19 @@ def test_accepts_closes_option_string_actions_and_missing_parser_map():
     p_opt._option_string_actions["--rogue"] = RogueAction(["--rogue"], "rogue")
     assert worker._accepts(p_opt, ["--rogue", "x"]) is False
 
-    # B3.6: malformed _SubParsersAction missing _name_parser_map returns False (no AttributeError)
-    p_map = argparse.ArgumentParser()
-    sp = p_map.add_subparsers()
-    sp.add_parser("ok")
-    del sp._name_parser_map
-    assert worker._accepts(p_map, ["ok"]) is False
+    # B3.6: malformed actions missing required attributes return False (no AttributeError)
+    for attr in ("_name_parser_map", "dest", "default", "required"):
+        p_mal = argparse.ArgumentParser()
+        sp = p_mal.add_subparsers()
+        sp.add_parser("ok")
+        delattr(sp, attr)
+        assert worker._accepts(p_mal, ["ok"]) is False
+
+    for attr in ("nargs", "dest", "option_strings"):
+        p_act = argparse.ArgumentParser()
+        act = p_act.add_argument("--flag", action="store_true")
+        delattr(act, attr)
+        assert worker._accepts(p_act, ["--flag"]) is False
 
 
 def test_creds_validation_has_zero_side_effects(tmp_path, monkeypatch):

@@ -86,6 +86,9 @@ class _ParsedValid(Exception):
     """Raised by parse-only sentinels immediately after downstream argument validation."""
 
 
+_MISSING = object()
+
+
 _STDLIB_ACTIONS = tuple(
     cls
     for cls in (
@@ -147,19 +150,26 @@ def _validate_and_collect_subparsers(parser, seen=None, ancestors=None, used_des
             if any(callable(getattr(action_type, key, None)) for key in action.__dict__):
                 return None
             validated_action_ids.add(id(action))
-            dest = getattr(action, "dest", None)
+            dest = getattr(action, "dest", _MISSING)
+            nargs = getattr(action, "nargs", _MISSING)
+            option_strings = getattr(action, "option_strings", _MISSING)
+            if (
+                dest is _MISSING
+                or nargs is _MISSING
+                or not isinstance(option_strings, (list, tuple))
+            ):
+                return None
             if isinstance(dest, str):
                 used_dests.add(dest)
-            if (
-                getattr(action, "nargs", None) == argparse.REMAINDER
-                and action_type is not argparse._StoreAction
-            ):
+            if nargs == argparse.REMAINDER and action_type is not argparse._StoreAction:
                 return None
             if action_type is argparse._SubParsersAction:
                 choices = getattr(action, "choices", None)
                 if (
-                    type(choices) is not dict
-                    or getattr(action, "_name_parser_map", None) is not choices
+                    getattr(action, "default", _MISSING) is _MISSING
+                    or getattr(action, "required", _MISSING) is _MISSING
+                    or type(choices) is not dict
+                    or getattr(action, "_name_parser_map", _MISSING) is not choices
                 ):
                     return None
                 subparsers.append(action)
