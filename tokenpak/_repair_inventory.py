@@ -133,7 +133,7 @@ def cursor_settings_path() -> Path | None:
             raw_candidates.append(Path(appdata) / "Cursor" / "User" / "settings.json")
     else:
         xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
-        if xdg:
+        if xdg and os.path.isabs(xdg):
             xdg_root = Path(xdg)
             raw_candidates.append(xdg_root / "Cursor" / "User" / "settings.json")
             raw_candidates.append(xdg_root / "cursor" / "User" / "settings.json")

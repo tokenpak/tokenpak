@@ -427,8 +427,11 @@ def _existing_codex_gateway(
     cfg_path = config_path
     if cfg_path is None:
         codex_home = (src_env.get("CODEX_HOME") or "").strip()
-        if codex_home:
-            cfg_path = Path(codex_home).expanduser() / "config.toml"
+        cfg_path = (
+            Path(codex_home).expanduser() / "config.toml"
+            if codex_home
+            else Path.home() / ".codex" / "config.toml"
+        )
     if cfg_path is None or not cfg_path.exists():
         # A requested CLI profile cannot be verified without a readable config.toml.
         if cli_profile is not None:
@@ -538,17 +541,7 @@ def _with_tokenpak_proxy_route(
 
 def _config_permission_overrides(args: list[str]) -> tuple[bool, bool]:
     """Return approval/sandbox axes explicitly set through ``-c/--config``."""
-    values: list[str] = []
-    for index, arg in enumerate(args):
-        if arg in {"-c", "--config"}:
-            if index + 1 < len(args):
-                values.append(args[index + 1])
-            continue
-        for prefix in ("-c=", "--config="):
-            if arg.startswith(prefix):
-                values.append(arg[len(prefix) :])
-                break
-
+    values, _, _ = _parse_codex_cli_overrides(args)
     approval = False
     sandbox = False
     for value in values:
@@ -1143,7 +1136,12 @@ def main(
             env = paths.environment(_vanilla_receipt_env())
             env["TOKENPAK_CODEX_RECEIPT_OUT"] = receipt_out
             env["TOKENPAK_CODEX_RUN_ID"] = run_id
-            routed_args, proxy_routed = _with_tokenpak_proxy_route(args, session_id=run_id)
+            routed_args, proxy_routed = _with_tokenpak_proxy_route(
+                args,
+                session_id=run_id,
+                env=env,
+                config_path=paths.config,
+            )
             receipt_setup["traffic_routing"] = (
                 "tokenpak_local_proxy" if proxy_routed else "client_default"
             )

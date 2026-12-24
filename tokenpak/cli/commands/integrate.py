@@ -489,11 +489,10 @@ def _apply_claude_code(proxy_url: str, *, tier: Optional[str] = None) -> ApplyRe
             _claude_settings_lock,
             _latest_settings_backup,
             _load_settings_snapshot,
-            _mode_record,
             _record_integrated_mode,
             _retire_stale_mode,
             _route_mode_note,
-            _route_stamp,
+            _routing_backup_stamp,
             _settings_path,
             _valid_mode_stamp,
             auto_detect_mode,
@@ -535,6 +534,15 @@ def _apply_claude_code(proxy_url: str, *, tier: Optional[str] = None) -> ApplyRe
                         summary="settings.json 'permissions' is not an object — refusing to touch.",
                         error="permissions_not_dict",
                     )
+                perms_obj = settings.get("permissions")
+                if isinstance(perms_obj, dict) and "defaultMode" in perms_obj:
+                    existing_mode = perms_obj["defaultMode"]
+                    if not isinstance(existing_mode, str) or not existing_mode.strip():
+                        return ApplyResult(
+                            ok=False,
+                            summary="settings.json 'permissions.defaultMode' is not a valid string — refusing to touch.",
+                            error="invalid_default_mode",
+                        )
 
             env = settings.setdefault("env", {})
             prev_base = env.get("ANTHROPIC_BASE_URL")
@@ -556,10 +564,11 @@ def _apply_claude_code(proxy_url: str, *, tier: Optional[str] = None) -> ApplyRe
                 and (settings.get("permissions") or {}).get("defaultMode")
                 != CLAUDE_TIER_TO_MODE[tier]
             )
-            had_record = _route_stamp(settings) is not None or _mode_record(settings) is not None
+            had_record = _routing_backup_stamp(settings) is not None
             needs_advance = not had_record or route_changed or tier_changed
 
             tier_result: Optional[TierApplyResult] = None
+            bak = None
             if not needs_advance and not mode_retired:
                 existing_bak = _latest_settings_backup(settings_p)
                 if tier in PERSISTENT_TIERS:
@@ -1457,25 +1466,38 @@ def _surgical_revert_cursor(target: Path, bak: Path) -> ApplyResult:
     )
 
 
-def _surgical_revert_claude_code(target: Path, bak: Optional[Path]) -> Optional[ApplyResult]:
+def _surgical_revert_claude_code(
+    target: Path,
+    bak: Optional[Path],
+    *,
+    _locked_snapshot: Optional[tuple[dict[str, Any], Optional[bytes]]] = None,
+) -> Optional[ApplyResult]:
     """Use this apply's snapshot, even if a later or older backup is present."""
+    from contextlib import nullcontext
+
     from tokenpak.cli.commands.install import (
         _INSTALLED_BASE_URL_KEY,
         _INSTALLED_MODE_KEY,
+        _UNKNOWN_MODE_NOTE,
         MODE_PROFILE_MAP,
         _atomic_write_settings,
         _claude_settings_lock,
+        _legacy_unverified_mode_record,
         _load_settings_snapshot,
-        _mode_record,
         _route_stamp,
+        _routing_backup_stamp,
         _undo_integrated_mode,
     )
     from tokenpak.cli.commands.uninstall import _owns_base_url
 
-    with _claude_settings_lock(target):
-        current, expected_bytes = _load_settings_snapshot(target)
-        record = _mode_record(current)
-        stamp = record[2] if record else _route_stamp(current)
+    lock_ctx = nullcontext() if _locked_snapshot is not None else _claude_settings_lock(target)
+    with lock_ctx:
+        if _locked_snapshot is not None:
+            current, expected_bytes = _locked_snapshot
+        else:
+            current, expected_bytes = _load_settings_snapshot(target)
+        stamp = _routing_backup_stamp(current)
+        has_legacy = _legacy_unverified_mode_record(current) is not None
         if stamp is not None:
             if stamp == "0":
                 # First apply created the file. Preserve any later user keys.
@@ -1483,7 +1505,8 @@ def _surgical_revert_claude_code(target: Path, bak: Optional[Path]) -> Optional[
             else:
                 bak = target.with_name(f"{target.name}.bak.{stamp}")
                 if not bak.is_file() or bak.is_symlink():
-                    raise ValueError(f"Restore the missing backup {bak.name} and retry.")
+                    suffix = f" {_UNKNOWN_MODE_NOTE}" if has_legacy else ""
+                    raise ValueError(f"Restore the missing backup {bak.name} and retry.{suffix}")
         elif bak is None:
             return None
 
@@ -1740,25 +1763,55 @@ def _revert_integration(integration: Integration) -> ApplyResult:
     from tokenpak.cli.commands.install import (
         _atomic_replacement,
         _claude_settings_lock,
+        _legacy_unverified_mode_record,
+        _load_settings_snapshot,
+        _mode_record,
         _SettingsChangedError,
     )
 
     target = _target_from_backup(bak)
-    if integration.key == "claude-code" and not target.exists():
-        return ApplyResult(ok=True, summary="Kept the user's removed Claude Code settings file.")
     try:
-        if target.is_file():
-            if integration.key == "claude-code":
-                surgical = _surgical_revert_claude_code(target, bak)
-                if surgical is not None:
-                    return surgical
         if integration.key == "claude-code":
             with _claude_settings_lock(target):
-                expected = target.read_bytes() if target.exists() else None
+                if not target.exists():
+                    return ApplyResult(
+                        ok=True, summary="Kept the user's removed Claude Code settings file."
+                    )
+                current, expected_bytes = _load_settings_snapshot(target)
+                surgical = _surgical_revert_claude_code(
+                    target, bak, _locked_snapshot=(current, expected_bytes)
+                )
+                if surgical is not None:
+                    return surgical
+
+                # Never blindly copy a full backup over settings.json when any
+                # permission/mode record exists without verified digest matching.
+                try:
+                    bak_obj = json.loads(bak.read_bytes())
+                except (OSError, ValueError):
+                    bak_obj = None
+                has_mode_or_perms = (
+                    _mode_record(current) is not None
+                    or _legacy_unverified_mode_record(current) is not None
+                    or not isinstance(bak_obj, dict)
+                    or _mode_record(bak_obj) is not None
+                    or _legacy_unverified_mode_record(bak_obj) is not None
+                    or "permissions" in bak_obj
+                )
+                if has_mode_or_perms:
+                    return ApplyResult(
+                        ok=False,
+                        summary=(
+                            "Partial revert. Review Claude Code permissions and settings "
+                            "manually before restoring the backup."
+                        ),
+                        error="manual_review",
+                        backup_path=str(bak),
+                    )
 
                 def _check_unchanged() -> None:
                     live = target.read_bytes() if target.exists() else None
-                    if live != expected:
+                    if live != expected_bytes:
                         raise _SettingsChangedError(
                             "Claude Code settings.json changed during revert; no changes were written."
                         )

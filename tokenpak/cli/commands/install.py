@@ -10,7 +10,7 @@ import stat
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Optional, cast
 
@@ -218,17 +218,17 @@ def _claude_lock_dir() -> Path:
         try:
             info = cur.lstat()
         except FileNotFoundError:
-            cur.mkdir(mode=0o700 if part == "locks" else 0o755)
+            cur.mkdir(mode=0o700 if part == "locks" else 0o755, exist_ok=True)
             if os.name != "nt" and part == "locks":
                 os.chmod(cur, 0o700)
             info = cur.lstat()
         if (
             stat.S_ISLNK(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or (getattr(info, "st_file_attributes", 0) or 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
             or not stat.S_ISDIR(info.st_mode)
         ):
             raise _SettingsChangedError(f"Unsafe lock directory: {cur}")
-        if uid is not None and info.st_uid != uid:
+        if part == "locks" and uid is not None and info.st_uid != uid:
             raise _SettingsChangedError(f"Lock directory not owned by current user: {cur}")
     if os.name != "nt":
         mode = stat.S_IMODE(lock_dir.lstat().st_mode)
@@ -275,7 +275,7 @@ def _claude_settings_lock(path: Optional[Path] = None) -> Iterator[None]:
             raise _SettingsChangedError(f"Lock file disappeared for {p.name}: {exc}") from exc
         if (
             stat.S_ISLNK(on_disk.st_mode)
-            or getattr(on_disk, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or (getattr(on_disk, "st_file_attributes", 0) or 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
             or not os.path.samestat(info, on_disk)
         ):
             raise _SettingsChangedError(f"Lock file identity changed for {p.name}")
@@ -499,6 +499,25 @@ def _route_stamp(settings: Dict[str, Any]) -> str | None:
     return None
 
 
+def _routing_backup_stamp(settings: Dict[str, Any]) -> str | None:
+    """Return pinned routing backup provenance from verified, route-only, or legacy records.
+
+    Separates routing backup selection from verified 5-field permission ownership:
+    a legacy digest-less record pins its original routing backup without granting
+    permission restoration authority.
+    """
+    record = _mode_record(settings)
+    if record is not None:
+        return record[2]
+    route = _route_stamp(settings)
+    if route is not None:
+        return route
+    legacy = _legacy_unverified_mode_record(settings)
+    if legacy is not None:
+        return legacy[2]
+    return None
+
+
 def _record_integrated_mode(
     settings: Dict[str, Any],
     mode: str,
@@ -537,6 +556,10 @@ def _advance_route_record(
     settings_path: Optional[Path] = None,
 ) -> None:
     """Preserve the route undo chain independently of permission ownership."""
+    if _legacy_unverified_mode_record(settings) is not None:
+        # Preserve digest-less legacy permission evidence for manual reconciliation;
+        # never overwrite or upgrade it from a mutable backup.
+        return
     _retire_stale_mode(settings)
     record = _mode_record(settings)
     if not (integrating or record or _route_stamp(settings) is not None):
@@ -574,6 +597,8 @@ _UNKNOWN_MODE_NOTE = (
 
 def _route_mode_note(settings: Dict[str, Any]) -> str:
     """Follow only this route's backups for a warning, never for permission ownership."""
+    if _legacy_unverified_mode_record(settings) is not None:
+        return _UNKNOWN_MODE_NOTE
     perms = settings.get("permissions")
     if not isinstance(perms, dict) or "defaultMode" not in perms:
         return ""
@@ -701,12 +726,33 @@ def _undo_integrated_mode(
     return "removed permissions.defaultMode"
 
 
-def restore_backup(bak: Optional[Path]) -> bool:
+def restore_backup(
+    bak: Optional[Path],
+    *,
+    expected_bytes: Any = _UNSET,
+    _already_locked: bool = False,
+) -> bool:
     if bak and bak.exists():
         target = _settings_path()
-        with _claude_settings_lock(target):
-            with _atomic_replacement(target) as tmp:
+        lock_ctx = nullcontext() if _already_locked else _claude_settings_lock(target)
+        with lock_ctx:
+            baseline = (
+                (target.read_bytes() if target.exists() else None)
+                if expected_bytes is _UNSET
+                else expected_bytes
+            )
+
+            def _revalidate() -> None:
+                live = target.read_bytes() if target.exists() else None
+                if live != baseline:
+                    raise _SettingsChangedError(
+                        "Claude Code settings.json changed during restore; no changes were written."
+                    )
+
+            with _atomic_replacement(target, before_replace=_revalidate) as tmp:
                 shutil.copyfile(bak, tmp)
+                with tmp.open("r+b") as staged:
+                    os.fsync(staged.fileno())
         return True
     return False
 

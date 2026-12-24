@@ -491,6 +491,14 @@ def _apply_claude_tier(
                     summary="settings.json 'permissions' is not an object — refusing to touch.",
                     error="permissions_not_dict",
                 )
+            if "defaultMode" in perms:
+                existing_mode = perms["defaultMode"]
+                if not isinstance(existing_mode, str) or not existing_mode.strip():
+                    return TierApplyResult(
+                        ok=False,
+                        summary="settings.json 'permissions.defaultMode' is not a valid string — refusing to touch.",
+                        error="invalid_default_mode",
+                    )
             prev = perms.get("defaultMode")
             new = CLAUDE_TIER_TO_MODE[tier]
             changes: list[str] = []
