@@ -21,7 +21,10 @@ from tokenpak.companion import _proxy_endpoint as _endpoint
 from tokenpak.companion import _titles
 from tokenpak.companion.codex import _mcp_env, _native_footer
 from tokenpak.companion.codex import hooks as _hooks
-from tokenpak.companion.codex.launcher import _existing_codex_gateway
+from tokenpak.companion.codex.launcher import (
+    _existing_codex_gateway,
+    _parse_codex_cli_overrides,
+)
 from tokenpak.companion.codex.mcp_config import SERVER_NAME
 from tokenpak.companion.codex.session_home import canonical_codex_home
 from tokenpak.companion.statusline import launch as _statusline_launch
@@ -40,16 +43,7 @@ _OFF = ("0", "false", "no", "off")
 
 def _has_terminal_title_override(args: list[str]) -> bool:
     """Return True if *args* already sets ``tui.terminal_title``."""
-    values: list[str] = []
-    for index, arg in enumerate(args):
-        if arg == "--":
-            break
-        if arg in {"-c", "--config"} and index + 1 < len(args):
-            values.append(args[index + 1])
-        elif arg.startswith(("-c=", "--config=")):
-            values.append(arg.split("=", 1)[1])
-        elif arg.startswith("-c") and len(arg) > 2:
-            values.append(arg[2:])
+    values, _, _ = _parse_codex_cli_overrides(args)
     for value in values:
         key = value.partition("=")[0].strip().strip("\"'")
         if key == "tui.terminal_title":

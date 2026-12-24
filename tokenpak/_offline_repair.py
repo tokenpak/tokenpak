@@ -294,7 +294,9 @@ def _write_route(
 
 def _original_backup(target: Path, record: dict) -> tuple[Path | None, bytes]:
     """Check the first installation's evidence again after staging a change."""
-    name = record.get("backup")
+    if not isinstance(record, dict) or "backup" not in record:
+        raise ValueError("unrecognized backup")
+    name = record["backup"]
     backup = None
     if name is not None:
         if not isinstance(name, str) or not re.fullmatch(
@@ -323,12 +325,19 @@ def _verified(client: str, record: dict, target: Path | None = None) -> tuple[Pa
         fields.update(("result", "input", "changes", "unresolved"))
         changes = record.get("changes")
         unresolved = record.get("unresolved")
+        input_digest = record.get("input")
+        result_digest = record.get("result")
         if (
             type(changes) is not int
             or type(unresolved) is not int
-            or changes < 0
+            or changes < 1
             or unresolved < 0
             or changes + unresolved > max_items
+            or not isinstance(input_digest, str)
+            or not isinstance(result_digest, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", input_digest)
+            or not re.fullmatch(r"[a-f0-9]{64}", result_digest)
+            or input_digest == result_digest
         ):
             raise ValueError("invalid repairing recovery counts")
     elif state == "partial":
@@ -369,9 +378,15 @@ def _plan(client: str, target: Path | None = None):
         count, unresolved = record.get("changes"), record.get("unresolved")
         if (
             any(type(n) is not int or n < 0 or n > max_items for n in (count, unresolved))
+            or count < 1
             or count + unresolved > max_items
         ):
             raise ValueError("invalid recovery counts")
+        # Recompute actual remaining repairable/unresolved items from the live
+        # file before certifying completion of an interrupted repair.
+        _, actual_remaining, actual_unresolved = restore(client, prior, applied, current)
+        if actual_remaining != 0 or actual_unresolved != unresolved:
+            raise ValueError("inconsistent interrupted repair state")
     else:
         result, count, unresolved = restore(client, prior, applied, current)
         if client in ("continue", "cursor") and not result:

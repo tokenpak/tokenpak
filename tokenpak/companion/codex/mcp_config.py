@@ -24,6 +24,7 @@ __all__ = (
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -65,34 +66,68 @@ _QUERY_ERROR_HINTS = (
     "config.toml",
 )
 
-_ABSENT_EXPLICIT_HINTS = (
-    "no mcp server named",
-    "mcp server not found",
-    "no mcp server found",
-    "no such mcp server",
-)
-_ABSENT_SERVER_HINTS = (
-    "not found",
-    "does not exist",
-    "no such server",
-    "not registered",
-    "not configured",
+_SERVER_RE = re.escape(SERVER_NAME.lower())
+_ABSENT_PATTERNS = (
+    re.compile(rf"\bno\s+mcp\s+server\s+named\s+['\"`]?{_SERVER_RE}['\"`]?(?:\s+found)?\b"),
+    re.compile(
+        rf"\bmcp\s+server\s+['\"`]?{_SERVER_RE}['\"`]?\s+"
+        r"(?:not\s+found|does\s+not\s+exist|is\s+not\s+(?:registered|configured))\b"
+    ),
+    re.compile(rf"\bno\s+such\s+mcp\s+server\s*:?\s*['\"`]?{_SERVER_RE}['\"`]?\b"),
 )
 
 
-def _codex_executable() -> str:
-    """Resolve the Codex CLI executable via PATH (supports Windows ``codex.cmd``)."""
-    return shutil.which("codex") or "codex"
+def _search_windows_path_excluding_cwd(name: str) -> str | None:
+    """Search explicit PATH entries for *name*, ignoring the current working directory."""
+    cwd = os.path.normcase(os.path.realpath(str(Path.cwd())))
+    pathext = [
+        ext.strip()
+        for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep)
+        if ext.strip()
+    ]
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned or cleaned == ".":
+            continue
+        try:
+            resolved_dir = os.path.normcase(os.path.realpath(cleaned))
+        except OSError:
+            continue
+        if resolved_dir == cwd:
+            continue
+        directory = Path(cleaned)
+        for ext in ("", *pathext):
+            candidate = directory / f"{name}{ext}"
+            try:
+                if candidate.is_file():
+                    return str(candidate)
+            except OSError:
+                continue
+    return None
+
+
+def _codex_executable() -> str | None:
+    """Resolve the Codex CLI executable via PATH, ignoring CWD-planted shims on Windows."""
+    resolved = shutil.which("codex")
+    if resolved is None:
+        return "codex"
+    if os.name == "nt":
+        try:
+            cwd = os.path.normcase(os.path.realpath(str(Path.cwd())))
+            resolved_parent = os.path.normcase(os.path.realpath(str(Path(resolved).parent)))
+            if resolved_parent == cwd:
+                return _search_windows_path_excluding_cwd("codex")
+        except OSError:
+            return None
+    return resolved
 
 
 def _is_recognized_absence_diagnostic(stdout: str | None, stderr: str | None) -> bool:
-    """Return True only when ``codex mcp get`` affirmatively reports server absence."""
+    """Return True only when ``codex mcp get`` unambiguously reports *SERVER_NAME* absent."""
     diag = f"{stderr or ''}\n{stdout or ''}".lower()
     if any(hint in diag for hint in _QUERY_ERROR_HINTS):
         return False
-    if any(hint in diag for hint in _ABSENT_EXPLICIT_HINTS):
-        return True
-    return SERVER_NAME.lower() in diag and any(hint in diag for hint in _ABSENT_SERVER_HINTS)
+    return any(pattern.search(diag) for pattern in _ABSENT_PATTERNS)
 
 
 def _query_list_json(executable: str, codex_home: Path | None = None) -> str | None:
@@ -189,6 +224,9 @@ def _query_registration(codex_home: Path | None = None) -> str:
     exit-1 diagnostics report ``'unavailable'``.
     """
     exe = _codex_executable()
+    if exe is None:
+        print(_MCP_NOT_CHECKED, file=sys.stderr)
+        return MCP_STATUS_UNAVAILABLE
     try:
         result = subprocess.run(
             [exe, "mcp", "get", SERVER_NAME],
@@ -252,8 +290,12 @@ def _register(
     if registered:
         return True
 
+    exe = _codex_executable()
+    if exe is None:
+        print(_MCP_NOT_CHECKED, file=sys.stderr)
+        return False
     cmd = [
-        _codex_executable(),
+        exe,
         "mcp",
         "add",
         SERVER_NAME,
@@ -300,9 +342,13 @@ def _unregister_status(codex_home: Path | None = None) -> str:
     if state == MCP_STATUS_ABSENT:
         return MCP_STATUS_ABSENT
 
+    exe = _codex_executable()
+    if exe is None:
+        print(_MCP_NOT_CHECKED, file=sys.stderr)
+        return MCP_STATUS_UNAVAILABLE
     try:
         result = subprocess.run(
-            [_codex_executable(), "mcp", "remove", SERVER_NAME],
+            [exe, "mcp", "remove", SERVER_NAME],
             capture_output=True,
             env=_codex_env(codex_home),
             text=True,
@@ -312,9 +358,13 @@ def _unregister_status(codex_home: Path | None = None) -> str:
         print(_MCP_NOT_CHECKED, file=sys.stderr)
         return MCP_STATUS_UNAVAILABLE
     if result.returncode == 0:
-        if _config_has_mcp_entry(codex_home) is True:
+        post_state = _config_has_mcp_entry(codex_home)
+        if post_state is True:
             print(_MCP_REMOVE_FAILED, file=sys.stderr)
             return MCP_STATUS_FAILED
+        if post_state is None:
+            print(_MCP_NOT_CHECKED, file=sys.stderr)
+            return MCP_STATUS_UNAVAILABLE
         return MCP_STATUS_REMOVED
     print(_MCP_REMOVE_FAILED, file=sys.stderr)
     return MCP_STATUS_FAILED
