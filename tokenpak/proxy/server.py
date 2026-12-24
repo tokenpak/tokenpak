@@ -4265,7 +4265,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             # Before the evaluator can use an approval.
                             if _sg_bodies.held is not None:
                                 _sg_refusal = held_route.refuse_other_route(
-                                    _sg_bodies.held, _sg_route, _sg_bodies.audit_db_path
+                                    _sg_bodies.held, _sg_route, _sg_bodies.limits.cfg.audit_db_path
                                 )
                             if _sg_refusal is None:
                                 _sg_refusal = self._scan_evaluator_body(
@@ -4278,17 +4278,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _pause = held_route._replay_pause(
                                     _sg_bodies.held,
                                     _sg_bodies.expected,
-                                    _sg_bodies.tip,
+                                    _sg_bodies.limits.tip_directive,
                                     _replay_advice,
                                 )
                                 if _pause is not None:
                                     _limit = self._mandatory_refusal(
-                                        None, _sg_bodies.expected, _sg_guard_model
+                                        _sg_bodies.limits, _sg_bodies.expected, _sg_guard_model
                                     )
                                     self._write_accounting_block(_limit or _pause)
                                     return
                             else:
-                                held_route._remember_skip(_sg_route, _sg_bodies.tip)
+                                held_route._remember_skip(
+                                    _sg_route, _sg_bodies.limits.tip_directive
+                                )
                             _sg_outcome = _sg_bodies.run(
                                 _sg_custom_evaluate,
                                 _sg_evaluate_body,
