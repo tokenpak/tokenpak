@@ -86,7 +86,7 @@ class _ParsedValid(Exception):
     """Raised by parse-only sentinels immediately after downstream argument validation."""
 
 
-_STDLIB_ACTIONS = frozenset(
+_STDLIB_ACTIONS = tuple(
     cls
     for cls in (
         argparse._StoreAction,
@@ -106,43 +106,68 @@ _STDLIB_ACTIONS = frozenset(
 )
 
 
-def _validate_and_collect_subparsers(parser, seen=None, used_dests=None):
+def _validate_and_collect_subparsers(parser, seen=None, ancestors=None, used_dests=None):
     """Verify exact stdlib argparse parser/action types and collect all `_SubParsersAction` nodes.
 
-    Returns `(subparser_actions, used_dests)` or `None` if any custom/untrusted parser or
-    action subclass is present (fail closed without mutating any class or instance).
+    Returns `(subparser_actions, used_dests)` or `None` if any custom/untrusted parser,
+    action subclass, instance method override, or cyclic parser graph is present
+    (fail closed without mutating any class or instance).
     """
     if seen is None:
         seen = set()
+    if ancestors is None:
+        ancestors = set()
     if used_dests is None:
         used_dests = set()
-    if id(parser) in seen:
+    parser_id = id(parser)
+    if parser_id in ancestors:
+        return None
+    if parser_id in seen:
         return [], used_dests
-    seen.add(id(parser))
     if type(parser) is not argparse.ArgumentParser:
         return None
-    if any(
-        name in parser.__dict__
-        for name in ("parse_args", "parse_known_args", "_parse_known_args", "error", "exit")
-    ):
+    if any(callable(getattr(argparse.ArgumentParser, key, None)) for key in parser.__dict__):
         return None
+    if type(getattr(parser, "_defaults", None)) is not dict:
+        return None
+    for key in parser._defaults:
+        if isinstance(key, str):
+            used_dests.add(key)
+    ancestors.add(parser_id)
     subparsers = []
-    for action in parser._actions:
-        if type(action) not in _STDLIB_ACTIONS:
-            return None
-        if isinstance(action.dest, str):
-            used_dests.add(action.dest)
-        if action.nargs == argparse.REMAINDER and type(action) is not argparse._StoreAction:
-            return None
-        if type(action) is argparse._SubParsersAction:
-            if not isinstance(action.choices, dict):
+    try:
+        for action in parser._actions:
+            action_type = type(action)
+            if not any(action_type is cls for cls in _STDLIB_ACTIONS):
                 return None
-            subparsers.append(action)
-            for child in action.choices.values():
-                result = _validate_and_collect_subparsers(child, seen, used_dests)
-                if result is None:
+            if any(callable(getattr(action_type, key, None)) for key in action.__dict__):
+                return None
+            if isinstance(action.dest, str):
+                used_dests.add(action.dest)
+            if action.nargs == argparse.REMAINDER and action_type is not argparse._StoreAction:
+                return None
+            if action_type is argparse._SubParsersAction:
+                if (
+                    type(action.choices) is not dict
+                    or action._name_parser_map is not action.choices
+                ):
                     return None
-                subparsers.extend(result[0])
+                subparsers.append(action)
+                visited_children = set()
+                for child in action.choices.values():
+                    child_id = id(child)
+                    if child_id in ancestors:
+                        return None
+                    if child_id in visited_children:
+                        continue
+                    visited_children.add(child_id)
+                    result = _validate_and_collect_subparsers(child, seen, ancestors, used_dests)
+                    if result is None:
+                        return None
+                    subparsers.extend(result[0])
+    finally:
+        ancestors.discard(parser_id)
+    seen.add(parser_id)
     return subparsers, used_dests
 
 
@@ -170,6 +195,7 @@ def _parse_with_captured_subparsers(parser, subparser_actions, used_dests, args)
             action.default = orig_default
 
     current = parser
+    seen_walk = {id(current)}
     path = []
     while True:
         sp_actions = [a for a in current._actions if type(a) is argparse._SubParsersAction]
@@ -186,8 +212,12 @@ def _parse_with_captured_subparsers(parser, subparser_actions, used_dests, args)
             if any(sp.required for sp in sp_actions):
                 return None
             return ns, tuple(path), current
+        next_parser = chosen[1]
+        if id(next_parser) in seen_walk:
+            return None
+        seen_walk.add(id(next_parser))
         path.append(chosen[0])
-        current = chosen[1]
+        current = next_parser
 
 
 def _validate_creds_args(remainder):
@@ -339,9 +369,9 @@ def _validate_remainder_command(path, ns, remainder):
     return not remainder
 
 
-def _accepts(parser, args, *, verified_top_flags=frozenset()):
+def _accepts(parser, args, *, verified_top_flags=frozenset(), allow_empty=False):
     """Parse examples as data. Never dispatch a command taken from a guide."""
-    if not args:
+    if not args and not allow_empty:
         return False
     validated = _validate_and_collect_subparsers(parser)
     if validated is None:
@@ -443,16 +473,7 @@ def _check_offline_examples(scripts, offline_examples):
         if parser is None:
             failures.append(index)
             continue
-        if not args:
-            with (
-                contextlib.redirect_stdout(io.StringIO()),
-                contextlib.redirect_stderr(io.StringIO()),
-            ):
-                try:
-                    parser.parse_args([])
-                except (SystemExit, argparse.ArgumentError):
-                    failures.append(index)
-        elif not _accepts(parser, args):
+        if not _accepts(parser, args, allow_empty=True):
             failures.append(index)
     return failures
 
