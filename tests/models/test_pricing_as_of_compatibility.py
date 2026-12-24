@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -366,6 +366,22 @@ def test_out_of_range_timezone_offsets_are_rejected_everywhere(registry, bad_off
             datetime(2027, 1, 11, 23, 29, 0, 500_000, tzinfo=timezone.utc),
         ),
         ("2027-01-12T00:30+01:00", datetime(2027, 1, 11, 23, 30, tzinfo=timezone.utc)),
+        (
+            "2027-01-12T00:00:00+00:00:00.5",
+            datetime(2027, 1, 11, 23, 59, 59, 500_000, tzinfo=timezone.utc),
+        ),
+        (
+            "2027-01-11T23:59:59.75-00:00:00.5",
+            datetime(2027, 1, 12, 0, 0, 0, 250_000, tzinfo=timezone.utc),
+        ),
+        (
+            "2027-01-12T00:00:00+000000.5",
+            datetime(2027, 1, 11, 23, 59, 59, 500_000, tzinfo=timezone.utc),
+        ),
+        (
+            "2027-01-11T23:59:59.75-000000.5",
+            datetime(2027, 1, 12, 0, 0, 0, 250_000, tzinfo=timezone.utc),
+        ),
         ("2027-01-12T00:30:00Z", datetime(2027, 1, 12, 0, 30, tzinfo=timezone.utc)),
     ],
 )
@@ -374,6 +390,55 @@ def test_valid_boundary_timezone_offsets_remain_accepted(valid_offset, expected_
 
     parsed = parse_pricing_timestamp(valid_offset)
     assert parsed.astimezone(timezone.utc) == expected_utc
+
+
+def test_subsecond_zero_second_offsets_select_exact_pricing_band_boundary(registry):
+    """Subsecond offsets (+00:00:00.5 / -00:00:00.5) must shift across the cutoff."""
+    from tokenpak.models._pricing import parse_pricing_timestamp
+
+    just_before = "2027-01-12T00:00:00+00:00:00.5"  # 2027-01-11T23:59:59.500000Z (early)
+    just_after = "2027-01-11T23:59:59.75-00:00:00.5"  # 2027-01-12T00:00:00.250000Z (late)
+
+    assert _estimate(just_before) == pytest.approx(0.03)
+    assert _estimate(just_after) == pytest.approx(0.0375)
+    assert _quote(registry, parse_pricing_timestamp(just_before)).band == EARLY
+    assert _quote(registry, parse_pricing_timestamp(just_after)).band == LATE
+
+
+def test_quote_workload_overflow_as_of_raises_unavailable_never_raw_overflow(registry):
+    """Boundary UTC conversions in quote_workload must never leak raw OverflowError."""
+    # String as_of fails validation cleanly with PricingQuoteUnavailable.
+    with pytest.raises(PricingQuoteUnavailable):
+        _quote(registry, "9999-12-31T23:59:59-01:00")  # type: ignore[arg-type]
+
+    # Datetime as_of whose UTC conversion overflows datetime.MAX / datetime.MIN.
+    high_band = replace(
+        LATE,
+        band_id="max-year",
+        verified_at="9999-12-30T00:00:00Z",
+        effective_from=None,
+        expires_at=None,
+    )
+    registry.info = _model(bands=(high_band,))
+    with pytest.raises(PricingQuoteUnavailable):
+        _quote(
+            registry,
+            datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone(timedelta(hours=-1))),
+        )
+
+    low_band = replace(
+        LATE,
+        band_id="min-year",
+        verified_at="0001-01-01T00:00:00Z",
+        effective_from=None,
+        expires_at=None,
+    )
+    registry.info = _model(bands=(low_band,))
+    with pytest.raises(PricingQuoteUnavailable):
+        _quote(
+            registry,
+            datetime(1, 1, 1, 0, 0, 0, tzinfo=timezone(timedelta(hours=1))),
+        )
 
 
 def test_pricing_context_six_field_contract_and_unpacked_quote_digest():

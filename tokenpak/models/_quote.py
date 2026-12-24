@@ -156,10 +156,10 @@ def quote_workload(
             valid_until = min(valid_until, parse_pricing_timestamp(band.expires_at))
         if as_of >= valid_until:
             raise ValueError("price verification is stale or expired")
+        as_of = as_of.astimezone(timezone.utc)
+        valid_until = valid_until.astimezone(timezone.utc)
     except (ValueError, OverflowError) as exc:
         raise PricingQuoteUnavailable(str(exc)) from exc
-    as_of = as_of.astimezone(timezone.utc)
-    valid_until = valid_until.astimezone(timezone.utc)
     payload = {
         "provider": provider,
         "model": model,

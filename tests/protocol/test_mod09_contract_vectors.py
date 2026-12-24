@@ -43,6 +43,7 @@ from tokenpak.context.store import ContextStore
 from tokenpak.protocol.control_plane_contract import (
     ERR_SESSION_REROUTE_RECOMMENDED,
     ERR_TOKENPAK_GUARD_BLOCKED,
+    SessionReroutePayload,
     TokenPakGuardBlockPayload,
 )
 from tokenpak.protocol.handoff_v2 import HandoffVerificationError, verify_handoff_v2
@@ -422,6 +423,104 @@ def test_f4_cp_05_unknown_major_rejects_structured_automation_fail_closed(
     assert calls == 1
 
 
+def test_f4_oversized_non_string_fields_never_raise_int_str_limit() -> None:
+    """Direct Python dicts with huge ints (10**5000) must fail closed, never raise ValueError."""
+    huge = 10**5000
+
+    # Oversized non-string contract_version fails closed to plain TokenPakAdapterError.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        err = parse_control_plane_error(
+            402,
+            {
+                "error": {
+                    "type": ERR_TOKENPAK_GUARD_BLOCKED,
+                    "contract_version": huge,
+                    "message": "Paused before provider send.",
+                    "retryable": True,
+                }
+            },
+        )
+    assert type(err) is TokenPakAdapterError
+    assert str(err) == "Paused before provider send."
+    assert any("<int>" in str(w.message) for w in caught)
+
+    # Oversized non-string error.type returns None cleanly (not a known control-plane type).
+    assert parse_control_plane_error(402, {"error": {"type": huge, "message": huge}}) is None
+
+    # Oversized non-string message / reason / action / reasons render safely as "<int>".
+    guard_err = parse_control_plane_error(
+        402,
+        {
+            "error": {
+                "type": ERR_TOKENPAK_GUARD_BLOCKED,
+                "message": huge,
+                "reason": huge,
+            }
+        },
+    )
+    assert isinstance(guard_err, SpendGuardBlockedError)
+    assert str(guard_err) == "<int>"
+    assert guard_err.reason == "<int>"
+
+    reroute_err = parse_control_plane_error(
+        402,
+        {
+            "error": {
+                "type": ERR_SESSION_REROUTE_RECOMMENDED,
+                "message": huge,
+                "action": huge,
+                "cache_state": huge,
+                "reasons": [huge, "topic_pivot"],
+                "bypass_directive": huge,
+            }
+        },
+    )
+    assert isinstance(reroute_err, SessionRerouteError)
+    assert str(reroute_err) == "<int>"
+    assert reroute_err.action == "<int>"
+    assert reroute_err.reasons == ("<int>", "topic_pivot")
+
+
+def test_f4_real_control_plane_payloads_roundtrip_into_typed_errors() -> None:
+    """Real TokenPakGuardBlockPayload and SessionReroutePayload bodies parse with 0 warnings."""
+    guard_body = TokenPakGuardBlockPayload(
+        error_type=ERR_TOKENPAK_GUARD_BLOCKED,
+        message="Turn exceeds threshold.",
+        reason="projected_cost_exceeded",
+        threshold_hit="max_cost_usd",
+        projected_input_tokens=40_000,
+        projected_cost_usd=0.42,
+        pending_id="tpg_roundtrip01",
+        retryable=True,
+    ).to_dict()
+    reroute_body = SessionReroutePayload(
+        action="reroute",
+        message="Cold start saves 68%.",
+        cache_state="expired",
+        continue_horizon_usd=0.80,
+        cold_start_horizon_usd=0.25,
+        savings_usd=0.55,
+        savings_pct=68.75,
+        break_even_turns=1,
+        tokens_shed=32_000,
+        reasons=("cache_ttl_expired",),
+    ).to_dict()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        g_err = parse_control_plane_error(402, guard_body)
+        r_err = parse_control_plane_error(402, reroute_body)
+
+    assert caught == []
+    assert isinstance(g_err, SpendGuardBlockedError)
+    assert not g_err.is_hard_stop
+    assert g_err.pending_id == "tpg_roundtrip01"
+    assert isinstance(r_err, SessionRerouteError)
+    assert r_err.action == "reroute"
+    assert r_err.savings_usd == pytest.approx(0.55)
+
+
 # ── Vector 5: F4-CP-08 (named /p/<provider>/ headless eligibility fence) ─────
 
 
@@ -510,7 +609,8 @@ def test_f4_cp_08_named_route_headless_fence_and_fail_closed_exclusion(
                 if httpx.get(f"{base}/health", timeout=0.5).status_code == 200:
                     break
             except Exception:
-                time.sleep(0.05)
+                pass
+            time.sleep(0.02)
         else:
             pytest.fail("ProxyServer did not become healthy")
 
@@ -519,10 +619,10 @@ def test_f4_cp_08_named_route_headless_fence_and_fail_closed_exclusion(
         ) -> httpx.Response | None:
             # The proxy rejects unshipped /p/<provider>/ routes with 404 before reading
             # the request body; on Windows, unread in-flight bytes can trigger WinError 10053
-            # on the client socket after the local refusal is sent.
+            # (surfaced by httpx as ReadError, WriteError, or RemoteProtocolError).
             try:
                 resp = httpx.post(f"{base}{path}", headers=headers, json=payload, timeout=10.0)
-            except httpx.ReadError:
+            except (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError):
                 return None
             assert resp.status_code in (402, 404)
             assert resp.headers.get("X-TokenPak-Guard") != "advisory"

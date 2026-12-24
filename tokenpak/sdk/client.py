@@ -140,20 +140,31 @@ _KNOWN_CONTROL_PLANE_ERROR_TYPES: frozenset[str] = frozenset(
 )
 
 
+def _safe_text(value: Any, *, default: str = "", max_len: int | None = None) -> str:
+    """Safely render *value* as text without triggering int-to-str digit limits."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, str):
+        if max_len is not None and len(value) > max_len:
+            return value[:max_len] + "..."
+        return value
+    return f"<{type(value).__name__}>"
+
+
 def _classify_contract_version(raw: Any) -> tuple[str, str]:
     """Classify a control-plane ``contract_version`` value.
 
     Missing/None defaults to ``"1.0"``. Major versions outside ``{1, 2}`` or
-    malformed values return ``"unsupported_major"`` (fail closed to plain
-    message display). Higher minor versions on a known major return
-    ``"unknown_minor"`` (warn, ignore unknown fields and unknown actions).
+    malformed values (including non-strings or components exceeding 9 digits)
+    return ``"unsupported_major"`` (fail closed to plain message display).
+    Higher minor versions on a known major return ``"unknown_minor"`` (warn,
+    ignore unknown fields and unknown actions).
     """
     if raw is None:
         return ("ok", "1.0")
     if not isinstance(raw, str):
-        text = str(raw)
-        return ("unsupported_major", text[:64] + "..." if len(text) > 64 else text)
-    display = raw[:64] + "..." if len(raw) > 64 else raw
+        return ("unsupported_major", _safe_text(raw))
+    display = _safe_text(raw, max_len=64)
     match = _CONTRACT_VERSION_RE.fullmatch(raw)
     if match is None:
         return ("unsupported_major", display)
@@ -202,10 +213,13 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
     err = body.get("error")
     if not isinstance(err, Mapping):
         return None
-    err_type = str(err.get("type") or "")
+    err_type = _safe_text(err.get("type"))
     if err_type not in _KNOWN_CONTROL_PLANE_ERROR_TYPES:
         return None
-    msg = str(err.get("message") or f"TokenPak control plane returned HTTP 402 ({err_type})")
+    msg = _safe_text(
+        err.get("message"),
+        default=f"TokenPak control plane returned HTTP 402 ({err_type})",
+    )
 
     version_state, version_str = _classify_contract_version(err.get("contract_version"))
     if version_state == "unsupported_major":
@@ -226,10 +240,16 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
     retained_actions, skipped_action_ids = _filter_control_plane_actions(err)
 
     if err_type == "tokenpak_reroute_recommended":
+        raw_reasons = err.get("reasons")
+        reasons = (
+            tuple(_safe_text(r) for r in raw_reasons)
+            if isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, (str, bytes))
+            else ()
+        )
         result: TokenPakAdapterError = SessionRerouteError(
             msg,
-            action=str(err.get("action") or "reroute"),
-            cache_state=str(err.get("cache_state") or "unknown"),
+            action=_safe_text(err.get("action"), default="reroute"),
+            cache_state=_safe_text(err.get("cache_state"), default="unknown"),
             continue_horizon_usd=float(err.get("continue_horizon_usd") or 0.0),
             cold_start_horizon_usd=float(err.get("cold_start_horizon_usd") or 0.0),
             savings_usd=float(err.get("savings_usd") or 0.0),
@@ -237,10 +257,10 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
             break_even_turns=err.get("break_even_turns"),
             tokens_shed=int(err.get("tokens_shed") or 0),
             topic_drift=dict(err.get("topic_drift") or {}),
-            reasons=tuple(err.get("reasons") or ()),
+            reasons=reasons,
             handoff_pak_path=err.get("handoff_pak_path"),
             seed_prompt=err.get("seed_prompt"),
-            bypass_directive=str(err.get("bypass_directive") or "[TIP: reroute=skip]"),
+            bypass_directive=_safe_text(err.get("bypass_directive"), default="[TIP: reroute=skip]"),
             raw=body,
         )
         result._retained_actions = retained_actions  # type: ignore[attr-defined]
@@ -250,7 +270,7 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
     result = SpendGuardBlockedError(
         msg,
         error_type=err_type,
-        reason=str(err.get("reason") or ""),
+        reason=_safe_text(err.get("reason")),
         threshold_hit=err.get("threshold_hit"),
         projected_input_tokens=err.get("projected_input_tokens"),
         projected_output_tokens=err.get("projected_output_tokens"),

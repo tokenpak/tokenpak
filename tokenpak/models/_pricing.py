@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from math import isfinite
 
 _PRICING_TIMESTAMP_RE = re.compile(
@@ -394,9 +394,9 @@ def parse_pricing_timestamp(value: object) -> datetime:
         time_part = raw_time
 
     if match.group("tz") == "Z":
-        tz_part = "+00:00"
+        tzinfo = timezone.utc
     else:
-        sign = match.group("sign")
+        sign = -1 if match.group("sign") == "-" else 1
         hours = int(match.group("tz_h"))
         tz_m = (
             match.group("tz_m_ext")
@@ -415,21 +415,28 @@ def parse_pricing_timestamp(value: object) -> datetime:
         )
         minutes = int(tz_m) if tz_m is not None else 0
         seconds = int(tz_s) if tz_s is not None else 0
+        microseconds = int(tz_f[:6].ljust(6, "0")) if tz_f is not None else 0
         if hours > 23 or minutes > 59 or seconds > 59:
             raise ValueError("pricing timestamp has an out-of-range UTC offset")
-        tz_part = f"{sign}{hours:02d}:{minutes:02d}"
-        if tz_s is not None:
-            tz_part += f":{seconds:02d}"
-        if tz_f is not None:
-            tz_part += f".{tz_f[:6].ljust(6, '0')}"
+        # Construct timezone(timedelta(...)) explicitly rather than relying on
+        # datetime.fromisoformat(), which discards subsecond offsets when the
+        # whole-second offset is zero (e.g. +00:00:00.5 or -00:00:00.5).
+        delta = (
+            timedelta(
+                hours=hours,
+                minutes=minutes,
+                seconds=seconds,
+                microseconds=microseconds,
+            )
+            * sign
+        )
+        tzinfo = timezone(delta)
 
     try:
-        result = datetime.fromisoformat(f"{date_part}T{time_part}{tz_part}")
+        naive = datetime.fromisoformat(f"{date_part}T{time_part}")
     except ValueError as exc:
         raise ValueError("pricing timestamp must be an ISO string with timezone") from exc
-    if result.tzinfo is None or result.utcoffset() is None:
-        raise ValueError("pricing timestamp must include a timezone")
-    return result
+    return naive.replace(tzinfo=tzinfo)
 
 
 def _selector_matches(selector: tuple[str, ...], value: str) -> bool:

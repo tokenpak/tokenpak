@@ -15,7 +15,13 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import NamedTuple
 
-from ._pricing import PricingContext, RateBand, _long_prompt_band, select_rate_band
+from ._pricing import (
+    PricingContext,
+    RateBand,
+    _long_prompt_band,
+    parse_pricing_timestamp,
+    select_rate_band,
+)
 from ._registry import ModelInfo, get_registry
 
 FIVE_MINUTES = 300
@@ -175,7 +181,10 @@ def _normalize_as_of(as_of: str | datetime | None) -> str | None:
     if len(candidate) == 10 and candidate[4] == "-" and candidate[7] == "-":
         candidate = f"{candidate}T00:00:00Z"
     try:
-        parsed = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
+        try:
+            parsed = parse_pricing_timestamp(candidate)
+        except ValueError:
+            parsed = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
             parsed = parsed.astimezone()
         return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
