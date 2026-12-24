@@ -340,19 +340,23 @@ errors, and credential-to-vendor isolation):
 | OpenAI Batches | `/v1/batches`, `/v1/batches/{id}`, `/v1/batches/{id}/cancel` | `GET`/`POST`, `GET`, `POST` |
 | Anthropic Message Batches | `/v1/messages/batches`, `/v1/messages/batches/{id}`, `/v1/messages/batches/{id}/results`, `/v1/messages/batches/{id}/cancel` | `GET`/`POST`, `GET`/`DELETE`, `GET` (framed JSONL stream), `POST` |
 | OpenAI Responses | `/v1/responses`, `/v1/responses/compact`, `/v1/responses/input_tokens`, `/v1/responses/{id}`, `/v1/responses/{id}/input_items`, `/v1/responses/{id}/cancel` | `POST`, `POST` (API key or Codex OAuth), `POST` (API key), `GET` (buffered or `?stream=true` SSE)/`DELETE` (API key), `GET` (API key), `POST` (API key) |
-| Models & Google resources | `/v1/models`, `/v1/models/{id}` (including OpenAI `ft:...` fine-tuned IDs), `/{v1,v1beta,v1alpha}/models/{m}:{op}`, `/{v1,v1beta,v1alpha}/cachedContents[/{id}]`, `/{v1,v1beta,v1alpha}/batches[/{id}[:cancel]]`, `/{v1,v1beta,v1alpha}/operations[/{id}]`, `/upload/{v1,v1beta,v1alpha}/files` | `GET` (catalog), `POST` (Gemini RPC ops), `GET`/`POST` & `GET`/`PATCH`/`DELETE` (cachedContents), `GET`/`POST`/`DELETE` (batches/operations), `POST`/`PUT` (upload) |
+| Models & Google resources | `/v1/models`, `/v1/models/{id}` (including OpenAI `ft:...` fine-tuned IDs; `DELETE /v1/models/{id}` returns `405` on short paths — use an absolute OpenAI URL to delete fine-tuned models), `/{v1,v1beta,v1alpha}/models/{m}:{op}`, `/{v1,v1beta,v1alpha}/cachedContents[/{id}]`, `/{v1,v1beta,v1alpha}/batches[/{id}[:cancel]]`, `/{v1,v1beta,v1alpha}/operations[/{id}]`, `/upload/{v1,v1beta,v1alpha}/files` | `GET` (catalog), `POST` (Gemini RPC ops), `GET`/`POST` & `GET`/`PATCH`/`DELETE` (cachedContents), `GET`/`POST`/`DELETE` (batches/operations), `POST`/`PUT` (upload) |
 
 Raw binary and JSONL downloads (`/v1/files/{id}/content`,
 `/v1/messages/batches/{id}/results`) stream exact wire bytes with
 `Content-Encoding` preserved unchanged and forward a single valid upstream
 `Content-Length` when present, or use HTTP/1.1 `Transfer-Encoding: chunked`
 (omitting the terminal chunk on upstream drop) so HTTP/1.1 clients raise an
-incomplete-read error instead of silently accepting truncated data. For
+incomplete-read error when a framed upstream response is interrupted. For
 HTTP/1.0 clients receiving an unknown-length upstream raw download, TokenPak
 spools up to 16 MiB before committing `200 OK` headers (returning a `502` JSON
-error on mid-stream interruption or `raw_stream_requires_http11` if the spool
-limit is exceeded) so HTTP/1.0 clients never receive silently truncated
-downloads.
+error on mid-stream interruption of a chunked upstream response, or
+`raw_stream_requires_http11` if the spool limit is exceeded). Note that
+truncation detection requires the upstream response to use `Content-Length` or
+`Transfer-Encoding: chunked` framing; if an upstream sends a close-delimited
+response (neither `Content-Length` nor chunked encoding), HTTP transport cannot
+distinguish an unexpected connection close from normal EOF, so both HTTP/1.0
+spooled and HTTP/1.1 chunked forwarding treat the received bytes as complete.
 
 Requests refused locally return structured JSON errors with
 `X-TokenPak-Request-ID`:
