@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from typing import Mapping
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from tokenpak.proxy.proxy_auth import _is_proxy_credential
+from tokenpak.proxy.router import normal_path
 from tokenpak.proxy.url_credentials import has_google_key
 
 COUNT_MODE_ENV = "TOKENPAK_NATIVE_COUNT_TOKENS"
@@ -27,6 +29,22 @@ _LOCAL_MODES = frozenset({"", "local", "0", "false", "off"})
 _NATIVE_MODES = frozenset({"native", "1", "true", "on"})
 _AUTO_MODES = frozenset({"auto"})
 _STREAM_TRUTHY = frozenset({"1", "true"})
+
+# Explicit strict allowlist for provider resource ID segments (no "..").
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+
+# Reserved/named POST sub-paths under /v1/responses/ that are not response IDs.
+_RESPONSES_RESERVED_SUBPATHS = frozenset({"input_tokens", "compact"})
+
+_GEMINI_POST_OPERATIONS = frozenset(
+    {
+        "generateContent",
+        "streamGenerateContent",
+        "countTokens",
+        "embedContent",
+        "batchEmbedContents",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -103,6 +121,12 @@ _OPENAI_RESPONSES_INPUT_TOKENS_SPEC = ResourcePathSpec(
     providers=frozenset({"openai"}),
     reject_codex_oauth=True,
 )
+_OPENAI_RESPONSES_COMPACT_SPEC = ResourcePathSpec(
+    template="/v1/responses/compact",
+    allowed_methods=frozenset({"POST"}),
+    providers=frozenset({"openai", "openai-codex"}),
+    reject_codex_oauth=False,
+)
 _OPENAI_RESPONSES_ITEM_SPEC = ResourcePathSpec(
     template="/v1/responses/{id}",
     allowed_methods=frozenset({"GET", "DELETE"}),
@@ -123,12 +147,45 @@ _OPENAI_RESPONSES_CANCEL_SPEC = ResourcePathSpec(
     reject_codex_oauth=True,
 )
 
+# Google-specific short-path specs for consistent 405 enforcement on Google routes.
+_GOOGLE_MODEL_OP_SPEC = ResourcePathSpec(
+    template="/{version}/models/{model}:{operation}",
+    allowed_methods=frozenset({"POST"}),
+    providers=frozenset({"google"}),
+)
+_GOOGLE_MODELS_SPEC = ResourcePathSpec(
+    template="/{version}/models",
+    allowed_methods=frozenset({"GET"}),
+    providers=frozenset({"google"}),
+)
+_GOOGLE_UPLOAD_FILES_SPEC = ResourcePathSpec(
+    template="/upload/{version}/files",
+    allowed_methods=frozenset({"POST", "PUT"}),
+    providers=frozenset({"google"}),
+)
+_GOOGLE_CACHED_LIST_SPEC = ResourcePathSpec(
+    template="/{version}/cachedContents",
+    allowed_methods=frozenset({"GET", "POST"}),
+    providers=frozenset({"google"}),
+)
+_GOOGLE_CACHED_ITEM_SPEC = ResourcePathSpec(
+    template="/{version}/cachedContents/{id}",
+    allowed_methods=frozenset({"GET", "PATCH", "DELETE"}),
+    providers=frozenset({"google"}),
+)
+_GOOGLE_OPENAI_CHAT_SPEC = ResourcePathSpec(
+    template="/{version}/openai/chat/completions",
+    allowed_methods=frozenset({"POST"}),
+    providers=frozenset({"google"}),
+)
+
 # Known model / utility short paths so wrong HTTP verbs produce actionable 405s.
 _EXACT_SHORT_SPECS: dict[tuple[str, ...], ResourcePathSpec] = {
     ("v1", "files"): _FILES_LIST_SPEC,
     ("v1", "batches"): _OPENAI_BATCHES_LIST_SPEC,
     ("v1", "messages", "batches"): _ANTHROPIC_BATCHES_LIST_SPEC,
     ("v1", "responses", "input_tokens"): _OPENAI_RESPONSES_INPUT_TOKENS_SPEC,
+    ("v1", "responses", "compact"): _OPENAI_RESPONSES_COMPACT_SPEC,
     ("v1", "messages"): ResourcePathSpec(
         template="/v1/messages",
         allowed_methods=frozenset({"POST"}),
@@ -181,18 +238,13 @@ def _has_control_or_sep(text: str) -> bool:
 
 
 def _is_safe_id_segment(segment: str) -> bool:
-    """Return True when *segment* is a single safe provider resource ID."""
+    """Return True when *segment* matches the strict provider resource ID allowlist."""
     if not segment or len(segment) > 256:
         return False
-    if any(ch.isspace() for ch in segment):
+    if not _SAFE_ID_RE.fullmatch(segment):
         return False
-    once = unquote(segment)
-    twice = unquote(once)
-    for variant in (segment, once, twice):
-        if not variant or variant in (".", ".."):
-            return False
-        if _has_control_or_sep(variant) or "?" in variant:
-            return False
+    if segment == "." or ".." in segment:
+        return False
     return True
 
 
@@ -212,7 +264,7 @@ def has_unsafe_short_path(target: str) -> bool:
         once = unquote(seg)
         twice = unquote(once)
         for variant in (seg, once, twice):
-            if variant in (".", "..") or _has_control_or_sep(variant):
+            if variant == "." or ".." in variant or _has_control_or_sep(variant):
                 return True
     return False
 
@@ -256,17 +308,66 @@ def match_short_resource_path(target: str) -> ResourcePathSpec | None:
         return None
 
     if len(parts) == 3 and parts[0] == "v1" and parts[1] == "responses":
-        if parts[2] != "input_tokens" and _is_safe_id_segment(parts[2]):
+        if parts[2] not in _RESPONSES_RESERVED_SUBPATHS and _is_safe_id_segment(parts[2]):
             return _OPENAI_RESPONSES_ITEM_SPEC
         return None
     if len(parts) == 4 and parts[0] == "v1" and parts[1] == "responses":
-        if parts[2] == "input_tokens" or not _is_safe_id_segment(parts[2]):
+        if parts[2] in _RESPONSES_RESERVED_SUBPATHS or not _is_safe_id_segment(parts[2]):
             return None
         if parts[3] == "input_items":
             return _OPENAI_RESPONSES_INPUT_ITEMS_SPEC
         if parts[3] == "cancel":
             return _OPENAI_RESPONSES_CANCEL_SPEC
         return None
+
+    return None
+
+
+def match_google_short_path(target: str) -> ResourcePathSpec | None:
+    """Match a Google-specific short path for consistent method-405 enforcement."""
+    if has_unsafe_short_path(target):
+        return None
+    raw_path = target.partition("?")[0]
+    parts = raw_path[1:].split("/")
+    if not parts or any(not p for p in parts):
+        return None
+
+    if parts[0] == "upload" and len(parts) == 3 and parts[1] in ("v1", "v1beta", "v1alpha"):
+        if parts[2] == "files":
+            return _GOOGLE_UPLOAD_FILES_SPEC
+        return None
+
+    if parts[0] not in ("v1", "v1beta", "v1alpha"):
+        return None
+
+    if len(parts) == 2:
+        if parts[1] == "models":
+            return _GOOGLE_MODELS_SPEC
+        if parts[1] == "files":
+            return _FILES_LIST_SPEC
+        if parts[1] == "cachedContents":
+            return _GOOGLE_CACHED_LIST_SPEC
+        return None
+
+    if len(parts) == 3:
+        if parts[1] == "models":
+            if ":" in parts[2]:
+                model_part, _, op = parts[2].rpartition(":")
+                if _is_safe_id_segment(model_part) and op in _GEMINI_POST_OPERATIONS:
+                    return _GOOGLE_MODEL_OP_SPEC
+            elif _is_safe_id_segment(parts[2]):
+                return _GOOGLE_MODELS_SPEC
+        if parts[1] == "files" and _is_safe_id_segment(parts[2]):
+            return _FILES_ITEM_SPEC
+        if parts[1] == "cachedContents" and _is_safe_id_segment(parts[2]):
+            return _GOOGLE_CACHED_ITEM_SPEC
+        return None
+
+    if len(parts) == 4:
+        if parts[1] == "files" and parts[3] == "content" and _is_safe_id_segment(parts[2]):
+            return _FILES_CONTENT_SPEC
+        if parts[1] == "openai" and parts[2] == "chat" and parts[3] == "completions":
+            return _GOOGLE_OPENAI_CHAT_SPEC
 
     return None
 
@@ -291,6 +392,39 @@ def is_token_count_target(target_url: str) -> bool:
     if decoded.endswith("/messages/count_tokens") or decoded.endswith("/responses/input_tokens"):
         return True
     return "/models/" in decoded and _gemini_operation_name(decoded) == "countTokens"
+
+
+def is_model_inference_target(method: str, target_url: str) -> bool:
+    """Return True only for POST model-inference endpoints (parsed path, never query).
+
+    Excludes token-counting endpoints and resource-management POSTs such as
+    ``/v1/responses/{id}/cancel``, ``/v1/messages/batches/{id}/cancel``,
+    ``/v1/batches/{id}/cancel``, ``/v1/files``, ``/v1/batches``, and
+    ``/v1/messages/batches``.
+    """
+    if method != "POST" or is_token_count_target(target_url):
+        return False
+    raw_path = urlsplit(target_url).path if "://" in target_url else target_url.partition("?")[0]
+    decoded = normal_path(raw_path)
+    parts = [p for p in decoded.split("/") if p]
+    if not parts:
+        return False
+    last = parts[-1]
+    # Explicitly exclude resource-management POSTs before checking inference shapes.
+    if last == "cancel" or "batches" in parts or "files" in parts:
+        return False
+    if "messages" in parts:
+        return True
+    for idx in range(len(parts) - 1):
+        if parts[idx] == "chat" and parts[idx + 1] == "completions":
+            return True
+    if last == "responses":
+        return True
+    if len(parts) >= 2 and parts[-2] == "responses" and last == "compact":
+        return True
+    if last.endswith(":generateContent") or last.endswith(":streamGenerateContent"):
+        return True
+    return False
 
 
 def resource_stream_mode(method: str, target_url: str) -> tuple[bool, bool]:
@@ -319,11 +453,15 @@ def resource_stream_mode(method: str, target_url: str) -> tuple[bool, bool]:
     if len(tail) == 5 and tail[1] == "messages" and tail[2] == "batches" and tail[4] == "results":
         if _is_safe_id_segment(tail[3]):
             return True, False
-    if len(tail) == 3 and tail[1] == "responses" and tail[2] != "input_tokens":
-        if _is_safe_id_segment(tail[2]):
-            for key, val in parse_qsl(parsed.query, keep_blank_values=True):
-                if key.lower() == "stream" and val.strip().lower() in _STREAM_TRUTHY:
-                    return True, True
+    if (
+        len(tail) == 3
+        and tail[1] == "responses"
+        and tail[2] not in _RESPONSES_RESERVED_SUBPATHS
+        and _is_safe_id_segment(tail[2])
+    ):
+        for key, val in parse_qsl(parsed.query, keep_blank_values=True):
+            if key.lower() == "stream" and val.strip().lower() in _STREAM_TRUTHY:
+                return True, True
     return False, False
 
 
@@ -406,8 +544,9 @@ def unsupported_path_error(method: str, raw_target: str) -> bytes:
                 "/v1/files/{id}/content, /v1/batches, /v1/batches/{id}, "
                 "/v1/messages/batches, /v1/messages/batches/{id}, "
                 "/v1/messages/batches/{id}/results, /v1/responses/{id}, "
-                "/v1/responses/{id}/input_items, /v1/models, and Google /v1beta/* paths. "
-                "For other provider endpoints, send an absolute provider URL to an allowed host."
+                "/v1/responses/{id}/input_items, /v1/responses/compact, /v1/models, "
+                "and Google /v1beta/* paths. For other provider endpoints, send an "
+                "absolute provider URL to an allowed host."
             ),
         }
     }
@@ -457,8 +596,9 @@ def unsupported_codex_path_error(method: str, raw_target: str, spec: ResourcePat
             "type": "unsupported_provider_path",
             "code": 404,
             "message": (
-                "The ChatGPT Codex OAuth backend only supports POST /v1/responses and "
-                f"GET /v1/models; '{spec.template}' is an OpenAI Platform API endpoint "
+                "The ChatGPT Codex OAuth backend only supports POST /v1/responses, "
+                "POST /v1/responses/compact, and GET /v1/models; "
+                f"'{spec.template}' is an OpenAI Platform API endpoint "
                 "and is not supported with a Codex OAuth bearer token."
             ),
             "path": clean,
