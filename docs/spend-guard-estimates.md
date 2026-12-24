@@ -117,7 +117,7 @@ no session ID cannot answer a hold, so it needs `[TPK: allow=once]` in the
 request itself. Google's own clients send none. Give them the header
 `X-TokenPak-Session` with an ID for each conversation.
 
-When a hold or `[TIP: estimate=on]` shows an allowance, `input_breakdown` gives
+When a hold or `[TPK: estimate=on]` shows an allowance, `input_breakdown` gives
 the estimated input before the allowance and the allowance in tokens. Add those
 two numbers to get the projected input. For example, one estimated token plus a
 200,000-token allowance projects 200,001 input tokens. A file ID or URL alone

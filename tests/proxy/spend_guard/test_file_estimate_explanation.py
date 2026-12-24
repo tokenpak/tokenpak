@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Synthetic document estimates, holds and approvals through the production Guard."""
+"""Synthetic document estimates, holds and approvals through the production Guard (TRU-06)."""
 
 import base64
 import json
@@ -10,6 +10,8 @@ import pytest
 from tokenpak.proxy.tokenpak_guard import orchestrator, usage_anchor
 from tokenpak.proxy.tokenpak_guard.estimator import estimate
 from tokenpak.proxy.tokenpak_guard.policy import SpendGuardConfig
+
+from .media_fixtures import image_block
 
 MODEL = "claude-sonnet-4-5"
 FILE = {"type": "file", "file_id": "synthetic-private-id"}
@@ -31,17 +33,38 @@ def cfg(tmp_path, monkeypatch):
     usage_anchor.reset_for_testing()
 
 
+def inline_pdf_source(pages: int) -> dict:
+    raw = f"%PDF-1.5\n1 0 obj\n<< /Type /Pages /Count {pages} >>\nendobj\n%%EOF\n".encode()
+    return {
+        "type": "base64",
+        "media_type": "application/pdf",
+        "data": base64.b64encode(raw).decode(),
+    }
+
+
+def damaged_pdf_source() -> dict:
+    # Indirect page count (/Count 9 0 R) makes the PDF page count unreadable.
+    raw = b"%PDF-1.5\n1 0 obj\n<< /Type /Pages /Count 9 0 R >>\nendobj\n%%EOF\n"
+    return {
+        "type": "base64",
+        "media_type": "application/pdf",
+        "data": base64.b64encode(raw).decode(),
+    }
+
+
 def request(source, *, text="Read", model=MODEL):
     content = [{"type": "text", "text": text}, {"type": "document", "source": source}]
     return {"messages": [{"role": "user", "content": content}], "model": model, "max_tokens": 50}
 
 
-def run(value, cfg, *, session="s", headers=None):
+def run(value, cfg, *, session="s", headers=None, model=None):
     # Keep noncanonical whitespace to detect a re-encoded request on forward/replay.
     body = json.dumps(value, indent=2).encode()
-    model = value["model"]
-    expected = estimate(body, model, projection=usage_anchor.project_or_none(body, model, session))
-    result = orchestrator.evaluate(body, model, session, headers or {}, config=cfg)
+    resolved_model = model or value["model"]
+    expected = estimate(
+        body, resolved_model, projection=usage_anchor.project_or_none(body, resolved_model, session)
+    )
+    result = orchestrator.evaluate(body, resolved_model, session, headers or {}, config=cfg)
     assert result.decision.risk == expected
     if result.kind == "forward":
         assert result.body == body
@@ -50,16 +73,57 @@ def run(value, cfg, *, session="s", headers=None):
 
 @pytest.mark.parametrize("pages", [1, 20])
 def test_inline_pages_use_the_existing_per_page_allowance(cfg, pages):
-    raw = f"%PDF-1.5\n1 0 obj\n<< /Type /Pages /Count {pages} >>\nendobj\n%%EOF\n".encode()
-    source = {
-        "type": "base64",
-        "media_type": "application/pdf",
-        "data": base64.b64encode(raw).decode(),
-    }
-    out = run(request(source), cfg)
+    out = run(request(inline_pdf_source(pages)), cfg)
     assert out.kind == "forward"
     assert out.decision.risk.unreadable_input_tokens == 3068 * pages
     assert out.decision.risk.projected_input_tokens == 1 + 4568 * pages
+
+
+def test_large_inline_pdf_separates_known_floor_from_page_allowance_and_replays_exact_bytes(cfg):
+    # 40 pages: known floor = 60,000; per-page uncertain allowance = 122,720; total = 182,721 >= 180k.
+    value = request(inline_pdf_source(40))
+    original = json.dumps(value, indent=2).encode()
+    out = run(value, cfg)
+    assert (out.kind, out.http_status, out.body) == ("block", 402, None)
+    error = json.loads(out.response_body)["error"]
+    assert error["requires_approval"] is True
+    assert error["input_breakdown"] == {
+        "estimated_input_without_allowance": 60_001,
+        "allowance_tokens": 122_720,
+        "prior_provider_input_tokens": None,
+    }
+    assert error["projected_input_tokens"] == 182_721
+    value["messages"] += [
+        {"role": "assistant", "content": "approve?"},
+        {"role": "user", "content": "yes"},
+    ]
+    approved = orchestrator.evaluate(json.dumps(value).encode(), MODEL, "s", {}, config=cfg)
+    assert approved.kind == "replay"
+    assert approved.body == original
+
+
+def test_unreadable_inline_pdf_separates_known_text_from_unknown_size_allowance(cfg):
+    value = request(damaged_pdf_source(), text="x" * 4000)
+    original = json.dumps(value, indent=2).encode()
+    out = run(value, cfg)
+    assert (out.kind, out.http_status, out.body) == ("block", 402, None)
+    error = json.loads(out.response_body)["error"]
+    assert error["requires_approval"] is True
+    assert error["input_breakdown"] == {
+        "estimated_input_without_allowance": 1_000,
+        "allowance_tokens": 200_000,
+        "prior_provider_input_tokens": None,
+    }
+    assert error["projected_input_tokens"] == 201_000
+    assert "1,000 tokens before the allowance" in error["message"]
+    assert "200,000 tokens are an allowance" in error["message"]
+    value["messages"] += [
+        {"role": "assistant", "content": "approve?"},
+        {"role": "user", "content": "[TPK: allow=once] continue"},
+    ]
+    approved = orchestrator.evaluate(json.dumps(value).encode(), MODEL, "s", {}, config=cfg)
+    assert approved.kind == "replay"
+    assert approved.body == original
 
 
 def test_inline_text_needs_no_allowance(cfg):
@@ -108,6 +172,59 @@ def test_unverified_reference_explains_window_allowance_and_replays_exact_bytes(
     assert repeated["projected_input_tokens"] == error["projected_input_tokens"]
 
 
+def test_mixed_attachments_separate_known_tokens_from_uncertain_allowance_and_replay_exact(cfg):
+    # Text (1,000) + inline 200x200 image (64) + valid 5-page inline PDF (7,500 known + 15,340 unc)
+    # + URL PDF reference (0 known + 2,740,800 unc -> total allowance capped at 200,000).
+    content = [
+        {"type": "text", "text": "x" * 4000},
+        image_block(width=200, height=200, size=10_000),
+        {"type": "document", "source": inline_pdf_source(5)},
+        {"type": "document", "source": URL},
+    ]
+    value = {"messages": [{"role": "user", "content": content}], "model": MODEL, "max_tokens": 50}
+    original = json.dumps(value, indent=2).encode()
+    out = run(value, cfg)
+    assert (out.kind, out.http_status, out.body) == ("block", 402, None)
+    error = json.loads(out.response_body)["error"]
+    assert error["requires_approval"] is True
+    assert error["input_breakdown"] == {
+        "estimated_input_without_allowance": 8_564,
+        "allowance_tokens": 200_000,
+        "prior_provider_input_tokens": None,
+    }
+    assert error["projected_input_tokens"] == 208_564
+    assert "8,564 tokens before the allowance" in error["message"]
+    assert "synthetic-private" not in out.response_body.decode()
+    value["messages"] += [
+        {"role": "assistant", "content": "approve?"},
+        {"role": "user", "content": "yes"},
+    ]
+    approved = orchestrator.evaluate(json.dumps(value).encode(), MODEL, "s", {}, config=cfg)
+    assert approved.kind == "replay"
+    assert approved.body == original
+
+
+@pytest.mark.parametrize("prefix", ["", "[TPK: allow=once] ", "[TPK: bypass=on] "])
+def test_known_text_and_mixed_attachments_never_relax_hard_ceiling(cfg, prefix):
+    # Known text (192,500) + 5-page inline PDF known floor (7,500) = 200,000 == hard ceiling.
+    content = [
+        {"type": "text", "text": prefix + ("a" * 770_000)},
+        {"type": "document", "source": inline_pdf_source(5)},
+        {"type": "document", "source": URL},
+    ]
+    value = {"messages": [{"role": "user", "content": content}], "model": MODEL, "max_tokens": 50}
+    body = json.dumps(value, indent=2).encode()
+    out = orchestrator.evaluate(body, MODEL, "s", {}, config=cfg)
+    assert (out.kind, out.http_status, out.body) == ("hard_block", 402, None)
+    error = json.loads(out.response_body)["error"]
+    assert error["requires_approval"] is False
+    assert error["input_breakdown"]["estimated_input_without_allowance"] >= 200_000
+    assert error["input_breakdown"]["allowance_tokens"] == 200_000
+    assert "even without the allowance" in error["message"]
+    assert "yes" not in error["message"]
+    assert "synthetic-private" not in out.response_body.decode()
+
+
 def test_known_text_reaches_the_hard_ceiling_without_the_allowance(cfg):
     out = run(request(URL, text="a" * 800_000), cfg)
     assert (out.kind, out.http_status, out.body) == ("hard_block", 402, None)
@@ -117,6 +234,144 @@ def test_known_text_reaches_the_hard_ceiling_without_the_allowance(cfg):
     assert error["input_breakdown"]["estimated_input_without_allowance"] == 200_000
     assert "even without the allowance" in error["message"]
     assert "yes" not in error["message"]
+
+
+@pytest.mark.parametrize(
+    "model,window,payload,reply_append",
+    [
+        (
+            "gpt-4.1",
+            1_047_576,
+            {
+                "model": "gpt-4.1",
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "x" * 400},
+                            {"type": "input_file", "file_id": "synthetic-private-resp-id"},
+                        ],
+                    }
+                ],
+            },
+            "input",
+        ),
+        (
+            "gpt-4.1",
+            1_047_576,
+            {
+                "model": "gpt-4.1",
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "x" * 400},
+                            {
+                                "type": "input_file",
+                                "file_url": "https://example.invalid/synthetic-private-resp.pdf",
+                            },
+                        ],
+                    }
+                ],
+            },
+            "input",
+        ),
+        (
+            "gpt-5.3-codex",
+            1_000_000,
+            {
+                "model": "gpt-5.3-codex",
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "x" * 400},
+                            {"type": "input_file", "file_id": "synthetic-private-codex-id"},
+                        ],
+                    }
+                ],
+            },
+            "input",
+        ),
+        (
+            "gpt-4o",
+            128_000,
+            {
+                "model": "gpt-4o",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "x" * 400},
+                            {"type": "file", "file": {"file_id": "synthetic-private-chat-id"}},
+                        ],
+                    }
+                ],
+            },
+            "messages",
+        ),
+    ],
+)
+def test_openai_and_codex_file_references_explain_allowance_and_replay_exact_bytes(
+    cfg, model, window, payload, reply_append
+):
+    original = json.dumps(payload, indent=2).encode()
+    out = run(payload, cfg, model=model)
+    assert (out.kind, out.http_status, out.body) == ("block", 402, None)
+    error = json.loads(out.response_body)["error"]
+    assert error["requires_approval"] is True
+    assert error["input_breakdown"]["allowance_tokens"] == window
+    assert 100 <= error["input_breakdown"]["estimated_input_without_allowance"] < 150
+    assert (
+        error["input_breakdown"]["estimated_input_without_allowance"]
+        + error["input_breakdown"]["allowance_tokens"]
+        == error["projected_input_tokens"]
+    )
+    assert "synthetic-private" not in out.response_body.decode()
+
+    follow = json.loads(original)
+    follow[reply_append] += [
+        {"role": "assistant", "content": "approve?"},
+        {"role": "user", "content": "yes"},
+    ]
+    approved = orchestrator.evaluate(json.dumps(follow).encode(), model, "s", {}, config=cfg)
+    assert approved.kind == "replay"
+    assert approved.body == original
+
+
+def test_gemini_file_uri_reference_never_fetches_and_separates_allowance(cfg):
+    # Four PDF fileUri references exceed the 1M window allowance on gemini-2.0-flash (4 * 258k -> 1M cap).
+    parts = [{"text": "x" * 400}] + [
+        {
+            "fileData": {
+                "mimeType": "application/pdf",
+                "fileUri": f"https://example.invalid/synthetic-private-{i}.pdf",
+            }
+        }
+        for i in range(4)
+    ]
+    value = {"contents": [{"role": "user", "parts": parts}]}
+    original = json.dumps(value, indent=2).encode()
+    out = run(value, cfg, model="gemini-2.0-flash")
+    assert (out.kind, out.http_status, out.body) == ("block", 402, None)
+    error = json.loads(out.response_body)["error"]
+    assert error["requires_approval"] is True
+    assert error["input_breakdown"] == {
+        "estimated_input_without_allowance": 101,
+        "allowance_tokens": 1_000_000,
+        "prior_provider_input_tokens": None,
+    }
+    assert "synthetic-private" not in out.response_body.decode()
+    follow = json.loads(original)
+    follow["contents"] += [
+        {"role": "model", "parts": [{"text": "approve?"}]},
+        {"role": "user", "parts": [{"text": "yes"}]},
+    ]
+    approved = orchestrator.evaluate(
+        json.dumps(follow).encode(), "gemini-2.0-flash", "s", {}, config=cfg
+    )
+    assert approved.kind == "replay"
+    assert approved.body == original
 
 
 def test_exact_previous_count_replaces_the_allowance_without_measuring_a_new_request(
@@ -216,7 +471,7 @@ def test_unverified_allowance_still_counts_toward_non_approvable_caps(cfg, monke
 
 
 def test_estimate_only_reports_uncertainty_without_creating_a_hold(cfg):
-    value = request(URL, text="[TIP: estimate=on] Read")
+    value = request(URL, text="[TPK: estimate=on] Read")
     out = orchestrator.evaluate(json.dumps(value).encode(), MODEL, "s", {}, config=cfg)
     assert (out.kind, out.pending_id, out.body) == ("estimate", None, None)
     detail = json.loads(out.response_body)["spend_guard"]
@@ -244,7 +499,12 @@ def test_proxy_returns_the_breakdown_and_preserves_approved_wire_bytes(
     monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
     headers = {"X-TokenPak-Session": "file-projection-loopback", "x-api-key": "synthetic"}
     endpoint = "https://api.anthropic.com/v1/messages"
-    value = request(URL)
+    content = [
+        {"type": "text", "text": "x" * 400},
+        {"type": "document", "source": inline_pdf_source(2)},
+        {"type": "document", "source": URL},
+    ]
+    value = {"messages": [{"role": "user", "content": content}], "model": MODEL, "max_tokens": 50}
     original = json.dumps(value, indent=2).encode()
     blocked = proxy.send("POST", endpoint, original, headers)
     assert (blocked.status, proxy.received) == (402, [])
@@ -257,4 +517,9 @@ def test_proxy_returns_the_breakdown_and_preserves_approved_wire_bytes(
     assert approved.status == 200
     assert [req.content for req in proxy.received] == [original]
     assert "cannot verify" in error["message"]
-    assert error["input_breakdown"]["allowance_tokens"] == 200_000
+    assert error["input_breakdown"] == {
+        "estimated_input_without_allowance": 3_100,
+        "allowance_tokens": 200_000,
+        "prior_provider_input_tokens": None,
+    }
+    assert "synthetic-private" not in blocked.body.decode()
