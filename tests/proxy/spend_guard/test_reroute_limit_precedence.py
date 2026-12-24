@@ -412,6 +412,49 @@ def test_replay_rechecks_current_enforcement(rig, monkeypatch, reservations, rep
     assert json.loads(r.sent[0]) == original
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("omit", [False, True])
+def test_held_pause_checks_file_names_on_the_original_request(rig, monkeypatch, wrapped, omit):
+    from tokenpak.proxy import reroute
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    original = _request()
+    first = _error(r.post(original))
+    assert first["type"] == SOFT
+
+    check = reroute._check_request
+    inspected = []
+
+    def inspect(body, *args, **kwargs):
+        if body == original:
+            inspected.append(True)
+            if omit:
+                raise ValueError("omit request details")
+        return check(body, *args, **kwargs)
+
+    monkeypatch.setattr(reroute, "_check_request", inspect)
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    reply = _request(messages=[{"role": "user", "content": "yes"}])
+    error = _error(r.post(reply))
+    assert error["type"] == ERR_REROUTE_RECOMMENDED
+    assert error["pending_id"] == first["pending_id"]
+    assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
+    assert not error["seed_prompt"] and not error["handoff_pak_path"]
+    drift = error["topic_drift"]
+    if omit:
+        assert drift["history_files"] == drift["new_files"] == []
+        assert "billing_ledger.py" not in json.dumps(error)
+        assert reroute.OMITTED_REASON in error["reasons"]
+    else:
+        assert "billing_ledger.py" in drift["history_files"]
+        assert reroute.OMITTED_REASON not in error["reasons"]
+    assert inspected
+
+
 @pytest.mark.parametrize("reply", ["no", "[TPK: cancel]", "[TIP: allow=once reroute=skip] no"])
 def test_wrapped_cancel_does_not_pause_or_write_a_handoff(rig, monkeypatch, reply):
     _wrap_evaluate(monkeypatch)

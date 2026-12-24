@@ -76,6 +76,7 @@ def _replay_pause(
     from tokenpak.proxy.config import MONITOR_DB
     from tokenpak.proxy.reroute import (
         build_reroute_block_response,
+        checked_decision,
         evaluate_reroute,
         load_reroute_config,
     )
@@ -126,6 +127,11 @@ def _replay_pause(
     decision = forecast()
     if decision is None or decision.action != "reroute":
         return None
+    # The forecast skipped handoff creation. Check the held conversation
+    # before returning any of its file names in the pause.
+    decision = checked_decision(
+        decision, shared_json.read(body, "replace"), build=False, live_request=True
+    )
     # A held request needs both choices. The ordinary reroute message suggests
     # either directive alone, which cannot resolve both gates here.
     response = json.loads(build_reroute_block_response(decision))
