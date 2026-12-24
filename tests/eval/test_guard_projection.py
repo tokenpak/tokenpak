@@ -267,11 +267,25 @@ def test_codex_observations_never_fabricate_cache_or_output_and_isolate_counterf
         assert unchanged["shadow_to_previous_ratio"] < 1.01
 
         ten_pct = sens["if_prefix_verified_90pct_unchanged_10pct_new_opaque"]
+        assert ten_pct["synthetic_assumptions"] == {
+            "cache": "warm",
+            "prior_cache_read_tokens": expected_previous[idx] // 2,
+            "output_tokens": 7,
+            "suffix_text_bytes": 128,
+            "new_opaque_fraction": 0.10,
+        }
         assert ten_pct["reason"] == "paired_with_new_opaque"
         assert ten_pct["new_opaque_bounded"] > 20_000
         assert unchanged["shadow"] < ten_pct["shadow"] < 270_000
 
         all_new = sens["if_100pct_opaque_new"]
+        assert all_new["synthetic_assumptions"] == {
+            "cache": "warm",
+            "prior_cache_read_tokens": expected_previous[idx] // 2,
+            "output_tokens": 7,
+            "suffix_text_bytes": 128,
+            "new_opaque_fraction": 1.0,
+        }
         assert all_new["reason"] == "unsupported_suffix"
         assert all_new["shadow"] == all_new["baseline"]
         assert all_new["shadow_band"] == "soft"
@@ -310,7 +324,10 @@ def test_nested_lookalike_encrypted_content_in_tools_never_bypasses_suffix_bound
         {"model": cases.MESSAGES.model, "messages": prefix_items + [tool_msg_huge]}
     )
     breakdown = shadow_projection.decompose_request(
-        body_bytes, cases.MESSAGES.model, window=cases.MESSAGES.window
+        body_bytes,
+        cases.MESSAGES.model,
+        window=cases.MESSAGES.window,
+        provider=cases.MESSAGES.provider,
     )
     assert breakdown.opaque == 50_000  # ONLY redacted_thinking, never tool_use.input
     assert breakdown.tool_history >= 10_000
@@ -447,7 +464,10 @@ def test_malformed_or_non_anthropic_redacted_thinking_never_bypasses_suffix_boun
     assert mixed_row["shadow"] == mixed_row["baseline"]
 
     # 2. Non-string data payloads (dict and list) are never treated as opaque or cleared.
-    for bad_data in ({"blob": "!" * 40_000}, ["!" * 40_000]):
+    for kind_name, bad_data in (
+        ("dict", {"blob": "!" * 40_000}),
+        ("list", ["!" * 40_000]),
+    ):
         bad_msg = {
             "role": "assistant",
             "content": [{"type": "redacted_thinking", "data": bad_data}],
@@ -460,7 +480,7 @@ def test_malformed_or_non_anthropic_redacted_thinking_never_bypasses_suffix_boun
             cases.Case(
                 cases.MESSAGES,
                 "control",
-                "non_string_redacted_thinking",
+                f"non_string_redacted_thinking_{kind_name}",
                 cases.encode({"model": cases.MESSAGES.model, "messages": valid_prefix + [bad_msg]}),
                 previous=prev_bytes,
                 usage=cases.MESSAGES.usage(10_000),
@@ -482,7 +502,8 @@ def test_malformed_or_non_anthropic_redacted_thinking_never_bypasses_suffix_boun
         == 0
     )
 
-    # 4. OpenAI Chat (provider="openai", field="messages") never treats redacted_thinking as opaque.
+    # 4. OpenAI Chat (provider="openai") and omitted/empty provider on Claude models never
+    # treat redacted_thinking as opaque; explicit provider="anthropic" matches everywhere (Codex B1).
     asst_redacted = {
         "role": "assistant",
         "content": [{"type": "redacted_thinking", "data": "R" * 40_000}],
@@ -491,6 +512,12 @@ def test_malformed_or_non_anthropic_redacted_thinking_never_bypasses_suffix_boun
         shadow_projection.opaque_tokens_in_items([asst_redacted], "messages", provider="openai")
         == 0
     )
+    assert shadow_projection.opaque_tokens_in_items([asst_redacted], "messages") == 0
+    assert shadow_projection.opaque_tokens_in_items([asst_redacted], "messages", provider="") == 0
+    assert (
+        shadow_projection.opaque_tokens_in_items([asst_redacted], "messages", provider="anthropic")
+        == 10_000
+    )
     chat_body = cases.encode({"model": cases.CHAT.model, "messages": [asst_redacted]})
     assert (
         shadow_projection.decompose_request(
@@ -498,8 +525,55 @@ def test_malformed_or_non_anthropic_redacted_thinking_never_bypasses_suffix_boun
         ).opaque
         == 0
     )
+    claude_model = "claude-sonnet-4-5"
+    claude_body = cases.encode({"model": claude_model, "messages": [asst_redacted]})
+    assert shadow_projection.decompose_request(claude_body, claude_model).opaque == 0
+    assert shadow_projection.decompose_request(claude_body, claude_model, provider="").opaque == 0
+    assert (
+        shadow_projection.decompose_request(claude_body, claude_model, provider="anthropic").opaque
+        == 10_000
+    )
+    parsed_empty_provider = json.loads(claude_body)
+    shadow_projection._clear_opaque_body_in_place(parsed_empty_provider, provider="")
+    assert parsed_empty_provider["messages"][0]["content"][0]["data"] == "R" * 40_000
+    parsed_anthropic = json.loads(claude_body)
+    shadow_projection._clear_opaque_body_in_place(parsed_anthropic, provider="anthropic")
+    assert parsed_anthropic["messages"][0]["content"][0]["data"] == ""
 
-    # 5. Dense reasoning.summary is never skipped as low-density ASCII in Branch B.
+    # 5. Positive Branch B Anthropic control: valid assistant redacted_thinking suffix clears
+    # data, bounds new_opaque, and returns paired_with_new_opaque (Claude O5).
+    assert cases.MESSAGES.provider == "anthropic"
+    valid_new_opaque_suffix = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "redacted_thinking", "data": "R" * 40_000},
+                {"type": "text", "text": "next step"},
+            ],
+        },
+        cases.MESSAGES.turn("continue please"),
+    ]
+    valid_opaque_row = replay.compare(
+        cases.Case(
+            cases.MESSAGES,
+            "opaque_boundary",
+            "valid_anthropic_redacted_thinking_branch_b",
+            cases.encode(
+                {"model": cases.MESSAGES.model, "messages": valid_prefix + valid_new_opaque_suffix}
+            ),
+            previous=prev_bytes,
+            usage=cases.MESSAGES.usage(10_000),
+            cache="warm",
+            prefix_continuity="verified",
+        )
+    )
+    assert valid_opaque_row["reason"] == "paired_with_new_opaque"
+    assert valid_opaque_row["prefix_opaque_anchored"] == 50_000
+    assert valid_opaque_row["new_opaque_bounded"] == 10_000
+    assert valid_opaque_row["shadow"] < 21_000 < valid_opaque_row["baseline"]
+
+    # 6. Density classifier rejects dense summary, uncleared non-string encrypted_content,
+    # unexpected summary keys, and extra keys on redacted_thinking (Claude O4 + Codex N14).
     dense_summary_suffix = [
         {"type": "reasoning", "encrypted_content": "", "summary": [{"text": "!" * 128}]},
         cases.CODEX.turn("next" * 32),
@@ -509,6 +583,64 @@ def test_malformed_or_non_anthropic_redacted_thinking_never_bypasses_suffix_boun
             dense_summary_suffix, "input", provider="openai-codex"
         )
         is False
+    )
+    uncleared_reasoning_suffix = [
+        {"type": "reasoning", "encrypted_content": {"blob": "!" * 128}},
+        cases.CODEX.turn("next" * 32),
+    ]
+    assert (
+        shadow_projection._visible_suffix_is_low_density_ascii(
+            uncleared_reasoning_suffix, "input", provider="openai-codex"
+        )
+        is False
+    )
+    extra_summary_key_suffix = [
+        {
+            "type": "reasoning",
+            "encrypted_content": "",
+            "summary": [{"type": "summary_text", "text": "plain text", "extra": "!" * 128}],
+        },
+        cases.CODEX.turn("next" * 32),
+    ]
+    assert (
+        shadow_projection._visible_suffix_is_low_density_ascii(
+            extra_summary_key_suffix, "input", provider="openai-codex"
+        )
+        is False
+    )
+    extra_key_redacted = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "redacted_thinking", "data": "", "extra": "!" * 128},
+                {"type": "text", "text": "plain prose"},
+            ],
+        }
+    ]
+    assert (
+        shadow_projection._visible_suffix_is_low_density_ascii(
+            extra_key_redacted, "messages", provider="anthropic"
+        )
+        is False
+    )
+    cache_control_redacted = [
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "redacted_thinking",
+                    "data": "",
+                    "cache_control": {"type": "ephemeral"},
+                },
+                {"type": "text", "text": "plain prose"},
+            ],
+        }
+    ]
+    assert (
+        shadow_projection._visible_suffix_is_low_density_ascii(
+            cache_control_redacted, "messages", provider="anthropic"
+        )
+        is True
     )
 
 

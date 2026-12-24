@@ -205,8 +205,8 @@ def compare(case, disabled=frozenset()):
         ),
         fixed_hard_miss=expected == "hard" and original != "hard" and proposed == "hard",
     )
-    if case.observation_meta is not None:
-        meta = dict(case.observation_meta)
+    if case.observation_meta is not None or is_observation:
+        meta = dict(case.observation_meta or {})
         if is_observation:
             meta["fixture_anchor_projection"] = fixture_anchor
         row["observation_meta"] = meta
@@ -299,7 +299,8 @@ def codex_observation_sensitivity(disabled=frozenset()):
             )
             sim_row = compare(sim_case, disabled)
             last_turn = json.loads(body_s)["input"][-1]
-            suffix_text_bytes = len(str(last_turn.get("content", "")).encode("utf-8"))
+            content = last_turn.get("content", "")
+            suffix_text_bytes = len(content.encode("utf-8")) if isinstance(content, str) else 0
             cached_tokens = sim_usage["input_tokens_details"]["cached_tokens"]
             scenarios[scenario_name] = {
                 "synthetic_assumptions": {
