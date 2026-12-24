@@ -8,6 +8,7 @@ recommendation is for requests that the limits would let through.
 
 from __future__ import annotations
 
+import gzip
 import json
 import sqlite3
 import threading
@@ -20,13 +21,14 @@ from typing import Any, Callable
 import httpx
 import pytest
 
-from tokenpak.proxy import circuit_breaker
+from tokenpak.proxy import circuit_breaker, held_route
 from tokenpak.proxy import server as server_module
 from tokenpak.proxy import tokenpak_guard as guard
 from tokenpak.proxy.monitor import Monitor
 from tokenpak.proxy.reroute import ERR_REROUTE_RECOMMENDED
 from tokenpak.proxy.server import ProxyServer
 from tokenpak.proxy.tokenpak_guard import _sqlite, orchestrator, rolling_caps, usage_anchor
+from tokenpak.proxy.tokenpak_guard.intent import approval_turn
 from tokenpak.proxy.tokenpak_guard.pending import reset_schema_cache_for_testing
 from tokenpak.proxy.tokenpak_guard.reservation import ReservationStore
 
@@ -352,22 +354,844 @@ def test_skip_without_a_free_slot_writes_no_handoff_file(rig, monkeypatch: pytes
     assert (r.sent, r.handoffs) == ([], [])
 
 
-def test_skip_then_yes_releases_the_hold_with_one_send(rig, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_skip_then_yes_releases_the_hold_with_one_send(rig, monkeypatch, wrapped):
     """The user skipped the reroute for this request, so ``yes`` is not paused again."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
     r = rig()
     held = _request("[TPK: reroute=skip] Go on.")
     assert _error(r.post(held))["type"] == SOFT
     assert (r.holds, r.handoffs) == (["pending"], [])
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+    assert json.loads(stored) == _request("Go on.")
     held["messages"].append({"role": "user", "content": "yes"})
     assert r.post(held).status_code == 200
-    assert len(r.sent) == 1
-    assert r.holds == ["consumed"]
+    assert (r.sent, r.holds, r.handoffs) == ([stored], ["consumed"], [])
 
 
 def _wrap_evaluate(monkeypatch: pytest.MonkeyPatch) -> None:
     original = guard.evaluate
     monkeypatch.setattr(guard, "evaluate", lambda *args, **kwargs: original(*args, **kwargs))
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("reservations", ["0", "1"])
+@pytest.mark.parametrize(
+    "reply", ["yes", "[TPK: allow=once] continue", "[TIP: allow=once] continue"]
+)
+def test_replay_rechecks_current_enforcement(rig, monkeypatch, reservations, reply, wrapped):
+    """A bare yes for the existing hold does not also skip a newly required pause."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "advise")
+    r = rig()
+    original = _request()
+    assert _error(r.post(original))["type"] == SOFT
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+    initial = r.rows("pending_requests", "pending_id")
+    assert len(initial) == 1
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    approval = _request()
+    approval["messages"].append({"role": "user", "content": reply})
+    error = _error(r.post(approval))
+    assert error["type"] == ERR_REROUTE_RECOMMENDED
+    assert error["pending_id"] == initial[0]
+    assert "allow=once reroute=skip" in error["message"]
+    assert not error["seed_prompt"] and not error["handoff_pak_path"]
+    assert r.rows("pending_requests", "pending_id") == initial
+    assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
+    assert r.rows("budget_reservations", "status") == []
+    prefix = "TPK" if reservations == "1" else "TIP"
+    approval["messages"][-1]["content"] = f"[{prefix}: allow=once reroute=skip] continue"
+    assert r.post(approval).status_code == 200
+    assert (r.sent, r.holds, r.handoffs) == ([stored], ["consumed"], [])
+    assert json.loads(r.sent[0]) == original
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("omit", [False, True])
+def test_held_pause_checks_file_names_on_the_original_request(rig, monkeypatch, wrapped, omit):
+    from tokenpak.proxy import reroute
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    original = _request()
+    first = _error(r.post(original))
+    assert first["type"] == SOFT
+
+    check = reroute._check_request
+    inspected = []
+
+    def inspect(body, *args, **kwargs):
+        if body == original:
+            inspected.append(True)
+            if omit:
+                raise ValueError("omit request details")
+        return check(body, *args, **kwargs)
+
+    monkeypatch.setattr(reroute, "_check_request", inspect)
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    reply = _request(messages=[{"role": "user", "content": "yes"}])
+    error = _error(r.post(reply))
+    assert error["type"] == ERR_REROUTE_RECOMMENDED
+    assert error["pending_id"] == first["pending_id"]
+    assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
+    assert not error["seed_prompt"] and not error["handoff_pak_path"]
+    drift = error["topic_drift"]
+    if omit:
+        assert drift["history_files"] == drift["new_files"] == []
+        assert "billing_ledger.py" not in json.dumps(error)
+        assert reroute.OMITTED_REASON in error["reasons"]
+    else:
+        assert "billing_ledger.py" in drift["history_files"]
+        assert reroute.OMITTED_REASON not in error["reasons"]
+    assert inspected
+
+
+@pytest.mark.parametrize("reply", ["no", "[TPK: cancel]", "[TIP: allow=once reroute=skip] no"])
+def test_wrapped_cancel_does_not_pause_or_write_a_handoff(rig, monkeypatch, reply):
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    approval = _request()
+    approval["messages"].append({"role": "user", "content": reply})
+    assert r.post(approval).status_code == 200
+    assert (r.sent, r.holds, r.handoffs) == ([], ["discarded"], [])
+
+
+@pytest.mark.parametrize("suffix", ["continue", "Use the original request."])
+def test_short_combined_reply_releases_exactly_the_wrapped_hold(rig, monkeypatch, suffix):
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    reply = f"[TPK: allow=once reroute=skip] {suffix}"
+    assert r.post(_request(messages=[{"role": "user", "content": reply}])).status_code == 200
+    assert (r.sent, r.holds, r.handoffs) == ([stored], ["consumed"], [])
+    assert r.audits == ["block", "replay"]
+    # Settlement completes after the response has reached the client.
+    for _ in range(200):
+        if r.rows("budget_reservations", "status") == ["settled"]:
+            break
+        time.sleep(0.01)
+    assert r.rows("budget_reservations", "status") == ["settled"]
+    assert r.rows("budget_reservations", "reserved_input_tokens")[0] > 10000
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_repeated_approval_cannot_copy_its_skip_to_the_next_hold(rig, monkeypatch, wrapped):
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    reply = _request()
+    reply["messages"].append({"role": "user", "content": "[TPK: allow=once reroute=skip] continue"})
+    assert r.post(reply).status_code == 200
+    second = _error(r.post(reply))
+    assert second["type"] == SOFT
+    yes = _request(messages=[{"role": "user", "content": "yes"}])
+    pause = _error(r.post(yes))
+    assert pause["type"] == ERR_REROUTE_RECOMMENDED
+    assert pause["pending_id"] == second["pending_id"]
+    assert (r.sent, sorted(r.holds), r.handoffs) == ([stored], ["consumed", "pending"], [])
+
+
+@pytest.mark.parametrize("initial", ["gpt-4o-mini", "gpt-4o"])
+def test_spent_skip_is_not_saved_when_the_hook_changes_the_model(rig, monkeypatch, initial):
+    def hook(body, _model, _trace):
+        data = json.loads(body)
+        data["model"] = "gpt-4o"
+        return json.dumps(data).encode(), 100, 100, 0
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig(hook)
+    first = _error(r.post(_request(model=initial)))
+    assert first["type"] == SOFT
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    reply = _request(model="gpt-4o-mini")
+    reply["messages"].append({"role": "user", "content": "[TPK: allow=once reroute=skip] continue"})
+    assert r.post(reply).status_code == 200
+    second = _error(r.post(reply))
+    assert second["type"] == SOFT and second["pending_id"] != first["pending_id"]
+    assert all(len(json.loads(route)) == 3 for route in r.rows("pending_requests", "held_route"))
+    pause = _error(r.post(_request("yes", model="gpt-4")))
+    assert pause["type"] == ERR_REROUTE_RECOMMENDED
+    assert pause["pending_id"] == second["pending_id"]
+    assert (r.sent, sorted(r.holds), r.handoffs) == ([stored], ["consumed", "pending"], [])
+
+
+def test_wrapped_forward_strips_the_first_block_when_the_reply_is_merged(rig, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    r = rig()
+    assert _error(r.post(_request("[TPK: reroute=skip] Go on.")))["type"] == SOFT
+    monkeypatch.setattr(
+        guard, "evaluate", lambda body, *_a, **_k: guard.GuardOutcome(kind="forward", body=body)
+    )
+    reply = _request()
+    blocks = [
+        {"type": "text", "text": "[TPK: reroute=skip] Go on."},
+        {"type": "text", "text": "Please elaborate."},
+    ]
+    reply["messages"][-1]["content"] = blocks
+    assert r.post(reply).status_code == 200
+    blocks[0]["text"] = "Go on."
+    assert [json.loads(raw) for raw in r.sent] == [reply]
+    assert r.holds == ["pending"]
+
+
+def test_wrapped_replay_matching_the_stripped_reply_creates_no_handoff(rig, monkeypatch):
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    r = rig()
+    assert _error(r.post(_request("[TPK: reroute=skip] Go on.")))["type"] == SOFT
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+    assert r.post(_request("[TPK: allow=once reroute=skip] Go on.")).status_code == 200
+    assert (r.sent, r.holds, r.handoffs) == ([stored], ["consumed"], [])
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("second_is_retry", [False, True])
+def test_spent_combined_reply_cannot_change_another_pending_hold(
+    rig, monkeypatch, wrapped, second_is_retry
+):
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    first = _error(r.post(_request()))
+    [blob] = r.rows("pending_requests", "raw_request_blob")
+    reply = _request()
+    reply["messages"].append({"role": "user", "content": "[TPK: allow=once reroute=skip] continue"})
+    turn = approval_turn(json.dumps(reply).encode())
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    assert r.post(reply).status_code == 200
+    assert r.rows("expired_approval_uses", "reply_hash").count(turn) == 1
+
+    # A separate question exercises an attempted approval. A hold created by
+    # the retry itself makes the next copy a resend of that pending question.
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    second = _error(r.post(reply if second_is_retry else _request("Write a poem about the ocean.")))
+    assert second["type"] == SOFT and second["pending_id"] != first["pending_id"]
+    uses = sorted(r.rows("expired_approval_uses", "reply_hash"))
+    assert (f"{second['pending_id']}:{turn}" in uses) is second_is_retry
+    routes = sorted(r.rows("pending_requests", "held_route"))
+    assert all(len(json.loads(route)) == 3 for route in routes)
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    retry = _error(r.post(reply))
+    assert retry["pending_id"] == second["pending_id"]
+    yes = _request(messages=[{"role": "user", "content": "yes"}])
+    pause = _error(r.post(yes))
+    assert (pause["type"], pause["pending_id"]) == (ERR_REROUTE_RECOMMENDED, second["pending_id"])
+    assert sorted(r.rows("expired_approval_uses", "reply_hash")) == uses
+    assert sorted(r.rows("pending_requests", "held_route")) == routes
+    assert r.rows("context_approvals", "scope_key") == []
+    assert (r.sent, sorted(r.holds), r.handoffs) == (
+        [gzip.decompress(blob)],
+        ["consumed", "pending"],
+        [],
+    )
+    assert r.audits.count("replay") == 1
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_short_approval_rechecks_the_held_body(rig, monkeypatch, wrapped):
+    """A new turn with only 'yes' has no costly history of its own."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    reply = _request(messages=[{"role": "user", "content": "yes"}])
+    assert _error(r.post(reply))["type"] == ERR_REROUTE_RECOMMENDED
+    assert (r.sent, r.holds) == ([], ["pending"])
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "advise")
+    assert r.post(reply).status_code == 200
+    assert r.holds == ["consumed"] and len(r.sent) == 1
+
+
+@pytest.mark.parametrize("status", [402, 503])
+def test_wrapped_lookup_exception_preserves_the_hold(rig, monkeypatch, status):
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+
+    def fail(*_args, **_kwargs):
+        if status == 503:
+            raise sqlite3.OperationalError("database is locked")
+        raise RuntimeError("private lookup details")
+
+    monkeypatch.setattr(guard, "_evaluator_bodies", fail)
+    reply = _request()
+    reply["messages"].append({"role": "user", "content": "yes"})
+    response = r.post(reply)
+    assert response.status_code == status and "private lookup details" not in response.text
+    assert response.json()["error"]["retryable"] is (status == 503)
+    assert (r.sent, r.holds, r.handoffs) == ([], ["pending"], [])
+
+
+def test_wrapped_fresh_turn_keeps_the_stripped_input(rig, monkeypatch):
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    r = rig()
+    assert _error(r.post(_request("[TIP: allow=once] Go on.")))["type"] == SOFT
+    held = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+    assert json.loads(held) == _request("Go on.")
+    assert (r.sent, r.holds, r.handoffs) == ([], ["pending"], [])
+
+
+@pytest.mark.parametrize("returned", ["body", "none"])
+def test_passthrough_evaluator_never_sends_the_reroute_directive(rig, monkeypatch, returned):
+    def passthrough(body, *_args, **_kwargs):
+        return guard.GuardOutcome(kind="forward", body=body if returned == "body" else None)
+
+    monkeypatch.setattr(guard, "evaluate", passthrough)
+    r = rig()
+    assert r.post(_request("[TPK: reroute=skip] Go on.")).status_code == 200
+    assert len(r.sent) == 1 and json.loads(r.sent[0]) == _request("Go on.")
+
+
+def test_forwarding_the_reply_instead_of_the_hold_keeps_the_reply_pause(rig, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    monkeypatch.setattr(
+        guard, "evaluate", lambda body, *_a, **_k: guard.GuardOutcome(kind="forward", body=body)
+    )
+    reply = _request()
+    reply["messages"].append({"role": "user", "content": "no"})
+    assert _error(r.post(reply))["type"] == ERR_REROUTE_RECOMMENDED
+    assert (r.sent, r.holds) == ([], ["pending"])
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_mandatory_limit_precedes_a_new_replay_pause(rig, monkeypatch, wrapped):
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "advise")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    monkeypatch.setenv("TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT", "10")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    approval = _request(messages=[{"role": "user", "content": "yes"}])
+    assert _error(r.post(approval))["type"] == HARD
+    assert (r.sent, r.holds) == ([], ["pending"])
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize(
+    "limit",
+    [
+        "session_cap",
+        "durable_session_cap",
+        "agent_dollar_cap",
+        "agent_token_cap",
+        "explicit_fleet_dollar_cap",
+        "explicit_fleet_token_cap",
+        "durable_reservation_cap",
+    ],
+)
+def test_new_cap_precedes_a_replay_pause(rig, monkeypatch, wrapped, limit):
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "advise")
+    if limit == "durable_session_cap":
+        monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "1")
+        limit = "session_cap"
+    settings, model, headers, expected, audits = _LIMITS[limit]
+    r = rig()
+    assert _error(r.post(_request(model=model), **headers))["type"] == SOFT
+    initial = list(r.audits)
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    approval = _request(model=model, messages=[{"role": "user", "content": "yes"}])
+    error = _error(r.post(approval, **headers))
+    assert (r.sent, r.holds) == ([], ["pending"])
+    assert (error["type"], r.audits[len(initial) :]) == (expected, audits)
+    if expected == SOFT:
+        assert error["reason"] == "session_cumulative_cost_exceeded"
+    assert rolling_caps._INFLIGHT == {}
+    assert r.rows("budget_reservations", "status") == []
+    assert r.handoffs == []
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("long_reply", [False, True])
+def test_durable_refusal_preserves_approval_when_skipping_a_pause(
+    rig, monkeypatch, wrapped, long_reply
+):
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "advise")
+    settings, model, headers, expected, audits = _LIMITS["durable_reservation_cap"]
+    r = rig()
+    assert _error(r.post(_request(model=model), **headers))["type"] == SOFT
+    initial = list(r.audits)
+    pending = r.rows("pending_requests", "pending_id")
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    approval = _request(model=model)
+    if not long_reply:
+        approval["messages"] = []
+    approval["messages"].append(
+        {"role": "user", "content": "[TPK: allow=once reroute=skip] continue"}
+    )
+    error = _error(r.post(approval, **headers))
+    assert error["type"] == expected
+    assert r.sent == []
+    assert (r.holds, r.audits[len(initial) :]) == (["pending"], audits)
+    assert r.rows("pending_requests", "pending_id") == pending
+    assert r.rows("budget_reservations", "status") == []
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_last_no_in_merged_approval_cancels_without_pausing(rig, monkeypatch, wrapped):
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "advise")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    approval = _request()
+    approval["messages"].append(
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "[TPK: allow=once] continue"},
+                {"type": "text", "text": "no"},
+            ],
+        }
+    )
+    response = r.post(approval)
+    assert (response.status_code, r.sent, r.holds, r.handoffs) == (200, [], ["discarded"], [])
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_local_estimate_of_a_hold_never_pauses_for_reroute(rig, monkeypatch, wrapped):
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "advise")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    reply = _request(messages=[{"role": "user", "content": "[TPK: estimate=on] yes"}])
+    response = r.post(reply)
+    assert (response.status_code, r.sent, r.holds, r.handoffs) == (200, [], ["pending"], [])
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_fresh_wrapped_directive_is_stripped_before_a_prefix_transform(rig, monkeypatch, held):
+    _wrap_evaluate(monkeypatch)
+    if held:
+        monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+
+    def prefix(body, _model, _trace):
+        data = json.loads(body)
+        message = data["messages"][-1]
+        message["content"] = "[VAULT_CTX] " + message["content"]
+        return json.dumps(data).encode(), 100, 100, 0
+
+    r = rig(prefix)
+    response = r.post(_request("[TPK: reroute=skip] Go on."))
+    if held:
+        assert _error(response)["type"] == SOFT
+        route = json.loads(r.rows("pending_requests", "held_route")[0])
+        assert route[3:] == ["reroute=skip"]
+        chosen = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+    else:
+        assert response.status_code == 200
+        (chosen,) = r.sent
+    assert json.loads(chosen)["messages"][-1]["content"] == "[VAULT_CTX] Go on."
+
+
+@pytest.mark.parametrize("mode", ["advise", "enforce"])
+def test_wrapped_directive_before_prefix_with_pending_hold(rig, monkeypatch, mode):
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+
+    def prefix(body, _model, _trace):
+        data = json.loads(body)
+        message = data["messages"][-1]
+        message["content"] = "[VAULT_CTX] " + message["content"]
+        return json.dumps(data).encode(), 100, 100, 0
+
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+    r.proxy.request_hook = prefix
+    monkeypatch.setattr(
+        guard, "evaluate", lambda body, *_a, **_k: guard.GuardOutcome(kind="forward", body=body)
+    )
+    reply = _request(messages=[{"role": "user", "content": "[TPK: reroute=skip] Go on."}])
+    assert r.post(reply).status_code == 200
+    (sent,) = r.sent
+    assert r.holds == ["pending"]
+    assert json.loads(sent)["messages"][-1]["content"] == "[VAULT_CTX] Go on."
+
+
+@pytest.mark.parametrize("mode", ["advise", "off"])
+def test_optional_reroute_numeric_overflow_does_not_block_replay(rig, monkeypatch, tmp_path, mode):
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    before = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"reroute": {"min_savings_usd": 10**400}}), encoding="utf8")
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(config))
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+    reply = _request(messages=[{"role": "user", "content": "yes"}])
+    assert r.post(reply).status_code == 200
+    assert (r.sent, r.holds) == ([before], ["consumed"])
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_held_model_no_longer_recommends_reroute_but_still_has_a_cap(rig, monkeypatch, wrapped):
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    def change_model_only(body, _model, _trace):
+        data = json.loads(body)
+        data["model"] = "gpt-4o-mini"
+        return json.dumps(data).encode(), 100, 100, 0
+
+    r = rig(change_model_only)
+    headers = {"X_TokenPak_Agent": "builder"}
+    assert _error(r.post(_request(), **headers))["type"] == SOFT
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_AGENT_TOKENS", "1000")
+    reply = _request()
+    reply["messages"].append({"role": "user", "content": "yes"})
+    assert _error(r.post(reply, **headers))["type"] == RESERVED
+    assert (r.sent, r.holds, r.audits[-1]) == ([], ["pending"], "reservation_block")
+
+
+def test_unknown_hold_metadata_never_skips_a_replay_pause(rig, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "advise")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    route = json.loads(r.rows("pending_requests", "held_route")[0])
+    assert len(route) == 3
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET held_route=?", (json.dumps([*route, True]),))
+        db.commit()
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    approval = _request(messages=[{"role": "user", "content": "yes"}])
+    assert _error(r.post(approval))["type"] == ERR_REROUTE_RECOMMENDED
+    assert (r.sent, r.holds) == ([], ["pending"])
+
+
+def test_explicit_skip_is_bound_to_the_original_destination(rig, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    r = rig()
+    assert _error(r.post(_request("[TIP: reroute=skip] Go on.")))["type"] == SOFT
+    approval = _request(messages=[{"role": "user", "content": "yes"}])
+    original = r.url
+    r.url = original + "?other=1"
+    assert _error(r.post(approval))["type"] == "tokenpak_guard_replay_route_mismatch"
+    assert (r.holds, r.sent) == (["pending"], [])
+    r.url = original
+    assert r.post(approval).status_code == 200
+    assert len(r.sent) == 1 and r.holds == ["consumed"]
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("mode", ["off", "advise", "enforce"])
+def test_replay_when_the_monitor_path_is_unavailable(rig, monkeypatch, mode, wrapped):
+    """An optional forecast cannot strand an approved request or block a local estimate."""
+    from tokenpak.proxy import config
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+
+    def unavailable():
+        raise PermissionError("monitor directory unavailable")
+
+    def reply(text):
+        return r.post(_request(messages=[{"role": "user", "content": text}]))
+
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+    # Remove the fixture's fixed path to exercise the dynamic module attribute.
+    monkeypatch.delattr(config, "MONITOR_DB")
+    monkeypatch.setattr(config, "_resolve_monitor_db", unavailable)
+    assert reply("[TPK: estimate=on] yes").status_code == 200
+    assert (r.holds, r.sent) == (["pending"], [])
+    response = reply("yes")
+    if mode == "enforce":
+        assert response.status_code == 402
+        assert (r.holds, r.sent) == (["pending"], [])
+        response = reply("[TPK: allow=once reroute=skip] continue")
+    assert response.status_code == 200
+    assert (r.holds, r.sent, r.handoffs) == (["consumed"], [stored], [])
+
+
+def test_replay_forecast_error_preserves_the_hold(rig, monkeypatch):
+    from tokenpak.proxy import reroute
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("forecast unavailable")
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    monkeypatch.setattr(reroute, "evaluate_reroute", unavailable)
+    approval = _request(messages=[{"role": "user", "content": "yes"}])
+    assert r.post(approval).status_code == 402
+    assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
+
+
+@pytest.fixture
+def replay_checks(monkeypatch):
+    """Keep the real route and forecast checks, recording their order for the held ID."""
+    seen = []
+    route = held_route.refuse_other_route
+    pause = held_route._replay_pause
+
+    def check_route(held, *args):
+        seen.append(("route", held.pending_id))
+        return route(held, *args)
+
+    def check_pause(held, *args):
+        seen.append(("pause", held.pending_id))
+        return pause(held, *args)
+
+    monkeypatch.setattr(held_route, "refuse_other_route", check_route)
+    monkeypatch.setattr(held_route, "_replay_pause", check_pause)
+    return seen
+
+
+@pytest.mark.parametrize("durable", ["0", "1"])
+def test_cross_model_hold_rechecks_enforced_reroute_on_held_bytes(
+    rig, monkeypatch, durable, replay_checks
+):
+    """The inbound model has no hold. Only the final model can find the original request."""
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", durable)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    def change_model_only(body, _model, _trace):
+        data = json.loads(body)
+        data["model"] = "gpt-4o"
+        return json.dumps(data).encode(), 100, 100, 0
+
+    r = rig()
+    original = _request()
+    assert _error(r.post(original))["type"] == SOFT
+    [pending] = r.rows("pending_requests", "pending_id")
+    [blob] = r.rows("pending_requests", "raw_request_blob")
+    held = gzip.decompress(blob)
+    assert json.loads(held) == original
+
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    r.proxy.request_hook = change_model_only
+    reply = _request(model="gpt-4o-mini", messages=[{"role": "user", "content": "yes"}])
+    error = _error(r.post(reply))
+    assert (error["type"], error["pending_id"]) == (ERR_REROUTE_RECOMMENDED, pending)
+    assert replay_checks == [("route", pending), ("pause", pending)]
+    assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
+    assert r.rows("budget_reservations", "status") == []
+    reply["messages"][0]["content"] = "[TPK: allow=once reroute=skip] continue"
+    assert r.post(reply).status_code == 200
+    assert (r.holds, r.sent, r.handoffs) == (["consumed"], [held], [])
+
+
+@pytest.mark.parametrize("durable", ["0", "1"])
+def test_wrapped_combined_approval_on_the_final_model(rig, monkeypatch, durable):
+    """The inbound model has no hold. Only the final model can find the original request."""
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", durable)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    def change_model_only(body, _model, _trace):
+        data = json.loads(body)
+        data["model"] = "gpt-4o"
+        return json.dumps(data).encode(), 100, 100, 0
+
+    r = rig()
+    original = _request()
+    assert _error(r.post(original))["type"] == SOFT
+    [pending] = r.rows("pending_requests", "pending_id")
+    [blob] = r.rows("pending_requests", "raw_request_blob")
+    held = gzip.decompress(blob)
+    assert json.loads(held) == original
+
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    r.proxy.request_hook = change_model_only
+    reply = _request(model="gpt-4o-mini", messages=[{"role": "user", "content": "yes"}])
+    reply["messages"][0]["content"] = "[TPK: allow=once reroute=skip] continue"
+    assert r.post(reply).status_code == 200
+    assert (r.holds, r.sent, r.handoffs) == (["consumed"], [held], [])
+
+
+def test_cross_model_approval_uses_the_held_models_forecast(rig, monkeypatch):
+    from tokenpak.proxy import reroute
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    def change_model_only(body, _model, _trace):
+        data = json.loads(body)
+        data["model"] = "gpt-4o-mini"
+        return json.dumps(data).encode(), 100, 100, 0
+
+    r = rig(change_model_only)
+    assert _error(r.post(_request()))["type"] == SOFT
+    [blob] = r.rows("pending_requests", "raw_request_blob")
+    held = gzip.decompress(blob)
+    forecasts = []
+    evaluate = reroute.evaluate_reroute
+
+    def observe(data, **kwargs):
+        result = evaluate(data, **kwargs)
+        if data == json.loads(held):
+            forecasts.append((result.action, result.savings_usd, kwargs["config"].min_savings_usd))
+        return result
+
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    monkeypatch.setattr(reroute, "evaluate_reroute", observe)
+    response = r.post(_request(messages=[{"role": "user", "content": "yes"}]))
+    [forecast] = forecasts
+    action, savings, threshold = forecast
+    assert action == "continue" and savings < threshold
+    assert response.status_code == 200
+    assert (r.holds, r.sent, r.handoffs) == (["consumed"], [held], [])
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("mode", ["off", "enforce"])
+def test_legacy_hold_without_destination_retires_before_replay(
+    rig, monkeypatch, wrapped, mode, replay_checks
+):
+    """An upgraded hold has no destination. It must be retired before reroute or approval."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    original = _request()
+    assert _error(r.post(original))["type"] == SOFT
+    [old] = r.rows("pending_requests", "pending_id")
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        [column] = [
+            row
+            for row in db.execute("PRAGMA table_info(pending_requests)")
+            if row[1] == "held_route"
+        ]
+        assert column[2:5] == ("TEXT", 1, "''")
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("UPDATE pending_requests SET held_route = NULL")
+        db.execute("UPDATE pending_requests SET held_route = ''")
+        db.commit()
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+    reply = _request(messages=[{"role": "user", "content": "yes"}])
+    error = _error(r.post(reply))
+    assert error["type"] == "tokenpak_guard_replay_route_mismatch"
+    assert error["pending_id"] == old and "dropped" in error["message"]
+    assert replay_checks == [("route", old)]
+    assert (r.holds, r.sent, r.handoffs) == (["retired"], [], [])
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    assert _error(r.post(original))["type"] == SOFT
+    assert sorted(r.holds) == ["pending", "retired"]
+    assert len(set(r.rows("pending_requests", "pending_id"))) == 2
+    assert r.sent == []
+
+
+@pytest.mark.parametrize("mandatory", [False, True])
+def test_wrapped_reply_refusal_releases_the_evaluator_ticket(rig, monkeypatch, mandatory):
+    """A wrapper can choose the reply itself after acquiring a rolling spend ticket."""
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    tickets = []
+
+    def forward_reply(body, *_args, **_kwargs):
+        ticket = rolling_caps.admit_pending_spend("agent", 0.1, 100, 0)
+        tickets.append(ticket)
+        return guard.GuardOutcome(kind="forward", body=body, admission_ticket=ticket)
+
+    monkeypatch.setattr(guard, "evaluate", forward_reply)
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    if mandatory:
+        monkeypatch.setenv("TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT", "10")
+    reply = _request()
+    reply["messages"].append({"role": "user", "content": "no"})
+    error = _error(r.post(reply))
+    assert error["type"] == (HARD if mandatory else ERR_REROUTE_RECOMMENDED)
+    [ticket] = tickets
+    assert rolling_caps.get_admitted_projection(ticket) is None
+    assert r.rows("budget_reservations", "status") == []
+    assert r.rows("budget_guard_coverage", "state") == ["unsent", "unsent"]
+    assert (r.holds, r.sent) == (["pending"], [])
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("scope", ["15m", "session"])
+def test_time_scoped_approval_cannot_supply_the_one_request_reroute_choice(
+    rig, monkeypatch, wrapped, scope
+):
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    reply = _request(
+        messages=[{"role": "user", "content": f"[TPK: allow={scope} reroute=skip] continue"}]
+    )
+    error = _error(r.post(reply))
+    assert error["type"] == ERR_REROUTE_RECOMMENDED
+    assert error["bypass_directive"] == "[TPK: allow=once reroute=skip]"
+    assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
+    assert r.rows("context_approvals", "scope_key") == []
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
@@ -383,10 +1207,27 @@ def test_a_replay_that_is_found_late_writes_no_handoff(
     held = _request()
     assert _error(r.post(held))["type"] == SOFT
     assert (r.holds, r.handoffs) == (["pending"], [])
+    from tokenpak.proxy import reroute
+
+    stored = json.loads(gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0]))
+    forecasts = []
+    evaluate = reroute.evaluate_reroute
+
+    def observe(data, **kwargs):
+        forecast = evaluate(data, **kwargs)
+        if data == stored:
+            forecasts.append(forecast.action)
+        return forecast
+
+    monkeypatch.setattr(reroute, "evaluate_reroute", observe)
     held["messages"].append({"role": "user", "content": "yes"})
-    assert r.post(held).status_code == 200
+    result = r.post(held)
+    assert result.status_code == 200
     assert (len(r.sent), r.holds, r.handoffs) == (1, ["consumed"], [])
     assert json.loads(r.sent[0])["messages"][-1]["content"] != "yes"
+    assert forecasts == ["reroute" if wrapped else "continue"]
+    assert result.headers["X-TokenPak-Reroute"] == forecasts[0]
+    assert "X-TokenPak-Reroute-Handoff-Path" not in result.headers
 
 
 @pytest.mark.parametrize("last", ["Go on.", "[TPK: reroute=skip] Go on."])
@@ -591,11 +1432,14 @@ def test_session_that_changes_its_agent_counts_at_once(tmp_path: Path):
     assert (cost("planner"), cost("builder")) == (0.0, 1.09)
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("chunks,expected", [(600, HARD), (30, "tokenpak_spend_guard_reprompt")])
 def test_hard_stop_answers_before_the_question_of_another_hold(
-    rig, monkeypatch: pytest.MonkeyPatch, chunks: int, expected: str
+    rig, monkeypatch: pytest.MonkeyPatch, chunks: int, expected: str, wrapped: bool
 ):
     """A transform moves the request to a model that has a waiting hold."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
     monkeypatch.setenv("TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT", "60")
     small = _request("Delete the old ledger.", model="gpt-4")
@@ -924,7 +1768,10 @@ def test_reservation_that_a_failed_cleanup_left_ends_at_its_time_limit(
         def acquire(self, timeout: float = 0) -> bool:
             return False
 
+    cleanup_attempted = threading.Event()
+
     def fail(*_args: Any) -> None:
+        cleanup_attempted.set()
         raise sqlite3.OperationalError("database is locked")
 
     r = rig()
@@ -932,9 +1779,46 @@ def test_reservation_that_a_failed_cleanup_left_ends_at_its_time_limit(
         mp.setattr(server_module, "_get_upstream_semaphore", lambda *_a: Full())
         mp.setattr(ReservationStore, "release_unsent", fail)
         assert r.post(_request()).status_code == 503
+        # The handler can send the 503 before it calls release_unsent.
+        # Keep the simulated lock in place until that cleanup actually runs.
+        assert cleanup_attempted.wait(10), "handler did not attempt reservation cleanup"
     assert r.rows("budget_reservations", "status") == ["active"]
     assert _error(r.post(_request()))["type"] == RESERVED
     with closing(sqlite3.connect(tmp_path / "guard.db")) as conn:
         conn.execute("UPDATE budget_reservations SET expires_at = ?", (time.time() - 1,))
         conn.commit()
     assert r.post(_request()).status_code == 200
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("reservations", ["0", "1"])
+@pytest.mark.parametrize("mode", ["advise", "off", "unavailable"])
+def test_replay_advice_uses_held_request(rig, monkeypatch, wrapped, reservations, mode):
+    """A short reply must not supply the forecast for the longer approved request."""
+    from tokenpak.proxy import reroute
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off" if mode == "off" else "advise")
+    if mode == "unavailable":
+
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("forecast unavailable")
+
+        monkeypatch.setattr(reroute, "evaluate_reroute", unavailable)
+    approval = _request(messages=[{"role": "user", "content": "yes"}])
+    result = r.post(approval)
+    assert result.status_code == 200
+    assert (r.holds, r.sent, r.handoffs) == (["consumed"], [stored], [])
+    if mode == "advise":
+        assert result.headers["X-TokenPak-Reroute"] == "reroute"
+        assert result.headers["X-TokenPak-Reroute-Mode"] == "advise"
+        assert "X-TokenPak-Reroute-Handoff-Path" not in result.headers
+    else:
+        assert not any(name.lower().startswith("x-tokenpak-reroute") for name in result.headers)
