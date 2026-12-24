@@ -31,6 +31,13 @@ def log_file(tmp_path, monkeypatch):
         "2023-12-31T23:59:59.9+00:00",
         "2023-12-31T23:59:59.123456789+00:00",
         "2024-01-01T00:30:00+01:00",
+        "2024-01-01T00:30:00+01",
+        "2024-01-01T00:30:00+0100",
+        "2024-01-01T00:30:00.5+0100",
+        "2024-01-01T00:00:00+01:00:30.5",
+        "2023-12-31T23:59:59,5Z",
+        "2023-12-31T23:59Z",
+        "2024-01-01T00:00:00+00:00:00.5",
         "2023-12-31T23:59:59",
     ],
 )
@@ -48,6 +55,13 @@ def test_get_error_logs_includes_cutoff_and_keeps_original_timestamps(log_file):
         "2024-01-01T00:00:00.123456789+00:00",
         "2023-12-31T19:00:00.5-05:00",
         "2023-12-31T19:00:00-05:00",
+        "2024-01-01T01:00:00+01",
+        "2024-01-01T01:00:00+0100",
+        "2024-01-01T01:00:00.5+0100",
+        "2024-01-01T01:00:30.5+01:00:30.5",
+        "2024-01-01T00:00:00,5Z",
+        "2024-01-01T00:00Z",
+        "2023-12-31T23:59:59.75-00:00:00.5",
         "2024-01-01T00:00:00",
     ]
     log_file.write_text(
@@ -58,10 +72,22 @@ def test_get_error_logs_includes_cutoff_and_keeps_original_timestamps(log_file):
 
 
 def test_get_error_logs_keeps_unknown_dates_but_filters_error_type(log_file):
-    stamps = [None, 0, "invalidZ", "2020-01-01Z", "2020-01-01T00:00:00ZZ", "2020-13-01T00:00:00Z"]
+    stamps = [
+        None,
+        0,
+        "invalidZ",
+        "2020-01-01Z",
+        "2020-01-01T00:00:00ZZ",
+        "2020-13-01T00:00:00Z",
+        "2020-01-01X00:00:00+00:00",
+        "2020-01-01\ud80000:00:00+00:00",
+    ]
     rows = [{"error_type": "ValueError", "timestamp": stamp} for stamp in stamps]
     rows.extend([{"error_type": "ValueError"}, {"error_type": "KeyError"}])
-    log_file.write_text("bad json\n\n" + "\n".join(map(json.dumps, rows)), encoding="utf-8")
+    log_file.write_text(
+        "bad json\n\n" + "\n".join(json.dumps(r, ensure_ascii=True) for r in rows),
+        encoding="utf-8",
+    )
 
     records = error_logger.get_error_logs(days=7, error_type="ValueError")
     assert [record.timestamp for record in records] == [*stamps, ""]
