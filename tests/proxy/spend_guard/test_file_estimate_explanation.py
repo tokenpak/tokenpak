@@ -523,3 +523,140 @@ def test_proxy_returns_the_breakdown_and_preserves_approved_wire_bytes(
         "prior_provider_input_tokens": None,
     }
     assert "synthetic-private" not in blocked.body.decode()
+
+
+def test_earlier_hold_expired_message_requires_live_pending_and_approval(cfg):
+    """V1: earlier_hold_expired override never says 'reply yes' without a live approvable hold."""
+    import sqlite3
+
+    from tokenpak.proxy.tokenpak_guard import block_response
+    from tokenpak.proxy.tokenpak_guard.contracts import PreflightDecision, RiskEstimate
+
+    risk = RiskEstimate(
+        model=MODEL,
+        current_context_tokens=0,
+        request_tokens=200_001,
+        projected_input_tokens=200_001,
+        projected_output_tokens=50,
+        projected_cost_usd=0.6,
+        cache_hit_ratio=0.0,
+        rates={"input": 3.0, "output": 15.0, "cached": 0.3},
+        unreadable_input_tokens=200_000,
+    )
+    # Without a live pending row or approval, never instruct the user to reply yes.
+    for req_approval in (False, True):
+        dec = PreflightDecision(
+            decision="block",
+            reason="earlier_hold_expired",
+            requires_approval=req_approval,
+            risk=risk,
+        )
+        body = json.loads(block_response.block(dec, pending=None))["error"]
+        assert "The earlier hold expired" not in body["message"]
+        if not req_approval:
+            assert "reply yes" not in body["message"].lower()
+
+    # Live expired hold that grew >10% preserves the expired-hold message AND breakdown.
+    first = request(FILE, text="x" * 400)
+    held = run(first, cfg)
+    assert held.kind == "block" and held.pending_id is not None
+    with sqlite3.connect(cfg.audit_db_path) as db:
+        db.execute("UPDATE pending_requests SET expires_at = 0, status = 'expired'")
+    grown = request(FILE, text="x" * 160_000)
+    grown["messages"] += [
+        {"role": "assistant", "content": "approve?"},
+        {"role": "user", "content": "yes"},
+    ]
+    reheld = orchestrator.evaluate(json.dumps(grown).encode(), MODEL, "s", {}, config=cfg)
+    assert reheld.kind == "block" and reheld.pending_id is not None
+    err = json.loads(reheld.response_body)["error"]
+    assert err["reason"] == "earlier_hold_expired"
+    assert "The earlier hold expired" in err["message"]
+    assert err["input_breakdown"]["allowance_tokens"] == 200_000
+
+
+def test_describe_input_is_crash_proof_and_handles_singular_and_thought_signatures():
+    """V2 + V4 + grammar: _describe_input never raises, keeps thought signatures, scopes hard text."""
+    from tokenpak.proxy.tokenpak_guard import block_response
+    from tokenpak.proxy.tokenpak_guard.contracts import PreflightDecision, RiskEstimate
+
+    one_allowance = RiskEstimate(
+        model=MODEL,
+        current_context_tokens=0,
+        request_tokens=2,
+        projected_input_tokens=2,
+        projected_output_tokens=50,
+        projected_cost_usd=0.001,
+        cache_hit_ratio=0.0,
+        rates={"input": 3.0, "output": 15.0, "cached": 0.3},
+        unreadable_input_tokens=1,
+    )
+    # V2: malformed or partial response dicts never raise KeyError/TypeError.
+    for malformed in (None, {}, {"message": 123}, {"type": block_response.ERR_BLOCKED}):
+        block_response._describe_input(malformed, one_allowance, 1)
+
+    # Singular grammar + Gemini thought signatures retained.
+    payload = {"type": block_response.ERR_BLOCKED, "message": "Blocked."}
+    block_response._describe_input(payload, one_allowance, None)
+    assert "1 token is an allowance for files, images, thought signatures" in payload["message"]
+
+    # V4: hard-block without-allowance sentence appears ONLY for allowance-excluding hard reasons.
+    custom_hard = PreflightDecision(
+        decision="hard_block",
+        reason="custom_non_allowance_hard_stop",
+        requires_approval=False,
+        risk=one_allowance,
+    )
+    custom_body = json.loads(block_response.hard_block(custom_hard))["error"]
+    assert custom_body["input_breakdown"]["allowance_tokens"] == 1
+    assert "even without the allowance" not in custom_body["message"]
+
+    token_hard = PreflightDecision(
+        decision="hard_block",
+        reason="projected_exceeds_context_window_hard_stop",
+        requires_approval=False,
+        risk=one_allowance,
+    )
+    token_body = json.loads(block_response.hard_block(token_hard))["error"]
+    assert "even without the allowance" in token_body["message"]
+
+
+def test_request_accounting_admit_preserves_prior_count_on_precomputed_hard_block(cfg):
+    from types import SimpleNamespace
+
+    from tokenpak.proxy.tokenpak_guard.contracts import PreflightDecision, RiskEstimate
+    from tokenpak.proxy.tokenpak_guard.request_accounting import RequestAccounting
+
+    acct = RequestAccounting(SimpleNamespace(_guard_serving_basis=None), {})
+    acct.config = cfg
+    risk = RiskEstimate(
+        model=MODEL,
+        current_context_tokens=0,
+        request_tokens=400_000,
+        projected_input_tokens=400_000,
+        projected_output_tokens=50,
+        projected_cost_usd=1.2,
+        cache_hit_ratio=0.0,
+        rates={"input": 3.0, "output": 15.0, "cached": 0.3},
+        unreadable_input_tokens=200_000,
+    )
+    hard_dec = PreflightDecision(
+        decision="hard_block",
+        reason="projected_exceeds_context_window_hard_stop",
+        requires_approval=False,
+        risk=risk,
+    )
+    outcome = acct.admit(
+        b"{}",
+        MODEL,
+        "req-1",
+        {},
+        precomputed_estimate=risk,
+        precomputed_decision=hard_dec,
+        prior_count=9_000,
+        preview=True,
+    )
+    assert outcome is not None and outcome.kind == "hard_block"
+    err = json.loads(outcome.response_body)["error"]
+    assert err["input_breakdown"]["prior_provider_input_tokens"] == 9_000
+    assert "9,000" in err["message"]

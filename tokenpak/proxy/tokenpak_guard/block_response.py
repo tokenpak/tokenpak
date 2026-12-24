@@ -69,9 +69,19 @@ HTTP_REPROMPT = 402
 HTTP_ESTIMATE = 200
 
 
+# Hard-block reasons whose policy check explicitly excludes ``unreadable_input_tokens``.
+_HARD_LIMIT_WITHOUT_ALLOWANCE_REASONS = frozenset(
+    {
+        "projected_exceeds_context_window_hard_stop",
+        "projected_tokens_exceed_hard_block",
+        "projected_cost_exceeds_hard_block",
+    }
+)
+
+
 def _describe_input(response: dict, risk: RiskEstimate | None, prior_count: int | None) -> None:
     """Explain an existing projection without looking at request data or counting again."""
-    if risk is None:
+    if not isinstance(response, dict) or risk is None:
         return
     total = risk.projected_input_tokens
     allowance = risk.unreadable_input_tokens
@@ -91,31 +101,38 @@ def _describe_input(response: dict, risk: RiskEstimate | None, prior_count: int 
         "allowance_tokens": allowance,
         "prior_provider_input_tokens": prior_count,
     }
+    msg = response.get("message")
+    if not isinstance(msg, str):
+        return
     if prior_count is not None:
-        response["message"] += (
+        msg += (
             f" The provider counted {prior_count:,} input tokens for the matching earlier request."
         )
     if not allowance:
+        response["message"] = msg
         return
 
-    unit = "token" if base == 1 else "tokens"
-    response["message"] += (
-        f" Estimated input is {base:,} {unit} before the allowance."
-        f" {allowance:,} tokens are an allowance for files, images or other input of uncertain size."
+    base_unit = "token" if base == 1 else "tokens"
+    allowance_unit = "token" if allowance == 1 else "tokens"
+    allowance_verb = "is" if allowance == 1 else "are"
+    msg += (
+        f" Estimated input is {base:,} {base_unit} before the allowance."
+        f" {allowance:,} {allowance_unit} {allowance_verb} an allowance for files, images,"
+        " thought signatures or other input of uncertain size."
         " A file ID or URL alone gives no verified token count."
     )
-    if response["type"] == ERR_HARD_BLOCKED:
-        response["message"] += " The projection reaches the hard limit even without the allowance."
-    elif (
-        response["type"] == ERR_ROLLING_CAP_BLOCKED
-        or response.get("reason") == "session_cumulative_cost_exceeded"
-    ):
-        response["message"] += " The cap includes the allowance."
-    else:
-        response["message"] += (
+    resp_type = response.get("type")
+    reason = response.get("reason")
+    if resp_type == ERR_HARD_BLOCKED and reason in _HARD_LIMIT_WITHOUT_ALLOWANCE_REASONS:
+        msg += " The projection reaches the hard limit even without the allowance."
+    elif resp_type == ERR_ROLLING_CAP_BLOCKED or reason == "session_cumulative_cost_exceeded":
+        msg += " The cap includes the allowance."
+    elif resp_type != ERR_HARD_BLOCKED:
+        msg += (
             " TokenPak cannot verify that the full input fits within the limit."
             " For a document, try a shorter text extract."
         )
+    response["message"] = msg
 
 
 def block(
@@ -135,7 +152,11 @@ def block(
         "The configured limit cannot be overridden by approval. "
         "Reduce the request or wait for usage to fall below the limit."
     )
-    if decision.reason == "earlier_hold_expired":
+    if (
+        decision.reason == "earlier_hold_expired"
+        and decision.requires_approval
+        and pending is not None
+    ):
         message = (
             "The earlier hold expired and this request grew by more than 10% of the model "
             "context window. Review this new estimate and reply yes to approve this request."

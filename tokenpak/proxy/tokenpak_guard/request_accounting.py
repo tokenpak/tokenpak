@@ -119,6 +119,7 @@ class RequestAccounting:
         *,
         precomputed_estimate=None,
         precomputed_decision=None,
+        prior_count: int | None = None,
         preview: bool = False,
     ) -> GuardOutcome | None:
         """Apply the hard limits to the body that is sent and reserve its cost.
@@ -154,7 +155,6 @@ class RequestAccounting:
         config = self.config if self.store is not None else load_config()
         if not config.enabled:
             return None
-        prior_count = None
         if precomputed_estimate is not None:
             est = precomputed_estimate
         else:

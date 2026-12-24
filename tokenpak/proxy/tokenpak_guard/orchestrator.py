@@ -47,6 +47,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Optional
 
+from tokenpak import _json_output
 from tokenpak.proxy.safe_log import log_safely
 
 from .approvals import ContextApprovals, ReplyClaimLost, scope_key
@@ -1074,11 +1075,16 @@ def _refuse_rolling_cap(
         projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
         tip=tip,
     )
+    # Keep the 1-arg call when neither an allowance nor a prior count exists so
+    # callers or tests that stub ``build_rolling_cap_block(breach)`` remain compatible.
+    response_body = (
+        build_rolling_cap_block(breach, risk=est, prior_count=prior_count)
+        if est.unreadable_input_tokens or prior_count is not None
+        else build_rolling_cap_block(breach)
+    )
     return GuardOutcome(
         kind="block",
-        response_body=build_rolling_cap_block(breach, risk=est, prior_count=prior_count)
-        if est.unreadable_input_tokens or prior_count is not None
-        else build_rolling_cap_block(breach),
+        response_body=response_body,
         http_status=402,
         decision=PreflightDecision(
             decision="block", reason=reason, requires_approval=False, risk=est
@@ -1208,6 +1214,7 @@ def mandatory_refusal(
 
     est: Optional[RiskEstimate] = None
     decision: Optional[PreflightDecision] = None
+    prior_count: int | None = None
     if ctx is not None and ctx.cfg.enabled:
         from ._context_window import get_model_max_context
         from .rolling_caps import _preview_rolling_caps
@@ -1256,6 +1263,7 @@ def mandatory_refusal(
         headers,
         precomputed_estimate=est,
         precomputed_decision=decision,
+        prior_count=prior_count,
         preview=True,
     )
     if refusal is None:
@@ -2011,8 +2019,8 @@ def _repeat_block(recent: PendingRequest) -> bytes:
             if isinstance(error, dict) and "input_breakdown" in error:
                 error["reason"] = decision.reason
                 error["threshold_hit"] = decision.threshold_hit
-                return json.dumps(payload, allow_nan=False).encode()
-        except (ValueError, KeyError, TypeError, RecursionError):
+                return _json_output.dumps(payload).encode()
+        except (AttributeError, ValueError, KeyError, TypeError, RecursionError):
             pass  # A missing or invalid cached explanation must never undo the block.
     return build_block(decision, recent)
 
