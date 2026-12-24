@@ -77,6 +77,7 @@ class FakeVendorBehavior:
     extra_headers: list[tuple[str, str]] = field(default_factory=list)
     chunks: list[bytes] | None = None
     declared_content_length: int | None = None
+    chunked_transfer: bool = False
     chunk_delay: float = 0.0
     drop_after_first_chunk: bool = False
     gzip_body: bool = False
@@ -122,17 +123,20 @@ class FakeUpstreamServer:
                         self.send_header("Content-Type", b.content_type)
                     if b.gzip_body:
                         self.send_header("Content-Encoding", "gzip")
-                    if b.declared_content_length is not None:
+                    if b.chunked_transfer:
+                        self.send_header("Transfer-Encoding", "chunked")
+                    elif b.declared_content_length is not None:
                         self.send_header("Content-Length", str(b.declared_content_length))
                     for hk, hv in b.extra_headers:
                         self.send_header(hk, hv)
-                    # Force HTTP/1.0-style EOF framing for clean raw streaming/drop tests.
+                    # Force EOF / close after response for clean raw streaming/drop tests.
                     self.send_header("Connection", "close")
                     self.close_connection = True
                     self.end_headers()
                     for idx, chunk in enumerate(b.chunks):
                         if idx > 0 and b.drop_after_first_chunk:
-                            # Abruptly drop socket mid-stream without sending remaining chunks.
+                            # Abruptly drop socket mid-stream without sending remaining chunks
+                            # (and without sending final 0\r\n\r\n when chunked).
                             try:
                                 self.connection.shutdown(socket.SHUT_RDWR)
                             except OSError:
@@ -143,13 +147,23 @@ class FakeUpstreamServer:
                         if idx > 0 and b.chunk_delay > 0:
                             time.sleep(b.chunk_delay)
                         try:
-                            self.wfile.write(chunk)
+                            if b.chunked_transfer:
+                                frame = f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n"
+                                self.wfile.write(frame)
+                            else:
+                                self.wfile.write(chunk)
                             self.wfile.flush()
                         except OSError:
                             b.client_disconnected.set()
                             return
                         if idx == 0:
                             b.first_chunk_sent.set()
+                    if b.chunked_transfer:
+                        try:
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
+                        except OSError:
+                            b.client_disconnected.set()
                     return
 
                 payload = gzip.compress(b.body) if b.gzip_body else b.body
@@ -928,9 +942,10 @@ class TestStreamingBinaryCompressionAndCancellation:
     def test_midstream_upstream_drop_does_not_corrupt_binary_download_or_duplicate_headers(
         self, loopback_env: LoopbackEnv
     ) -> None:
-        # 1. Binary download drop with declared Content-Length > sent bytes so httpx
-        # raises RemoteProtocolError / truncation: must NOT append SSE `event: error`
-        # frames or a second HTTP head, and must NOT retry after headers were sent.
+        # 1. Binary download drop with declared Content-Length > sent bytes:
+        # proxy preserves Content-Length framing so the client detects truncation
+        # via IncompleteRead (never silent data loss!), with NO SSE `event: error`
+        # and NO second HTTP head, and ZERO retries.
         loopback_env.reset_all()
         loopback_env.openai.behavior = FakeVendorBehavior(
             status=200,
@@ -940,18 +955,58 @@ class TestStreamingBinaryCompressionAndCancellation:
             drop_after_first_chunk=True,
             extra_headers=[("X-Request-ID", "oai-drop-bin")],
         )
-        status, headers, raw = loopback_env.request(
-            "GET", "/v1/files/file_drop/content", headers=OPENAI_HEADERS
-        )
-        assert status == 200
-        assert raw == b"\x01\x02\x03\x04"
-        assert b"event: error" not in raw
-        assert b"HTTP/1." not in raw
-        assert headers.get_all("X-Request-ID") == ["oai-drop-bin"]
-        assert len(headers.get_all(PROXY_ID_HEADER) or []) == 1
+        conn = http.client.HTTPConnection("127.0.0.1", loopback_env.port, timeout=10)
+        try:
+            conn.request("GET", "/v1/files/file_drop/content", headers=OPENAI_HEADERS)
+            resp = conn.getresponse()
+            assert resp.status == 200
+            assert resp.headers.get("Content-Length") == "1024"
+            assert resp.headers.get_all("X-Request-ID") == ["oai-drop-bin"]
+            assert len(resp.headers.get_all(PROXY_ID_HEADER) or []) == 1
+            with pytest.raises(http.client.IncompleteRead) as exc_info:
+                resp.read()
+            assert exc_info.value.partial == b"\x01\x02\x03\x04"
+            assert b"event: error" not in exc_info.value.partial
+            assert b"HTTP/1." not in exc_info.value.partial
+        finally:
+            conn.close()
         assert len(loopback_env.openai.recorded) == 1
 
-        # 2. SSE response stream drop with declared Content-Length > sent bytes:
+        # 2. Chunked batch-results JSONL drop (no Content-Length): proxy streams
+        # HTTP/1.1 chunked and omits the terminating 0-length chunk on upstream
+        # drop so the client raises IncompleteRead instead of seeing a clean EOF.
+        loopback_env.reset_all()
+        first_jsonl = b'{"custom_id":"req-1","result":{"type":"succeeded"}}\n'
+        loopback_env.anthropic.behavior = FakeVendorBehavior(
+            status=200,
+            content_type="application/x-jsonl",
+            chunks=[first_jsonl, b'{"custom_id":"req-2"}\n'],
+            chunked_transfer=True,
+            drop_after_first_chunk=True,
+            extra_headers=[("X-Request-ID", "anth-drop-jsonl")],
+        )
+        conn = http.client.HTTPConnection("127.0.0.1", loopback_env.port, timeout=10)
+        try:
+            conn.request(
+                "GET",
+                "/v1/messages/batches/mb_drop/results",
+                headers=ANTHROPIC_HEADERS,
+            )
+            resp = conn.getresponse()
+            assert resp.status == 200
+            assert resp.headers.get("Transfer-Encoding") == "chunked"
+            assert resp.headers.get_all("X-Request-ID") == ["anth-drop-jsonl"]
+            assert len(resp.headers.get_all(PROXY_ID_HEADER) or []) == 1
+            with pytest.raises(http.client.IncompleteRead) as exc_info:
+                resp.read()
+            assert exc_info.value.partial == first_jsonl
+            assert b"event: error" not in exc_info.value.partial
+            assert b"HTTP/1." not in exc_info.value.partial
+        finally:
+            conn.close()
+        assert len(loopback_env.anthropic.recorded) == 1
+
+        # 3. SSE response stream drop with declared Content-Length > sent bytes:
         # must emit synthetic `event: error` without emitting a second HTTP status line.
         loopback_env.reset_all()
         first_sse = b'event: response.created\ndata: {"id":"resp_drop"}\n\n'
@@ -1810,3 +1865,461 @@ class TestDR2ReviewRegressions:
             )
             is True
         )
+
+
+# ---------------------------------------------------------------------------
+# 7. DR-2 Round 2 regression coverage: DLP/billing separation, dot-segment
+#    traversal & /codex/* safety, strict Google/models allowlists, explicit
+#    inference shapes, shared-file GET/DELETE creds parity, chunked raw-stream
+#    integrity, and E1-E6 verification.
+# ---------------------------------------------------------------------------
+
+
+class TestDR2Round2Regressions:
+    def test_anthropic_batch_create_is_dlp_scanned_without_inference_billing(
+        self, loopback_env: LoopbackEnv, monkeypatch
+    ) -> None:
+        from tokenpak.proxy import server as proxy_server
+
+        secret = "AKIA" + "Q3EXAMPLE7KEYZ2W"
+        redacted_mark = "[REDACTED:aws-access-key]"
+        batch_payload = {
+            "requests": [
+                {
+                    "custom_id": "req-1",
+                    "params": {
+                        "model": "claude-sonnet-4-5",
+                        "max_tokens": 32,
+                        "messages": [{"role": "user", "content": f"batch secret {secret}"}],
+                    },
+                }
+            ]
+        }
+
+        monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+        monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+        # Must scan even when body exceeds _DLP_MAX_OTHER_BODY.
+        monkeypatch.setattr(proxy_server, "_DLP_MAX_OTHER_BODY", 10)
+        loopback_env.reset_all()
+        status, headers, raw = loopback_env.request(
+            "POST", "/v1/messages/batches", body=batch_payload, headers=ANTHROPIC_HEADERS
+        )
+        assert status == 403
+        assert json.loads(raw)["error"]["type"] == "dlp_block"
+        assert secret not in raw.decode("utf-8", errors="replace")
+        assert headers.get(PROXY_ID_HEADER)
+        assert loopback_env.total_upstream_requests() == 0
+
+        # Redact mode scrubs nested batch prompt, forwards, and records ZERO inference billing.
+        monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
+        loopback_env.reset_all()
+        loopback_env.anthropic.behavior = FakeVendorBehavior(
+            status=200,
+            body=b'{"id":"msgbatch_dlp","processing_status":"in_progress","usage":{"input_tokens":4000}}',
+            extra_headers=[("X-Request-ID", "anth-batch-dlp")],
+        )
+        status, _, _ = loopback_env.request(
+            "POST", "/v1/messages/batches", body=batch_payload, headers=ANTHROPIC_HEADERS
+        )
+        assert status == 200
+        assert len(loopback_env.anthropic.recorded) == 1
+        sent_text = loopback_env.anthropic.recorded[0].body.decode("utf-8")
+        assert secret not in sent_text
+        assert redacted_mark in sent_text
+        assert loopback_env.proxy.session["requests"] == 0
+        assert loopback_env.proxy.session["input_tokens"] == 0
+        assert loopback_env.proxy.session["cost"] == 0.0
+
+    def test_codex_traversal_rejected_and_normalized_paths_get_dlp_and_inference_class(
+        self, loopback_env: LoopbackEnv, monkeypatch
+    ) -> None:
+        from tokenpak.proxy import server as proxy_server
+        from tokenpak.proxy.provider_paths import (
+            is_dlp_scanned_target,
+            is_model_inference_target,
+        )
+
+        # 1. Short /codex/* traversal is rejected with 404 unsupported_path.
+        loopback_env.reset_all()
+        status, headers, raw = loopback_env.request(
+            "POST",
+            "/codex/batches/../responses",
+            body={"model": "gpt-5", "input": "hi"},
+            headers={"Authorization": f"Bearer {CODEX_OAUTH_BEARER}"},
+        )
+        assert status == 404
+        assert json.loads(raw)["error"]["type"] == "unsupported_path"
+        assert headers.get(PROXY_ID_HEADER)
+        assert loopback_env.total_upstream_requests() == 0
+
+        # 2. Normalized classifier treats absolute dot-segment and percent-encoded paths
+        #    identically to what httpx sends on the wire.
+        assert (
+            is_model_inference_target(
+                "POST", "https://chatgpt.com/backend-api/codex/batches/../responses"
+            )
+            is True
+        )
+        assert (
+            is_dlp_scanned_target(
+                "POST", "https://chatgpt.com/backend-api/codex/batches/../responses"
+            )
+            is True
+        )
+        assert is_model_inference_target("POST", "https://api.anthropic.com/v1/%6Dessages") is True
+        assert is_dlp_scanned_target("POST", "https://api.anthropic.com/v1/%6Dessages") is True
+
+        # 3. Live loopback DLP blocks secrets on absolute dot-segment and percent-encoded targets.
+        secret = "AKIA" + "Q3EXAMPLE7KEYZ2W"
+        monkeypatch.setenv("TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS", "127.0.0.1")
+        monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+        monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+        monkeypatch.setattr(proxy_server, "_DLP_MAX_OTHER_BODY", 10)
+
+        for target, hdrs, payload in (
+            (
+                f"{loopback_env.codex.base_url}/codex/batches/../responses",
+                {"Authorization": f"Bearer {CODEX_OAUTH_BEARER}"},
+                {"model": "gpt-5", "input": f"leak {secret}"},
+            ),
+            (
+                f"{loopback_env.anthropic.base_url}/v1/%6Dessages",
+                ANTHROPIC_HEADERS,
+                {
+                    "model": "claude-sonnet-4-5",
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": secret}],
+                },
+            ),
+        ):
+            loopback_env.reset_all()
+            status, headers, raw = loopback_env.request("POST", target, body=payload, headers=hdrs)
+            assert status == 403, target
+            assert json.loads(raw)["error"]["type"] == "dlp_block"
+            assert loopback_env.total_upstream_requests() == 0
+
+    def test_explicit_inference_shapes_and_resource_post_non_billing(
+        self, loopback_env: LoopbackEnv, monkeypatch
+    ) -> None:
+        from tokenpak.proxy.provider_paths import is_model_inference_target
+
+        assert is_model_inference_target("POST", "/v1/completions") is True
+        assert is_model_inference_target("POST", "/v1/chat/completions") is True
+        assert is_model_inference_target("POST", "/v1/chat/completions/chatcmpl_123") is False
+        assert is_model_inference_target("POST", "/v1/threads/thread_123/messages") is False
+        assert is_model_inference_target("POST", "/v1/messages") is True
+        assert is_model_inference_target("POST", "/v1/messages/batches") is False
+        assert is_model_inference_target("POST", "/v1/responses") is True
+        assert is_model_inference_target("POST", "/v1/responses/compact") is True
+        assert is_model_inference_target("POST", "/v1/responses/resp_1/cancel") is False
+
+        # Stored completion metadata update & thread message POST must NOT bill inference
+        # and MUST still run outbound DLP.
+        secret = "AKIA" + "Q3EXAMPLE7KEYZ2W"
+        for path, clean_body, secret_body in (
+            (
+                "/v1/chat/completions/chatcmpl_123",
+                {"metadata": {"tag": "ok"}},
+                {"metadata": {"tag": secret}},
+            ),
+            (
+                "/v1/threads/thread_123/messages",
+                {"role": "user", "content": "hello thread"},
+                {"role": "user", "content": f"thread {secret}"},
+            ),
+        ):
+            monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+            monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+            loopback_env.reset_all()
+            status, _, raw = loopback_env.request(
+                "POST", path, body=secret_body, headers=OPENAI_HEADERS
+            )
+            assert status == 403, path
+            assert json.loads(raw)["error"]["type"] == "dlp_block"
+            assert loopback_env.total_upstream_requests() == 0
+
+            loopback_env.reset_all()
+            loopback_env.openai.behavior = FakeVendorBehavior(
+                status=200,
+                body=b'{"id":"obj_1","usage":{"input_tokens":3000,"output_tokens":500}}',
+            )
+            status, _, _ = loopback_env.request(
+                "POST", path, body=clean_body, headers=OPENAI_HEADERS
+            )
+            assert status == 200, path
+            assert loopback_env.proxy.session["requests"] == 0
+            assert loopback_env.proxy.session["input_tokens"] == 0
+            assert loopback_env.proxy.session["cost"] == 0.0
+
+    @pytest.mark.parametrize(
+        ("method", "path"),
+        [
+            ("GET", "/v1beta/unknown/foo"),
+            ("DELETE", "/v1beta/secret/bar"),
+            ("GET", "/v1alpha/admin"),
+            ("PUT", "/v1beta/unlisted/x"),
+        ],
+    )
+    def test_unmatched_google_non_post_paths_return_404_unsupported_path(
+        self, loopback_env: LoopbackEnv, method: str, path: str
+    ) -> None:
+        loopback_env.reset_all()
+        status, headers, raw = loopback_env.request(method, path, headers=GOOGLE_HEADERS)
+        assert status == 404
+        assert json.loads(raw)["error"]["type"] == "unsupported_path"
+        assert headers.get(PROXY_ID_HEADER)
+        assert loopback_env.total_upstream_requests() == 0
+
+    @pytest.mark.parametrize("op", ["batchGenerateContent", "predict"])
+    def test_google_batch_generate_and_predict_reject_get_with_405(
+        self, loopback_env: LoopbackEnv, op: str
+    ) -> None:
+        loopback_env.reset_all()
+        status, headers, raw = loopback_env.request(
+            "GET", f"/v1beta/models/gemini-2.5-flash:{op}", headers=GOOGLE_HEADERS
+        )
+        assert status == 405
+        assert headers.get("Allow") == "POST"
+        assert json.loads(raw)["error"]["type"] == "method_not_allowed"
+        assert loopback_env.total_upstream_requests() == 0
+
+    def test_models_catalog_enforces_exact_single_id_shape_and_method_405(
+        self, loopback_env: LoopbackEnv
+    ) -> None:
+        # Valid single-ID model lookup forwards cleanly.
+        loopback_env.reset_all()
+        loopback_env.openai.behavior = FakeVendorBehavior(
+            status=200, body=b'{"id":"gpt-4o","object":"model"}'
+        )
+        status, _, raw = loopback_env.request("GET", "/v1/models/gpt-4o", headers=OPENAI_HEADERS)
+        assert status == 200
+        assert json.loads(raw)["id"] == "gpt-4o"
+
+        # Multi-segment or invalid-character model paths return 404 unsupported_path.
+        for bad_path in ("/v1/models/a/b/c", "/v1/models/bad$id", "/v1/models/a..b"):
+            loopback_env.reset_all()
+            status, headers, raw = loopback_env.request("GET", bad_path, headers=OPENAI_HEADERS)
+            assert status == 404, bad_path
+            assert json.loads(raw)["error"]["type"] == "unsupported_path"
+            assert headers.get(PROXY_ID_HEADER)
+            assert loopback_env.total_upstream_requests() == 0
+
+        # Non-GET verbs on /v1/models/{id} consistently return 405 Allow: GET.
+        for verb in ("POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"):
+            loopback_env.reset_all()
+            status, headers, raw = loopback_env.request(
+                verb, "/v1/models/gpt-4o", headers=OPENAI_HEADERS
+            )
+            assert status == 405, verb
+            assert headers.get("Allow") == "GET"
+            assert headers.get(PROXY_ID_HEADER)
+            if verb == "HEAD":
+                assert raw == b""
+            else:
+                assert json.loads(raw)["error"]["type"] == "method_not_allowed"
+            assert loopback_env.total_upstream_requests() == 0
+
+    def test_shared_files_get_delete_post_share_configured_credential_and_error_handling(
+        self, loopback_env: LoopbackEnv, monkeypatch
+    ) -> None:
+        from tokenpak.creds import router as creds_router
+
+        monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "1")
+        monkeypatch.setitem(
+            loopback_env.proxy.router.provider_urls, "anthropic", "https://api.anthropic.com"
+        )
+
+        # 1. Unexpected creds-router failure returns 500 across GET, DELETE, and POST.
+        def _boom(_ctx):
+            raise RuntimeError("keychain unavailable")
+
+        monkeypatch.setattr(creds_router, "select", _boom)
+        for method, path in (
+            ("GET", "/v1/files"),
+            ("GET", "/v1/files/file_1"),
+            ("DELETE", "/v1/files/file_1"),
+            ("POST", "/v1/files"),
+        ):
+            loopback_env.reset_all()
+            body = b"{}" if method == "POST" else None
+            status, headers, raw = loopback_env.request(method, path, body=body, headers={})
+            assert status == 500, (method, path)
+            assert json.loads(raw)["error"]["type"] == "credential_resolution_error"
+            assert "keychain unavailable" not in raw.decode("utf-8")
+            assert headers.get(PROXY_ID_HEADER)
+            assert loopback_env.total_upstream_requests() == 0
+
+        # 2. NoRoute -> 400 ambiguous_provider_path across GET, DELETE, and POST.
+        def _no_route(_ctx):
+            raise creds_router.NoRoute("none", "none")
+
+        monkeypatch.setattr(creds_router, "select", _no_route)
+        for method, path in (
+            ("GET", "/v1/files/file_1"),
+            ("DELETE", "/v1/files/file_1"),
+            ("POST", "/v1/files"),
+        ):
+            loopback_env.reset_all()
+            body = b"{}" if method == "POST" else None
+            status, _, raw = loopback_env.request(method, path, body=body, headers={})
+            assert status == 400, (method, path)
+            assert json.loads(raw)["error"]["type"] == "ambiguous_provider_path"
+
+    def test_resource_stream_mode_handles_id_named_v1_and_google_beta_files(self) -> None:
+        assert resource_stream_mode("GET", "https://api.openai.com/v1/files/v1/content") == (
+            True,
+            False,
+        )
+        assert resource_stream_mode(
+            "GET", "https://generativelanguage.googleapis.com/v1beta/files/v1/content"
+        ) == (True, False)
+        assert resource_stream_mode(
+            "GET", "https://api.anthropic.com/v1/messages/batches/v1/results"
+        ) == (True, False)
+        assert resource_stream_mode(
+            "GET", "https://api.openai.com/v1/responses/v1?stream=true"
+        ) == (True, True)
+
+    def test_chunked_batch_results_complete_download_and_non_model_receipt(
+        self, loopback_env: LoopbackEnv
+    ) -> None:
+        chunks = [
+            b'{"custom_id":"r1","result":{"type":"succeeded"}}\n',
+            b'{"custom_id":"r2","result":{"type":"succeeded"}}\n',
+        ]
+        loopback_env.reset_all()
+        loopback_env.anthropic.behavior = FakeVendorBehavior(
+            status=200,
+            content_type="application/x-jsonl",
+            chunks=chunks,
+            chunked_transfer=True,
+            extra_headers=[("X-Request-ID", "anth-chunked-ok")],
+        )
+        sid = f"sess-raw-ok-{uuid.uuid4().hex[:6]}"
+        status, headers, raw = loopback_env.request(
+            "GET",
+            "/v1/messages/batches/mb_ok/results",
+            headers={**ANTHROPIC_HEADERS, "X-TokenPak-Session": sid},
+        )
+        assert status == 200
+        assert raw == b"".join(chunks)
+        assert headers.get("Transfer-Encoding") == "chunked"
+        assert headers.get_all("X-Request-ID") == ["anth-chunked-ok"]
+        rec = loopback_env.proxy.get_session_receipt(sid)
+        assert rec is not None and rec.outcome == "forwarded"
+        assert loopback_env.proxy.session["requests"] == 0
+
+    def test_e1_to_e6_and_chained_local_estimate_preservation(
+        self, loopback_env: LoopbackEnv, monkeypatch
+    ) -> None:
+        from tokenpak.proxy.headers import filter_anthropic_headers, forward_headers
+        from tokenpak.proxy.request import ROUTE_CLAUDE_CODE
+
+        # E1: X-TokenPak-Count-Mode is stripped on every header-forwarding strategy.
+        raw_hdrs = {
+            **ANTHROPIC_HEADERS,
+            "X-Claude-Code-Session-Id": "sess-e1",
+            "X-TokenPak-Count-Mode": "native",
+        }
+        for result in (
+            filter_anthropic_headers(raw_hdrs, route=ROUTE_CLAUDE_CODE, client_has_auth=True),
+            filter_anthropic_headers(raw_hdrs, route="tokenpak", client_has_auth=True),
+            forward_headers(raw_hdrs, route="sdk", client_has_auth=True),
+        ):
+            assert all(k.lower() != "x-tokenpak-count-mode" for k in result)
+
+        # E3: HEAD refused by _enforce_proxy_auth (401) writes zero body and carries proxy ID.
+        from tokenpak.proxy import server as proxy_server
+        from tokenpak.proxy.proxy_auth import check_proxy_auth
+
+        monkeypatch.setenv("TOKENPAK_PROXY_AUTH_TOKEN", "secret-proxy-tok")
+        monkeypatch.setattr(
+            proxy_server,
+            "_check_proxy_auth",
+            lambda _ip, hdrs: check_proxy_auth("198.51.100.7", hdrs),
+        )
+        status, headers, raw = loopback_env.request("HEAD", "/v1/files/file_1")
+        assert status == 401
+        assert raw == b""
+        assert headers.get(PROXY_ID_HEADER)
+        monkeypatch.undo()
+        monkeypatch.delenv("TOKENPAK_NATIVE_COUNT_TOKENS", raising=False)
+
+        # E4: Buffered and streaming upstream errors omitting X-Request-ID emit fallback proxy ID.
+        for stream_path, is_raw in (
+            ("/v1/files/missing_buf", False),
+            ("/v1/files/missing_stream/content", True),
+        ):
+            loopback_env.reset_all()
+            loopback_env.openai.behavior = FakeVendorBehavior(
+                status=404,
+                body=b'{"error":{"message":"not found"}}',
+                extra_headers=[],  # upstream omits X-Request-ID
+            )
+            cid = f"cli-e4-{uuid.uuid4().hex[:6]}"
+            status, headers, _ = loopback_env.request(
+                "GET", stream_path, headers={**OPENAI_HEADERS, "X-Request-ID": cid}
+            )
+            assert status == 404, is_raw
+            assert headers.get_all(PROXY_ID_HEADER) == [cid]
+            assert headers.get_all("X-Request-ID") == [cid]
+
+        # E6: Pure x-api-key: sk-ant-* (without anthropic-version) on /v1/batches*
+        # returns 400 credential_vendor_mismatch with ZERO dispatch to OpenAI.
+        for method, path in (
+            ("GET", "/v1/batches"),
+            ("GET", "/v1/batches/batch_1"),
+            ("POST", "/v1/batches"),
+            ("POST", "/v1/batches/batch_1/cancel"),
+        ):
+            loopback_env.reset_all()
+            body = b"{}" if method == "POST" else None
+            status, headers, raw = loopback_env.request(
+                method, path, body=body, headers={"x-api-key": ANTHROPIC_KEY}
+            )
+            assert status == 400, (method, path)
+            assert json.loads(raw)["error"]["type"] == "credential_vendor_mismatch"
+            assert ANTHROPIC_KEY.encode() not in raw
+            assert headers.get(PROXY_ID_HEADER)
+            assert loopback_env.total_upstream_requests() == 0
+
+        # N1: Chained upstream returning X-TokenPak-Token-Count-Source: local-estimate
+        # must NEVER be upgraded to "provider".
+        loopback_env.reset_all()
+        loopback_env.anthropic.behavior = FakeVendorBehavior(
+            status=200,
+            body=b'{"input_tokens":99}',
+            extra_headers=[
+                ("X-Request-ID", "hop-1-id"),
+                ("X-TokenPak-Token-Count-Source", "local-estimate"),
+                ("X-TokenPak-Token-Counter", "chars/4"),
+            ],
+        )
+        status, headers, raw = loopback_env.request(
+            "POST",
+            "/v1/messages/count_tokens",
+            body={"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "hi"}]},
+            headers={**ANTHROPIC_HEADERS, "X-TokenPak-Count-Mode": "native"},
+        )
+        assert status == 200
+        assert json.loads(raw) == {"input_tokens": 99}
+        assert headers.get_all(TOKEN_COUNT_SOURCE_HEADER) == ["local-estimate"]
+        assert headers.get_all(TOKEN_COUNTER_HEADER) == ["chars/4"]
+
+    def test_head_allow_header_distinguishes_openai_vs_google_batch_item(
+        self, loopback_env
+    ) -> None:
+        loopback_env.reset_all()
+        status_oai, hdrs_oai, raw_oai = loopback_env.request(
+            "HEAD", "/v1/batches/batch_123", headers=OPENAI_HEADERS
+        )
+        assert status_oai == 405
+        assert raw_oai == b""
+        assert hdrs_oai.get("Allow") == "GET"
+
+        status_goog, hdrs_goog, raw_goog = loopback_env.request(
+            "HEAD", "/v1/batches/batch_123", headers=GOOGLE_HEADERS
+        )
+        assert status_goog == 405
+        assert raw_goog == b""
+        assert hdrs_goog.get("Allow") == "DELETE, GET"

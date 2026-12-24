@@ -304,12 +304,15 @@ suppressed):
 
 TokenPak distinguishes strictly allowlisted non-POST resource forwarding from
 short `POST` routing (while preserving query strings, headers, streaming/binary
-downloads, outbound DLP scanning, errors, and credential-to-vendor isolation):
+downloads with length or chunked truncation framing, outbound DLP scanning,
+errors, and credential-to-vendor isolation):
 
 - **Non-POST short resource paths (`GET`, `DELETE`, `PUT`, `PATCH`)** are
-  strictly allowlisted to the table below. Any other non-POST short path
-  returns `404 unsupported_path`, and any disallowed method on a known path
-  returns `405 method_not_allowed` with an `Allow` header.
+  strictly allowlisted across OpenAI, Anthropic, and Google to the table below.
+  Any other non-POST short path (including unmatched Google paths or invalid
+  `/v1/models/*` paths) returns `404 unsupported_path`, and any disallowed
+  method on a known path returns `405 method_not_allowed` with an `Allow`
+  header.
 - **Short `POST` paths** support the documented model, token-counting, and
   resource endpoints (including `/v1/messages`, `/v1/messages/count_tokens`,
   `/v1/messages/batches`, `/v1/messages/batches/{id}/cancel`,
@@ -317,22 +320,27 @@ downloads, outbound DLP scanning, errors, and credential-to-vendor isolation):
   `/v1/responses/compact`, `/v1/responses/input_tokens`,
   `/v1/responses/{id}/cancel`, `/v1/embeddings`, `/v1/moderations`,
   `/v1/images/*`, `/v1/audio/*`, `/v1/files`, `/v1/batches`,
-  `/v1/batches/{id}/cancel`, `/codex/*`, and Google `/v1beta/*` / `/upload/v1*`
-  / `:generateContent` / `:streamGenerateContent` / `:countTokens` /
-  `:embedContent`), while rejecting `POST` on `GET`/`DELETE`-only resource
-  subpaths with `405 method_not_allowed` and preserving forward-compatible
-  passthrough for unrecognized `/v1/*` and `/v1/messages/*` `POST` subpaths.
+  `/v1/batches/{id}/cancel`, `/codex/*`, and Google `/{v1,v1beta,v1alpha}/*` /
+  `/upload/{v1,v1beta,v1alpha}/files` / `:generateContent` /
+  `:streamGenerateContent` / `:batchGenerateContent` / `:countTokens` /
+  `:embedContent` / `:batchEmbedContents` / `:predict`), while rejecting `POST`
+  on `GET`/`DELETE`-only resource subpaths with `405 method_not_allowed`,
+  rejecting path traversal/fragments on `/v1/*`, `/codex/*`, and Google short
+  paths with `404 unsupported_path`, and preserving forward-compatible
+  passthrough for unrecognized `/v1/*`, `/v1/messages/*`, and Google `POST`
+  subpaths.
 - **`HEAD`, `OPTIONS`, and unknown HTTP verbs (`TRACE`, etc.)** are never
   forwarded (`405 method_not_allowed` with an `Allow` header and empty body on
-  `HEAD`, or `501` JSON for unknown verbs).
+  `HEAD`, or `501 proxy_error` JSON via the proxy's JSON `send_error` override
+  for unknown verbs).
 
 | Resource family | Short paths | Allowed methods |
 |---|---|---|
-| Files (OpenAI / Anthropic / Google) | `/v1/files`, `/v1/files/{id}`, `/v1/files/{id}/content` | `GET`/`POST` (list/upload), `GET`/`DELETE` (metadata/delete), `GET` (content stream) |
+| Files (OpenAI / Anthropic / Google) | `/v1/files`, `/v1/files/{id}`, `/v1/files/{id}/content`, `/{v1beta,v1alpha}/files[/{id}[/content]]` | `GET`/`POST` (list/upload), `GET`/`DELETE` (metadata/delete), `GET` (framed raw stream) |
 | OpenAI Batches | `/v1/batches`, `/v1/batches/{id}`, `/v1/batches/{id}/cancel` | `GET`/`POST`, `GET`, `POST` |
-| Anthropic Message Batches | `/v1/messages/batches`, `/v1/messages/batches/{id}`, `/v1/messages/batches/{id}/results`, `/v1/messages/batches/{id}/cancel` | `GET`/`POST`, `GET`/`DELETE`, `GET` (JSONL stream), `POST` |
+| Anthropic Message Batches | `/v1/messages/batches`, `/v1/messages/batches/{id}`, `/v1/messages/batches/{id}/results`, `/v1/messages/batches/{id}/cancel` | `GET`/`POST`, `GET`/`DELETE`, `GET` (framed JSONL stream), `POST` |
 | OpenAI Responses | `/v1/responses`, `/v1/responses/compact`, `/v1/responses/input_tokens`, `/v1/responses/{id}`, `/v1/responses/{id}/input_items`, `/v1/responses/{id}/cancel` | `POST`, `POST` (API key or Codex OAuth), `POST` (API key), `GET` (buffered or `?stream=true` SSE)/`DELETE` (API key), `GET` (API key), `POST` (API key) |
-| Models & Google short paths | `/v1/models`, `/v1/models/{id}`, `/{v1,v1beta,v1alpha}/models/{m}:{op}`, `/{v1,v1beta}/cachedContents[/{id}]`, `/upload/{v1,v1beta}/files` | `GET` (catalog), `POST` (Gemini RPC ops), `GET`/`POST` & `GET`/`PATCH`/`DELETE` (cachedContents), `POST`/`PUT` (upload) |
+| Models & Google resources | `/v1/models`, `/v1/models/{id}`, `/{v1,v1beta,v1alpha}/models/{m}:{op}`, `/{v1,v1beta,v1alpha}/cachedContents[/{id}]`, `/{v1,v1beta,v1alpha}/batches[/{id}[:cancel]]`, `/{v1,v1beta,v1alpha}/operations[/{id}]`, `/upload/{v1,v1beta,v1alpha}/files` | `GET` (catalog), `POST` (Gemini RPC ops), `GET`/`POST` & `GET`/`PATCH`/`DELETE` (cachedContents), `GET`/`POST`/`DELETE` (batches/operations), `POST`/`PUT` (upload) |
 
 Requests refused locally return structured JSON errors with
 `X-TokenPak-Request-ID`:
@@ -348,8 +356,9 @@ Requests refused locally return structured JSON errors with
   `POST /v1/responses/compact` are supported on Codex OAuth.)
 - **`405 method_not_allowed`** (always includes an `Allow` header; zero body on
   `HEAD`) — HTTP method is not permitted on that resource path (for example
-  `PUT /v1/files/{id}`, `DELETE /v1/batches/{id}`, `GET` on Gemini `:countTokens`,
-  `HEAD`, or `OPTIONS`).
+  `PUT /v1/files/{id}`, `DELETE /v1/batches/{id}`, `DELETE /v1/models/{id}`,
+  `GET` on Gemini `:countTokens`/`:batchGenerateContent`/`:predict`, `HEAD`, or
+  `OPTIONS`).
 - **`400 ambiguous_provider_path`** — shared `/v1/files*` path (`GET`, `POST`,
   or `DELETE`) called without a provider-identifying header (`x-api-key` /
   `anthropic-version` / `anthropic-beta`, `Authorization: Bearer`, or
@@ -363,8 +372,10 @@ Requests refused locally return structured JSON errors with
 - **`400 invalid_request`** — malformed framing (such as `Content-Length`
   mismatch) or invalid request parameters.
 - **`500 credential_resolution_error`** — unexpected credential-router failure
-  during `auto` token counting (fails closed instead of returning an unrequested
-  local estimate).
+  during `auto` token counting or shared-file credential lookup (fails closed
+  instead of guessing a provider or returning an unrequested local estimate).
+- **`501 proxy_error`** — unknown HTTP verb (such as `TRACE`); returned as JSON
+  with `X-TokenPak-Request-ID` and never forwarded.
 
 ### Missing upstream recovery record
 
