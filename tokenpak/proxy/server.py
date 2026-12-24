@@ -189,6 +189,7 @@ from .provider_paths import (
     ambiguous_provider_path_error,
     has_explicit_vendor_signal,
     has_unsafe_short_path,
+    is_dlp_scanned_target,
     is_model_inference_target,
     is_models_catalog_path,
     is_token_count_target,
@@ -264,6 +265,7 @@ from .url_credentials import (
     drop_google_key,
     error_text,
     has_duplicate_auth_headers,
+    has_google_key,
     is_placeholder_credential,
     take_google_key,
     usable_key,
@@ -1634,11 +1636,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.rfile = io.BufferedReader(self._client)
 
     def handle_one_request(self) -> None:
-        # Reset the correlation id at request ingress so every request on a
-        # keep-alive connection gets its own value (the handler instance is
-        # reused across requests on the same connection).
+        # Reset the correlation id and wire protocol version at request ingress
+        # so every request on a connection starts from a clean baseline.
         self._tokenpak_request_id: str | None = None
         self._answered = False
+        self.protocol_version = "HTTP/1.0"
         super().handle_one_request()
         # The call above ends quietly after a timeout. A client that sent nothing needs no
         # answer. With this status, the usual clients send their request again.
@@ -2503,6 +2505,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # with a placeholder bearer; _proxy_to_inner injects the real
             # JWT from ~/.codex/auth.json (see lines 1142-1160) and
             # rewrites the upstream to chatgpt.com/backend-api.
+            if has_unsafe_short_path(self.path):
+                self._send_json_error(404, unsupported_path_error("POST", self.path))
+                return
             self._proxy_to(f"https://chatgpt.com/backend-api{self.path}", "POST")
         else:
             self._send_json_error(404, unsupported_path_error("POST", self.path))
@@ -2550,16 +2555,58 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             if getattr(self, "command", None) != "HEAD" and status not in (204, 304):
                 self.wfile.write(body)
-        except Exception:
-            pass
+        except Exception as exc:
+            log_safely(
+                logger.debug,
+                "tokenpak.proxy: failed writing JSON error response (%s)",
+                type(exc).__name__,
+            )
         self.close_connection = True
+
+    def _check_shared_provider_signal(
+        self, ps: Any, method: str, target_url: str, spec: Any, route: Any
+    ) -> bool:
+        """Verify shared /v1/files* requests carry a vendor signal or configured credential."""
+        if not spec.shared_provider or has_explicit_vendor_signal(
+            target_url, dict(self.headers), route.provider
+        ):
+            return True
+        try:
+            has_configured = self._has_configured_upstream_credential(ps, route)
+        except Exception as exc:
+            log_safely(
+                logger.warning,
+                "tokenpak.proxy: credential resolution failed on shared %s %s (%s)",
+                method,
+                spec.template,
+                type(exc).__name__,
+            )
+            self._send_policy_refusal(
+                500,
+                "credential_resolution_error",
+                "Failed to inspect configured credentials for this resource path.",
+            )
+            return False
+        if not has_configured:
+            self._send_json_error(400, ambiguous_provider_path_error(method, target_url, spec))
+            return False
+        return True
 
     def _refuse_unsupported_verb(self, method: str) -> None:
         if not self._admit_request():
             return
         spec = None
         if not self.path.startswith("http"):
-            spec = match_google_short_path(self.path) or match_short_resource_path(self.path)
+            _is_google_hint = (
+                self.path.startswith(("/v1beta/", "/v1alpha/", "/upload/"))
+                or bool(self.headers.get("x-goog-api-key"))
+                or has_google_key(self.path)
+            )
+            spec = (
+                match_google_short_path(self.path) or match_short_resource_path(self.path)
+                if _is_google_hint
+                else match_short_resource_path(self.path) or match_google_short_path(self.path)
+            )
         body, allow_header = method_not_allowed_error(method, self.path, spec)
         self._send_json_error(405, body, extra_headers={"Allow": allow_header})
 
@@ -2587,29 +2634,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     body, allow_header = method_not_allowed_error("POST", self.path, spec)
                     self._send_json_error(405, body, extra_headers={"Allow": allow_header})
                     return
-                if spec.shared_provider and not has_explicit_vendor_signal(
-                    self.path, dict(self.headers), route.provider
-                ):
-                    try:
-                        has_configured = self._has_configured_upstream_credential(ps, route)
-                    except Exception as exc:
-                        log_safely(
-                            logger.warning,
-                            "tokenpak.proxy: credential resolution failed on shared POST %s (%s)",
-                            spec.template,
-                            type(exc).__name__,
-                        )
-                        self._send_policy_refusal(
-                            500,
-                            "credential_resolution_error",
-                            "Failed to inspect configured credentials for this resource path.",
-                        )
-                        return
-                    if not has_configured:
-                        self._send_json_error(
-                            400, ambiguous_provider_path_error("POST", self.path, spec)
-                        )
-                        return
+                if not self._check_shared_provider_signal(ps, "POST", self.path, spec, route):
+                    return
                 if route.provider == "openai-codex" and spec.reject_codex_oauth:
                     self._send_json_error(
                         404, unsupported_codex_path_error("POST", self.path, spec)
@@ -2632,11 +2658,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._forward_resource_path(method)
 
     def _forward_resource_path(self, method: str) -> None:
-        """Forward an absolute provider URL, a Google short path, or an allowlisted
-        OpenAI/Anthropic short provider resource path.
+        """Forward an absolute provider URL or a strictly allowlisted short provider
+        resource path (OpenAI, Anthropic, or Google).
 
-        Unsupported short paths return actionable 404 JSON; unsupported methods on
-        known resource paths return actionable 405 JSON with an ``Allow`` header.
+        Unsupported non-POST short paths return actionable 404 JSON; unsupported
+        methods on known resource paths return actionable 405 JSON with an
+        ``Allow`` header.
         """
         ps = self._ps
         target_url = self.path
@@ -2656,7 +2683,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 return
             if route.provider == "google":
                 g_spec = match_google_short_path(target_url)
-                if g_spec is not None and method not in g_spec.allowed_methods:
+                if g_spec is None:
+                    self._send_json_error(404, unsupported_path_error(method, target_url))
+                    return
+                if method not in g_spec.allowed_methods:
                     body, allow_header = method_not_allowed_error(method, target_url, g_spec)
                     self._send_json_error(405, body, extra_headers={"Allow": allow_header})
                     return
@@ -2669,12 +2699,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     body, allow_header = method_not_allowed_error(method, target_url, spec)
                     self._send_json_error(405, body, extra_headers={"Allow": allow_header})
                     return
-                if spec.shared_provider and not has_explicit_vendor_signal(
-                    target_url, dict(self.headers), route.provider
-                ):
-                    self._send_json_error(
-                        400, ambiguous_provider_path_error(method, target_url, spec)
-                    )
+                if not self._check_shared_provider_signal(ps, method, target_url, spec, route):
                     return
                 if route.provider == "openai-codex" and spec.reject_codex_oauth:
                     self._send_json_error(
@@ -2745,6 +2770,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if "x-request-id" not in ids:
             sent.append(("X-Request-ID", self._response_request_id()))
         return sent
+
+    def _send_token_count_source_headers(self, upstream_headers: httpx.Headers) -> None:
+        """Stamp count-source attribution without upgrading a chained local-estimate."""
+        upstream_source = upstream_headers.get(TOKEN_COUNT_SOURCE_HEADER, "").strip().lower()
+        if upstream_source == "local-estimate":
+            self.send_header(TOKEN_COUNT_SOURCE_HEADER, "local-estimate")
+            upstream_counter = upstream_headers.get(TOKEN_COUNTER_HEADER, "").strip()
+            if upstream_counter and not any(ch in upstream_counter for ch in ("\r", "\n", "\0")):
+                self.send_header(TOKEN_COUNTER_HEADER, upstream_counter)
+        else:
+            self.send_header(TOKEN_COUNT_SOURCE_HEADER, "provider")
 
     def _send_provider_headers(self, headers: httpx.Headers, *, new_body: bool) -> None:
         for name, value in self._provider_response_headers(headers):
@@ -3715,7 +3751,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # - In redact/block modes, scanner exceptions fail CLOSED (HTTP 403,
         #   0 upstream dispatches); warn mode continues to fail open.
         _clean: set[str] = set()  # texts without a finding, for the final scan
-        _is_scanned_model = should_log and (is_model_request or _is_token_count_path)
+        _is_scanned_model = should_log and is_dlp_scanned_target(method, target_url)
         if (
             os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0"
             and not _is_guard_replay
@@ -5175,6 +5211,24 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             else:
                                 _stream_wrote_to_client = True
                                 _client_headers_sent = True
+                                _raw_content_length: str | None = None
+                                _raw_chunked = False
+                                if not _stream_is_sse and resp.status_code not in (204, 304):
+                                    _cl_vals = [
+                                        v.strip()
+                                        for v in resp.headers.get_list("content-length")
+                                        if v.strip()
+                                    ]
+                                    if (
+                                        not resp.headers.get("transfer-encoding")
+                                        and len(_cl_vals) == 1
+                                        and _cl_vals[0].isdigit()
+                                    ):
+                                        _raw_content_length = _cl_vals[0]
+                                    elif getattr(self, "request_version", "") == "HTTP/1.1":
+                                        _raw_chunked = True
+                                        self.protocol_version = "HTTP/1.1"
+                                        self.close_connection = True
                                 self.send_response(resp.status_code)
                                 has_content_type = False
                                 has_cache_control = False
@@ -5193,8 +5247,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                         self.send_header("Content-Type", "text/event-stream")
                                     if not has_cache_control:
                                         self.send_header("Cache-Control", "no-cache")
+                                else:
+                                    if _raw_content_length is not None:
+                                        self.send_header("Content-Length", _raw_content_length)
+                                    elif _raw_chunked:
+                                        self.send_header("Transfer-Encoding", "chunked")
+                                        self.send_header("Connection", "close")
                                 if _is_token_count_path and 200 <= resp.status_code < 300:
-                                    self.send_header(TOKEN_COUNT_SOURCE_HEADER, "provider")
+                                    self._send_token_count_source_headers(resp.headers)
                                 # Always disable nginx buffering for streaming
                                 self.send_header("X-Accel-Buffering", "no")
                                 for _rk, _rv in _reroute_response_headers.items():
@@ -5229,7 +5289,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     if should_log and is_model_request:
                                         sse_buffer += chunk
                                     try:
-                                        self.wfile.write(chunk)
+                                        if _raw_chunked:
+                                            self.wfile.write(
+                                                f"{len(chunk):x}\r\n".encode("ascii")
+                                                + chunk
+                                                + b"\r\n"
+                                            )
+                                        else:
+                                            self.wfile.write(chunk)
                                         self.wfile.flush()
                                     except _CLIENT_GONE:
                                         break
@@ -5242,6 +5309,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
                                             _inflight_update(_req_id, _live_output_tokens)
                                 else:
+                                    if _raw_chunked:
+                                        try:
+                                            self.wfile.write(b"0\r\n\r\n")
+                                            self.wfile.flush()
+                                        except _CLIENT_GONE:
+                                            pass
                                     _guard_response_complete = True
                                 if _stream_first_byte_time is not None:
                                     _stream_duration_ms = int(
@@ -5456,7 +5529,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     if _ph:
                         self.send_header("X-Tokenpak-Cache-Prefix-Hash", _ph)
                 if _is_token_count_path and 200 <= resp.status_code < 300:
-                    self.send_header(TOKEN_COUNT_SOURCE_HEADER, "provider")
+                    self._send_token_count_source_headers(resp.headers)
                 for _rk, _rv in _reroute_response_headers.items():
                     self.send_header(_rk, _rv)
                 self.end_headers()
@@ -6143,8 +6216,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 directive_stripped=_directive_stripped,
                             )
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log_safely(
+                        logger.debug,
+                        "tokenpak.proxy: non-model receipt recording failed (%s)",
+                        type(exc).__name__,
+                    )
 
             # ── Circuit breaker: record outcome ───────────────────────────
             if _cb_registry is not None and _cb_provider is not None:
