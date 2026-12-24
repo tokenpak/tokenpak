@@ -532,6 +532,62 @@ def test_real_tokenpak_parser_tree_uses_only_stdlib_argparse_types():
     assert worker._validate_and_collect_subparsers(_cli_core.build_parser()) is not None
 
 
+def test_accepts_closes_defaults_collision_equalmeta_method_shadow_and_cycles():
+    # B3.1: set_defaults(__tpk_subparser_0__=...) must not hijack synthetic subparser dest
+    p_def = argparse.ArgumentParser()
+    sp_def = p_def.add_subparsers()
+    fwd = sp_def.add_parser("fwd")
+    fwd.add_argument("rest", nargs=argparse.REMAINDER)
+    fwd.set_defaults(__tpk_subparser_0__="ok")
+    ok = sp_def.add_parser("ok")
+    ok.add_argument("--json", action="store_true")
+    assert worker._accepts(p_def, ["fwd", "sub", "--obsolete", "value"]) is False
+    assert worker._accepts(p_def, ["fwd"]) is True
+    assert worker._accepts(p_def, ["ok", "--json"]) is True
+
+    # B3.2: EqualMeta spoofing __eq__/__hash__ against _StoreAction must fail closed
+    class EqualMeta(type):
+        def __eq__(cls, other):
+            return other is argparse._StoreAction or super().__eq__(other)
+
+        def __hash__(cls):
+            return hash(argparse._StoreAction)
+
+    class SpoofAction(argparse.Action, metaclass=EqualMeta):
+        def __call__(self, parser, namespace, values, option_string=None):
+            pytest.fail("EqualMeta spoof action must fail closed before parse_args")
+
+    p_eq = argparse.ArgumentParser()
+    p_eq.add_argument("--spoof", action=SpoofAction)
+    assert worker._accepts(p_eq, ["--spoof", "x"]) is False
+
+    # B3.3: instance override shadowing any callable on ArgumentParser or Action fails closed
+    p_shadow = argparse.ArgumentParser()
+    fwd_s = p_shadow.add_subparsers().add_parser("fwd")
+    fwd_s.add_argument("rest", nargs=argparse.REMAINDER)
+    fwd_s._get_values = lambda action, arg_strings: []
+    assert worker._accepts(p_shadow, ["fwd", "sub", "--obsolete", "value"]) is False
+
+    p_act_shadow = argparse.ArgumentParser()
+    act = p_act_shadow.add_argument("--flag", action="store_true")
+    act.format_usage = lambda: "tampered"
+    assert worker._accepts(p_act_shadow, ["--flag"]) is False
+
+    # B3.4: cyclic subparser graph fails closed, while non-cyclic aliases still pass
+    p_cyc = argparse.ArgumentParser()
+    sp_cyc = p_cyc.add_subparsers()
+    sp_cyc.choices["again"] = p_cyc
+    assert worker._accepts(p_cyc, ["again"]) is False
+
+    p_alias = argparse.ArgumentParser()
+    sp_alias = p_alias.add_subparsers()
+    status = sp_alias.add_parser("status", aliases=["st"])
+    status.add_argument("--json", action="store_true")
+    assert worker._accepts(p_alias, ["status", "--json"]) is True
+    assert worker._accepts(p_alias, ["st", "--json"]) is True
+    assert worker._accepts(p_alias, ["st", "--bogus"]) is False
+
+
 def test_creds_validation_has_zero_side_effects(tmp_path, monkeypatch):
     from tokenpak import _cli_core
     from tokenpak.creds import cli as creds_cli
