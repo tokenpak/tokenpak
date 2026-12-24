@@ -762,7 +762,7 @@ def test_b6_interrupted_commit_recovery_orphan_cleanup_and_honest_status_write_f
     # Case 2: Orphaned staging file is NEVER treated as committed; while hold is 'pending' it
     # is preserved (avoiding in-flight clobber), and once terminal ('discarded') it is cleaned up.
     _, held2_orphan = _store_hold(db, session_id="b6-orphan-term")
-    orphan_stage = ht._stage_path(held2_orphan.pending_id, "a" * 32, transfers)
+    orphan_stage = ht._stage_path(held2_orphan.pending_id, nonce="a" * 32, transfer_dir=transfers)
     orphan_stage.parent.mkdir(parents=True, exist_ok=True)
     orphan_stage.write_text('{"hold_id": "' + held2_orphan.pending_id + '"}', encoding="utf-8")
     assert (
@@ -989,22 +989,87 @@ def _withdrawn_request() -> dict:
     }
 
 
-def _load_git_module(git_rev: str, repo_rel_path: str, module_name: str):
-    import importlib.util
+def _run_unmodified_98f76fcc_v1_verify(
+    tmp_path: Path,
+    wire: str,
+    manifest: dict,
+    *,
+    workspace: str,
+    revision: str,
+    session: str,
+    records: dict,
+) -> tuple[int, str, str]:
+    """Extract the FULL unmodified 98f76fcc repo tree via git archive and execute its
+    v1 handoff_evidence.verify_handoff() inside a clean isolated `python -I` subprocess."""
     import subprocess
     import sys
+    import tarfile
 
     repo_root = Path(__file__).resolve().parents[2]
-    src = subprocess.check_output(
-        ["git", "-C", str(repo_root), "show", f"{git_rev}:{repo_rel_path}"],
+    check = subprocess.run(
+        ["git", "-C", str(repo_root), "cat-file", "-e", "98f76fcc^{commit}"],
+        capture_output=True,
         text=True,
+    )
+    if check.returncode != 0:
+        pytest.skip("git commit 98f76fcc is unavailable in this shallow checkout")
+
+    tree_dir = tmp_path / "tree_98f76fcc"
+    if not tree_dir.exists():
+        tree_dir.mkdir(parents=True)
+        tar_path = tmp_path / "tree_98f76fcc.tar"
+        arch = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "archive",
+                "--format=tar",
+                "-o",
+                str(tar_path),
+                "98f76fcc",
+                "tokenpak",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert arch.returncode == 0, f"git archive failed: {arch.stderr}"
+        with tarfile.open(tar_path, mode="r:") as tf:
+            tf.extractall(tree_dir, filter="data")
+        tar_path.unlink(missing_ok=True)
+
+    payload_file = tmp_path / f"v1_input_{time.time_ns()}.json"
+    payload_file.write_text(
+        json.dumps(
+            {
+                "wire": wire,
+                "manifest": manifest,
+                "workspace": workspace,
+                "revision": revision,
+                "session": session,
+                "records": records,
+            }
+        ),
         encoding="utf-8",
     )
-    spec = importlib.util.spec_from_loader(module_name, loader=None)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = mod
-    exec(compile(src, f"{git_rev}:{repo_rel_path}", "exec"), mod.__dict__)
-    return mod
+    runner = (
+        "import json, sys; "
+        "sys.path.insert(0, sys.argv[1]); "
+        "from tokenpak.protocol.handoff_evidence import verify_handoff; "
+        "d = json.loads(open(sys.argv[2], encoding='utf-8').read()); "
+        "res = verify_handoff("
+        "d['wire'], d['manifest'], workspace=d['workspace'], revision=d['revision'], "
+        "session=d['session'], records=d['records']); "
+        "print(json.dumps(res))"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-I", "-c", runner, str(tree_dir), str(payload_file)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return completed.returncode, completed.stdout, completed.stderr
 
 
 def test_r2_b1_concurrent_confirms_preserve_winning_seed_with_unique_staging_nonces(
@@ -1323,29 +1388,67 @@ def test_r2_b3_delivery_and_cli_out_enforce_export_gate_against_unmodified_v1_re
     assert written_pak["authorization_control"]["restriction_present"] is True
     assert written_pak["authorization_control"]["grants_transferred"] is False
 
-    # Verify unmodified 98f76fcc v1 handoff_evidence.verify_handoff rejects this exact CLI --out pak!
+    # Verify unmodified FULL-TREE 98f76fcc v1 handoff_evidence.verify_handoff in an isolated
+    # `python -I` subprocess with valid evidence and a current/future expiry:
+    # (a) an ungated control Pak is ACCEPTED cleanly, while
+    # (b) the real CLI --out gated Pak is REJECTED specifically for unsupported authority!
     from tokenpak.core._verified_json import digest as verified_digest
 
-    old_v1_ev = _load_git_module(
-        "98f76fcc", "tokenpak/protocol/handoff_evidence.py", "_test_old_v1_ev_cli_out"
-    )
-    pak_wire = json.dumps(written_pak)
-    valid_v1_manifest = {
+    fact_line = "FACT-1 billing ledger WAL migration ready"
+    fact_records = {
         "workspace": "ws:1",
         "revision": "rev1",
         "session": "r2-authz-cli",
-        "sha256": verified_digest(pak_wire),
-        "expires": (now_dt + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
-        "required": {"f1": "ok"},
+        "facts": {"FACT-1": fact_line},
     }
-    with pytest.raises(ValueError):
-        old_v1_ev.verify_handoff(
-            pak_wire,
-            valid_v1_manifest,
-            workspace="ws:1",
-            revision="rev1",
-            session="r2-authz-cli",
-        )
+    live_expires = (
+        (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    )
+
+    control_pak = dict(written_pak)
+    control_pak["authority"] = "llm_generated"
+    control_pak.pop("authorization_control", None)
+    control_wire = json.dumps(control_pak)
+    control_manifest = {
+        "workspace": "ws:1",
+        "revision": "rev1",
+        "session": "r2-authz-cli",
+        "sha256": verified_digest(control_wire),
+        "expires": live_expires,
+        "required": {"FACT-1": verified_digest(fact_line)},
+    }
+    ctrl_rc, ctrl_out, ctrl_err = _run_unmodified_98f76fcc_v1_verify(
+        tmp_path,
+        control_wire,
+        control_manifest,
+        workspace="ws:1",
+        revision="rev1",
+        session="r2-authz-cli",
+        records=fact_records,
+    )
+    assert ctrl_rc == 0, f"Expected 98f76fcc v1 control acceptance, got stderr: {ctrl_err}"
+    assert json.loads(ctrl_out)["status"] == "verified"
+
+    gated_wire = json.dumps(written_pak)
+    gated_manifest = {
+        "workspace": "ws:1",
+        "revision": "rev1",
+        "session": "r2-authz-cli",
+        "sha256": verified_digest(gated_wire),
+        "expires": live_expires,
+        "required": {"FACT-1": verified_digest(fact_line)},
+    }
+    gated_rc, _gated_out, gated_err = _run_unmodified_98f76fcc_v1_verify(
+        tmp_path,
+        gated_wire,
+        gated_manifest,
+        workspace="ws:1",
+        revision="rev1",
+        session="r2-authz-cli",
+        records=fact_records,
+    )
+    assert gated_rc != 0
+    assert "host_policy_gated" in gated_err or "PakAuthority" in gated_err
 
     # 5. CLI --retrieve --out on the same committed instructions_changed hold also enforces gate!
     ret_ungated = tmp_path / "ret_ungated.pak.json"
@@ -1463,14 +1566,25 @@ def test_r2_b6_and_bd7_cancel_fails_closed_on_corrupted_headers_and_preserves_su
         conn.commit()
 
     res_bad = cancel_held_transfer(held_bad.pending_id, audit_db_path=str(db_bad))
-    assert res_bad.status == "rejected" and res_bad.reason == "corrupted_hold_headers"
+    assert res_bad.status == "cancelled_revocation_incomplete"
+    assert res_bad.reason == "corrupted_hold_headers"
     with sqlite3.connect(str(db_bad)) as conn:
         raw_status = conn.execute(
             "SELECT status FROM pending_requests WHERE pending_id = ?",
             (held_bad.pending_id,),
         ).fetchone()[0]
-    assert raw_status == "pending"
+    assert raw_status == "discarded"
     assert approvals_bad.active(k_bad) is True
+    # Repair headers and retry cancel -> completes revocation cleanly!
+    with sqlite3.connect(str(db_bad)) as conn:
+        conn.execute(
+            "UPDATE pending_requests SET raw_request_headers = '{}' WHERE pending_id = ?",
+            (held_bad.pending_id,),
+        )
+        conn.commit()
+    res_repaired = cancel_held_transfer(held_bad.pending_id, audit_db_path=str(db_bad))
+    assert res_repaired.status == "cancelled" and res_repaired.reason == "hold_cancelled"
+    assert approvals_bad.active(k_bad) is False
 
     # 2. Parity test: _cancel_hold vs ContextApprovals.revoke_session on identical multi-model DBs.
     def seed_parity_db(path: Path):
@@ -1604,3 +1718,688 @@ def test_r2_b1_concurrent_retrieves_racing_on_stage_promotion_both_succeed(tmp_p
         item is not None and item.seed_digest == prev.binding.seed_digest for item in recovered_list
     )
     assert final_p.is_file()
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 3 regression tests: R1, R2(a)/(b), R3, S1-S6, R3-B1..B6, R3-M3
+# ---------------------------------------------------------------------------
+
+
+def test_r3_b1_retrieve_against_other_empty_db_never_deletes_active_staging_file(
+    tmp_path, monkeypatch
+):
+    """Retrieving against an unrelated empty DB sharing the same transfer_dir MUST NOT delete
+    database A's in-flight staging file (Codex R3-B1)."""
+    db_a = tmp_path / "db_a.db"
+    db_b = tmp_path / "db_b.db"
+    transfers = tmp_path / "transfers"
+    _, held = _store_hold(db_a, session_id="r3-cross-db")
+    # Initialize empty db_b
+    PendingStore(str(db_b)).get_by_id("tpg_nonexistent")
+    prev = preview_held_transfer(held.pending_id, destination="agent:dest", audit_db_path=str(db_a))
+
+    real_commit = PendingStore._commit_transfer
+
+    def commit_after_other_db_retrieve(self, *args, **kwargs):
+        assert (
+            retrieve_committed_transfer(
+                held.pending_id, audit_db_path=str(db_b), transfer_dir=transfers
+            )
+            is None
+        )
+        return real_commit(self, *args, **kwargs)
+
+    monkeypatch.setattr(PendingStore, "_commit_transfer", commit_after_other_db_retrieve)
+    res = confirm_held_transfer(prev.binding, audit_db_path=str(db_a), transfer_dir=transfers)
+    monkeypatch.setattr(PendingStore, "_commit_transfer", real_commit)
+
+    assert res.status == "transferred" and res.seed_retrievable is True
+    rec = retrieve_committed_transfer(
+        held.pending_id, audit_db_path=str(db_a), transfer_dir=transfers
+    )
+    assert rec is not None and rec.seed_digest == prev.binding.seed_digest
+
+
+def test_r3_b2_export_gate_binds_destination_source_session_and_gates_cli_json(tmp_path, capsys):
+    """export_transfer_for_reader MUST bind recipient == destination AND source_session ==
+    committed.session_id, CLI --retrieve --json MUST gate the Pak (never leaking ungated Pak
+    alongside --out), and naive expires timestamps MUST fail closed as ExportControlError."""
+    from datetime import datetime, timedelta, timezone
+
+    from tokenpak.protocol._handoff_limits import (
+        AUTHORIZATION_RECORD_CAPABILITY,
+        AUTHORIZATION_RECORD_SCHEMA_VERSION,
+        MIN_ENFORCING_PROTOCOL,
+        Effect,
+        Instruction,
+        ReaderCapabilities,
+        Scope,
+    )
+
+    db = tmp_path / "spend_guard.db"
+    transfers = tmp_path / "transfers"
+    store, held = _store_hold(db, session_id="r3-authz-sess", body=_withdrawn_request())
+    prev = preview_held_transfer(held.pending_id, destination="agent:dest-a", audit_db_path=str(db))
+    now_dt = datetime.now(timezone.utc)
+    hist = (
+        Instruction(
+            "user", 1, "u1", Effect("deploy", "prod"), "withdrawn", now_dt + timedelta(minutes=30)
+        ),
+    )
+
+    # 1. Confirmed destination A with authorized reader/scope B MUST be rejected!
+    reader_b = ReaderCapabilities(
+        "agent:dest-b",
+        MIN_ENFORCING_PROTOCOL,
+        frozenset({AUTHORIZATION_RECORD_CAPABILITY}),
+        enforces_restrictions=True,
+        max_authorization_schema=AUTHORIZATION_RECORD_SCHEMA_VERSION,
+    )
+    scope_b = Scope("proj", "ws:1", "agent:dest-b", "rev1", "r3-authz-sess")
+    delivered: list = []
+    res_dest = confirm_held_transfer(
+        prev.binding,
+        audit_db_path=str(db),
+        transfer_dir=transfers,
+        deliver=lambda c: delivered.append(c),
+        target_reader=reader_b,
+        authorization_scope=scope_b,
+        authorization_history=hist,
+        authorization_complete=True,
+    )
+    assert res_dest.status == "rejected" and res_dest.reason == "destination_recipient_mismatch"
+    assert delivered == [] and store.get_by_id(held.pending_id).status == "pending"
+
+    # 2. Confirmed destination A with unrelated source_session MUST be rejected!
+    reader_a = ReaderCapabilities(
+        "agent:dest-a",
+        MIN_ENFORCING_PROTOCOL,
+        frozenset({AUTHORIZATION_RECORD_CAPABILITY}),
+        enforces_restrictions=True,
+        max_authorization_schema=AUTHORIZATION_RECORD_SCHEMA_VERSION,
+    )
+    scope_wrong_sess = Scope("proj", "ws:1", "agent:dest-a", "rev1", "other-unrelated-session")
+    res_sess = confirm_held_transfer(
+        prev.binding,
+        audit_db_path=str(db),
+        transfer_dir=transfers,
+        deliver=lambda c: delivered.append(c),
+        target_reader=reader_a,
+        authorization_scope=scope_wrong_sess,
+        authorization_history=hist,
+        authorization_complete=True,
+    )
+    assert res_sess.status == "rejected" and res_sess.reason == "source_session_mismatch"
+    assert delivered == [] and store.get_by_id(held.pending_id).status == "pending"
+
+    # 3. Naive (timezone-less) expires in CLI --authorization-record fails closed as ExportControlError.
+    parser = build_parser()
+    reader_file = tmp_path / "reader_a.json"
+    reader_file.write_text(
+        json.dumps(
+            {
+                "reader_id": "agent:dest-a",
+                "protocol_version": MIN_ENFORCING_PROTOCOL,
+                "capabilities": [AUTHORIZATION_RECORD_CAPABILITY],
+                "enforces_restrictions": True,
+                "max_authorization_schema": AUTHORIZATION_RECORD_SCHEMA_VERSION,
+            }
+        ),
+        encoding="utf-8",
+    )
+    naive_authz_file = tmp_path / "authz_naive.json"
+    naive_authz_file.write_text(
+        json.dumps(
+            {
+                "scope": {
+                    "project": "proj",
+                    "workspace": "ws:1",
+                    "recipient": "agent:dest-a",
+                    "revision": "rev1",
+                    "source_session": "r3-authz-sess",
+                },
+                "complete": True,
+                "history": [
+                    {
+                        "role": "user",
+                        "turn": 1,
+                        "authority": "u1",
+                        "effect": {"action": "deploy", "target": "prod"},
+                        "state": "withdrawn",
+                        "expires": "2026-12-25T12:00:00",  # naive, no timezone!
+                        "conditions": [],
+                        "supersedes": None,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    b = prev.binding
+    args_naive = parser.parse_args(
+        [
+            "reroute",
+            "transfer",
+            "--hold-id",
+            b.hold_id,
+            "--destination",
+            b.destination,
+            "--generation",
+            str(b.generation),
+            "--seed-digest",
+            b.seed_digest,
+            "--expires-at",
+            str(b.expires_at),
+            "--confirmation-digest",
+            b.confirmation_digest,
+            "--confirm",
+            "--db",
+            str(db),
+            "--transfer-dir",
+            str(transfers),
+            "--out",
+            str(tmp_path / "naive_out.pak.json"),
+            "--reader-capabilities",
+            str(reader_file),
+            "--authorization-record",
+            str(naive_authz_file),
+            "--json",
+        ]
+    )
+    rc_naive = args_naive.func(args_naive)
+    naive_out = json.loads(capsys.readouterr().out)
+    assert rc_naive == 1 and naive_out["status"] == "rejected"
+    assert naive_out["reason"] == "invalid_authorization_history"
+
+    # 4. Commit locally, then test CLI --retrieve --json (without & with gate):
+    res_local = confirm_held_transfer(prev.binding, audit_db_path=str(db), transfer_dir=transfers)
+    assert res_local.status == "transferred"
+
+    # --retrieve --json WITHOUT reader/authz MUST fail closed (no ungated pak in JSON!).
+    args_ret_json_ungated = parser.parse_args(
+        [
+            "reroute",
+            "transfer",
+            "--hold-id",
+            held.pending_id,
+            "--retrieve",
+            "--db",
+            str(db),
+            "--transfer-dir",
+            str(transfers),
+            "--json",
+        ]
+    )
+    rc_ug = args_ret_json_ungated.func(args_ret_json_ungated)
+    ug_payload = json.loads(capsys.readouterr().out)
+    assert rc_ug == 1 and ug_payload["status"] == "rejected" and "pak" not in ug_payload
+
+    # --retrieve --json --out WITH capable reader + authz emits identical gated pak in BOTH!
+    valid_authz_file = tmp_path / "authz_ok.json"
+    valid_authz_file.write_text(
+        json.dumps(
+            {
+                "scope": {
+                    "project": "proj",
+                    "workspace": "ws:1",
+                    "recipient": "agent:dest-a",
+                    "revision": "rev1",
+                    "source_session": "r3-authz-sess",
+                },
+                "complete": True,
+                "history": [
+                    {
+                        "role": "user",
+                        "turn": 1,
+                        "authority": "u1",
+                        "effect": {"action": "deploy", "target": "prod"},
+                        "state": "withdrawn",
+                        "expires": (now_dt + timedelta(minutes=30))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "conditions": [],
+                        "supersedes": None,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ret_out_file = tmp_path / "ret_gated.pak.json"
+    args_ret_ok = parser.parse_args(
+        [
+            "reroute",
+            "transfer",
+            "--hold-id",
+            held.pending_id,
+            "--retrieve",
+            "--db",
+            str(db),
+            "--transfer-dir",
+            str(transfers),
+            "--out",
+            str(ret_out_file),
+            "--reader-capabilities",
+            str(reader_file),
+            "--authorization-record",
+            str(valid_authz_file),
+            "--json",
+        ]
+    )
+    rc_ok = args_ret_ok.func(args_ret_ok)
+    json_payload = json.loads(capsys.readouterr().out)
+    file_payload = json.loads(ret_out_file.read_text(encoding="utf-8"))
+    assert rc_ok == 0
+    assert json_payload["pak"]["authority"] == "host_policy_gated"
+    assert file_payload["pak"]["authority"] == "host_policy_gated"
+    assert json_payload["pak"] == file_payload["pak"]
+
+
+def test_r3_b3_and_r1_empty_headers_multi_hold_markers_and_cross_path_guard_cancel(tmp_path):
+    """Covers Codex R3-B3, Claude R1, Claude R2(a), and Codex R3-M3:
+    1. Empty '' headers on an agent-scoped hold MUST NOT be treated as '{}': hold is discarded,
+       revocation reports cancelled_revocation_incomplete, no revoked:v1 marker is written,
+       and repairing headers lets retry finish revoking the agent grant.
+    2. Multi-hold completion markers: cancel hold A -> cancel hold B -> grant new approval ->
+       retry cancel B leaves new approval active (composite PK verification).
+    3. Guard cancellation via revoke_session(..., cancelled_pending_id=...) writes the marker
+       so a subsequent transfer cancellation retry does NOT wipe approvals granted afterward.
+    """
+    # 1. Agent-scoped hold with empty '' raw_request_headers.
+    db1 = tmp_path / "empty_hdrs.db"
+    store1 = PendingStore(str(db1))
+    agent_hdrs = {"x-tokenpak-agent": "agent-alpha", "x-tokenpak-fleet": "fleet-1"}
+    h_agent = store1.store(
+        session_id="r3-agent-sess",
+        body=json.dumps(_large_request()).encode("utf-8"),
+        headers=agent_hdrs,
+        target_url="https://api.anthropic.com/v1/messages",
+        provider="anthropic",
+        model="claude-sonnet-4-6",
+        projected_tokens=40_000,
+        projected_cost_usd=2.5,
+    )
+    appr1 = ContextApprovals(db1)
+    agent_model_k = scope_key("r3-agent-sess", h_agent.model, agent_hdrs)
+    agent_sess_k = scope_key("r3-agent-sess", "", agent_hdrs)
+    appr1.create(
+        agent_model_k,
+        TIPDirective(allow_scope="15m"),
+        RiskEstimate(h_agent.model, 100, 100, 200, 100, 0.01, 0.0),
+        session_scope_key=agent_sess_k,
+    )
+    # Corrupt headers to empty string ''!
+    with sqlite3.connect(str(db1)) as conn:
+        conn.execute(
+            "UPDATE pending_requests SET raw_request_headers = '' WHERE pending_id = ?",
+            (h_agent.pending_id,),
+        )
+        conn.commit()
+
+    res_empty = cancel_held_transfer(h_agent.pending_id, audit_db_path=str(db1))
+    assert res_empty.status == "cancelled_revocation_incomplete"
+    assert res_empty.reason == "corrupted_hold_headers"
+    # Hold IS discarded (replay & transfer stopped!), agent grant untouched, NO revoked:v1 marker!
+    with sqlite3.connect(str(db1)) as conn:
+        st = conn.execute(
+            "SELECT status FROM pending_requests WHERE pending_id = ?", (h_agent.pending_id,)
+        ).fetchone()[0]
+        marker = conn.execute(
+            "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? AND reply_hash = 'revoked:v1'",
+            (f"cancel:{h_agent.pending_id}",),
+        ).fetchone()
+    assert st == "discarded" and marker is None
+    assert appr1.active(agent_model_k) is True
+
+    # Repair headers and retry -> completes revocation & records marker!
+    with sqlite3.connect(str(db1)) as conn:
+        conn.execute(
+            "UPDATE pending_requests SET raw_request_headers = ? WHERE pending_id = ?",
+            (json.dumps(agent_hdrs), h_agent.pending_id),
+        )
+        conn.commit()
+    res_fixed = cancel_held_transfer(h_agent.pending_id, audit_db_path=str(db1))
+    assert res_fixed.status == "cancelled" and res_fixed.reason == "hold_cancelled"
+    assert appr1.active(agent_model_k) is False
+
+    # 2. Claude R2(a): cancel hold A -> cancel hold B -> grant new approval -> retry cancel B.
+    db2 = tmp_path / "multi_hold.db"
+    _, h_a = _store_hold(db2, session_id="r3-multi")
+    _, h_b = _store_hold(db2, session_id="r3-multi")
+    appr2 = ContextApprovals(db2)
+    k_m = scope_key("r3-multi", h_a.model, h_a.raw_request_headers)
+    k_s = scope_key("r3-multi", "", h_a.raw_request_headers)
+    appr2.create(
+        k_m,
+        TIPDirective(allow_scope="15m"),
+        RiskEstimate(h_a.model, 100, 100, 200, 100, 0.01, 0.0),
+        session_scope_key=k_s,
+    )
+    assert cancel_held_transfer(h_a.pending_id, audit_db_path=str(db2)).status == "cancelled"
+    assert cancel_held_transfer(h_b.pending_id, audit_db_path=str(db2)).status == "cancelled"
+    assert appr2.active(k_m) is False
+
+    # Grant new approval AFTER both cancellations, then retry cancel B!
+    appr2.create(
+        k_m,
+        TIPDirective(allow_scope="15m"),
+        RiskEstimate(h_b.model, 100, 100, 200, 100, 0.01, 0.0),
+        session_scope_key=k_s,
+    )
+    assert appr2.active(k_m) is True
+    retry_b = cancel_held_transfer(h_b.pending_id, audit_db_path=str(db2))
+    assert retry_b.status == "cancelled" and retry_b.reason == "hold_already_cancelled"
+    assert appr2.active(k_m) is True
+
+    # 3. Codex R3-M3: guard cancellation via revoke_session(cancelled_pending_id=...) prevents
+    # a later transfer cancel retry from wiping approvals granted after the guard cancel.
+    db3 = tmp_path / "cross_path.db"
+    store3, h_g = _store_hold(db3, session_id="r3-guard-cancel")
+    appr3 = ContextApprovals(db3)
+    k_gm = scope_key("r3-guard-cancel", h_g.model, h_g.raw_request_headers)
+    k_gs = scope_key("r3-guard-cancel", "", h_g.raw_request_headers)
+    appr3.create(
+        k_gm,
+        TIPDirective(allow_scope="15m"),
+        RiskEstimate(h_g.model, 100, 100, 200, 100, 0.01, 0.0),
+        session_scope_key=k_gs,
+    )
+    store3.discard(h_g.pending_id)
+    appr3.revoke_session(
+        k_gs, k_gm, session_id="r3-guard-cancel", cancelled_pending_id=h_g.pending_id
+    )
+    assert appr3.active(k_gm) is False
+    # New approval granted later in the session:
+    appr3.create(
+        k_gm,
+        TIPDirective(allow_scope="15m"),
+        RiskEstimate(h_g.model, 100, 100, 200, 100, 0.01, 0.0),
+        session_scope_key=k_gs,
+    )
+    later_retry = cancel_held_transfer(h_g.pending_id, audit_db_path=str(db3))
+    assert later_retry.status == "cancelled" and later_retry.reason == "hold_already_cancelled"
+    assert appr3.active(k_gm) is True
+
+
+def test_r3_b4_and_s4_strict_commit_record_pak_summary_and_zero_byte_sidecar(tmp_path):
+    """Covers Codex R3-B4 & Claude S4/R2(a):
+    1. Deleting the SQLite `transfer:` row makes retrieval reject (stage_nonce requires commit record).
+    2. Malformed JSON in SQLite `transfer:` row rejects cleanly (never falls back to legacy).
+    3. Tampering persisted pak['summary'] so it differs from seed_prompt rejects cleanly.
+    4. Existing zero-byte delivery status sidecar rejects cleanly (distinct from missing sidecar).
+    """
+    from tokenpak.proxy import _handoff_transfer as ht
+
+    db = tmp_path / "spend_guard.db"
+    transfers = tmp_path / "transfers"
+
+    # Case 1 & 2: deleted vs malformed transfer: commit record.
+    _, h1 = _store_hold(db, session_id="r3-b4-1")
+    prev1 = preview_held_transfer(h1.pending_id, destination="agent:dest", audit_db_path=str(db))
+    assert (
+        confirm_held_transfer(prev1.binding, audit_db_path=str(db), transfer_dir=transfers).status
+        == "transferred"
+    )
+
+    # Tamper commit record to malformed JSON -> rejected!
+    with sqlite3.connect(str(db)) as conn:
+        orig_row = conn.execute(
+            "SELECT reply_hash, used_at FROM expired_approval_uses WHERE scope_key = ?",
+            (f"transfer:{h1.pending_id}",),
+        ).fetchone()
+        conn.execute(
+            "UPDATE expired_approval_uses SET reply_hash = '{bad-json' WHERE scope_key = ?",
+            (f"transfer:{h1.pending_id}",),
+        )
+        conn.commit()
+    assert (
+        retrieve_committed_transfer(h1.pending_id, audit_db_path=str(db), transfer_dir=transfers)
+        is None
+    )
+
+    # Delete transfer: row completely -> rejected (stage_nonce requires commit binding)!
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute(
+            "DELETE FROM expired_approval_uses WHERE scope_key = ?",
+            (f"transfer:{h1.pending_id}",),
+        )
+        conn.commit()
+    assert (
+        retrieve_committed_transfer(h1.pending_id, audit_db_path=str(db), transfer_dir=transfers)
+        is None
+    )
+
+    # Restore valid commit row -> retrieval succeeds again!
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute(
+            "INSERT INTO expired_approval_uses VALUES (?, ?, ?)",
+            (f"transfer:{h1.pending_id}", orig_row[0], orig_row[1]),
+        )
+        conn.commit()
+    assert (
+        retrieve_committed_transfer(h1.pending_id, audit_db_path=str(db), transfer_dir=transfers)
+        is not None
+    )
+
+    # Case 3: Zero-byte existing sidecar file -> rejected as corrupt!
+    status_p = ht._status_path(h1.pending_id, transfers)
+    status_p.write_bytes(b"")
+    assert (
+        retrieve_committed_transfer(h1.pending_id, audit_db_path=str(db), transfer_dir=transfers)
+        is None
+    )
+
+    # Case 4: Persisted pak['summary'] tampered while seed_prompt unchanged -> rejected!
+    _, h2 = _store_hold(db, session_id="r3-b4-2")
+    prev2 = preview_held_transfer(h2.pending_id, destination="agent:dest", audit_db_path=str(db))
+    assert (
+        confirm_held_transfer(prev2.binding, audit_db_path=str(db), transfer_dir=transfers).status
+        == "transferred"
+    )
+    final_p2 = ht._transfer_path(h2.pending_id, transfers)
+    raw2 = json.loads(final_p2.read_text(encoding="utf-8"))
+    raw2["pak"]["summary"] = "TAMPERED SUMMARY DIFFERENT FROM SEED_PROMPT"
+    final_p2.write_text(json.dumps(raw2), encoding="utf-8")
+    assert (
+        retrieve_committed_transfer(h2.pending_id, audit_db_path=str(db), transfer_dir=transfers)
+        is None
+    )
+
+
+def test_r3_b5_bounded_decompression_and_corrupt_gzip_rejected_at_sqlite_boundary(
+    tmp_path, monkeypatch
+):
+    """Enforces 32 MiB cap and corrupt-gzip handling directly at PendingStore._row_to_pending()."""
+    from tokenpak.proxy.tokenpak_guard import pending as pending_mod
+
+    db = tmp_path / "spend_guard.db"
+    _, h_big = _store_hold(db, session_id="r3-b5-big")
+
+    # 1. Oversized stored body rejected before preview using reduced limit.
+    monkeypatch.setattr(pending_mod, "_MAX_RAW_REQUEST_BYTES", 1024)
+    with pytest.raises(TransferRejectedError) as exc_big:
+        preview_held_transfer(h_big.pending_id, destination="agent:dest", audit_db_path=str(db))
+    assert exc_big.value.code == "hold_body_too_large"
+    monkeypatch.undo()
+
+    # 2. Corrupted gzip bytes in raw_request_blob -> structured TransferRejectedError (not BadGzipFile).
+    _, h_bad = _store_hold(db, session_id="r3-b5-bad")
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute(
+            "UPDATE pending_requests SET raw_request_blob = ? WHERE pending_id = ?",
+            (b"not-valid-gzip-bytes", h_bad.pending_id),
+        )
+        conn.commit()
+    with pytest.raises(TransferRejectedError) as exc_bad:
+        preview_held_transfer(h_bad.pending_id, destination="agent:dest", audit_db_path=str(db))
+    assert exc_bad.value.code == "corrupted_hold_body"
+
+
+def test_r3_b6_and_s2_s3_s6_reconciles_concurrent_promotion_and_handles_post_commit_errors(
+    tmp_path, monkeypatch
+):
+    """Covers Codex R3-B6 and Claude S2, S3, S6:
+    1. Concurrent retrieve promoting stage->final before confirmation finishes Phase 3 still
+       returns seed_retrievable=True and the actual verified final_path (never staging path!).
+    2. Post-commit DB read failure never propagates an unhandled exception after SQLite commit.
+    3. Commit raising + get_by_id failing preserves staging file and returns commit_outcome_unknown.
+    4. _stage_path requires keyword-only nonce and transfer_dir.
+    """
+    from tokenpak.proxy import _handoff_transfer as ht
+
+    # S6: keyword-only _stage_path
+    with pytest.raises(TypeError):
+        ht._stage_path("tpg_1", "bad-positional")  # type: ignore[misc]
+
+    db = tmp_path / "spend_guard.db"
+    transfers = tmp_path / "transfers"
+
+    # 1. Concurrent retrieve promotes stage->final right after SQLite commit, before confirm promotes!
+    _, h1 = _store_hold(db, session_id="r3-b6-promote-race")
+    prev1 = preview_held_transfer(h1.pending_id, destination="agent:dest", audit_db_path=str(db))
+    real_commit = PendingStore._commit_transfer
+
+    def commit_then_concurrent_retrieve(self, *args, **kwargs):
+        out = real_commit(self, *args, **kwargs)
+        # Another process calls retrieve immediately after COMMIT, promoting stage -> final!
+        rec = retrieve_committed_transfer(
+            h1.pending_id, audit_db_path=str(db), transfer_dir=transfers
+        )
+        assert rec is not None
+        return out
+
+    monkeypatch.setattr(PendingStore, "_commit_transfer", commit_then_concurrent_retrieve)
+    # Also simulate post-commit _get_transfer_commit_record raising (S2)!
+    real_get_rec = PendingStore._get_transfer_commit_record
+    calls = {"n": 0}
+
+    def fail_on_second_read(self, pending_id):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise sqlite3.OperationalError("simulated post-commit read failure")
+        return real_get_rec(self, pending_id)
+
+    monkeypatch.setattr(PendingStore, "_get_transfer_commit_record", fail_on_second_read)
+    res1 = confirm_held_transfer(prev1.binding, audit_db_path=str(db), transfer_dir=transfers)
+    monkeypatch.setattr(PendingStore, "_commit_transfer", real_commit)
+    monkeypatch.setattr(PendingStore, "_get_transfer_commit_record", real_get_rec)
+
+    expected_final = ht._transfer_path(h1.pending_id, transfers)
+    assert res1.status == "transferred"
+    assert res1.seed_retrievable is True
+    assert res1.transfer_path == str(expected_final)
+    assert expected_final.is_file()
+
+    # 2. Commit raises AND get_by_id raises -> preserves staging file, reports commit_outcome_unknown!
+    _, h2 = _store_hold(db, session_id="r3-b6-unknown")
+    prev2 = preview_held_transfer(h2.pending_id, destination="agent:dest", audit_db_path=str(db))
+
+    def fail_commit(self, *args, **kwargs):
+        raise sqlite3.OperationalError("db disconnect mid-commit")
+
+    real_get_by_id = PendingStore.get_by_id
+    monkeypatch.setattr(PendingStore, "_commit_transfer", fail_commit)
+    monkeypatch.setattr(
+        PendingStore,
+        "get_by_id",
+        lambda self, pid: (_ for _ in ()).throw(sqlite3.OperationalError("db still unreachable")),
+    )
+    res2 = confirm_held_transfer(prev2.binding, audit_db_path=str(db), transfer_dir=transfers)
+    monkeypatch.setattr(PendingStore, "_commit_transfer", real_commit)
+    monkeypatch.setattr(PendingStore, "get_by_id", real_get_by_id)
+
+    assert res2.status == "rejected" and res2.reason == "commit_outcome_unknown"
+    # Stage file must NOT be deleted when outcome is unknown!
+    assert len(list(transfers.glob(f"staging_{ht._hold_file_key(h2.pending_id)}_*.json"))) == 1
+
+
+def test_r3_r1_sibling_corrupted_headers_and_s5_corrupted_final_preserves_stage(
+    tmp_path, monkeypatch
+):
+    """Covers Claude R1 (related: corrupted sibling hold headers) and Claude S5 (corrupted
+    final_path alongside failed promotion must NOT delete the valid stage file)."""
+    import os
+
+    from tokenpak.proxy import _handoff_transfer as ht
+
+    # 1. Sibling hold in same session with corrupted headers: target hold discarded, identifiable
+    # grant revoked, reports cancelled_revocation_incomplete, and omits revoked:v1 marker!
+    db1 = tmp_path / "sibling_bad.db"
+    store1, h_good = _store_hold(db1, session_id="r3-sib")
+    h_bad_sib = store1.store(
+        session_id="r3-sib",
+        body=json.dumps(_large_request()).encode("utf-8"),
+        headers={"x-tokenpak-session": "r3-sib"},
+        target_url="https://api.anthropic.com/v1/messages",
+        provider="anthropic",
+        model="claude-opus-4-6",
+        projected_tokens=40_000,
+        projected_cost_usd=2.5,
+    )
+    appr1 = ContextApprovals(db1)
+    hdrs = h_good.raw_request_headers
+    k_good = scope_key("r3-sib", h_good.model, hdrs)
+    k_sess = scope_key("r3-sib", "", hdrs)
+    appr1.create(
+        k_good,
+        TIPDirective(allow_scope="15m"),
+        RiskEstimate(h_good.model, 100, 100, 200, 100, 0.01, 0.0),
+        session_scope_key=k_sess,
+    )
+    with sqlite3.connect(str(db1)) as conn:
+        conn.execute(
+            "UPDATE pending_requests SET raw_request_headers = '' WHERE pending_id = ?",
+            (h_bad_sib.pending_id,),
+        )
+        conn.commit()
+    res_sib = cancel_held_transfer(h_good.pending_id, audit_db_path=str(db1))
+    assert res_sib.status == "cancelled_revocation_incomplete"
+    assert res_sib.reason == "corrupted_session_hold_headers"
+    assert appr1.active(k_good) is False  # identifiable grant WAS revoked!
+    with sqlite3.connect(str(db1)) as conn:
+        marker = conn.execute(
+            "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? AND reply_hash = 'revoked:v1'",
+            (f"cancel:{h_good.pending_id}",),
+        ).fetchone()
+    assert marker is None
+
+    # 2. Claude S5: corrupted final_path + failed promotion preserves the valid legacy stage file!
+    db2 = tmp_path / "s5.db"
+    transfers = tmp_path / "transfers"
+    _, h_s5 = _store_hold(db2, session_id="r3-s5")
+    prev = preview_held_transfer(h_s5.pending_id, destination="agent:dest", audit_db_path=str(db2))
+    assert (
+        confirm_held_transfer(prev.binding, audit_db_path=str(db2), transfer_dir=transfers).status
+        == "transferred"
+    )
+    final_p = ht._transfer_path(h_s5.pending_id, transfers)
+    valid_bytes = final_p.read_bytes()
+    # Turn into an older nonce-less transfer with a corrupted final file and valid legacy stage:
+    legacy_stage = ht._stage_path(h_s5.pending_id, nonce=None, transfer_dir=transfers)
+    legacy_data = json.loads(valid_bytes.decode("utf-8"))
+    legacy_data.pop("stage_nonce", None)
+    legacy_stage.write_text(json.dumps(legacy_data), encoding="utf-8")
+    final_p.write_text("{corrupted-final", encoding="utf-8")
+    with sqlite3.connect(str(db2)) as conn:
+        conn.execute(
+            "DELETE FROM expired_approval_uses WHERE scope_key = ?",
+            (f"transfer:{h_s5.pending_id}",),
+        )
+        conn.commit()
+
+    real_replace = os.replace
+    monkeypatch.setattr(
+        os,
+        "replace",
+        lambda s, d: (
+            (_ for _ in ()).throw(OSError("promote blocked"))
+            if Path(d) == final_p
+            else real_replace(s, d)
+        ),
+    )
+    rec = retrieve_committed_transfer(
+        h_s5.pending_id, audit_db_path=str(db2), transfer_dir=transfers
+    )
+    monkeypatch.setattr(os, "replace", real_replace)
+    assert rec is not None and rec.seed_digest == prev.binding.seed_digest
+    assert legacy_stage.exists()  # NOT deleted because final_path did NOT verify!

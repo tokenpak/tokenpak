@@ -45,16 +45,50 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     )
 
 
+_PRINCIPAL_HEADERS = frozenset({"x-tokenpak-fleet", "x-tokenpak-agent"})
+
+
+def _parse_strict_headers(raw_hdrs: object) -> dict[str, object] | None:
+    """Strictly parse persisted ``raw_request_headers`` JSON.
+
+    Returns ``None`` on empty/whitespace strings, malformed JSON, non-dict JSON,
+    non-string keys, or non-string principal-bearing headers (``x-tokenpak-fleet``
+    / ``x-tokenpak-agent``). Valid holds with no headers are stored as ``'{}'``.
+    """
+    if not isinstance(raw_hdrs, str) or not raw_hdrs.strip():
+        return None
+    try:
+        parsed = json.loads(raw_hdrs)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    for k, v in parsed.items():
+        if not isinstance(k, str):
+            return None
+        if k.lower() in _PRINCIPAL_HEADERS and not isinstance(v, str):
+            return None
+    return parsed
+
+
 def _revoke_session_in_tx(
     conn: sqlite3.Connection,
     session_scope_key: str,
     key: str = "",
     *,
     session_id: str = "",
-) -> None:
+    cancelled_pending_id: str = "",
+) -> int:
     """Revoke persistent grants in ``session_scope_key`` (across all models) plus ``key``
-    inside an existing SQLite write transaction."""
+    inside an existing SQLite write transaction.
+
+    Returns the count of other ``pending_requests`` rows for ``session_id`` whose
+    ``raw_request_headers`` were corrupted/empty (and therefore could not have their
+    principal safely derived). When ``cancelled_pending_id`` is given and no rows had
+    corrupted headers, atomically records the ``revoked:v1`` completion marker.
+    """
     keys_to_delete: set[str] = set()
+    corrupted_rows = 0
     if key:
         keys_to_delete.add(key)
     if session_scope_key:
@@ -83,16 +117,20 @@ def _revoke_session_in_tx(
         for prow in pending_rows:
             pmodel = prow[0] if not isinstance(prow, sqlite3.Row) else prow["model"]
             raw_hdrs = prow[1] if not isinstance(prow, sqlite3.Row) else prow["raw_request_headers"]
-            try:
-                parsed_hdrs = json.loads(raw_hdrs) if isinstance(raw_hdrs, str) else {}
-            except Exception:
-                parsed_hdrs = {}
-            if not isinstance(parsed_hdrs, dict):
-                parsed_hdrs = {}
-            if scope_key(session_id, "", parsed_hdrs) == session_scope_key:
-                keys_to_delete.add(scope_key(session_id, str(pmodel or ""), parsed_hdrs))
+            parsed_hdrs = _parse_strict_headers(raw_hdrs)
+            if parsed_hdrs is None:
+                corrupted_rows += 1
+                continue
+            if scope_key(session_id, "", parsed_hdrs) == session_scope_key:  # type: ignore[arg-type]
+                keys_to_delete.add(scope_key(session_id, str(pmodel or ""), parsed_hdrs))  # type: ignore[arg-type]
     for grant_key in keys_to_delete:
         conn.execute("DELETE FROM context_approvals WHERE scope_key = ?", (grant_key,))
+    if cancelled_pending_id and corrupted_rows == 0:
+        conn.execute(
+            "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
+            (f"cancel:{cancelled_pending_id}", "revoked:v1", time.time()),
+        )
+    return corrupted_rows
 
 
 class ReplyClaimLost(Exception):
@@ -196,8 +234,9 @@ class ContextApprovals:
         key: str = "",
         *,
         session_id: str = "",
+        cancelled_pending_id: str = "",
         conn: sqlite3.Connection | None = None,
-    ) -> None:
+    ) -> int:
         """Revoke persistent grants in ``session_scope_key`` (across all models) plus ``key``.
 
         Uses both the schema-free ``grant:<scope_key>`` index in
@@ -206,10 +245,21 @@ class ContextApprovals:
         legacy grants created after a hold are also revoked across models.
         """
         if conn is not None:
-            _revoke_session_in_tx(conn, session_scope_key, key, session_id=session_id)
-            return
+            return _revoke_session_in_tx(
+                conn,
+                session_scope_key,
+                key,
+                session_id=session_id,
+                cancelled_pending_id=cancelled_pending_id,
+            )
         with self._connect() as tx_conn:
-            _revoke_session_in_tx(tx_conn, session_scope_key, key, session_id=session_id)
+            return _revoke_session_in_tx(
+                tx_conn,
+                session_scope_key,
+                key,
+                session_id=session_id,
+                cancelled_pending_id=cancelled_pending_id,
+            )
 
     def redeem(self, key: str, risk: RiskEstimate, keep: bool = False) -> bool:
         """Use the grant for a request. One above its ``max`` ends it, except with ``keep``."""

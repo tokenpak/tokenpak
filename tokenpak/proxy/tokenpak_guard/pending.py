@@ -20,20 +20,63 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
+import math
 import os
+import re
 import secrets
 import sqlite3
 import time
+import zlib
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from tokenpak import _json_output, _paths
 from tokenpak.proxy.proxy_auth import _OWN_KEY_HEADERS
 
 from . import _sqlite
 from .contracts import PendingRequest
+
+_MAX_RAW_REQUEST_BYTES = 32 * 1024 * 1024
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_NONCE_HEX_RE = re.compile(r"^[0-9a-f]{16,64}$")
+
+
+class HoldDataError(ValueError):
+    """Structured fail-closed error for corrupted or oversized persisted hold data."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(f"{code}: {detail}")
+        self.code = code
+        self.detail = detail
+
+
+def _is_finite_ts(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and float(value) >= 0.0
+    )
+
+
+def _decompress_bounded(blob: bytes) -> bytes:
+    """Decompress a persisted gzip request blob with a hard size bound."""
+    if not isinstance(blob, (bytes, bytearray)):
+        raise HoldDataError("corrupted_hold_body", "Held request blob is not bytes")
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(blob)) as gz:
+            out = gz.read(_MAX_RAW_REQUEST_BYTES + 1)
+    except (OSError, EOFError, zlib.error, TypeError) as exc:
+        raise HoldDataError(
+            "corrupted_hold_body", f"Held request gzip blob is corrupted: {type(exc).__name__}"
+        ) from None
+    if len(out) > _MAX_RAW_REQUEST_BYTES:
+        raise HoldDataError("hold_body_too_large", "Held request body exceeds 32 MiB limit")
+    return out
+
 
 # Credential-bearing request headers are NEVER persisted to spend_guard.db.
 # The held request is replayed with the live approving request's own auth
@@ -544,6 +587,7 @@ class PendingStore:
         seed_digest: str = "",
         confirmation_digest: str = "",
         destination: str = "",
+        store_fingerprint: str = "",
         now: Optional[float] = None,
         now_fn: Optional[Any] = None,
     ) -> tuple[bool, str, float]:
@@ -601,17 +645,20 @@ class PendingStore:
             if cur.rowcount != 1:
                 return False, "hold_unavailable", tx_now
             if stage_nonce:
+                meta_payload: dict[str, Any] = {
+                    "v": 1,
+                    "nonce": stage_nonce,
+                    "seed_digest": seed_digest,
+                    "confirmation_digest": confirmation_digest,
+                    "destination": destination,
+                    "generation": expected_generation,
+                    "expires_at": expected_expires_at,
+                    "committed_at": tx_now,
+                }
+                if store_fingerprint:
+                    meta_payload["store_fingerprint"] = store_fingerprint
                 commit_meta = json.dumps(
-                    {
-                        "v": 1,
-                        "nonce": stage_nonce,
-                        "seed_digest": seed_digest,
-                        "confirmation_digest": confirmation_digest,
-                        "destination": destination,
-                        "generation": expected_generation,
-                        "expires_at": expected_expires_at,
-                        "committed_at": tx_now,
-                    },
+                    meta_payload,
                     sort_keys=True,
                     separators=(",", ":"),
                     ensure_ascii=False,
@@ -623,10 +670,16 @@ class PendingStore:
                 )
         return True, "transferred", tx_now
 
-    def _get_transfer_commit_record(self, pending_id: str) -> Optional[dict[str, Any]]:
-        """Read the winning transfer commit metadata recorded atomically in SQLite."""
+    def _get_transfer_commit_record(
+        self, pending_id: str
+    ) -> tuple[Literal["absent", "valid", "invalid"], Optional[dict[str, Any]]]:
+        """Read and strictly validate the winning transfer commit metadata in SQLite.
+
+        Distinguishes an absent legacy record (``("absent", None)``) from a
+        present but malformed/corrupted commit record (``("invalid", None)``).
+        """
         if not pending_id:
-            return None
+            return "absent", None
         from .approvals import _ensure_schema as _ensure_approvals_schema
 
         row = _sqlite.query_one(
@@ -637,7 +690,7 @@ class PendingStore:
             (_ensure_schema, _ensure_approvals_schema),
         )
         if row is None:
-            return None
+            return "absent", None
         try:
             raw = row[0] if not isinstance(row, sqlite3.Row) else row["reply_hash"]
             data = json.loads(raw)
@@ -645,16 +698,29 @@ class PendingStore:
                 not isinstance(data, dict)
                 or data.get("v") != 1
                 or not isinstance(data.get("nonce"), str)
-                or not data["nonce"]
+                or not _NONCE_HEX_RE.fullmatch(data["nonce"])
                 or not isinstance(data.get("seed_digest"), str)
+                or not _SHA256_HEX_RE.fullmatch(data["seed_digest"])
                 or not isinstance(data.get("confirmation_digest"), str)
+                or not _SHA256_HEX_RE.fullmatch(data["confirmation_digest"])
                 or not isinstance(data.get("destination"), str)
+                or not data["destination"]
                 or type(data.get("generation")) is not int
+                or data["generation"] < 1
+                or not _is_finite_ts(data.get("expires_at"))
+                or not _is_finite_ts(data.get("committed_at"))
+                or (
+                    "store_fingerprint" in data
+                    and (
+                        not isinstance(data["store_fingerprint"], str)
+                        or not data["store_fingerprint"]
+                    )
+                )
             ):
-                return None
-            return data
+                return "invalid", None
+            return "valid", data
         except Exception:
-            return None
+            return "invalid", None
 
     def _cancel_hold(
         self,
@@ -665,17 +731,22 @@ class PendingStore:
     ) -> tuple[bool, str, int]:
         """Atomically end a hold and revoke session approvals in one SQLite transaction.
 
-        - Fails closed (rolls back, leaves hold untouched) if ``raw_request_headers``
-          JSON is corrupted or non-mapping.
-        - Delegates session-wide revocation to the shared ``_revoke_session_in_tx``
-          helper used by ``ContextApprovals.revoke_session``.
-        - Atomically records a revocation-completion marker so retrying cancel on an
-          already-completed cancellation returns idempotently WITHOUT revoking
-          subsequent approvals granted later, while retrying cancel on a legacy/external
-          discard without the marker still completes approval cleanup.
+        - Always discards a live/expired hold inside the ``BEGIN IMMEDIATE`` transaction
+          so cancellation immediately stops replay and transfer even if header metadata
+          is corrupted.
+        - Rejects empty, whitespace, malformed, non-dict, or non-string-principal
+          ``raw_request_headers`` without treating them as ``{}``. When target or sibling
+          session hold headers are corrupted, does NOT write the ``revoked:v1`` marker
+          and returns ``(False, "corrupted_hold_headers" | "corrupted_session_hold_headers", gen)``
+          so callers know revocation was incomplete and retry after repair can finish cleanup.
+        - Delegates session-wide revocation to the shared ``_revoke_session_in_tx`` helper
+          used by ``ContextApprovals.revoke_session``.
+        - Atomically records the ``revoked:v1`` marker (in composite-PK ``expired_approval_uses``)
+          only on complete revocation so retries after a completed cancellation leave
+          subsequent approvals granted later intact.
         """
         from .approvals import _ensure_schema as _ensure_approvals_schema
-        from .approvals import _revoke_session_in_tx, scope_key
+        from .approvals import _parse_strict_headers, _revoke_session_in_tx, scope_key
 
         _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))
         cancel_marker_scope = f"cancel:{pending_id}"
@@ -713,25 +784,8 @@ class PendingStore:
                 # Completed cancellation retry: never revoke approvals granted later.
                 return True, "hold_already_cancelled", gen
 
-            sess_key = ""
-            model_key = ""
-            session_id = str(row["session_id"] or "")
-            if revoke_session_approvals and session_id:
-                raw_hdrs_val = row["raw_request_headers"]
-                if raw_hdrs_val is None or raw_hdrs_val == "":
-                    hdrs: dict[str, Any] = {}
-                else:
-                    try:
-                        parsed = json.loads(raw_hdrs_val)
-                    except (ValueError, TypeError, RecursionError):
-                        return False, "corrupted_hold_headers", gen
-                    if not isinstance(parsed, dict):
-                        return False, "corrupted_hold_headers", gen
-                    hdrs = parsed
-                model = str(row["model"] or "")
-                sess_key = scope_key(session_id, "", hdrs)
-                model_key = scope_key(session_id, model, hdrs)
-
+            # Stop the hold immediately inside this transaction even if revocation metadata
+            # is damaged, so neither replay nor transfer can proceed.
             if status in ("pending", "expired"):
                 cur = conn.execute(
                     "UPDATE pending_requests SET status='discarded' "
@@ -741,13 +795,31 @@ class PendingStore:
                 if cur.rowcount != 1:
                     return False, "hold_unavailable", gen
 
+            session_id = str(row["session_id"] or "")
             if revoke_session_approvals:
                 if session_id:
-                    _revoke_session_in_tx(conn, sess_key, model_key, session_id=session_id)
-                conn.execute(
-                    "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
-                    (cancel_marker_scope, "revoked:v1", time.time()),
-                )
+                    hdrs = _parse_strict_headers(row["raw_request_headers"])
+                    if hdrs is None:
+                        # Hold is discarded, but principal cannot be trusted -> omit revoked:v1
+                        # marker so retry after header repair can complete approval revocation.
+                        return False, "corrupted_hold_headers", gen
+                    model = str(row["model"] or "")
+                    sess_key = scope_key(session_id, "", hdrs)  # type: ignore[arg-type]
+                    model_key = scope_key(session_id, model, hdrs)  # type: ignore[arg-type]
+                    corrupted_other = _revoke_session_in_tx(
+                        conn,
+                        sess_key,
+                        model_key,
+                        session_id=session_id,
+                        cancelled_pending_id=pending_id,
+                    )
+                    if corrupted_other > 0:
+                        return False, "corrupted_session_hold_headers", gen
+                else:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
+                        (cancel_marker_scope, "revoked:v1", time.time()),
+                    )
 
             return True, "hold_cancelled", gen
 
@@ -763,6 +835,11 @@ class PendingStore:
 
 
 def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
+    from .approvals import _parse_strict_headers
+
+    headers = _parse_strict_headers(row["raw_request_headers"])
+    if headers is None:
+        raise HoldDataError("corrupted_hold_headers", "Persisted raw_request_headers is invalid")
     return PendingRequest(
         pending_id=row["pending_id"],
         session_id=row["session_id"],
@@ -773,8 +850,8 @@ def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
         model=row["model"],
         projected_tokens=row["projected_tokens"],
         projected_cost_usd=row["projected_cost_usd"],
-        raw_request_blob=gzip.decompress(row["raw_request_blob"]),
-        raw_request_headers=json.loads(row["raw_request_headers"] or "{}"),
+        raw_request_blob=_decompress_bounded(row["raw_request_blob"]),
+        raw_request_headers=headers,  # type: ignore[arg-type]
         target_url=row["target_url"],
         status=row["status"],
         projected_input_tokens=row["projected_input_tokens"],
