@@ -293,3 +293,273 @@ def test_missing_time_and_explicit_none_preserve_scalar_defaults(registry):
         assert helper(MODEL) == helper(MODEL, as_of=None)
     assert models.estimate_cost(MODEL, 10_000, 0) == _estimate(None) == pytest.approx(0.03)
     assert models.estimate_cost("", 10_000, 0, as_of=None) == pytest.approx(0.03)
+
+
+@pytest.mark.parametrize(
+    "bad_offset",
+    [
+        "2027-01-12T00:30:00+00:60",
+        "2027-01-12T00:30:00-00:60",
+        "2027-01-12T00:30:00+00:99",
+        "2027-01-12T00:30:00+0060",
+        "2027-01-12T00:30:00+00:00:60",
+        "2027-01-12T00:30:00+00:00:99",
+        "2027-01-12T00:30:00+000060",
+        "2027-01-12T00:30:00+00:00:60.5",
+        "2027-01-12T00:30:00+00:60:00",
+        "2027-01-12T00:00:00+24:00",
+        "2027-01-12T00:00:00-24:00",
+        "2027-01-12T00:00:00+25:00",
+        "2027-01-12\ud80000:00:00Z",
+    ],
+)
+@pytest.mark.parametrize("case", ["parse", "rates", "costs", "estimate", "scalar", "no_model"])
+def test_out_of_range_timezone_offsets_are_rejected_everywhere(registry, bad_offset, case):
+    """Out-of-range offset minutes/seconds (e.g. +00:60, +00:99) must not normalize."""
+    from tokenpak.models._pricing import parse_pricing_timestamp
+
+    with pytest.raises(ValueError, match="as_of|pricing timestamp"):
+        if case == "parse":
+            parse_pricing_timestamp(bad_offset)
+        elif case == "rates":
+            models.get_rates(MODEL, context=CONTEXT, as_of=bad_offset)
+        elif case == "costs":
+            models.get_model_costs(MODEL, context=CONTEXT, as_of=bad_offset)
+        elif case == "estimate":
+            _estimate(bad_offset)
+        elif case == "scalar":
+            registry.info = _model(bands=())
+            models.get_model_costs(MODEL, as_of=bad_offset)
+        else:
+            models.get_rates(None, as_of=bad_offset)
+
+
+@pytest.mark.parametrize(
+    ("valid_offset", "expected_utc"),
+    [
+        ("2027-01-12T00:30:00+00:59", datetime(2027, 1, 11, 23, 31, tzinfo=timezone.utc)),
+        ("2027-01-12T00:30:00-00:59", datetime(2027, 1, 12, 1, 29, tzinfo=timezone.utc)),
+        ("2027-01-12T00:30:00+05:30", datetime(2027, 1, 11, 19, 0, tzinfo=timezone.utc)),
+        ("2027-01-12T00:30:00+0100", datetime(2027, 1, 11, 23, 30, tzinfo=timezone.utc)),
+        ("2027-01-12T00:30:00+01", datetime(2027, 1, 11, 23, 30, tzinfo=timezone.utc)),
+        ("2027-01-12T00:30:00+23:59:59", datetime(2027, 1, 11, 0, 30, 1, tzinfo=timezone.utc)),
+        ("2027-01-12T00:30:00Z", datetime(2027, 1, 12, 0, 30, tzinfo=timezone.utc)),
+    ],
+)
+def test_valid_boundary_timezone_offsets_remain_accepted(valid_offset, expected_utc):
+    from tokenpak.models._pricing import parse_pricing_timestamp
+
+    parsed = parse_pricing_timestamp(valid_offset)
+    assert parsed.astimezone(timezone.utc) == expected_utc
+
+
+def test_pricing_context_six_field_contract_and_unpacked_quote_digest():
+    """PricingContext keeps its 6 released fields so **asdict(ctx) + as_of= works."""
+    ctx_pos = PricingContext(10_000, "text", "text", "standard", "global", 300)
+    ctx_kw = PricingContext(input_tokens=10_000, cache_ttl_seconds=300)
+    assert ctx_pos == ctx_kw
+    assert list(asdict(ctx_pos)) == [
+        "input_tokens",
+        "input_modality",
+        "output_modality",
+        "service_tier",
+        "region",
+        "cache_ttl_seconds",
+    ]
+    with pytest.raises(TypeError):
+        PricingContext(input_tokens=10_000, as_of=BEFORE)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        PricingContext(10_000, "text", "text", "standard", "global", 300, BEFORE)  # type: ignore[misc]
+
+    reg = models.ModelRegistry()
+    sonnet = reg.resolve("claude-sonnet-4-6")
+    from tokenpak.models._pricing import parse_pricing_timestamp
+
+    verified = parse_pricing_timestamp(sonnet.rate_bands[0].verified_at)
+    quote_instant = verified.replace(second=min(59, verified.second + 1))
+    quote = models.quote_workload(
+        provider="anthropic",
+        model="claude-sonnet-4-6",
+        **asdict(ctx_pos),
+        as_of=quote_instant,
+        max_age_seconds=86400 * 365,
+        registry=reg,
+    )
+    assert quote.sha256 == "7188351f00cb5e58a69466f571a2ea5a61e7f4863cf9c953f022c35322f59f47"
+
+
+def test_c2_paid_frozen_model_compatibility_and_catalog_scope_guard():
+    """Verify MOD-08-C2 boundary between OSS quote_workload and 1-arg vs 2-arg frozen stubs.
+
+    External frozen-rate readers that implement a 1-arg ``rate_band_for(self, context)``
+    cannot receive ``as_of`` and therefore evaluate dated bands against wall-clock time.
+    OSS keeps this latent by scoping ``quote_workload`` to official anthropic/openai
+    hosts where bundled seed bands remain undated, while failing closed if a 1-arg
+    stub ever encounters an out-of-window dated band.
+    """
+    from dataclasses import dataclass
+
+    from tokenpak.models._pricing import parse_pricing_timestamp, select_rate_band
+    from tokenpak.models._quote import _OFFICIAL_HOSTS
+
+    reg = models.ModelRegistry()
+    assert sorted(_OFFICIAL_HOSTS) == ["anthropic", "openai"]
+
+    dated_official = [
+        (info.provider, info.model_id, band.band_id)
+        for info in reg.all_models()
+        if info.provider in _OFFICIAL_HOSTS
+        for band in info.rate_bands
+        if band.effective_from is not None or band.expires_at is not None
+    ]
+    assert dated_official == []
+
+    # Google dated bands remain refused by quote_workload.
+    with pytest.raises(PricingQuoteUnavailable, match="provider pricing is not verified"):
+        models.quote_workload(
+            provider="google",
+            model="gemini-4-neon",
+            **asdict(CONTEXT),
+            as_of=CUTOFF,
+            max_age_seconds=86400 * 365,
+            registry=reg,
+        )
+
+    @dataclass(frozen=True)
+    class _FrozenModel1Arg:
+        model_id: str
+        provider: str
+        rate_bands: tuple[RateBand, ...]
+        source: str = "seed"
+
+        def rate_band_for(self, context: PricingContext) -> RateBand | None:
+            return select_rate_band(self.rate_bands, context)
+
+    @dataclass(frozen=True)
+    class _FrozenModel2Arg:
+        model_id: str
+        provider: str
+        rate_bands: tuple[RateBand, ...]
+        source: str = "seed"
+
+        def rate_band_for(
+            self, context: PricingContext, *, as_of: str | datetime | None = None
+        ) -> RateBand | None:
+            return select_rate_band(self.rate_bands, context, as_of=as_of)
+
+    class _SingleReg:
+        def __init__(self, info: object) -> None:
+            self._info = info
+
+        def resolve(self, _model_id: str) -> object:
+            return self._info
+
+    # Undated official anthropic band succeeds identically on 1-arg and native models.
+    sonnet = reg.resolve("claude-sonnet-4-6")
+    verified = parse_pricing_timestamp(sonnet.rate_bands[0].verified_at)
+    quote_instant = verified.replace(second=min(59, verified.second + 1))
+    native_quote = models.quote_workload(
+        provider="anthropic",
+        model="claude-sonnet-4-6",
+        **asdict(CONTEXT),
+        as_of=quote_instant,
+        max_age_seconds=86400 * 365,
+        registry=reg,
+    )
+    stub1_quote = models.quote_workload(
+        provider="anthropic",
+        model="claude-sonnet-4-6",
+        **asdict(CONTEXT),
+        as_of=quote_instant,
+        max_age_seconds=86400 * 365,
+        registry=_SingleReg(_FrozenModel1Arg("claude-sonnet-4-6", "anthropic", sonnet.rate_bands)),
+    )
+    assert stub1_quote.sha256 == native_quote.sha256
+
+    # Dated future effective_from band: 1-arg stub fails closed, 2-arg stub succeeds.
+    future_band = RateBand(
+        band_id="future-effective-300s",
+        input_per_mtok=4.0,
+        output_per_mtok=20.0,
+        cache_read_per_mtok=0.4,
+        cache_write_per_mtok=5.0,
+        min_input_tokens=0,
+        max_input_tokens=200_000,
+        input_modalities=("text",),
+        output_modalities=("text",),
+        service_tiers=("standard",),
+        regions=("global",),
+        cache_ttl_seconds=300,
+        source="official",
+        source_url="https://platform.claude.com/docs/en/about-claude/pricing",
+        verified_at="2026-12-20T00:00:00Z",
+        effective_from="2099-06-01T00:00:00Z",
+    )
+    future_as_of = datetime(2099, 6, 15, tzinfo=timezone.utc)
+    with pytest.raises(PricingQuoteUnavailable, match="no price band"):
+        models.quote_workload(
+            provider="anthropic",
+            model="claude-sonnet-4-6",
+            **asdict(CONTEXT),
+            as_of=future_as_of,
+            max_age_seconds=86400 * 365 * 100,
+            registry=_SingleReg(_FrozenModel1Arg("claude-sonnet-4-6", "anthropic", (future_band,))),
+        )
+    future_quote = models.quote_workload(
+        provider="anthropic",
+        model="claude-sonnet-4-6",
+        **asdict(CONTEXT),
+        as_of=future_as_of,
+        max_age_seconds=86400 * 365 * 100,
+        registry=_SingleReg(_FrozenModel2Arg("claude-sonnet-4-6", "anthropic", (future_band,))),
+    )
+    assert future_quote.band.band_id == "future-effective-300s"
+
+    # Past historical window [effective_from, expires_at): 1-arg fails closed, 2-arg succeeds.
+    past_band = replace(
+        future_band,
+        band_id="past-window-300s",
+        verified_at="2025-02-01T00:00:00Z",
+        effective_from="2025-01-01T00:00:00Z",
+        expires_at="2025-06-01T00:00:00Z",
+    )
+    past_as_of = datetime(2025, 3, 1, tzinfo=timezone.utc)
+    with pytest.raises(PricingQuoteUnavailable, match="no price band"):
+        models.quote_workload(
+            provider="anthropic",
+            model="claude-sonnet-4-6",
+            **asdict(CONTEXT),
+            as_of=past_as_of,
+            max_age_seconds=86400 * 365,
+            registry=_SingleReg(_FrozenModel1Arg("claude-sonnet-4-6", "anthropic", (past_band,))),
+        )
+    past_quote = models.quote_workload(
+        provider="anthropic",
+        model="claude-sonnet-4-6",
+        **asdict(CONTEXT),
+        as_of=past_as_of,
+        max_age_seconds=86400 * 365,
+        registry=_SingleReg(_FrozenModel2Arg("claude-sonnet-4-6", "anthropic", (past_band,))),
+    )
+    assert past_quote.band.band_id == "past-window-300s"
+
+
+def test_router_provider_urls_matches_builtin_provider_urls_runtime_and_ast():
+    """Confirm router.PROVIDER_URLS literal stays equal to builtin_provider_urls()."""
+    import ast
+    from pathlib import Path
+
+    from tokenpak.core.provider_contracts import builtin_provider_urls
+    from tokenpak.proxy.router import PROVIDER_URLS
+
+    assert PROVIDER_URLS == builtin_provider_urls()
+    router_file = Path(__file__).resolve().parents[2] / "tokenpak" / "proxy" / "router.py"
+    tree = ast.parse(router_file.read_text(encoding="utf-8"))
+    literal = next(
+        ast.literal_eval(node.value)
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "PROVIDER_URLS" for t in node.targets)
+        and isinstance(node.value, ast.Dict)
+    )
+    assert literal == builtin_provider_urls() == PROVIDER_URLS

@@ -9,10 +9,16 @@ provider combines context-length, modality, and service-tier pricing.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from math import isfinite
+
+_ISO_OFFSET_SUFFIX = re.compile(
+    r"[+-](\d{2})(?::?(\d{2})(?::?(\d{2})(?:[.,]\d+)?)?)?$",
+    re.ASCII,
+)
 
 
 def _normalize_selector(values: object, field_name: str) -> tuple[str, ...]:
@@ -364,11 +370,27 @@ def parse_pricing_timestamp(value: object) -> datetime:
     if not isinstance(value, str):
         raise ValueError("pricing timestamp must be an ISO string with timezone")
     try:
-        result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("pricing timestamp must be an ISO string with timezone") from exc
+    normalized = f"{value[:-1]}+00:00" if value.endswith("Z") else value
+    try:
+        result = datetime.fromisoformat(normalized)
     except ValueError as exc:
         raise ValueError("pricing timestamp must be an ISO string with timezone") from exc
     if result.tzinfo is None or result.utcoffset() is None:
         raise ValueError("pricing timestamp must include a timezone")
+    if not value.endswith("Z"):
+        # Python's datetime.fromisoformat normalizes offset minutes/seconds >= 60
+        # (for example +00:60 -> +01:00) instead of rejecting them.
+        match = _ISO_OFFSET_SUFFIX.search(value)
+        if match is None:
+            raise ValueError("pricing timestamp must include a valid UTC offset")
+        hours = int(match.group(1))
+        minutes = int(match.group(2)) if match.group(2) is not None else 0
+        seconds = int(match.group(3)) if match.group(3) is not None else 0
+        if hours > 23 or minutes > 59 or seconds > 59:
+            raise ValueError("pricing timestamp has an out-of-range UTC offset")
     return result
 
 
