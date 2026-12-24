@@ -160,20 +160,14 @@ def _is_anthropic_redacted_thinking(block: object) -> bool:
     )
 
 
-def _is_anthropic_provider(provider: str, model: str = "") -> bool:
-    if provider:
-        return provider == "anthropic"
-    name = model.lower().rsplit("/", 1)[-1]
-    return name.startswith("claude")
-
-
 def _clear_opaque_items_in_place(items: list[Any], field: str, *, provider: str = "") -> None:
     """Clear only provider-validated opaque reasoning payloads on a private copy.
 
     Operates on the exact same validated field that ``opaque_tokens_in_items``
     counts:
     - ``field == "input"``: top-level Responses reasoning ``encrypted_content``.
-    - ``field == "messages"`` on Anthropic routes: direct assistant content
+    - ``field == "messages"`` on Anthropic routes (explicit
+      ``provider == "anthropic"``): direct assistant content
       ``redacted_thinking`` ``data`` string (only when ``text`` is absent).
 
     Never inspects or clears arbitrary nested keys inside tool arguments, tool
@@ -195,13 +189,17 @@ def _clear_opaque_items_in_place(items: list[Any], field: str, *, provider: str 
                     blk["data"] = ""
 
 
-def _clear_opaque_body_in_place(parsed: object, *, provider: str = "", model: str = "") -> None:
-    """Clear provider-validated opaque reasoning payloads on a parsed request copy."""
+def _clear_opaque_body_in_place(parsed: object, *, provider: str = "") -> None:
+    """Clear provider-validated opaque reasoning payloads on a parsed request copy.
+
+    Requires explicit ``provider == "anthropic"`` for ``messages``
+    ``redacted_thinking`` blocks so counting and clearing always agree.
+    """
     if not isinstance(parsed, dict):
         return
     if isinstance(parsed.get("input"), list):
         _clear_opaque_items_in_place(parsed["input"], "input", provider=provider)
-    if isinstance(parsed.get("messages"), list) and _is_anthropic_provider(provider, model):
+    if isinstance(parsed.get("messages"), list) and provider == "anthropic":
         _clear_opaque_items_in_place(parsed["messages"], "messages", provider="anthropic")
 
 
@@ -304,7 +302,9 @@ def decompose_request(
     """Decompose a request into disjoint standalone input components + output allowance.
 
     Deltas run on a fresh parsed copy for diagnostics only. Nothing is stripped
-    from live requests or baseline estimation.
+    from live requests or baseline estimation. Pass ``provider="anthropic"`` to
+    attribute Anthropic ``redacted_thinking`` blocks to ``opaque``; omitted or
+    non-Anthropic providers keep ``messages`` blocks visible.
     """
     parsed = json.loads(body)
     view = guard_view(parsed) if isinstance(parsed, dict) else {}
@@ -321,7 +321,7 @@ def decompose_request(
     raw_allowance = full.unreadable
     full_cached = full.cached
 
-    _clear_opaque_body_in_place(parsed, provider=provider, model=model)
+    _clear_opaque_body_in_place(parsed, provider=provider)
     plain_nf = _non_file_tokens(estimator.measure(parsed, model))
 
     if isinstance(parsed, dict):
@@ -504,13 +504,20 @@ def _visible_suffix_is_low_density_ascii(
             extra_keys = set(item) - {"type", "encrypted_content", "id", "status", "summary"}
             if extra_keys:
                 return False
+            enc = item.get("encrypted_content")
+            if enc is not None and enc != "":
+                return False
             summary = item.get("summary")
             if not summary:
                 continue
             if not isinstance(summary, list):
                 return False
             for part in summary:
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                if (
+                    isinstance(part, dict)
+                    and set(part) <= {"type", "text"}
+                    and isinstance(part.get("text"), str)
+                ):
                     texts.append(part["text"])
                 else:
                     return False
@@ -543,7 +550,7 @@ def _visible_suffix_is_low_density_ascii(
                         provider == "anthropic"
                         and item.get("role") == "assistant"
                         and blk.get("type") == "redacted_thinking"
-                        and "text" not in blk
+                        and set(blk) <= {"type", "data", "cache_control"}
                         and blk.get("data") == ""
                     ):
                         continue
@@ -734,7 +741,10 @@ def project_shadow(
 
     try:
         visible_suffix_copy = copy.deepcopy(list(suffix_items))
-        _clear_opaque_items_in_place(visible_suffix_copy, field, provider=route.provider)
+    except RecursionError:
+        return ShadowProjection(baseline, "invalid_payload")
+    _clear_opaque_items_in_place(visible_suffix_copy, field, provider=route.provider)
+    try:
         visible_suffix_bytes = len(canonical_encode(visible_suffix_copy))
     except (ValueError, TypeError, RecursionError):
         return ShadowProjection(baseline, "invalid_payload")

@@ -667,6 +667,39 @@ def test_describe_input_is_crash_proof_including_unhashable_reasons_and_all_v4_r
     assert cost_dec.decision == "hard_block"
     assert cost_dec.reason == "projected_cost_exceeds_hard_block"
 
+    # Confirm policy.decide() excludes allowance for token hard-block too (Claude O6).
+    # Token-band hard-block applies when the model's context window is unknown (None).
+    tok_cfg = SpendGuardConfig(block_tokens=50_000, hard_block_tokens=100_000)
+    allowance_only_tokens = RiskEstimate(
+        model="gpt-5.3-codex",
+        current_context_tokens=0,
+        request_tokens=200_001,
+        projected_input_tokens=200_001,
+        projected_output_tokens=10,
+        projected_cost_usd=0.01,
+        cache_hit_ratio=0.0,
+        rates={"input": 3.0, "output": 15.0, "cached": 0.3},
+        unreadable_input_tokens=200_000,
+    )
+    assert (
+        policy.decide(allowance_only_tokens, tok_cfg, model_max_context_tokens=None).decision
+        == "block"
+    )
+    known_tokens_hard = RiskEstimate(
+        model="gpt-5.3-codex",
+        current_context_tokens=0,
+        request_tokens=305_000,
+        projected_input_tokens=305_000,
+        projected_output_tokens=10,
+        projected_cost_usd=0.01,
+        cache_hit_ratio=0.0,
+        rates={"input": 3.0, "output": 15.0, "cached": 0.3},
+        unreadable_input_tokens=200_000,
+    )
+    tok_dec = policy.decide(known_tokens_hard, tok_cfg, model_max_context_tokens=None)
+    assert tok_dec.decision == "hard_block"
+    assert tok_dec.reason == "projected_tokens_exceed_hard_block"
+
 
 def test_repeat_block_preserves_input_breakdown_and_mandatory_refusal_keeps_prior_count(cfg):
     """N5 + N6: _repeat_block keeps input_breakdown via _json_output; mandatory_refusal keeps prior_count."""
@@ -763,3 +796,26 @@ def test_repeat_block_preserves_input_breakdown_and_mandatory_refusal_keeps_prio
     assert fresh_outcome is not None and fresh_outcome.kind == "hard_block"
     fresh_err = json.loads(fresh_outcome.response_body)["error"]
     assert fresh_err["input_breakdown"]["prior_provider_input_tokens"] is None
+
+    # Positive anchor test on non-precomputed admit() path (Claude O2).
+    anchor_headers = {"X-TokenPak-Session": "s-admit-anchor"}
+    usage_anchor.record_completed(
+        json.dumps(first_val).encode(),
+        MODEL,
+        "s-admit-anchor",
+        {"input_tokens": 9_000},
+        provider="anthropic",
+        started_at=1.0,
+    )
+    anchored_acct = RequestAccounting(SimpleNamespace(_guard_serving_basis=None), anchor_headers)
+    anchored_acct.config = cfg
+    anchored_outcome = anchored_acct.admit(
+        hard_bytes,
+        MODEL,
+        "req-3",
+        anchor_headers,
+        preview=True,
+    )
+    assert anchored_outcome is not None and anchored_outcome.kind == "hard_block"
+    anchored_err = json.loads(anchored_outcome.response_body)["error"]
+    assert anchored_err["input_breakdown"]["prior_provider_input_tokens"] == 9_000
