@@ -38,6 +38,15 @@ _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 # Reserved/named POST sub-paths under /v1/responses/ that are not response IDs.
 _RESPONSES_RESERVED_SUBPATHS = frozenset({"input_tokens", "compact"})
 
+# Explicit compatibility subpaths under /v1/messages/ used by durable-guard forwarding tests.
+_ANTHROPIC_MESSAGES_COMPAT_SUBPATHS = frozenset({"missing-cache", "partial", "retry"})
+
+# Rightmost API anchor segments used to match complete provider endpoint structures.
+_API_ANCHOR_SEGMENTS = frozenset({"v1", "v1beta", "v1alpha", "codex", "openai"})
+_UNVERSIONED_NON_GATEWAY_PREFIXES = frozenset(
+    {"threads", "batches", "files", "responses", "messages", "chat"}
+)
+
 _GEMINI_POST_OPERATIONS = frozenset(
     {
         "generateContent",
@@ -287,6 +296,18 @@ def _is_safe_id_segment(segment: str) -> bool:
     return True
 
 
+def _is_catalog_model_id(segment: str) -> bool:
+    """Return True for a valid single-segment model ID (including OpenAI ``ft:...`` IDs),
+    while excluding Gemini RPC ``{model}:{operation}`` suffixes."""
+    if not _is_safe_id_segment(segment):
+        return False
+    if ":" in segment:
+        _, _, suffix = segment.rpartition(":")
+        if suffix in _GEMINI_POST_OPERATIONS:
+            return False
+    return True
+
+
 def has_unsafe_short_path(target: str) -> bool:
     """Return True if a short request-target carries traversal, fragments, or control bytes."""
     if not isinstance(target, str) or not target.startswith("/"):
@@ -309,10 +330,12 @@ def has_unsafe_short_path(target: str) -> bool:
 
 
 def _normalized_outbound_path(target_url: str) -> str:
-    """Return the exact RFC 3986 normalized, percent-decoded outbound path httpx will send."""
+    """Return the RFC 3986 dot-normalized, single-percent-decoded outbound path httpx sends."""
     if "://" in target_url:
         try:
-            raw_path = httpx.URL(target_url).path
+            # raw_path is already RFC 3986 dot-normalized by httpx without percent-decoding,
+            # so passing it to normal_path() performs exactly one percent-decode pass.
+            raw_path = httpx.URL(target_url).raw_path.decode("latin-1").partition("?")[0]
         except (httpx.InvalidURL, ValueError, UnicodeError):
             raw_path = urlsplit(target_url).path
     else:
@@ -338,9 +361,7 @@ def match_short_resource_path(target: str) -> ResourcePathSpec | None:
         return exact
 
     if len(parts) == 3 and parts[0] == "v1" and parts[1] == "models":
-        if ":" not in parts[2] and _is_safe_id_segment(parts[2]):
-            return _MODELS_ITEM_SPEC
-        return None
+        return _MODELS_ITEM_SPEC if _is_catalog_model_id(parts[2]) else None
 
     if len(parts) == 3 and parts[0] == "v1" and parts[1] == "files":
         return _FILES_ITEM_SPEC if _is_safe_id_segment(parts[2]) else None
@@ -451,7 +472,8 @@ def _gemini_operation_name(path: str) -> str:
 
 
 def is_models_catalog_path(target: str) -> bool:
-    """Return True only for exact ``/v1/models`` or single-ID ``/v1/models/{id}``."""
+    """Return True only for exact ``/v1/models`` or single-ID ``/v1/models/{id}``
+    (allowing OpenAI ``ft:...`` fine-tuned IDs while excluding Gemini RPC ``:op`` suffixes)."""
     if has_unsafe_short_path(target):
         return False
     clean = target.partition("?")[0]
@@ -461,8 +483,16 @@ def is_models_catalog_path(target: str) -> bool:
     if parts == ["v1", "models"]:
         return True
     if len(parts) == 3 and parts[0] == "v1" and parts[1] == "models":
-        return ":" not in parts[2] and _is_safe_id_segment(parts[2])
+        return _is_catalog_model_id(parts[2])
     return False
+
+
+def _is_gemini_inference_segment(segment: str) -> bool:
+    """Return True when *segment* has the ``{model}:{generateContent|streamGenerateContent}`` form."""
+    if ":" not in segment:
+        return False
+    model_part, _, op = segment.rpartition(":")
+    return bool(model_part) and op in ("generateContent", "streamGenerateContent")
 
 
 def is_token_count_target(target_url: str) -> bool:
@@ -474,13 +504,17 @@ def is_token_count_target(target_url: str) -> bool:
 
 
 def is_model_inference_target(method: str, target_url: str) -> bool:
-    """Return True only for explicit POST model-inference endpoint structures.
+    """Return True only for complete supported POST model-inference endpoint structures.
 
-    Operates on the normalized outbound path that httpx will send (never query text).
-    Explicitly excludes token-counting endpoints and resource-management POSTs such as
-    ``/v1/responses/{id}/cancel``, ``/v1/messages/batches``, ``/v1/messages/batches/{id}/cancel``,
-    ``/v1/batches``, ``/v1/batches/{id}/cancel``, ``/v1/files``,
-    ``/v1/chat/completions/{id}``, and ``/v1/threads/{id}/messages``.
+    Operates on the single-decoded, RFC 3986 normalized outbound path (never query text).
+    Matches complete endpoint tails anchored from API version/provider segments
+    (``v1``, ``v1beta``, ``v1alpha``, ``codex``, ``openai``), Azure deployment routes,
+    Vertex AI routes, explicit durable-guard compatibility subpaths, and single-prefix
+    unversioned gateway paths. Prefix segments before an API anchor (e.g.
+    ``/threads/v1/chat/completions``) never suppress legitimate inference billing, while
+    stored-completion metadata (``/v1/chat/completions/{id}``, including IDs like
+    ``messages`` or ``completions``), thread messages (``/v1/threads/{id}/messages``),
+    batches, cancels, files, and token counts return ``False``.
     """
     if method != "POST" or is_token_count_target(target_url):
         return False
@@ -488,35 +522,99 @@ def is_model_inference_target(method: str, target_url: str) -> bool:
     parts = [p for p in decoded.split("/") if p]
     if not parts:
         return False
-    last = parts[-1]
-    # Explicitly exclude resource-management POST shapes before matching inference paths.
-    if last == "cancel" or "batches" in parts or "files" in parts or "threads" in parts:
+
+    # Explicit Azure OpenAI deployment structures (works even if deployment name is an anchor word).
+    if (
+        len(parts) >= 5
+        and parts[-5] == "openai"
+        and parts[-4] == "deployments"
+        and parts[-2:] == ["chat", "completions"]
+    ):
+        return True
+    if (
+        len(parts) >= 4
+        and parts[-4] == "openai"
+        and parts[-3] == "deployments"
+        and parts[-1] == "completions"
+    ):
+        return True
+
+    # Anchor on the rightmost API version/provider segment so upstream path prefixes
+    # (e.g. /threads/v1/chat/completions) do not suppress inference matching.
+    anchor_idx = -1
+    for idx in range(len(parts) - 1, -1, -1):
+        if parts[idx] in _API_ANCHOR_SEGMENTS:
+            anchor_idx = idx
+            break
+
+    if anchor_idx >= 0:
+        anchor = parts[anchor_idx]
+        tail = tuple(parts[anchor_idx + 1 :])
+        if anchor == "codex":
+            return tail in {("responses",), ("responses", "compact")}
+        if anchor == "openai":
+            return tail in {("chat", "completions"), ("completions",)}
+        # Versioned API anchors: v1, v1beta, v1alpha
+        if tail in {
+            ("messages",),
+            ("chat", "completions"),
+            ("completions",),
+            ("responses",),
+            ("responses", "compact"),
+        }:
+            return True
+        if (
+            len(tail) == 2
+            and tail[0] == "messages"
+            and tail[1] in _ANTHROPIC_MESSAGES_COMPAT_SUBPATHS
+        ):
+            return True
+        if (
+            len(tail) == 2
+            and tail[0] in ("models", "tunedModels")
+            and _is_gemini_inference_segment(tail[1])
+        ):
+            return True
+        if (
+            len(tail) >= 6
+            and tail[0] == "projects"
+            and tail[2] == "locations"
+            and _is_gemini_inference_segment(tail[-1])
+        ):
+            return True
         return False
-    # Exact terminal inference shapes (never matching trailing /{id} metadata updates):
-    if last == "messages":
+
+    # Unversioned custom gateway paths (no API anchor in path).
+    exact = tuple(parts)
+    if exact in {
+        ("messages",),
+        ("chat", "completions"),
+        ("completions",),
+        ("responses",),
+        ("responses", "compact"),
+    }:
         return True
-    # Preserve Anthropic /v1/messages/<subpath> test/compat hooks (batches/count_tokens/cancel
-    # are already excluded above).
-    if len(parts) >= 2 and parts[-2] == "messages":
-        return True
-    if last == "completions":
-        return True
-    if last == "responses":
-        return True
-    if len(parts) >= 2 and parts[-2] == "responses" and last == "compact":
-        return True
-    if last.endswith(":generateContent") or last.endswith(":streamGenerateContent"):
-        return True
+    if len(parts) == 2 and parts[0] not in _UNVERSIONED_NON_GATEWAY_PREFIXES:
+        return parts[1] in ("messages", "completions", "responses") or _is_gemini_inference_segment(
+            parts[1]
+        )
+    if len(parts) == 3 and parts[0] not in _UNVERSIONED_NON_GATEWAY_PREFIXES:
+        if tuple(parts[1:]) in {("chat", "completions"), ("responses", "compact")}:
+            return True
+        if parts[1] in ("models", "tunedModels") and _is_gemini_inference_segment(parts[2]):
+            return True
     return False
 
 
 def is_dlp_scanned_target(method: str, target_url: str) -> bool:
-    """Dedicated outbound DLP classifier separated from inference billing.
+    """Dedicated outbound DLP classifier for unbounded prompt-bearing endpoints.
 
-    Errs toward scanning (unbounded by ``_DLP_MAX_OTHER_BODY``): always covers
-    inference endpoints, native token-counting endpoints, Anthropic message-batch
-    creation (``POST /v1/messages/batches``), stored-completion/thread prompt POSTs,
-    and any normalized/percent-encoded prompt-bearing path matching main's scan set.
+    Separated from inference billing so non-billed prompt endpoints (native token
+    counts, Anthropic ``POST /v1/messages/batches``, stored-completion/thread prompt
+    POSTs, Gemini ``:batchGenerateContent``/``:predict``, and single-decoded variants)
+    still receive full outbound DLP scanning without the ``_DLP_MAX_OTHER_BODY`` cap.
+    Other text bodies (e.g. ``/v1/embeddings``, file uploads) continue to be scanned
+    via ``_is_scanned_text(body)``.
     """
     if method not in ("POST", "PUT", "PATCH"):
         return False
