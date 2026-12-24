@@ -86,101 +86,108 @@ class _ParsedValid(Exception):
     """Raised by parse-only sentinels immediately after downstream argument validation."""
 
 
-def _collect_subparser_actions(parser, seen=None):
-    """Collect every `_SubParsersAction` reachable in `parser`."""
+_STDLIB_ACTIONS = frozenset(
+    cls
+    for cls in (
+        argparse._StoreAction,
+        argparse._StoreConstAction,
+        argparse._StoreTrueAction,
+        argparse._StoreFalseAction,
+        argparse._AppendAction,
+        argparse._AppendConstAction,
+        argparse._CountAction,
+        argparse._HelpAction,
+        argparse._VersionAction,
+        argparse._SubParsersAction,
+        argparse._ExtendAction,
+        getattr(argparse, "BooleanOptionalAction", None),
+    )
+    if cls is not None
+)
+
+
+def _validate_and_collect_subparsers(parser, seen=None, used_dests=None):
+    """Verify exact stdlib argparse parser/action types and collect all `_SubParsersAction` nodes.
+
+    Returns `(subparser_actions, used_dests)` or `None` if any custom/untrusted parser or
+    action subclass is present (fail closed without mutating any class or instance).
+    """
     if seen is None:
         seen = set()
+    if used_dests is None:
+        used_dests = set()
     if id(parser) in seen:
-        return []
+        return [], used_dests
     seen.add(id(parser))
-    actions = []
+    if type(parser) is not argparse.ArgumentParser:
+        return None
+    if any(
+        name in parser.__dict__
+        for name in ("parse_args", "parse_known_args", "_parse_known_args", "error", "exit")
+    ):
+        return None
+    subparsers = []
     for action in parser._actions:
-        if isinstance(action, argparse._SubParsersAction):
-            actions.append(action)
+        if type(action) not in _STDLIB_ACTIONS:
+            return None
+        if isinstance(action.dest, str):
+            used_dests.add(action.dest)
+        if action.nargs == argparse.REMAINDER and type(action) is not argparse._StoreAction:
+            return None
+        if type(action) is argparse._SubParsersAction:
+            if not isinstance(action.choices, dict):
+                return None
+            subparsers.append(action)
             for child in action.choices.values():
-                actions.extend(_collect_subparser_actions(child, seen))
-    return actions
+                result = _validate_and_collect_subparsers(child, seen, used_dests)
+                if result is None:
+                    return None
+                subparsers.extend(result[0])
+    return subparsers, used_dests
 
 
-class _InstrumentationError(Exception):
-    """Raised when a `_SubParsersAction` class cannot be instrumented safely."""
-
-
-def _restore_call(cls, had_own, orig_attr, wrapper):
-    if cls.__dict__.get("__call__") is not wrapper:
-        return
-    if had_own:
-        setattr(cls, "__call__", orig_attr)
-    else:
-        delattr(cls, "__call__")
-
-
-def _parse_with_selected_subparsers(parser, args):
-    """Parse `args` while recording every `_SubParsersAction` dispatch from concrete action types."""
-    selected = []
-    recorded_actions = set()
-    actions = _collect_subparser_actions(parser)
-    concrete_classes = list(
-        dict.fromkeys([argparse._SubParsersAction, *(type(action) for action in actions)])
-    )
-    plans = [
-        (cls, "__call__" in cls.__dict__, cls.__dict__.get("__call__"), getattr(cls, "__call__"))
-        for cls in concrete_classes
-    ]
-
-    def _make_wrapper(effective_call):
-        def _recording_call(self, parser_obj, namespace, values, option_string=None):
-            if id(self) not in recorded_actions:
-                recorded_actions.add(id(self))
-                if values and values[0] in self._name_parser_map:
-                    selected.append((parser_obj, values[0], self._name_parser_map[values[0]]))
-                else:
-                    selected.append((parser_obj, None, None))
-            return effective_call(self, parser_obj, namespace, values, option_string)
-
-        return _recording_call
-
-    active_wrappers = set()
-    with contextlib.ExitStack() as stack:
-        for cls, had_own, orig_attr, effective in plans:
-            wrapper = _make_wrapper(effective)
-            stack.callback(_restore_call, cls, had_own, orig_attr, wrapper)
-            try:
-                setattr(cls, "__call__", wrapper)
-            except Exception as exc:
-                raise _InstrumentationError(f"cannot instrument {cls.__name__}") from exc
-            if cls.__dict__.get("__call__") is not wrapper:
-                raise _InstrumentationError(f"instrumentation ignored for {cls.__name__}")
-            active_wrappers.add(wrapper)
+def _parse_with_captured_subparsers(parser, subparser_actions, used_dests, args):
+    """Parse `args` with temporary instance-only unique dests on stdlib `_SubParsersAction`s."""
+    saved = []
+    temp_dests = {}
+    idx = 0
+    try:
+        for action in subparser_actions:
+            while True:
+                candidate = f"__tpk_subparser_{idx}__"
+                idx += 1
+                if candidate not in used_dests:
+                    used_dests.add(candidate)
+                    break
+            saved.append((action, action.dest, action.default))
+            temp_dests[id(action)] = candidate
+            action.dest = candidate
+            action.default = argparse.SUPPRESS
         ns = parser.parse_args(args)
-        for action in _collect_subparser_actions(parser):
-            if getattr(type(action), "__call__") not in active_wrappers:
-                raise _InstrumentationError(
-                    f"uninstrumented subparser type {type(action).__name__}"
-                )
-    return ns, selected
+    finally:
+        for action, orig_dest, orig_default in reversed(saved):
+            action.dest = orig_dest
+            action.default = orig_default
 
-
-def _selected_subparser(parser, ns):
-    """Fallback walk for subparsers recorded on `ns` by custom `_SubParsersAction` subclasses."""
     current = parser
     path = []
     while True:
-        sp = next(
-            (
-                action
-                for action in current._actions
-                if isinstance(action, argparse._SubParsersAction)
-            ),
-            None,
-        )
-        if sp is None:
-            return tuple(path), current
-        chosen = getattr(ns, sp.dest, None)
-        if not chosen or chosen not in sp.choices:
-            return tuple(path), current
-        path.append(chosen)
-        current = sp.choices[chosen]
+        sp_actions = [a for a in current._actions if type(a) is argparse._SubParsersAction]
+        chosen = None
+        for sp in sp_actions:
+            temp_dest = temp_dests[id(sp)]
+            if hasattr(ns, temp_dest):
+                value = getattr(ns, temp_dest)
+                if value not in sp.choices:
+                    return None
+                chosen = (value, sp.choices[value])
+                break
+        if chosen is None:
+            if any(sp.required for sp in sp_actions):
+                return None
+            return ns, tuple(path), current
+        path.append(chosen[0])
+        current = chosen[1]
 
 
 def _validate_creds_args(remainder):
@@ -336,6 +343,10 @@ def _accepts(parser, args, *, verified_top_flags=frozenset()):
     """Parse examples as data. Never dispatch a command taken from a guide."""
     if not args:
         return False
+    validated = _validate_and_collect_subparsers(parser)
+    if validated is None:
+        return False
+    subparser_actions, used_dests = validated
     if len(args) == 1 and args[0] in verified_top_flags:
         return True
     # argparse can exit successfully on --help before seeing an invalid flag.
@@ -344,7 +355,7 @@ def _accepts(parser, args, *, verified_top_flags=frozenset()):
             return False
         for word in args[:-1]:
             choices = next(
-                (a.choices for a in parser._actions if isinstance(a, argparse._SubParsersAction)),
+                (a.choices for a in parser._actions if type(a) is argparse._SubParsersAction),
                 {},
             )
             if word not in choices:
@@ -353,7 +364,7 @@ def _accepts(parser, args, *, verified_top_flags=frozenset()):
         return any(args[-1] in action.option_strings for action in parser._actions)
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         try:
-            ns, selected = _parse_with_selected_subparsers(parser, args)
+            parsed = _parse_with_captured_subparsers(parser, subparser_actions, used_dests, args)
         except SystemExit as exc:
             return (
                 exc.code == 0
@@ -363,21 +374,11 @@ def _accepts(parser, args, *, verified_top_flags=frozenset()):
                     for action in parser._actions
                 )
             )
-        except (argparse.ArgumentError, _InstrumentationError):
+        except argparse.ArgumentError:
             return False
-    expected_parent = parser
-    path_parts = []
-    for parent_obj, name, child_parser in selected:
-        if parent_obj is not expected_parent or child_parser is None:
-            return False
-        path_parts.append(name)
-        expected_parent = child_parser
-    extra_path, subparser = _selected_subparser(expected_parent, ns)
-    path = tuple(path_parts) + extra_path
-    # Fail closed if a required subparsers layer on the resolved parser remained unresolved.
-    for action in subparser._actions:
-        if isinstance(action, argparse._SubParsersAction) and action.required:
-            return False
+    if parsed is None:
+        return False
+    ns, path, subparser = parsed
     remainder_actions = [
         action for action in subparser._actions if action.nargs == argparse.REMAINDER
     ]
