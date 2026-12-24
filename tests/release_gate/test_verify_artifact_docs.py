@@ -448,6 +448,97 @@ def test_accepts_rejects_prebound_and_mixed_nested_suppressed_subparsers():
     assert worker._accepts(mixed, ["outer", "mid", "plain", "--bogus"]) is False
 
 
+def test_accepts_handles_mixin_subparser_continuous_path_and_option_value_collision():
+    class PreboundMixin:
+        __call__ = argparse._SubParsersAction.__call__
+
+    class Mixed(PreboundMixin, argparse._SubParsersAction):
+        pass
+
+    # B3: mixin-inherited __call__ on single-level suppressed subparsers
+    single = argparse.ArgumentParser()
+    single.add_argument("--label")
+    fwd = single.add_subparsers(action=Mixed).add_parser("fwd")
+    fwd.add_argument("rest", nargs=argparse.REMAINDER)
+    assert worker._accepts(single, ["fwd"]) is True
+    assert worker._accepts(single, ["fwd", "sub", "--obsolete", "value"]) is False
+    # R1: option value equal to a subcommand name must not be falsely rejected
+    assert worker._accepts(single, ["--label", "fwd"]) is True
+    assert worker._accepts(single, ["--label", "x", "fwd"]) is True
+    assert worker._accepts(single, ["--label", "x", "fwd", "sub", "--obsolete", "value"]) is False
+    assert "__call__" not in Mixed.__dict__
+
+    # B3: outer PreboundMixin cannot be skipped to let nested `creds` masquerade as root `creds`
+    nested = argparse.ArgumentParser()
+    outer = nested.add_subparsers(action=Mixed).add_parser("outer")
+    creds = outer.add_subparsers(dest="sub").add_parser("creds")
+    creds.add_argument("args", nargs=argparse.REMAINDER)
+    assert worker._accepts(nested, ["outer", "creds"]) is True
+    assert worker._accepts(nested, ["outer", "creds", "list"]) is False
+    assert "__call__" not in Mixed.__dict__
+
+
+def test_accepts_fails_closed_on_discontinuous_subparser_chain(monkeypatch):
+    root = argparse.ArgumentParser()
+    outer = root.add_subparsers().add_parser("outer")
+    creds = outer.add_subparsers().add_parser("creds")
+    creds.add_argument("args", nargs=argparse.REMAINDER)
+
+    # Simulate a missed outer hop so the recorded chain starts at `outer` instead of `root`.
+    monkeypatch.setattr(
+        worker,
+        "_parse_with_selected_subparsers",
+        lambda _p, _a: (argparse.Namespace(args=["list"]), [(outer, "creds", creds)]),
+    )
+    assert worker._accepts(root, ["outer", "creds", "list"]) is False
+
+
+def test_accepts_restores_wrappers_on_partial_install_and_parse_errors():
+    class PreboundMixin:
+        __call__ = argparse._SubParsersAction.__call__
+
+    class Mixed(PreboundMixin, argparse._SubParsersAction):
+        pass
+
+    class ReadOnlyCallMeta(type):
+        def __setattr__(cls, name, value):
+            if name == "__call__":
+                raise TypeError("cannot mutate __call__")
+            super().__setattr__(name, value)
+
+    class FrozenSubParsers(argparse._SubParsersAction, metaclass=ReadOnlyCallMeta):
+        pass
+
+    # B4: partial install failure restores already-wrapped classes and fails closed
+    partial = argparse.ArgumentParser()
+    branch = partial.add_subparsers(action=Mixed).add_parser("branch")
+    leaf = branch.add_subparsers(action=FrozenSubParsers).add_parser("leaf")
+    leaf.add_argument("rest", nargs=argparse.REMAINDER)
+    orig_base_call = argparse._SubParsersAction.__call__
+    assert worker._accepts(partial, ["branch", "leaf", "sub", "--obsolete"]) is False
+    assert "__call__" not in Mixed.__dict__
+    assert argparse._SubParsersAction.__call__ is orig_base_call
+
+    # B4: parse failure (SystemExit) and unexpected parse exception restore wrappers cleanly
+    failing = argparse.ArgumentParser()
+    sub = failing.add_subparsers(action=Mixed).add_parser("sub")
+    sub.add_argument("--flag", action="store_true")
+    assert worker._accepts(failing, ["sub", "--bogus"]) is False
+    assert "__call__" not in Mixed.__dict__
+    assert argparse._SubParsersAction.__call__ is orig_base_call
+
+    class ExplodingParser(argparse.ArgumentParser):
+        def parse_args(self, *a, **kw):
+            raise RuntimeError("boom")
+
+    exploding = ExplodingParser()
+    exploding.add_subparsers(action=Mixed).add_parser("sub")
+    with pytest.raises(RuntimeError, match="boom"):
+        worker._accepts(exploding, ["sub"])
+    assert "__call__" not in Mixed.__dict__
+    assert argparse._SubParsersAction.__call__ is orig_base_call
+
+
 def test_creds_validation_has_zero_side_effects(tmp_path, monkeypatch):
     from tokenpak import _cli_core
     from tokenpak.creds import cli as creds_cli

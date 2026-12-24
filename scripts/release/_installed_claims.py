@@ -102,53 +102,48 @@ def _collect_subparser_actions(parser, seen=None):
     return actions
 
 
-def _has_remainder_descendant(parser, seen=None):
-    """Return True if `parser` or any child subparser defines `argparse.REMAINDER`."""
-    if seen is None:
-        seen = set()
-    if id(parser) in seen:
-        return False
-    seen.add(id(parser))
-    for action in parser._actions:
-        if action.nargs == argparse.REMAINDER:
-            return True
-        if isinstance(action, argparse._SubParsersAction):
-            if any(_has_remainder_descendant(child, seen) for child in action.choices.values()):
-                return True
-    return False
+class _InstrumentationError(Exception):
+    """Raised when a `_SubParsersAction` class cannot be instrumented safely."""
+
+
+def _restore_call(cls, had_own, orig_attr):
+    if had_own:
+        setattr(cls, "__call__", orig_attr)
+    elif "__call__" in cls.__dict__:
+        delattr(cls, "__call__")
 
 
 def _parse_with_selected_subparsers(parser, args):
-    """Parse `args` while recording every `_SubParsersAction` choice, even with `dest=SUPPRESS`."""
+    """Parse `args` while recording every `_SubParsersAction` dispatch from concrete action types."""
     selected = []
     recorded_actions = set()
     actions = _collect_subparser_actions(parser)
-    classes = {argparse._SubParsersAction}
-    for action in actions:
-        for cls in type(action).__mro__:
-            if issubclass(cls, argparse._SubParsersAction) and "__call__" in cls.__dict__:
-                classes.add(cls)
-    originals = {cls: cls.__dict__["__call__"] for cls in classes}
+    concrete_classes = list(dict.fromkeys(type(action) for action in actions))
+    plans = [
+        (cls, "__call__" in cls.__dict__, cls.__dict__.get("__call__"), getattr(cls, "__call__"))
+        for cls in concrete_classes
+    ]
 
-    def _make_wrapper(orig):
+    def _make_wrapper(effective_call):
         def _recording_call(self, parser_obj, namespace, values, option_string=None):
             if id(self) not in recorded_actions:
                 recorded_actions.add(id(self))
                 if values and values[0] in self._name_parser_map:
-                    selected.append((values[0], self._name_parser_map[values[0]]))
+                    selected.append((parser_obj, values[0], self._name_parser_map[values[0]]))
                 else:
-                    selected.append((None, None))
-            return orig(self, parser_obj, namespace, values, option_string)
+                    selected.append((parser_obj, None, None))
+            return effective_call(self, parser_obj, namespace, values, option_string)
 
         return _recording_call
 
-    for cls, orig in originals.items():
-        cls.__call__ = _make_wrapper(orig)
-    try:
+    with contextlib.ExitStack() as stack:
+        for cls, had_own, orig_attr, effective in plans:
+            try:
+                setattr(cls, "__call__", _make_wrapper(effective))
+            except Exception as exc:
+                raise _InstrumentationError(f"cannot instrument {cls.__name__}") from exc
+            stack.callback(_restore_call, cls, had_own, orig_attr)
         ns = parser.parse_args(args)
-    finally:
-        for cls, orig in originals.items():
-            cls.__call__ = orig
     return ns, selected
 
 
@@ -354,23 +349,21 @@ def _accepts(parser, args, *, verified_top_flags=frozenset()):
                     for action in parser._actions
                 )
             )
-        except argparse.ArgumentError:
+        except (argparse.ArgumentError, _InstrumentationError):
             return False
-    if any(sub is None for _, sub in selected):
-        return False
-    path = tuple(name for name, _ in selected)
-    subparser = selected[-1][1] if selected else parser
-    extra_path, subparser = _selected_subparser(subparser, ns)
-    path = path + extra_path
-    # Fail closed if an active subparsers layer remained unresolved.
+    expected_parent = parser
+    path_parts = []
+    for parent_obj, name, child_parser in selected:
+        if parent_obj is not expected_parent or child_parser is None:
+            return False
+        path_parts.append(name)
+        expected_parent = child_parser
+    extra_path, subparser = _selected_subparser(expected_parent, ns)
+    path = tuple(path_parts) + extra_path
+    # Fail closed if a required subparsers layer on the resolved parser remained unresolved.
     for action in subparser._actions:
-        if isinstance(action, argparse._SubParsersAction):
-            if action.required or (
-                action.dest == argparse.SUPPRESS
-                and any(tok in action.choices for tok in args)
-                and _has_remainder_descendant(subparser)
-            ):
-                return False
+        if isinstance(action, argparse._SubParsersAction) and action.required:
+            return False
     remainder_actions = [
         action for action in subparser._actions if action.nargs == argparse.REMAINDER
     ]
