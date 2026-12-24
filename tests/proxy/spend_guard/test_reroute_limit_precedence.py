@@ -608,6 +608,45 @@ def test_mandatory_limit_precedes_a_new_replay_pause(rig, monkeypatch, wrapped):
     assert (r.sent, r.holds) == ([], ["pending"])
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize(
+    "limit",
+    [
+        "session_cap",
+        "durable_session_cap",
+        "agent_dollar_cap",
+        "agent_token_cap",
+        "explicit_fleet_dollar_cap",
+        "explicit_fleet_token_cap",
+        "durable_reservation_cap",
+    ],
+)
+def test_new_cap_precedes_a_replay_pause(rig, monkeypatch, wrapped, limit):
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "advise")
+    if limit == "durable_session_cap":
+        monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "1")
+        limit = "session_cap"
+    settings, model, headers, expected, audits = _LIMITS[limit]
+    r = rig()
+    assert _error(r.post(_request(model=model), **headers))["type"] == SOFT
+    initial = list(r.audits)
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    approval = _request(model=model, messages=[{"role": "user", "content": "yes"}])
+    error = _error(r.post(approval, **headers))
+    assert (r.sent, r.holds) == ([], ["pending"])
+    assert (error["type"], r.audits[len(initial) :]) == (expected, audits)
+    if expected == SOFT:
+        assert error["reason"] == "session_cumulative_cost_exceeded"
+    assert rolling_caps._INFLIGHT == {}
+    assert r.rows("budget_reservations", "status") == []
+    assert r.handoffs == []
+
+
 def test_unknown_hold_metadata_never_skips_a_replay_pause(rig, monkeypatch):
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
     monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "advise")

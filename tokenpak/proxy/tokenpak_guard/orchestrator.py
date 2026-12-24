@@ -548,6 +548,16 @@ def _strip_inbound(
 
 
 @dataclass(frozen=True)
+class _ReplayLimits:
+    """Inputs for checking a wrapped replay without consuming the approval."""
+
+    cfg: SpendGuardConfig
+    session_id: str
+    headers: dict[str, str]
+    tip_directive: Optional[TIPDirective]
+
+
+@dataclass(frozen=True)
 class _EvaluatorBodies:
     """The bodies that a replaced ``evaluate`` may send instead of the scanned one."""
 
@@ -556,9 +566,8 @@ class _EvaluatorBodies:
     # The one that the built-in ``evaluate`` would admit for this request, or
     # None for the scanned body. The proxy checks it before an approval is used.
     expected: Optional[bytes]
-    audit_db_path: str
+    limits: _ReplayLimits
     released: list[str] = field(default_factory=list)
-    tip: Optional[TIPDirective] = None
 
     def run(
         self,
@@ -619,9 +628,12 @@ def _evaluator_bodies(
 
     Uses the hold lookup and the directive removal of :func:`prepare_inbound`.
     """
-    cfg = config or load_config()
+    # Match prepare_inbound. With durable reservations the proxy supplies
+    # the preflight config and the accounting store previews the rolling caps.
+    cfg = config or replace(load_config(), reservations_enabled=False)
     if not cfg.enabled:
-        return _EvaluatorBodies(_strip_inbound(body, None, 0)[1], None, None, cfg.audit_db_path)
+        limits = _ReplayLimits(cfg, session_id, headers, None)
+        return _EvaluatorBodies(_strip_inbound(body, None, 0)[1], None, None, limits)
     store = PendingStore(cfg.audit_db_path)
     approvals = ContextApprovals(store.path)
     hold, resent, tip, stripped, reply_at = _inbound_hold(
@@ -649,7 +661,8 @@ def _evaluator_bodies(
                 tip = _without_approval(tip)
     elif not resent and _approves(tip, stripped, reply_at):
         expected = hold.raw_request_blob
-    return _EvaluatorBodies(stripped, hold, expected, cfg.audit_db_path, tip=tip)
+    limits = _ReplayLimits(cfg, session_id, headers, tip)
+    return _EvaluatorBodies(stripped, hold, expected, limits)
 
 
 def prepare_inbound(
@@ -1204,7 +1217,7 @@ def _commit_cancel(ctx: InboundGuardContext, approvals: ContextApprovals, final_
 
 
 def mandatory_refusal(
-    ctx: Optional[InboundGuardContext],
+    ctx: InboundGuardContext | _ReplayLimits | None,
     final_body: bytes,
     final_model: str,
     *,
@@ -1223,7 +1236,7 @@ def mandatory_refusal(
     """
     from .audit import write_audit
 
-    if ctx is not None and ctx.cfg.enabled and ctx.deferred_cancel:
+    if isinstance(ctx, InboundGuardContext) and ctx.cfg.enabled and ctx.deferred_cancel:
         store = PendingStore(ctx.cfg.audit_db_path)
         _commit_cancel(ctx, ContextApprovals(store.path), final_model)
 
