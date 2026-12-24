@@ -225,3 +225,85 @@ def test_revert_does_not_leave_stale_permission_to_repair(home, client, capsys):
     path.write_bytes(installed)
     command(capsys, "--client", client, "--confirm", token, expected=1)
     assert path.read_bytes() == installed
+
+
+@pytest.mark.parametrize("client", CALLS)
+def test_changed_unrelated_key_does_not_make_an_older_proxy_the_restore_target(home, client):
+    assert CALLS[client](URL).ok
+    target, receipt = repair._paths(client)
+    before = (
+        target.read_bytes()
+        .replace(b"sonnet  # mine", b"haiku  # mine")
+        .replace(b'"Mine"', b'"Later"')
+    )
+    target.write_bytes(before)
+    prior_proof = receipt.read_bytes()
+    assert not CALLS[client]("http://localhost:3456").ok
+    assert target.read_bytes() == before and receipt.read_bytes() == prior_proof
+    confirmation = repair._inspect(client)["confirmation"]
+    assert repair._inspect(client, confirmation)["status"] == "restored"
+    assert URL.encode() not in target.read_bytes()
+    assert (b"haiku  # mine" if client == "aider" else b'"Later"') in target.read_bytes()
+
+
+@pytest.mark.parametrize("client", CALLS)
+@pytest.mark.parametrize("address", [URL, "https://custom.invalid"])
+@pytest.mark.parametrize("timing", ["before", "after"])
+def test_user_edit_around_backup_survives_install(home, monkeypatch, client, address, timing):
+    target, receipt = repair._paths(client)
+    user = FILES[client] + b"\n "
+    original = integrate._create_timestamped_backup
+
+    def interleave(path):
+        if timing == "before":
+            path.write_bytes(user)
+        backup = original(path)
+        if timing == "after":
+            path.write_bytes(user)
+        return backup
+
+    monkeypatch.setattr(integrate, "_create_timestamped_backup", interleave)
+    assert not CALLS[client](address).ok
+    assert target.read_bytes() == user and not receipt.exists()
+
+
+@pytest.mark.parametrize("client", CALLS)
+@pytest.mark.parametrize("address", [URL, "https://custom.invalid"])
+@pytest.mark.parametrize("sidecar", [b'{"private":"user"}', b'{"state":"installed"}', b"{}"])
+def test_unrecognized_existing_sidecar_cannot_be_overwritten(home, client, address, sidecar):
+    target, receipt = repair._paths(client)
+    receipt.write_bytes(sidecar)
+    assert not CALLS[client](address).ok
+    assert target.read_bytes() == FILES[client] and receipt.read_bytes() == sidecar
+
+
+@pytest.mark.parametrize("client", CALLS)
+@pytest.mark.parametrize("address", ["http://localhost:3456", "https://custom.invalid"])
+def test_failed_route_write_keeps_original_install_repairable(home, monkeypatch, client, address):
+    assert CALLS[client](URL).ok
+    target, receipt = repair._paths(client)
+    before = target.read_bytes(), receipt.read_bytes()
+    original = repair._replace
+
+    def fail_settings(path, data, previous):
+        if path == target:
+            raise OSError("cannot write settings")
+        original(path, data, previous)
+
+    monkeypatch.setattr(repair, "_replace", fail_settings)
+    assert not CALLS[client](address).ok
+    assert (target.read_bytes(), receipt.read_bytes()) == before
+    assert repair._inspect(client)["status"] == "preview"
+
+
+@pytest.mark.parametrize("client", CALLS)
+def test_modified_active_record_cannot_be_overwritten(home, client):
+    assert CALLS[client](URL).ok
+    target, receipt = repair._paths(client)
+    original = target.read_bytes()
+    extra = repair._json(dict(json.loads(receipt.read_bytes()), unrelated="mine"))
+    receipt.write_bytes(extra)
+    assert not CALLS[client]("http://localhost:3456").ok
+    assert target.read_bytes() == original and receipt.read_bytes() == extra
+    with pytest.raises(ValueError):
+        repair._inspect(client)

@@ -124,38 +124,53 @@ def _entry(client: str, backup: Path | None, proxy_url: str, result: bytes) -> d
     }
 
 
-def _write_route(client: str, target: Path, backup: Path | None, proxy_url: str, text: str) -> None:
-    """Record exact local installation evidence, without duplicating client content."""
-    from .cli.commands.integrate import _atomic_write_text
-
+def _write_route(
+    client: str,
+    target: Path,
+    backup: Path | None,
+    proxy_url: str,
+    text: str,
+    original: bytes | None,
+) -> None:
+    """Check both the input snapshot and the existing proof before replacing either."""
     expected, receipt = _paths(client)
     if target != expected:
         raise ValueError("unexpected client file")
-    # Never write a custom address (which may contain credentials) to a receipt.
-    if not _LOCAL.fullmatch(proxy_url):
-        with _lock(client):
-            if _plain(receipt):
-                _replace(receipt, _json({"state": "superseded", "client": client}), _read(receipt))
-            _atomic_write_text(target, text)
-        return
-
     with _lock(client):
         before = _read(backup) if backup else None
-        if (_read(target) if _plain(target) else None) != before:
+        if original != before or (_read(target) if _plain(target) else None) != before:
             raise ValueError("settings changed during installation")
         prior_record = _read(receipt) if _plain(receipt) else None
         result = text.encode()
-        record = _entry(client, backup, proxy_url, result)
-        if prior_record is not None:
-            old = json.loads(prior_record)
-            if (
-                isinstance(old, dict)
-                and old.get("state") == "installed"
-                and before is not None
-                and old.get("after") == _hash(before)
-            ):
-                _, first, _ = _verified(client, old)
-                if installed(client, first, proxy_url) == result:
+        superseded = {"state": "superseded", "client": client}
+        local = bool(_LOCAL.fullmatch(proxy_url))
+        if local:
+            record = _entry(client, backup, proxy_url, result)
+        else:
+            # Custom addresses are not eligible for automatic repair. Never store
+            # the address in the receipt, even while updating an old install.
+            if installed(client, before or b"", proxy_url) != result:
+                raise ValueError("unrecognized installation")
+            if prior_record is None:
+                _replace(target, result, before)
+                return
+            record = superseded
+        if prior_record is not None and prior_record != _json(superseded):
+            restored = {"state": "restored", "client": client, "current": _hash(before or b"")}
+            if before is None or prior_record != _json(restored):
+                old = json.loads(prior_record)
+                if (
+                    not isinstance(old, dict)
+                    or old.get("state") != "installed"
+                    or _json(old) != prior_record
+                ):
+                    raise ValueError("unrecognized or unfinished recovery record")
+                _, first, applied = _verified(client, old)
+                if before != applied or installed(client, first, proxy_url) != result:
+                    raise ValueError(
+                        "settings changed since installation; review offline repair first"
+                    )
+                if local:
                     record["backup"], record["before"] = old["backup"], old["before"]
         # A crash on either side of the settings replacement is not evidence
         # of a completed install. Leave it for explicit manual reconciliation.
@@ -192,8 +207,12 @@ def _verified(client: str, record: dict) -> tuple[Path, bytes, bytes]:
         raise ValueError("invalid record")
     applied = installed(client, prior, proxy)
     expected = _entry(client, backup, proxy, applied)
+    fields = set(expected)
+    if record.get("state") == "repairing":
+        fields.update(("result", "input", "changes", "unresolved"))
     if (
-        any(record.get(k) != value for k, value in expected.items() if k != "state")
+        set(record) != fields
+        or any(record.get(k) != value for k, value in expected.items() if k != "state")
         or type(record.get("version")) is not int
     ):
         raise ValueError("changed backup or record")
@@ -204,7 +223,11 @@ def _plan(client: str):
     target, receipt = _paths(client)
     record_bytes = _read(receipt)
     record = json.loads(record_bytes)
-    if not isinstance(record, dict) or record.get("state") not in ("installed", "repairing"):
+    if (
+        not isinstance(record, dict)
+        or _json(record) != record_bytes
+        or record.get("state") not in ("installed", "repairing")
+    ):
         raise ValueError("no active installation")
     target, prior, applied = _verified(client, record)
     current = _read(target)

@@ -1,0 +1,20 @@
+# Offline repair
+
+This is an unreleased recovery candidate for disposable profiles. The local version label may match an older public version. Identify the build by revision and file digest. Do not replace a running proxy, uninstall a package or start a live pilot on the strength of this check.
+
+## Client settings
+
+With the client closed, run `tokenpak-repair` for a read-only report. A preview lists the number of matching settings, unresolved items and a confirmation ID. Run only one selected operation, for example:
+
+```text
+tokenpak-repair --client aider
+tokenpak-repair --client aider --confirm PREVIEW_ID
+tokenpak-repair --client continue
+tokenpak-repair --client continue --confirm PREVIEW_ID
+```
+
+Replace PREVIEW_ID with the current confirmation for that client. Recheck after an interruption. The confirmation is invalidated by a change of inputs. The installation must have retained its receipt and, where applicable, its original backup. The command preserves edited values. Ambiguous YAML, unsupported clients, older installations without receipts, unavailable files and unverifiable ownership need manual review. A loopback URL does not establish ownership.
+
+If settings have changed since the last local installation, a new route may be refused. Keep the current receipt and backup. Preview recovery and check the affected settings before changing the route again. A custom address has no automatic recovery. An unknown receipt or an interrupted installation requires manual review.
+
+The inventory reports counts for known locations. A skipped store is an unknown. Exit status 1 means a partial or unverified operation. A success for a selected client says nothing about other clients. Verify every dependent client and its settings independently before any decision to stop a proxy.
