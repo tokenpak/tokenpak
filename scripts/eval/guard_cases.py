@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bounded synthetic inputs for the offline TokenPakGuard projection comparison."""
+"""Bounded synthetic inputs and count-only observation fixtures for TokenPakGuard projection eval."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 
-from tokenpak.proxy.tokenpak_guard import _context_window, estimator, policy
+from tokenpak.proxy.tokenpak_guard import _context_window, estimator, policy, shadow_projection
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "fixtures"
@@ -18,7 +18,7 @@ DEFAULTS = policy.TokenPakGuardConfig()
 
 
 def encode(body):
-    return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+    return shadow_projection.canonical_encode(body)
 
 
 @dataclass(frozen=True)
@@ -39,6 +39,16 @@ class Route:
         if _context_window.get_model_max_context(self.model) != declared:
             raise ValueError("Registry and fixture catalog disagree")
         return declared
+
+    @property
+    def spec(self) -> shadow_projection.ShadowRouteSpec:
+        return shadow_projection.ShadowRouteSpec(
+            name=self.name,
+            provider=self.provider,
+            model=self.model,
+            field=self.field,
+            window=self.window,
+        )
 
     @property
     def thresholds(self):
@@ -89,6 +99,35 @@ ROUTES = (MESSAGES, CHAT, GENERATE, CODEX, RESPONSES, DOCUMENTS)
 
 
 @dataclass(frozen=True)
+class CodexObservation:
+    """Count-only held-request observation from live 1.37.0 Codex sessions (21-23 Dec 2026).
+
+    Unknown held-request ground-truth fields are preserved verbatim as ``"unknown"``
+    and never fabricated (DR-6).
+    """
+
+    observation: int
+    projected_input: int
+    previous_request_input: int
+    opaque_chars: int
+    proxy_had_prior_anchor: bool | str = "unknown"
+    actual_held_input: str = "unknown"
+    opaque_prefix_unchanged: str = "unknown"
+    true_threshold_crossing: str = "unknown"
+
+
+# Exact counts from docs/spend-guard-rollout.md (SGR-10) and observations.csv.
+CODEX_OBSERVATIONS: tuple[CodexObservation, ...] = (
+    CodexObservation(1, 497_358, 233_006, 1_042_088, proxy_had_prior_anchor=True),
+    CodexObservation(2, 497_642, 225_408, 1_113_064),
+    CodexObservation(3, 496_136, 237_550, 966_352),
+    CodexObservation(4, 500_846, 221_363, 1_116_200),
+    CodexObservation(5, 499_229, 220_337, 1_110_512),
+    CodexObservation(6, 496_207, 219_490, 1_103_116),
+)
+
+
+@dataclass(frozen=True)
 class Case:
     route: Route
     source: str
@@ -102,6 +141,8 @@ class Case:
     previous_route: Route | None = None
     target_cache: int | None = None
     target_output: int | None = None
+    prefix_continuity: str = "verified"
+    observation_meta: dict | None = None
 
 
 def padding(length):
@@ -110,9 +151,9 @@ def padding(length):
     return "X" * length
 
 
-def continuation(route, length=4096):
+def continuation(route, length=4096, *, suffix_text="next" * 32):
     before = {"model": route.model, route.field: [route.turn(padding(length))]}
-    after = {**before, route.field: before[route.field] + [route.turn("next" * 32)]}
+    after = {**before, route.field: before[route.field] + [route.turn(suffix_text)]}
     return Case(route, "control", "warm", encode(after), encode(before), route.usage(800), "warm")
 
 
@@ -131,6 +172,274 @@ def boundaries(route):
                     usage=route.usage(prior),
                     label=label,
                 )
+
+
+def adversarial_boundaries(route):
+    """Extreme suffix densities (1 token/byte ASCII punctuation and multi-byte CJK) at hard limits."""
+    output = estimator.estimate(continuation(route).body, route.model).projected_output_tokens
+    hard = route.thresholds[1]
+    for delta in (-1, 0, 1):
+        label = hard + delta - (0 if route.window else output)
+        for density, suffix_text, true_suffix in (
+            ("ultra_dense", "!" * 128, 128),
+            ("cjk_dense", "中" * 40, 120),
+        ):
+            prior = label - true_suffix
+            yield replace(
+                continuation(route, 4 * (prior + 80), suffix_text=suffix_text),
+                source="adversarial_boundary",
+                shape=f"{density}_hard_{delta:+d}",
+                usage=route.usage(prior),
+                label=label,
+            )
+
+
+def _opaque_prefix_items(route: Route, visible_chars: int, opaque_chars: int) -> list[dict]:
+    if route.field == "input":
+        return [
+            route.turn(padding(visible_chars)),
+            {"type": "reasoning", "encrypted_content": "E" * opaque_chars},
+        ]
+    return [
+        route.turn(padding(visible_chars)),
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "redacted_thinking", "data": "R" * opaque_chars},
+                {"type": "text", "text": "ok"},
+            ],
+        },
+    ]
+
+
+def _new_opaque_item(route: Route, opaque_chars: int) -> dict:
+    if route.field == "input":
+        return {"type": "reasoning", "encrypted_content": "N" * opaque_chars}
+    return {
+        "role": "assistant",
+        "content": [{"type": "redacted_thinking", "data": "N" * opaque_chars}],
+    }
+
+
+def opaque_boundaries():
+    """Synthetic continuations with verified unchanged prefix opaque items across routes."""
+    specs = (
+        (CODEX, 1_080_000, 233_006, (("uniform", 32), ("dense", 64), ("ultra_dense", 128))),
+        (RESPONSES, 1_300_000, 220_000, (("dense", 64), ("ultra_dense", 128))),
+        (MESSAGES, 200_000, 130_000, (("dense", 64), ("ultra_dense", 128))),
+    )
+    for route, opaque_chars, mid_prior, densities in specs:
+        # 1. Mid-window false-hold case (baseline trips soft hold via opaque inflation; true input is clear).
+        mid_prefix = {
+            "model": route.model,
+            route.field: _opaque_prefix_items(route, 4 * mid_prior, opaque_chars),
+        }
+        mid_after = {
+            **mid_prefix,
+            route.field: mid_prefix[route.field] + [route.turn("next" * 32)],
+        }
+        yield Case(
+            route,
+            "opaque_boundary",
+            "mid_window_clear",
+            encode(mid_after),
+            encode(mid_prefix),
+            route.usage(mid_prior),
+            "warm",
+            label=mid_prior + 32,
+        )
+
+        # 2. Boundary sweeps around soft and hard thresholds with unchanged prefix opaque items.
+        output = estimator.estimate(encode(mid_after), route.model).projected_output_tokens
+        for name, threshold in zip(("soft", "hard"), route.thresholds):
+            for delta in (-1, 0, 1):
+                label = threshold + delta - (0 if route.window else output)
+                for density, true_suffix in densities:
+                    prior = label - true_suffix
+                    suffix_text = "!" * 128 if density == "ultra_dense" else "next" * 32
+                    visible_chars = max(4096, 4 * prior)
+                    before = {
+                        "model": route.model,
+                        route.field: _opaque_prefix_items(route, visible_chars, opaque_chars),
+                    }
+                    after = {
+                        **before,
+                        route.field: before[route.field] + [route.turn(suffix_text)],
+                    }
+                    yield Case(
+                        route,
+                        "opaque_boundary",
+                        f"{density}_{name}_{delta:+d}",
+                        encode(after),
+                        encode(before),
+                        route.usage(prior),
+                        "warm",
+                        label=label,
+                    )
+
+        # 3. Verified unchanged prefix opaque + small NEW opaque item in suffix (kept bounded).
+        small_new_after = {
+            **mid_prefix,
+            route.field: mid_prefix[route.field]
+            + [_new_opaque_item(route, 4_000), route.turn("next" * 32)],
+        }
+        yield Case(
+            route,
+            "opaque_boundary",
+            "new_opaque_small_clear",
+            encode(small_new_after),
+            encode(mid_prefix),
+            route.usage(mid_prior),
+            "warm",
+            label=mid_prior + 100,
+        )
+
+    # 4. Multi-item Responses tool-loop continuations with unchanged encrypted reasoning prefix.
+    for route, prior in ((CODEX, 220_000), (RESPONSES, 220_000)):
+        before = {
+            "model": route.model,
+            "input": _opaque_prefix_items(route, 4 * 175_000, 1_300_000),
+        }
+        tool_suffix = [
+            route.turn("yes"),
+            {"type": "custom_tool_call", "call_id": "1", "name": "read_fixture", "input": "sample"},
+            {"type": "custom_tool_call_output", "call_id": "1", "output": "fixture data " * 40},
+        ]
+        after = {**before, "input": before["input"] + tool_suffix}
+        yield Case(
+            route,
+            "opaque_boundary",
+            "tool_loop_clear",
+            encode(after),
+            encode(before),
+            route.usage(prior),
+            "warm",
+            label=prior + 160,
+        )
+
+
+def opaque_controls():
+    """Safety controls proving opaque prefixes never anchor when continuity or limits fail."""
+    prior = 233_006
+    prefix = {"model": CODEX.model, "input": _opaque_prefix_items(CODEX, 4 * prior, 1_080_000)}
+    base_after = {**prefix, "input": prefix["input"] + [CODEX.turn("next" * 32)]}
+    base = Case(
+        CODEX,
+        "opaque_control",
+        "base",
+        encode(base_after),
+        encode(prefix),
+        CODEX.usage(prior),
+        "warm",
+    )
+
+    # Huge NEW opaque item in suffix must still trigger a conservative soft hold.
+    huge_new = {
+        **prefix,
+        "input": prefix["input"] + [_new_opaque_item(CODEX, 1_200_000), CODEX.turn("next" * 32)],
+    }
+    yield replace(base, shape="new_opaque_huge_hold", body=encode(huge_new))
+
+    # Rewritten prefix opaque payload must fall back to baseline.
+    rewritten = {
+        **prefix,
+        "input": [
+            CODEX.turn(padding(4 * prior)),
+            {"type": "reasoning", "encrypted_content": "Z" * 1_080_000},
+            CODEX.turn("next" * 32),
+        ],
+    }
+    yield replace(base, shape="rewritten_opaque", body=encode(rewritten))
+    yield replace(base, shape="expired_opaque", cache="expired")
+    yield replace(base, shape="missing_usage_opaque", usage=None)
+    yield replace(
+        base,
+        shape="model_change_opaque",
+        previous_route=RESPONSES,
+        previous=encode({**prefix, "model": RESPONSES.model}),
+    )
+    unreadable = {
+        **prefix,
+        "input": prefix["input"] + [CODEX.turn([{"type": "input_file", "file_id": "local_fix"}])],
+    }
+    yield replace(base, shape="unreadable_file_opaque", body=encode(unreadable))
+
+
+def build_codex_observation_bodies(
+    obs: CodexObservation, *, new_opaque_fraction: float = 0.0
+) -> tuple[bytes, bytes]:
+    """Build count-matched (previous, current) Responses bodies for a Codex observation.
+
+    Reproduces ``obs.projected_input`` and ``obs.opaque_chars`` exactly without
+    fabricating any missing text or unknown held-request token counts.
+    """
+    if not 0.0 <= new_opaque_fraction <= 1.0:
+        raise ValueError("new_opaque_fraction must be in [0, 1]")
+    new_opaque_chars = int(round(obs.opaque_chars * new_opaque_fraction))
+    prefix_opaque_chars = obs.opaque_chars - new_opaque_chars
+
+    prefix_items: list[dict] = []
+    suffix_items: list[dict] = []
+    if prefix_opaque_chars > 0:
+        prefix_items.append({"type": "reasoning", "encrypted_content": "E" * prefix_opaque_chars})
+    if new_opaque_chars > 0:
+        suffix_items.append({"type": "reasoning", "encrypted_content": "N" * new_opaque_chars})
+    suffix_items.append(CODEX.turn("next" * 32))
+
+    # Compute exact visible character padding so estimator.estimate() hits obs.projected_input.
+    probe = {
+        "model": CODEX.model,
+        "input": [CODEX.turn("X" * 400), *prefix_items, *suffix_items],
+    }
+    probe_tokens = estimator.estimate(encode(probe), CODEX.model).projected_input_tokens
+    needed_delta_tokens = obs.projected_input - probe_tokens
+    visible_chars = 400 + 4 * needed_delta_tokens
+    if visible_chars <= 0:
+        raise ValueError(f"Cannot match observation {obs.observation} projected_input")
+
+    previous_body = encode(
+        {"model": CODEX.model, "input": [CODEX.turn("X" * visible_chars), *prefix_items]}
+    )
+    current_body = encode(
+        {
+            "model": CODEX.model,
+            "input": [CODEX.turn("X" * visible_chars), *prefix_items, *suffix_items],
+        }
+    )
+    measured = estimator.estimate(current_body, CODEX.model).projected_input_tokens
+    if measured != obs.projected_input:
+        raise ValueError(
+            f"Observation {obs.observation} mismatch: measured={measured} != {obs.projected_input}"
+        )
+    return previous_body, current_body
+
+
+def codex_observations():
+    """Labeled cases for the 6 real Codex holds from observations.csv (DR-6 compliant)."""
+    for obs in CODEX_OBSERVATIONS:
+        previous_body, current_body = build_codex_observation_bodies(obs, new_opaque_fraction=0.0)
+        yield Case(
+            CODEX,
+            "codex_observation",
+            f"obs_{obs.observation}",
+            current_body,
+            previous=previous_body,
+            usage=CODEX.usage(obs.previous_request_input),
+            cache="unknown",
+            linked=obs.proxy_had_prior_anchor is True,
+            label=None,
+            prefix_continuity="unknown",
+            observation_meta={
+                "observation": obs.observation,
+                "observed_projected_input": obs.projected_input,
+                "previous_request_input": obs.previous_request_input,
+                "opaque_chars": obs.opaque_chars,
+                "proxy_had_prior_anchor": obs.proxy_had_prior_anchor,
+                "actual_held_input": obs.actual_held_input,
+                "opaque_prefix_unchanged": obs.opaque_prefix_unchanged,
+                "true_threshold_crossing": obs.true_threshold_crossing,
+            },
+        )
 
 
 def controls(route):

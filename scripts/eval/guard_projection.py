@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare projections offline with fixed, synthetic fixtures.
+"""Compare projections offline with synthetic fixtures and count-only observations.
 
 Run as a standalone process. Only the local usage-anchor cache is exercised.
 Reports contain counts and enumerated labels. They cannot enable a route.
@@ -36,7 +36,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.eval import guard_cases as cases
-from tokenpak.proxy.tokenpak_guard import estimator, policy, usage_anchor
+from tokenpak.proxy.tokenpak_guard import estimator, policy, shadow_projection, usage_anchor
 
 _SESSIONS = count()
 
@@ -83,87 +83,34 @@ def counts(route, usage):
 
 
 def shadow(case, prior, projection, baseline, disabled):
-    """Test a narrow alternative to taking the maximum of the anchor and structural input."""
-    route = case.route
-    if route.name in disabled:
-        return baseline, "rolled_back"
-    if case.previous is None:
-        return baseline, "cold"
-    if case.previous_route is not None and case.previous_route != route:
-        return (
-            baseline,
-            "model_changed" if case.previous_route.model != route.model else "route_changed",
-        )
-    if case.linked is not True or not prior:
-        return baseline, "unmatched_usage"
-    if case.cache != "warm" or not prior[1]:
-        return baseline, "cache_uncertain"
-    if route.window is None:
-        return baseline, "unknown_window"
-    reference = json.loads(case.previous)
-    body = json.loads(case.body)
-    if reference.get("model") != route.model or body.get("model") != route.model:
-        return baseline, "model_changed"
-    field = route.field
-    old, new = reference.get(field), body.get(field)
-    if not isinstance(old, list) or not isinstance(new, list) or len(new) != len(old) + 1:
-        return baseline, "history_shape"
-    # A history digest alone does not preserve tool order, key order and wire bytes.
-    if cases.encode({**body, field: new[:-1]}) != case.previous or cases.encode(body) != case.body:
-        return baseline, "prefix_changed"
-    turn = new[-1]
-    if not isinstance(turn, dict):
-        return baseline, "unsupported_suffix"
-    parts = turn.get("parts")
-    text = (
-        parts[0].get("text")
-        if isinstance(parts, list) and parts and isinstance(parts[0], dict)
-        else turn.get("content")
+    """Evaluate the safety-first route-calibrated shadow candidate."""
+    result = shadow_projection.project_shadow(
+        body=case.body,
+        route=case.route.spec,
+        baseline=baseline,
+        projection=projection,
+        previous=case.previous,
+        previous_route=case.previous_route.spec if case.previous_route else None,
+        prior_counts=prior,
+        linked=case.linked,
+        cache=case.cache,
+        prefix_continuity=case.prefix_continuity,
+        disabled_routes=disabled,
     )
-    growth = len(case.body) - len(case.previous)
-    if not (
-        isinstance(text, str)
-        and text.isascii()
-        and text.isprintable()
-        and 0 < len(text) <= 128
-        and turn == route.turn(text)
-        and 0 < growth <= 256
-    ):
-        return baseline, "unsupported_suffix"
-    if not projection or projection.counted_tokens != prior[0]:
-        return baseline, "anchor_mismatch"
-    suffix = projection.input_tokens - prior[0]
-    if not 0 < suffix <= growth or projection.unreadable_tokens or projection.new_file_tokens:
-        return baseline, "unbounded_suffix"
-    return prior[0] + suffix, "paired"
+    return result
 
 
-def components(body, model):
+def components(body, model, *, window=None):
     # Deltas are on private copies for diagnostics only. Neither comparison path
     # strips encrypted items, tool schemas, or unknown-size files from the input.
-    parsed = json.loads(body)
-    size = estimator.measure(parsed, model)
-    for item in parsed.get("input", []):
-        if isinstance(item, dict) and "encrypted_content" in item:
-            item["encrypted_content"] = ""
-    plain = estimator.measure(parsed, model)
-    parsed.pop("tools", None)
-    without_schema = estimator.measure(parsed, model)
-    if isinstance(parsed.get("input"), list):
-        parsed["input"] = [
-            item
-            for item in parsed["input"]
-            if not isinstance(item, dict)
-            or item.get("type") not in ("custom_tool_call", "custom_tool_call_output")
-        ]
-    text = estimator.measure(parsed, model)
+    breakdown = shadow_projection.decompose_request(body, model, window=window)
     return dict(
-        visible_and_structure=text.fresh + text.cached - text.files,
-        opaque=size.fresh + size.cached - plain.fresh - plain.cached,
-        tools=plain.fresh + plain.cached - without_schema.fresh - without_schema.cached,
-        tool_history=without_schema.fresh + without_schema.cached - text.fresh - text.cached,
-        files=size.files,
-        raw_allowance=size.unreadable,
+        visible_and_structure=breakdown.visible_and_structure,
+        opaque=breakdown.opaque,
+        tools=breakdown.tools,
+        tool_history=breakdown.tool_history,
+        files=breakdown.files,
+        raw_allowance=breakdown.raw_allowance,
     )
 
 
@@ -186,7 +133,9 @@ def compare(case, disabled=frozenset()):
     projection = usage_anchor.project_or_none(case.body, model, scope)
     actual = estimator.estimate(case.body, model, projection=projection)
     baseline = actual.projected_input_tokens
-    candidate, reason = shadow(case, prior, projection, baseline, disabled)
+    shadow_result = shadow(case, prior, projection, baseline, disabled)
+    candidate = shadow_result.projected_input_tokens
+    reason = shadow_result.reason
 
     def band(estimate):
         decision = policy.decide(estimate, cases.DEFAULTS, model_max_context_tokens=window).decision
@@ -202,15 +151,16 @@ def compare(case, disabled=frozenset()):
         if label is None
         else band(replace(actual, projected_input_tokens=label, unreadable_input_tokens=0))
     )
-    return dict(
+    row = dict(
         route=route.name,
         source=case.source,
         shape=case.shape,
         body_bytes=len(case.body),
         cache=case.cache,
+        prefix_continuity=case.prefix_continuity,
         prior_count=prior[0] if prior else None,
         prior_cache_read=prior[1] if prior else None,
-        **components(case.body, model),
+        **components(case.body, model, window=window),
         allowance=actual.unreadable_input_tokens,
         estimated_cached=actual.current_context_tokens,
         target_cache_read=case.target_cache,
@@ -220,6 +170,11 @@ def compare(case, disabled=frozenset()):
         anchor=projection.input_tokens if projection else None,
         baseline=baseline,
         shadow=candidate,
+        prefix_opaque_anchored=shadow_result.prefix_opaque_tokens,
+        new_opaque_bounded=shadow_result.new_opaque_tokens,
+        suffix_est=shadow_result.suffix_est_tokens,
+        suffix_upper=shadow_result.suffix_upper_tokens,
+        capped_by_baseline=shadow_result.capped_by_baseline,
         baseline_error=baseline - label if label is not None else None,
         shadow_error=candidate - label if label is not None else None,
         reason=reason,
@@ -230,6 +185,9 @@ def compare(case, disabled=frozenset()):
         changed=original != proposed,
         new_miss=expected == "hard" and original == "hard" and proposed != "hard",
     )
+    if case.observation_meta is not None:
+        row["observation_meta"] = dict(case.observation_meta)
+    return row
 
 
 def fixtures():
@@ -258,21 +216,124 @@ def fixtures():
         if route != cases.DOCUMENTS:
             yield from cases.controls(route)
             yield from cases.boundaries(route)
+            yield from cases.adversarial_boundaries(route)
+    yield from cases.opaque_boundaries()
+    yield from cases.opaque_controls()
+    yield from cases.codex_observations()
+
+
+def codex_observation_sensitivity(disabled=frozenset()):
+    """Report count-only Codex observations plus disclosed counterfactual sensitivity.
+
+    Ground-truth fields that were not observed (``actual_held_input``,
+    ``opaque_prefix_unchanged``, ``true_threshold_crossing``) stay explicitly
+    ``"unknown"``.
+    """
+    entries = []
+    for obs in cases.CODEX_OBSERVATIONS:
+        prev_full, body_full = cases.build_codex_observation_bodies(obs, new_opaque_fraction=0.0)
+        observed_case = cases.Case(
+            cases.CODEX,
+            "codex_observation",
+            f"obs_{obs.observation}",
+            body_full,
+            previous=prev_full,
+            usage=cases.CODEX.usage(obs.previous_request_input),
+            cache="unknown",
+            linked=obs.proxy_had_prior_anchor is True,
+            label=None,
+            prefix_continuity="unknown",
+        )
+        observed_row = compare(observed_case, disabled)
+
+        scenarios = {}
+        for scenario_name, new_frac in (
+            ("if_prefix_verified_100pct_unchanged", 0.0),
+            ("if_prefix_verified_90pct_unchanged_10pct_new_opaque", 0.10),
+            ("if_100pct_opaque_new", 1.0),
+        ):
+            prev_s, body_s = cases.build_codex_observation_bodies(obs, new_opaque_fraction=new_frac)
+            sim_case = cases.Case(
+                cases.CODEX,
+                "codex_observation_sensitivity",
+                f"obs_{obs.observation}_{scenario_name}",
+                body_s,
+                previous=prev_s,
+                usage=cases.CODEX.usage(obs.previous_request_input),
+                cache="warm",
+                linked=True,
+                label=None,
+                prefix_continuity="verified",
+            )
+            sim_row = compare(sim_case, disabled)
+            scenarios[scenario_name] = {
+                "baseline": sim_row["baseline"],
+                "shadow": sim_row["shadow"],
+                "delta_vs_baseline": sim_row["shadow"] - sim_row["baseline"],
+                "shadow_to_previous_ratio": round(
+                    sim_row["shadow"] / obs.previous_request_input, 4
+                ),
+                "baseline_band": sim_row["baseline_band"],
+                "shadow_band": sim_row["shadow_band"],
+                "reason": sim_row["reason"],
+                "prefix_opaque_anchored": sim_row["prefix_opaque_anchored"],
+                "new_opaque_bounded": sim_row["new_opaque_bounded"],
+            }
+
+        opaque_tokens_4 = obs.opaque_chars // 4
+        diff = obs.projected_input - obs.previous_request_input
+        entries.append(
+            {
+                "observation": obs.observation,
+                "route": cases.CODEX.name,
+                "projected_input": obs.projected_input,
+                "previous_request_input": obs.previous_request_input,
+                "opaque_chars": obs.opaque_chars,
+                "opaque_tokens_at_4_chars": opaque_tokens_4,
+                "non_opaque_projected": obs.projected_input - opaque_tokens_4,
+                "projection_to_previous": round(
+                    obs.projected_input / obs.previous_request_input, 4
+                ),
+                "difference": diff,
+                "difference_minus_chars_over_4": diff - opaque_tokens_4,
+                "proxy_had_prior_anchor": obs.proxy_had_prior_anchor,
+                "actual_held_input": obs.actual_held_input,
+                "opaque_prefix_unchanged": obs.opaque_prefix_unchanged,
+                "true_threshold_crossing": obs.true_threshold_crossing,
+                "observed_shadow": {
+                    "baseline": observed_row["baseline"],
+                    "shadow": observed_row["shadow"],
+                    "baseline_band": observed_row["baseline_band"],
+                    "shadow_band": observed_row["shadow_band"],
+                    "reason": observed_row["reason"],
+                },
+                "disclosed_sensitivity": scenarios,
+            }
+        )
+    return entries
+
+
+def _bucket_shape(row):
+    source, shape = row["source"], row["shape"]
+    if source in ("boundary", "adversarial_boundary", "opaque_boundary"):
+        for prefix in ("ultra_dense", "cjk_dense", "uniform", "dense"):
+            if shape.startswith(prefix + "_"):
+                return prefix
+    return shape
 
 
 def distributions(rows):
     buckets = defaultdict(list)
     for row in rows:
         if row["label"] is not None:
-            shape = row["shape"].split("_")[0] if row["source"] == "boundary" else row["shape"]
-            buckets[(row["route"], row["source"], shape)].append(row)
+            buckets[(row["route"], row["source"], _bucket_shape(row))].append(row)
     for (route, source, shape), group in sorted(buckets.items()):
         summary = dict(
             route=route,
             source=source,
             shape=shape,
             n=len(group),
-            paired=sum(row["reason"] == "paired" for row in group),
+            paired=sum(row["reason"] in ("paired", "paired_with_new_opaque") for row in group),
             changed=sum(row["changed"] for row in group),
             new_miss=sum(row["new_miss"] for row in group),
         )
@@ -297,31 +358,41 @@ def report(disabled):
     for route in cases.ROUTES:
         samples = [r for r in rows if r["route"] == route.name]
         misses = sum(row["new_miss"] for row in samples)
+        held_obs = sum(row["source"] == "codex_observation" for row in samples)
         reasons = ["no_held_out_provider_usage", "context_rejections_unmeasured"]
         if misses:
             reasons.append("synthetic_hard_misses")
         if route.window is None:
             reasons.append("unknown_window")
+        if held_obs:
+            reasons.append("held_observations_lack_actual_input")
         decisions[route.name] = dict(
             provider=route.provider,
             model=route.model,
             window=route.window,
             basis="input" if route.window else "input+output",
-            thresholds=route.thresholds,
-            paired=sum(row["reason"] == "paired" for row in samples),
+            thresholds=list(route.thresholds),
+            paired=sum(row["reason"] in ("paired", "paired_with_new_opaque") for row in samples),
             new_misses=misses,
             reasons=reasons,
             decision="retain",
             rolled_back=route.name in disabled,
             provider_observations=0,
+            held_observations=held_obs,
+            held_observations_actual_input_known=0,
             context_rejections=None,
         )
     return dict(
-        evidence="synthetic only; no held-out provider observations or context rejection measurements",
+        evidence=(
+            "synthetic fixtures plus 6 count-only Codex held-request observations "
+            "(actual_held_input unknown); no held-out completed provider usage pairs "
+            "or context rejection measurements"
+        ),
         catalog_sha256=hashlib.sha256(cases.CATALOG.read_bytes()).hexdigest(),
-        sample_counts=Counter(row["source"] for row in rows),
+        sample_counts=dict(Counter(row["source"] for row in rows)),
         route_decisions=decisions,
         distributions=list(distributions(rows)),
+        codex_observations=codex_observation_sensitivity(disabled),
         pairs=rows,
     )
 
