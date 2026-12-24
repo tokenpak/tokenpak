@@ -104,11 +104,20 @@ _log = logging.getLogger(__name__)
 _SESSION_CAP = "the session cap (session_block_cost_usd)"
 _ROLLING_CAPS = "the rolling caps (rolling_caps)"
 
+
+@dataclass(frozen=True)
+class _ReplacedRun:
+    """State shared between the proxy and built-in ``evaluate`` during a wrapped call."""
+
+    request: tuple[bytes, str, str, dict[str, str]]
+    released: list[str]
+    before_replay: Optional[Callable[[InboundGuardContext], Optional[GuardOutcome]]] = None
+
+
 # While the proxy runs a replaced ``evaluate``: the body, model, session and
-# headers of the request, and the holds that the built-in one released for it.
-_REPLACED: ContextVar[tuple[tuple[bytes, str, str, dict[str, str]], list[str]] | None] = ContextVar(
-    "tokenpak_guard_replaced", default=None
-)
+# headers of the request, the holds that the built-in one released for it, and
+# the proxy's pre-replay gate (destination check and reroute pause).
+_REPLACED: ContextVar[Optional[_ReplacedRun]] = ContextVar("tokenpak_guard_replaced", default=None)
 
 
 def _log_failure(step: str, error: str) -> None:
@@ -574,6 +583,8 @@ class _EvaluatorBodies:
         model: str,
         session_id: str,
         headers: dict[str, str],
+        *,
+        before_replay: Optional[Callable[[InboundGuardContext], Optional[GuardOutcome]]] = None,
         **kwargs: Any,
     ) -> Any:
         """Call ``evaluate`` and note the holds that the built-in guard releases in it.
@@ -581,7 +592,13 @@ class _EvaluatorBodies:
         The built-in one decides this request, whatever a wrapper passes to it.
         """
         request = self.control if self.control is not None else body
-        token = _REPLACED.set(((request, model, session_id, dict(headers)), self.released))
+        token = _REPLACED.set(
+            _ReplacedRun(
+                request=(request, model, session_id, dict(headers)),
+                released=self.released,
+                before_replay=before_replay,
+            )
+        )
         try:
             return evaluate(body, model, session_id, headers, **kwargs)
         finally:
@@ -1959,7 +1976,7 @@ def evaluate(
     """
     replaced = _REPLACED.get()
     if replaced is not None:
-        body, model, session_id, headers = replaced[0]
+        body, model, session_id, headers = replaced.request
     spent: list[bool] = []
     prep = prepare_inbound(
         body,
@@ -1972,6 +1989,10 @@ def evaluate(
     if prep.outcome is not None:
         return prep.outcome
     assert prep.context is not None
+    if replaced is not None and replaced.before_replay is not None:
+        refusal = replaced.before_replay(prep.context)
+        if refusal is not None:
+            return refusal
     outcome = _admit_final(
         prep.context,
         prep.context.forward_body,
@@ -1982,7 +2003,7 @@ def evaluate(
     if spent and outcome.kind in ("forward", "forward_modified", "replay"):
         outcome.tip_spent = True
     if replaced is not None and outcome.kind == "replay" and outcome.pending_id:
-        replaced[1].append(outcome.pending_id)
+        replaced.released.append(outcome.pending_id)
     return outcome
 
 

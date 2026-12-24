@@ -2621,7 +2621,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if self._guard_accounting is not None:
                 self._guard_accounting.finish()
 
-    def _write_accounting_block(self, outcome) -> None:
+    def _write_accounting_block(
+        self, outcome, *, extra_headers: Mapping[str, str] | None = None
+    ) -> None:
         # A refusal with no provider send is the request's final result, so
         # settle its holds first. Once the client can read the refusal it may
         # retry at once, and must not meet the unsent reservation or half-open
@@ -2635,6 +2637,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("X-TokenPak-Guard", outcome.kind)
         self.send_header("X-TokenPak-Spend-Guard", outcome.kind)
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
         _send_retry_after(self, outcome)
         self.end_headers()
         self.wfile.write(raw)
@@ -3168,7 +3172,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # Enforced reroute that waits for the check of the mandatory limits.
         _reroute_enforced: Any = None
         _reroute_pause = False
-        _ci_record: Any = None  # Cache tracking that waits for the reroute decision.
+        _ci_record: Any = None  # Cache tracking that waits for guard & reroute pauses.
+        _ci_was_replay = False
         # What the handoff needs. It is built when nothing can refuse the request any more.
         _reroute_handoff: Any = None
         _dlp_scanned: tuple[str, Any] = ("", None)
@@ -3757,32 +3762,42 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _ci_session_id = _resolve_session_id(self.headers, model)
                     _ci_cache = _get_session_cache()
                     _ci_sig = _body_signature(body)
+                    _ci_was_replay = _is_guard_replay
+                    _ci_model = model
                     # A body that is not a readable JSON object has no
                     # signature and leaves every stored one in place
                     # (cache_invalidator module docstring). Requests are
                     # tracked per (session, model, system prefix), so a
                     # subagent is not compared with its parent; events are
                     # written as digests on a background thread.
-                    if _ci_sig is not None:
-                        _ci_key = _tracking_key(_ci_session_id, model, _ci_sig)
+                    # Recording waits until after guard and reroute pauses
+                    # so unsent pauses never record false cache changes.
 
-                        def _ci_record() -> None:
-                            try:
-                                _ci_prev_sig = _ci_cache.get(_ci_key)
-                                if _ci_prev_sig is not None:
-                                    _ci_events = _diff_signatures(_ci_prev_sig, _ci_sig)
-                                    if _ci_events:
-                                        _submit_cache_invalidator_events(
-                                            _CI_DB, None, _ci_session_id, _ci_events
-                                        )
-                                _ci_cache.put(_ci_key, _ci_sig)
-                            except Exception:
-                                pass  # fail-open: never break a request over telemetry
-
-                        # An enforced reroute can still pause this request, and then
-                        # no provider cache sees it.
-                        if _reroute_enforced is None:
-                            _ci_record()
+                    def _ci_record(
+                        replay_body: bytes | None = None, replay_model: str = ""
+                    ) -> None:
+                        try:
+                            sig = (
+                                _body_signature(replay_body) if replay_body is not None else _ci_sig
+                            )
+                            if sig is None:
+                                return
+                            key_model = (
+                                replay_model
+                                if replay_body is not None and replay_model
+                                else _ci_model
+                            )
+                            key = _tracking_key(_ci_session_id, key_model, sig)
+                            prev_sig = _ci_cache.get(key)
+                            if prev_sig is not None:
+                                events = _diff_signatures(prev_sig, sig)
+                                if events:
+                                    _submit_cache_invalidator_events(
+                                        _CI_DB, None, _ci_session_id, events
+                                    )
+                            _ci_cache.put(key, sig)
+                        except Exception:
+                            pass  # fail-open: never break a request over telemetry
                 except Exception:
                     pass  # fail-open: never break a request over telemetry
 
@@ -4240,9 +4255,29 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         **_sg_config,
                     )
                     if not isinstance(_sg_bodies, _sg_mod.GuardOutcome):
-                        _sg_wrapped_hold = _sg_bodies.held is not None
                         if _sg_wrapped_command is not None:
                             _sg_bodies = _sg_bodies.after_strip(_sg_wrapped_command, body)
+                            # When after_strip does not keep the pre-strip command
+                            # private for built-in evaluate (control is None), the
+                            # evaluator receives the post-transform `body`. Re-check
+                            # `body` so a hook-rewritten reply (e.g. unclear -> 'yes')
+                            # is judged on what the evaluator actually receives, while
+                            # preserving a fresh request's pre-strip skip directive
+                            # when no hold applies.
+                            if _sg_bodies.control is None:
+                                _sg_actual = _sg_mod._evaluator_bodies(
+                                    body,
+                                    _sg_guard_model,
+                                    _sg_session,
+                                    dict(self.headers),
+                                    **_sg_config,
+                                )
+                                if isinstance(_sg_actual, _sg_mod.GuardOutcome):
+                                    _sg_bodies = _sg_actual
+                                elif _sg_actual.held is not None:
+                                    _sg_bodies = _sg_actual
+                        if not isinstance(_sg_bodies, _sg_mod.GuardOutcome):
+                            _sg_wrapped_hold = _sg_bodies.held is not None
                 except Exception as _sg_lookup_error:
                     _sg_bodies = _sg_mod._fail_closed_outcome(_sg_lookup_error)
                 if isinstance(_sg_bodies, _sg_mod.GuardOutcome):
@@ -4277,8 +4312,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if _reroute_pause:
                     self._write_reroute_pause(*_reroute_handoff, _dlp_scanned)
                     return
-                if _ci_record is not None:
-                    _ci_record()
 
             _clean.clear()
 
@@ -4292,42 +4325,56 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
                     if _sg_custom_evaluate is not None:
                         _sg_expected = _sg_bodies.expected
+                        _sg_replay_refusal = None
                         if _sg_expected is not None:
                             # Before the evaluator can use an approval.
-                            if _sg_bodies.held is not None:
-                                _sg_refusal = held_route.refuse_other_route(
-                                    _sg_bodies.held, _sg_route, _sg_bodies.limits.cfg.audit_db_path
-                                )
-                            if _sg_refusal is None:
-                                _sg_refusal = self._scan_evaluator_body(
-                                    _sg_expected,
-                                    may_redact=_route_plan.permits(Transform.DLP_REDACT),
-                                    evaluated=False,
-                                )
+                            _sg_refusal = self._scan_evaluator_body(
+                                _sg_expected,
+                                may_redact=_route_plan.permits(Transform.DLP_REDACT),
+                                evaluated=False,
+                            )
                         if _sg_refusal is None:
-                            if _sg_bodies.held is not None and _sg_bodies.expected is not None:
-                                _pause = held_route._replay_pause(
-                                    _sg_bodies.held,
-                                    _sg_bodies.expected,
-                                    _sg_bodies.limits.tip_directive,
-                                    _replay_advice,
-                                    lambda: self._mandatory_refusal(
-                                        _sg_bodies.limits, _sg_bodies.expected, _sg_guard_model
-                                    ),
-                                )
-                                if _pause is not None:
-                                    self._write_accounting_block(_pause)
-                                    return
-                            else:
-                                held_route._remember_skip(
-                                    _sg_route, _sg_bodies.limits.tip_directive
-                                )
+                            # Check destination and reroute pause only when the
+                            # replacement actually calls the built-in evaluator and
+                            # prepares to release a hold, never for a passthrough
+                            # replacement that leaves the hold untouched.
+                            def _sg_before_replay(_ctx: Any) -> Any:
+                                nonlocal _sg_replay_refusal
+                                _sg_replay_refusal = None
+                                if _ctx.scope_replay is not None:
+                                    _replay_advice.clear()
+                                    _ref = held_route.refuse_other_route(
+                                        _ctx.scope_replay, _sg_route, _ctx.cfg.audit_db_path
+                                    )
+                                    if _ref is not None:
+                                        _sg_replay_refusal = _ref
+                                        return _ref
+                                    _ref = held_route._replay_pause(
+                                        _ctx.scope_replay,
+                                        _ctx.forward_body,
+                                        _ctx.tip_directive,
+                                        _replay_advice,
+                                        lambda: self._mandatory_refusal(
+                                            _ctx, _ctx.forward_body, _sg_guard_model
+                                        ),
+                                    )
+                                    if _ref is not None:
+                                        _sg_replay_refusal = _ref
+                                        return _ref
+                                elif not _ctx.spent:
+                                    held_route._remember_skip(
+                                        _sg_route,
+                                        _ctx.tip_directive or _sg_bodies.limits.tip_directive,
+                                    )
+                                return None
+
                             _sg_outcome = _sg_bodies.run(
                                 _sg_custom_evaluate,
                                 body,
                                 _sg_guard_model,
                                 _sg_session,
                                 self._headers_for_hold(),
+                                before_replay=_sg_before_replay,
                                 **_sg_config,
                             )
                         else:
@@ -4342,7 +4389,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 lambda: self._mandatory_refusal(_sg_ctx, body, _sg_guard_model),
                             )
                             if _pause is not None:
-                                self._write_accounting_block(_pause)
+                                if _replay_advice:
+                                    self._write_accounting_block(
+                                        _pause, extra_headers=_replay_advice
+                                    )
+                                else:
+                                    self._write_accounting_block(_pause)
                                 return
                         elif not _sg_ctx.spent:
                             held_route._remember_skip(_sg_route, _sg_ctx.tip_directive)
@@ -4466,15 +4518,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             and _sg_refusal is None
                             and _reroute_enforced is not None
                         ):
-                            _limit = self._mandatory_refusal(None, body, _sg_guard_model)
+                            from dataclasses import replace as _sg_replace
+
+                            _limit = self._mandatory_refusal(
+                                _sg_replace(_sg_bodies.limits, tip_directive=None),
+                                body,
+                                _sg_guard_model,
+                            )
                             if _limit is not None:
                                 self._write_accounting_block(_limit)
                                 return
                             if _reroute_pause:
                                 self._write_reroute_pause(*_reroute_handoff, _dlp_scanned)
                                 return
-                            if _ci_record is not None:
-                                _ci_record()
                         if _is_guard_replay:
                             _reroute_response_headers = _replay_advice
                         if _sg_outcome.kind == "replay" or getattr(
@@ -4485,7 +4541,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _sg_admit_model = _sg_guard_model
                         model = _logged_model
                     else:
-                        self._write_guard_outcome(_sg_outcome, body, target_url)
+                        if (
+                            _sg_custom_evaluate is not None
+                            and _sg_replay_refusal is not None
+                            and _sg_outcome.kind in ("block", "hard_block")
+                        ):
+                            if _replay_advice:
+                                self._write_accounting_block(
+                                    _sg_outcome, extra_headers=_replay_advice
+                                )
+                            else:
+                                self._write_accounting_block(_sg_outcome)
+                        else:
+                            self._write_guard_outcome(_sg_outcome, body, target_url)
                         return
                 except Exception as _sg_p3_exc:
                     from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
@@ -4498,6 +4566,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             else:
                 _sg_admit_model = _sg_guard_model
                 _sg_anchor_body = body
+
+            if _ci_record is not None:
+                _ci_record(
+                    body if (_is_guard_replay and not _ci_was_replay) else None,
+                    _logged_model,
+                )
 
         if sent_input_tokens == 0:
             sent_input_tokens = input_tokens
