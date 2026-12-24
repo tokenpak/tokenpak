@@ -471,6 +471,61 @@ def test_a_repeated_approval_cannot_copy_its_skip_to_the_next_hold(rig, monkeypa
     assert (r.sent, sorted(r.holds), r.handoffs) == ([stored], ["consumed", "pending"], [])
 
 
+@pytest.mark.parametrize("initial", ["gpt-4o-mini", "gpt-4o"])
+def test_spent_skip_is_not_saved_when_the_hook_changes_the_model(rig, monkeypatch, initial):
+    def hook(body, _model, _trace):
+        data = json.loads(body)
+        data["model"] = "gpt-4o"
+        return json.dumps(data).encode(), 100, 100, 0
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig(hook)
+    first = _error(r.post(_request(model=initial)))
+    assert first["type"] == SOFT
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    reply = _request(model="gpt-4o-mini")
+    reply["messages"].append({"role": "user", "content": "[TPK: allow=once reroute=skip] continue"})
+    assert r.post(reply).status_code == 200
+    second = _error(r.post(reply))
+    assert second["type"] == SOFT and second["pending_id"] != first["pending_id"]
+    assert all(len(json.loads(route)) == 3 for route in r.rows("pending_requests", "held_route"))
+    pause = _error(r.post(_request("yes", model="gpt-4")))
+    assert pause["type"] == ERR_REROUTE_RECOMMENDED
+    assert pause["pending_id"] == second["pending_id"]
+    assert (r.sent, sorted(r.holds), r.handoffs) == ([stored], ["consumed", "pending"], [])
+
+
+def test_wrapped_forward_strips_the_first_block_when_the_reply_is_merged(rig, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    r = rig()
+    assert _error(r.post(_request("[TPK: reroute=skip] Go on.")))["type"] == SOFT
+    monkeypatch.setattr(
+        guard, "evaluate", lambda body, *_a, **_k: guard.GuardOutcome(kind="forward", body=body)
+    )
+    reply = _request()
+    blocks = [
+        {"type": "text", "text": "[TPK: reroute=skip] Go on."},
+        {"type": "text", "text": "Please elaborate."},
+    ]
+    reply["messages"][-1]["content"] = blocks
+    assert r.post(reply).status_code == 200
+    blocks[0]["text"] = "Go on."
+    assert [json.loads(raw) for raw in r.sent] == [reply]
+    assert r.holds == ["pending"]
+
+
+def test_wrapped_replay_matching_the_stripped_reply_creates_no_handoff(rig, monkeypatch):
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    r = rig()
+    assert _error(r.post(_request("[TPK: reroute=skip] Go on.")))["type"] == SOFT
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+    assert r.post(_request("[TPK: allow=once reroute=skip] Go on.")).status_code == 200
+    assert (r.sent, r.holds, r.handoffs) == ([stored], ["consumed"], [])
+
+
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("second_is_retry", [False, True])
 def test_spent_combined_reply_cannot_change_another_pending_hold(
