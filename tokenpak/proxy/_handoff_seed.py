@@ -1227,7 +1227,13 @@ def _render_seed_with_stats(
         or body_tightened
         or (
             seed.status == "selected"
-            and (follow_up_shortened_at_render or rendered_follow_ups_omitted > 0)
+            and (
+                seed.objective_shortened
+                or seed.follow_ups_omitted > 0
+                or follow_up_shortened_at_render
+                or rendered_follow_ups_omitted > 0
+                or "[shortened]" in seed.next_task
+            )
         )
     )
     return rendered, rendered_constraints_omitted, rendered_follow_ups_omitted, request_truncated

@@ -737,7 +737,7 @@ class PendingStore:
 
         row = _sqlite.query_one(
             self.path,
-            "SELECT reply_hash FROM expired_approval_uses "
+            "SELECT reply_hash, used_at FROM expired_approval_uses "
             "WHERE scope_key = ? ORDER BY used_at DESC LIMIT 1",
             (f"transfer:{pending_id}",),
             (_ensure_schema, _ensure_approvals_schema),
@@ -746,6 +746,7 @@ class PendingStore:
             return "absent", None
         try:
             raw = row[0] if not isinstance(row, sqlite3.Row) else row["reply_hash"]
+            row_used_at = row[1] if not isinstance(row, sqlite3.Row) else row["used_at"]
             data = json.loads(raw)
             if (
                 not isinstance(data, dict)
@@ -762,6 +763,9 @@ class PendingStore:
                 or data["generation"] < 1
                 or not _is_finite_ts(data.get("expires_at"))
                 or not _is_finite_ts(data.get("committed_at"))
+                or not _is_finite_ts(row_used_at)
+                or float(data["committed_at"]) >= float(data["expires_at"])
+                or float(data["committed_at"]) != float(row_used_at)
                 or (
                     "store_fingerprint" in data
                     and (

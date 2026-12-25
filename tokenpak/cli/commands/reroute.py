@@ -435,8 +435,10 @@ def _load_cli_export_gate_args(
     )
 
     target_reader = None
-    if reader_path:
+    if reader_path is not None:
         try:
+            if not isinstance(reader_path, str) or not reader_path.strip():
+                raise ValueError("reader capabilities path must be non-empty")
             raw = json.loads(Path(reader_path).read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 raise ValueError("reader capabilities must be a JSON object")
@@ -462,8 +464,10 @@ def _load_cli_export_gate_args(
     authz_scope = None
     authz_history: Optional[tuple[Any, ...]] = None
     authz_complete = False
-    if authz_path:
+    if authz_path is not None:
         try:
+            if not isinstance(authz_path, str) or not authz_path.strip():
+                raise ValueError("authorization record path must be non-empty")
             raw = json.loads(Path(authz_path).read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 raise ValueError("authorization record must be a JSON object")
@@ -572,7 +576,9 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
         out_pak = found.pak
         needs_machine_export = bool(out_path) or as_json
         if needs_machine_export and (
-            _requires_authorization_export(found.pak) or reader_caps_path or authz_rec_path
+            _requires_authorization_export(found.pak)
+            or reader_caps_path is not None
+            or authz_rec_path is not None
         ):
             try:
                 t_reader, a_scope, a_hist, a_complete = _load_cli_export_gate_args(
@@ -711,7 +717,7 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
     if as_json:
         payload = preview.to_dict()
         requires_gate = _requires_authorization_export(preview.pak)
-        explicit_gate = bool(reader_caps_path or authz_rec_path)
+        explicit_gate = reader_caps_path is not None or authz_rec_path is not None
         payload["authorization_required"] = requires_gate or explicit_gate
         if requires_gate or explicit_gate:
             if explicit_gate:

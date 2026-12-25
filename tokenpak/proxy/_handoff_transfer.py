@@ -372,19 +372,10 @@ def _cleanup_abandoned_stages(
 
 
 def _requires_authorization_export(pak: Mapping[str, Any]) -> bool:
-    """Whether *pak* carries authorization or render-truncation controls requiring reader gating."""
-    if not isinstance(pak, Mapping):
-        return False
-    if "authorization_control" in pak:
-        return True
-    meta = pak.get("reroute_metadata")
-    if not isinstance(meta, Mapping):
-        return False
-    return (
-        meta.get("objective_reason") == "instructions_changed"
-        or meta.get("request_truncated") is True
-        or meta.get("objective_shortened") is True
-    )
+    """Whether *pak* carries authorization or omission/truncation controls requiring reader gating."""
+    from tokenpak.protocol._handoff_limits import requires_authorization_export
+
+    return requires_authorization_export(pak)
 
 
 def _is_finite_timestamp(value: Any) -> bool:
@@ -799,8 +790,10 @@ def _load_verified_seed_file(
         if not isinstance(conf_digest, str) or not _SHA256_HEX_RE.fullmatch(conf_digest):
             return None
         hold_expires_at = data.get("hold_expires_at")
-        if not _is_finite_timestamp(hold_expires_at) or float(hold_expires_at) != float(
-            pending.expires_at
+        if (
+            not _is_finite_timestamp(hold_expires_at)
+            or float(hold_expires_at) != float(pending.expires_at)
+            or float(data["committed_at"]) >= float(hold_expires_at)
         ):
             return None
         recomputed = compute_seed_digest(
@@ -823,6 +816,9 @@ def _load_verified_seed_file(
         has_stage_nonce = "stage_nonce" in data
         if has_stage_nonce and (commit_state != "valid" or expected_commit is None):
             return None
+        file_fp = data.get("store_fingerprint")
+        if file_fp is not None and (not isinstance(file_fp, str) or not file_fp):
+            return None
         if expected_commit is not None:
             commit_exp = expected_commit.get("expires_at")
             if (
@@ -838,8 +834,16 @@ def _load_verified_seed_file(
             if expected_nonce and data.get("stage_nonce") != expected_nonce:
                 return None
             expected_fp = expected_commit.get("store_fingerprint")
-            if expected_fp and data.get("store_fingerprint") != expected_fp:
+            if expected_fp is not None:
+                if file_fp != expected_fp:
+                    return None
+            elif file_fp is not None:
+                # Pre-fingerprint commit records (commit_fp is None) MUST NOT match
+                # fingerprinted artifacts belonging to a specific SQLite store.
                 return None
+        elif file_fp is not None:
+            # Legacy nonce-less transfers (absent commit record) cannot match fingerprinted files.
+            return None
         return dict(data)
     except Exception:
         return None
@@ -867,6 +871,7 @@ def _commit_record_matches_attempt(
         and float(rec["expires_at"]) == float(expires_at)
         and rec.get("store_fingerprint") == store_fingerprint
         and _is_finite_timestamp(rec.get("committed_at"))
+        and float(rec["committed_at"]) < float(expires_at)
     )
 
 
@@ -1239,6 +1244,11 @@ def confirm_held_transfer(
                 )
             if (
                 current_gen_after == current_generation
+                and current_row.pending_id == pending.pending_id
+                and current_row.session_id == pending.session_id
+                and current_row.request_hash == pending.request_hash
+                and current_row.model == pending.model
+                and current_row.held_route == pending.held_route
                 and float(current_row.expires_at) == float(binding.expires_at)
                 and _commit_record_matches_attempt(
                     win_rec,
@@ -1573,19 +1583,22 @@ def retrieve_committed_transfer(
                 winning_stage = cand
                 break
         if staged is not None and winning_stage is not None:
-            promoted = _promote_staged_seed(winning_stage, active_final_path)
-            if promoted:
-                final_verified = (
-                    _load_verified_seed_file(
-                        active_final_path,
-                        hold_id=hold_id,
-                        pending=pending,
-                        current_generation=current_generation,
-                        commit_state=commit_state,
-                        expected_commit=commit_rec,
+            if not allow_legacy_paths:
+                promoted = _promote_staged_seed(winning_stage, active_final_path)
+                if promoted:
+                    final_verified = (
+                        _load_verified_seed_file(
+                            active_final_path,
+                            hold_id=hold_id,
+                            pending=pending,
+                            current_generation=current_generation,
+                            commit_state=commit_state,
+                            expected_commit=commit_rec,
+                        )
+                        is not None
                     )
-                    is not None
-                )
+            # Legacy unbound transfers (commit_fp is None) stay strictly read-only:
+            # return the verified staged seed without promoting, renaming, or cleaning up.
             data = staged
         else:
             data = _load_verified_seed_file(
@@ -1600,7 +1613,7 @@ def retrieve_committed_transfer(
             if data is None:
                 return None
 
-    if final_verified:
+    if final_verified and not allow_legacy_paths:
         _cleanup_abandoned_stages(
             hold_id,
             transfer_dir,
