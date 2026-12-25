@@ -4465,9 +4465,21 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _sg_replay_refusal = None
                                 _sg_fresh_reroute_outcome = None
                                 _sg_fresh_enforced_checked = False
-                                _stale_cfg = bool(_sg_bodies.stale_config_overridden) or (
-                                    _sg_bodies.limits.cfg.enabled
-                                    and _sg_mandatory_key(_ctx.cfg)
+                                _durable_rolling = bool(
+                                    _sg_durable_guard
+                                    and (
+                                        self._guard_accounting.config.has_user_limit(
+                                            tagged=bool(self._guard_accounting.agent_id),
+                                            rolling_only=True,
+                                        )
+                                        or (
+                                            self._guard_accounting.config.rolling_caps_enabled
+                                            and bool(self._guard_accounting.agent_id)
+                                        )
+                                    )
+                                )
+                                _stale_cfg = _sg_bodies.limits.cfg.enabled and (
+                                    _sg_mandatory_key(_ctx.cfg)
                                     != _sg_mandatory_key(_sg_bodies.limits.cfg)
                                 )
                                 _auth_ctx = (
@@ -4476,9 +4488,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     else _ctx
                                 )
                                 if _ctx.scope_replay is not None:
-                                    _replay_model = (
-                                        _ctx.scope_replay.model or ""
-                                    ).strip() or _sg_guard_model
+                                    _replay_model, _ = _canonical_guard_model(
+                                        _ctx.forward_body,
+                                        target_url,
+                                        fallback=(_ctx.scope_replay.model or "").strip()
+                                        or _sg_guard_model,
+                                    )
                                     _replay_advice.clear()
                                     _ref = held_route.refuse_other_route(
                                         _ctx.scope_replay, _sg_route, _auth_ctx.cfg.audit_db_path
@@ -4495,7 +4510,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                         _sg_replay_refusal = _ref
                                         return _ref
                                     _sg_scanned_expected = _ctx.forward_body
-                                    if _stale_cfg:
+                                    if _stale_cfg or _durable_rolling:
                                         _limit = self._mandatory_refusal(
                                             _auth_ctx, _ctx.forward_body, _replay_model
                                         )
@@ -4532,13 +4547,25 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                             _sg_replay_refusal = _ref
                                             return _ref
                                         _sg_scanned_expected = _final_body
-                                    if _stale_cfg:
+                                    _mandatory_checked = False
+                                    _mutates_approval = bool(
+                                        _ctx.late_pending is not None
+                                        or (
+                                            _ctx.tip_directive is not None
+                                            and (
+                                                _ctx.tip_directive.allow_scope is not None
+                                                or _ctx.tip_directive.bypass
+                                            )
+                                        )
+                                    )
+                                    if _stale_cfg or (_durable_rolling and _mutates_approval):
                                         _limit = self._mandatory_refusal(
                                             _auth_ctx, _final_body, _sg_guard_model
                                         )
                                         if _limit is not None:
                                             _sg_replay_refusal = _limit
                                             return _limit
+                                        _mandatory_checked = True
                                     if (
                                         (_sg_wrapped_hold or _sg_wrapped_local)
                                         and _reroute_enforced is not None
@@ -4549,12 +4576,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                         # to fresh admission. Enforce mandatory limits
                                         # and the reroute pause before _admit_final can
                                         # mutate any guard row.
-                                        _limit = self._mandatory_refusal(
-                                            _auth_ctx, _final_body, _sg_guard_model
-                                        )
-                                        if _limit is not None:
-                                            _sg_replay_refusal = _limit
-                                            return _limit
+                                        if not _mandatory_checked:
+                                            _limit = self._mandatory_refusal(
+                                                _auth_ctx, _final_body, _sg_guard_model
+                                            )
+                                            if _limit is not None:
+                                                _sg_replay_refusal = _limit
+                                                return _limit
                                         if _reroute_pause:
                                             _sg_fresh_reroute_outcome = _sg_mod.GuardOutcome(
                                                 kind="block", http_status=402
@@ -4585,7 +4613,25 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         else:
                             _sg_outcome = _sg_refusal
                     else:
+                        _durable_rolling = bool(
+                            _sg_durable_guard
+                            and (
+                                self._guard_accounting.config.has_user_limit(
+                                    tagged=bool(self._guard_accounting.agent_id),
+                                    rolling_only=True,
+                                )
+                                or (
+                                    self._guard_accounting.config.rolling_caps_enabled
+                                    and bool(self._guard_accounting.agent_id)
+                                )
+                            )
+                        )
                         if _sg_ctx.scope_replay is not None:
+                            if _durable_rolling:
+                                _limit = self._mandatory_refusal(_sg_ctx, body, _sg_guard_model)
+                                if _limit is not None:
+                                    self._write_accounting_block(_limit)
+                                    return
                             _pause = held_route._replay_pause(
                                 _sg_ctx.scope_replay,
                                 body,
@@ -4601,8 +4647,24 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 else:
                                     self._write_accounting_block(_pause)
                                 return
-                        elif not _sg_ctx.spent:
-                            held_route._remember_skip(_sg_route, _sg_ctx.tip_directive)
+                        else:
+                            _mutates_approval = bool(
+                                _sg_ctx.late_pending is not None
+                                or (
+                                    _sg_ctx.tip_directive is not None
+                                    and (
+                                        _sg_ctx.tip_directive.allow_scope is not None
+                                        or _sg_ctx.tip_directive.bypass
+                                    )
+                                )
+                            )
+                            if _durable_rolling and _mutates_approval:
+                                _limit = self._mandatory_refusal(_sg_ctx, body, _sg_guard_model)
+                                if _limit is not None:
+                                    self._write_accounting_block(_limit)
+                                    return
+                            if not _sg_ctx.spent:
+                                held_route._remember_skip(_sg_route, _sg_ctx.tip_directive)
                         _sg_outcome = _sg_admit_final(
                             _sg_ctx,
                             body,

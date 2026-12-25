@@ -124,7 +124,6 @@ class _ReplacedRun:
     inbound_hold_expired: bool = False
     inbound_switched: bool = False
     authoritative_cfg: Optional[SpendGuardConfig] = None
-    stale_config_overridden: list[bool] = field(default_factory=list)
     admitted: list[tuple[bytes, str, tuple[Any, ...]]] = field(default_factory=list)
 
 
@@ -141,6 +140,7 @@ def _mandatory_config_key(cfg: SpendGuardConfig) -> tuple[Any, ...]:
         cfg.hard_block_tokens,
         cfg.block_cost_usd,
         cfg.hard_block_cost_usd,
+        cfg.pending_ttl_seconds,
         cfg.session_block_cost_usd,
         cfg.session_window_seconds,
         cfg.audit_db_path,
@@ -723,7 +723,6 @@ class _EvaluatorBodies:
     inbound_switched: bool = field(default=False, repr=False)
     recognized_cancel: bool = field(default=False, repr=False)
     recognized_cancel_hold_id: str = field(default="", repr=False)
-    stale_config_overridden: list[bool] = field(default_factory=list, repr=False)
     admitted: list[tuple[bytes, str, tuple[Any, ...]]] = field(default_factory=list)
 
     def after_strip(
@@ -1010,7 +1009,6 @@ class _EvaluatorBodies:
                 inbound_hold_expired=self.inbound_hold_expired and self.limits.cfg.enabled,
                 inbound_switched=self.inbound_switched and self.limits.cfg.enabled,
                 authoritative_cfg=self.limits.cfg if self.limits.cfg.enabled else None,
-                stale_config_overridden=self.stale_config_overridden,
                 admitted=self.admitted,
             )
         )
@@ -1165,13 +1163,12 @@ def _evaluator_bodies(
         if tip and tip.cancel:
             inbound_hold_action = "cancel"
         elif tip and tip.estimate_only:
-            if parse_intent(stripped, reply_at) == Intent.POSITIVE:
-                inbound_hold_action = "estimate"
+            inbound_hold_action = "estimate"
         elif local_reply:
             inbound_hold_action = "cancel"
         elif expected == hold.raw_request_blob:
             inbound_hold_action = "approve"
-        elif carried_constraints is None:
+        else:
             inbound_hold_action = "reprompt"
     elif expired_hold:
         if local_reply:
@@ -2506,16 +2503,7 @@ def evaluate(
     if replaced is not None:
         body, model, session_id, headers = replaced.request
         if replaced.authoritative_cfg is not None:
-            effective_cfg = config or replace(load_config(), reservations_enabled=False)
-            if _mandatory_config_key(effective_cfg) != _mandatory_config_key(
-                replaced.authoritative_cfg
-            ) or (
-                config is not None
-                and config is not replaced.authoritative_cfg
-                and replaced.authoritative_cfg.reservations_enabled
-            ):
-                config = replaced.authoritative_cfg
-                replaced.stale_config_overridden.append(True)
+            config = replaced.authoritative_cfg
     admit_model = model
     routed_inbound_hold = False
     if (
@@ -2523,35 +2511,17 @@ def evaluate(
         and replaced.inbound_hold_model
         and replaced.inbound_hold_model != model
         and replaced.inbound_reply_hold_id
-        and (
-            (
-                not replaced.inbound_hold_expired
-                and replaced.inbound_hold_action in ("approve", "cancel", "estimate", "reprompt")
-            )
-            or (
-                replaced.inbound_hold_expired
-                and replaced.inbound_hold_action in ("cancel", "late_approve")
-            )
-        )
+        and replaced.inbound_hold_action
+        in ("approve", "cancel", "estimate", "reprompt", "late_approve")
     ):
         route_cfg = config or replace(load_config(), reservations_enabled=False)
         if route_cfg.enabled:
             route_store = PendingStore(route_cfg.audit_db_path)
             inbound_hold = route_store.get_by_id(replaced.inbound_reply_hold_id)
-            if inbound_hold is not None and (
-                (
-                    not replaced.inbound_hold_expired
-                    and inbound_hold.status == "pending"
-                    and inbound_hold.expires_at > time.time()
-                )
-                or (
-                    replaced.inbound_hold_expired
-                    and inbound_hold.status in ("pending", "expired")
-                    and inbound_hold.expires_at <= time.time()
-                )
-            ):
-                # Active or expired inbound hold takes precedence over a
-                # model-switching hook's target model, matching default Phase 1.
+            if inbound_hold is not None and inbound_hold.status in ("pending", "expired"):
+                # Active or expired inbound hold (including one that expired
+                # while hooks ran) takes precedence over a model-switching
+                # hook's target model, matching default Phase 1.
                 model = replaced.inbound_hold_model
                 routed_inbound_hold = True
     if (
