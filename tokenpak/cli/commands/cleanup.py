@@ -231,10 +231,18 @@ def _look(first_day: Optional[str]) -> list[Target]:
     targets = (
         folders + _look_at_handoffs() + _look_at_previews(proxy) + _look_at_guard_history(proxy)
     )
-    ledger = _plan.ledger_file()
-    if ledger and first_day:
+    ledger, ledger_problem = _plan._probe_ledger_file()
+    seen_db_paths: set[Path] = set()
+    if ledger and ledger_problem is not None:
+        targets.append(_plan.Target(_plan.DATABASE, ledger, UNVERIFIABLE, ledger_problem))
+        seen_db_paths.add(ledger)
+        if first_day:
+            targets.append(_plan.Target(_plan.ROWS, ledger, UNVERIFIABLE, ledger_problem))
+    elif ledger and first_day:
         targets.append(_plan.look_at_old_rows(ledger, first_day, proxy))
-    for path in _plan.database_files():
+    for path in _plan._database_files_for(None if ledger_problem is not None else ledger):
+        if path in seen_db_paths:
+            continue
         targets.append(_plan.look_at_database(path, _busy(path, proxy, folders)))
     return targets
 

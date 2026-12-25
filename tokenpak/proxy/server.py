@@ -2587,12 +2587,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self._guard_accounting = None
         ps = self._ps
         ps._recheck_ledger()
+        ledger, ledger_fault_fn = ps._ledger_snapshot()
         try:
-            self._guard_accounting = RequestAccounting(ps, self.headers)
+            self._guard_accounting = RequestAccounting(ps, self.headers, ledger_path=ledger)
         except Exception as exc:
             from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome, _unmeasured_outcome
 
-            fault = ps._recording_fault()
+            fault = ledger_fault_fn()
             self._write_accounting_block(
                 _unmeasured_outcome("the limits that you set", fault)
                 if fault
@@ -2602,8 +2603,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         try:
             from tokenpak.proxy.tokenpak_guard.session_state import using_ledger
 
-            ledger = getattr(ps.monitor, "db_path", None)
-            with using_ledger(ledger, ps._recording_fault):
+            with using_ledger(ledger, ledger_fault_fn):
                 forward()
         finally:
             self._release_request_holds()
@@ -7515,6 +7515,7 @@ class ProxyServer:
         self.monitor: _DbMonitor | None = None
         self._ledger_fault: Exception | None = None  # Why ``monitor`` is None.
         self._ledger_doubt: Path | None = None  # An unreadable file that can be the current one.
+        self._ledger_lock = threading.RLock()
         self._ledger_wait_ended = threading.Event()
         problem = self._open_ledger()
         if problem:
@@ -7976,30 +7977,35 @@ class ProxyServer:
 
     def _open_ledger(self) -> str:
         """Open the request ledger. Return the problem, or an empty text."""
-        try:
-            from tokenpak import _paths
-            from tokenpak.proxy import config as _proxy_cfg
+        with self._ledger_lock:
+            try:
+                from tokenpak import _paths
+                from tokenpak.proxy import config as _proxy_cfg
 
-            if "MONITOR_DB" in _proxy_cfg.__dict__:
-                # Explicit override patched directly on proxy.config (for example in tests).
-                db_path = str(_proxy_cfg.__dict__["MONITOR_DB"])
-                doubt = _paths._doubtful_monitor_db()
-            else:
-                # Resolve write target and any earlier unreadable candidate atomically in ONE pass.
-                target, doubt = _paths._resolve_monitor_db_for_write()
-                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                db_path = str(target)
-            self.monitor = _DbMonitor(db_path)
-        except Exception as exc:
-            self._ledger_fault = exc
-            return str(exc) or type(exc).__name__
-        self._ledger_doubt = doubt
+                if "MONITOR_DB" in _proxy_cfg.__dict__:
+                    # Explicit override patched directly on proxy.config (for example in tests).
+                    db_path = str(_proxy_cfg.__dict__["MONITOR_DB"])
+                    doubt = _paths._doubtful_monitor_db()
+                else:
+                    # Resolve write target and any earlier unreadable candidate atomically in ONE pass.
+                    target, doubt = _paths._resolve_monitor_db_for_write()
+                    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    db_path = str(target)
+                monitor = _DbMonitor(db_path)
+            except Exception as exc:
+                self.monitor = None
+                self._ledger_fault = exc
+                self._ledger_doubt = None
+                return str(exc) or type(exc).__name__
+            self.monitor = monitor
+            self._ledger_fault = None
+            self._ledger_doubt = doubt
         if doubt is not None:
             logger.warning(
                 "The usage database %s cannot be read. TokenPak records in %s, and requests "
                 "with a session cap or rolling cap that you set are refused.",
                 doubt,
-                self.monitor.db_path,
+                monitor.db_path,
             )
         return ""
 
@@ -8007,26 +8013,47 @@ class ProxyServer:
         """Choose the ledger again when the unreadable file is repaired or gone."""
         from tokenpak import _paths
 
-        if self._ledger_doubt and not _paths._is_unreadable_monitor_db(self._ledger_doubt):
+        with self._ledger_lock:
+            doubt = self._ledger_doubt
+        if doubt and not _paths._is_unreadable_monitor_db(doubt):
             self._open_ledger()
+
+    def _ledger_snapshot(self) -> tuple[str | None, Callable[[], Exception | None]]:
+        """Capture an immutable (ledger_path, recording_fault_fn) snapshot for ONE request.
+
+        Binds the request's ledger path and any uncertainty/open fault at request start
+        so concurrent ledger recovery on another request cannot clear ``_ledger_doubt``
+        while this request still points at a fallback ledger.
+        """
+        with self._ledger_lock:
+            db_path = getattr(self.monitor, "db_path", None)
+            ledger_fault = self._ledger_fault
+            ledger_doubt = self._ledger_doubt
+
+        def _fault() -> Exception | None:
+            from tokenpak.proxy.monitor import recording_fault
+            from tokenpak.proxy.tokenpak_guard.session_state import doubt_error
+
+            if db_path is None:
+                return ledger_fault
+            if ledger_doubt is not None:
+                return doubt_error(ledger_doubt)
+            return recording_fault(db_path)
+
+        return db_path, _fault
 
     def _recording_fault(self) -> Exception | None:
         """Why the spend of requests is not recorded or not known, or None."""
-        from tokenpak.proxy.monitor import recording_fault
-        from tokenpak.proxy.tokenpak_guard.session_state import doubt_error
-
-        if self.monitor is None:
-            return self._ledger_fault
-        if self._ledger_doubt is not None:
-            return doubt_error(self._ledger_doubt)
-        return recording_fault(self.monitor.db_path)
+        _db_path, fault_fn = self._ledger_snapshot()
+        return fault_fn()
 
     def _wait_for_ledger(self) -> None:
         """``tokenpak cleanup`` can hold the ledger for some time while it rewrites it."""
         while not self._ledger_wait_ended.wait(_LEDGER_RETRY_S):
             if not self._open_ledger():
                 if self._ledger_wait_ended.is_set():
-                    self.monitor = None  # The proxy has stopped in the meantime.
+                    with self._ledger_lock:
+                        self.monitor = None  # The proxy has stopped in the meantime.
                     return
                 logger.warning("The request ledger is open. TokenPak records requests again.")
                 return
