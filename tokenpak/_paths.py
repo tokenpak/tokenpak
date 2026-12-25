@@ -1033,13 +1033,19 @@ def _staged_sqlite_readonly(
     prefix: str = "tpk-ro-",
     after_copy: Optional[Callable[[], None]] = None,
 ) -> Iterator[sqlite3.Connection]:
-    """Stage *resolved* + *sidecar* in a 0o700 temp dir and zero-wipe all staged files on close.
+    """Stage *resolved* + ``-wal`` in a 0o700 temp dir and zero-wipe all staged files on close.
 
-    Overwrites the staged ``-wal``/``-journal`` sidecar with zero bytes + ``fsync`` BEFORE
+    Only supports ``-wal`` staging: hot rollback ``-journal`` files can be recovered and
+    unlinked by SQLite during the first ``SELECT`` before cleanup runs, so callers must
+    fail closed on hot rollback journals rather than staging them.
+
+    Overwrites the staged ``-wal`` sidecar with zero bytes + ``fsync`` BEFORE
     ``conn.close()`` so SQLite cannot unlink an unwiped WAL on close (and avoids Windows
     ``DeleteFileW`` sharing-violation stalls), then overwrites the staged ``.db`` and any
     remaining files after ``conn.close()`` before removing the directory.
     """
+    if sidecar_suffix != "-wal":
+        raise OSError(f"refusing to stage unsupported SQLite sidecar {sidecar_suffix!r}")
     with tempfile.TemporaryDirectory(prefix=prefix) as raw_dir:
         tmp_dir = Path(raw_dir)
         try:
@@ -1070,7 +1076,7 @@ def _staged_sqlite_readonly(
                     conn.rollback()
                 except sqlite3.Error:
                     pass
-                # Wipe staged -wal/-journal BEFORE conn.close() while SQLite still keeps it
+                # Wipe staged -wal BEFORE conn.close() while SQLite still keeps it
                 # on disk; closing the wipe handle before conn.close() lets SQLite unlink the
                 # already-zeroed sidecar immediately on both POSIX and Windows.
                 if staged_sidecar.exists() and not staged_sidecar.is_symlink():
@@ -1094,9 +1100,12 @@ def _open_monitor_readonly(
 
     - Without a non-empty ``-wal`` or hot ``-journal``, opens ``?mode=ro&immutable=1`` directly
       with zero temporary disk copies.
-    - When a non-empty ``-wal`` (or hot ``-journal``) exists within ``_MAX_STAGED_PROBE_BYTES``,
-      stages a 0o700 private copy with pinned-fd zero-overwrite cleanup so real SQLite replays
-      committed frames without creating or mutating ``-shm`` next to *resolved*.
+    - When a non-empty ``-wal`` exists within ``_MAX_STAGED_PROBE_BYTES``, stages a 0o700
+      private copy with pre-close zero-overwrite cleanup so real SQLite replays committed
+      frames without creating or mutating ``-shm`` next to *resolved*.
+    - When a hot rollback ``-journal`` (non-empty) exists, fails closed with ``OSError``
+      without staging or mutating source files (SQLite can recover and unlink a hot rollback
+      journal during ``SELECT`` before staged-file zeroing runs).
     - When a WAL DB exceeds ``_MAX_STAGED_PROBE_BYTES``:
       - Under ``immutable=True`` (policy / read-only preview inspection), fails
         closed with ``OSError`` so source ``.db``/``-wal``/``-shm`` stay untouched.
@@ -1117,26 +1126,22 @@ def _open_monitor_readonly(
         raise OSError("unverifiable rollback journal sidecar")
     journal_size = journal.stat().st_size if journal_present else 0
     has_journal = journal_size > 0
-    if not has_wal and not has_journal:
+    if has_journal:
+        raise OSError("cannot safely verify SQLite DB with hot rollback journal")
+    if not has_wal:
         uri = f"{resolved.absolute().as_uri()}?mode=ro&immutable=1"
         with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
             yield conn
         return
-    if has_wal:
-        total_bytes = resolved.stat().st_size + wal_size
-        if total_bytes > _MAX_STAGED_PROBE_BYTES:
-            if not immutable and shm.exists() and not shm.is_symlink() and shm.is_file():
-                uri = f"{resolved.absolute().as_uri()}?mode=ro"
-                with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
-                    yield conn
-                return
-            raise OSError("WAL-mode monitor DB exceeds safe staged-probe size limit")
-        with _staged_sqlite_readonly(resolved, wal, "-wal", prefix="tpk-ro-") as conn:
-            yield conn
-        return
-    if resolved.stat().st_size + journal_size > _MAX_STAGED_PROBE_BYTES:
-        raise OSError("journaled monitor DB exceeds safe staged-probe size limit")
-    with _staged_sqlite_readonly(resolved, journal, "-journal", prefix="tpk-ro-") as conn:
+    total_bytes = resolved.stat().st_size + wal_size
+    if total_bytes > _MAX_STAGED_PROBE_BYTES:
+        if not immutable and shm.exists() and not shm.is_symlink() and shm.is_file():
+            uri = f"{resolved.absolute().as_uri()}?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+                yield conn
+            return
+        raise OSError("WAL-mode monitor DB exceeds safe staged-probe size limit")
+    with _staged_sqlite_readonly(resolved, wal, "-wal", prefix="tpk-ro-") as conn:
         yield conn
 
 

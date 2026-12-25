@@ -309,10 +309,10 @@ def ledger_file() -> Optional[Path]:
 
 @dataclass(frozen=True)
 class _PlannedDatabase:
-    """Discovered database target with its planned role preserved across look -> apply."""
+    """Discovered database target with all applicable roles preserved across look -> apply."""
 
     path: Path
-    role: str  # "ledger" | "journal" | "guard_default" | "guard_configured"
+    roles: frozenset[str]  # subset of {"ledger", "journal", "guard_default", "guard_configured"}
     guard_source: str = ""
 
 
@@ -322,10 +322,12 @@ _PLANNED_DB_CONTEXT: ContextVar[Optional[_PlannedDatabase]] = ContextVar(
 
 
 @contextlib.contextmanager
-def _with_planned_database(path: Path, role: str, guard_source: str = "") -> Iterator[None]:
-    """Bind a discovered database target's planned role for the duration of tidy_database()."""
+def _with_planned_database(
+    path: Path, roles: frozenset[str], guard_source: str = ""
+) -> Iterator[None]:
+    """Bind a discovered database target's planned roles for the duration of tidy_database()."""
     token = _PLANNED_DB_CONTEXT.set(
-        _PlannedDatabase(path=path, role=role, guard_source=guard_source)
+        _PlannedDatabase(path=path, roles=roles, guard_source=guard_source)
     )
     try:
         yield
@@ -338,20 +340,31 @@ def _planned_databases_for(ledger: Optional[Path]) -> list[_PlannedDatabase]:
 
     guard_path, guard_source = resolve_configured_guard_db_path()
     guard_role = "guard_configured" if guard_source in ("config", "env") else "guard_default"
-    candidates: list[_PlannedDatabase] = []
+    candidates: list[tuple[Path, str, str]] = []
     if ledger is not None:
-        candidates.append(_PlannedDatabase(path=ledger, role="ledger"))
-    candidates.append(_PlannedDatabase(path=_paths.companion_write_dir() / JOURNAL, role="journal"))
-    candidates.append(_PlannedDatabase(path=guard_path, role=guard_role, guard_source=guard_source))
+        candidates.append((ledger, "ledger", ""))
+    candidates.append((_paths.companion_write_dir() / JOURNAL, "journal", ""))
+    candidates.append((guard_path, guard_role, guard_source))
     planned: list[_PlannedDatabase] = []
-    seen: list[Path] = []
-    for entry in candidates:
-        if not entry.path.is_file():
+    for cand_path, cand_role, cand_source in candidates:
+        if not cand_path.is_file():
             continue
-        if any(_same_path(entry.path, prev) for prev in seen):
-            continue
-        seen.append(entry.path)
-        planned.append(entry)
+        for idx, existing in enumerate(planned):
+            if _same_path(cand_path, existing.path):
+                planned[idx] = _PlannedDatabase(
+                    path=existing.path,
+                    roles=existing.roles | {cand_role},
+                    guard_source=cand_source or existing.guard_source,
+                )
+                break
+        else:
+            planned.append(
+                _PlannedDatabase(
+                    path=cand_path,
+                    roles=frozenset({cand_role}),
+                    guard_source=cand_source,
+                )
+            )
     return planned
 
 
@@ -583,31 +596,32 @@ def tidy_database(
     if planned is not None and not _same_path(planned.path, path):
         planned = None
 
+    def _refuse_before_change(reason: str) -> tuple[int, int, str]:
+        if first_day is not None:
+            raise OSError(reason)
+        return 0, 0, reason
+
     is_configured_guard = False
     is_ledger = first_day is not None
     if planned is not None:
-        if planned.role == "ledger":
+        if "ledger" in planned.roles:
             is_ledger = True
-        elif planned.role == "guard_configured":
+        if "guard_configured" in planned.roles:
             is_configured_guard = True
             try:
                 current_guard_path, current_guard_source = resolve_configured_guard_db_path(
                     strict=True
                 )
             except Exception:
-                return (
-                    0,
-                    0,
+                return _refuse_before_change(
                     "configured Guard database configuration became unavailable since planning; "
-                    "skipped compaction",
+                    "skipped compaction"
                 )
             if current_guard_source != planned.guard_source or not _same_path(
                 path, current_guard_path
             ):
-                return (
-                    0,
-                    0,
-                    "configured Guard database target changed since planning; skipped compaction",
+                return _refuse_before_change(
+                    "configured Guard database target changed since planning; skipped compaction"
                 )
     else:
         try:
@@ -619,9 +633,13 @@ def tidy_database(
         is_ledger = is_ledger or any(
             _same_path(path, candidate) for candidate in _paths._monitor_db_candidates()
         )
-        if not is_ledger and (
-            (guard_source in ("config", "env") and _same_path(path, guard_path))
-            or (not _same_path(path, default_guard) and not _same_path(path, default_journal))
+        # Enforce configured Guard verification independently of ledger/journal classification.
+        if guard_source in ("config", "env") and _same_path(path, guard_path):
+            is_configured_guard = True
+        elif (
+            not is_ledger
+            and not _same_path(path, default_guard)
+            and not _same_path(path, default_journal)
         ):
             is_configured_guard = True
     before, deleted, problem = _size(path), 0, ""
@@ -634,7 +652,7 @@ def tidy_database(
         is_configured_guard=is_configured_guard,
     )
     if schema_problem:
-        return 0, 0, schema_problem
+        return _refuse_before_change(schema_problem)
     if stopped():
         raise Stopped
     with _maintenance_lock(path) as connection:
@@ -647,7 +665,7 @@ def tidy_database(
             is_configured_guard=is_configured_guard,
         )
         if schema_problem:
-            return 0, 0, schema_problem
+            return _refuse_before_change(schema_problem)
         if first_day is not None:
             problem = _lacks_room(path, before)  # SQLite first notes each change.
             if problem:
