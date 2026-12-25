@@ -6079,6 +6079,11 @@ def test_r10_b2_persist_non_portable_seed_uses_validated_immutable_snapshot(tmp_
     assert written_obj["pak"]["pak_id"] == "pak-r10-b2"
     assert written_obj["pak"]["reroute_metadata"]["next_task"] == "Write deploy.yaml"
     assert written_text in scans
+    # R11-M1: disk bytes must match scanned UTF-8 bytes verbatim (no CRLF translation on Windows).
+    written_bytes = written_path.read_bytes()
+    assert b"\r\n" not in written_bytes
+    assert written_bytes == written_text.encode("utf-8")
+    assert any(s.encode("utf-8") == written_bytes for s in scans)
 
     # Validation failure on a gated Pak MUST refuse with HandoffOmitted and leave an omission record.
     monkeypatch.setattr(DLPScanner, "scan", real_scan)
@@ -6271,3 +6276,371 @@ def test_r10_m1_consumption_paths_reject_negative_and_nonfinite_expires_at(tmp_p
         ).fetchone()[0]
     assert live_st == "pending"
     assert exp_st == "pending"
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 11 regressions (R11-B1 .. R11-B3, R11-M1)
+# ---------------------------------------------------------------------------
+
+
+def test_r11_b1_consumption_refreshes_now_after_row_validation(tmp_path, monkeypatch):
+    """Codex R11-B1:
+    PendingStore.consume(), ContextApprovals.consume_held(), and
+    ContextApprovals.consume_expired() MUST refresh time.time() immediately BEFORE
+    the conditional UPDATE AFTER _row_to_pending() completes so a hold expiring
+    during validation is never consumed.
+    """
+    from tokenpak.proxy.tokenpak_guard import approvals as appr_mod
+    from tokenpak.proxy.tokenpak_guard import pending as pend_mod
+
+    db = tmp_path / "r11_b1.db"
+    store = PendingStore(str(db))
+    appr = ContextApprovals(str(db))
+
+    base_t = 1_700_000_000.0
+    _, h_consume = _store_hold(db, session_id="r11-b1-consume")
+    _, h_held = _store_hold(db, session_id="r11-b1-held")
+    _, h_exp = _store_hold(db, session_id="r11-b1-exp")
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute(
+            "UPDATE pending_requests SET expires_at = ? WHERE pending_id IN (?, ?)",
+            (base_t + 10.0, h_consume.pending_id, h_held.pending_id),
+        )
+        conn.execute(
+            "UPDATE pending_requests SET expires_at = ? WHERE pending_id = ?",
+            (base_t - 5.0, h_exp.pending_id),
+        )
+        conn.commit()
+
+    clock = [base_t]
+    real_row_to_pending = pend_mod._row_to_pending
+
+    def _advancing_row_to_pending(row):
+        parsed = real_row_to_pending(row)
+        # Advance wall clock past expires_at mid-validation!
+        clock[0] = base_t + 20.0
+        return parsed
+
+    monkeypatch.setattr(pend_mod, "_row_to_pending", _advancing_row_to_pending)
+    monkeypatch.setattr(pend_mod.time, "time", lambda: clock[0])
+    monkeypatch.setattr(appr_mod.time, "time", lambda: clock[0])
+
+    # 1. PendingStore.consume() must see refreshed clock (base_t + 20 > base_t + 10) and refuse.
+    clock[0] = base_t
+    assert store.consume(h_consume.pending_id) is None
+
+    # 2. ContextApprovals.consume_held() must see refreshed clock and refuse.
+    clock[0] = base_t
+    assert appr.consume_held("k-r11-b1", "reply-r11-b1", h_held.pending_id) is False
+
+    with sqlite3.connect(str(db)) as conn:
+        st_consume = conn.execute(
+            "SELECT status FROM pending_requests WHERE pending_id = ?", (h_consume.pending_id,)
+        ).fetchone()[0]
+        st_held = conn.execute(
+            "SELECT status FROM pending_requests WHERE pending_id = ?", (h_held.pending_id,)
+        ).fetchone()[0]
+    assert st_consume == "pending"
+    assert st_held == "pending"
+
+    # 3. ContextApprovals.consume_expired() must record the refreshed post-validation timestamp.
+    clock[0] = base_t
+    assert appr.consume_expired("k-r11-b1-exp", h_exp.pending_id, "reply-r11-b1-exp") is True
+    with sqlite3.connect(str(db)) as conn:
+        used_at = conn.execute(
+            "SELECT used_at FROM expired_approval_uses WHERE scope_key = ? AND reply_hash = ?",
+            ("k-r11-b1-exp", "reply-r11-b1-exp"),
+        ).fetchone()[0]
+    assert used_at == base_t + 20.0
+
+
+def test_r11_b2_discard_expired_and_admission_preserve_transfer_commit_rows(tmp_path):
+    """Codex R11-B2:
+    discard_expired() (and retire()/expire_old()/fresh admission) MUST atomically
+    exclude rows that have an existing transfer:<pending_id> commit record in
+    expired_approval_uses.
+    """
+    from tokenpak.proxy.tokenpak_guard.orchestrator import evaluate
+    from tokenpak.proxy.tokenpak_guard.policy import TokenPakGuardConfig as SpendGuardConfig
+
+    db = tmp_path / "r11_b2.db"
+    tdir = tmp_path / "transfers"
+    session_id = "r11-b2-sess"
+    hdrs = {"x-tokenpak-session": session_id}
+
+    store, h_committed = _store_hold(db, session_id=session_id)
+    _, h_ordinary_expired = _store_hold(db, session_id=session_id)
+
+    preview = preview_held_transfer(
+        h_committed.pending_id,
+        destination="agent:dest",
+        audit_db_path=str(db),
+    )
+    res = confirm_held_transfer(
+        preview.binding,
+        audit_db_path=str(db),
+        transfer_dir=tdir,
+        deliver=lambda _c: None,
+    )
+    assert res.status == "transferred"
+
+    # Reintroduce contradictory expired pending row while transfer:<id> commit record remains,
+    # and expire the ordinary hold in the same session.
+    past = time.time() - 120.0
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute(
+            "UPDATE pending_requests SET status = 'pending', expires_at = ? WHERE pending_id = ?",
+            (past, h_committed.pending_id),
+        )
+        conn.execute(
+            "UPDATE pending_requests SET status = 'pending', expires_at = ? WHERE pending_id = ?",
+            (past, h_ordinary_expired.pending_id),
+        )
+        conn.commit()
+
+    # 1. Direct bulk discard_expired() discards ordinary expired hold but preserves committed row.
+    store.discard_expired(session_id)
+    with sqlite3.connect(str(db)) as conn:
+        st_committed = conn.execute(
+            "SELECT status FROM pending_requests WHERE pending_id = ?", (h_committed.pending_id,)
+        ).fetchone()[0]
+        st_ordinary = conn.execute(
+            "SELECT status FROM pending_requests WHERE pending_id = ?",
+            (h_ordinary_expired.pending_id,),
+        ).fetchone()[0]
+    assert st_committed == "pending"
+    assert st_ordinary == "discarded"
+
+    # 2. retire() and expire_old() must also never overwrite a transfer-committed row.
+    assert store.retire(h_committed.pending_id) is False
+    assert store.expire_old() == 0
+    with sqlite3.connect(str(db)) as conn:
+        assert (
+            conn.execute(
+                "SELECT status FROM pending_requests WHERE pending_id = ?",
+                (h_committed.pending_id,),
+            ).fetchone()[0]
+            == "pending"
+        )
+
+    # 3. Production admission path on a fresh small request (hits orchestrator.py:1556-1565)
+    # must NOT bulk-discard the transfer-committed row.
+    cfg = SpendGuardConfig(enabled=True, audit_db_path=str(db))
+    fresh_body = json.dumps(
+        {
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": "Hello, quick question."}],
+        }
+    ).encode("utf-8")
+    outcome = evaluate(fresh_body, "claude-sonnet-4-6", session_id, hdrs, config=cfg)
+    assert outcome.kind == "forward"
+    with sqlite3.connect(str(db)) as conn:
+        st_after_admit = conn.execute(
+            "SELECT status FROM pending_requests WHERE pending_id = ?", (h_committed.pending_id,)
+        ).fetchone()[0]
+    assert st_after_admit == "pending"
+
+
+def test_r11_b3_context_bridge_rejects_mismatched_source_session_before_signing_or_commit(
+    tmp_path, monkeypatch
+):
+    """Codex R11-B3:
+    ContextBridge.publish_handoff() and export_handoff_for_reader() MUST enforce exact
+    non-empty string equality between pak.reroute_metadata.source_session_id and
+    source_session / scope.source_session BEFORE manifest signing or artifact/grant commit.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from tokenpak.context import bridge as bridge_mod
+    from tokenpak.context.bridge import ArtifactPayload, ContextBridge
+    from tokenpak.context.store import ContextStore
+    from tokenpak.protocol._handoff_limits import (
+        AUTHORIZATION_RECORD_CAPABILITY,
+        HANDOFF_V2_PROFILE,
+        Effect,
+        ExportControlError,
+        Instruction,
+        ReaderCapabilities,
+        Scope,
+        export_handoff_for_reader,
+    )
+    from tokenpak.protocol.signer import generate_local_signer
+
+    store = ContextStore(tmp_path / "ctx_r11_b3.db")
+    bridge = ContextBridge(store)
+    signer = generate_local_signer("agent:source", tmp_path / "keys")
+
+    sign_calls = 0
+    real_sign_v2 = bridge_mod.sign_handoff_v2
+
+    def _counting_sign_v2(manifest, sgn):
+        nonlocal sign_calls
+        sign_calls += 1
+        return real_sign_v2(manifest, sgn)
+
+    monkeypatch.setattr(bridge_mod, "sign_handoff_v2", _counting_sign_v2)
+
+    now_dt = datetime.now(timezone.utc)
+    hist = (
+        Instruction(
+            role="user",
+            turn=1,
+            authority="direct_user",
+            effect=Effect("deploy", "prod"),
+            state="withdrawn",
+            expires=now_dt + timedelta(hours=1),
+        ),
+    )
+    reader = ReaderCapabilities(
+        reader_id="agent:dest-v2",
+        protocol_version=HANDOFF_V2_PROFILE,
+        capabilities=frozenset({AUTHORIZATION_RECORD_CAPABILITY}),
+        enforces_restrictions=True,
+        max_authorization_schema=1,
+    )
+    artifact = ArtifactPayload(data=b"artifact-bytes", kind="text", summary="test artifact")
+
+    bad_cases = [
+        (
+            {
+                "pak_type": "handoff",
+                "authority": "llm_generated",
+                "summary": "Review deploy.yaml",
+                "reroute_metadata": {
+                    "source_session_id": "other-session",
+                    "objective_status": "selected",
+                    "next_task": "Review deploy.yaml",
+                    "request_truncated": False,
+                    "follow_ups_omitted": 0,
+                    "constraints_omitted": 0,
+                    "attachments_omitted": 0,
+                    "candidates_omitted": 0,
+                    "objective_shortened": False,
+                    "constraints_shortened": False,
+                    "candidates_shortened": False,
+                    "instructions_changed": False,
+                    "uncertain_effects": [],
+                },
+            },
+            "source_session_mismatch",
+        ),
+        (
+            {
+                "pak_type": "handoff",
+                "authority": "llm_generated",
+                "summary": "Review deploy.yaml",
+                "reroute_metadata": {
+                    "objective_status": "selected",
+                    "next_task": "Review deploy.yaml",
+                },
+            },
+            "source_session_required",
+        ),
+        (
+            {
+                "pak_type": "handoff",
+                "authority": "llm_generated",
+                "summary": "Review deploy.yaml",
+                "reroute_metadata": {"source_session_id": " sess-a "},
+            },
+            "source_session_required",
+        ),
+        (
+            {
+                "pak_type": "handoff",
+                "authority": "llm_generated",
+                "summary": "Review deploy.yaml",
+                "reroute_metadata": "not-a-dict",
+            },
+            "source_session_required",
+        ),
+    ]
+
+    for bad_pak, expected_code in bad_cases:
+        # 1. Direct export_handoff_for_reader rejects mismatched/missing source_session_id.
+        with pytest.raises(ExportControlError) as exc_direct:
+            export_handoff_for_reader(
+                bad_pak,
+                scope=Scope("proj", "ws:1", "agent:dest-v2", "rev1", "sess-a"),
+                history=hist,
+                complete=True,
+                reader=reader,
+            )
+        assert exc_direct.value.code == expected_code
+
+        # 2. Gated ContextBridge.publish_handoff rejects BEFORE signing or committing.
+        with pytest.raises(ExportControlError) as exc_gated:
+            bridge.publish_handoff(
+                signer=signer,
+                recipient="agent:dest-v2",
+                scope_project="proj",
+                workspace="ws:1",
+                source_session="sess-a",
+                revision="rev1",
+                continuation_pak=bad_pak,
+                artifacts=[artifact],
+                now=now_dt,
+                authorization_history=hist,
+                authorization_complete=True,
+                target_reader=reader,
+            )
+        assert exc_gated.value.code == expected_code
+
+        # 3. Ungated ContextBridge.publish_handoff also rejects BEFORE signing or committing.
+        with pytest.raises(ExportControlError) as exc_ungated:
+            bridge.publish_handoff(
+                signer=signer,
+                recipient="agent:dest-v2",
+                scope_project="proj",
+                workspace="ws:1",
+                source_session="sess-a",
+                revision="rev1",
+                continuation_pak=bad_pak,
+                artifacts=[artifact],
+                now=now_dt,
+            )
+        assert exc_ungated.value.code == expected_code
+
+    # Zero signatures produced and zero artifacts/grants/manifests committed!
+    assert sign_calls == 0
+    with sqlite3.connect(str(tmp_path / "ctx_r11_b3.db")) as conn:
+        for tbl in ("ctx_objects", "ctx_manifests", "ctx_scoped_grants", "ctx_scoped_blobs"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0] == 0
+
+    # Matching source_session_id publishes and signs cleanly.
+    ok_pak = {
+        "pak_type": "handoff",
+        "authority": "llm_generated",
+        "summary": "Review deploy.yaml",
+        "reroute_metadata": {
+            "source_session_id": "sess-a",
+            "objective_status": "selected",
+            "next_task": "Review deploy.yaml",
+            "request_truncated": False,
+            "follow_ups_omitted": 0,
+            "constraints_omitted": 0,
+            "attachments_omitted": 0,
+            "candidates_omitted": 0,
+            "objective_shortened": False,
+            "constraints_shortened": False,
+            "candidates_shortened": False,
+            "instructions_changed": False,
+            "uncertain_effects": [],
+        },
+    }
+    env = bridge.publish_handoff(
+        signer=signer,
+        recipient="agent:dest-v2",
+        scope_project="proj",
+        workspace="ws:1",
+        source_session="sess-a",
+        revision="rev1",
+        continuation_pak=ok_pak,
+        artifacts=[artifact],
+        now=now_dt,
+        authorization_history=hist,
+        authorization_complete=True,
+        target_reader=reader,
+    )
+    assert env.manifest_sha256
+    assert sign_calls == 1

@@ -286,6 +286,28 @@ def export_handoff_for_reader(
         )
     ):
         raise ExportControlError("invalid_scope", "Export requires a complete non-wildcard scope.")
+    if "reroute_metadata" in pak:
+        pak_meta = pak.get("reroute_metadata")
+        if not isinstance(pak_meta, Mapping):
+            raise ExportControlError(
+                "source_session_required",
+                "Reroute handoff export requires mapping pak.reroute_metadata with exact source_session_id.",
+            )
+        pak_session = pak_meta.get("source_session_id")
+        if (
+            not isinstance(pak_session, str)
+            or not pak_session
+            or pak_session != pak_session.strip()
+        ):
+            raise ExportControlError(
+                "source_session_required",
+                "Reroute handoff export requires an exact, non-empty string pak.reroute_metadata.source_session_id.",
+            )
+        if pak_session != scope.source_session:
+            raise ExportControlError(
+                "source_session_mismatch",
+                "Pak reroute_metadata.source_session_id does not match authorization scope source_session.",
+            )
     if complete is not True or _validate_history(history) is None:
         raise ExportControlError(
             "incomplete_authorization_history",
