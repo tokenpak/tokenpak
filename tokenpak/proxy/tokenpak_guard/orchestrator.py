@@ -115,6 +115,8 @@ class _ReplacedRun:
     final_body: Optional[bytes] = None
     reroute_stripped: bool = False
     verified_stripped: Optional[tuple[tuple[int, tuple[Any, ...]], ...]] = None
+    recognized_constraints: Optional[TIPDirective] = None
+    recognized_cancel: bool = False
 
 
 # While the proxy runs a replaced ``evaluate``: the body, model, session and
@@ -534,6 +536,49 @@ def _approves(tip: Optional[TIPDirective], stripped: bytes, reply_at: int) -> bo
     )
 
 
+def _non_approving_constraints(tip: Optional[TIPDirective]) -> Optional[TIPDirective]:
+    """Extract non-approving constraints (estimate_only, ceilings) without approval rights."""
+    if tip is None:
+        return None
+    if not (tip.estimate_only or tip.max_cost_usd is not None or tip.max_tokens is not None):
+        return None
+    return TIPDirective(
+        raw=tip.raw,
+        max_cost_usd=tip.max_cost_usd,
+        max_tokens=tip.max_tokens,
+        estimate_only=tip.estimate_only,
+        limit_only=True,
+        reason=tip.reason,
+    )
+
+
+def _merge_constraints(
+    base: Optional[TIPDirective], extra: Optional[TIPDirective]
+) -> Optional[TIPDirective]:
+    """Merge non-approving constraints from *extra* onto *base* without granting approval."""
+    constraint = _non_approving_constraints(extra)
+    if constraint is None:
+        return base
+    if base is None:
+        return constraint
+    max_cost = (
+        min(base.max_cost_usd, constraint.max_cost_usd)
+        if base.max_cost_usd is not None and constraint.max_cost_usd is not None
+        else (base.max_cost_usd if base.max_cost_usd is not None else constraint.max_cost_usd)
+    )
+    max_tok = (
+        min(base.max_tokens, constraint.max_tokens)
+        if base.max_tokens is not None and constraint.max_tokens is not None
+        else (base.max_tokens if base.max_tokens is not None else constraint.max_tokens)
+    )
+    return replace(
+        base,
+        max_cost_usd=max_cost,
+        max_tokens=max_tok,
+        estimate_only=base.estimate_only or constraint.estimate_only,
+    )
+
+
 def _strip_inbound_detailed(
     body: bytes, hold: Optional[PendingRequest], reply_at: int
 ) -> tuple[Optional[TIPDirective], bytes, int, tuple[tuple[int, TIPDirective], ...]]:
@@ -562,6 +607,16 @@ def _strip_inbound_detailed(
             if first is not None and not first.cancel:
                 reply_at, tip_directive, forward_body = 0, first, stripped
                 removed = removed + fallback_removed
+        elif reply_at > 0 and tip_directive is not None:
+            # A merged reply directive at reply_at supersedes any leading
+            # control directive on block 0; strip block 0 too while keeping
+            # the reply directive's approval/control semantics intact.
+            lead_dir, lead_stripped, lead_removed = _parse_and_strip_directive_with_removed(
+                forward_body, 0
+            )
+            if lead_dir is not None and lead_stripped != forward_body:
+                forward_body = lead_stripped
+                removed = removed + lead_removed
     except ImportError:
         pass
     except Exception as e:
@@ -608,6 +663,7 @@ class _EvaluatorBodies:
     verified_stripped: Optional[tuple[tuple[int, tuple[Any, ...]], ...]] = field(
         default=None, repr=False
     )
+    recognized_cancel: bool = field(default=False, repr=False)
 
     def after_strip(
         self,
@@ -682,6 +738,63 @@ class _EvaluatorBodies:
             verified_stripped=verified_stripped,
         )
 
+    def merge_pre_lookup(
+        self,
+        pre: _EvaluatorBodies,
+        *,
+        body: bytes,
+        transformed: bool,
+    ) -> _EvaluatorBodies:
+        """Retain pre-transform stripping and constraints if a hold disappeared meanwhile."""
+        from .directive import _directive_identity
+
+        if not self.limits.cfg.enabled:
+            return self
+        cancel_carried = bool(pre.recognized_cancel and not self.recognized_cancel)
+        self_keys = set(_removed_keys(self.stripped_directives))
+        pre_only = tuple(
+            entry
+            for entry in pre.stripped_directives
+            if (entry[0], _directive_identity(entry[1])) not in self_keys
+        )
+        if not pre_only and not cancel_carried:
+            return self
+        merged_tip = _merge_constraints(self.limits.tip_directive, pre.limits.tip_directive)
+        limits = replace(self.limits, tip_directive=merged_tip)
+        combined = self.stripped_directives + pre_only
+        next_cancel = self.recognized_cancel or cancel_carried
+        next_local = self.local_reply or cancel_carried
+        if transformed or not pre_only:
+            return replace(
+                self,
+                limits=limits,
+                local_reply=next_local,
+                stripped_directives=combined,
+                verified_stripped=_removed_keys(combined),
+                recognized_cancel=next_cancel,
+            )
+        next_stripped = pre.stripped
+        expected = (
+            self.expected
+            if self.held is not None
+            else (
+                next_stripped
+                if next_stripped != body
+                and not (merged_tip and (merged_tip.cancel or merged_tip.estimate_only))
+                else None
+            )
+        )
+        return replace(
+            self,
+            stripped=next_stripped,
+            expected=expected,
+            limits=limits,
+            local_reply=next_local,
+            stripped_directives=combined,
+            verified_stripped=_removed_keys(combined),
+            recognized_cancel=next_cancel,
+        )
+
     def run(
         self,
         evaluate: Any,
@@ -703,6 +816,11 @@ class _EvaluatorBodies:
         final_body = (
             self.stripped if (self.control is not None or self.limits.cfg.enabled) else None
         )
+        recognized_constraints = (
+            _non_approving_constraints(self.limits.tip_directive)
+            if self.limits.cfg.enabled
+            else None
+        )
         token = _REPLACED.set(
             _ReplacedRun(
                 request=(request, model, session_id, dict(headers)),
@@ -711,6 +829,8 @@ class _EvaluatorBodies:
                 final_body=final_body,
                 reroute_stripped=self.reroute_stripped,
                 verified_stripped=self.verified_stripped,
+                recognized_constraints=recognized_constraints,
+                recognized_cancel=self.recognized_cancel and self.limits.cfg.enabled,
             )
         )
         try:
@@ -774,6 +894,16 @@ def _evaluator_bodies(
         store, approvals, body, model, session_id, headers, removed_out=removed_list
     )
     removed = tuple(removed_list)
+    if reply_at > 0:
+        # Also remove any leading control directive at block 0 on merged turns
+        # (including plain 'yes' / non-directive replies) so neither wrapped
+        # nor passthrough paths can forward a stale block-0 directive.
+        from .directive import _parse_and_strip_directive_with_removed
+
+        lead_dir, lead_stripped, lead_removed = _parse_and_strip_directive_with_removed(stripped, 0)
+        if lead_dir is not None and lead_stripped != stripped:
+            stripped = lead_stripped
+            removed = removed + lead_removed
     reply_hold_blob = hold.raw_request_blob if hold is not None else b""
     expired_hold = hold is not None and (hold.status != "pending" or hold.expires_at <= time.time())
     if expired_hold:
@@ -828,6 +958,7 @@ def _evaluator_bodies(
         if not local_reply and not resent and _approves(tip, stripped, reply_at):
             expected = hold.raw_request_blob
     limits = _ReplayLimits(cfg, session_id, headers, tip)
+    recognized_cancel = bool(reply_at > 0 and local_reply and not (tip and tip.estimate_only))
     return _EvaluatorBodies(
         stripped,
         hold,
@@ -838,6 +969,7 @@ def _evaluator_bodies(
         reply_at=reply_at,
         reply_hold_blob=reply_hold_blob,
         verified_stripped=_removed_keys(removed),
+        recognized_cancel=recognized_cancel,
     )
 
 
@@ -2182,6 +2314,29 @@ def evaluate(
         ctx = replace(ctx, tip_directive=kept, tip_turn="", directive_turn="")
     final_body = ctx.forward_body
     if replaced is not None and replaced.final_body is not None and ctx.scope_replay is None:
+        if replaced.recognized_cancel:
+            if not _subagent(ctx.headers):
+                store = PendingStore(ctx.cfg.audit_db_path)
+                approvals = ContextApprovals(store.path)
+                approvals.revoke_session(
+                    scope_key(ctx.session_id, "", ctx.headers),
+                    scope_key(ctx.session_id, model, ctx.headers),
+                    session_id=ctx.session_id,
+                )
+            _audit(
+                ctx.cfg,
+                "cancel",
+                ctx.session_id,
+                decision_str="cancel",
+                reason="tip_directive_cancel",
+                tip=ctx.tip_directive,
+            )
+            return GuardOutcome(
+                kind="cancel",
+                response_body=build_cancelled(None),
+                http_status=200,
+                audit_event="cancel",
+            )
         if replaced.verified_stripped is None or (
             ctx.forward_body != ctx.raw_body
             and not set(ctx.inbound_stripped).issubset(set(replaced.verified_stripped))
@@ -2192,6 +2347,9 @@ def evaluate(
                 ValueError("could not safely strip control directive from transformed body")
             )
         final_body = replaced.final_body
+        if replaced.recognized_constraints is not None:
+            merged_tip = _merge_constraints(ctx.tip_directive, replaced.recognized_constraints)
+            ctx = replace(ctx, tip_directive=merged_tip)
     if replaced is not None and replaced.before_replay is not None:
         refusal = replaced.before_replay(ctx, final_body)
         if refusal is not None:
