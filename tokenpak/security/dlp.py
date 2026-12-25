@@ -83,38 +83,25 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
+from tokenpak.core._dlp_mode import (
+    DEFAULT_DLP_MODE as DEFAULT_DLP_MODE,
+)
+from tokenpak.core._dlp_mode import (
+    VALID_DLP_MODES as VALID_DLP_MODES,
+)
+from tokenpak.core._dlp_mode import (
+    InvalidDLPModeError as InvalidDLPModeError,
+)
+from tokenpak.core._dlp_mode import (
+    normalize_dlp_mode as normalize_dlp_mode,
+)
+
 logger = logging.getLogger(__name__)
 
-VALID_DLP_MODES: frozenset[str] = frozenset({"block", "redact", "warn"})
-DEFAULT_DLP_MODE: str = "block"
 HIGH_CONFIDENCE_SEVERITIES: frozenset[str] = frozenset({"critical", "high"})
 
 _FILE_MODE_CACHE_LOCK = threading.Lock()
 _FILE_MODE_CACHE: Tuple[str, int, int, object] | None = None
-
-
-class InvalidDLPModeError(ValueError):
-    """Raised when an unknown or malformed DLP scanner mode is configured."""
-
-
-def normalize_dlp_mode(raw: object, *, source: str = "TOKENPAK_DLP_MODE") -> str:
-    """Validate and normalize a DLP scanner mode fail-closed.
-
-    Valid modes (``block``, ``redact``, ``warn``) are stripped and lowercased.
-    Any unknown, empty, or non-string value raises :class:`InvalidDLPModeError`
-    and never falls back to ``warn``.
-    """
-    if not isinstance(raw, str):
-        raise InvalidDLPModeError(
-            f"Invalid DLP mode in {source}: expected one of block, redact, warn."
-        )
-    normalized = raw.strip().lower()
-    if normalized not in VALID_DLP_MODES:
-        shown = repr(normalized[:32])
-        raise InvalidDLPModeError(
-            f"Unknown DLP mode {shown} in {source}. Valid modes: block, redact, warn."
-        )
-    return normalized
 
 
 def _extract_config_dlp_mode(config: Mapping[str, Any]) -> object:

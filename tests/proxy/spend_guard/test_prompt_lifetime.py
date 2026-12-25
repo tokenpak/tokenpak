@@ -11,6 +11,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -1797,3 +1798,182 @@ def test_scrub_guard_exits_nonzero_when_default_store_is_busy_and_rejects_mixed_
         assert db.execute("SELECT rowid, text FROM unrelated_notes").fetchall() == [
             (42, "keep-my-rowid")
         ]
+
+
+def test_cleanup_matches_runtime_on_conflicting_dotted_and_nested_yaml_guard_config(
+    tmp_path, monkeypatch, capsys
+):
+    """R4-B1: cleanup uses runtime Guard config normalization for conflicting dotted/nested YAML."""
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core import config_loader
+    from tokenpak.proxy.tokenpak_guard import policy as guard_policy
+    from tokenpak.security.retention_policy import resolve_configured_guard_db_path
+
+    home = tmp_path / "home"
+    home.mkdir()
+    main_db = tmp_path / "main.db"
+    secondary_db = tmp_path / "secondary.db"
+    cfg = home / "config.yaml"
+    cfg.write_text(
+        f"tokenpak_guard.audit_db_path: {secondary_db.as_posix()}\n"
+        f"spend_guard:\n"
+        f"  audit_db_path: {main_db.as_posix()}\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(cfg))
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(config_loader, "_config", None)
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    store = PendingStore(str(main_db))
+    try:
+        rec_id = legacy(store, session="conflict-s", status="consumed")
+        with closing(sqlite3.connect(main_db)) as db:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        reset_schema_cache_for_testing()
+    secondary_db.write_bytes(main_db.read_bytes())
+
+    # Runtime and shared policy/cleanup resolver agree on main.db (ignoring dotted top-level key).
+    assert Path(guard_policy.load_config().audit_db_path) == main_db
+    resolved_path, source = resolve_configured_guard_db_path()
+    assert resolved_path == main_db and source == "config"
+
+    # Unqualified disposal targets active main.db and leaves secondary.db untouched.
+    rc = cleanup.run_cleanup(
+        apply=True, yes=True, older_than=None, output_json=True, guard_records=[rec_id]
+    )
+    assert rc == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert len(receipt["targets"]) == 1
+    assert Path(receipt["targets"][0]["path"]) == main_db
+    assert receipt["targets"][0]["outcome"] == "done"
+
+    check_main = PendingStore(str(main_db))
+    check_sec = PendingStore(str(secondary_db))
+    try:
+        check_removed(check_main, rec_id)
+        assert check_sec.get_by_id(rec_id).raw_request_blob == question()
+    finally:
+        reset_schema_cache_for_testing()
+
+    # Nested canonical tokenpak_guard wins over nested spend_guard (matching runtime).
+    cfg.write_text(
+        f"spend_guard:\n  audit_db_path: {main_db.as_posix()}\n"
+        f"tokenpak_guard:\n  audit_db_path: {secondary_db.as_posix()}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config_loader, "_config", None)
+    assert Path(guard_policy.load_config().audit_db_path) == secondary_db
+    assert resolve_configured_guard_db_path() == (secondary_db, "config")
+
+
+def test_ordinary_cleanup_apply_refuses_to_vacuum_mixed_guard_database(
+    tmp_path, monkeypatch, capsys
+):
+    """P2-1: ordinary cleanup --apply skips VACUUM on a mixed Guard DB, preserving unrelated rowids."""
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core.runtime import _cleanup_plan, lifecycle
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port: False)
+    monkeypatch.setattr(_cleanup_plan, "running_programs", lambda: "some program")
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    db_path = home / "spend_guard.db"
+    store = PendingStore(str(db_path))
+    try:
+        hold(store, session="mixed-apply", ttl=600)
+    finally:
+        reset_schema_cache_for_testing()
+
+    # Add unrelated table with rowid 42 and > 3 MiB free space so ordinary cleanup wants to VACUUM.
+    with closing(sqlite3.connect(db_path, isolation_level=None)) as db:
+        db.execute("CREATE TABLE unrelated_notes (text TEXT)")
+        db.execute("INSERT INTO unrelated_notes(rowid, text) VALUES (42, 'keep-my-rowid')")
+        db.execute("CREATE TABLE filler (blob BLOB)")
+        db.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+        db.execute("DROP TABLE filler")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    rc = cleanup.run_cleanup(apply=True, yes=True, older_than=None, output_json=True)
+    assert rc == 1
+    receipt = json.loads(capsys.readouterr().out)
+    (db_target,) = [t for t in receipt["targets"] if t["kind"] == "database"]
+    assert db_target["outcome"] == "failed"
+    assert "unrelated tables" in db_target["reason"]
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("SELECT rowid, text FROM unrelated_notes").fetchall() == [
+            (42, "keep-my-rowid")
+        ]
+
+
+def test_windows_cli_quoting_preserves_literal_dollar_and_quotes_in_powershell(monkeypatch):
+    """P2-2: Windows quoting uses PowerShell-safe single quotes so $vars are never expanded."""
+    import subprocess
+
+    from tokenpak.cli.commands import cleanup
+
+    monkeypatch.setattr(cleanup.os, "name", "nt")
+    dollar_path = r"C:\$archive\my dir\it's.db"
+    quoted = cleanup._quote_cli(dollar_path)
+    assert quoted == r"'C:\$archive\my dir\it''s.db'"
+
+    if os.name == "nt":
+        env = {**os.environ, "archive": "EXPANDED_WRONG"}
+        cmd = f'{sys.executable} -c "import sys; print(sys.argv[1])" --guard-store={quoted}'
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", cmd],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert res.returncode == 0, res.stderr
+        assert res.stdout.strip() == f"--guard-store={dollar_path}"
+
+
+def test_explicit_guard_store_permission_error_returns_structured_refusal(
+    tmp_path, monkeypatch, capsys
+):
+    """P2-3: inaccessible --guard-store returns structured JSON/text refusal (exit 2), not traceback."""
+    from tokenpak.cli.commands import cleanup
+
+    inaccessible = tmp_path / "locked_dir" / "spend_guard.db"
+    real_exists = Path.exists
+
+    def deny_exists(self: Path) -> bool:
+        if self == inaccessible:
+            raise PermissionError("Access is denied")
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", deny_exists)
+
+    for kwargs in (
+        {"apply": False, "guard_store": str(inaccessible)},
+        {
+            "apply": False,
+            "guard_records": ["tpg_0123456789abcdef"],
+            "guard_store": str(inaccessible),
+        },
+        {"apply": False, "scrub_guard": True, "guard_store": str(inaccessible)},
+    ):
+        # JSON mode produces valid JSON error object and exit 2.
+        rc_json = cleanup.run_cleanup(yes=False, older_than=None, output_json=True, **kwargs)
+        assert rc_json == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        parsed = json.loads(captured.err)
+        assert "could not be accessed" in parsed["error"]
+
+        # Text mode produces clean refusal and exit 2.
+        rc_txt = cleanup.run_cleanup(yes=False, older_than=None, output_json=False, **kwargs)
+        assert rc_txt == 2
+        assert "could not be accessed" in capsys.readouterr().err

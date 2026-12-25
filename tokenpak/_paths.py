@@ -47,9 +47,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
-from contextlib import closing
+import tempfile
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Optional
@@ -959,20 +962,63 @@ def is_legacy() -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _wal_contains_bytes(wal: Path, needle: bytes) -> bool:
-    """Scan a WAL file read-only in bounded chunks without creating ``-shm``."""
-    lowered = needle.lower()
-    overlap = len(lowered) + 8
-    tail = b""
-    with wal.open("rb") as stream:
-        while True:
-            chunk = stream.read(65536)
-            if not chunk:
-                return False
-            buf = tail + chunk.lower()
-            if lowered in buf:
-                return True
-            tail = buf[-overlap:]
+_MAX_STAGED_PROBE_BYTES = 128 * 1024 * 1024  # Bounded staged copy limit for WAL/journal probes
+
+
+@contextmanager
+def _open_monitor_readonly(resolved: Path) -> Iterator[sqlite3.Connection]:
+    """Open *resolved* through real SQLite without creating or mutating side files.
+
+    - Without ``-wal`` or a hot ``-journal``, opens ``?mode=ro&immutable=1`` directly.
+    - When ``-wal`` (or a hot ``-journal``) exists, stages a bounded copy into a
+      private temporary directory so real SQLite replays committed WAL frames and
+      validates the schema accurately without creating ``-shm`` or touching the
+      original directory.
+    - Rejects symlinked sidecars and oversized WAL-only databases fail-closed so
+      unreadable-ledger protection stays active whenever verification is inconclusive.
+    """
+    wal = resolved.with_name(resolved.name + "-wal")
+    shm = resolved.with_name(resolved.name + "-shm")
+    journal = resolved.with_name(resolved.name + "-journal")
+    has_wal = wal.exists() or wal.is_symlink()
+    has_journal = (journal.exists() or journal.is_symlink()) and (
+        journal.is_symlink() or journal.stat().st_size > 0
+    )
+    if not has_wal and not has_journal:
+        uri = f"{resolved.absolute().as_uri()}?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+            yield conn
+        return
+    if has_wal:
+        if wal.is_symlink() or not wal.is_file():
+            raise OSError("unverifiable WAL sidecar")
+        total_bytes = resolved.stat().st_size + wal.stat().st_size
+        if total_bytes > _MAX_STAGED_PROBE_BYTES:
+            if shm.exists() and not shm.is_symlink() and shm.is_file():
+                uri = f"{resolved.absolute().as_uri()}?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+                    yield conn
+                return
+            raise OSError("WAL-only monitor DB exceeds safe staged-probe size limit")
+        with tempfile.TemporaryDirectory(prefix="tpk-ro-") as tmp_dir:
+            staged = Path(tmp_dir) / "probe.db"
+            staged_wal = Path(tmp_dir) / "probe.db-wal"
+            shutil.copyfile(resolved, staged)
+            shutil.copyfile(wal, staged_wal)
+            with closing(sqlite3.connect(str(staged), timeout=2)) as conn:
+                yield conn
+        return
+    if journal.is_symlink() or not journal.is_file():
+        raise OSError("unverifiable rollback journal sidecar")
+    if resolved.stat().st_size + journal.stat().st_size > _MAX_STAGED_PROBE_BYTES:
+        raise OSError("journaled monitor DB exceeds safe staged-probe size limit")
+    with tempfile.TemporaryDirectory(prefix="tpk-ro-") as tmp_dir:
+        staged = Path(tmp_dir) / "probe.db"
+        staged_journal = Path(tmp_dir) / "probe.db-journal"
+        shutil.copyfile(resolved, staged)
+        shutil.copyfile(journal, staged_journal)
+        with closing(sqlite3.connect(str(staged), timeout=2)) as conn:
+            yield conn
 
 
 def _is_valid_monitor_db(p: Path) -> bool:
@@ -983,27 +1029,12 @@ def _is_valid_monitor_db(p: Path) -> bool:
             return False
         if resolved.stat().st_size < 100:
             return False
-        wal = resolved.with_name(resolved.name + "-wal")
-        shm = resolved.with_name(resolved.name + "-shm")
-        wal_only = wal.exists() and not shm.exists()
-        uri = f"{resolved.absolute().as_uri()}?mode=ro"
-        if not wal.exists() or wal_only:
-            # Never open a WAL-present, SHM-absent DB with plain mode=ro (SQLite creates -shm).
-            uri += "&immutable=1"
-        try:
-            with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
-                cur = conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-                    (_MONITOR_TABLE,),
-                )
-                if cur.fetchone() is not None:
-                    return True
-        except sqlite3.DatabaseError:
-            if not wal_only:
-                raise
-        if wal_only:
-            return _wal_contains_bytes(wal, _MONITOR_TABLE.encode("ascii"))
-        return False
+        with _open_monitor_readonly(resolved) as conn:
+            cur = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                (_MONITOR_TABLE,),
+            )
+            return cur.fetchone() is not None
     except sqlite3.OperationalError as exc:
         # It is a database that another program uses. Another file must not take its place.
         return "locked" in str(exc)
@@ -1015,33 +1046,19 @@ def _is_unreadable_monitor_db(p: Path) -> bool:
     """Whether *p* has content that SQLite cannot read, or that nobody may look at.
 
     A file below the size of the SQLite header never held a request.
-    Never creates ``-shm`` side files when a ``-wal`` exists without ``-shm``.
+    Never creates ``-shm`` side files when a ``-wal`` exists without ``-shm``, and
+    preserves unreadable-ledger protection whenever verification is inconclusive.
     """
     try:
         if p.stat().st_size < 100 and p.is_file():
             return False
         resolved = p.resolve() if p.is_symlink() else p
-        wal = resolved.with_name(resolved.name + "-wal")
-        shm = resolved.with_name(resolved.name + "-shm")
-        wal_only = wal.exists() and not shm.exists()
-        uri = f"{resolved.absolute().as_uri()}?mode=ro"
-        if not wal.exists() or wal_only:
-            uri += "&immutable=1"
-        try:
-            with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
-                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-            return False
-        except sqlite3.DatabaseError:
-            if not wal_only:
+        with _open_monitor_readonly(resolved) as conn:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            check = conn.execute("PRAGMA quick_check(1)").fetchone()
+            if check is None or check[0] != "ok":
                 return True
-            with resolved.open("rb") as main_f:
-                header = main_f.read(16)
-            with wal.open("rb") as wal_f:
-                wal_magic = wal_f.read(4)
-            return header != b"SQLite format 3\0" or wal_magic not in (
-                b"\x37\x7f\x06\x82",
-                b"\x37\x7f\x06\x83",
-            )
+        return False
     except (FileNotFoundError, NotADirectoryError):
         return False
     except (OSError, sqlite3.Error):

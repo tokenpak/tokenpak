@@ -448,6 +448,55 @@ def _check_without_a_change(path: Path) -> bool:
     return True
 
 
+_GUARD_TABLES = frozenset(
+    {
+        "pending_requests",
+        "spend_guard_audit",
+        "context_approvals",
+        "expired_approval_uses",
+        "budget_reservations",
+        "budget_reservation_generation",
+        "budget_guard_coverage",
+    }
+)
+_GUARD_PENDING_COLUMNS = frozenset(
+    "pending_id session_id created_at expires_at request_hash provider model projected_tokens "
+    "projected_cost_usd raw_request_blob raw_request_headers target_url status "
+    "projected_input_tokens block_response held_route".split()
+)
+
+
+def _has_mixed_guard_tables(connection: sqlite3.Connection) -> bool:
+    """True when *connection* mixes ``pending_requests`` with unrelated tables or schema."""
+    tables = [
+        str(row[0])
+        for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        if not str(row[0]).startswith("sqlite_")
+    ]
+    lowered = {name.lower() for name in tables}
+    if "pending_requests" not in lowered:
+        return False
+    if any(name not in _GUARD_TABLES for name in lowered):
+        return True
+    cols = list(connection.execute("PRAGMA table_xinfo(pending_requests)"))
+    names = {c[1] for c in cols}
+    pks = [c[1] for c in cols if c[5]]
+    hidden = any(c[6] for c in cols)
+    has_trigger = (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' "
+            "AND tbl_name='pending_requests' COLLATE NOCASE"
+        ).fetchone()
+        is not None
+    )
+    return (
+        names not in (_GUARD_PENDING_COLUMNS, _GUARD_PENDING_COLUMNS | {"expired_question"})
+        or pks != ["pending_id"]
+        or hidden
+        or has_trigger
+    )
+
+
 def tidy_database(
     path: Path, first_day: Optional[str] = None, stopped: Callable[[], bool] = lambda: False
 ) -> tuple[int, int, str]:
@@ -482,10 +531,16 @@ def tidy_database(
             if stopped():
                 problem = "stopped"
             elif _worth_a_rewrite(page * total, page * free):
-                problem = _lacks_room(path, _rewrite_needs(path, page * (total - free)))
-                if not problem:
-                    connection.execute("PRAGMA temp_store=MEMORY")
-                    connection.execute("VACUUM")
+                if _has_mixed_guard_tables(connection):
+                    problem = (
+                        "contains unrelated tables or unrecognized schema beside "
+                        "pending_requests; skipped compaction"
+                    )
+                else:
+                    problem = _lacks_room(path, _rewrite_needs(path, page * (total - free)))
+                    if not problem:
+                        connection.execute("PRAGMA temp_store=MEMORY")
+                        connection.execute("VACUUM")
             ckpt = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             if not problem and ckpt is not None and (ckpt[0] or ckpt[2] < ckpt[1]):
                 problem = "WAL checkpoint incomplete; close readers and rerun"
