@@ -1834,12 +1834,25 @@ def _surgical_revert_claude_code(
             # or committing live settings.json.
             _validate_post_revert_receipts(current)
             if current != before_current:
+                pre_bak: Optional[Path] = None
                 if before_ev is not None and _mode_evidence(current) is None:
                     pre_bak = _backup_settings(target, expected_bytes=expected_bytes)
                     _verified_backup_digest(pre_bak, expected_bytes)
-                _atomic_write_settings(
-                    current, target, expected_bytes=expected_bytes, trailing_newline=True
-                )
+                try:
+                    # R19-B4: Revalidate active backup bytes and every surviving OpenAI
+                    # digest inside the final before_replace callback (after staging and
+                    # after any pre-retirement backup creation).
+                    _atomic_write_settings(
+                        current,
+                        target,
+                        expected_bytes=expected_bytes,
+                        trailing_newline=True,
+                        before_replace=lambda: _validate_post_revert_receipts(current),
+                    )
+                except BaseException:
+                    if pre_bak is not None:
+                        pre_bak.unlink(missing_ok=True)
+                    raise
             return ApplyResult(
                 ok=True,
                 summary="Kept settings without a TokenPak routing record.",
@@ -1885,12 +1898,16 @@ def _surgical_revert_claude_code(
         if not cur_env and "env" not in original:
             current.pop("env", None)
 
-        # R16-B2 / R17-B2: Validate combined post-revert receipts and every
-        # surviving nonzero digest BEFORE committing.
+        # R16-B2 / R17-B2 / R19-B4: Validate combined post-revert receipts before
+        # staging AND revalidate fresh from disk inside the final before_replace callback.
         _validate_post_revert_receipts(current)
 
         _atomic_write_settings(
-            current, target, expected_bytes=expected_bytes, trailing_newline=True
+            current,
+            target,
+            expected_bytes=expected_bytes,
+            trailing_newline=True,
+            before_replace=lambda: _validate_post_revert_receipts(current),
         )
     return ApplyResult(
         ok=True,

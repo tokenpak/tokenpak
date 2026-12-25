@@ -346,18 +346,20 @@ def _atomic_write_settings(
     *,
     expected_bytes: Any = _UNSET,
     trailing_newline: bool = False,
+    before_replace: Optional[Callable[[], None]] = None,
 ) -> None:
     p = path if path is not None else _settings_path()
     p.parent.mkdir(parents=True, exist_ok=True)
 
     def _revalidate() -> None:
-        if expected_bytes is _UNSET:
-            return
-        live = p.read_bytes() if p.exists() else None
-        if live != expected_bytes:
-            raise _SettingsChangedError(
-                "Claude Code settings.json changed during update; no changes were written."
-            )
+        if expected_bytes is not _UNSET:
+            live = p.read_bytes() if p.exists() else None
+            if live != expected_bytes:
+                raise _SettingsChangedError(
+                    "Claude Code settings.json changed during update; no changes were written."
+                )
+        if before_replace is not None:
+            before_replace()
 
     with _atomic_replacement(p, before_replace=_revalidate) as tmp:
         with tmp.open("w", encoding="utf-8") as f:
