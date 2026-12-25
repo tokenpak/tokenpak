@@ -2417,3 +2417,280 @@ def test_dr2_r9_p3_passthrough_evaluator_strips_unburied_merged_directive(
     assert b"[TPK:" not in r.sent[0]
     assert b"[TIP:" not in r.sent[0]
     assert json.loads(r.sent[0])["messages"][-1]["content"][1]["text"] == "go"
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 10 regressions:
+#   P1 #1: unchanged-body merged reply + concurrent cancellation strips directive
+#   P1 #2: active hold expiring before evaluate() enforces reroute pause with
+#          zero guard-state mutations (matching expiry-before-lookup)
+#   P1 #3: passthrough evaluators strip recognized directives on unchanged turns
+#          (preserving disabled-guard passthrough)
+#   P2 #4: passthrough GuardOutcome(kind="replay", body=body|None) selects
+#          verified stripped body instead of returning body-refused 402
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("initially_expired", [False, True], ids=["active", "expired"])
+def test_dr2_r10_p1_unchanged_body_concurrent_cancel_strips_merged_directive(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, initially_expired: bool
+):
+    """Unchanged-body merged reply + concurrent 'no' cancellation never stores [TPK:] in a hold."""
+    import sqlite3
+    import threading
+    from contextlib import closing
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()  # No mutating hook -> unchanged-body path.
+
+    first_req = _request("Original report.", model="gpt-4o")
+    first = _error(r.post(first_req))
+    assert first["type"] == SOFT
+
+    if initially_expired:
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+            db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+            db.commit()
+
+    orig_eval = guard.evaluate
+    race = {"armed": False, "fired": False, "cancel_status": 0}
+
+    def racing_eval(body, model, session_id, headers=None, **kwargs):
+        if race["armed"] and not race["fired"]:
+            race["fired"] = True
+            cancel_resp: list[Any] = []
+
+            def send_cancel() -> None:
+                cancel_resp.append(
+                    r.post(_request(messages=[{"role": "user", "content": "no"}], model="gpt-4o"))
+                )
+
+            t = threading.Thread(target=send_cancel)
+            t.start()
+            t.join(timeout=15)
+            assert cancel_resp, "concurrent cancel did not complete"
+            race["cancel_status"] = cancel_resp[0].status_code
+        return orig_eval(body, model, session_id, headers, **kwargs)
+
+    monkeypatch.setattr(guard, "evaluate", racing_eval)
+
+    race["armed"] = True
+    merged = _merged_blocks_request(
+        first_req["messages"][-1]["content"],
+        "[TPK: max=2k_tokens] Translate the new report.",
+        model="gpt-4o",
+    )
+    resp = r.post(merged)
+    error = _error(resp)
+    assert race["fired"] is True
+    assert race["cancel_status"] == 200
+    assert error["type"] == SOFT
+    assert sorted(r.holds) == ["discarded", "pending"]
+    assert r.sent == []
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        (new_blob,) = db.execute(
+            "SELECT raw_request_blob FROM pending_requests WHERE pending_id = ?",
+            (error["pending_id"],),
+        ).fetchone()
+    new_stored = gzip.decompress(new_blob)
+    assert b"[TPK:" not in new_stored
+    assert b"[TIP:" not in new_stored
+    assert json.loads(new_stored)["messages"][-1]["content"][1]["text"] == (
+        "Translate the new report."
+    )
+
+    yes = r.post(_request(messages=[{"role": "user", "content": "yes"}], model="gpt-4o"))
+    assert yes.status_code == 200
+    assert sorted(r.holds) == ["consumed", "discarded"]
+    assert r.sent == [new_stored]
+    assert b"[TPK:" not in r.sent[0]
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("reply_kind", ["costly-yes", "fresh-costly"])
+def test_dr2_r10_p2_expiring_hold_enforced_reroute_pause_mutates_no_guard_state(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, reply_kind: str
+):
+    """Hold expiry between lookup and evaluate() enforces reroute pause with zero guard writes."""
+    import sqlite3
+    from contextlib import closing
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    first = _error(r.post(_request("Original report.", model="gpt-4o")))
+    assert first["type"] == SOFT
+    initial_ids = r.rows("pending_requests", "pending_id")
+    initial_uses = sorted(r.rows("expired_approval_uses", "reply_hash"))
+
+    orig_eval = guard.evaluate
+    race = {"armed": False, "fired": False}
+
+    def expire_before_eval(body, model, session_id, headers=None, **kwargs):
+        if race["armed"] and not race["fired"]:
+            race["fired"] = True
+            with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+                db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+                db.commit()
+        return orig_eval(body, model, session_id, headers, **kwargs)
+
+    monkeypatch.setattr(guard, "evaluate", expire_before_eval)
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    race["armed"] = True
+
+    second = _request("yes" if reply_kind == "costly-yes" else "Translate the brand new report.")
+    resp = r.post(second)
+    error = _error(resp)
+    assert race["fired"] is True
+    assert error["type"] == REROUTE
+    assert resp.headers["X-TokenPak-Reroute"] == "reroute"
+    assert resp.headers["X-TokenPak-Reroute-Mode"] == "enforce"
+    assert r.sent == []
+    assert r.holds == ["pending"]
+    assert r.rows("pending_requests", "pending_id") == initial_ids
+    assert sorted(r.rows("expired_approval_uses", "reply_hash")) == initial_uses
+    assert r.rows("budget_reservations", "status") == []
+    assert len(r.handoffs) == 1
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("return_none", [False, True], ids=["body", "none"])
+@pytest.mark.parametrize("shape", ["standalone", "merged"])
+def test_dr2_r10_p3_passthrough_unchanged_request_strips_recognized_directive(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, return_none: bool, shape: str
+):
+    """Passthrough evaluators never forward recognized [TPK:] directives on unchanged requests."""
+    import sqlite3
+    from contextlib import closing
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()  # Unchanged body path.
+
+    if shape == "merged":
+        first_req = _request("Original report.", model="gpt-4o")
+        assert _error(r.post(first_req))["type"] == SOFT
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+            db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+            db.commit()
+        req = _merged_blocks_request(
+            first_req["messages"][-1]["content"],
+            "[TPK: allow=once] go",
+            model="gpt-4o",
+        )
+    else:
+        req = _request(
+            messages=[{"role": "user", "content": "[TPK: allow=once] Short clean question."}],
+            model="gpt-4o",
+        )
+
+    monkeypatch.setattr(
+        guard,
+        "evaluate",
+        lambda body, *_a, **_k: guard.GuardOutcome(
+            kind="forward", body=None if return_none else body
+        ),
+    )
+
+    resp = r.post(req)
+    assert resp.status_code == 200
+    assert len(r.sent) == 1
+    assert b"[TPK:" not in r.sent[0]
+    assert b"[TIP:" not in r.sent[0]
+    sent_json = json.loads(r.sent[0])
+    if shape == "merged":
+        assert sent_json["messages"][-1]["content"][1]["text"] == "go"
+    else:
+        assert sent_json["messages"][-1]["content"] == "Short clean question."
+
+
+def test_dr2_r10_p3_disabled_guard_passthrough_keeps_original_body(
+    rig, monkeypatch: pytest.MonkeyPatch
+):
+    """When TokenPakGuard is disabled, passthrough preserves the exact original body."""
+    monkeypatch.setenv("TOKENPAK_GUARD_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    monkeypatch.setattr(
+        guard,
+        "evaluate",
+        lambda body, *_a, **_k: guard.GuardOutcome(kind="forward", body=body),
+    )
+    r = rig()
+    req = _request(
+        messages=[{"role": "user", "content": "[TPK: allow=once] Short clean question."}],
+        model="gpt-4o",
+    )
+    resp = r.post(req)
+    assert resp.status_code == 200
+    assert len(r.sent) == 1
+    assert json.loads(r.sent[0])["messages"][-1]["content"] == (
+        "[TPK: allow=once] Short clean question."
+    )
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("return_none", [False, True], ids=["body", "none"])
+@pytest.mark.parametrize("transformed", [True, False], ids=["transformed", "unchanged"])
+def test_dr2_r10_p4_passthrough_replay_outcome_selects_verified_stripped_body(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, return_none: bool, transformed: bool
+):
+    """Passthrough GuardOutcome(kind='replay', body=body|None) forwards verified stripped body."""
+    import sqlite3
+    from contextlib import closing
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    active = {"on": False}
+    r = rig(_model_switch_hook(active) if transformed else None)
+
+    first_req = _request("Original report.", model="gpt-4o")
+    assert _error(r.post(first_req))["type"] == SOFT
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+
+    monkeypatch.setattr(
+        guard,
+        "evaluate",
+        lambda body, *_a, **_k: guard.GuardOutcome(
+            kind="replay", body=None if return_none else body
+        ),
+    )
+
+    if transformed:
+        active["on"] = True
+        req = _merged_blocks_request(
+            "[TPK: max=$5] " + first_req["messages"][-1]["content"],
+            "[TPK: allow=once] go",
+            model="gpt-4o-mini",
+        )
+    else:
+        req = _merged_blocks_request(
+            first_req["messages"][-1]["content"],
+            "[TPK: allow=once] go",
+            model="gpt-4o",
+        )
+
+    resp = r.post(req)
+    assert resp.status_code == 200
+    assert len(r.sent) == 1
+    assert b"[TPK:" not in r.sent[0]
+    assert b"[TIP:" not in r.sent[0]
+    sent_json = json.loads(r.sent[0])
+    assert sent_json["model"] == "gpt-4o"
+    assert sent_json["messages"][-1]["content"][1]["text"] == "go"

@@ -700,7 +700,9 @@ class _EvaluatorBodies:
         The built-in one decides this request, whatever a wrapper passes to it.
         """
         request = self.control if self.control is not None else body
-        final_body = self.stripped if self.control is not None else None
+        final_body = (
+            self.stripped if (self.control is not None or self.limits.cfg.enabled) else None
+        )
         token = _REPLACED.set(
             _ReplacedRun(
                 request=(request, model, session_id, dict(headers)),
@@ -835,6 +837,7 @@ def _evaluator_bodies(
         stripped_directives=removed,
         reply_at=reply_at,
         reply_hold_blob=reply_hold_blob,
+        verified_stripped=_removed_keys(removed),
     )
 
 
