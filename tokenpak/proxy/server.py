@@ -7978,10 +7978,18 @@ class ProxyServer:
         """Open the request ledger. Return the problem, or an empty text."""
         try:
             from tokenpak import _paths
-            from tokenpak.proxy.config import MONITOR_DB
+            from tokenpak.proxy import config as _proxy_cfg
 
-            doubt = _paths._doubtful_monitor_db()  # Before a new file is made.
-            self.monitor = _DbMonitor(MONITOR_DB)
+            if "MONITOR_DB" in _proxy_cfg.__dict__:
+                # Explicit override patched directly on proxy.config (for example in tests).
+                db_path = str(_proxy_cfg.__dict__["MONITOR_DB"])
+                doubt = _paths._doubtful_monitor_db()
+            else:
+                # Resolve write target and any earlier unreadable candidate atomically in ONE pass.
+                target, doubt = _paths._resolve_monitor_db_for_write()
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                db_path = str(target)
+            self.monitor = _DbMonitor(db_path)
         except Exception as exc:
             self._ledger_fault = exc
             return str(exc) or type(exc).__name__

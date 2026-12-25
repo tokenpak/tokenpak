@@ -270,32 +270,13 @@ def _open_to_read(path: Path, options: str = "") -> sqlite3.Connection:
 
 
 def _read(path: Path, question: Callable[[sqlite3.Connection], int]) -> int:
-    """Ask the database at *path* without a change to its files.
-
-    ``immutable`` does not see the newest rows in a ``-wal`` file. If the last program
-    ended while it moved them, the database alone is not readable. Only then SQLite
-    reads both files, and makes a ``-shm`` file.
-    """
-    try:
-        with closing(_open_to_read(path, "&immutable=1")) as connection:
-            return question(connection)
-    except sqlite3.DatabaseError:
-        if _size(path) == path.stat().st_size:
-            raise
-    with closing(_open_to_read(path)) as connection:
+    """Ask the database at *path* strictly read-only without mutating source or ``-shm`` files."""
+    with _paths._open_monitor_readonly(path, immutable=True) as connection:
         return question(connection)
 
 
 def _has_requests(path: Path) -> bool:
-    def question(connection: sqlite3.Connection) -> bool:
-        return "requests" in _aging_tables(connection)
-
-    if _read(path, question):
-        return True
-    if _size(path) == path.stat().st_size:
-        return False
-    with closing(_open_to_read(path)) as connection:  # The table can be only in the ``-wal``.
-        return question(connection)
+    return bool(_read(path, lambda connection: "requests" in _aging_tables(connection)))
 
 
 def ledger_file() -> Optional[Path]:
@@ -307,22 +288,21 @@ def ledger_file() -> Optional[Path]:
             try:
                 if not _has_requests(path):
                     continue
-            except sqlite3.Error:
-                pass  # Locked or damaged. The other functions say so.
+            except (OSError, sqlite3.Error):
+                pass  # Locked, oversized WAL, or damaged. The other functions say so.
             return path
     return None
 
 
 def database_files() -> list[Path]:
     """The request ledger, the journal and the store of held requests, if they exist."""
-    guard = (
-        os.environ.get("TOKENPAK_GUARD_AUDIT_DB", "").strip()
-        or os.environ.get("TOKENPAK_SPEND_GUARD_AUDIT_DB", "").strip()
-    )
+    from tokenpak.core._guard_path import resolve_configured_guard_db_path
+
+    guard_path, _source = resolve_configured_guard_db_path()
     files = (
         ledger_file(),
         _paths.companion_write_dir() / JOURNAL,
-        Path(guard).expanduser() if guard else _paths.write_home() / "spend_guard.db",
+        guard_path,
     )
     return list(dict.fromkeys(path for path in files if path and path.is_file()))
 
@@ -449,15 +429,15 @@ def _check_without_a_change(path: Path) -> bool:
 
 
 def _has_mixed_guard_tables(connection: sqlite3.Connection) -> bool:
-    """True when *connection* mixes ``pending_requests`` with unrelated tables or schemas."""
-    from tokenpak.core._guard_schema import verify_companion_guard_tables
+    """True when *connection* has any Guard table name alongside unrelated tables or bad schemas."""
+    from tokenpak.core._guard_schema import GUARD_TABLE_SPECS, verify_companion_guard_tables
 
     tables = {
         str(row[0]).lower()
         for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
         if not str(row[0]).startswith("sqlite_")
     }
-    if "pending_requests" not in tables:
+    if not (tables & GUARD_TABLE_SPECS.keys()):
         return False
     if not verify_companion_guard_tables(connection):
         return True
