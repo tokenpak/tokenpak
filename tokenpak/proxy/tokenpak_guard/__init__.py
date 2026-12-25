@@ -490,14 +490,14 @@ def evaluate(
     that outlasts the in-request retries also fails closed, as a retryable
     503 with ``Retry-After``.
     """
-    if config is not None and getattr(config, "enabled", True) is False:
-        import sys as _sys
+    import sys as _sys
 
-        _orch = _sys.modules.get("tokenpak.proxy.tokenpak_guard.orchestrator")
-        _replaced = _orch._REPLACED.get() if _orch is not None else None
-        if _replaced is None or _replaced.authoritative_cfg is None:
-            return GuardOutcome.passthrough(body)
+    _orch = _sys.modules.get("tokenpak.proxy.tokenpak_guard.orchestrator")
+    _replaced = _orch._REPLACED.get() if _orch is not None else None
+    if _replaced is not None and _replaced.authoritative_cfg is not None:
         config = _replaced.authoritative_cfg
+    if config is not None and getattr(config, "enabled", True) is False:
+        return GuardOutcome.passthrough(body)
 
     def _call():
         from .orchestrator import evaluate as _evaluate
