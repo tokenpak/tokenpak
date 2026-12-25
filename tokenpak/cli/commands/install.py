@@ -710,19 +710,18 @@ def _undo_integrated_mode(
         return ""
     mode, stamp, latest_stamp, first_hash, latest_hash = ev
     assert isinstance(env, dict)
+    reverting = original is not None
+    if reverting and latest_stamp != "0":
+        if backup_bytes is None or hashlib.sha256(backup_bytes).hexdigest() != latest_hash:
+            raise _ModeRecoveryError(
+                "permissions.defaultMode unchanged. Settings backup was modified after "
+                "installation; restore the original backup and retry revert."
+            )
     if not isinstance(perms, dict) or perms.get("defaultMode") != mode:
         _previous_route(env, original)
         return "kept the user's later permission setting"
 
-    reverting = original is not None
-    if reverting:
-        if latest_stamp != "0":
-            if backup_bytes is None or hashlib.sha256(backup_bytes).hexdigest() != latest_hash:
-                raise _ModeRecoveryError(
-                    "permissions.defaultMode unchanged. Settings backup was modified after "
-                    "installation; restore the original backup and retry revert."
-                )
-    else:
+    if not reverting:
         original = {}
         if stamp != "0":
             path = settings_path if settings_path is not None else _settings_path()
@@ -846,6 +845,71 @@ def select_mode(mode: Optional[str] = None) -> str:
     return selected
 
 
+def _verify_retained_backup_digest(
+    current: Dict[str, Any],
+    settings_path: Path,
+    stamp: str,
+    backup_bytes: bytes,
+) -> None:
+    """Enforce applicable 5-field backup digests (active or retired) before revert."""
+    if stamp == "0":
+        return
+    actual_digest = hashlib.sha256(backup_bytes).hexdigest()
+    bak_name = f"{settings_path.name}.bak.{stamp}"
+
+    def _check_ev(ev: tuple[str, str, str, str, str] | None) -> None:
+        if ev is None:
+            return
+        _m, first_s, latest_s, first_h, latest_h = ev
+        if latest_s == stamp and latest_h != actual_digest:
+            raise _ModeRecoveryError(
+                f"Settings backup {bak_name} was modified after installation; "
+                "restore the original backup and retry revert."
+            )
+        if first_s == stamp and first_h != actual_digest:
+            raise _ModeRecoveryError(
+                f"Settings backup {bak_name} was modified after installation; "
+                "restore the original backup and retry revert."
+            )
+
+    _check_ev(_mode_evidence(current))
+
+    from .uninstall import _list_all_backups
+
+    try:
+        stamped_files, _legacy = _list_all_backups(settings_path)
+    except OSError as exc:
+        raise _ModeRecoveryError(
+            f"Could not inspect backup directory {settings_path.parent} to verify {bak_name}."
+        ) from exc
+
+    target_ts = int(stamp)
+    for ts, cand in stamped_files:
+        if ts <= target_ts:
+            continue
+        try:
+            if cand.is_symlink() or not cand.is_file():
+                raise _ModeRecoveryError(
+                    f"Backup {cand.name} is unavailable; cannot verify {bak_name}."
+                )
+            cand_doc, cand_raw = _load_settings_snapshot(cand)
+        except _ModeRecoveryError:
+            raise
+        except (ClaudeSettingsError, OSError, RecursionError) as exc:
+            raise _ModeRecoveryError(
+                f"Backup {cand.name} is unreadable; cannot verify {bak_name}."
+            ) from exc
+        if cand_raw is None:
+            raise _ModeRecoveryError(
+                f"Backup {cand.name} is unavailable; cannot verify {bak_name}."
+            )
+        if "env" in cand_doc and not isinstance(cand_doc["env"], dict):
+            raise _ModeRecoveryError(
+                f"Backup {cand.name} has an invalid 'env' field; cannot verify {bak_name}."
+            )
+        _check_ev(_mode_evidence(cand_doc))
+
+
 def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[str, Any]:
     """Route Claude Code through the proxy by updating ``settings.json``.
 
@@ -894,6 +958,10 @@ def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[st
                 if record_missing and backup is not None:
                     backup.unlink(missing_ok=True)
                 raise
+        elif mode_retired:
+            # Preserve the pre-retirement 5-field mode record (and its backup
+            # digests) in the active interval without advancing the route pointer.
+            backup = _backup_settings(settings_p, expected_bytes=expected_bytes)
         try:
             _atomic_write_settings(settings, settings_p, expected_bytes=expected_bytes)
         except BaseException:
