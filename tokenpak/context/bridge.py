@@ -17,6 +17,7 @@ Design guarantees:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -235,23 +236,29 @@ class ContextBridge:
 
         from tokenpak.protocol._handoff_limits import (
             ExportControlError,
+            _is_reroute_pak,
             requires_authorization_export,
         )
 
         if not isinstance(continuation_pak, Mapping):
             raise ExportControlError("invalid_handoff", "continuation_pak must be a mapping.")
-        if continuation_pak.get("local_seed_only") is True or (
-            continuation_pak.get("pak_type") != "handoff"
+        try:
+            pak_snapshot = copy.deepcopy(dict(continuation_pak))
+        except Exception as exc:
+            raise ExportControlError(
+                "invalid_handoff", f"continuation_pak could not be snapshotted: {exc}"
+            ) from None
+        if pak_snapshot.get("local_seed_only") is True or (
+            pak_snapshot.get("pak_type") != "handoff"
             and (
-                "reroute_metadata" in continuation_pak
-                or continuation_pak.get("authorization_required") is True
+                _is_reroute_pak(pak_snapshot) or pak_snapshot.get("authorization_required") is True
             )
         ):
             raise ExportControlError(
                 "local_seed_not_exportable",
                 "Non-portable local reroute seed records cannot be published via ContextBridge.",
             )
-        if "reroute_metadata" in continuation_pak:
+        if _is_reroute_pak(pak_snapshot):
             if (
                 not isinstance(source_session, str)
                 or not source_session
@@ -261,7 +268,7 @@ class ContextBridge:
                     "source_session_required",
                     "Reroute handoff publication requires an exact, non-empty source_session.",
                 )
-            pak_meta = continuation_pak.get("reroute_metadata")
+            pak_meta = pak_snapshot.get("reroute_metadata")
             if not isinstance(pak_meta, Mapping):
                 raise ExportControlError(
                     "source_session_required",
@@ -287,10 +294,10 @@ class ContextBridge:
             authorization_history is not None
             or target_reader is not None
             or authorization_complete
-            or requires_authorization_export(continuation_pak)
+            or requires_authorization_export(pak_snapshot)
         )
         authz_ctrl: Optional[dict[str, Any]] = None
-        pak_for_manifest: Mapping[str, Any] = continuation_pak
+        pak_for_manifest: Mapping[str, Any] = pak_snapshot
         if needs_authz_export:
             from tokenpak.protocol._handoff_limits import (
                 AUTHORIZATION_CONTROL_FIELD,
@@ -306,7 +313,7 @@ class ContextBridge:
                 source_session=source_session,
             )
             exported_pak = export_handoff_for_reader(
-                continuation_pak,
+                pak_snapshot,
                 scope=export_scope,
                 history=authorization_history if authorization_history is not None else (),
                 complete=authorization_complete,

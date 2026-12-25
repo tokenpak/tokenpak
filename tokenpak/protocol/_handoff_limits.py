@@ -9,6 +9,7 @@ The only possible outcomes are to stop or to request a new approval.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from dataclasses import dataclass, field
@@ -187,6 +188,14 @@ def history_digest(history: tuple[Instruction, ...]) -> str:
     return hasher.hexdigest()
 
 
+def _is_reroute_pak(pak: Mapping[str, Any]) -> bool:
+    """Return True if *pak* is a TokenPak reroute handoff in either form."""
+    source = pak.get("source")
+    return "reroute_metadata" in pak or (
+        isinstance(source, Mapping) and source.get("platform") == "tokenpak_reroute"
+    )
+
+
 def requires_authorization_export(pak: Mapping[str, Any]) -> bool:
     """Whether *pak* carries authorization or omission/truncation controls requiring reader gating.
 
@@ -203,11 +212,7 @@ def requires_authorization_export(pak: Mapping[str, Any]) -> bool:
         or pak.get("local_seed_only") is True
     ):
         return True
-    source = pak.get("source")
-    is_reroute = "reroute_metadata" in pak or (
-        isinstance(source, Mapping) and source.get("platform") == "tokenpak_reroute"
-    )
-    if not is_reroute:
+    if not _is_reroute_pak(pak):
         if "next_task" in pak:
             nt = pak.get("next_task")
             if type(nt) is not str or not nt.strip() or "[shortened]" in nt:
@@ -269,11 +274,15 @@ def export_handoff_for_reader(
     non-leaking ``authorization_control`` compatibility marker; never copies
     host conditions, policy text, or positive grants into the Pak.
     """
-    if (
-        not isinstance(pak, Mapping)
-        or pak.get("pak_type") != "handoff"
-        or pak.get("local_seed_only") is True
-    ):
+    if not isinstance(pak, Mapping):
+        raise ExportControlError("invalid_handoff", "Only handoff Paks may be exported.")
+    try:
+        pak_snapshot = copy.deepcopy(dict(pak))
+    except Exception as exc:
+        raise ExportControlError(
+            "invalid_handoff", f"Handoff Pak could not be snapshotted: {exc}"
+        ) from None
+    if pak_snapshot.get("pak_type") != "handoff" or pak_snapshot.get("local_seed_only") is True:
         raise ExportControlError("invalid_handoff", "Only handoff Paks may be exported.")
     if type(scope) is not Scope or not all(
         _identifier(v)
@@ -286,8 +295,8 @@ def export_handoff_for_reader(
         )
     ):
         raise ExportControlError("invalid_scope", "Export requires a complete non-wildcard scope.")
-    if "reroute_metadata" in pak:
-        pak_meta = pak.get("reroute_metadata")
+    if _is_reroute_pak(pak_snapshot):
+        pak_meta = pak_snapshot.get("reroute_metadata")
         if not isinstance(pak_meta, Mapping):
             raise ExportControlError(
                 "source_session_required",
@@ -335,7 +344,7 @@ def export_handoff_for_reader(
             "Target reader does not enforce handoff authorization records; export refused.",
         )
 
-    exported = dict(pak)
+    exported = pak_snapshot
     # Mark authority as host-policy-gated so pre-patch v1 handoff_evidence readers
     # (which require authority == "llm_generated") also fail closed without updates.
     exported["authority"] = "host_policy_gated"
