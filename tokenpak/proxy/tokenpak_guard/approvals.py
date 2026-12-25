@@ -402,7 +402,6 @@ class ContextApprovals:
         from .pending import HoldDataError, _is_finite_ts, _row_to_pending
 
         with self._connect() as conn:
-            now = time.time()
             if conn.execute(
                 "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? LIMIT 1",
                 (f"transfer:{pending_id}",),
@@ -414,11 +413,14 @@ class ContextApprovals:
             ).fetchone()
             if row is None or row["status"] != "pending" or not row["held_route"]:
                 return False
-            if not _is_finite_ts(row["expires_at"]) or float(row["expires_at"]) <= now:
+            if not _is_finite_ts(row["expires_at"]) or float(row["expires_at"]) <= time.time():
                 return False
             try:
                 _row_to_pending(row)
             except HoldDataError:
+                return False
+            now = time.time()
+            if float(row["expires_at"]) <= now:
                 return False
             changed = conn.execute(
                 "UPDATE pending_requests SET status='consumed' "
@@ -460,7 +462,6 @@ class ContextApprovals:
         from .pending import HoldDataError, _is_finite_ts, _row_to_pending
 
         with self._connect() as conn:
-            now = time.time()
             if conn.execute(
                 "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? LIMIT 1",
                 (f"transfer:{pending_id}",),
@@ -486,11 +487,14 @@ class ContextApprovals:
             ).fetchone()
             if row is None or row["status"] not in ("pending", "expired"):
                 return False
-            if not _is_finite_ts(row["expires_at"]) or float(row["expires_at"]) > now:
+            if not _is_finite_ts(row["expires_at"]) or float(row["expires_at"]) > time.time():
                 return False
             try:
                 _row_to_pending(row)
             except HoldDataError:
+                return False
+            now = time.time()
+            if float(row["expires_at"]) > now:
                 return False
             changed = conn.execute(
                 "UPDATE pending_requests SET status='consumed' "

@@ -251,6 +251,37 @@ class ContextBridge:
                 "local_seed_not_exportable",
                 "Non-portable local reroute seed records cannot be published via ContextBridge.",
             )
+        if "reroute_metadata" in continuation_pak:
+            if (
+                not isinstance(source_session, str)
+                or not source_session
+                or source_session != source_session.strip()
+            ):
+                raise ExportControlError(
+                    "source_session_required",
+                    "Reroute handoff publication requires an exact, non-empty source_session.",
+                )
+            pak_meta = continuation_pak.get("reroute_metadata")
+            if not isinstance(pak_meta, Mapping):
+                raise ExportControlError(
+                    "source_session_required",
+                    "Reroute handoff publication requires mapping reroute_metadata with exact source_session_id.",
+                )
+            pak_session = pak_meta.get("source_session_id")
+            if (
+                not isinstance(pak_session, str)
+                or not pak_session
+                or pak_session != pak_session.strip()
+            ):
+                raise ExportControlError(
+                    "source_session_required",
+                    "Reroute handoff publication requires an exact, non-empty string reroute_metadata.source_session_id.",
+                )
+            if pak_session != source_session:
+                raise ExportControlError(
+                    "source_session_mismatch",
+                    "Pak reroute_metadata.source_session_id does not match handoff source_session.",
+                )
 
         needs_authz_export = (
             authorization_history is not None

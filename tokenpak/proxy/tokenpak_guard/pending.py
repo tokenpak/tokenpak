@@ -493,24 +493,34 @@ class PendingStore:
         return False
 
     def discard_expired(self, session_id: str, *, keep_id: str = "") -> None:
-        """Supersede expired holds without touching another session or active hold.
+        """Supersede expired holds without touching another session, active hold, or committed transfer.
 
         Most requests have nothing to discard. A read on the session index
         decides that without taking the write lock; it reads the database,
         so it also sees holds that another process stored.
         """
+        from .approvals import _ensure_schema as _ensure_approvals_schema
+
+        _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))
         params = (session_id, time.time(), keep_id)
         if not self._query(
             "SELECT 1 FROM pending_requests WHERE session_id = ? "
             "AND status IN ('pending', 'expired') AND expires_at <= ? AND pending_id != ? "
-            "LIMIT 1",
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM expired_approval_uses e "
+            "  WHERE e.scope_key = 'transfer:' || pending_requests.pending_id"
+            ") LIMIT 1",
             params,
         ):
             return
         with self._write() as conn:
             conn.execute(
                 "UPDATE pending_requests SET status='discarded' WHERE session_id = ? "
-                "AND status IN ('pending', 'expired') AND expires_at <= ? AND pending_id != ?",
+                "AND status IN ('pending', 'expired') AND expires_at <= ? AND pending_id != ? "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM expired_approval_uses e "
+                "  WHERE e.scope_key = 'transfer:' || pending_requests.pending_id"
+                ")",
                 (session_id, time.time(), keep_id),
             )
 
@@ -601,7 +611,6 @@ class PendingStore:
 
         _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))
         with self._write() as conn:
-            now = time.time()
             if conn.execute(
                 "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? LIMIT 1",
                 (f"transfer:{pending_id}",),
@@ -613,11 +622,14 @@ class PendingStore:
             ).fetchone()
             if row is None or row["status"] != "pending" or not row["held_route"]:
                 return None
-            if not _is_finite_ts(row["expires_at"]) or float(row["expires_at"]) <= now:
+            if not _is_finite_ts(row["expires_at"]) or float(row["expires_at"]) <= time.time():
                 return None
             try:
                 parsed = _row_to_pending(row)
             except HoldDataError:
+                return None
+            now = time.time()
+            if float(row["expires_at"]) <= now:
                 return None
             cur = conn.execute(
                 "UPDATE pending_requests SET status='consumed' "
@@ -652,7 +664,15 @@ class PendingStore:
 
         A discarded hold still answers the same request for a short time.
         """
+        from .approvals import _ensure_schema as _ensure_approvals_schema
+
+        _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))
         with self._write() as conn:
+            if conn.execute(
+                "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? LIMIT 1",
+                (f"transfer:{pending_id}",),
+            ).fetchone():
+                return False
             cur = conn.execute(
                 "UPDATE pending_requests SET status='retired' "
                 "WHERE pending_id = ? AND status = 'pending'",
@@ -956,10 +976,17 @@ class PendingStore:
 
     def expire_old(self) -> int:
         """Mark all pending rows past their expires_at as expired. Returns count."""
+        from .approvals import _ensure_schema as _ensure_approvals_schema
+
+        _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))
         with self._write() as conn:
             cur = conn.execute(
                 "UPDATE pending_requests SET status='expired' "
-                "WHERE status='pending' AND expires_at < ?",
+                "WHERE status='pending' AND expires_at < ? "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM expired_approval_uses e "
+                "  WHERE e.scope_key = 'transfer:' || pending_requests.pending_id"
+                ")",
                 (time.time(),),
             )
             return cur.rowcount
