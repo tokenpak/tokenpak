@@ -1725,3 +1725,33 @@ def test_r5_m1_randomized_all_flags_property():
         assert "Earlier approvals are not part of this handoff." in rendered
         if status == "selected" and (objective not in rendered or fu_omit > 0):
             assert req_trunc is True
+
+
+def test_r6_b2_selection_stage_followup_omission_and_shortening_set_request_truncated():
+    """Codex R6-B2: selection-stage follow-up omission (4+ follow-ups) and selection-stage
+    shortened follow-up (>600 chars) MUST set request_truncated=True."""
+    body_4fu = conversation(
+        "messages",
+        user("Migrate billing/ledger.py carefully."),
+        says("Starting."),
+        user("Also update step 1."),
+        user("Also update step 2."),
+        user("Also update step 3."),
+        user("Also update step 4."),
+    )
+    meta_4fu, _ = build(body_4fu)
+    assert meta_4fu["objective_status"] == "selected"
+    assert meta_4fu["follow_ups_omitted"] == 1
+    assert meta_4fu["request_truncated"] is True
+
+    body_long_fu = conversation(
+        "messages",
+        user("Publish the example."),
+        says("Reviewing."),
+        user("Also update description using " + "ordinary words " * 50 + "only in staging."),
+    )
+    meta_long_fu, _ = build(body_long_fu)
+    assert meta_long_fu["objective_status"] == "selected"
+    assert meta_long_fu["follow_ups_omitted"] == 0
+    assert "[shortened]" in meta_long_fu["next_task"]
+    assert meta_long_fu["request_truncated"] is True

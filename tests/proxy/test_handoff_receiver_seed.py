@@ -200,3 +200,20 @@ def test_r5_b4_and_b1_1084_char_objective_and_dropped_followup_stop_signed_v2_re
     pak_none = build("chat", user("Publish the example."))
     pak_none["reroute_metadata"]["request_truncated"] = None
     assert decision(tmp_path / "c3", pak_none) == (False, "stop")
+
+
+def test_r6_b2_four_followup_pak_sets_request_truncated_and_stops_v2_receiver(tmp_path):
+    """Codex R6-B2: a 4-follow-up request sets follow_ups_omitted=1 AND request_truncated=True
+    and stops the signed v2 receiver fail-closed."""
+    pak_4fu = build(
+        "chat",
+        user("Publish the billing example."),
+        says("Ready."),
+        user("Also check step 1."),
+        user("Also check step 2."),
+        user("Also check step 3."),
+        user("Also check step 4."),
+    )
+    assert pak_4fu["reroute_metadata"]["follow_ups_omitted"] == 1
+    assert pak_4fu["reroute_metadata"]["request_truncated"] is True
+    assert decision(tmp_path, pak_4fu) == (False, "stop")

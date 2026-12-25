@@ -259,6 +259,29 @@ class InboundGuardResult:
     context: Optional[InboundGuardContext] = None
 
 
+def _cancel_incomplete_outcome(reason: str, *, pending_id: Optional[str] = None) -> GuardOutcome:
+    """Fail-closed HTTP 402 outcome when session cancellation or revocation is incomplete."""
+    return GuardOutcome(
+        kind="block",
+        response_body=json.dumps(
+            {
+                "error": {
+                    "type": "tokenpak_guard_cancel_incomplete",
+                    "reason": reason,
+                    "pending_id": pending_id,
+                    "message": (
+                        "Cannot cleanly cancel: revocation was incomplete or an "
+                        "unreadable open hold remains in this session."
+                    ),
+                }
+            }
+        ).encode("utf-8"),
+        http_status=402,
+        pending_id=pending_id,
+        audit_event="cancel_incomplete",
+    )
+
+
 def _resolve_pending_step(
     *,
     store: PendingStore,
@@ -394,16 +417,29 @@ def _resolve_pending_step(
                         tip=tip_directive,
                     )
                     return (None, forward_body, None, None, "", tip_directive, "", False)
-                if not c_ok:
+                if not c_ok or store._has_corrupt_open_hold(session_id):
+                    inc_reason = c_reason if not c_ok else "corrupt_open_hold_in_session"
                     _audit(
                         cfg,
                         "revocation_incomplete",
                         session_id,
-                        decision_str="cancel",
-                        reason=c_reason,
+                        decision_str="block",
+                        reason=inc_reason,
                         pending_id=existing_pending.pending_id,
                         projected_tokens=existing_pending.projected_tokens,
                         tip=tip_directive,
+                    )
+                    return (
+                        _cancel_incomplete_outcome(
+                            inc_reason, pending_id=existing_pending.pending_id
+                        ),
+                        forward_body,
+                        None,
+                        None,
+                        "",
+                        tip_directive,
+                        "",
+                        False,
                     )
                 return (
                     GuardOutcome(
@@ -459,16 +495,27 @@ def _resolve_pending_step(
                     tip=tip_directive,
                 )
                 return (None, forward_body, None, None, "", tip_directive, "", False)
-            if not c_ok:
+            if not c_ok or store._has_corrupt_open_hold(session_id):
+                inc_reason = c_reason if not c_ok else "corrupt_open_hold_in_session"
                 _audit(
                     cfg,
                     "revocation_incomplete",
                     session_id,
-                    decision_str="cancel",
-                    reason=c_reason,
+                    decision_str="block",
+                    reason=inc_reason,
                     pending_id=existing_pending.pending_id,
                     projected_tokens=existing_pending.projected_tokens,
                     tip=tip_directive,
+                )
+                return (
+                    _cancel_incomplete_outcome(inc_reason, pending_id=existing_pending.pending_id),
+                    forward_body,
+                    None,
+                    None,
+                    "",
+                    tip_directive,
+                    "",
+                    False,
                 )
             outcome = GuardOutcome(
                 kind="cancel",
@@ -740,6 +787,8 @@ def prepare_inbound(
         if not resent and (existing or tip_directive.bare):
             cancel_lost_race = False
             cancel_race_reason = ""
+            cancel_incomplete = False
+            cancel_incomplete_reason = ""
             if not subagent:
                 if existing is not None:
                     c_ok, c_reason, _ = store._cancel_hold(
@@ -756,66 +805,25 @@ def prepare_inbound(
                         cancel_race_reason = c_reason
                     else:
                         if not c_ok:
-                            _audit(
-                                cfg,
-                                "revocation_incomplete",
-                                session_id,
-                                decision_str="cancel",
-                                reason=c_reason,
-                                pending_id=existing.pending_id,
-                                projected_tokens=existing.projected_tokens,
-                                tip=tip_directive,
-                            )
-                        store.discard_expired(session_id, keep_id=existing.pending_id)
+                            cancel_incomplete = True
+                            cancel_incomplete_reason = c_reason
+                        elif store._has_corrupt_open_hold(session_id):
+                            cancel_incomplete = True
+                            cancel_incomplete_reason = "corrupt_open_hold_in_session"
+                        if not cancel_incomplete:
+                            store.discard_expired(session_id, keep_id=existing.pending_id)
                 else:
-                    if store._has_corrupt_open_hold(session_id):
-                        approvals.revoke_session(
-                            session_scope_key, approval_key, session_id=session_id
-                        )
-                        _audit(
-                            cfg,
-                            "revocation_incomplete",
-                            session_id,
-                            decision_str="block",
-                            reason="corrupt_open_hold_in_session",
-                            pending_id="",
-                            projected_tokens=0,
-                            tip=tip_directive,
-                        )
-                        return InboundGuardResult(
-                            outcome=GuardOutcome(
-                                kind="block",
-                                response_body=json.dumps(
-                                    {
-                                        "error": {
-                                            "type": "tokenpak_guard_cancel_incomplete",
-                                            "message": (
-                                                "Cannot cleanly cancel: an unreadable open hold "
-                                                "exists in this session."
-                                            ),
-                                        }
-                                    }
-                                ).encode("utf-8"),
-                                http_status=402,
-                                pending_id=None,
-                                audit_event="cancel_incomplete",
-                            )
-                        )
                     corrupted = approvals.revoke_session(
                         session_scope_key, approval_key, session_id=session_id
                     )
-                    if corrupted > 0:
-                        _audit(
-                            cfg,
-                            "revocation_incomplete",
-                            session_id,
-                            decision_str="cancel",
-                            reason="corrupted_session_hold_headers",
-                            pending_id="",
-                            projected_tokens=0,
-                            tip=tip_directive,
-                        )
-                    store.discard_expired(session_id, keep_id="")
+                    if store._has_corrupt_open_hold(session_id):
+                        cancel_incomplete = True
+                        cancel_incomplete_reason = "corrupt_open_hold_in_session"
+                    elif corrupted > 0:
+                        cancel_incomplete = True
+                        cancel_incomplete_reason = "corrupted_session_hold_headers"
+                    if not cancel_incomplete:
+                        store.discard_expired(session_id, keep_id="")
             if cancel_lost_race:
                 _audit(
                     cfg,
@@ -854,6 +862,23 @@ def prepare_inbound(
                     deferred_cancel = True
                 tip_directive = _without_approval(tip_directive)
                 spent.append(True)
+            elif cancel_incomplete:
+                _audit(
+                    cfg,
+                    "revocation_incomplete",
+                    session_id,
+                    decision_str="block",
+                    reason=cancel_incomplete_reason,
+                    pending_id=existing.pending_id if existing else "",
+                    projected_tokens=existing.projected_tokens if existing else 0,
+                    tip=tip_directive,
+                )
+                return InboundGuardResult(
+                    outcome=_cancel_incomplete_outcome(
+                        cancel_incomplete_reason,
+                        pending_id=existing.pending_id if existing else None,
+                    )
+                )
             else:
                 _audit(
                     cfg,

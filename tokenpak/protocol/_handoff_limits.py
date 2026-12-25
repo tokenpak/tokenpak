@@ -187,6 +187,47 @@ def history_digest(history: tuple[Instruction, ...]) -> str:
     return hasher.hexdigest()
 
 
+def requires_authorization_export(pak: Mapping[str, Any]) -> bool:
+    """Whether *pak* carries authorization or omission/truncation controls requiring reader gating.
+
+    Keeps transfer/CLI/ContextBridge export gates aligned with every truncation,
+    omission, and instruction-change condition enforced fail-closed by
+    :func:`_usable_task` so pre-patch v1 readers can never accept an ungated Pak
+    that v2 refuses.
+    """
+    if not isinstance(pak, Mapping):
+        return False
+    if AUTHORIZATION_CONTROL_FIELD in pak:
+        return True
+    meta = pak.get("reroute_metadata")
+    if not isinstance(meta, Mapping):
+        return False
+    if meta.get("objective_reason") == "instructions_changed":
+        return True
+    if (
+        ("request_truncated" in meta and meta.get("request_truncated") is not False)
+        or meta.get("objective_shortened") is True
+        or meta.get("constraints_shortened") is True
+    ):
+        return True
+    for count_key in (
+        "follow_ups_omitted",
+        "constraints_omitted",
+        "attachments_omitted",
+        "candidates_omitted",
+    ):
+        val = meta.get(count_key)
+        if type(val) is int and val > 0:
+            return True
+    next_task = meta.get("next_task")
+    if isinstance(next_task, str) and "[shortened]" in next_task:
+        return True
+    uncertain = meta.get("uncertain_effects")
+    if isinstance(uncertain, (list, tuple)) and len(uncertain) > 0:
+        return True
+    return False
+
+
 def export_handoff_for_reader(
     pak: Mapping[str, Any],
     *,

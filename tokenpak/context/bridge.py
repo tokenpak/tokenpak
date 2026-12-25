@@ -233,27 +233,13 @@ class ContextBridge:
         ts = None if now is None else issued_dt.timestamp()
         mid = manifest_id or f"tpk-hv2-{uuid.uuid4().hex}"
 
-        pak_meta = (
-            continuation_pak.get("reroute_metadata")
-            if isinstance(continuation_pak, Mapping)
-            else None
-        )
+        from tokenpak.protocol._handoff_limits import requires_authorization_export
+
         needs_authz_export = (
             authorization_history is not None
             or target_reader is not None
             or authorization_complete
-            or (
-                isinstance(continuation_pak, Mapping)
-                and "authorization_control" in continuation_pak
-            )
-            or (
-                isinstance(pak_meta, Mapping)
-                and (
-                    pak_meta.get("objective_reason") == "instructions_changed"
-                    or pak_meta.get("request_truncated") is True
-                    or pak_meta.get("objective_shortened") is True
-                )
-            )
+            or requires_authorization_export(continuation_pak)
         )
         authz_ctrl: Optional[dict[str, Any]] = None
         pak_for_manifest: Mapping[str, Any] = continuation_pak
