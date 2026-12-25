@@ -2054,12 +2054,17 @@ def evaluate(
         and not ctx.existing_pending_id
         and ctx.tip_directive is not None
         and not ctx.tip_directive.estimate_only
-        and (ctx.tip_directive.allow_scope or ctx.tip_directive.bypass)
+        and (
+            ctx.tip_directive.allow_scope
+            or ctx.tip_directive.bypass
+            or ctx.tip_directive.max_cost_usd is not None
+            or ctx.tip_directive.max_tokens is not None
+        )
     ):
         # Reroute already stripped a fresh turn's approval/skip directive before
         # hooks ran and no hold existed even at evaluate() time. Keep explicit
-        # ceilings and deferred_cancel, without letting a fresh reroute-bypass
-        # directive skip a fresh spend hold.
+        # ceilings as non-approving constraints and keep deferred_cancel,
+        # without letting a fresh reroute-stripped directive bypass a fresh hold.
         kept = (
             _without_approval(ctx.tip_directive)
             if (
