@@ -28,6 +28,7 @@ from tokenpak.cli.commands.install import (
     _owns_openai_base_url,
     _retire_stale_mode,
     _route_stamp,
+    _verified_backup_digest,
 )
 
 PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", _DEFAULT_CLAUDE_PROXY_URL)
@@ -143,13 +144,18 @@ def configure_claude_code(
                 expected_bytes=expected_bytes,
             )
             try:
+                expected_digest = _verified_backup_digest(backup, expected_bytes)
                 if route_changed:
                     _advance_route_record(
-                        settings, backup, integrating=True, settings_path=settings_path
+                        settings,
+                        backup,
+                        integrating=True,
+                        settings_path=settings_path,
+                        backup_digest=expected_digest,
                     )
                 if openai_written:
                     settings["env"][_INSTALLED_OPENAI_ROUTE_KEY] = _format_route_marker_with_digest(
-                        backup
+                        backup, backup_digest=expected_digest
                     )
                 _atomic_write_settings(settings, settings_path, expected_bytes=expected_bytes)
             except BaseException:

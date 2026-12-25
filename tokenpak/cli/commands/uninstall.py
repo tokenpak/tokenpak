@@ -868,6 +868,7 @@ def _unroute_changes(
     settings_data: Optional[dict[str, Any]] = None,
     evidence_out: Optional[dict[str, Any]] = None,
     planned_evidence: Optional[dict[str, Any]] = None,
+    phase_cache: Optional[dict[str, tuple[dict[str, Any], bytes, str]]] = None,
 ) -> "tuple[dict[str, Any], str]":
     """Compute the un-route once, for both the plan and the run.
 
@@ -927,7 +928,9 @@ def _unroute_changes(
             ) from exc
 
     combined_observed: dict[str, str] = {}
-    phase_cache: dict[str, tuple[dict[str, Any], bytes, str]] = {}
+    local_phase_cache: dict[str, tuple[dict[str, Any], bytes, str]] = (
+        phase_cache if phase_cache is not None else {}
+    )
     try:
         claude_pinned = (
             _pinned_backup_envs(
@@ -942,7 +945,7 @@ def _unroute_changes(
                 else ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"),
                 prelisted=prelisted,
                 verify_planned=False,
-                snapshot_cache=phase_cache,
+                snapshot_cache=local_phase_cache,
             )
             if has_claude_pin
             else None
@@ -958,7 +961,7 @@ def _unroute_changes(
                 tracked_url_keys=("OPENAI_BASE_URL",),
                 prelisted=prelisted,
                 verify_planned=False,
-                snapshot_cache=phase_cache,
+                snapshot_cache=local_phase_cache,
             )
             if has_openai_pin
             else None
@@ -1004,7 +1007,7 @@ def _unroute_changes(
                 observed_out=combined_observed,
                 strict_listing=True,
                 prelisted=prelisted,
-                snapshot_cache=phase_cache,
+                snapshot_cache=local_phase_cache,
             )
 
         if planned_files is not None:
@@ -1095,19 +1098,23 @@ def _unroute_settings() -> "tuple[str, str]":
             elif expected_bytes is None:
                 return _OUTCOME_NOOP, f"no Claude Code settings to un-route ({settings_path})"
             env = data.get("env")
+            phase_cache: dict[str, tuple[dict[str, Any], bytes, str]] = {}
             try:
                 changes, note = _unroute_changes(
                     env,
                     settings_path,
                     settings_data=data,
                     planned_evidence=planned_evidence,
+                    phase_cache=phase_cache,
                 )
             except _AmbiguousRouteHistoryError as exc:
                 return _OUTCOME_FAIL, str(exc)
             outcome = _OUTCOME_DONE
             has_record = install._mode_record(data) or install._route_stamp(data)
             try:
-                mode_note = install._undo_integrated_mode(data, settings_path=settings_path)
+                mode_note = install._undo_integrated_mode(
+                    data, settings_path=settings_path, snapshot_cache=phase_cache
+                )
             except install._ModeRecoveryError as exc:
                 # Preserve settings untouched so recovery stays retryable;
                 # run_uninstall leaves the proxy running whenever Claude recovery fails.
@@ -1154,12 +1161,14 @@ def _routing_status(*, evidence_out: Optional[dict[str, Any]] = None) -> "tuple[
         evidence_out["settings_sha256"] = (
             hashlib.sha256(raw_bytes).hexdigest() if raw_bytes is not None else None
         )
+    phase_cache: dict[str, tuple[dict[str, Any], bytes, str]] = {}
     try:
         changes, note = _unroute_changes(
             data.get("env"),
             settings_path,
             settings_data=data,
             evidence_out=evidence_out,
+            phase_cache=phase_cache,
         )
     except _AmbiguousRouteHistoryError as exc:
         if evidence_out is not None:
@@ -1167,7 +1176,9 @@ def _routing_status(*, evidence_out: Optional[dict[str, Any]] = None) -> "tuple[
         return "routing recovery incomplete", str(exc)
     has_record = _install._mode_record(data) or _install._route_stamp(data)
     try:
-        mode_note = _install._undo_integrated_mode(data, settings_path=settings_path)
+        mode_note = _install._undo_integrated_mode(
+            data, settings_path=settings_path, snapshot_cache=phase_cache
+        )
     except _install._ModeRecoveryError as exc:
         if evidence_out is not None:
             evidence_out["plan_error"] = str(exc)

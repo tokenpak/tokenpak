@@ -474,6 +474,7 @@ def _apply_claude_tier(
             _mode_evidence,
             _record_integrated_mode,
             _settings_path,
+            _verified_backup_digest,
         )
     except Exception as exc:  # pragma: no cover — import failure
         return TierApplyResult(
@@ -522,6 +523,7 @@ def _apply_claude_tier(
             if changes:
                 if backup:
                     bak = _backup_settings(settings_p, expected_bytes=expected_bytes)
+                    _verified_backup_digest(bak, expected_bytes)
                 _atomic_write_settings(settings, settings_p, expected_bytes=expected_bytes)
         # Integration owns its mode in settings.json. Do not leave a second
         # preference behind after the integration is reverted or removed.
@@ -561,6 +563,7 @@ def reset_claude_tier() -> TierApplyResult:
             _load_settings_snapshot,
             _mode_evidence,
             _settings_path,
+            _verified_backup_digest,
         )
     except Exception as exc:  # pragma: no cover
         return TierApplyResult(
@@ -588,6 +591,7 @@ def reset_claude_tier() -> TierApplyResult:
                 changes.append("cleared the integration's permission record")
             if changes:
                 bak = _backup_settings(settings_p, expected_bytes=expected_bytes)
+                _verified_backup_digest(bak, expected_bytes)
                 _atomic_write_settings(settings, settings_p, expected_bytes=expected_bytes)
         _clear_last_set_tier("claude-code")
         return TierApplyResult(
