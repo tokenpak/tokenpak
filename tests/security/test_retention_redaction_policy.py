@@ -1839,3 +1839,100 @@ def test_concurrent_ledger_recovery_does_not_let_inflight_fallback_request_read_
     finally:
         with proxy_monitor._DB_LOCK:
             proxy_monitor._close_db_connection()
+
+
+def test_transient_recheck_lock_failure_preserves_fallback_and_recovers_on_next_request(
+    tmp_path, monkeypatch
+) -> None:
+    """R8-B1: transient SQLite lock error during _recheck_ledger keeps fallback/doubt and retries on next request."""
+    import shutil
+    from datetime import datetime
+
+    from tokenpak import _paths
+    from tokenpak.proxy import config as proxy_cfg
+    from tokenpak.proxy import monitor as proxy_monitor
+    from tokenpak.proxy import server as proxy_server
+    from tokenpak.proxy.server import ProxyServer
+    from tokenpak.proxy.tokenpak_guard import session_state
+
+    pref_dir = tmp_path / "preferred"
+    fallback_home = tmp_path / "fallback_home"
+    pref_dir.mkdir()
+    fallback_home.mkdir()
+    pref_db = pref_dir / "monitor.db"
+    fallback_db = fallback_home / "monitor.db"
+
+    proxy_monitor.Monitor(fallback_db)
+    src_pref = tmp_path / "src_pref.db"
+    proxy_monitor.Monitor(src_pref)
+    now_iso = datetime.now().isoformat()
+    with closing(sqlite3.connect(src_pref, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute(
+            "INSERT INTO requests(timestamp, session_id, estimated_cost, model) VALUES (?, ?, ?, ?)",
+            (now_iso, "sess-lock-retry", 23.0, "claude-sonnet-4-6"),
+        )
+        for suffix in ("", "-wal"):
+            shutil.copyfile(f"{src_pref}{suffix}", f"{pref_db}{suffix}")
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(fallback_home))
+    monkeypatch.setenv("TOKENPAK_DB", str(pref_db))
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    monkeypatch.delitem(proxy_cfg.__dict__, "MONITOR_DB", raising=False)
+
+    real_tempdir = _paths.tempfile.TemporaryDirectory
+    staging_outage = True
+
+    def flaky_tempdir(*args: object, **kwargs: object):
+        if staging_outage:
+            raise FileNotFoundError("transient staging failure")
+        return real_tempdir(*args, **kwargs)
+
+    monkeypatch.setattr(_paths.tempfile, "TemporaryDirectory", flaky_tempdir)
+
+    ps = ProxyServer(port=0)
+    try:
+        assert ps.monitor is not None
+        assert Path(ps.monitor.db_path) == fallback_db
+        assert ps._ledger_doubt == pref_db
+
+        # Clear staging outage, but inject ONE transient SQLite lock error during reopen of pref_db.
+        staging_outage = False
+        real_db_monitor = proxy_server._DbMonitor
+        reopen_attempts = 0
+
+        def lock_once_monitor(db_path: str):
+            nonlocal reopen_attempts
+            if Path(db_path) == pref_db:
+                reopen_attempts += 1
+                if reopen_attempts == 1:
+                    raise sqlite3.OperationalError("database is locked")
+            return real_db_monitor(db_path)
+
+        monkeypatch.setattr(proxy_server, "_DbMonitor", lock_once_monitor)
+
+        # Request 2: _recheck_ledger hits transient lock -> MUST preserve fallback + doubt (not None!).
+        ps._recheck_ledger()
+        assert reopen_attempts == 1
+        assert ps.monitor is not None
+        assert Path(ps.monitor.db_path) == fallback_db
+        assert ps._ledger_doubt == pref_db
+        ledger_2, fault_2 = ps._ledger_snapshot()
+        with session_state.using_ledger(ledger_2, fault_2):
+            with pytest.raises(sqlite3.DatabaseError):
+                session_state.require_recording()
+
+        # Request 3: _recheck_ledger retries automatically and recovers preferred ($23) ledger!
+        ps._recheck_ledger()
+        assert reopen_attempts == 2
+        assert ps.monitor is not None
+        assert Path(ps.monitor.db_path) == pref_db
+        assert ps._ledger_doubt is None
+        ledger_3, fault_3 = ps._ledger_snapshot()
+        with session_state.using_ledger(ledger_3, fault_3):
+            session_state.require_recording()
+            assert session_state.session_cumulative_cost("sess-lock-retry") == pytest.approx(23.0)
+    finally:
+        with proxy_monitor._DB_LOCK:
+            proxy_monitor._close_db_connection()

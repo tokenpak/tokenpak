@@ -29,6 +29,7 @@ import subprocess
 import tempfile
 import time
 from contextlib import closing
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -306,16 +307,56 @@ def ledger_file() -> Optional[Path]:
     return path
 
 
-def _database_files_for(ledger: Optional[Path]) -> list[Path]:
+@dataclass(frozen=True)
+class _PlannedDatabase:
+    """Discovered database target with its planned role preserved across look -> apply."""
+
+    path: Path
+    role: str  # "ledger" | "journal" | "guard_default" | "guard_configured"
+    guard_source: str = ""
+
+
+_PLANNED_DB_CONTEXT: ContextVar[Optional[_PlannedDatabase]] = ContextVar(
+    "tokenpak_cleanup_planned_db", default=None
+)
+
+
+@contextlib.contextmanager
+def _with_planned_database(path: Path, role: str, guard_source: str = "") -> Iterator[None]:
+    """Bind a discovered database target's planned role for the duration of tidy_database()."""
+    token = _PLANNED_DB_CONTEXT.set(
+        _PlannedDatabase(path=path, role=role, guard_source=guard_source)
+    )
+    try:
+        yield
+    finally:
+        _PLANNED_DB_CONTEXT.reset(token)
+
+
+def _planned_databases_for(ledger: Optional[Path]) -> list[_PlannedDatabase]:
     from tokenpak.core._guard_path import resolve_configured_guard_db_path
 
-    guard_path, _source = resolve_configured_guard_db_path()
-    files = (
-        ledger,
-        _paths.companion_write_dir() / JOURNAL,
-        guard_path,
-    )
-    return list(dict.fromkeys(path for path in files if path and path.is_file()))
+    guard_path, guard_source = resolve_configured_guard_db_path()
+    guard_role = "guard_configured" if guard_source in ("config", "env") else "guard_default"
+    candidates: list[_PlannedDatabase] = []
+    if ledger is not None:
+        candidates.append(_PlannedDatabase(path=ledger, role="ledger"))
+    candidates.append(_PlannedDatabase(path=_paths.companion_write_dir() / JOURNAL, role="journal"))
+    candidates.append(_PlannedDatabase(path=guard_path, role=guard_role, guard_source=guard_source))
+    planned: list[_PlannedDatabase] = []
+    seen: list[Path] = []
+    for entry in candidates:
+        if not entry.path.is_file():
+            continue
+        if any(_same_path(entry.path, prev) for prev in seen):
+            continue
+        seen.append(entry.path)
+        planned.append(entry)
+    return planned
+
+
+def _database_files_for(ledger: Optional[Path]) -> list[Path]:
+    return [entry.path for entry in _planned_databases_for(ledger)]
 
 
 def database_files() -> list[Path]:
@@ -384,7 +425,9 @@ def _count_old_rows(connection: sqlite3.Connection, first_day: str) -> int:
 
 
 def _aging_tables(connection: sqlite3.Connection) -> list[str]:
-    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master")}
+    tables = {
+        row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
     return [name for name in _DELETE_OLD if name in tables]
 
 
@@ -536,11 +579,51 @@ def tidy_database(
         raise OSError("it is a link")
     from tokenpak.core._guard_path import resolve_configured_guard_db_path
 
-    guard_path, guard_source = resolve_configured_guard_db_path()
-    is_configured_guard = guard_source in ("config", "env") and _same_path(path, guard_path)
-    is_ledger = first_day is not None or any(
-        _same_path(path, candidate) for candidate in _paths._monitor_db_candidates()
-    )
+    planned = _PLANNED_DB_CONTEXT.get()
+    if planned is not None and not _same_path(planned.path, path):
+        planned = None
+
+    is_configured_guard = False
+    is_ledger = first_day is not None
+    if planned is not None:
+        if planned.role == "ledger":
+            is_ledger = True
+        elif planned.role == "guard_configured":
+            is_configured_guard = True
+            try:
+                current_guard_path, current_guard_source = resolve_configured_guard_db_path(
+                    strict=True
+                )
+            except Exception:
+                return (
+                    0,
+                    0,
+                    "configured Guard database configuration became unavailable since planning; "
+                    "skipped compaction",
+                )
+            if current_guard_source != planned.guard_source or not _same_path(
+                path, current_guard_path
+            ):
+                return (
+                    0,
+                    0,
+                    "configured Guard database target changed since planning; skipped compaction",
+                )
+    else:
+        try:
+            guard_path, guard_source = resolve_configured_guard_db_path(strict=True)
+        except Exception:
+            guard_path, guard_source = _paths.write_home().absolute() / "spend_guard.db", "error"
+        default_guard = _paths.write_home().absolute() / "spend_guard.db"
+        default_journal = (_paths.companion_write_dir() / JOURNAL).absolute()
+        is_ledger = is_ledger or any(
+            _same_path(path, candidate) for candidate in _paths._monitor_db_candidates()
+        )
+        if not is_ledger and (
+            (guard_source in ("config", "env") and _same_path(path, guard_path))
+            or (not _same_path(path, default_guard) and not _same_path(path, default_journal))
+        ):
+            is_configured_guard = True
     before, deleted, problem = _size(path), 0, ""
     checked = _check_without_a_change(path)
     if stopped():

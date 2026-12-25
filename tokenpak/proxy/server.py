@@ -7975,7 +7975,7 @@ class ProxyServer:
             raise guard_error
         self._lifecycle_state = "stopped"
 
-    def _open_ledger(self) -> str:
+    def _open_ledger(self, *, preserve_on_error: bool = False) -> str:
         """Open the request ledger. Return the problem, or an empty text."""
         with self._ledger_lock:
             try:
@@ -7993,9 +7993,13 @@ class ProxyServer:
                     db_path = str(target)
                 monitor = _DbMonitor(db_path)
             except Exception as exc:
-                self.monitor = None
-                self._ledger_fault = exc
-                self._ledger_doubt = None
+                keep_fallback = preserve_on_error or (
+                    self.monitor is not None and self._ledger_doubt is not None
+                )
+                if not keep_fallback:
+                    self.monitor = None
+                    self._ledger_fault = exc
+                    self._ledger_doubt = None
                 return str(exc) or type(exc).__name__
             self.monitor = monitor
             self._ledger_fault = None
@@ -8016,7 +8020,7 @@ class ProxyServer:
         with self._ledger_lock:
             doubt = self._ledger_doubt
         if doubt and not _paths._is_unreadable_monitor_db(doubt):
-            self._open_ledger()
+            self._open_ledger(preserve_on_error=True)
 
     def _ledger_snapshot(self) -> tuple[str | None, Callable[[], Exception | None]]:
         """Capture an immutable (ledger_path, recording_fault_fn) snapshot for ONE request.

@@ -240,10 +240,11 @@ def _look(first_day: Optional[str]) -> list[Target]:
             targets.append(_plan.Target(_plan.ROWS, ledger, UNVERIFIABLE, ledger_problem))
     elif ledger and first_day:
         targets.append(_plan.look_at_old_rows(ledger, first_day, proxy))
-    for path in _plan._database_files_for(None if ledger_problem is not None else ledger):
-        if path in seen_db_paths:
+    for entry in _plan._planned_databases_for(None if ledger_problem is not None else ledger):
+        if any(_plan._same_path(entry.path, seen) for seen in seen_db_paths):
             continue
-        targets.append(_plan.look_at_database(path, _busy(path, proxy, folders)))
+        base = _plan.look_at_database(entry.path, _busy(entry.path, proxy, folders))
+        targets.append(_DatabaseTarget(base, role=entry.role, guard_source=entry.guard_source))
     return targets
 
 
@@ -264,6 +265,23 @@ def _busy(path: Path, proxy: Optional[str], folders: list[Target]) -> Optional[s
     if path.name == _plan.JOURNAL and any(map(_plan.may_have_a_client, folders)):
         return "a client can still run and write to it"
     return proxy
+
+
+class _DatabaseTarget(Target):
+    """Database target preserving its planned role/config source from discovery through apply."""
+
+    def __init__(self, target: Target, *, role: str, guard_source: str = ""):
+        super().__init__(
+            target.kind,
+            target.path,
+            target.state,
+            target.reason,
+            target.bytes,
+            target.count,
+            target.outcome,
+        )
+        self.db_role = role
+        self.guard_source = guard_source
 
 
 class _Preview(Target):
@@ -892,9 +910,15 @@ def _tidy(
     try:
         if busy:
             raise _plan.InUse(busy)
-        deleted, freed, problem = _plan.tidy_database(
-            path, first_day if rows else None, stop.is_set
-        )
+        if isinstance(file, _DatabaseTarget):
+            with _plan._with_planned_database(path, file.db_role, file.guard_source):
+                deleted, freed, problem = _plan.tidy_database(
+                    path, first_day if rows else None, stop.is_set
+                )
+        else:
+            deleted, freed, problem = _plan.tidy_database(
+                path, first_day if rows else None, stop.is_set
+            )
     except _plan.InUse as exc:
         for target in group:
             target.state, target.outcome, target.reason = BUSY, _plan.SKIPPED, str(exc)

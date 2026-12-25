@@ -14,7 +14,10 @@ from tokenpak import _paths
 
 
 def _read_config_guard_db(
-    config: Optional[Mapping[str, Any]], *, read_config_file: bool
+    config: Optional[Mapping[str, Any]],
+    *,
+    read_config_file: bool,
+    strict: bool = False,
 ) -> Optional[str]:
     """Read configured ``audit_db_path`` using runtime Guard normalization and precedence."""
     data: Optional[Mapping[str, Any]] = config
@@ -24,6 +27,8 @@ def _read_config_guard_db(
 
             data = read_current()
         except Exception:
+            if strict:
+                raise
             data = None
     if not isinstance(data, Mapping):
         return None
@@ -49,6 +54,7 @@ def resolve_configured_guard_db_path(
     env: Optional[Mapping[str, str]] = None,
     config: Optional[Mapping[str, Any]] = None,
     read_config_file: bool = True,
+    strict: bool = False,
 ) -> tuple[Path, str]:
     """Resolve the active TokenPakGuard DB path and its source (``env``, ``config``, or ``default``).
 
@@ -62,7 +68,7 @@ def resolve_configured_guard_db_path(
     )
     if override:
         return _expand_guard_path(override), "env"
-    configured = _read_config_guard_db(config, read_config_file=read_config_file)
+    configured = _read_config_guard_db(config, read_config_file=read_config_file, strict=strict)
     if configured:
         return _expand_guard_path(configured), "config"
     home_dir = active_home if active_home is not None else _paths.write_home()

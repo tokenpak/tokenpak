@@ -12,17 +12,13 @@ erasure is outside this operation.
 
 from __future__ import annotations
 
-import atexit
 import hashlib
 import json
 import math
 import os
 import re
-import shutil
 import sqlite3
 import stat
-import tempfile
-import threading
 import time
 import zlib
 from collections.abc import Iterator
@@ -30,6 +26,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from tokenpak import _paths
 from tokenpak.core.runtime._storage_safety import is_link
 
 from . import pending
@@ -149,66 +146,7 @@ def _scrub_after_commit(db: sqlite3.Connection) -> ScrubResult:
 
 
 _MAX_STAGED_PREVIEW_BYTES = 128 * 1024 * 1024
-_STAGED_DIRS_LOCK = threading.Lock()
-_ACTIVE_STAGED_DIRS: set[Path] = set()
-
-
-def _wipe_and_remove_dir(tmp_dir: Path) -> None:
-    """Overwrite staged Guard preview copies with zeroes and delete *tmp_dir*."""
-    with _STAGED_DIRS_LOCK:
-        _ACTIVE_STAGED_DIRS.discard(tmp_dir)
-    try:
-        if tmp_dir.is_dir():
-            for entry in list(tmp_dir.iterdir()):
-                if entry.is_file() and not entry.is_symlink():
-                    try:
-                        size = entry.stat().st_size
-                        if size > 0:
-                            zeros = b"\x00" * min(size, 65_536)
-                            with open(entry, "r+b") as handle:
-                                remaining = size
-                                while remaining > 0:
-                                    chunk = (
-                                        zeros if remaining >= len(zeros) else b"\x00" * remaining
-                                    )
-                                    handle.write(chunk)
-                                    remaining -= len(chunk)
-                                handle.flush()
-                    except OSError:
-                        pass
-                    try:
-                        entry.unlink()
-                    except OSError:
-                        pass
-    except OSError:
-        pass
-    shutil.rmtree(tmp_dir, ignore_errors=True)
-
-
-def _cleanup_all_staged_dirs() -> None:
-    with _STAGED_DIRS_LOCK:
-        pending_dirs = list(_ACTIVE_STAGED_DIRS)
-    for tmp_dir in pending_dirs:
-        _wipe_and_remove_dir(tmp_dir)
-
-
-atexit.register(_cleanup_all_staged_dirs)
-
-
-@contextmanager
-def _private_staged_dir() -> Iterator[Path]:
-    """Create a 0o700 temporary directory with atexit + try/finally zero-wipe cleanup."""
-    tmp_dir = Path(tempfile.mkdtemp(prefix="tpk-guard-ro-"))
-    try:
-        os.chmod(tmp_dir, 0o700)
-    except OSError:
-        pass
-    with _STAGED_DIRS_LOCK:
-        _ACTIVE_STAGED_DIRS.add(tmp_dir)
-    try:
-        yield tmp_dir
-    finally:
-        _wipe_and_remove_dir(tmp_dir)
+_ACTIVE_STAGED_DIRS = _paths._ACTIVE_STAGED_DIRS
 
 
 @contextmanager
@@ -245,27 +183,26 @@ def _store(
                 return
             if path.stat().st_size + wal_size > _MAX_STAGED_PREVIEW_BYTES:
                 raise OSError(_UNVERIFIABLE)
-            # Only stage when uncheckpointed WAL frames exist; keep 0o700 private and zero-wipe on close.
-            with _private_staged_dir() as tmp_dir:
-                staged = tmp_dir / "preview.db"
-                staged_wal = tmp_dir / "preview.db-wal"
-                shutil.copyfile(path, staged)
-                shutil.copyfile(wal_path, staged_wal)
-                for part in (staged, staged_wal):
-                    try:
-                        os.chmod(part, 0o600)
-                    except OSError:
-                        pass
+
+            def _verify_copied_identity() -> None:
                 if _identity(path) != identity:
                     raise OSError(_UNVERIFIABLE)
-                with closing(sqlite3.connect(str(staged), timeout=2)) as db:
-                    db.row_factory = sqlite3.Row
-                    db.execute("PRAGMA trusted_schema=OFF")
-                    with db:
-                        db.execute("BEGIN")
-                        yield db, identity
-                        if _identity(path, writing=False) != identity:
-                            raise OSError(_UNVERIFIABLE)
+
+            # Only stage when uncheckpointed WAL frames exist; pin & zero-wipe all staged fds on close.
+            with _paths._staged_sqlite_readonly(
+                path,
+                wal_path,
+                "-wal",
+                prefix="tpk-guard-ro-",
+                after_copy=_verify_copied_identity,
+            ) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA trusted_schema=OFF")
+                with db:
+                    db.execute("BEGIN")
+                    yield db, identity
+                    if _identity(path, writing=False) != identity:
+                        raise OSError(_UNVERIFIABLE)
             return
 
         with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=2)) as db:
