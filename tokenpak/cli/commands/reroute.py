@@ -326,10 +326,7 @@ def cmd_reroute_check(args: argparse.Namespace) -> int:
             try:
                 gate_mode, gated_pak, authz_req = _gate_cli_pak_export(
                     pak_dict if isinstance(pak_dict, dict) else {},
-                    session_id=session
-                    or str(
-                        (pak_dict or {}).get("reroute_metadata", {}).get("source_session_id", "")
-                    ),
+                    session_id=session,
                     reader_caps_path=reader_caps_path,
                     authz_rec_path=authz_rec_path,
                 )
@@ -411,7 +408,12 @@ def cmd_reroute_pack(args: argparse.Namespace) -> int:
     if explicit_gate:
         pack_cfg = _dc_replace(pack_cfg, write_handoff_pak=False)
 
-    session_id = getattr(args, "session", "") or "cli"
+    raw_session = getattr(args, "session", None)
+    if explicit_gate:
+        # Explicit gated exports MUST NOT manufacture a default 'cli' session ID.
+        session_id = raw_session if isinstance(raw_session, str) else ""
+    else:
+        session_id = raw_session or "cli"
     text = f"[{raw},{json.dumps(payload)}]"  # The payload also has the options.
     decision = evaluate_reroute(
         payload,
@@ -660,13 +662,20 @@ def _gate_cli_pak_export(
         if isinstance(pak_meta, dict) and isinstance(pak_meta.get("source_session_id"), str)
         else ""
     )
-    effective_session = (session_id or pak_session).strip()
-    if not effective_session or (pak_session and pak_session.strip() != effective_session):
+    if (
+        not isinstance(session_id, str)
+        or not session_id
+        or session_id != session_id.strip()
+        or not pak_session
+        or pak_session != pak_session.strip()
+        or pak_session != session_id
+    ):
         raise ExportControlError(
             "source_session_required",
-            "Gated export requires a non-empty source_session_id matching the authorization record.",
+            "Gated export requires an exact, non-empty source_session_id matching the emitted "
+            "Pak and authorization record.",
         )
-    if a_scope.source_session != effective_session:
+    if a_scope.source_session != session_id:
         raise ExportControlError(
             "source_session_mismatch",
             "Authorization scope source_session does not match the handoff session.",

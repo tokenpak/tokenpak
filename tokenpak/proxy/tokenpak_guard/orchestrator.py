@@ -405,6 +405,7 @@ def _resolve_pending_step(
                 if not c_ok and c_reason not in (
                     "corrupted_hold_headers",
                     "corrupted_session_hold_headers",
+                    "corrupt_expires_at",
                 ):
                     _audit(
                         cfg,
@@ -483,6 +484,7 @@ def _resolve_pending_step(
             if not c_ok and c_reason not in (
                 "corrupted_hold_headers",
                 "corrupted_session_hold_headers",
+                "corrupt_expires_at",
             ):
                 _audit(
                     cfg,
@@ -800,6 +802,7 @@ def prepare_inbound(
                     if not c_ok and c_reason not in (
                         "corrupted_hold_headers",
                         "corrupted_session_hold_headers",
+                        "corrupt_expires_at",
                     ):
                         cancel_lost_race = True
                         cancel_race_reason = c_reason

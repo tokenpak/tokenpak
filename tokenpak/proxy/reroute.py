@@ -1054,14 +1054,16 @@ def _persist_checked_handoff(
                 "pak_id": pak_id,
                 "source": {"created_at": created_at},
                 "reroute_metadata": dict(new_meta) if isinstance(new_meta, Mapping) else {},
+                "authorization_required": True,
+                "local_seed_only": True,
             },
             "seed_prompt": seed_prompt,
             "authorization_required": True,
+            "local_seed_only": True,
             "pak_omitted_reason": "authorization_export_gate_required",
         }
         gated_text = json.dumps(gated_record, indent=2)
         with contextlib.suppress(Exception):
-            check_json(gated_text)
             return _write_text(gated_text, cfg, session_id, keep_live, new_metadata=new_meta)
         return None
     with contextlib.suppress(Exception):

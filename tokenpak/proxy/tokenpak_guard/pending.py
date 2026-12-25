@@ -589,16 +589,26 @@ class PendingStore:
     def consume(self, pending_id: str) -> Optional[PendingRequest]:
         """Return the pending request and mark it consumed if still live.
 
-        Atomic: only succeeds once and strictly while ``expires_at > now``.
+        Atomic: only succeeds once and strictly while ``expires_at > now`` and
+        no transfer commit record exists for ``pending_id``.
         The UPDATE is conditioned on ``status='pending' AND expires_at > ?``
         and gated on rowcount, so of N concurrent callers at most one wins
         the transition and an expired hold is never replayed. Nor is a hold
         that an earlier version stored.
         """
+        from .approvals import _ensure_schema as _ensure_approvals_schema
+
+        _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))
         with self._write() as conn:
+            if conn.execute(
+                "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? LIMIT 1",
+                (f"transfer:{pending_id}",),
+            ).fetchone():
+                return None
             cur = conn.execute(
                 "UPDATE pending_requests SET status='consumed' "
-                "WHERE pending_id = ? AND status = 'pending' AND expires_at > ? "
+                "WHERE pending_id = ? AND status = 'pending' "
+                "AND typeof(expires_at) IN ('integer', 'real') AND expires_at > ? "
                 "AND held_route != ''",
                 (pending_id, time.time()),
             )
@@ -826,13 +836,14 @@ class PendingStore:
         with self._write() as conn:
             row = conn.execute(
                 "SELECT rowid AS _tpk_generation, status, session_id, model, "
-                "raw_request_headers FROM pending_requests WHERE pending_id = ?",
+                "raw_request_headers, expires_at FROM pending_requests WHERE pending_id = ?",
                 (pending_id,),
             ).fetchone()
             if row is None:
                 return False, "hold_not_found", 0
             gen = int(row["_tpk_generation"])
             status = str(row["status"])
+            corrupt_expires = not _is_finite_ts(row["expires_at"])
             if status == "consumed":
                 return False, "hold_already_consumed", gen
             if status == "transferred":
@@ -900,15 +911,23 @@ class PendingStore:
                             )
                     if corrupted_other > 0:
                         return False, "corrupted_session_hold_headers", gen
+                    if corrupt_expires:
+                        # Hold is discarded and session approvals revoked, but corrupt expires_at
+                        # prevents marking cancellation cleanly complete (omit revoked:v1).
+                        return False, "corrupt_expires_at", gen
                     conn.execute(
                         "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
                         (cancel_marker_scope, "revoked:v1", time.time()),
                     )
                 else:
+                    if corrupt_expires:
+                        return False, "corrupt_expires_at", gen
                     conn.execute(
                         "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
                         (cancel_marker_scope, "revoked:v1", time.time()),
                     )
+            elif corrupt_expires:
+                return False, "corrupt_expires_at", gen
 
             return True, "hold_cancelled", gen
 

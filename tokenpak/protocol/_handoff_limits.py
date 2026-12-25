@@ -197,10 +197,12 @@ def requires_authorization_export(pak: Mapping[str, Any]) -> bool:
     """
     if not isinstance(pak, Mapping):
         return False
-    if AUTHORIZATION_CONTROL_FIELD in pak:
+    if (
+        AUTHORIZATION_CONTROL_FIELD in pak
+        or pak.get("authorization_required") is True
+        or pak.get("local_seed_only") is True
+    ):
         return True
-    if pak.get("pak_type") != "handoff":
-        return False
     source = pak.get("source")
     is_reroute = "reroute_metadata" in pak or (
         isinstance(source, Mapping) and source.get("platform") == "tokenpak_reroute"
@@ -267,7 +269,11 @@ def export_handoff_for_reader(
     non-leaking ``authorization_control`` compatibility marker; never copies
     host conditions, policy text, or positive grants into the Pak.
     """
-    if not isinstance(pak, Mapping) or pak.get("pak_type") != "handoff":
+    if (
+        not isinstance(pak, Mapping)
+        or pak.get("pak_type") != "handoff"
+        or pak.get("local_seed_only") is True
+    ):
         raise ExportControlError("invalid_handoff", "Only handoff Paks may be exported.")
     if type(scope) is not Scope or not all(
         _identifier(v)

@@ -143,10 +143,22 @@ def _load(path: Path) -> dict[str, Any]:
     try:
         raw = json.loads(saved_bytes(path) or b"")
         pak = raw["pak"]
+        if (
+            raw.get("authorization_required") is True
+            or raw.get("local_seed_only") is True
+            or pak.get("authorization_required") is True
+            or pak.get("local_seed_only") is True
+        ):
+            pak = {**pak, "authorization_required": True, "local_seed_only": True}
         item = {name: pak.get(name) for name in ("title", "pak_id", "pak_type")}
         item |= {"path": str(path), "pak": pak, "created_at": pak["source"].get("created_at")}
         item["source_session_id"] = pak["reroute_metadata"].get("source_session_id") or ""
         item["seed_prompt"] = "" if "omitted" in pak else raw["seed_prompt"]
+        if pak.get("authorization_required") is True:
+            item["authorization_required"] = True
+            item["local_seed_only"] = True
+            if isinstance(raw.get("pak_omitted_reason"), str):
+                item["pak_omitted_reason"] = raw["pak_omitted_reason"]
         needed = ("title", "pak_id", "seed_prompt")
         if "omitted" in pak:
             item["omitted"], needed = pak["omitted"], ("omitted",)

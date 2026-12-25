@@ -401,9 +401,15 @@ class ContextApprovals:
         """
         with self._connect() as conn:
             now = time.time()
+            if conn.execute(
+                "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? LIMIT 1",
+                (f"transfer:{pending_id}",),
+            ).fetchone():
+                return False
             changed = conn.execute(
                 "UPDATE pending_requests SET status='consumed' "
-                "WHERE pending_id = ? AND status = 'pending' AND expires_at > ? "
+                "WHERE pending_id = ? AND status = 'pending' "
+                "AND typeof(expires_at) IN ('integer', 'real') AND expires_at > ? "
                 "AND held_route != ''",
                 (pending_id, now),
             ).rowcount
@@ -440,6 +446,11 @@ class ContextApprovals:
         with self._connect() as conn:
             now = time.time()
             if conn.execute(
+                "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? LIMIT 1",
+                (f"transfer:{pending_id}",),
+            ).fetchone():
+                return False
+            if conn.execute(
                 "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? AND reply_hash = ?",
                 (key, reply_hash),
             ).fetchone():
@@ -454,7 +465,9 @@ class ContextApprovals:
             ):
                 raise ReplyClaimLost(extra_reply_hash)
             changed = conn.execute(
-                "UPDATE pending_requests SET status='consumed' WHERE pending_id = ? AND status IN ('pending', 'expired') AND expires_at <= ?",
+                "UPDATE pending_requests SET status='consumed' "
+                "WHERE pending_id = ? AND status IN ('pending', 'expired') "
+                "AND typeof(expires_at) IN ('integer', 'real') AND expires_at <= ?",
                 (pending_id, now),
             ).rowcount
             if changed != 1:
