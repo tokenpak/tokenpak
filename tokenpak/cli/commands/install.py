@@ -608,6 +608,11 @@ def _openai_recorded_digests(settings: Dict[str, Any]) -> dict[str, str]:
 def _verified_backup_digest(backup: Optional[Path], expected_bytes: Optional[bytes]) -> str:
     """Compute backup digest from *expected_bytes* and verify *backup* matches on disk."""
     if backup is None:
+        if expected_bytes is not None:
+            raise _SettingsChangedError(
+                "Expected a settings backup before commit, but none was created; "
+                "no changes were written."
+            )
         return "0"
     canonical_bytes = b"{}" if expected_bytes is None else expected_bytes
     try:
