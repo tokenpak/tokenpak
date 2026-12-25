@@ -3059,3 +3059,404 @@ def test_dr2_r11_p5_wrapper_independent_403_not_overridden_by_fresh_pause_sentin
     assert r.sent == []
     assert r.handoffs == []
     assert r.holds == ["pending"]
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 12 regressions:
+#   P1 #1: carried constraints combined with non-authorizing reason=/reroute=skip
+#          must keep limit_only=True and never grant tip_bypass_within_ceiling
+#   P1 #2: previously spent allow=once dedup must never erase carried
+#          estimate=on / max_* constraints on concurrent cancellation
+#   P1 #3: model-switching hooks preserve inbound recognized constraints
+#          (estimate=on, max=2k_tokens) including when cancelled inside hook
+#   P1 #4: passthrough forward/replay enforces mandatory session cap even when
+#          reroute forecasts continue (_reroute_enforced is None)
+#   P1 #5: default (unwrapped) evaluator strips stale block-0 directive on
+#          plain merged 'yes' after an expired hold
+#   P2 #6: expired merged estimate=on skips premature reroute pause/handoff
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize(
+    "lead_directive",
+    ["[TPK: reason=original]", "[TPK: reroute=skip]"],
+    ids=["reason", "reroute-skip"],
+)
+def test_dr2_r12_p1_carried_constraints_with_non_authorizing_lead_do_not_approve(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, lead_directive: str
+):
+    """Carried max=900k_tokens combined with reason=/reroute=skip keeps limit_only=True."""
+    import threading
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    first_req = _request(f"{lead_directive} Original report.", model="gpt-4o")
+    assert _error(r.post(first_req))["type"] == SOFT
+
+    orig_eval = guard.evaluate
+    race = {"armed": False, "fired": False, "cancel_status": 0}
+
+    def racing_eval(body, model, session_id, headers=None, **kwargs):
+        if race["armed"] and not race["fired"]:
+            race["fired"] = True
+            cancel_resp: list[Any] = []
+
+            def send_cancel() -> None:
+                cancel_resp.append(
+                    r.post(_request(messages=[{"role": "user", "content": "no"}], model="gpt-4o"))
+                )
+
+            t = threading.Thread(target=send_cancel)
+            t.start()
+            t.join(timeout=15)
+            assert cancel_resp
+            race["cancel_status"] = cancel_resp[0].status_code
+        return orig_eval(body, model, session_id, headers, **kwargs)
+
+    monkeypatch.setattr(guard, "evaluate", racing_eval)
+
+    race["armed"] = True
+    merged = _merged_blocks_request(
+        f"{lead_directive} Original report.",
+        "[TPK: max=900k_tokens] go",
+        model="gpt-4o",
+    )
+    resp = r.post(merged)
+    error = _error(resp)
+    assert race["fired"] is True
+    assert race["cancel_status"] == 200
+    assert error["type"] == SOFT
+    assert r.sent == []
+    assert sorted(r.holds) == ["discarded", "pending"]
+    assert "tip_bypass" not in r.audits
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize(
+    "merged_tip",
+    ["[TPK: estimate=on max=2k_tokens]", "[TPK: max=2k_tokens]", "[TPK: estimate=on]"],
+    ids=["estimate-and-max", "max-only", "estimate-only"],
+)
+def test_dr2_r12_p2_spent_allow_once_preserves_carried_estimate_and_ceiling(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, merged_tip: str
+):
+    """Previously spent allow=once dedup must not erase carried estimate=on / max=2k_tokens."""
+    import sqlite3
+    import threading
+    from contextlib import closing
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    # Step 1: spend allow=once on the original prompt.
+    first_req = _request("[TPK: allow=once] Original report.", model="gpt-4o")
+    assert r.post(first_req).status_code == 200
+    assert len(r.sent) == 1
+    r.sent.clear()
+
+    # Step 2: resend the now-spent prompt so it becomes held.
+    assert _error(r.post(first_req))["type"] == SOFT
+
+    # Raise threshold to 50% so the merged request would pass if constraints were erased.
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+
+    orig_eval = guard.evaluate
+    race = {"armed": False, "fired": False, "cancel_status": 0}
+
+    def racing_eval(body, model, session_id, headers=None, **kwargs):
+        if race["armed"] and not race["fired"]:
+            race["fired"] = True
+            cancel_resp: list[Any] = []
+
+            def send_cancel() -> None:
+                cancel_resp.append(
+                    r.post(_request(messages=[{"role": "user", "content": "no"}], model="gpt-4o"))
+                )
+
+            t = threading.Thread(target=send_cancel)
+            t.start()
+            t.join(timeout=15)
+            assert cancel_resp
+            race["cancel_status"] = cancel_resp[0].status_code
+        return orig_eval(body, model, session_id, headers, **kwargs)
+
+    monkeypatch.setattr(guard, "evaluate", racing_eval)
+
+    race["armed"] = True
+    merged = _merged_blocks_request(
+        "[TPK: allow=once] Original report.",
+        f"{merged_tip} Translate the new report.",
+        model="gpt-4o",
+    )
+    resp = r.post(merged)
+    assert race["fired"] is True
+    assert race["cancel_status"] == 200
+    assert r.sent == []
+    if "estimate=on" in merged_tip:
+        assert resp.status_code == 200
+        assert resp.headers.get("X-TokenPak-Guard") == "estimate"
+        assert r.holds == ["discarded"]
+    else:
+        error = _error(resp)
+        assert error["type"] == SOFT
+        assert error["reason"] == "projected_exceeds_tip_ceiling"
+        assert sorted(r.holds) == ["discarded", "pending"]
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+            (new_blob,) = db.execute(
+                "SELECT raw_request_blob FROM pending_requests WHERE pending_id = ?",
+                (error["pending_id"],),
+            ).fetchone()
+        assert b"[TPK:" not in gzip.decompress(new_blob)
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize(
+    "directive",
+    ["[TPK: estimate=on]", "[TPK: max=2k_tokens]"],
+    ids=["estimate-on", "max-2k-tokens"],
+)
+@pytest.mark.parametrize("cancel_in_hook", [False, True], ids=["no-cancel", "cancel-in-hook"])
+def test_dr2_r12_p3_model_switching_hook_preserves_inbound_constraints(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    reservations: str,
+    directive: str,
+    cancel_in_hook: bool,
+):
+    """A hook switching gpt-4o-mini -> gpt-4o retains inbound estimate=on and max=2k_tokens."""
+    import sqlite3
+    import threading
+    from contextlib import closing
+
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    state: dict[str, Any] = {
+        "active": False,
+        "rig": None,
+        "cancel_started": False,
+        "cancel_status": 0,
+    }
+
+    def switching_hook(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+        if not state["active"]:
+            return body, 100, 100, 0
+        if cancel_in_hook and not state["cancel_started"]:
+            state["cancel_started"] = True
+            cancel_resp: list[Any] = []
+
+            def send_cancel() -> None:
+                cancel_resp.append(
+                    state["rig"].post(
+                        _request(messages=[{"role": "user", "content": "no"}], model="gpt-4o-mini")
+                    )
+                )
+
+            t = threading.Thread(target=send_cancel)
+            t.start()
+            t.join(timeout=15)
+            assert cancel_resp
+            state["cancel_status"] = cancel_resp[0].status_code
+        elif cancel_in_hook and state["cancel_status"] == 0:
+            # Do not mutate the nested concurrent 'no' request itself.
+            return body, 100, 100, 0
+        data = json.loads(body)
+        if data.get("model") == "gpt-4o-mini":
+            data["model"] = "gpt-4o"
+        return json.dumps(data).encode(), 100, 100, 0
+
+    r = rig(switching_hook)
+    state["rig"] = r
+
+    first_req = _request("Original report.", model="gpt-4o-mini")
+    assert _error(r.post(first_req))["type"] == SOFT
+
+    # Raise threshold to 50% so gpt-4o would forward if constraints were dropped.
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+    state["active"] = True
+    merged = _merged_blocks_request(
+        first_req["messages"][-1]["content"],
+        f"{directive} Translate the new report.",
+        model="gpt-4o-mini",
+    )
+    resp = r.post(merged)
+    if cancel_in_hook:
+        assert state["cancel_status"] == 200
+    assert r.sent == []
+    if directive == "[TPK: estimate=on]":
+        assert resp.status_code == 200
+        assert resp.headers.get("X-TokenPak-Guard") == "estimate"
+    else:
+        error = _error(resp)
+        assert error["type"] == SOFT
+        assert error["reason"] == "projected_exceeds_tip_ceiling"
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+            (new_blob,) = db.execute(
+                "SELECT raw_request_blob FROM pending_requests WHERE pending_id = ?",
+                (error["pending_id"],),
+            ).fetchone()
+        assert b"[TPK:" not in gzip.decompress(new_blob)
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("variant", ["forward-body", "replay-body", "replay-none"])
+@pytest.mark.parametrize("reply_shape", ["plain-yes", "reroute-skip"])
+def test_dr2_r12_p4_passthrough_enforces_mandatory_session_cap_on_continue_forecast(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    reservations: str,
+    variant: str,
+    reply_shape: str,
+):
+    """Passthrough forward/replay enforces session cap even when reroute forecasts continue."""
+    import sqlite3
+    from contextlib import closing
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    # gpt-4o-mini triggers a 'continue' reroute forecast (_reroute_enforced is None)
+    # while still exceeding a $0.0001 session cap.
+    first_req = _request("Original report.", model="gpt-4o-mini")
+    assert _error(r.post(first_req))["type"] == SOFT
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    monkeypatch.setenv("TOKENPAK_GUARD_SESSION_BLOCK_COST_USD", "0.0001")
+    kind, body_mode = variant.split("-")
+    return_none = body_mode == "none"
+    monkeypatch.setattr(
+        guard,
+        "evaluate",
+        lambda body, *_a, _k=kind, _rn=return_none, **_kw: guard.GuardOutcome(
+            kind=_k, body=None if _rn else body
+        ),
+    )
+
+    reply = "yes" if reply_shape == "plain-yes" else "[TPK: reroute=skip] yes"
+    merged = _merged_blocks_request(
+        first_req["messages"][-1]["content"],
+        reply,
+        model="gpt-4o-mini",
+    )
+    resp = r.post(merged)
+    error = _error(resp)
+    assert error["type"] == SOFT
+    assert error["reason"] == "session_cumulative_cost_exceeded"
+    assert r.sent == []
+    assert r.handoffs == []
+    assert r.rows("budget_reservations", "status") == []
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r12_p5_default_evaluator_strips_stale_block0_on_plain_merged_yes(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str
+):
+    """Default (unwrapped) evaluator strips block-0 [TPK:] on plain merged 'yes' after expiry."""
+    import sqlite3
+    from contextlib import closing
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()  # Default unwrapped evaluator.
+
+    first_req = _request("[TPK: max=2k_tokens] Original report.", model="gpt-4o")
+    assert _error(r.post(first_req))["type"] == SOFT
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+
+    merged = _merged_blocks_request(
+        "[TPK: max=2k_tokens] Original report.",
+        "yes",
+        model="gpt-4o",
+    )
+    resp = r.post(merged)
+    assert resp.status_code == 200
+    assert len(r.sent) == 1
+    assert b"[TPK:" not in r.sent[0]
+    assert b"[TIP:" not in r.sent[0]
+    sent_json = json.loads(r.sent[0])
+    assert sent_json["messages"][-1]["content"][0]["text"] == "Original report."
+    assert sent_json["messages"][-1]["content"][1]["text"] == "yes"
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize(
+    "evaluator",
+    ["default", "wrapped", "passthrough-forward", "passthrough-replay"],
+)
+def test_dr2_r12_p6_expired_merged_estimate_only_skips_premature_reroute_handoff(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, evaluator: str
+):
+    """Expired merged estimate=on without reroute=skip writes 0 handoffs and sends nothing."""
+    import sqlite3
+    from contextlib import closing
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    first_req = _request("Original report.", model="gpt-4o")
+    assert _error(r.post(first_req))["type"] == SOFT
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    monkeypatch.setenv("TOKENPAK_GUARD_SESSION_BLOCK_COST_USD", "0.0001")
+    if evaluator == "wrapped":
+        _wrap_evaluate(monkeypatch)
+    elif evaluator.startswith("passthrough-"):
+        kind = evaluator.split("-")[1]
+        monkeypatch.setattr(
+            guard,
+            "evaluate",
+            lambda body, *_a, _k=kind, **_kw: guard.GuardOutcome(kind=_k, body=body),
+        )
+
+    merged = _merged_blocks_request(
+        first_req["messages"][-1]["content"],
+        "[TPK: estimate=on] Translate the new report.",
+        model="gpt-4o",
+    )
+    resp = r.post(merged)
+    assert r.sent == []
+    assert r.handoffs == []
+    assert r.rows("budget_reservations", "status") == []
+    if evaluator in ("default", "wrapped"):
+        assert resp.status_code == 200
+        assert resp.headers.get("X-TokenPak-Guard") == "estimate"
+    else:
+        error = _error(resp)
+        assert error["type"] == SOFT
+        assert error["reason"] == "session_cumulative_cost_exceeded"

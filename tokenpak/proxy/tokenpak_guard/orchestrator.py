@@ -117,6 +117,7 @@ class _ReplacedRun:
     verified_stripped: Optional[tuple[tuple[int, tuple[Any, ...]], ...]] = None
     recognized_constraints: Optional[TIPDirective] = None
     recognized_cancel: bool = False
+    admitted: list[tuple[bytes, str]] = field(default_factory=list)
 
 
 # While the proxy runs a replaced ``evaluate``: the body, model, session and
@@ -561,6 +562,12 @@ def _merge_constraints(
         return base
     if base is None:
         return constraint
+    base_authorizes = not base.limit_only and bool(
+        base.allow_scope
+        or base.bypass
+        or base.max_cost_usd is not None
+        or base.max_tokens is not None
+    )
     max_cost = (
         min(base.max_cost_usd, constraint.max_cost_usd)
         if base.max_cost_usd is not None and constraint.max_cost_usd is not None
@@ -576,6 +583,7 @@ def _merge_constraints(
         max_cost_usd=max_cost,
         max_tokens=max_tok,
         estimate_only=base.estimate_only or constraint.estimate_only,
+        limit_only=base.limit_only or not base_authorizes,
     )
 
 
@@ -607,10 +615,13 @@ def _strip_inbound_detailed(
             if first is not None and not first.cancel:
                 reply_at, tip_directive, forward_body = 0, first, stripped
                 removed = removed + fallback_removed
-        elif reply_at > 0 and tip_directive is not None:
-            # A merged reply directive at reply_at supersedes any leading
-            # control directive on block 0; strip block 0 too while keeping
-            # the reply directive's approval/control semantics intact.
+            elif first is not None and stripped != forward_body:
+                forward_body = stripped
+                removed = removed + fallback_removed
+        elif reply_at > 0:
+            # A merged reply at reply_at supersedes any leading control
+            # directive on block 0 (including plain 'yes' replies); strip
+            # block 0 too while keeping the reply's own directive/intent.
             lead_dir, lead_stripped, lead_removed = _parse_and_strip_directive_with_removed(
                 forward_body, 0
             )
@@ -664,6 +675,7 @@ class _EvaluatorBodies:
         default=None, repr=False
     )
     recognized_cancel: bool = field(default=False, repr=False)
+    admitted: list[tuple[bytes, str]] = field(default_factory=list)
 
     def after_strip(
         self,
@@ -750,6 +762,10 @@ class _EvaluatorBodies:
 
         if not self.limits.cfg.enabled:
             return self
+        if self.reply_at > 0 and pre.reply_at == 0:
+            # Final model matched a merged reply to its own hold; do not let
+            # an inbound block-0 directive override the final-model reply.
+            return self
         cancel_carried = bool(pre.recognized_cancel and not self.recognized_cancel)
         self_keys = set(_removed_keys(self.stripped_directives))
         pre_only = tuple(
@@ -831,12 +847,17 @@ class _EvaluatorBodies:
                 verified_stripped=self.verified_stripped,
                 recognized_constraints=recognized_constraints,
                 recognized_cancel=self.recognized_cancel and self.limits.cfg.enabled,
+                admitted=self.admitted,
             )
         )
         try:
             return evaluate(body, model, session_id, headers, **kwargs)
         finally:
             _REPLACED.reset(token)
+
+    def was_admitted(self, body: bytes, model: str) -> bool:
+        """Whether built-in ``evaluate`` admitted ``(body, model)`` for forwarding."""
+        return (body, model) in self.admitted
 
     def approved_hold(self, chosen: bytes) -> Optional[PendingRequest]:
         """Return the held request that the built-in guard released for ``chosen``."""
@@ -894,16 +915,6 @@ def _evaluator_bodies(
         store, approvals, body, model, session_id, headers, removed_out=removed_list
     )
     removed = tuple(removed_list)
-    if reply_at > 0:
-        # Also remove any leading control directive at block 0 on merged turns
-        # (including plain 'yes' / non-directive replies) so neither wrapped
-        # nor passthrough paths can forward a stale block-0 directive.
-        from .directive import _parse_and_strip_directive_with_removed
-
-        lead_dir, lead_stripped, lead_removed = _parse_and_strip_directive_with_removed(stripped, 0)
-        if lead_dir is not None and lead_stripped != stripped:
-            stripped = lead_stripped
-            removed = removed + lead_removed
     reply_hold_blob = hold.raw_request_blob if hold is not None else b""
     expired_hold = hold is not None and (hold.status != "pending" or hold.expires_at <= time.time())
     if expired_hold:
@@ -1657,6 +1668,7 @@ def _admit_final(
     *,
     target_url: str,
     _spent: list[bool],
+    _carried_constraints: Optional[TIPDirective] = None,
 ) -> GuardOutcome:
     cfg = ctx.cfg
     if not cfg.enabled:
@@ -1708,6 +1720,8 @@ def _admit_final(
         used = approvals.reply_used(approval_key, directive_turn)
         if added or used and not (persistent and approvals.active(approval_key)):
             tip_directive = None if used else _without_approval(tip_directive)
+            if _carried_constraints is not None:
+                tip_directive = _merge_constraints(tip_directive, _carried_constraints)
             directive_turn = ""
             tip_turn = ""
             _spent.append(True)
@@ -1769,7 +1783,7 @@ def _admit_final(
             return _held_response(scope_replay)
         stripped_ctx = replace(
             ctx,
-            tip_directive=None,
+            tip_directive=_carried_constraints,
             tip_turn="",
             directive_turn="",
             spent=True,
@@ -1786,6 +1800,7 @@ def _admit_final(
             final_model,
             target_url=target_url,
             _spent=_spent,
+            _carried_constraints=_carried_constraints,
         )
 
     # ── Estimate + decide (strictly on final post-transform body & model)
@@ -1812,7 +1827,7 @@ def _admit_final(
         else:
             earlier_hold_expired = True
             approvals.remember_reply(approval_key, late_reply_hash)
-            tip_directive = None
+            tip_directive = _carried_constraints
 
     # ── Rolling/cumulative caps (2026-05-15 post-incident P0).
     # Records the session→agent mapping for future per-agent lookups,
@@ -2313,6 +2328,7 @@ def evaluate(
         )
         ctx = replace(ctx, tip_directive=kept, tip_turn="", directive_turn="")
     final_body = ctx.forward_body
+    carried_constraints: Optional[TIPDirective] = None
     if replaced is not None and replaced.final_body is not None and ctx.scope_replay is None:
         if replaced.recognized_cancel:
             if not _subagent(ctx.headers):
@@ -2348,7 +2364,8 @@ def evaluate(
             )
         final_body = replaced.final_body
         if replaced.recognized_constraints is not None:
-            merged_tip = _merge_constraints(ctx.tip_directive, replaced.recognized_constraints)
+            carried_constraints = replaced.recognized_constraints
+            merged_tip = _merge_constraints(ctx.tip_directive, carried_constraints)
             ctx = replace(ctx, tip_directive=merged_tip)
     if replaced is not None and replaced.before_replay is not None:
         refusal = replaced.before_replay(ctx, final_body)
@@ -2360,9 +2377,13 @@ def evaluate(
         model,
         target_url=target_url,
         _spent=spent,
+        _carried_constraints=carried_constraints,
     )
     if spent and outcome.kind in ("forward", "forward_modified", "replay"):
         outcome.tip_spent = True
+    if replaced is not None and outcome.kind in ("forward", "forward_modified", "replay"):
+        admitted_body = outcome.body if outcome.body is not None else final_body
+        replaced.admitted.append((admitted_body, model))
     if (
         replaced is not None
         and outcome.kind == "replay"
@@ -2423,7 +2444,7 @@ def _one_request_tip(tip: Optional[TIPDirective]) -> bool:
     their own expiry. ``allow=once``, ``bypass`` and a bare ``max=`` ceiling
     authorize one send.
     """
-    if tip is None or tip.allow_scope in ("15m", "session"):
+    if tip is None or tip.limit_only or tip.allow_scope in ("15m", "session"):
         return False
     return bool(
         tip.allow_scope == "once"

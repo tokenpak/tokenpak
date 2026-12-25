@@ -4326,7 +4326,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             or _sg_tx_stripped
                             or body != _sg_received
                         )
-                        if _sg_pre_lookup is not None and _sg_guard_model == _sg_inbound_model:
+                        if _sg_pre_lookup is not None:
                             _sg_bodies = _sg_bodies.merge_pre_lookup(
                                 _sg_pre_lookup,
                                 body=body,
@@ -4366,6 +4366,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
             # ── Enforced reroute: a mandatory limit answers first, then the pause ──
             # A paused request goes no further, so it takes no approval or spend.
+            _sg_phase2c_tip = (
+                _sg_bodies.limits.tip_directive
+                if _sg_custom_evaluate is not None
+                else (_sg_ctx.tip_directive if _sg_ctx is not None else None)
+            )
+            _sg_is_estimate_only = bool(_sg_phase2c_tip and _sg_phase2c_tip.estimate_only)
+            _sg_pre_enforced_checked = False
             if (
                 _reroute_enforced is not None
                 and _sg_wrapped_hold
@@ -4388,6 +4395,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if _limit_refusal is not None:
                     self._write_accounting_block(_limit_refusal)
                     return
+                if not _sg_is_estimate_only:
+                    _sg_pre_enforced_checked = True
                 if _sg_question is not None:
                     for _write_audit in _sg_question_audit:
                         _write_audit()
@@ -4406,7 +4415,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         )
                     )
                     return
-                if _reroute_pause:
+                if _reroute_pause and not _sg_is_estimate_only:
                     self._write_reroute_pause(*_reroute_handoff, _dlp_scanned)
                     return
 
@@ -4694,36 +4703,40 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 )
                                 _retry_policy.approved_once = _approved_once
                         # A custom evaluator can choose to forward the reply
-                        # itself. It still needs the reply's own checks.
+                        # itself (passthrough forward/replay or a wrapper that
+                        # overrides built-in admission). Always apply mandatory
+                        # limits on non-admitted forwards, regardless of reroute
+                        # forecast, and apply any deferred enforced reroute pause.
                         if (
                             _sg_custom_evaluate is not None
                             and not _is_guard_replay
                             and _sg_refusal is None
-                            and _reroute_enforced is not None
-                            and not _sg_fresh_enforced_checked
-                            and (
-                                _sg_wrapped_hold
-                                or _sg_wrapped_local
-                                or (
-                                    _sg_bodies.limits.tip_directive is not None
-                                    and _sg_bodies.limits.tip_directive.estimate_only
-                                )
-                            )
                         ):
-                            from dataclasses import replace as _sg_replace
+                            if (
+                                _sg_bodies.limits.cfg.enabled
+                                and not _sg_fresh_enforced_checked
+                                and not (_sg_pre_enforced_checked and body == _sg_bodies.stripped)
+                                and not _sg_bodies.was_admitted(body, _sg_guard_model)
+                            ):
+                                from dataclasses import replace as _sg_replace
 
-                            _reply_tip = _sg_bodies.limits.tip_directive
-                            if _reply_tip is not None and _reply_tip.estimate_only:
-                                _reply_tip = _sg_replace(_reply_tip, estimate_only=False)
-                            _limit = self._mandatory_refusal(
-                                _sg_replace(_sg_bodies.limits, tip_directive=_reply_tip),
-                                body,
-                                _sg_guard_model,
-                            )
-                            if _limit is not None:
-                                self._write_accounting_block(_limit)
-                                return
-                            if _reroute_pause:
+                                _reply_tip = _sg_bodies.limits.tip_directive
+                                if _reply_tip is not None and _reply_tip.estimate_only:
+                                    _reply_tip = _sg_replace(_reply_tip, estimate_only=False)
+                                _limit = self._mandatory_refusal(
+                                    _sg_replace(_sg_bodies.limits, tip_directive=_reply_tip),
+                                    body,
+                                    _sg_guard_model,
+                                )
+                                if _limit is not None:
+                                    self._write_accounting_block(_limit)
+                                    return
+                            if (
+                                _reroute_enforced is not None
+                                and not _sg_fresh_enforced_checked
+                                and _reroute_pause
+                                and (_sg_wrapped_hold or _sg_wrapped_local or _sg_is_estimate_only)
+                            ):
                                 self._write_reroute_pause(*_reroute_handoff, _dlp_scanned)
                                 return
                         if _is_guard_replay:
