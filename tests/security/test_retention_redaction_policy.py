@@ -1281,6 +1281,73 @@ def test_check_transfer_allowed_honors_supplied_pii_env_deterministically(monkey
     assert "email" in block_export_on.rule_ids
 
 
+def test_policy_handles_telemetry_permission_error_and_wal_only_monitor_without_creating_shm(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """Codex P2: telemetry PermissionError degrades to exists=None; WAL-only monitor creates no -shm."""
+    import shutil
+
+    from tokenpak import _paths
+
+    fake_home = tmp_path / "userhome"
+    canonical = fake_home / ".tpk"
+    canonical.mkdir(parents=True)
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
+    monkeypatch.delenv("TOKENPAK_TELEMETRY_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_DB_PATH", raising=False)
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    # 1. WAL-present, SHM-absent monitor.db with `requests` only in -wal must NOT create -shm.
+    made = tmp_path / "made_monitor.db"
+    monitor_path = canonical / "monitor.db"
+    with closing(sqlite3.connect(made, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute("CREATE TABLE requests(timestamp TEXT)")
+        conn.execute("INSERT INTO requests VALUES ('2026-12-24T00:00:00')")
+        for suffix in ("", "-wal"):
+            shutil.copyfile(f"{made}{suffix}", f"{monitor_path}{suffix}")
+    shm_path = canonical / "monitor.db-shm"
+    assert not shm_path.exists()
+    assert _paths._is_valid_monitor_db(monitor_path) is True
+    assert _paths._is_unreadable_monitor_db(monitor_path) is False
+    assert _paths.monitor_db(mode="read") == monitor_path
+    assert not shm_path.exists(), "read-only monitor probe created -shm side file"
+
+    # 2. PermissionError from resolve_existing("telemetry.db") degrades cleanly in cleanup --policy.
+    telem_path = canonical / "telemetry.db"
+    real_resolve = _paths.resolve_existing
+    real_lstat = Path.lstat
+
+    def deny_telem_resolve(name: str):
+        if name == "telemetry.db":
+            raise PermissionError("denied")
+        return real_resolve(name)
+
+    def deny_telem_lstat(self: Path):
+        if self == telem_path:
+            raise PermissionError("denied")
+        return real_lstat(self)
+
+    monkeypatch.setattr(_paths, "resolve_existing", deny_telem_resolve)
+    monkeypatch.setattr(Path, "lstat", deny_telem_lstat)
+
+    rc = cleanup.run_cleanup(
+        apply=False, yes=False, older_than=None, output_json=True, show_policy=True
+    )
+    assert rc == 0
+    policy = json.loads(capsys.readouterr().out)
+    telem_entry = next(s for s in policy["stores"] if s["store_id"] == "telemetry_db")
+    assert telem_entry["exists"] is None
+    assert telem_entry["exists_error"] == "PermissionError"
+    assert not shm_path.exists()
+
+
 def test_retention_policy_never_creates_directories(tmp_path, monkeypatch, capsys) -> None:
     """V6: policy inspection and `cleanup --policy` never create TOKENPAK_HOME or subdirectories."""
     from tokenpak.security.retention_policy import managed_stores
