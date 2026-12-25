@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Regression tests for SGR-05 post-1.38.0 TokenPakGuard follow-ups (items 1–9).
+"""Regression tests for SGR-05 post-1.38.0 TokenPakGuard follow-ups (items 1–5, 7–9).
+
+(Item 6 is an installation-rehearsal operational note with no code change.)
 
 Covers:
   1. ``held_route._replay_pause`` guard on ``None`` / empty ``held_route``.
@@ -12,9 +14,12 @@ Covers:
      ``[TPK: allow=once reroute=skip]`` recovery guidance if forecast still raises.
   5. Cache invalidator ``_ci_record`` runs after held-request reroute pause so
      unsent pauses never record false cache-change telemetry.
-  7. Replaced ``evaluate`` + hook rewriting an unclear reply to ``yes``: pause
-     and destination checks decide on the reply the evaluator actually receives
-     (modeled on ``check167-replaced-evaluate-findings.py`` & ``check167-route.py``).
+  7. Replaced ``evaluate`` + hook rewriting an unclear reply to ``yes``:
+     built-in ``evaluate`` sees the original user reply, so ``off``, ``advise``,
+     and ``enforce`` all ask again (``reprompt``) and send nothing, matching
+     1.37.1, while genuine approvals and destination checks still apply
+     (modeled on ``check176-rewrite-without-skip.py``,
+     ``check167-replaced-evaluate-findings.py``, and ``check167-route.py``).
   8. Passthrough replacement ``evaluate`` + ``enforce`` + open hold: a short
      ``yes`` is NOT paused for the unreleased held request.
   9. Held-request reroute pauses emit ``X-TokenPak-Reroute*`` and
@@ -391,17 +396,22 @@ def test_item5_enforced_held_pause_records_no_cache_invalidation(
 
 # ---------------------------------------------------------------------------
 # Item 7: Replaced evaluate + hook rewriting unclear reply to "yes"
-# (Modeled directly on check167-replaced-evaluate-findings.py test_f1
-#  and check167-route.py test_route)
+# (Modeled directly on check176-rewrite-without-skip.py,
+#  check167-replaced-evaluate-findings.py test_f1, and check167-route.py)
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    "reply_text",
+    ["maybe", "What is next?", "[TPK: reroute=skip] What is next?"],
+    ids=["maybe", "what-is-next", "skip-what-is-next"],
+)
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("mode", ["off", "advise", "enforce"])
-def test_item7_f1_rewritten_unclear_reply_enforces_pause_on_actual_reply(
-    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, mode: str
+def test_item7_f1_rewritten_unclear_reply_reprompts_and_sends_nothing_in_all_modes(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, mode: str, reply_text: str
 ):
-    """When a hook rewrites an unclear reply to 'yes', enforce pauses before replay."""
+    """A hook rewriting an unclear reply to 'yes' never releases a hold in any mode."""
     if wrapped:
         _wrap_evaluate(monkeypatch)
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
@@ -422,25 +432,88 @@ def test_item7_f1_rewritten_unclear_reply_enforces_pause_on_actual_reply(
     reply = _request(
         messages=[
             {"role": "user", "content": "Hello."},
-            {"role": "user", "content": "[TPK: reroute=skip] What is next?"},
+            {"role": "user", "content": reply_text},
         ]
     )
     resp = r.post(reply)
-    if not wrapped:
-        # Built-in Phase 1 sees the raw unclear reply before the hook runs -> reprompt.
-        assert _error(resp)["type"] == REPROMPT
-        assert (r.holds, r.sent) == (["pending"], [])
-    elif mode == "enforce":
-        # Wrapped evaluator receives the hook-rewritten 'yes' -> MUST pause, never send!
+    error = _error(resp)
+    assert error["type"] == REPROMPT
+    assert error["pending_id"] == first["pending_id"]
+    assert stored not in r.sent
+    assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
+
+
+@pytest.mark.parametrize("mode", ["off", "advise", "enforce"])
+@pytest.mark.parametrize("reply_text", ["no", "[TPK: cancel]"])
+def test_item7_rewritten_negative_reply_still_cancels_hold_in_all_modes(
+    rig, monkeypatch: pytest.MonkeyPatch, mode: str, reply_text: str
+):
+    """A negative/cancel reply rewritten to 'yes' by a hook still cancels, never sends."""
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    calls = {"on": False}
+    rep = _replace_history("yes")
+
+    def hook(body: bytes, model: str, trace: Any) -> tuple[bytes, int, int, int]:
+        return rep(body, model, trace) if calls["on"] else (body, 100, 100, 0)
+
+    r = rig(hook)
+    assert _error(r.post(_request()))["type"] == SOFT
+
+    calls["on"] = True
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+    reply = _request(
+        messages=[
+            {"role": "user", "content": "Hello."},
+            {"role": "user", "content": reply_text},
+        ]
+    )
+    resp = r.post(reply)
+    assert resp.status_code == 200
+    assert (r.holds, r.sent, r.handoffs) == (["discarded"], [], [])
+
+
+@pytest.mark.parametrize("mode", ["off", "advise", "enforce"])
+def test_item7_legitimate_approval_still_works_when_hook_transforms_reply(
+    rig, monkeypatch: pytest.MonkeyPatch, mode: str
+):
+    """Legitimate 'yes' and '[TPK: allow=once reroute=skip]' still work with a transform hook."""
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    calls = {"on": False}
+
+    def prefix_hook(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+        if not calls["on"]:
+            return body, 100, 100, 0
+        data = json.loads(body)
+        data["messages"][-1]["content"] = "[VAULT_CTX] " + data["messages"][-1]["content"]
+        return json.dumps(data).encode(), 100, 100, 0
+
+    r = rig(prefix_hook)
+    first = _error(r.post(_request()))
+    assert first["type"] == SOFT
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+
+    calls["on"] = True
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+    yes_reply = _request(messages=[{"role": "user", "content": "yes"}])
+    resp = r.post(yes_reply)
+    if mode == "enforce":
         error = _error(resp)
         assert error["type"] == REROUTE
         assert error["pending_id"] == first["pending_id"]
         assert resp.headers["X-TokenPak-Reroute"] == "reroute"
         assert resp.headers["X-TokenPak-Reroute-Mode"] == "enforce"
-        assert stored not in r.sent
         assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
+        skip_reply = _request(
+            messages=[{"role": "user", "content": "[TPK: allow=once reroute=skip] continue"}]
+        )
+        resp2 = r.post(skip_reply)
+        assert resp2.status_code == 200
+        assert (r.holds, r.sent, r.handoffs) == (["consumed"], [stored], [])
     else:
-        # In off / advise, wrapped evaluator receives rewritten 'yes' and replays.
         assert resp.status_code == 200
         assert (r.holds, r.sent, r.handoffs) == (["consumed"], [stored], [])
         if mode == "advise":
@@ -462,7 +535,7 @@ _ROUTE_TEXT = {
 def test_item7_route_destination_check_all_check167_scenarios(
     rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, rewrite: bool, change: str, text: str
 ):
-    """All 36 ``check167-route.py`` scenarios preserve the held destination check."""
+    """All 36 ``check167-route.py`` scenarios match built-in behavior and keep route checks."""
     if wrapped:
         _wrap_evaluate(monkeypatch)
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
@@ -492,8 +565,7 @@ def test_item7_route_destination_check_all_check167_scenarios(
     )
     resp = r.post(reply, **extra_headers)
 
-    approves_at_evaluator = text == "yes" or (wrapped and rewrite)
-    if not approves_at_evaluator:
+    if text != "yes":
         assert _error(resp)["type"] == REPROMPT
         assert (r.holds, r.sent) == (["pending"], [])
     elif change == "url":
@@ -507,10 +579,24 @@ def test_item7_route_destination_check_all_check167_scenarios(
 
 @pytest.mark.parametrize("mode", ["off", "advise", "enforce"])
 @pytest.mark.parametrize("change", ["url", "cred-kind"])
-def test_item7_rewritten_unclear_reply_destination_check_in_all_reroute_modes(
-    rig, monkeypatch: pytest.MonkeyPatch, mode: str, change: str
+@pytest.mark.parametrize(
+    ("reply_text", "expected_error"),
+    [
+        ("[TPK: reroute=skip] What is next?", REPROMPT),
+        ("yes", ROUTE_MISMATCH),
+        ("[TPK: allow=once reroute=skip] continue", ROUTE_MISMATCH),
+    ],
+    ids=["unclear-reprompt", "yes-mismatch", "combined-mismatch"],
+)
+def test_item7_destination_check_and_reprompt_in_all_reroute_modes(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    change: str,
+    reply_text: str,
+    expected_error: str,
 ):
-    """Destination mismatch refuses before pause/send even when reroute mode is advise/enforce."""
+    """Unclear replies reprompt; genuine approvals refuse destination mismatch in every mode."""
     _wrap_evaluate(monkeypatch)
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
     monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
@@ -534,11 +620,11 @@ def test_item7_rewritten_unclear_reply_destination_check_in_all_reroute_modes(
     reply = _request(
         messages=[
             {"role": "user", "content": "Hello."},
-            {"role": "user", "content": "[TPK: reroute=skip] What is next?"},
+            {"role": "user", "content": reply_text},
         ]
     )
     resp = r.post(reply, **extra_headers)
-    assert _error(resp)["type"] == ROUTE_MISMATCH
+    assert _error(resp)["type"] == expected_error
     assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
 
 
@@ -741,6 +827,32 @@ def test_dr2_wrapped_matching_route_replay_blocked_by_held_dlp(
     assert err["type"] == "dlp_block"
     assert "No approval was used" in err["message"]
     assert (r.holds, r.sent) == (["pending"], [])
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_dr2_held_dlp_precedes_enforced_reroute_pause_without_skip(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool
+):
+    """Held-body DLP blocks 403 before an applicable enforced reroute pause (no reroute=skip)."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")
+    r = rig()
+    assert _error(r.post(_request(f"key={_SYNTHETIC_SECRET} audit")))["type"] == SOFT
+
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    resp = r.post(_request(messages=[{"role": "user", "content": "yes"}]))
+    assert resp.status_code == 403
+    err = resp.json()["error"]
+    assert err["type"] == "dlp_block"
+    assert not any(k.lower().startswith("x-tokenpak-reroute") for k in resp.headers)
+    if wrapped:
+        assert "No approval was used" in err["message"]
+    assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
 
 
 @pytest.mark.parametrize("case", ["mismatch", "legacy"])

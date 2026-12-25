@@ -520,6 +520,38 @@ def test_expired_hold_conflicting_allow_and_no_never_replays(cfg, monkeypatch, f
     assert rows == [("s", "cancel", "pending_intent_resolved:negative", hold.pending_id, projected)]
 
 
+def test_no_after_expiry_revokes_session_approval(cfg, monkeypatch):
+    """A negative reply cancelling an expired hold also revokes an active session grant."""
+    from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
+    from tokenpak.proxy.tokenpak_guard.contracts import RiskEstimate, TIPDirective
+
+    question = wire(BIG, ANSWER, user("question"))
+    hold = run(question, cfg)
+    assert hold.kind == "block" and hold.pending_id
+    approvals = ContextApprovals(cfg.audit_db_path)
+    approvals.create(
+        scope_key("s", MODEL, {}),
+        TIPDirective(allow_scope="session"),
+        RiskEstimate(
+            model=MODEL,
+            current_context_tokens=0,
+            request_tokens=0,
+            projected_input_tokens=100,
+            projected_output_tokens=0,
+            projected_cost_usd=0.01,
+            cache_hit_ratio=0.0,
+            rates={},
+        ),
+        "grant-turn",
+        session_scope_key=scope_key("s", "", {}),
+    )
+    assert approvals.active(scope_key("s", MODEL, {}))
+    later(monkeypatch, 700)
+    reply = run(wire(user("no")), cfg)
+    assert (reply.kind, reply.http_status, reply.pending_id) == ("cancel", 200, hold.pending_id)
+    assert not approvals.active(scope_key("s", MODEL, {}))
+
+
 def test_expired_hold_standalone_allow_then_no_never_replays_expired_bytes(cfg, monkeypatch):
     """A new standalone message with allow+no after expiry never replays the expired hold."""
     question = wire(BIG, ANSWER, user("question"))
@@ -527,7 +559,7 @@ def test_expired_hold_standalone_allow_then_no_never_replays_expired_bytes(cfg, 
     assert hold.kind == "block" and hold.pending_id
     later(monkeypatch, 700)
     reply = run(wire(user("[TPK: allow=once] go", "no")), cfg)
-    assert reply.kind != "replay"
+    assert reply.kind == "forward_modified"
     assert reply.body != question
 
 
