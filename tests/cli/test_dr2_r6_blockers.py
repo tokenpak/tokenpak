@@ -182,7 +182,7 @@ def test_r6_b2_incomplete_modern_route_chain_fails_closed_and_is_retryable(
     )
 
     real_is_file = Path.is_file
-    real_load = install._load_settings_for_update
+    real_snapshot = install._load_settings_snapshot
     if fault == "missing":
         bak.unlink()
     elif fault == "unreadable":
@@ -194,9 +194,9 @@ def test_r6_b2_incomplete_modern_route_chain_fails_closed_and_is_retryable(
         def boom_recursion(path=None):
             if path == bak:
                 raise RecursionError("maximum recursion depth exceeded")
-            return real_load(path)
+            return real_snapshot(path)
 
-        monkeypatch.setattr(install, "_load_settings_for_update", boom_recursion)
+        monkeypatch.setattr(install, "_load_settings_snapshot", boom_recursion)
     elif fault == "cyclic":
         bak.write_text(
             json.dumps({"env": {install._INSTALLED_MODE_KEY: f"route:{stamp}"}}),
@@ -229,7 +229,7 @@ def test_r6_b2_incomplete_modern_route_chain_fails_closed_and_is_retryable(
 
     # Restore backup and retry -> custom TOKENPAK_PROFILE is recovered cleanly!
     monkeypatch.setattr(Path, "is_file", real_is_file)
-    monkeypatch.setattr(install, "_load_settings_for_update", real_load)
+    monkeypatch.setattr(install, "_load_settings_snapshot", real_snapshot)
     bak.write_bytes(original_bak_bytes)
     rc2 = uninstall.run_uninstall(soft=True, output_json=True)
     assert rc2 == 0
