@@ -1580,3 +1580,111 @@ def test_dr2_r5_combined_approval_and_ceiling_preserves_stored_reroute_skip(
     yes = r.post(_request(messages=[{"role": "user", "content": "yes"}]))
     assert yes.status_code == 200
     assert (r.holds, r.sent, r.handoffs) == (["consumed"], [stored], [])
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 6 regressions: superseded expired hold must normalize fresh-turn
+# ceilings just like a no-hold turn, while preserving genuine late approvals.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "directive",
+    ["[TPK: max=$5 reroute=skip]", "[TPK: max=100k_tokens reroute=skip]"],
+    ids=["max-usd", "max-tokens"],
+)
+@pytest.mark.parametrize("mode", ["advise", "enforce"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("swept", [False, True], ids=["unswept", "swept"])
+def test_dr2_r6_superseded_expired_hold_max_ceiling_still_holds_and_keeps_skip(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    directive: str,
+    mode: str,
+    reservations: str,
+    swept: bool,
+):
+    """A new costly request with max ceiling superseding an expired hold still holds (402)."""
+    import sqlite3
+    from contextlib import closing
+
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    first = _error(r.post(_request("Original report.")))
+    assert first["type"] == SOFT
+    assert r.holds == ["pending"]
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+    if swept:
+        assert PendingStore(str(r.dir / "guard.db")).expire_old() == 1
+        assert r.holds == ["expired"]
+
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+    resp = r.post(_request(f"{directive} Translate the new report."))
+    error = _error(resp)
+    assert error["type"] == SOFT
+    assert error["pending_id"] != first["pending_id"]
+    assert sorted(r.holds) == ["discarded", "pending"]
+    assert (r.sent, r.handoffs) == ([], [])
+    assert "tip_bypass" not in r.audits
+    assert r.audits[-1] == "block"
+    assert r.rows("budget_reservations", "status") == []
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        (new_route, new_blob) = db.execute(
+            "SELECT held_route, raw_request_blob FROM pending_requests WHERE pending_id = ?",
+            (error["pending_id"],),
+        ).fetchone()
+    assert json.loads(new_route)[3:] == ["reroute=skip"]
+    new_stored = gzip.decompress(new_blob)
+
+    # Subsequent 'yes' releases the new hold once without a second reroute pause.
+    yes = r.post(_request(messages=[{"role": "user", "content": "yes"}]))
+    assert yes.status_code == 200
+    assert sorted(r.holds) == ["consumed", "discarded"]
+    assert (r.sent, r.handoffs) == ([new_stored], [])
+
+
+@pytest.mark.parametrize("swept", [False, True], ids=["unswept", "swept"])
+@pytest.mark.parametrize(
+    "reply_text",
+    ["yes", "[TPK: allow=once reroute=skip] continue"],
+    ids=["yes", "allow-once-skip"],
+)
+def test_dr2_r6_expired_hold_genuine_late_approval_still_works(
+    rig, monkeypatch: pytest.MonkeyPatch, swept: bool, reply_text: str
+):
+    """Genuine late approvals on an expired hold still succeed cleanly when wrapped."""
+    import sqlite3
+    from contextlib import closing
+
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    first = _error(r.post(_request("Original report.")))
+    assert first["type"] == SOFT
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+    if swept:
+        assert PendingStore(str(r.dir / "guard.db")).expire_old() == 1
+
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    reply = _request(messages=[{"role": "user", "content": reply_text}])
+    resp = r.post(reply)
+    assert resp.status_code == 200
+    assert r.holds == ["consumed"]
+    assert len(r.sent) == 1
