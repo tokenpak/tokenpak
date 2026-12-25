@@ -2120,3 +2120,300 @@ def test_dr2_r8_cross_model_merged_buried_directive_fails_closed(
     # Only the original expired hold row may exist — never a tainted new hold or consumption.
     assert r.holds == ["pending"]
     assert "consumed" not in r.holds
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 9 regressions:
+#   P1 #1: concurrent cancellation must not allow unverified directive into hold
+#   P1 #2: active hold expiring before evaluate() must DLP-scan fresh bytes
+#          before storing a new hold or consuming an expired hold
+#   P1 #3: passthrough evaluator must fail closed when verified_stripped is None
+#          (and never forward unstripped merged directives)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r9_p1_concurrent_cancel_still_rejects_unverified_directive(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str
+):
+    """Concurrent 'no' cancellation between lookup and evaluate still fails closed."""
+    import sqlite3
+    import threading
+    from contextlib import closing
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, prefix_blocks=True))
+
+    first_req = _request("Original report.", model="gpt-4o")
+    first = _error(r.post(first_req))
+    assert first["type"] == SOFT
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+
+    orig_eval = guard.evaluate
+    race = {"armed": False, "fired": False, "cancel_status": 0}
+
+    def racing_eval(body, model, session_id, headers=None, **kwargs):
+        if race["armed"] and not race["fired"]:
+            race["fired"] = True
+            active["on"] = False
+            cancel_resp: list[Any] = []
+
+            def send_cancel() -> None:
+                cancel_resp.append(
+                    r.post(_request(messages=[{"role": "user", "content": "no"}], model="gpt-4o"))
+                )
+
+            t = threading.Thread(target=send_cancel)
+            t.start()
+            t.join(timeout=15)
+            assert cancel_resp, "concurrent cancel did not complete"
+            race["cancel_status"] = cancel_resp[0].status_code
+        return orig_eval(body, model, session_id, headers, **kwargs)
+
+    monkeypatch.setattr(guard, "evaluate", racing_eval)
+
+    active["on"] = True
+    race["armed"] = True
+    merged = _merged_blocks_request(
+        first_req["messages"][-1]["content"],
+        "[TPK: max=2k_tokens] Translate the new report.",
+        model="gpt-4o-mini",
+    )
+    resp = r.post(merged)
+    assert race["fired"] is True
+    assert race["cancel_status"] == 200
+    assert resp.status_code == 402
+    assert r.sent == []
+    # Original hold was discarded by 'no'; NO contaminated new pending hold may exist.
+    assert r.holds == ["discarded"]
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r9_p2_expiring_hold_scans_fresh_ceiling_bytes_before_storing_hold(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str
+):
+    """When an active hold expires before evaluate(), fresh ceiling bytes pass DLP before storage."""
+    import sqlite3
+    from contextlib import closing
+
+    from tokenpak.security.dlp import DLPScanner
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    active = {"on": False}
+    r = rig(_model_switch_hook(active))
+
+    first_req = _request("Original report.", model="gpt-4o")
+    first = _error(r.post(first_req))
+    assert first["type"] == SOFT
+
+    scanned_texts: list[str] = []
+    orig_scan = DLPScanner.scan_request_text
+
+    def spy_scan(self, text: str):
+        scanned_texts.append(text)
+        return orig_scan(self, text)
+
+    monkeypatch.setattr(DLPScanner, "scan_request_text", spy_scan)
+
+    orig_eval = guard.evaluate
+    race = {"armed": False, "fired": False}
+
+    def expire_before_eval(body, model, session_id, headers=None, **kwargs):
+        if race["armed"] and not race["fired"]:
+            race["fired"] = True
+            with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+                db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+                db.commit()
+        return orig_eval(body, model, session_id, headers, **kwargs)
+
+    monkeypatch.setattr(guard, "evaluate", expire_before_eval)
+
+    active["on"] = True
+    race["armed"] = True
+    merged = _merged_blocks_request(
+        "[TPK: max=$5] " + first_req["messages"][-1]["content"],
+        "[TPK: max=2k_tokens] Translate the new report.",
+        model="gpt-4o-mini",
+    )
+    resp = r.post(merged)
+    error = _error(resp)
+    assert race["fired"] is True
+    assert error["type"] == SOFT
+    assert error["reason"] == "projected_exceeds_tip_ceiling"
+    assert sorted(r.holds) == ["discarded", "pending"]
+    assert r.sent == []
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        (new_blob,) = db.execute(
+            "SELECT raw_request_blob FROM pending_requests WHERE pending_id = ?",
+            (error["pending_id"],),
+        ).fetchone()
+    new_stored = gzip.decompress(new_blob)
+    assert b"[TPK:" not in new_stored
+    assert new_stored.decode("utf-8") in scanned_texts
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r9_p2_expiring_hold_dlp_error_preserves_hold_unconsumed(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str
+):
+    """When an active hold expires before evaluate(), DLP error returns 403 without consuming."""
+    import sqlite3
+    from contextlib import closing
+
+    from tokenpak.security.dlp import DLPScanner
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    active = {"on": False}
+    r = rig(_model_switch_hook(active))
+
+    first_req = _request("Original report.", model="gpt-4o")
+    first = _error(r.post(first_req))
+    assert first["type"] == SOFT
+
+    orig_scan = DLPScanner.scan_request_text
+    fail_on_stripped = {"on": False}
+
+    def fail_scan(self, text: str):
+        if fail_on_stripped["on"] and "TPK" not in text and '"text": "go"' in text:
+            raise RuntimeError("simulated final-byte scanner failure")
+        return orig_scan(self, text)
+
+    monkeypatch.setattr(DLPScanner, "scan_request_text", fail_scan)
+
+    orig_eval = guard.evaluate
+    race = {"armed": False, "fired": False}
+
+    def expire_before_eval(body, model, session_id, headers=None, **kwargs):
+        if race["armed"] and not race["fired"]:
+            race["fired"] = True
+            with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+                db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+                db.commit()
+        return orig_eval(body, model, session_id, headers, **kwargs)
+
+    monkeypatch.setattr(guard, "evaluate", expire_before_eval)
+
+    active["on"] = True
+    fail_on_stripped["on"] = True
+    race["armed"] = True
+    merged = _merged_blocks_request(
+        "[TPK: max=$5] " + first_req["messages"][-1]["content"],
+        "[TPK: allow=once] go",
+        model="gpt-4o-mini",
+    )
+    resp = r.post(merged)
+    assert race["fired"] is True
+    assert resp.status_code == 403
+    assert resp.json()["error"]["type"] == "dlp_scan_error"
+    assert r.sent == []
+    # Hold must remain unconsumed (matching the already-expired hold path).
+    assert r.holds == ["pending"]
+    assert r.rows("budget_reservations", "status") == []
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize(
+    "second_block",
+    ["[TPK: allow=once] go", "[TPK: max=2k_tokens] Translate the new report."],
+    ids=["allow-once", "max-tokens"],
+)
+def test_dr2_r9_p3_passthrough_evaluator_refuses_buried_merged_directive(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, second_block: str
+):
+    """A passthrough replacement fails closed when verified_stripped is None (buried directive)."""
+    import sqlite3
+    from contextlib import closing
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, prefix_blocks=True))
+
+    first_req = _request("Original report.", model="gpt-4o")
+    first = _error(r.post(first_req))
+    assert first["type"] == SOFT
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+
+    monkeypatch.setattr(
+        guard,
+        "evaluate",
+        lambda body, *_a, **_k: guard.GuardOutcome(kind="forward", body=body),
+    )
+
+    active["on"] = True
+    merged = _merged_blocks_request(
+        "[TPK: max=$5] " + first_req["messages"][-1]["content"],
+        second_block,
+        model="gpt-4o-mini",
+    )
+    resp = r.post(merged)
+    assert resp.status_code == 402
+    assert r.sent == []
+    assert r.holds == ["pending"]
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r9_p3_passthrough_evaluator_strips_unburied_merged_directive(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str
+):
+    """A passthrough replacement on an unburied cross-model merged directive never leaks [TPK:]."""
+    import sqlite3
+    from contextlib import closing
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    active = {"on": False}
+    r = rig(_model_switch_hook(active))
+
+    first_req = _request("Original report.", model="gpt-4o")
+    first = _error(r.post(first_req))
+    assert first["type"] == SOFT
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+
+    monkeypatch.setattr(
+        guard,
+        "evaluate",
+        lambda body, *_a, **_k: guard.GuardOutcome(kind="forward", body=body),
+    )
+
+    active["on"] = True
+    merged = _merged_blocks_request(
+        "[TPK: max=$5] " + first_req["messages"][-1]["content"],
+        "[TPK: allow=once] go",
+        model="gpt-4o-mini",
+    )
+    resp = r.post(merged)
+    assert resp.status_code == 200
+    assert len(r.sent) == 1
+    assert b"[TPK:" not in r.sent[0]
+    assert b"[TIP:" not in r.sent[0]
+    assert json.loads(r.sent[0])["messages"][-1]["content"][1]["text"] == "go"

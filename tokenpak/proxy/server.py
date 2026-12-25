@@ -4411,7 +4411,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             # only when the replacement actually calls the built-in
                             # evaluator and prepares to release a hold, never for a
                             # passthrough replacement that leaves the hold untouched.
-                            def _sg_before_replay(_ctx: Any) -> Any:
+                            def _sg_before_replay(_ctx: Any, _final_body: bytes) -> Any:
                                 nonlocal _sg_replay_refusal, _sg_scanned_expected
                                 _sg_replay_refusal = None
                                 if _ctx.scope_replay is not None:
@@ -4443,15 +4443,32 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     if _ref is not None:
                                         _sg_replay_refusal = _ref
                                         return _ref
-                                elif not _ctx.spent:
-                                    # Prefer the unnormalized original directive's
-                                    # reroute choice (which keeps limit_only=False
-                                    # when unspent) so fresh-turn ceiling
-                                    # normalization never drops an explicit skip.
-                                    held_route._remember_skip(
-                                        _sg_route,
-                                        _sg_bodies.limits.tip_directive or _ctx.tip_directive,
-                                    )
+                                else:
+                                    if (
+                                        _final_body != body
+                                        and _final_body != _sg_scanned_expected
+                                        and not (
+                                            _ctx.tip_directive and _ctx.tip_directive.estimate_only
+                                        )
+                                    ):
+                                        _ref = self._scan_evaluator_body(
+                                            _final_body,
+                                            may_redact=_route_plan.permits(Transform.DLP_REDACT),
+                                            evaluated=False,
+                                        )
+                                        if _ref is not None:
+                                            _sg_replay_refusal = _ref
+                                            return _ref
+                                        _sg_scanned_expected = _final_body
+                                    if not _ctx.spent:
+                                        # Prefer the unnormalized original directive's
+                                        # reroute choice (which keeps limit_only=False
+                                        # when unspent) so fresh-turn ceiling
+                                        # normalization never drops an explicit skip.
+                                        held_route._remember_skip(
+                                            _sg_route,
+                                            _sg_bodies.limits.tip_directive or _ctx.tip_directive,
+                                        )
                                 return None
 
                             _sg_outcome = _sg_bodies.run(
@@ -4506,18 +4523,35 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         # hold, the held body. The proxy sends its own copy of
                         # these bytes and refuses every other body.
                         _chosen = _sg_outcome.body
-                        # Stripping a control reply can yield the exact bytes
-                        # of the approved hold. It is still a replay.
+                        _sg_approved_replay = (
+                            _sg_custom_evaluate is not None
+                            and _sg_outcome.kind == "replay"
+                            and _chosen is not None
+                            and _sg_bodies.is_approved_hold(_chosen)
+                        )
+                        _sg_passthrough_unstripped = (
+                            _sg_custom_evaluate is not None
+                            and not _sg_approved_replay
+                            and _sg_bodies.control is not None
+                            and _sg_bodies.stripped != body
+                            and (_chosen is None or _chosen == body)
+                        )
                         if (
                             _sg_custom_evaluate is not None
-                            and _chosen is not None
-                            and (
-                                _chosen != body
-                                or (
-                                    _sg_outcome.kind == "replay"
-                                    and _sg_bodies.is_approved_hold(_chosen)
+                            and not _sg_approved_replay
+                            and _sg_bodies.control is not None
+                            and _sg_bodies.verified_stripped is None
+                        ):
+                            _sg_refusal = _sg_mod._fail_closed_outcome(
+                                ValueError(
+                                    "could not safely strip control directive from transformed body"
                                 )
                             )
+                        # Stripping a control reply can yield the exact bytes
+                        # of the approved hold. It is still a replay.
+                        elif _sg_custom_evaluate is not None and (
+                            (_chosen is not None and (_chosen != body or _sg_approved_replay))
+                            or _sg_passthrough_unstripped
                         ):
                             _sg_held = None
                             _sg_next = None
@@ -4525,7 +4559,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _sg_held = _sg_bodies.approved_hold(_chosen)
                                 if _sg_held is not None:
                                     _sg_next = _sg_held.raw_request_blob
-                            elif _chosen == _sg_bodies.stripped:
+                            elif _chosen == _sg_bodies.stripped or _sg_passthrough_unstripped:
                                 _sg_next = _sg_bodies.stripped
                             _sg_next_model, _sg_next_bad = (
                                 ("", True)
