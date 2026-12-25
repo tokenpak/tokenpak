@@ -6644,3 +6644,239 @@ def test_r11_b3_context_bridge_rejects_mismatched_source_session_before_signing_
     )
     assert env.manifest_sha256
     assert sign_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 12 regressions (R12-B1, R12-B2)
+# ---------------------------------------------------------------------------
+
+
+def test_r12_b1_platform_tokenpak_reroute_without_metadata_fails_closed(tmp_path, monkeypatch):
+    """Codex R12-B1:
+    A reroute Pak identified via source.platform == 'tokenpak_reroute' WITHOUT
+    'reroute_metadata' MUST fail closed in BOTH export_handoff_for_reader() and
+    ContextBridge.publish_handoff() BEFORE signing or committing any artifacts/grants.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from tokenpak.context import bridge as bridge_mod
+    from tokenpak.context.bridge import ArtifactPayload, ContextBridge
+    from tokenpak.context.store import ContextStore
+    from tokenpak.protocol._handoff_limits import (
+        AUTHORIZATION_RECORD_CAPABILITY,
+        HANDOFF_V2_PROFILE,
+        Effect,
+        ExportControlError,
+        Instruction,
+        ReaderCapabilities,
+        Scope,
+        export_handoff_for_reader,
+    )
+    from tokenpak.protocol.signer import generate_local_signer
+
+    store = ContextStore(tmp_path / "ctx_r12_b1.db")
+    bridge = ContextBridge(store)
+    signer = generate_local_signer("agent:source", tmp_path / "keys")
+
+    sign_calls = 0
+    real_sign_v2 = bridge_mod.sign_handoff_v2
+
+    def _counting_sign_v2(manifest, sgn):
+        nonlocal sign_calls
+        sign_calls += 1
+        return real_sign_v2(manifest, sgn)
+
+    monkeypatch.setattr(bridge_mod, "sign_handoff_v2", _counting_sign_v2)
+
+    now_dt = datetime.now(timezone.utc)
+    hist = (
+        Instruction(
+            role="user",
+            turn=1,
+            authority="direct_user",
+            effect=Effect("deploy", "prod"),
+            state="withdrawn",
+            expires=now_dt + timedelta(hours=1),
+        ),
+    )
+    reader = ReaderCapabilities(
+        reader_id="agent:dest-v2",
+        protocol_version=HANDOFF_V2_PROFILE,
+        capabilities=frozenset({AUTHORIZATION_RECORD_CAPABILITY}),
+        enforces_restrictions=True,
+        max_authorization_schema=1,
+    )
+    artifact = ArtifactPayload(data=b"artifact-bytes", kind="text", summary="test artifact")
+
+    platform_only_pak = {
+        "pak_type": "handoff",
+        "authority": "llm_generated",
+        "summary": "Review deploy.yaml",
+        "source": {"platform": "tokenpak_reroute", "created_at": now_dt.isoformat()},
+    }
+
+    # 1. export_handoff_for_reader MUST reject source.platform == 'tokenpak_reroute' missing metadata.
+    with pytest.raises(ExportControlError) as exc_exp:
+        export_handoff_for_reader(
+            platform_only_pak,
+            scope=Scope("proj", "ws:1", "agent:dest-v2", "rev1", "sess-r12"),
+            history=hist,
+            complete=True,
+            reader=reader,
+        )
+    assert exc_exp.value.code == "source_session_required"
+
+    # 2. ContextBridge.publish_handoff (gated) MUST reject before signing or commit.
+    with pytest.raises(ExportControlError) as exc_br_gated:
+        bridge.publish_handoff(
+            signer=signer,
+            recipient="agent:dest-v2",
+            scope_project="proj",
+            workspace="ws:1",
+            source_session="sess-r12",
+            revision="rev1",
+            continuation_pak=platform_only_pak,
+            artifacts=[artifact],
+            now=now_dt,
+            authorization_history=hist,
+            authorization_complete=True,
+            target_reader=reader,
+        )
+    assert exc_br_gated.value.code == "source_session_required"
+
+    # 3. ContextBridge.publish_handoff (ungated) MUST also reject before signing or commit.
+    with pytest.raises(ExportControlError) as exc_br_ungated:
+        bridge.publish_handoff(
+            signer=signer,
+            recipient="agent:dest-v2",
+            scope_project="proj",
+            workspace="ws:1",
+            source_session="sess-r12",
+            revision="rev1",
+            continuation_pak=platform_only_pak,
+            artifacts=[artifact],
+            now=now_dt,
+        )
+    assert exc_br_ungated.value.code == "source_session_required"
+
+    assert sign_calls == 0
+    with sqlite3.connect(str(tmp_path / "ctx_r12_b1.db")) as conn:
+        for tbl in ("ctx_objects", "ctx_manifests", "ctx_scoped_grants", "ctx_scoped_blobs"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0] == 0
+
+
+def test_r12_b2_deepcopy_snapshot_isolates_caller_mutation_during_publish_and_export(tmp_path):
+    """Codex R12-B2:
+    export_handoff_for_reader() and ContextBridge._prepare_handoff() MUST capture a
+    deep-copied detached snapshot BEFORE validation so mutating nested caller_pak
+    fields during artifact iteration or post-export cannot alter the validated
+    session ID reaching manifest construction, signing, or exported output.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from tokenpak.context.bridge import ArtifactPayload, ContextBridge
+    from tokenpak.context.store import ContextStore
+    from tokenpak.protocol._handoff_limits import (
+        AUTHORIZATION_RECORD_CAPABILITY,
+        HANDOFF_V2_PROFILE,
+        Effect,
+        Instruction,
+        ReaderCapabilities,
+        Scope,
+        export_handoff_for_reader,
+    )
+    from tokenpak.protocol.signer import generate_local_signer
+
+    store = ContextStore(tmp_path / "ctx_r12_b2.db")
+    bridge = ContextBridge(store)
+    signer = generate_local_signer("agent:source", tmp_path / "keys")
+    now_dt = datetime.now(timezone.utc)
+    hist = (
+        Instruction(
+            role="user",
+            turn=1,
+            authority="direct_user",
+            effect=Effect("deploy", "prod"),
+            state="withdrawn",
+            expires=now_dt + timedelta(hours=1),
+        ),
+    )
+    reader = ReaderCapabilities(
+        reader_id="agent:dest-v2",
+        protocol_version=HANDOFF_V2_PROFILE,
+        capabilities=frozenset({AUTHORIZATION_RECORD_CAPABILITY}),
+        enforces_restrictions=True,
+        max_authorization_schema=1,
+    )
+
+    def _fresh_pak() -> dict:
+        return {
+            "pak_type": "handoff",
+            "authority": "llm_generated",
+            "summary": "Review deploy.yaml",
+            "source": {"platform": "tokenpak_reroute", "created_at": now_dt.isoformat()},
+            "reroute_metadata": {
+                "source_session_id": "sess-valid",
+                "objective_status": "selected",
+                "next_task": "Review deploy.yaml",
+                "request_truncated": False,
+                "follow_ups_omitted": 0,
+                "constraints_omitted": 0,
+                "attachments_omitted": 0,
+                "candidates_omitted": 0,
+                "objective_shortened": False,
+                "constraints_shortened": False,
+                "candidates_shortened": False,
+                "instructions_changed": False,
+                "uncertain_effects": [],
+            },
+        }
+
+    # 1. export_handoff_for_reader returns a deeply detached copy (mutating caller_pak
+    # afterwards MUST NOT mutate exported['reroute_metadata']).
+    caller_export = _fresh_pak()
+    exported = export_handoff_for_reader(
+        caller_export,
+        scope=Scope("proj", "ws:1", "agent:dest-v2", "rev1", "sess-valid"),
+        history=hist,
+        complete=True,
+        reader=reader,
+    )
+    caller_export["reroute_metadata"]["source_session_id"] = "sess-mutated-after-export"
+    assert exported["reroute_metadata"]["source_session_id"] == "sess-valid"
+
+    # 2. Mutating caller_pak during artifact iteration in BOTH ungated and gated
+    # ContextBridge.publish_handoff() MUST NOT alter the signed manifest's continuation_pak!
+    for gated in (False, True):
+        caller_pak = _fresh_pak()
+
+        def _mutating_artifacts():
+            caller_pak["reroute_metadata"]["source_session_id"] = "sess-tampered"
+            caller_pak["reroute_metadata"]["next_task"] = "Tampered task"
+            yield ArtifactPayload(data=b"payload", kind="text", summary="art")
+
+        kwargs: dict = {}
+        if gated:
+            kwargs = {
+                "authorization_history": hist,
+                "authorization_complete": True,
+                "target_reader": reader,
+            }
+        env = bridge.publish_handoff(
+            signer=signer,
+            recipient="agent:dest-v2",
+            scope_project="proj",
+            workspace="ws:1",
+            source_session="sess-valid",
+            revision="rev1",
+            continuation_pak=caller_pak,
+            artifacts=_mutating_artifacts(),
+            now=now_dt,
+            **kwargs,
+        )
+        assert caller_pak["reroute_metadata"]["source_session_id"] == "sess-tampered"
+        assert "sess-tampered" not in env.wire
+        assert "Tampered task" not in env.wire
+        signed_meta = json.loads(env.wire)["continuation_pak"]["reroute_metadata"]
+        assert signed_meta["source_session_id"] == "sess-valid"
+        assert signed_meta["next_task"] == "Review deploy.yaml"
