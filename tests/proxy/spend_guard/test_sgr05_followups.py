@@ -417,10 +417,13 @@ def test_item7_f1_rewritten_unclear_reply_reprompts_and_sends_nothing_in_all_mod
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
     monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
     calls = {"on": False}
-    rep = _replace_history("yes")
 
-    def hook(body: bytes, model: str, trace: Any) -> tuple[bytes, int, int, int]:
-        return rep(body, model, trace) if calls["on"] else (body, 100, 100, 0)
+    def hook(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+        if not calls["on"]:
+            return body, 100, 100, 0
+        data = json.loads(body)
+        data["messages"][-1]["content"] = "yes"
+        return json.dumps(data).encode(), 100, 100, 0
 
     r = rig(hook)
     first = _error(r.post(_request()))
@@ -453,10 +456,13 @@ def test_item7_rewritten_negative_reply_still_cancels_hold_in_all_modes(
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
     monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
     calls = {"on": False}
-    rep = _replace_history("yes")
 
-    def hook(body: bytes, model: str, trace: Any) -> tuple[bytes, int, int, int]:
-        return rep(body, model, trace) if calls["on"] else (body, 100, 100, 0)
+    def hook(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+        if not calls["on"]:
+            return body, 100, 100, 0
+        data = json.loads(body)
+        data["messages"][-1]["content"] = "yes"
+        return json.dumps(data).encode(), 100, 100, 0
 
     r = rig(hook)
     assert _error(r.post(_request()))["type"] == SOFT
@@ -601,10 +607,13 @@ def test_item7_destination_check_and_reprompt_in_all_reroute_modes(
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
     monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
     calls = {"on": False}
-    rep = _replace_history("yes")
 
-    def hook(body: bytes, model: str, trace: Any) -> tuple[bytes, int, int, int]:
-        return rep(body, model, trace) if calls["on"] else (body, 100, 100, 0)
+    def hook(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+        if not calls["on"]:
+            return body, 100, 100, 0
+        data = json.loads(body)
+        data["messages"][-1]["content"] = "yes"
+        return json.dumps(data).encode(), 100, 100, 0
 
     r = rig(hook)
     assert _error(r.post(_request()))["type"] == SOFT
@@ -959,3 +968,205 @@ def test_dr2_passthrough_costly_reply_preserves_tip_directive_and_enforces_manda
     assert parsed["reroute_skip"] is True
     if expect_max is not None:
         assert parsed["max_cost_usd"] == pytest.approx(expect_max)
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 3 regressions: concurrent hold creation & post-expiry cancellation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("mode", "hold_prompt"),
+    [
+        ("off", "Hold me please."),
+        ("advise", "Hold me please."),
+        ("enforce", "[TPK: reroute=skip] Hold me please."),
+    ],
+    ids=["off", "advise", "enforce-with-stored-skip"],
+)
+@pytest.mark.parametrize("timing", ["during-lookup", "before-evaluate"])
+@pytest.mark.parametrize(
+    "reply_text",
+    ["maybe", "[TPK: reroute=skip] What is next?"],
+    ids=["maybe", "skip-what-is-next"],
+)
+def test_dr2_r3_concurrent_hold_created_between_lookups_or_before_evaluate_never_replays(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    hold_prompt: str,
+    timing: str,
+    reply_text: str,
+):
+    """A hold created concurrently after initial lookup cannot be approved by rewritten 'yes'."""
+    import threading
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+
+    rep = _replace_history("yes")
+    created_hold: list[dict[str, Any]] = []
+    race_state = {"armed": False, "fired": False}
+
+    def hook(body: bytes, model: str, trace: Any) -> tuple[bytes, int, int, int]:
+        if b"Hello." in body:
+            return rep(body, model, trace)
+        return body, 100, 100, 0
+
+    r = rig(hook)
+
+    def create_concurrent_hold() -> None:
+        race_state["fired"] = True
+        err_holder: list[dict[str, Any]] = []
+
+        def worker() -> None:
+            err_holder.append(_error(r.post(_request(hold_prompt))))
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join(15)
+        assert not t.is_alive()
+        assert err_holder and err_holder[0]["type"] == SOFT
+        created_hold.append(err_holder[0])
+
+    orig_lookup = guard._evaluator_bodies
+    orig_eval = guard.evaluate
+
+    def spy_lookup(body: bytes, *args: Any, **kwargs: Any) -> Any:
+        result = orig_lookup(body, *args, **kwargs)
+        if (
+            timing == "during-lookup"
+            and race_state["armed"]
+            and not race_state["fired"]
+            and b"Hello." in body
+        ):
+            create_concurrent_hold()
+        return result
+
+    def wrapped_eval(body: bytes, *args: Any, **kwargs: Any) -> Any:
+        if (
+            timing == "before-evaluate"
+            and race_state["armed"]
+            and not race_state["fired"]
+            and b"Hello." in body
+        ):
+            create_concurrent_hold()
+        return orig_eval(body, *args, **kwargs)
+
+    monkeypatch.setattr(guard, "_evaluator_bodies", spy_lookup)
+    monkeypatch.setattr(guard, "evaluate", wrapped_eval)
+
+    race_state["armed"] = True
+    reply = _request(
+        messages=[
+            {"role": "user", "content": "Hello."},
+            {"role": "user", "content": reply_text},
+        ]
+    )
+    resp = r.post(reply)
+    assert len(created_hold) == 1
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+    error = _error(resp)
+    assert error["type"] == REPROMPT
+    assert error["pending_id"] == created_hold[0]["pending_id"]
+    assert stored not in r.sent
+    assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("mode", ["off", "advise", "enforce"])
+@pytest.mark.parametrize("reply_text", ["no", "[TPK: cancel]"])
+@pytest.mark.parametrize("costly_reply", [False, True], ids=["short", "costly"])
+def test_dr2_r3_rewritten_cancel_after_hold_expiry_cancels_and_revokes_session_grant(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    wrapped: bool,
+    mode: str,
+    reply_text: str,
+    costly_reply: bool,
+):
+    """Rewritten 'no' or '[TPK: cancel]' after expiry still cancels and revokes session grants."""
+    import sqlite3
+    from contextlib import closing
+
+    from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
+    from tokenpak.proxy.tokenpak_guard.contracts import RiskEstimate, TIPDirective
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    calls = {"on": False}
+
+    def hook(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+        if not calls["on"]:
+            return body, 100, 100, 0
+        data = json.loads(body)
+        data["messages"][-1]["content"] = "yes"
+        return json.dumps(data).encode(), 100, 100, 0
+
+    r = rig(hook)
+    first = _error(r.post(_request()))
+    assert first["type"] == SOFT
+
+    approvals = ContextApprovals(str(r.dir / "guard.db"))
+    key = scope_key("sess-limits", "gpt-4o", {})
+    approvals.create(
+        key,
+        TIPDirective(allow_scope="session"),
+        RiskEstimate(
+            model="gpt-4o",
+            current_context_tokens=0,
+            request_tokens=0,
+            projected_input_tokens=100,
+            projected_output_tokens=0,
+            projected_cost_usd=0.01,
+            cache_hit_ratio=0.0,
+            rates={},
+        ),
+        "grant-turn",
+        session_scope_key=scope_key("sess-limits", "", {}),
+    )
+    assert approvals.active(key)
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+
+    calls["on"] = True
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+    if costly_reply:
+        reply = _request()
+        reply["messages"].append({"role": "user", "content": reply_text})
+    else:
+        reply = _request(
+            messages=[
+                {"role": "user", "content": "Hello."},
+                {"role": "user", "content": reply_text},
+            ]
+        )
+    resp = r.post(reply)
+    assert resp.status_code == 200
+    assert (r.holds, r.sent, r.handoffs) == (["discarded"], [], [])
+    assert not approvals.active(key)
+    assert r.audits[-1] == "cancel"
+
+
+def test_dr2_r3_disabled_guard_with_wrapped_evaluate_and_mutating_hook_forwards_transformed(
+    rig, monkeypatch: pytest.MonkeyPatch
+):
+    """Disabled TokenPakGuard + wrapped evaluate + mutating hook forwards transformed bytes."""
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    def mutate(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+        data = json.loads(body)
+        data["messages"][-1]["content"] = "[TRANSFORMED] " + data["messages"][-1]["content"]
+        return json.dumps(data).encode(), 10, 10, 0
+
+    r = rig(mutate)
+    resp = r.post(_request(messages=[{"role": "user", "content": "hello"}]))
+    assert resp.status_code == 200
+    assert len(r.sent) == 1
+    assert json.loads(r.sent[0])["messages"][-1]["content"] == "[TRANSFORMED] hello"

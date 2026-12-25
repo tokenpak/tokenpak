@@ -565,22 +565,48 @@ class _EvaluatorBodies:
     control: Optional[bytes] = field(default=None, repr=False)
 
     def after_strip(
-        self, original: bytes, transformed: bytes, *, stripped: bool = True
+        self,
+        original: bytes,
+        transformed: bytes,
+        *,
+        post_strip: Optional[bytes] = None,
+        stripped: bool = True,
     ) -> _EvaluatorBodies:
-        """Keep the user's original reply private to the built-in evaluator for this hold.
+        """Keep the user's original reply private to the built-in evaluator.
 
-        The final model can find a hold that the inbound model did not see.
-        Only the scanned, transformed body and an approved hold are candidates
-        for forwarding. When a hold is open, the original client body always
-        supplies the reply intent, directive, and identity so a transform hook
-        cannot turn an unclear or negative reply into an approval.
+        When an open hold or local cancellation applies, built-in ``evaluate``
+        receives ``original`` (pre-strip, pre-transform) so hold resolution,
+        expired-hold cancellation, and session-grant revocation always honor
+        what the user actually wrote. Otherwise, built-in ``evaluate`` sees
+        ``post_strip`` (after any reroute directive strip, before hooks) while
+        fresh admission uses ``transformed``—so a transform hook cannot turn an
+        unclear reply into a concurrent hold approval, while a fresh turn's
+        already-stripped reroute directive stays stripped.
         """
         final = transformed if stripped else _strip_inbound(transformed, None, 0)[1]
+        tip = self.limits.tip_directive
+        expected = (
+            self.expected
+            if self.held is not None
+            else (
+                final
+                if not stripped
+                and final != transformed
+                and not (tip and (tip.cancel or tip.estimate_only))
+                else None
+            )
+        )
+        control: Optional[bytes] = None
+        if self.limits.cfg.enabled:
+            if self.held is not None or self.local_reply:
+                control = original
+            else:
+                control = post_strip if post_strip is not None else original
         return replace(
             self,
             stripped=final,
-            expected=self.expected if self.held is not None else None,
-            control=original if self.held is not None else None,
+            expected=expected,
+            control=control,
         )
 
     def run(
@@ -664,11 +690,32 @@ def _evaluator_bodies(
     hold, resent, tip, stripped, reply_at = _inbound_hold(
         store, approvals, body, model, session_id, headers
     )
+    expired_hold = hold is not None and hold.status == "pending" and hold.expires_at <= time.time()
     if hold is not None and (hold.status != "pending" or hold.expires_at <= time.time()):
         hold = None
     expected = None
     local_reply = False
     if hold is None:
+        if not resent and tip and tip.cancel:
+            local_reply = bool(
+                expired_hold
+                or tip.bare
+                or (
+                    not _subagent(headers)
+                    and (
+                        store.latest_hold(session_id, headers=headers) is not None
+                        or store.latest_hold(session_id, model=model, headers={}) is not None
+                    )
+                )
+            )
+        elif expired_hold and parse_intent(stripped, reply_at) == Intent.NEGATIVE:
+            local_reply = True
+        elif (
+            not _subagent(headers)
+            and parse_intent(stripped) == Intent.NEGATIVE
+            and store.latest_hold(session_id, model=model, headers={}) is not None
+        ):
+            local_reply = True
         if stripped != body and not (tip and (tip.cancel or tip.estimate_only)):
             expected = stripped
         # A wrapped evaluator sees the stripped fresh request. Do not copy
@@ -1996,6 +2043,13 @@ def evaluate(
         _spent=spent,
     )
     if prep.outcome is not None:
+        if (
+            replaced is not None
+            and replaced.final_body is not None
+            and prep.outcome.kind == "forward"
+            and prep.outcome.body == body
+        ):
+            return replace(prep.outcome, body=replaced.final_body)
         return prep.outcome
     assert prep.context is not None
     if replaced is not None and replaced.before_replay is not None:
