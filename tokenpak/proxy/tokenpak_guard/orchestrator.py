@@ -112,6 +112,7 @@ class _ReplacedRun:
     request: tuple[bytes, str, str, dict[str, str]]
     released: list[str]
     before_replay: Optional[Callable[[InboundGuardContext], Optional[GuardOutcome]]] = None
+    final_body: Optional[bytes] = None
 
 
 # While the proxy runs a replaced ``evaluate``: the body, model, session and
@@ -563,19 +564,23 @@ class _EvaluatorBodies:
     released: list[str] = field(default_factory=list)
     control: Optional[bytes] = field(default=None, repr=False)
 
-    def after_strip(self, original: bytes, transformed: bytes) -> _EvaluatorBodies:
-        """Keep a control reply private to the built-in evaluator for this hold.
+    def after_strip(
+        self, original: bytes, transformed: bytes, *, stripped: bool = True
+    ) -> _EvaluatorBodies:
+        """Keep the user's original reply private to the built-in evaluator for this hold.
 
         The final model can find a hold that the inbound model did not see.
         Only the scanned, transformed body and an approved hold are candidates
-        for forwarding. The original provides the directive and reply identity.
+        for forwarding. When a hold is open, the original client body always
+        supplies the reply intent, directive, and identity so a transform hook
+        cannot turn an unclear or negative reply into an approval.
         """
-        use_control = self.held is not None and (self.expected is not None or self.local_reply)
+        final = transformed if stripped else _strip_inbound(transformed, None, 0)[1]
         return replace(
             self,
-            stripped=transformed,
+            stripped=final,
             expected=self.expected if self.held is not None else None,
-            control=original if use_control else None,
+            control=original if self.held is not None else None,
         )
 
     def run(
@@ -594,11 +599,13 @@ class _EvaluatorBodies:
         The built-in one decides this request, whatever a wrapper passes to it.
         """
         request = self.control if self.control is not None else body
+        final_body = self.stripped if self.control is not None else None
         token = _REPLACED.set(
             _ReplacedRun(
                 request=(request, model, session_id, dict(headers)),
                 released=self.released,
                 before_replay=before_replay,
+                final_body=final_body,
             )
         )
         try:
@@ -1995,9 +2002,16 @@ def evaluate(
         refusal = replaced.before_replay(prep.context)
         if refusal is not None:
             return refusal
+    final_body = prep.context.forward_body
+    if (
+        replaced is not None
+        and replaced.final_body is not None
+        and prep.context.scope_replay is None
+    ):
+        final_body = replaced.final_body
     outcome = _admit_final(
         prep.context,
-        prep.context.forward_body,
+        final_body,
         model,
         target_url=target_url,
         _spent=spent,

@@ -4247,8 +4247,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         if _sg_durable_guard
                         else {}
                     )
+                    # Evaluate against the original client body first so that
+                    # whenever an open hold exists on the final model, built-in
+                    # evaluate always sees the user's real reply rather than a
+                    # hook-rewritten body (e.g. unclear -> 'yes'). For a fresh
+                    # transformed request without a pre-strip skip command,
+                    # compute expected stripped bytes on the final body.
+                    _sg_orig = (
+                        _sg_wrapped_command if _sg_wrapped_command is not None else _sg_received
+                    )
                     _sg_bodies = _sg_mod._evaluator_bodies(
-                        _sg_wrapped_command if _sg_wrapped_command is not None else body,
+                        _sg_orig,
                         _sg_guard_model,
                         _sg_session,
                         dict(self.headers),
@@ -4257,38 +4266,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     if not isinstance(_sg_bodies, _sg_mod.GuardOutcome):
                         if _sg_wrapped_command is not None:
                             _sg_bodies = _sg_bodies.after_strip(_sg_wrapped_command, body)
-                            # When after_strip does not keep the pre-strip command
-                            # private for built-in evaluate (control is None), the
-                            # evaluator receives the post-transform `body`. Re-check
-                            # `body` so a hook-rewritten reply (e.g. unclear -> 'yes')
-                            # is judged on what the evaluator actually receives, while
-                            # preserving a fresh request's pre-strip skip directive
-                            # when no hold applies.
-                            if _sg_bodies.control is None:
-                                _sg_actual = _sg_mod._evaluator_bodies(
+                        elif body != _sg_received:
+                            if _sg_bodies.held is not None:
+                                _sg_bodies = _sg_bodies.after_strip(
+                                    _sg_received, body, stripped=False
+                                )
+                            else:
+                                _sg_bodies = _sg_mod._evaluator_bodies(
                                     body,
                                     _sg_guard_model,
                                     _sg_session,
                                     dict(self.headers),
                                     **_sg_config,
                                 )
-                                if isinstance(_sg_actual, _sg_mod.GuardOutcome):
-                                    _sg_bodies = _sg_actual
-                                elif _sg_actual.held is not None:
-                                    if (
-                                        _sg_actual.limits.tip_directive is None
-                                        and _sg_bodies.limits.tip_directive is not None
-                                    ):
-                                        from dataclasses import replace as _sg_replace
-
-                                        _sg_actual = _sg_replace(
-                                            _sg_actual,
-                                            limits=_sg_replace(
-                                                _sg_actual.limits,
-                                                tip_directive=_sg_bodies.limits.tip_directive,
-                                            ),
-                                        )
-                                    _sg_bodies = _sg_actual
                         if not isinstance(_sg_bodies, _sg_mod.GuardOutcome):
                             _sg_wrapped_hold = _sg_bodies.held is not None
                 except Exception as _sg_lookup_error:
