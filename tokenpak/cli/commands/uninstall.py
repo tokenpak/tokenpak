@@ -1092,11 +1092,8 @@ def _run_interval_and_reference_closure(
     # monotonic causal paths down to any `{}` boundary execute before older nodes.
     queue: list[tuple[int, int, Path, Optional[int]]] = []
     heap_seq = 0
-    pending_zero_node_intervals: list[
+    zero_node_specs: list[
         tuple[
-            int,
-            int,
-            int,
             Optional[int],
             Optional[int],
             tuple[frozenset[str], set[str], dict[str, Any], bool, tuple[str, ...]],
@@ -1138,25 +1135,6 @@ def _run_interval_and_reference_closure(
                 covered_zero_upper = 0
             elif not covered_zero_all and upper_ts > covered_zero_upper:
                 covered_zero_upper = upper_ts
-
-    def _push_zero_node(
-        upper_ts: Optional[int],
-        lb: Optional[int],
-        direct_spec: tuple[frozenset[str], set[str], dict[str, Any], bool, tuple[str, ...]],
-    ) -> None:
-        nonlocal zero_heap_seq
-        zero_heap_seq += 1
-        heapq.heappush(
-            pending_zero_node_intervals,
-            (
-                0 if upper_ts is None else 1,
-                -(upper_ts or 0),
-                zero_heap_seq,
-                upper_ts,
-                lb,
-                direct_spec,
-            ),
-        )
 
     def _push_zero_interval(upper_ts: Optional[int], lb: Optional[int]) -> None:
         nonlocal zero_heap_seq, scheduled_zero_set, scheduled_zero_lb
@@ -1361,9 +1339,11 @@ def _run_interval_and_reference_closure(
         lower_ts = int(hop_stamp)
         eff_node_lb = _effective_lb(node_lower_bound)
         if lower_ts == 0:
-            # R24-B4 / R25-B3: Defer zero-origin intervals until nonzero references
-            # discover reachable `{}` boundaries first.
-            _push_zero_node(upper_ts, eff_node_lb, direct_spec)
+            # R24-B4 / R25-B3 / R27-B1: Defer zero-origin interval indexing until
+            # nonzero references discover reachable `{}` boundaries first, while
+            # keeping `direct_spec` active immediately for any popped candidate.
+            zero_node_specs.append((eff_node_lb, upper_ts, direct_spec))
+            _push_zero_interval(upper_ts, eff_node_lb)
             continue
         effective_lower = max(lower_ts, eff_node_lb) if eff_node_lb is not None else lower_ts
         lo = bisect.bisect_right(stamped_ts, effective_lower)
@@ -1428,36 +1408,7 @@ def _run_interval_and_reference_closure(
     # 3. Single O(N) inverted-index newest-first max-heap fixed-point loop.
     # Always drain nonzero reference hops before expanding zero-origin intervals
     # so any reachable `{}` boundary tightens `known_empty_ts` first (R24-B4/R25-B3).
-    while queue or pending_zero_node_intervals or pending_zero_intervals:
-        if not queue and pending_zero_node_intervals:
-            _p, _nu, _seq, z_upper, z_lb, direct_spec = heapq.heappop(pending_zero_node_intervals)
-            eff_node_lb = _effective_lb(z_lb)
-            effective_lower = max(0, eff_node_lb) if eff_node_lb is not None else 0
-            lo = bisect.bisect_right(stamped_ts, effective_lower)
-            hi = bisect.bisect_left(stamped_ts, z_upper) if z_upper is not None else n_stamped
-            if lo < hi:
-                to_index: list[tuple[int, Path]] = []
-                already_expanded: list[tuple[int, Path]] = []
-                for idx in range(lo, hi):
-                    ts, cand = stamped_files[idx]
-                    c_key = _evidence_key(cand.name)
-                    observed.setdefault(c_key, "<enumerated>")
-                    if c_key in expanded_keys:
-                        already_expanded.append((ts, cand))
-                    else:
-                        direct_specs_by_cand.setdefault(c_key, []).append(direct_spec)
-                    if next_unindexed[idx] == idx:
-                        next_unindexed[idx] = _find_next(idx + 1)
-                        to_index.append((ts, cand))
-                for cand_ts, cand in already_expanded:
-                    meta_c = _try_get_doc_meta(cand_ts, cand)
-                    if meta_c is not None:
-                        doc_c, c_s, o_s = meta_c
-                        _check_direct_spec(cand_ts, cand, doc_c, c_s, o_s, direct_spec)
-                for ts, cand in reversed(to_index):
-                    _index_candidate(ts, cand, eff_node_lb)
-            _mark_zero_covered(z_upper, eff_node_lb)
-            continue
+    while queue or pending_zero_intervals:
         if not queue:
             _p, _nu, _seq, z_upper, z_lb = heapq.heappop(pending_zero_intervals)
             eff_z_lb = _effective_lb(z_lb)
@@ -1484,24 +1435,54 @@ def _run_interval_and_reference_closure(
             continue
         ref_doc, c_stamps, o_stamps = meta
 
-        # Enforce any direct-interval `missing_owned` checks (deferred by `ref_ts`).
+        # R27-B1: Pre-validate complete candidate self-validity (direct-spec ownership,
+        # strict monotonicity across ALL nonzero references, and receipt consistency)
+        # BEFORE activating `ref_ts`, updating `timeline_out`, or expanding any children.
+        err_count_before = len(deferred_errors)
         for direct_spec in direct_specs_by_cand.pop(bak_key, ()):
             _check_direct_spec(ref_ts, bak, ref_doc, c_stamps, o_stamps, direct_spec)
+        for z_spec_lb, z_spec_upper, z_direct_spec in zero_node_specs:
+            if ref_ts > (z_spec_lb or 0) and (z_spec_upper is None or ref_ts < z_spec_upper):
+                _check_direct_spec(ref_ts, bak, ref_doc, c_stamps, o_stamps, z_direct_spec)
 
-        ref_env = ref_doc.get("env")
-        ref_env_dict = ref_env if isinstance(ref_env, dict) else {}
+        all_child_stamps = sorted(c_stamps | o_stamps, key=int, reverse=True)
+        for child_stamp in all_child_stamps:
+            if child_stamp != "0" and int(child_stamp) >= ref_ts:
+                deferred_errors.append(
+                    (
+                        ref_ts,
+                        on_error(
+                            f"non-monotonic backup link from {bak.name} to "
+                            f"{settings_path.name}.bak.{child_stamp}",
+                            f"{settings_path.name}.bak.{child_stamp}",
+                        ),
+                    )
+                )
+
+        cand_aux_digests: list[tuple[Optional[int], str, str, str]] = []
+        cand_unverified_openai: list[tuple[Optional[int], str]] = []
         if ref_doc:
             _collect_unconditional_receipts(
                 ref_doc,
                 bak.name,
                 settings_path,
                 eff_lb,
-                auxiliary_digests_out,
-                unverified_openai_out,
+                cand_aux_digests,
+                cand_unverified_openai,
                 on_error,
                 source_ts=ref_ts,
                 deferred_errors=deferred_errors,
             )
+
+        if len(deferred_errors) > err_count_before:
+            # Self-invalid candidate MUST NOT activate its timestamp, commit
+            # timeline/obligations, or expand references that could suppress its error.
+            continue
+
+        auxiliary_digests_out.extend(cand_aux_digests)
+        unverified_openai_out.extend(cand_unverified_openai)
+        ref_env = ref_doc.get("env")
+        ref_env_dict = ref_env if isinstance(ref_env, dict) else {}
         timeline_out.append((ref_ts, ref_doc, ref_env_dict, bak.name))
 
         # Preserve exact suffix identity (e.g. "02000" vs "2000", R23-B3).
@@ -1514,24 +1495,12 @@ def _run_interval_and_reference_closure(
 
         # Sort children descending so a direct `{}` boundary child (e.g. `2000`)
         # tightens `known_empty_ts` BEFORE sibling `"0"` or older references run.
-        for child_stamp in sorted(c_stamps | o_stamps, key=int, reverse=True):
+        for child_stamp in all_child_stamps:
             if child_stamp == "0":
                 _activate_stamp("0")
                 _push_zero_interval(ref_ts, eff_lb)
                 continue
             child_ts = int(child_stamp)
-            if child_ts >= ref_ts:
-                deferred_errors.append(
-                    (
-                        ref_ts,
-                        on_error(
-                            f"non-monotonic backup link from {bak.name} to "
-                            f"{settings_path.name}.bak.{child_stamp}",
-                            f"{settings_path.name}.bak.{child_stamp}",
-                        ),
-                    )
-                )
-                continue
             cur_eff_lb = _effective_lb(eff_lb)
             if cur_eff_lb is not None and child_ts < cur_eff_lb:
                 # R25-B1: Preserve the clamped active portion `(cur_eff_lb, ref_ts)` and
