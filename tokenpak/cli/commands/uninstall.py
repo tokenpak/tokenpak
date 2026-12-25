@@ -1094,36 +1094,96 @@ def _run_interval_and_reference_closure(
     heap_seq = 0
     pending_zero_node_intervals: list[
         tuple[
+            int,
+            int,
+            int,
             Optional[int],
             Optional[int],
             tuple[frozenset[str], set[str], dict[str, Any], bool, tuple[str, ...]],
         ]
     ] = []
-    pending_zero_intervals: list[tuple[Optional[int], Optional[int]]] = []
+    pending_zero_intervals: list[tuple[int, int, int, Optional[int], Optional[int]]] = []
+    zero_heap_seq = 0
+    # Track highest covered / scheduled zero-origin interval to coalesce redundant
+    # `(0, upper)` intervals in O(log N) instead of quadratic list scans (R26-B2).
+    covered_zero_set = False
+    covered_zero_lb: Optional[int] = None
+    covered_zero_all = False
+    covered_zero_upper = 0
+    scheduled_zero_set = False
+    scheduled_zero_lb: Optional[int] = None
+    scheduled_zero_all = False
+    scheduled_zero_upper = 0
 
-    def _pop_highest_zero_node() -> tuple[
-        Optional[int],
-        Optional[int],
-        tuple[frozenset[str], set[str], dict[str, Any], bool, tuple[str, ...]],
-    ]:
-        best_idx = max(
-            range(len(pending_zero_node_intervals)),
-            key=lambda i: (
-                pending_zero_node_intervals[i][0] is None,
-                pending_zero_node_intervals[i][0] or 0,
+    def _lb_covers(existing_lb: Optional[int], new_lb: Optional[int]) -> bool:
+        return existing_lb is None or (new_lb is not None and new_lb >= existing_lb)
+
+    def _zero_is_covered(upper_ts: Optional[int], eff_lb: Optional[int]) -> bool:
+        if not covered_zero_set or not _lb_covers(covered_zero_lb, eff_lb):
+            return False
+        return covered_zero_all or (upper_ts is not None and upper_ts <= covered_zero_upper)
+
+    def _mark_zero_covered(upper_ts: Optional[int], eff_lb: Optional[int]) -> None:
+        nonlocal covered_zero_set, covered_zero_lb, covered_zero_all, covered_zero_upper
+        if not covered_zero_set:
+            covered_zero_set = True
+            covered_zero_lb = eff_lb
+            covered_zero_all = upper_ts is None
+            covered_zero_upper = upper_ts or 0
+            return
+        if _lb_covers(eff_lb, covered_zero_lb):
+            covered_zero_lb = eff_lb
+            if upper_ts is None:
+                covered_zero_all = True
+                covered_zero_upper = 0
+            elif not covered_zero_all and upper_ts > covered_zero_upper:
+                covered_zero_upper = upper_ts
+
+    def _push_zero_node(
+        upper_ts: Optional[int],
+        lb: Optional[int],
+        direct_spec: tuple[frozenset[str], set[str], dict[str, Any], bool, tuple[str, ...]],
+    ) -> None:
+        nonlocal zero_heap_seq
+        zero_heap_seq += 1
+        heapq.heappush(
+            pending_zero_node_intervals,
+            (
+                0 if upper_ts is None else 1,
+                -(upper_ts or 0),
+                zero_heap_seq,
+                upper_ts,
+                lb,
+                direct_spec,
             ),
         )
-        return pending_zero_node_intervals.pop(best_idx)
 
-    def _pop_highest_zero_interval() -> tuple[Optional[int], Optional[int]]:
-        best_idx = max(
-            range(len(pending_zero_intervals)),
-            key=lambda i: (
-                pending_zero_intervals[i][0] is None,
-                pending_zero_intervals[i][0] or 0,
-            ),
+    def _push_zero_interval(upper_ts: Optional[int], lb: Optional[int]) -> None:
+        nonlocal zero_heap_seq, scheduled_zero_set, scheduled_zero_lb
+        nonlocal scheduled_zero_all, scheduled_zero_upper
+        eff_lb = _effective_lb(lb)
+        if _zero_is_covered(upper_ts, eff_lb):
+            return
+        if scheduled_zero_set and _lb_covers(scheduled_zero_lb, eff_lb):
+            if scheduled_zero_all or (upper_ts is not None and upper_ts <= scheduled_zero_upper):
+                return
+        if not scheduled_zero_set:
+            scheduled_zero_set = True
+            scheduled_zero_lb = eff_lb
+            scheduled_zero_all = upper_ts is None
+            scheduled_zero_upper = upper_ts or 0
+        elif _lb_covers(eff_lb, scheduled_zero_lb):
+            scheduled_zero_lb = eff_lb
+            if upper_ts is None:
+                scheduled_zero_all = True
+                scheduled_zero_upper = 0
+            elif not scheduled_zero_all and upper_ts > scheduled_zero_upper:
+                scheduled_zero_upper = upper_ts
+        zero_heap_seq += 1
+        heapq.heappush(
+            pending_zero_intervals,
+            (0 if upper_ts is None else 1, -(upper_ts or 0), zero_heap_seq, upper_ts, eff_lb),
         )
-        return pending_zero_intervals.pop(best_idx)
 
     def _push_queue(ts: int, bak: Path, lb: Optional[int]) -> None:
         nonlocal heap_seq
@@ -1209,11 +1269,15 @@ def _run_interval_and_reference_closure(
                 _push_queue(c_ts, c_path, c_lb)
 
     def _index_candidate(ts: int, cand: Path, cand_lb: Optional[int]) -> None:
-        _record_ts_collision(ts)
         c_key = _evidence_key(cand.name)
         if c_key in indexed_keys:
             return
         indexed_keys.add(c_key)
+        if _has_ts_collision(ts):
+            _record_ts_collision(ts)
+            # R26-B1: Never index, queue, or activate provenance from an ambiguous
+            # colliding candidate so it cannot indirectly establish its own exclusion.
+            return
         meta = _try_get_doc_meta(ts, cand)
         if meta is None:
             return
@@ -1299,7 +1363,7 @@ def _run_interval_and_reference_closure(
         if lower_ts == 0:
             # R24-B4 / R25-B3: Defer zero-origin intervals until nonzero references
             # discover reachable `{}` boundaries first.
-            pending_zero_node_intervals.append((upper_ts, eff_node_lb, direct_spec))
+            _push_zero_node(upper_ts, eff_node_lb, direct_spec)
             continue
         effective_lower = max(lower_ts, eff_node_lb) if eff_node_lb is not None else lower_ts
         lo = bisect.bisect_right(stamped_ts, effective_lower)
@@ -1329,7 +1393,7 @@ def _run_interval_and_reference_closure(
             if ref_ts == 0:
                 # R24-B2 / R24-B4 / R25-B3: Defer zero-origin interval until nonzero refs
                 # discover reachable `{}` boundaries first.
-                pending_zero_intervals.append((src_ts, eff_lb))
+                _push_zero_interval(src_ts, eff_lb)
             else:
                 # R25-B1: Clamped active interval from a crossing cross-channel reference.
                 clamped_interval_seeds.append((src_ts, ref_ts, eff_lb))
@@ -1343,11 +1407,16 @@ def _run_interval_and_reference_closure(
             # excluding the obsolete target `ref_ts < eff_lb` itself.
             _register_dynamic_interval(ref_ts, src_ts, eff_lb)
             continue
-        _record_ts_collision(ref_ts)
+        if _has_ts_collision(ref_ts):
+            _record_ts_collision(ref_ts)
+            # R26-B1: Preserve interval `(ref_ts, src_ts)` from non-colliding parent
+            # `src_ts`, but never read or expand the ambiguous colliding target.
+            _register_dynamic_interval(ref_ts, src_ts, eff_lb)
+            continue
         meta_seed = _try_get_doc_meta(ref_ts, ref_path)
         if meta_seed is not None:
             ref_doc_seed, _c_s_seed, _o_s_seed = meta_seed
-            if not ref_doc_seed and ref_ts > 0 and not _has_ts_collision(ref_ts):
+            if not ref_doc_seed and ref_ts > 0:
                 known_empty_ts = ref_ts if known_empty_ts is None else max(known_empty_ts, ref_ts)
                 eff_lb = _effective_lb(eff_lb)
         _register_dynamic_interval(ref_ts, src_ts, eff_lb)
@@ -1361,7 +1430,7 @@ def _run_interval_and_reference_closure(
     # so any reachable `{}` boundary tightens `known_empty_ts` first (R24-B4/R25-B3).
     while queue or pending_zero_node_intervals or pending_zero_intervals:
         if not queue and pending_zero_node_intervals:
-            z_upper, z_lb, direct_spec = _pop_highest_zero_node()
+            _p, _nu, _seq, z_upper, z_lb, direct_spec = heapq.heappop(pending_zero_node_intervals)
             eff_node_lb = _effective_lb(z_lb)
             effective_lower = max(0, eff_node_lb) if eff_node_lb is not None else 0
             lo = bisect.bisect_right(stamped_ts, effective_lower)
@@ -1387,10 +1456,14 @@ def _run_interval_and_reference_closure(
                         _check_direct_spec(cand_ts, cand, doc_c, c_s, o_s, direct_spec)
                 for ts, cand in reversed(to_index):
                     _index_candidate(ts, cand, eff_node_lb)
+            _mark_zero_covered(z_upper, eff_node_lb)
             continue
         if not queue:
-            z_upper, z_lb = _pop_highest_zero_interval()
-            _register_dynamic_interval(0, z_upper, z_lb)
+            _p, _nu, _seq, z_upper, z_lb = heapq.heappop(pending_zero_intervals)
+            eff_z_lb = _effective_lb(z_lb)
+            if not _zero_is_covered(z_upper, eff_z_lb):
+                _register_dynamic_interval(0, z_upper, eff_z_lb)
+                _mark_zero_covered(z_upper, eff_z_lb)
             continue
         neg_ts, _seq, bak, ref_lb = heapq.heappop(queue)
         ref_ts = -neg_ts
@@ -1400,7 +1473,10 @@ def _run_interval_and_reference_closure(
             continue
         if eff_lb is not None and ref_ts < eff_lb:
             continue
-        _record_ts_collision(ref_ts)
+        if _has_ts_collision(ref_ts):
+            _record_ts_collision(ref_ts)
+            # R26-B1: Never expand, activate stamps, or follow children from a colliding candidate.
+            continue
         expanded_keys.add(bak_key)
 
         meta = _try_get_doc_meta(ref_ts, bak)
@@ -1441,7 +1517,7 @@ def _run_interval_and_reference_closure(
         for child_stamp in sorted(c_stamps | o_stamps, key=int, reverse=True):
             if child_stamp == "0":
                 _activate_stamp("0")
-                pending_zero_intervals.append((ref_ts, _effective_lb(eff_lb)))
+                _push_zero_interval(ref_ts, eff_lb)
                 continue
             child_ts = int(child_stamp)
             if child_ts >= ref_ts:
@@ -1463,12 +1539,18 @@ def _run_interval_and_reference_closure(
                 _activate_stamp(child_stamp)
                 _register_dynamic_interval(child_ts, ref_ts, cur_eff_lb)
                 continue
-            _record_ts_collision(child_ts)
+            if _has_ts_collision(child_ts):
+                _record_ts_collision(child_ts)
+                # R26-B1: Preserve interval `(child_ts, ref_ts)` from non-colliding parent
+                # `ref_ts`, but never read, expand, or enqueue the colliding child itself.
+                _activate_stamp(child_stamp)
+                _register_dynamic_interval(child_ts, ref_ts, cur_eff_lb)
+                continue
             child_bak = settings_path.with_name(f"{settings_path.name}.bak.{child_stamp}")
             child_meta = _try_get_doc_meta(child_ts, child_bak)
             if child_meta is not None:
                 child_doc, _c_s, _o_s = child_meta
-                if not child_doc and child_ts > 0 and not _has_ts_collision(child_ts):
+                if not child_doc and child_ts > 0:
                     known_empty_ts = (
                         child_ts if known_empty_ts is None else max(known_empty_ts, child_ts)
                     )
