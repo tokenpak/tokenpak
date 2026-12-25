@@ -2631,10 +2631,13 @@ def test_guard_config_changed_or_unavailable_between_plan_and_apply_refuses_vacu
     with closing(sqlite3.connect(notes_db)) as conn:
         assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-my-rowid")]
 
-    # Direct tidy_database() call even after YAML is gone still refuses unrelated non-default DB!
+    # Direct tidy_database() call even after YAML changed/deleted/corrupted still refuses!
     deleted, freed, problem = _cleanup_plan.tidy_database(notes_db)
     assert deleted == 0 and freed == 0
-    assert "no Guard tables" in problem
+    if mutation == "corrupted":
+        assert "is unavailable" in problem
+    else:
+        assert "no Guard tables" in problem
     with closing(sqlite3.connect(notes_db)) as conn:
         assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-my-rowid")]
 
@@ -2810,3 +2813,303 @@ def test_hot_rollback_journal_fails_closed_without_staging_sensitive_bytes(tmp_p
     assert tempdir_calls == [], "hot rollback journal must never be staged to temp disk"
     after = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (hot_db, hot_journal)}
     assert after == before, "hot rollback journal probe must leave source files byte-identical"
+
+
+@pytest.mark.parametrize("via", ["yaml", "env"])
+def test_dotdot_path_aliases_enforce_guard_verification_across_yaml_env_and_direct_tidy(
+    tmp_path, monkeypatch, capsys, via
+):
+    """R10-B1: '..' path aliases (companion/../monitor.db) merge roles and block row deletion & VACUUM."""
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core import config_loader
+    from tokenpak.core.runtime import _cleanup_plan, lifecycle
+
+    home = tmp_path / "home"
+    (home / "companion").mkdir(parents=True)
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port: False)
+    monkeypatch.setattr(_cleanup_plan, "running_programs", lambda: "some program")
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    cfg = home / "config.yaml"
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(cfg))
+
+    def configure_guard(alias_str: str) -> None:
+        if via == "yaml":
+            monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+            cfg.write_text(f"spend_guard:\n  audit_db_path: {alias_str}\n", encoding="utf-8")
+        else:
+            cfg.write_text("port: 8766\n", encoding="utf-8")
+            monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", alias_str)
+        monkeypatch.setattr(config_loader, "_config", None)
+
+    # 1. Rows-only cleanup on low-free-space monitor.db aliased via companion/../monitor.db.
+    ledger_db = home / "monitor.db"
+    with closing(sqlite3.connect(ledger_db, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE requests(timestamp TEXT)")
+        conn.execute("INSERT INTO requests VALUES ('2001-01-01T00:00:00')")
+        conn.execute("CREATE TABLE notes(text TEXT)")
+        conn.execute("INSERT INTO notes(rowid, text) VALUES (42, 'keep-rows-only')")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    ledger_alias = (home / "companion" / ".." / "monitor.db").as_posix()
+    configure_guard(ledger_alias)
+
+    planned = _cleanup_plan._planned_databases_for(ledger_db)
+    assert len(planned) == 1
+    assert planned[0].roles == frozenset({"ledger", "guard_configured"})
+
+    rc_rows = cleanup.run_cleanup(apply=True, yes=True, older_than="30d", output_json=True)
+    assert rc_rows == 1
+    capsys.readouterr()
+    with closing(sqlite3.connect(ledger_db)) as conn:
+        assert conn.execute("SELECT timestamp FROM requests").fetchall() == [
+            ("2001-01-01T00:00:00",)
+        ]
+        assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-rows-only")]
+
+    # 2. Ledger compaction + rows deletion on 3 MiB free-space monitor.db with '..' alias.
+    with closing(sqlite3.connect(ledger_db, isolation_level=None)) as conn:
+        conn.execute("CREATE TABLE filler(blob BLOB)")
+        conn.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+        conn.execute("DROP TABLE filler")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    rc_ledger = cleanup.run_cleanup(apply=True, yes=True, older_than="30d", output_json=True)
+    assert rc_ledger == 1
+    capsys.readouterr()
+    with closing(sqlite3.connect(ledger_db)) as conn:
+        assert conn.execute("SELECT timestamp FROM requests").fetchall() == [
+            ("2001-01-01T00:00:00",)
+        ]
+        assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-rows-only")]
+
+    # 3. Direct tidy_database() with canonical path while Guard points at '..' alias!
+    deleted, freed, prob = _cleanup_plan.tidy_database(ledger_db)
+    assert deleted == 0 and freed == 0 and "no Guard tables" in prob
+    with pytest.raises(OSError, match="no Guard tables"):
+        _cleanup_plan.tidy_database(ledger_db, first_day="2020-01-01")
+    with closing(sqlite3.connect(ledger_db)) as conn:
+        assert conn.execute("SELECT timestamp FROM requests").fetchall() == [
+            ("2001-01-01T00:00:00",)
+        ]
+        assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-rows-only")]
+
+    # 4. Journal compaction on companion/journal.db aliased via companion/../companion/journal.db.
+    ledger_db.unlink()
+    journal_db = home / "companion" / "journal.db"
+    with closing(sqlite3.connect(journal_db, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE notes(text TEXT)")
+        conn.execute("INSERT INTO notes(rowid, text) VALUES (42, 'keep-journal-alias')")
+        conn.execute("CREATE TABLE filler(blob BLOB)")
+        conn.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+        conn.execute("DROP TABLE filler")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    journal_alias = (home / "companion" / ".." / "companion" / "journal.db").as_posix()
+    configure_guard(journal_alias)
+    rc_journal = cleanup.run_cleanup(apply=True, yes=True, older_than=None, output_json=True)
+    assert rc_journal == 1
+    capsys.readouterr()
+    with closing(sqlite3.connect(journal_db)) as conn:
+        assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [
+            (42, "keep-journal-alias")
+        ]
+
+
+@pytest.mark.parametrize("target_kind", ["ledger", "journal", "journal_broken_yaml"])
+def test_newly_configured_guard_overlap_between_plan_and_apply_refuses_mutation(
+    tmp_path, monkeypatch, capsys, target_kind
+):
+    """R10-B2: mutating YAML between plan and apply onto a planned ledger or journal refuses before mutation."""
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core import config_loader
+    from tokenpak.core.runtime import _cleanup_plan, lifecycle
+
+    home = tmp_path / "home"
+    (home / "companion").mkdir(parents=True)
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port: False)
+    monkeypatch.setattr(_cleanup_plan, "running_programs", lambda: "some program")
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    cfg = home / "config.yaml"
+    cfg.write_text("port: 8766\n", encoding="utf-8")
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(cfg))
+    monkeypatch.setattr(config_loader, "_config", None)
+
+    if target_kind == "ledger":
+        db_path = home / "monitor.db"
+        older_than = "30d"
+        with closing(sqlite3.connect(db_path, isolation_level=None)) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("CREATE TABLE requests(timestamp TEXT)")
+            conn.execute("INSERT INTO requests VALUES ('2001-01-01T00:00:00')")
+            conn.execute("CREATE TABLE notes(text TEXT)")
+            conn.execute("INSERT INTO notes(rowid, text) VALUES (42, 'keep-newly-guarded')")
+            conn.execute("CREATE TABLE filler(blob BLOB)")
+            conn.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+            conn.execute("DROP TABLE filler")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    else:
+        db_path = home / "companion" / "journal.db"
+        older_than = None
+        with closing(sqlite3.connect(db_path, isolation_level=None)) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("CREATE TABLE notes(text TEXT)")
+            conn.execute("INSERT INTO notes(rowid, text) VALUES (42, 'keep-newly-guarded')")
+            conn.execute("CREATE TABLE filler(blob BLOB)")
+            conn.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+            conn.execute("DROP TABLE filler")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    real_do = cleanup._do
+
+    def mutate_yaml_before_apply(targets, first_day, stop):
+        if target_kind == "journal_broken_yaml":
+            cfg.write_text("spend_guard: [unclosed\n", encoding="utf-8")
+        else:
+            cfg.write_text(
+                f"spend_guard:\n  audit_db_path: {db_path.as_posix()}\n", encoding="utf-8"
+            )
+        config_loader._config = None
+        return real_do(targets, first_day, stop)
+
+    monkeypatch.setattr(cleanup, "_do", mutate_yaml_before_apply)
+
+    rc = cleanup.run_cleanup(apply=True, yes=True, older_than=older_than, output_json=True)
+    assert rc == 1
+    receipt = json.loads(capsys.readouterr().out)
+    affected = [t for t in receipt["targets"] if Path(t["path"]) == db_path]
+    assert affected and all(t["outcome"] == "failed" for t in affected)
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [
+            (42, "keep-newly-guarded")
+        ]
+        if target_kind == "ledger":
+            assert conn.execute("SELECT timestamp FROM requests").fetchall() == [
+                ("2001-01-01T00:00:00",)
+            ]
+
+
+def test_clean_persist_rollback_journal_keeps_preferred_ledger_while_hot_journal_fails_closed(
+    tmp_path, monkeypatch, capsys
+):
+    """R10-P1: cleanly committed PERSIST journal stays preferred with zero staging; hot/corrupt header fails closed."""
+    import hashlib
+
+    from tokenpak import _paths
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.proxy import config as proxy_cfg
+    from tokenpak.proxy import monitor as proxy_monitor
+    from tokenpak.proxy.server import ProxyServer
+
+    fake_home = tmp_path / "userhome"
+    canonical = fake_home / ".tpk"
+    legacy_dir = fake_home / ".tokenpak"
+    canonical.mkdir(parents=True)
+    legacy_dir.mkdir(parents=True)
+
+    pref_db = canonical / "monitor.db"
+    pref_journal = canonical / "monitor.db-journal"
+    fallback_db = legacy_dir / "monitor.db"
+
+    # Build healthy fallback ledger and healthy PERSIST-mode preferred ledger (non-empty zero-header journal).
+    proxy_monitor.Monitor(fallback_db)
+    with closing(sqlite3.connect(pref_db, isolation_level=None)) as conn:
+        assert conn.execute("PRAGMA journal_mode=PERSIST").fetchone() == ("persist",)
+        conn.execute("CREATE TABLE requests(timestamp TEXT, session_id TEXT, estimated_cost REAL)")
+        conn.execute("INSERT INTO requests VALUES ('2026-12-25T00:00:00', 'persist-sess', 12.5)")
+        conn.execute("BEGIN")
+        conn.execute("UPDATE requests SET estimated_cost = 23.0")
+        conn.execute("COMMIT")
+
+    assert pref_journal.exists() and pref_journal.stat().st_size > 0
+    assert pref_journal.read_bytes()[:28] == b"\x00" * 28
+
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.delitem(proxy_cfg.__dict__, "MONITOR_DB", raising=False)
+
+    tempdir_calls: list[str] = []
+    real_tempdir = _paths.tempfile.TemporaryDirectory
+
+    class SpyTemporaryDirectory(real_tempdir):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            tempdir_calls.append(self.name)
+
+    monkeypatch.setattr(_paths.tempfile, "TemporaryDirectory", SpyTemporaryDirectory)
+
+    before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (pref_db, pref_journal)}
+
+    # 1. Operational read/write resolution & policy inspection select preferred ledger with ZERO staging or doubt!
+    assert _paths._is_valid_monitor_db(pref_db) is True
+    assert _paths._is_unreadable_monitor_db(pref_db) is False
+    assert _paths.monitor_db("read") == pref_db
+    assert _paths._resolve_monitor_db_for_write() == (pref_db, None)
+    assert (
+        cleanup.run_cleanup(
+            apply=False, yes=False, older_than=None, output_json=True, show_policy=True
+        )
+        == 0
+    )
+    policy = json.loads(capsys.readouterr().out)
+    ledger_store = next(s for s in policy["stores"] if s["store_id"] == "monitor_ledger")
+    assert Path(ledger_store["location"]) == pref_db
+    assert tempdir_calls == [], "clean PERSIST journal must not stage temp copies"
+    assert {
+        p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (pref_db, pref_journal)
+    } == before
+
+    # 2. Any non-zero byte in the 28-byte rollback journal header fails closed with zero staging!
+    orig_journal = pref_journal.read_bytes()
+    corrupted = bytearray(orig_journal)
+    corrupted[27] = 1
+    pref_journal.write_bytes(corrupted)
+    assert _paths._is_valid_monitor_db(pref_db) is False
+    assert _paths._is_unreadable_monitor_db(pref_db) is True
+    assert _paths._resolve_monitor_db_for_write() == (fallback_db, pref_db)
+    assert tempdir_calls == []
+
+    # 3. Restore clean cold PERSIST journal; ProxyServer._open_ledger() opens preferred ledger with zero doubt.
+    pref_journal.write_bytes(orig_journal)
+    ps = ProxyServer(port=0)
+    try:
+        assert ps.monitor is not None
+        assert Path(ps.monitor.db_path) == pref_db
+        assert ps._ledger_doubt is None
+        assert tempdir_calls == []
+    finally:
+        with proxy_monitor._DB_LOCK:
+            proxy_monitor._close_db_connection()
+
+
+def test_empty_guard_store_with_older_than_apply_is_refused(tmp_path, monkeypatch, capsys):
+    """Claude polish: --guard-store='' combined with --older-than/--apply is refused with exit 2."""
+    from tokenpak.cli.commands import cleanup
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    rc = cleanup.run_cleanup(
+        apply=True, yes=True, older_than="30d", output_json=True, guard_store=""
+    )
+    assert rc == 2
+    err = json.loads(capsys.readouterr().err)["error"]
+    assert "--guard-store requires" in err

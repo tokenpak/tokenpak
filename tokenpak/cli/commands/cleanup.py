@@ -82,7 +82,7 @@ def run_cleanup(
         else:
             print(format_retention_redaction_policy(policy))
         return 0
-    if guard_store and not (guard_records or scrub_guard):
+    if guard_store is not None and not (guard_records or scrub_guard):
         if apply or older_than or recovery_records:
             return _refuse(
                 "--guard-store requires --guard-record, --scrub-guard, or a dry-run listing "
@@ -194,7 +194,11 @@ def run_cleanup(
     if any(target.outcome in (_plan.FAILED, _PARTIAL) for target in targets):
         return 1
     if apply and scrub_guard:
-        if any(target.kind == _GUARD_SCRUB and target.outcome != _plan.DONE for target in targets):
+        if any(
+            (target.kind == _GUARD_SCRUB and target.outcome != _plan.DONE)
+            or target.state == UNVERIFIABLE
+            for target in targets
+        ):
             return 1
         if guard_store is not None and not targets:
             return 1
@@ -820,7 +824,8 @@ def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) 
                 target.outcome = _plan.FAILED
                 target.reason = f"{_count(len(failed), 'handoff')} could not be changed"
         else:
-            databases[target.path] = None
+            if not any(_plan._same_path(target.path, prev) for prev in databases):
+                databases[target.path] = None
     for db_path, records in guard_batches.items():
         if stop.is_set():
             return
@@ -888,7 +893,7 @@ def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) 
             file=sys.stderr,
         )
     for path in databases:
-        group = {target.kind: target for target in targets if target.path == path}
+        group = {target.kind: target for target in targets if _plan._same_path(target.path, path)}
         # A proxy or a client can have started since the first look.
         busy = _busy(path, _busy_proxy(), _plan.launch_folders(programs))
         if stop.is_set():

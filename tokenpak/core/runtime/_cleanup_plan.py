@@ -281,7 +281,20 @@ def _has_requests(path: Path) -> bool:
 
 
 def _same_path(left: Path, right: Path) -> bool:
-    return os.path.normcase(str(left.absolute())) == os.path.normcase(str(right.absolute()))
+    """True when *left* and *right* refer to the same database path, normalizing ``..`` aliases."""
+    norm_left = os.path.normcase(os.path.normpath(os.path.abspath(str(left))))
+    norm_right = os.path.normcase(os.path.normpath(os.path.abspath(str(right))))
+    if norm_left == norm_right:
+        return True
+    with contextlib.suppress(OSError):
+        if os.path.samefile(left, right):
+            return True
+    with contextlib.suppress(OSError):
+        if os.path.normcase(str(left.resolve(strict=False))) == os.path.normcase(
+            str(right.resolve(strict=False))
+        ):
+            return True
+    return False
 
 
 def _probe_ledger_file() -> tuple[Optional[Path], Optional[str]]:
@@ -601,6 +614,14 @@ def tidy_database(
             raise OSError(reason)
         return 0, 0, reason
 
+    config_error: Optional[Exception] = None
+    current_guard_path: Optional[Path] = None
+    current_guard_source = ""
+    try:
+        current_guard_path, current_guard_source = resolve_configured_guard_db_path(strict=True)
+    except Exception as exc:
+        config_error = exc
+
     is_configured_guard = False
     is_ledger = first_day is not None
     if planned is not None:
@@ -608,11 +629,7 @@ def tidy_database(
             is_ledger = True
         if "guard_configured" in planned.roles:
             is_configured_guard = True
-            try:
-                current_guard_path, current_guard_source = resolve_configured_guard_db_path(
-                    strict=True
-                )
-            except Exception:
+            if config_error is not None or current_guard_path is None:
                 return _refuse_before_change(
                     "configured Guard database configuration became unavailable since planning; "
                     "skipped compaction"
@@ -623,18 +640,34 @@ def tidy_database(
                 return _refuse_before_change(
                     "configured Guard database target changed since planning; skipped compaction"
                 )
+        elif config_error is not None:
+            return _refuse_before_change(
+                "configured Guard database configuration became unavailable since planning; "
+                "skipped compaction"
+            )
+        elif (
+            current_guard_path is not None
+            and current_guard_source in ("config", "env")
+            and _same_path(path, current_guard_path)
+        ):
+            # Target became a configured Guard database between planning and application.
+            is_configured_guard = True
     else:
-        try:
-            guard_path, guard_source = resolve_configured_guard_db_path(strict=True)
-        except Exception:
-            guard_path, guard_source = _paths.write_home().absolute() / "spend_guard.db", "error"
         default_guard = _paths.write_home().absolute() / "spend_guard.db"
         default_journal = (_paths.companion_write_dir() / JOURNAL).absolute()
         is_ledger = is_ledger or any(
             _same_path(path, candidate) for candidate in _paths._monitor_db_candidates()
         )
+        if config_error is not None:
+            return _refuse_before_change(
+                "configured Guard database configuration is unavailable; skipped compaction"
+            )
         # Enforce configured Guard verification independently of ledger/journal classification.
-        if guard_source in ("config", "env") and _same_path(path, guard_path):
+        if (
+            current_guard_path is not None
+            and current_guard_source in ("config", "env")
+            and _same_path(path, current_guard_path)
+        ):
             is_configured_guard = True
         elif (
             not is_ledger
