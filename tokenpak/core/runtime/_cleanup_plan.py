@@ -280,29 +280,33 @@ def _has_requests(path: Path) -> bool:
     return bool(_read(path, lambda connection: "requests" in _aging_tables(connection)))
 
 
-def _normalize_lexical(path: Path) -> Path:
-    """Lexically normalize *path* without following symlinks, matching ``_sqlite._key``."""
-    raw = str(path)
-    if raw.startswith("\\\\"):
-        return path
-    return Path(os.path.abspath(raw))
-
-
 def _same_path(left: Path, right: Path) -> bool:
-    """True when *left* and *right* identify the same database after lexical normalization."""
-    norm_left = _normalize_lexical(left)
-    norm_right = _normalize_lexical(right)
-    if os.path.normcase(str(norm_left)) == os.path.normcase(str(norm_right)):
+    """True when *left* and *right* identify the same database as opened by the OS.
+
+    Configured Guard paths are lexically normalized at resolution time (matching
+    ``_sqlite._key``) before reaching this check, whereas raw ledger/journal paths
+    are opened directly by the OS. Checking raw OS identity (``os.stat`` with
+    non-zero inodes, then ``Path.resolve(strict=False)``) handles both directions:
+    - Guard YAML ``/a/link/../guard.db`` -> normalized to ``/a/guard.db`` != ``/b/guard.db``
+    - Ledger ``/a/link/../monitor.db`` -> OS identity ``/b/monitor.db`` == Guard ``/b/monitor.db``
+    """
+    if os.path.normcase(str(left.absolute())) == os.path.normcase(str(right.absolute())):
         return True
     with contextlib.suppress(OSError):
-        st_left = os.stat(norm_left)
-        st_right = os.stat(norm_right)
+        st_left = os.stat(left)
+        st_right = os.stat(right)
         # Only trust (st_dev, st_ino) identity when both inodes are non-zero (avoids 0-inode VFS collisions).
-        if st_left.st_ino != 0 and st_right.st_ino != 0 and os.path.samestat(st_left, st_right):
-            return True
+        if st_left.st_ino != 0 and st_right.st_ino != 0:
+            return os.path.samestat(st_left, st_right)
     with contextlib.suppress(OSError, RuntimeError):
-        if os.path.normcase(str(norm_left.resolve(strict=False))) == os.path.normcase(
-            str(norm_right.resolve(strict=False))
+        if os.path.normcase(str(left.resolve(strict=False))) == os.path.normcase(
+            str(right.resolve(strict=False))
+        ):
+            return True
+    raw_left, raw_right = str(left), str(right)
+    if not raw_left.startswith("\\\\") and not raw_right.startswith("\\\\"):
+        if os.path.normcase(os.path.abspath(raw_left)) == os.path.normcase(
+            os.path.abspath(raw_right)
         ):
             return True
     return False
