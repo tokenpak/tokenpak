@@ -1612,15 +1612,19 @@ def _surgical_revert_claude_code(
             if d_stamp == "0":
                 return
             d_bak = target.with_name(f"{target.name}.bak.{d_stamp}")
-            if d_stamp == stamp and backup_bytes is not None:
-                actual_hash = hashlib.sha256(backup_bytes).hexdigest()
-            else:
-                if d_bak.is_symlink() or not d_bak.is_file():
-                    raise _ModeRecoveryError(
-                        f"Backup {d_bak.name} is unavailable; cannot verify {label}."
-                    )
-                actual_hash = hashlib.sha256(d_bak.read_bytes()).hexdigest()
-            if actual_hash != recorded_hash:
+            if d_bak.is_symlink() or not d_bak.is_file():
+                raise _ModeRecoveryError(
+                    f"Backup {d_bak.name} is unavailable; cannot verify {label}."
+                )
+            # R18-B4: Always re-read fresh bytes from disk (never trusting stale
+            # cached backup_bytes) so post-read mutations fail closed before commit.
+            fresh_bytes = d_bak.read_bytes()
+            if d_stamp == stamp and backup_bytes is not None and fresh_bytes != backup_bytes:
+                raise _ModeRecoveryError(
+                    f"Settings backup {d_bak.name} changed during revert; "
+                    "restore the original backup and retry revert."
+                )
+            if hashlib.sha256(fresh_bytes).hexdigest() != recorded_hash:
                 raise _ModeRecoveryError(
                     f"Settings backup {d_bak.name} does not match recorded {label} digest; "
                     "restore the original backup and retry revert."
@@ -1634,6 +1638,14 @@ def _surgical_revert_claude_code(
                     f"Post-revert {bad_after} provenance marker is malformed or contradictory; "
                     "refusing automatic revert."
                 )
+            # R18-B4: Revalidate the active revert backup fresh from disk before
+            # creating any pre-retirement backup or committing live settings.json.
+            if bak is not None and backup_bytes is not None:
+                if bak.is_symlink() or not bak.is_file() or bak.read_bytes() != backup_bytes:
+                    raise _ModeRecoveryError(
+                        f"Settings backup {bak.name} changed during revert; "
+                        "restore the original backup and retry revert."
+                    )
             for d_stamp, recorded_hash in _openai_recorded_digests(candidate_doc).items():
                 _verify_backup_digest_on_disk(d_stamp, recorded_hash, "OpenAI provenance")
 
