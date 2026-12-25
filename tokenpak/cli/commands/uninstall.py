@@ -214,40 +214,38 @@ def _evidence_key(filename: str) -> str:
     return filename.lower() if _is_windows() else filename
 
 
-def _list_stamped_backups(settings_path: Path) -> list[tuple[int, Path]]:
-    """List ``settings.json.bak.<digits>`` via ``os.listdir`` (propagating OSError).
+def _list_all_backups(settings_path: Path) -> tuple[list[tuple[int, Path]], list[Path]]:
+    """List timestamped and fixed-name backups in ONE ``os.listdir`` call.
 
     Uses ``os.listdir`` directly because Python 3.10 ``Path.glob()`` suppresses
     directory ``PermissionError`` internally instead of raising. On Windows,
     matches backup filenames case-insensitively to match NTFS semantics.
     """
-    prefix = f"{settings_path.name}.bak."
+    stamped_prefix = f"{settings_path.name}.bak."
+    legacy_target = f"{settings_path.name}.bak"
     win = _is_windows()
-    prefix_cmp = prefix.lower() if win else prefix
+    prefix_cmp = stamped_prefix.lower() if win else stamped_prefix
+    target_cmp = legacy_target.lower() if win else legacy_target
     parent = settings_path.parent
     names = os.listdir(parent)
     stamped: list[tuple[int, Path]] = []
+    legacy: list[Path] = []
     for name in names:
         name_cmp = name.lower() if win else name
-        if not name_cmp.startswith(prefix_cmp):
-            continue
-        suffix = name[len(prefix) :]
-        if suffix.isascii() and suffix.isdigit():
-            stamped.append((int(suffix), parent / name))
+        if name_cmp == target_cmp:
+            legacy.append(parent / name)
+        elif name_cmp.startswith(prefix_cmp):
+            suffix = name[len(stamped_prefix) :]
+            if suffix.isascii() and suffix.isdigit():
+                stamped.append((int(suffix), parent / name))
     stamped.sort(key=lambda pair: (pair[0], pair[1].name))
-    return stamped
+    legacy.sort(key=lambda path: path.name)
+    return stamped, legacy
 
 
-def _find_legacy_backup_paths(settings_path: Path) -> list[Path]:
-    """List fixed-name ``settings.json.bak`` matches via ``os.listdir``."""
-    target = f"{settings_path.name}.bak"
-    win = _is_windows()
-    target_cmp = target.lower() if win else target
-    parent = settings_path.parent
-    names = os.listdir(parent)
-    return [
-        parent / name for name in sorted(names) if (name.lower() if win else name) == target_cmp
-    ]
+def _list_stamped_backups(settings_path: Path) -> list[tuple[int, Path]]:
+    """List ``settings.json.bak.<digits>`` via ``_list_all_backups``."""
+    return _list_all_backups(settings_path)[0]
 
 
 def _backup_envs(
@@ -256,6 +254,7 @@ def _backup_envs(
     before_stamp: Optional[int] = None,
     observed_out: Optional[dict[str, str]] = None,
     strict_listing: bool = False,
+    prelisted: Optional[tuple[list[tuple[int, Path]], list[Path]]] = None,
 ) -> "list[dict[str, Any]]":
     """Return the ``env`` of each readable settings snapshot, newest first.
 
@@ -264,23 +263,24 @@ def _backup_envs(
     that timestamp (plus legacy ``.json.bak``) are included. Unreadable backups
     and backups whose ``env`` is not an object are skipped. When ``observed_out``
     is provided, records every enumerated candidate filename and its digest or
-    error sentinel so plan-to-apply verification detects disappearing or mutated
-    fallback backups.
+    error sentinel so plan-to-apply verification detects disappearing, mutated,
+    or newly appearing fallback backups.
     """
     from . import install
 
-    try:
-        stamped = _list_stamped_backups(settings_path)
-        legacy_paths = _find_legacy_backup_paths(settings_path)
-    except OSError as exc:
-        if strict_listing:
-            raise _AmbiguousRouteHistoryError(
-                f"Cannot verify prior Claude Code route: could not inspect backup "
-                f"directory {settings_path.parent}. Restore directory access and retry "
-                f"`tokenpak uninstall`."
-            ) from exc
-        stamped = []
-        legacy_paths = []
+    if prelisted is not None:
+        stamped, legacy_paths = prelisted
+    else:
+        try:
+            stamped, legacy_paths = _list_all_backups(settings_path)
+        except OSError as exc:
+            if strict_listing:
+                raise _AmbiguousRouteHistoryError(
+                    f"Cannot verify prior Claude Code route: could not inspect backup "
+                    f"directory {settings_path.parent}. Restore directory access and retry "
+                    f"`tokenpak uninstall`."
+                ) from exc
+            stamped, legacy_paths = [], []
     backups = [path for ts, path in reversed(stamped) if before_stamp is None or ts < before_stamp]
     candidates = [*backups, *legacy_paths]
     if observed_out is not None:
@@ -290,11 +290,21 @@ def _backup_envs(
     for path in candidates:
         key = _evidence_key(path.name)
         try:
-            if path.is_symlink() or not path.is_file():
+            is_sym = path.is_symlink()
+            is_reg = path.is_file()
+            if is_sym or not is_reg:
                 if observed_out is not None:
                     observed_out[key] = "<unavailable>"
+                if strict_listing and not is_sym and not path.exists():
+                    raise _AmbiguousRouteHistoryError(
+                        f"Cannot verify prior Claude Code route: backup {path.name} "
+                        f"disappeared during inspection. Restore {path.name} and retry "
+                        f"`tokenpak uninstall`."
+                    )
                 continue
             doc, raw_bytes = install._load_settings_snapshot(path)
+        except _AmbiguousRouteHistoryError:
+            raise
         except (install.ClaudeSettingsError, OSError, RecursionError):
             if observed_out is not None:
                 observed_out[key] = "<unreadable>"
@@ -302,6 +312,12 @@ def _backup_envs(
         if raw_bytes is None:
             if observed_out is not None:
                 observed_out[key] = "<unavailable>"
+            if strict_listing:
+                raise _AmbiguousRouteHistoryError(
+                    f"Cannot verify prior Claude Code route: backup {path.name} "
+                    f"disappeared during inspection. Restore {path.name} and retry "
+                    f"`tokenpak uninstall`."
+                )
             continue
         if observed_out is not None:
             observed_out[key] = hashlib.sha256(raw_bytes).hexdigest()
@@ -316,9 +332,9 @@ class _AmbiguousRouteHistoryError(ValueError):
 
 
 # Scoped plan-to-apply evidence carrier set during `run_uninstall()` so
-# disappearing or mutated pinned/interval/fallback backups—or planning-time
-# verification failures—are always detected without breaking 0-arg
-# `_unroute_settings` test stubs.
+# disappearing, mutated, or newly appearing pinned/interval/fallback backups,
+# live settings changes/disappearance, or planning-time verification failures
+# are always detected without breaking 0-arg `_unroute_settings` test stubs.
 _PLANNED_CLAUDE_EVIDENCE: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar(
     "_PLANNED_CLAUDE_EVIDENCE", default=None
 )
@@ -329,7 +345,7 @@ def _verify_planned_files(
     planned_files: dict[str, str],
     on_error: Callable[[str, str], _AmbiguousRouteHistoryError],
 ) -> None:
-    """Ensure every backup file observed during planning is still present and unchanged."""
+    """Ensure the exact backup evidence set observed during planning is unchanged."""
     for bak_key, expected_sha in planned_files.items():
         actual_sha = observed.get(bak_key)
         if actual_sha is None:
@@ -342,6 +358,11 @@ def _verify_planned_files(
                 f"backup {bak_key} changed between planning and execution",
                 bak_key,
             )
+    for bak_key in sorted(observed.keys() - planned_files.keys()):
+        raise on_error(
+            f"new backup {bak_key} appeared between planning and execution",
+            bak_key,
+        )
 
 
 def _provenance_stamps(doc: dict[str, Any]) -> frozenset[str]:
@@ -545,39 +566,46 @@ def _pinned_backup_envs(
                 bak.name,
             )
 
-        # 2. If the pinned chain terminated cleanly at a pre-stamp routed backup,
-        # only snapshots strictly older than min_stamp may be consulted (never
-        # unrelated newer backups). Record all fallback backups into `observed`
-        # for plan-to-apply verification (R10-B2).
-        if chain and _routing_keys(chain[-1]) and min_stamp is not None:
-            chain.extend(
-                _backup_envs(
-                    settings_path,
-                    before_stamp=min_stamp,
-                    observed_out=observed,
-                    strict_listing=True,
-                )
-            )
-
-        # 3. Validate EVERY active interval (even when no routing keys remain).
-        # - R9-B3 / R10-B5: Enumerate via os.listdir (case-insensitive on Windows).
-        # - R10-B1: Record every enumerated candidate into `observed` BEFORE reading.
-        # - R9-B1 / R10-B3: Match candidates by shared provenance stamp AND enforce
-        #   any 5-field SHA-256 digests retained inside retired interval backups.
-        # - R9-B4 / R10-N1: Evaluate routed status strictly against keys owned in
-        #   that interval (`node_routed`) or receipted in `cand_env` (never blocking
-        #   on unowned user OPENAI_BASE_URL edits).
-        # - R9-B2: Zero-heuristic fail-closed on ANY same-provenance interval
-        #   snapshot containing an unrouted or conflicting routing state.
-        if interval_nodes:
+        # Enumerate the backup directory ONCE for both Step 2 (hybrid fallback)
+        # and Step 3 (interval validation) so no backup can disappear between
+        # split directory listings (R11-B4).
+        need_fallback = bool(chain and _routing_keys(chain[-1]) and min_stamp is not None)
+        stamped_files: list[tuple[int, Path]] = []
+        legacy_files: list[Path] = []
+        if need_fallback or interval_nodes:
             try:
-                stamped_files = _list_stamped_backups(settings_path)
+                stamped_files, legacy_files = _list_all_backups(settings_path)
             except OSError as exc:
                 raise _ambiguous(
                     f"could not inspect backup directory {settings_path.parent}",
                     settings_path.name,
                 ) from exc
 
+        # 2. If the pinned chain terminated cleanly at a pre-stamp routed backup,
+        # only snapshots strictly older than min_stamp may be consulted (never
+        # unrelated newer backups). Record all fallback backups into `observed`
+        # for plan-to-apply verification (R10-B2 / R11-B2).
+        if need_fallback:
+            chain.extend(
+                _backup_envs(
+                    settings_path,
+                    before_stamp=min_stamp,
+                    observed_out=observed,
+                    strict_listing=True,
+                    prelisted=(stamped_files, legacy_files),
+                )
+            )
+
+        # 3. Validate EVERY active interval (even when no routing keys remain).
+        # - R9-B3 / R10-B5 / R11-B4: Reuse single os.listdir result (case-insensitive on Windows).
+        # - R10-B1: Record every enumerated candidate into `observed` BEFORE reading.
+        # - R9-B1 / R10-B3: Match candidates by shared provenance stamp AND enforce
+        #   any 5-field SHA-256 digests retained inside retired interval backups.
+        # - R9-B4 / R10-N1: Evaluate routed status strictly against keys owned in
+        #   that interval (`node_routed`), never blocking on unowned user OPENAI_BASE_URL edits.
+        # - R9-B2: Zero-heuristic fail-closed on ANY same-provenance interval
+        #   snapshot containing an unrouted or conflicting routing state.
+        if interval_nodes:
             retained_digests: dict[str, tuple[str, str]] = {}
             for node_doc, upper_ts, hop_stamp, lower_doc in interval_nodes:
                 node_env = node_doc.get("env")
@@ -657,9 +685,9 @@ def _pinned_backup_envs(
                         f"pinned backup {bak_name} was modified after installation", bak_name
                     )
 
-        # 4. R9-B3 / R10-B1 / R10-B2: Verify no backup observed during planning
-        # vanished or changed before execution.
-        if planned_files:
+        # 4. R9-B3 / R10-B1 / R10-B2 / R11-B2: Verify exact backup evidence set
+        # equality between planning and execution (including empty sets).
+        if planned_files is not None:
             _verify_planned_files(observed, planned_files, _ambiguous)
     finally:
         if observed_out is not None:
@@ -767,7 +795,7 @@ def _unroute_changes(
         finally:
             if observed_files is not None:
                 observed_files.update(fallback_observed)
-        if planned_files:
+        if planned_files is not None:
             _verify_planned_files(
                 fallback_observed,
                 planned_files,
@@ -807,11 +835,46 @@ def _unroute_settings() -> "tuple[str, str]":
     planned_evidence = _PLANNED_CLAUDE_EVIDENCE.get()
     if isinstance(planned_evidence, dict) and planned_evidence.get("plan_error"):
         return _OUTCOME_FAIL, str(planned_evidence["plan_error"])
+    planned_has_settings = (
+        isinstance(planned_evidence, dict) and "settings_exists" in planned_evidence
+    )
     if not settings_path.exists():
+        if planned_has_settings and planned_evidence["settings_exists"]:
+            return (
+                _OUTCOME_FAIL,
+                f"Cannot verify prior Claude Code route: {settings_path.name} disappeared "
+                "between planning and execution. Review Claude Code configuration and retry "
+                "`tokenpak uninstall`.",
+            )
         return _OUTCOME_NOOP, f"no Claude Code settings to un-route ({settings_path})"
     try:
         with install._claude_settings_lock(settings_path):
             data, expected_bytes = install._load_settings_snapshot(settings_path)
+            if planned_has_settings:
+                if expected_bytes is None:
+                    if planned_evidence["settings_exists"]:
+                        return (
+                            _OUTCOME_FAIL,
+                            f"Cannot verify prior Claude Code route: {settings_path.name} "
+                            "disappeared between planning and execution. Review Claude Code "
+                            "configuration and retry `tokenpak uninstall`.",
+                        )
+                    return _OUTCOME_NOOP, f"no Claude Code settings to un-route ({settings_path})"
+                if not planned_evidence["settings_exists"]:
+                    return (
+                        _OUTCOME_FAIL,
+                        f"Cannot verify prior Claude Code route: {settings_path.name} appeared "
+                        "between planning and execution. Review settings.json and retry "
+                        "`tokenpak uninstall`.",
+                    )
+                actual_sha = hashlib.sha256(expected_bytes).hexdigest()
+                if actual_sha != planned_evidence.get("settings_sha256"):
+                    return (
+                        _OUTCOME_FAIL,
+                        f"Cannot verify prior Claude Code route: {settings_path.name} changed "
+                        "between planning and execution. Review settings.json and retry "
+                        "`tokenpak uninstall`.",
+                    )
             env = data.get("env")
             try:
                 changes, note = _unroute_changes(
@@ -860,13 +923,18 @@ def _routing_status(*, evidence_out: Optional[dict[str, Any]] = None) -> "tuple[
     """
     from . import install as _install
 
+    settings_path = _install._settings_path()
     try:
-        data = _install._load_settings_for_update()
+        data, raw_bytes = _install._load_settings_snapshot(settings_path)
     except _install.ClaudeSettingsError as exc:
         if evidence_out is not None:
             evidence_out["plan_error"] = str(exc)
         return "unreadable → left unchanged", str(exc)
-    settings_path = _install._settings_path()
+    if evidence_out is not None:
+        evidence_out["settings_exists"] = raw_bytes is not None
+        evidence_out["settings_sha256"] = (
+            hashlib.sha256(raw_bytes).hexdigest() if raw_bytes is not None else None
+        )
     try:
         changes, note = _unroute_changes(
             data.get("env"),

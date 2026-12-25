@@ -26,6 +26,7 @@ import re
 import shutil
 import sys
 import time
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -612,6 +613,10 @@ def _apply_claude_code(proxy_url: str, *, tier: Optional[str] = None) -> ApplyRe
                         ok=False, summary="Missing or invalid settings backup. No changes made."
                     )
                 _advance_route_record(settings, bak, integrating=True, settings_path=settings_p)
+            elif mode_retired:
+                # Preserve the pre-retirement 5-field mode record (and its backup
+                # digests) in the active interval without advancing the route pointer.
+                bak = _backup_settings(settings_p, expected_bytes=expected_bytes)
 
             if tier in PERSISTENT_TIERS:
                 perms = settings.setdefault("permissions", {})
@@ -1485,14 +1490,19 @@ def _surgical_revert_claude_code(
 
     from tokenpak.cli.commands.install import (
         _INSTALLED_BASE_URL_KEY,
+        _INSTALLED_MODE_KEY,
         _UNKNOWN_MODE_NOTE,
         MODE_PROFILE_MAP,
         _atomic_write_settings,
+        _backup_settings,
         _claude_settings_lock,
         _legacy_unverified_mode_record,
         _load_settings_snapshot,
+        _mode_evidence,
+        _owns_openai_base_url,
         _routing_backup_stamp,
         _undo_integrated_mode,
+        _verify_retained_backup_digest,
     )
     from tokenpak.cli.commands.uninstall import _owns_base_url
 
@@ -1555,6 +1565,10 @@ def _surgical_revert_claude_code(
             if _validated_backup_out is not None and backup_bytes is not None:
                 _validated_backup_out.append((backup_bytes, original))
             return None
+        if bak is not None and stamp is not None and stamp != "0" and backup_bytes is not None:
+            _verify_retained_backup_digest(current, target, stamp, backup_bytes)
+        before_current = deepcopy(current)
+        had_active_ev = _mode_evidence(current) is not None
         changes: list[str] = []
         mode_note = _undo_integrated_mode(
             current, original, backup_bytes=backup_bytes, settings_path=target
@@ -1563,7 +1577,19 @@ def _surgical_revert_claude_code(
             changes.append(mode_note)
         cur_env = current.get("env")
         if not isinstance(cur_env, dict) or _INSTALLED_BASE_URL_KEY not in cur_env:
-            if stamp is not None:
+            if (
+                stamp is not None
+                and isinstance(cur_env, dict)
+                and _INSTALLED_MODE_KEY not in cur_env
+                and (_owns_base_url(cur_env) or _owns_openai_base_url(cur_env))
+            ):
+                # Revert left a managed route active (e.g. default-proxy `setup`
+                # without TOKENPAK_INSTALLED_BASE_URL); preserve its routing
+                # provenance so uninstall never falls back to permission backups.
+                cur_env[_INSTALLED_MODE_KEY] = f"route:{stamp}"
+            if current != before_current:
+                if had_active_ev and _mode_evidence(current) is None:
+                    _backup_settings(target, expected_bytes=expected_bytes)
                 _atomic_write_settings(
                     current, target, expected_bytes=expected_bytes, trailing_newline=True
                 )
@@ -1586,6 +1612,14 @@ def _surgical_revert_claude_code(
             elif key in cur_env:
                 cur_env.pop(key, None)
                 changes.append(f"removed env.{key}")
+        if (
+            stamp is not None
+            and _INSTALLED_MODE_KEY not in cur_env
+            and not _owns_base_url(cur_env)
+            and _owns_openai_base_url(cur_env)
+            and "OPENAI_BASE_URL" not in orig_env
+        ):
+            cur_env[_INSTALLED_MODE_KEY] = f"route:{stamp}"
         if not cur_env and "env" not in original:
             current.pop("env", None)
 
