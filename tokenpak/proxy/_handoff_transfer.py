@@ -483,7 +483,7 @@ def _hold_rejection_reason(pending: PendingRequest, now: float) -> Optional[str]
     if pending.status == "retired":
         return "hold_retired"
     if not _is_finite_timestamp(pending.expires_at):
-        raise TransferRejectedError("corrupted_hold_data", "Held request expiry is invalid.")
+        return "corrupt_expires_at"
     if pending.status == "expired" or pending.expires_at <= now:
         return "hold_expired"
     if pending.status != "pending":
@@ -1520,8 +1520,12 @@ def retrieve_committed_transfer(
     legacy_final_path = _transfer_path(hold_id, transfer_dir)
     legacy_status_path = _status_path(hold_id, transfer_dir)
 
+    commit_state, commit_rec = store._get_transfer_commit_record(hold_id)
     if pending.status != "transferred":
-        if pending.status in _TERMINAL_NON_TRANSFERRED_STATUSES:
+        # Clean up abandoned stages ONLY when SQLite affirmatively confirms BOTH a
+        # terminal non-transferred status AND zero commit records (commit_state == 'absent').
+        # If any valid or invalid commit record contradicts pending.status, preserve staging!
+        if pending.status in _TERMINAL_NON_TRANSFERRED_STATUSES and commit_state == "absent":
             _cleanup_abandoned_stages(
                 hold_id,
                 transfer_dir,
@@ -1529,7 +1533,6 @@ def retrieve_committed_transfer(
             )
         return None
 
-    commit_state, commit_rec = store._get_transfer_commit_record(hold_id)
     if commit_state == "invalid":
         return None
     commit_fp = (
@@ -1708,6 +1711,11 @@ def export_transfer_for_reader(
         raise ExportControlError(
             "destination_recipient_mismatch",
             "Authorization scope recipient does not match confirmed transfer destination.",
+        )
+    if not isinstance(committed.session_id, str) or not committed.session_id.strip():
+        raise ExportControlError(
+            "source_session_required",
+            "Gated export requires a non-empty source session identifier.",
         )
     if scope.source_session != committed.session_id:
         raise ExportControlError(

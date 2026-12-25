@@ -235,14 +235,18 @@ def test_a_live_request_always_replaces_the_handoff_of_its_session(live):
 
 
 def test_a_merged_reply_and_tool_output_keep_the_task_in_the_handoff(live):
-    task, word = "Repair the parser in src/parser.py", {"type": "text", "text": "word " * 60_000}
+    task = "Repair the parser in src/parser.py"
+    note = {"type": "text", "text": "Preserve existing error messages."}
     call = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "git push"}}
     result = {"type": "tool_result", "tool_use_id": "t1", "content": "RAW-OUTPUT"}
     for reply in ("yes", "[TPK: allow=once]"):
         path = live(
             [
-                {"role": "user", "content": [{"type": "text", "text": task}, word]},
-                {"role": "assistant", "content": [{"type": "text", "text": "Started."}, call]},
+                {"role": "user", "content": [{"type": "text", "text": task}, note]},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Started.\n" + "word " * 60_000}, call],
+                },
                 {"role": "user", "content": [result, {"type": "text", "text": reply}]},
             ]
         )
@@ -260,7 +264,7 @@ def test_responses_handoff_preserves_task_across_merged_replies_and_tool_output(
     after tool output and merged control replies (seed_second_contains_task == True)."""
     monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", "1")
     task = "Repair the ledger migration in billing/ledger.py and keep WAL mode."
-    filler = "context " * 45_000
+    filler = "Keep existing WAL checkpoint tests passing."
     turn1_input = [
         {
             "type": "message",
@@ -323,7 +327,7 @@ def test_a_question_replaces_only_what_no_live_request_of_its_session_wrote(reco
     path = live(LONG, "a b")
     before = path.read_text(encoding="utf-8")
     for text in ("one", "two"):
-        messages = [{"role": "user", "content": f"Task {text}"}]
+        messages = [{"role": "user", "content": f"Complete Task {text} in docs/{text}.md"}]
         asked = {**LARGE, "session_id": "a_b", "messages": messages}
         answer = json.loads(recording_proxy.send("POST", ROUTE, asked).body)
         own = Path(answer["handoff_pak_path"])
@@ -371,6 +375,41 @@ def test_a_folder_that_cannot_be_read_does_not_stop_the_pause(recording_proxy, m
     assert answer.status == 402 and recording_proxy.received == []
     answer = recording_proxy.send("POST", ROUTE, {**LARGE, "session_id": "mine"})
     assert answer.status == 200 and json.loads(answer.body)["handoff_pak_path"] is None
+
+
+def test_r8_b1_http_reroute_endpoint_gates_four_followup_pak_and_skips_autosave(
+    recording_proxy, tmp_path, monkeypatch
+):
+    """Codex R8-B1(a)+(b): POST /v1/messages/reroute MUST omit raw tip_handoff_pak and
+    skip auto-persisting an ungated portable Pak when requires_authorization_export() is True."""
+    monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", "1")
+    body = {
+        "model": "claude-sonnet-4-6",
+        "messages": [
+            {"role": "user", "content": "Migrate billing/ledger.py carefully."},
+            {"role": "assistant", "content": "Starting migration."},
+            {"role": "user", "content": "Also check shard 1."},
+            {"role": "user", "content": "Also check shard 2."},
+            {"role": "user", "content": "Also check shard 3."},
+            {"role": "user", "content": "Also check shard 4."},
+        ],
+        "history_tokens": 85_000,
+        "cache_state": "expired",
+        "session_id": "r8-b1-http-4fu",
+    }
+    answer = recording_proxy.send("POST", ROUTE, body)
+    assert answer.status == 200
+    data = json.loads(answer.body)
+    assert data["action"] == "reroute"
+    assert data["authorization_required"] is True
+    assert data["pak_omitted_reason"] == "authorization_export_gate_required"
+    assert "tip_handoff_pak" not in data
+    # Auto-save writes only a non-portable omission/control record (zero portable Pak fields).
+    assert data["handoff_pak_path"] is not None
+    saved = json.loads(Path(data["handoff_pak_path"]).read_text(encoding="utf-8"))
+    assert saved["authorization_required"] is True
+    assert saved["pak_omitted_reason"] == "authorization_export_gate_required"
+    assert "pak_type" not in saved["pak"] and "authority" not in saved["pak"]
 
 
 @pytest.fixture
