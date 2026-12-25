@@ -2286,3 +2286,176 @@ def test_ordinary_monitor_and_guard_dry_run_previews_preserve_shm_bytes(
 
     after = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in tracked}
     assert after == before, "ordinary dry-run preview mutated source .db, -wal, or -shm bytes"
+
+
+def test_oversized_wal_unrelated_monitor_candidate_is_never_vacuumed(tmp_path, monkeypatch, capsys):
+    """R7-B2: an oversized WAL-backed unrelated SQLite DB preceding monitor.db is never vacuumed."""
+    import hashlib
+    import shutil
+
+    from tokenpak import _paths
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core.runtime import _cleanup_plan, lifecycle
+
+    home = tmp_path / "home"
+    home.mkdir()
+    valid_mon = home / "monitor.db"
+    with closing(sqlite3.connect(valid_mon, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE requests(timestamp TEXT)")
+
+    # Build an oversized (via threshold) WAL+SHM unrelated notes DB with rowid=42 and 3 MiB free space.
+    notes_src = tmp_path / "notes_src.db"
+    notes_db = tmp_path / "notes.db"
+    with closing(sqlite3.connect(notes_src, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE notes(text TEXT)")
+        conn.execute("INSERT INTO notes(rowid, text) VALUES (42, 'keep-my-rowid')")
+        conn.execute("CREATE TABLE filler(blob BLOB)")
+        conn.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+        conn.execute("DROP TABLE filler")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute("INSERT INTO notes(rowid, text) VALUES (99, 'wal-note')")
+        for suffix in ("", "-wal", "-shm"):
+            shutil.copyfile(f"{notes_src}{suffix}", f"{notes_db}{suffix}")
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.setenv("TOKENPAK_DB", str(notes_db))
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port: False)
+    monkeypatch.setattr(_cleanup_plan, "running_programs", lambda: "some program")
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+    monkeypatch.setattr(_paths, "_MAX_STAGED_PROBE_BYTES", 1)
+
+    # Operational resolution skips notes.db (no requests table) and selects valid monitor.db.
+    assert _paths.monitor_db("read") == valid_mon
+    assert _cleanup_plan.ledger_file() is None
+
+    before = {
+        suffix: hashlib.sha256(Path(f"{notes_db}{suffix}").read_bytes()).hexdigest()
+        for suffix in ("", "-wal", "-shm")
+    }
+    rc = cleanup.run_cleanup(apply=True, yes=True, older_than=None, output_json=True)
+    assert rc == 0
+    receipt = json.loads(capsys.readouterr().out)
+    notes_targets = [t for t in receipt["targets"] if Path(t["path"]) == notes_db]
+    assert notes_targets and all(t["state"] == "unverifiable" for t in notes_targets)
+    after = {
+        suffix: hashlib.sha256(Path(f"{notes_db}{suffix}").read_bytes()).hexdigest()
+        for suffix in ("", "-wal", "-shm")
+    }
+    assert after == before
+
+    # Defense-in-depth: direct tidy_database() on notes_db also refuses compaction and preserves rowid 42.
+    deleted, freed, problem = _cleanup_plan.tidy_database(notes_db)
+    assert deleted == 0 and freed == 0
+    assert "missing requests table" in problem
+    with closing(sqlite3.connect(notes_db)) as conn:
+        assert conn.execute("SELECT rowid, text FROM notes ORDER BY rowid").fetchall() == [
+            (42, "keep-my-rowid"),
+            (99, "wal-note"),
+        ]
+
+
+def test_configured_guard_db_without_guard_tables_refuses_vacuum(tmp_path, monkeypatch, capsys):
+    """R7-B3: YAML- or env-configured Guard DB with zero recognized Guard tables is never vacuumed."""
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core import config_loader
+    from tokenpak.core.runtime import _cleanup_plan, lifecycle
+
+    home = tmp_path / "home"
+    home.mkdir()
+    notes_db = tmp_path / "notes.db"
+    with closing(sqlite3.connect(notes_db, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE notes(text TEXT)")
+        conn.execute("INSERT INTO notes(rowid, text) VALUES (42, 'keep-my-rowid')")
+        conn.execute("CREATE TABLE filler(blob BLOB)")
+        conn.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+        conn.execute("DROP TABLE filler")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port: False)
+    monkeypatch.setattr(_cleanup_plan, "running_programs", lambda: "some program")
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    # 1. YAML-configured audit_db_path pointing to notes.db.
+    cfg = home / "config.yaml"
+    cfg.write_text(f"spend_guard:\n  audit_db_path: {notes_db.as_posix()}\n", encoding="utf-8")
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(cfg))
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(config_loader, "_config", None)
+
+    rc_yaml = cleanup.run_cleanup(apply=True, yes=True, older_than=None, output_json=True)
+    assert rc_yaml == 1
+    receipt_yaml = json.loads(capsys.readouterr().out)
+    (yaml_target,) = [t for t in receipt_yaml["targets"] if Path(t["path"]) == notes_db]
+    assert yaml_target["outcome"] == "failed"
+    assert "no Guard tables" in yaml_target["reason"]
+    with closing(sqlite3.connect(notes_db)) as conn:
+        assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-my-rowid")]
+
+    # 2. Env-configured TOKENPAK_GUARD_AUDIT_DB pointing to notes.db.
+    monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", str(notes_db))
+    rc_env = cleanup.run_cleanup(apply=True, yes=True, older_than=None, output_json=True)
+    assert rc_env == 1
+    receipt_env = json.loads(capsys.readouterr().out)
+    (env_target,) = [t for t in receipt_env["targets"] if Path(t["path"]) == notes_db]
+    assert env_target["outcome"] == "failed"
+    assert "no Guard tables" in env_target["reason"]
+    with closing(sqlite3.connect(notes_db)) as conn:
+        assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-my-rowid")]
+
+
+def test_guard_preview_avoids_temp_copies_when_quiescent_and_wipes_staged_wal_copies(
+    tmp_path, monkeypatch
+):
+    """Privacy polish: quiescent preview creates zero temp copies; WAL preview zero-wipes and deletes staged dir."""
+    import shutil
+
+    # 1. Quiescent DB (checkpointed, 0-byte or absent -wal) -> ZERO mkdtemp calls.
+    db_clean = tmp_path / "quiescent.db"
+    store = PendingStore(str(db_clean))
+    try:
+        rec_id = legacy(store, session="quiescent-s", status="consumed")
+        with closing(sqlite3.connect(db_clean)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        reset_schema_cache_for_testing()
+
+    mkdtemp_calls: list[Path] = []
+    real_mkdtemp = _historical.tempfile.mkdtemp
+
+    def spy_mkdtemp(*args: object, **kwargs: object) -> str:
+        created = real_mkdtemp(*args, **kwargs)
+        mkdtemp_calls.append(Path(created))
+        return created
+
+    monkeypatch.setattr(_historical.tempfile, "mkdtemp", spy_mkdtemp)
+    assert rec_id in _historical.preview(db_clean)
+    assert mkdtemp_calls == [], "quiescent preview must not copy replay bodies to temp disk"
+
+    # 2. Active uncheckpointed WAL -> stages into private temp dir, wipes & removes on exit.
+    wal_src = tmp_path / "wal_src.db"
+    wal_db = tmp_path / "active_wal.db"
+    wal_store = PendingStore(str(wal_src))
+    try:
+        wal_id = legacy(wal_store, session="wal-priv", status="consumed")
+    finally:
+        reset_schema_cache_for_testing()
+    with closing(sqlite3.connect(wal_src, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute("UPDATE pending_requests SET status='discarded' WHERE pending_id=?", (wal_id,))
+        for suffix in ("", "-wal", "-shm"):
+            shutil.copyfile(f"{wal_src}{suffix}", f"{wal_db}{suffix}")
+
+    assert wal_id in _historical.preview(wal_db)
+    assert len(mkdtemp_calls) == 1
+    assert not mkdtemp_calls[0].exists(), "staged temp directory was left behind"
+    assert not _historical._ACTIVE_STAGED_DIRS

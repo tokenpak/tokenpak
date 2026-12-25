@@ -12,6 +12,7 @@ erasure is outside this operation.
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import math
@@ -21,6 +22,7 @@ import shutil
 import sqlite3
 import stat
 import tempfile
+import threading
 import time
 import zlib
 from collections.abc import Iterator
@@ -147,6 +149,66 @@ def _scrub_after_commit(db: sqlite3.Connection) -> ScrubResult:
 
 
 _MAX_STAGED_PREVIEW_BYTES = 128 * 1024 * 1024
+_STAGED_DIRS_LOCK = threading.Lock()
+_ACTIVE_STAGED_DIRS: set[Path] = set()
+
+
+def _wipe_and_remove_dir(tmp_dir: Path) -> None:
+    """Overwrite staged Guard preview copies with zeroes and delete *tmp_dir*."""
+    with _STAGED_DIRS_LOCK:
+        _ACTIVE_STAGED_DIRS.discard(tmp_dir)
+    try:
+        if tmp_dir.is_dir():
+            for entry in list(tmp_dir.iterdir()):
+                if entry.is_file() and not entry.is_symlink():
+                    try:
+                        size = entry.stat().st_size
+                        if size > 0:
+                            zeros = b"\x00" * min(size, 65_536)
+                            with open(entry, "r+b") as handle:
+                                remaining = size
+                                while remaining > 0:
+                                    chunk = (
+                                        zeros if remaining >= len(zeros) else b"\x00" * remaining
+                                    )
+                                    handle.write(chunk)
+                                    remaining -= len(chunk)
+                                handle.flush()
+                    except OSError:
+                        pass
+                    try:
+                        entry.unlink()
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _cleanup_all_staged_dirs() -> None:
+    with _STAGED_DIRS_LOCK:
+        pending_dirs = list(_ACTIVE_STAGED_DIRS)
+    for tmp_dir in pending_dirs:
+        _wipe_and_remove_dir(tmp_dir)
+
+
+atexit.register(_cleanup_all_staged_dirs)
+
+
+@contextmanager
+def _private_staged_dir() -> Iterator[Path]:
+    """Create a 0o700 temporary directory with atexit + try/finally zero-wipe cleanup."""
+    tmp_dir = Path(tempfile.mkdtemp(prefix="tpk-guard-ro-"))
+    try:
+        os.chmod(tmp_dir, 0o700)
+    except OSError:
+        pass
+    with _STAGED_DIRS_LOCK:
+        _ACTIVE_STAGED_DIRS.add(tmp_dir)
+    try:
+        yield tmp_dir
+    finally:
+        _wipe_and_remove_dir(tmp_dir)
 
 
 @contextmanager
@@ -164,7 +226,11 @@ def _store(
             return
         if not write:
             wal_path = path.with_name(path.name + "-wal")
-            if not wal_path.exists():
+            wal_exists = wal_path.exists()
+            wal_size = wal_path.stat().st_size if wal_exists else 0
+            if wal_exists and not path.with_name(path.name + "-shm").exists():
+                raise OSError(_UNVERIFIABLE)
+            if not wal_exists or wal_size == 0:
                 uri = path.as_uri() + "?mode=ro&immutable=1"
                 with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
                     db.row_factory = sqlite3.Row
@@ -177,16 +243,19 @@ def _store(
                         if _identity(path, writing=False) != identity:
                             raise OSError(_UNVERIFIABLE)
                 return
-            if not path.with_name(path.name + "-shm").exists():
+            if path.stat().st_size + wal_size > _MAX_STAGED_PREVIEW_BYTES:
                 raise OSError(_UNVERIFIABLE)
-            if path.stat().st_size + wal_path.stat().st_size > _MAX_STAGED_PREVIEW_BYTES:
-                raise OSError(_UNVERIFIABLE)
-            # Stage DB + WAL into a private temp directory so preview never mutates source -shm.
-            with tempfile.TemporaryDirectory(prefix="tpk-guard-ro-") as tmp_dir:
-                staged = Path(tmp_dir) / "preview.db"
-                staged_wal = Path(tmp_dir) / "preview.db-wal"
+            # Only stage when uncheckpointed WAL frames exist; keep 0o700 private and zero-wipe on close.
+            with _private_staged_dir() as tmp_dir:
+                staged = tmp_dir / "preview.db"
+                staged_wal = tmp_dir / "preview.db-wal"
                 shutil.copyfile(path, staged)
                 shutil.copyfile(wal_path, staged_wal)
+                for part in (staged, staged_wal):
+                    try:
+                        os.chmod(part, 0o600)
+                    except OSError:
+                        pass
                 if _identity(path) != identity:
                     raise OSError(_UNVERIFIABLE)
                 with closing(sqlite3.connect(str(staged), timeout=2)) as db:

@@ -279,8 +279,12 @@ def _has_requests(path: Path) -> bool:
     return bool(_read(path, lambda connection: "requests" in _aging_tables(connection)))
 
 
-def ledger_file() -> Optional[Path]:
-    """The request ledger. ``_paths.monitor_db`` finds it too, but opens it for writing."""
+def _same_path(left: Path, right: Path) -> bool:
+    return os.path.normcase(str(left.absolute())) == os.path.normcase(str(right.absolute()))
+
+
+def _probe_ledger_file() -> tuple[Optional[Path], Optional[str]]:
+    """Return ``(path, None)`` when positively identified as a ledger, or ``(path, problem)``."""
     for path in _paths._monitor_db_candidates():
         with contextlib.suppress(OSError):
             if not path.is_file() or not _pages(path):
@@ -288,23 +292,35 @@ def ledger_file() -> Optional[Path]:
             try:
                 if not _has_requests(path):
                     continue
-            except (OSError, sqlite3.Error):
-                pass  # Locked, oversized WAL, or damaged. The other functions say so.
-            return path
-    return None
+            except (OSError, sqlite3.Error) as exc:
+                return path, f"cannot verify ledger schema ({exc})"
+            return path, None
+    return None, None
 
 
-def database_files() -> list[Path]:
-    """The request ledger, the journal and the store of held requests, if they exist."""
+def ledger_file() -> Optional[Path]:
+    """The request ledger, only when positively verified to contain a ``requests`` table."""
+    path, problem = _probe_ledger_file()
+    if problem is not None:
+        return None
+    return path
+
+
+def _database_files_for(ledger: Optional[Path]) -> list[Path]:
     from tokenpak.core._guard_path import resolve_configured_guard_db_path
 
     guard_path, _source = resolve_configured_guard_db_path()
     files = (
-        ledger_file(),
+        ledger,
         _paths.companion_write_dir() / JOURNAL,
         guard_path,
     )
     return list(dict.fromkeys(path for path in files if path and path.is_file()))
+
+
+def database_files() -> list[Path]:
+    """The request ledger, the journal and the store of held requests, if they exist."""
+    return _database_files_for(ledger_file())
 
 
 def look_at_database(path: Path, busy: Optional[str]) -> Target:
@@ -428,8 +444,36 @@ def _check_without_a_change(path: Path) -> bool:
     return True
 
 
-def _has_mixed_guard_tables(connection: sqlite3.Connection) -> bool:
-    """True when *connection* has any Guard table name alongside unrelated tables or bad schemas."""
+def _schema_problem_without_a_change(
+    path: Path, *, is_ledger: bool, is_configured_guard: bool
+) -> str:
+    """Inspect schema read-only before acquiring an exclusive write lock."""
+    try:
+        with _paths._open_monitor_readonly(path, immutable=True) as connection:
+            return _schema_problem_for_tidy(
+                connection,
+                is_ledger=is_ledger,
+                is_configured_guard=is_configured_guard,
+            )
+    except (OSError, sqlite3.Error):
+        pass
+    try:
+        with closing(_open_to_read(path)) as connection:
+            return _schema_problem_for_tidy(
+                connection,
+                is_ledger=is_ledger,
+                is_configured_guard=is_configured_guard,
+            )
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc):
+            raise InUse("another program has it open") from exc
+        return ""
+    except sqlite3.Error:
+        return ""
+
+
+def _guard_schema_problem(connection: sqlite3.Connection, *, require_affirmative: bool) -> str:
+    """Return a refusal reason if Guard schema rules disallow compaction, else ``""``."""
     from tokenpak.core._guard_schema import GUARD_TABLE_SPECS, verify_companion_guard_tables
 
     tables = {
@@ -438,9 +482,17 @@ def _has_mixed_guard_tables(connection: sqlite3.Connection) -> bool:
         if not str(row[0]).startswith("sqlite_")
     }
     if not (tables & GUARD_TABLE_SPECS.keys()):
-        return False
+        if require_affirmative:
+            return (
+                "is not a recognized TokenPakGuard database (no Guard tables found); "
+                "skipped compaction"
+            )
+        return ""
     if not verify_companion_guard_tables(connection):
-        return True
+        return (
+            "contains unrelated tables or unrecognized schema beside Guard tables; "
+            "skipped compaction"
+        )
     has_trigger = (
         connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='trigger' "
@@ -448,7 +500,25 @@ def _has_mixed_guard_tables(connection: sqlite3.Connection) -> bool:
         ).fetchone()
         is not None
     )
-    return has_trigger
+    if has_trigger:
+        return "contains triggers on pending_requests; skipped compaction"
+    return ""
+
+
+def _has_mixed_guard_tables(connection: sqlite3.Connection) -> bool:
+    """True when *connection* has any Guard table name alongside unrelated tables or bad schemas."""
+    return bool(_guard_schema_problem(connection, require_affirmative=False))
+
+
+def _schema_problem_for_tidy(
+    connection: sqlite3.Connection,
+    *,
+    is_ledger: bool,
+    is_configured_guard: bool,
+) -> str:
+    if is_ledger and "requests" not in _aging_tables(connection):
+        return "is not a TokenPak request ledger (missing requests table); skipped compaction"
+    return _guard_schema_problem(connection, require_affirmative=is_configured_guard)
 
 
 def tidy_database(
@@ -464,12 +534,37 @@ def tidy_database(
     """
     if is_link(path):
         raise OSError("it is a link")
+    from tokenpak.core._guard_path import resolve_configured_guard_db_path
+
+    guard_path, guard_source = resolve_configured_guard_db_path()
+    is_configured_guard = guard_source in ("config", "env") and _same_path(path, guard_path)
+    is_ledger = first_day is not None or any(
+        _same_path(path, candidate) for candidate in _paths._monitor_db_candidates()
+    )
     before, deleted, problem = _size(path), 0, ""
     checked = _check_without_a_change(path)
+    if stopped():
+        raise Stopped
+    schema_problem = _schema_problem_without_a_change(
+        path,
+        is_ledger=is_ledger,
+        is_configured_guard=is_configured_guard,
+    )
+    if schema_problem:
+        return 0, 0, schema_problem
+    if stopped():
+        raise Stopped
     with _maintenance_lock(path) as connection:
         connection.execute("PRAGMA secure_delete=ON")
         if not checked:
             _check(connection)
+        schema_problem = _schema_problem_for_tidy(
+            connection,
+            is_ledger=is_ledger,
+            is_configured_guard=is_configured_guard,
+        )
+        if schema_problem:
+            return 0, 0, schema_problem
         if first_day is not None:
             problem = _lacks_room(path, before)  # SQLite first notes each change.
             if problem:
@@ -485,19 +580,14 @@ def tidy_database(
             if stopped():
                 problem = "stopped"
             elif _worth_a_rewrite(page * total, page * free):
-                if _has_mixed_guard_tables(connection):
-                    problem = (
-                        "contains unrelated tables or unrecognized schema beside "
-                        "pending_requests; skipped compaction"
-                    )
-                else:
-                    problem = _lacks_room(path, _rewrite_needs(path, page * (total - free)))
-                    if not problem:
-                        connection.execute("PRAGMA temp_store=MEMORY")
-                        connection.execute("VACUUM")
-            ckpt = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            if not problem and ckpt is not None and (ckpt[0] or ckpt[2] < ckpt[1]):
-                problem = "WAL checkpoint incomplete; close readers and rerun"
+                problem = _lacks_room(path, _rewrite_needs(path, page * (total - free)))
+                if not problem:
+                    connection.execute("PRAGMA temp_store=MEMORY")
+                    connection.execute("VACUUM")
+            if not problem:
+                ckpt = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if ckpt is not None and (ckpt[0] or ckpt[2] < ckpt[1]):
+                    problem = "WAL checkpoint incomplete; close readers and rerun"
         except (OSError, sqlite3.Error) as exc:
             problem = str(exc)
     return deleted, max(0, before - _size(path)), problem

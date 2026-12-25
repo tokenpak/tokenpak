@@ -1726,3 +1726,116 @@ def test_oversized_healthy_wal_shm_ledger_selects_preferred_operationally_while_
     finally:
         with proxy_monitor._DB_LOCK:
             proxy_monitor._close_db_connection()
+
+
+def test_concurrent_ledger_recovery_does_not_let_inflight_fallback_request_read_zero_spend(
+    tmp_path, monkeypatch
+) -> None:
+    """R7-B1: an in-flight request bound to fallback stays bound to its doubt snapshot after another request recovers."""
+    import shutil
+    import threading
+    from datetime import datetime
+
+    from tokenpak import _paths
+    from tokenpak.proxy import config as proxy_cfg
+    from tokenpak.proxy import monitor as proxy_monitor
+    from tokenpak.proxy.server import ProxyServer
+    from tokenpak.proxy.tokenpak_guard import session_state
+
+    pref_dir = tmp_path / "preferred"
+    fallback_home = tmp_path / "fallback_home"
+    pref_dir.mkdir()
+    fallback_home.mkdir()
+    pref_db = pref_dir / "monitor.db"
+    fallback_db = fallback_home / "monitor.db"
+
+    proxy_monitor.Monitor(fallback_db)
+    src_pref = tmp_path / "src_pref.db"
+    proxy_monitor.Monitor(src_pref)
+    now_iso = datetime.now().isoformat()
+    with closing(sqlite3.connect(src_pref, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute(
+            "INSERT INTO requests(timestamp, session_id, estimated_cost, model) VALUES (?, ?, ?, ?)",
+            (now_iso, "sess-race", 23.0, "claude-sonnet-4-6"),
+        )
+        for suffix in ("", "-wal"):
+            shutil.copyfile(f"{src_pref}{suffix}", f"{pref_db}{suffix}")
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(fallback_home))
+    monkeypatch.setenv("TOKENPAK_DB", str(pref_db))
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    monkeypatch.delitem(proxy_cfg.__dict__, "MONITOR_DB", raising=False)
+
+    real_tempdir = _paths.tempfile.TemporaryDirectory
+    staging_broken = threading.Event()
+    staging_broken.set()
+
+    def flaky_tempdir(*args: object, **kwargs: object):
+        if staging_broken.is_set():
+            raise FileNotFoundError("transient tempdir outage")
+        return real_tempdir(*args, **kwargs)
+
+    monkeypatch.setattr(_paths.tempfile, "TemporaryDirectory", flaky_tempdir)
+
+    ps = ProxyServer(port=0)
+    try:
+        assert ps.monitor is not None
+        assert Path(ps.monitor.db_path) == fallback_db
+        assert ps._ledger_doubt == pref_db
+
+        a_bound = threading.Event()
+        b_recovered = threading.Event()
+        results: dict[str, object] = {}
+
+        def request_a() -> None:
+            ps._recheck_ledger()
+            ledger_a, fault_a = ps._ledger_snapshot()
+            with session_state.using_ledger(ledger_a, fault_a):
+                try:
+                    session_state.require_recording()
+                    results["a_before"] = "allowed"
+                except sqlite3.DatabaseError:
+                    results["a_before"] = "refused"
+                a_bound.set()
+                assert b_recovered.wait(timeout=10.0)
+                # Request B has now recovered preferred ledger and cleared ps._ledger_doubt.
+                # Request A is still bound to fallback_db and MUST STILL refuse (never read $0!).
+                try:
+                    session_state.require_recording()
+                    results["a_after"] = session_state.session_cumulative_cost("sess-race")
+                except sqlite3.DatabaseError:
+                    results["a_after"] = "refused"
+
+        def request_b() -> None:
+            assert a_bound.wait(timeout=10.0)
+            staging_broken.clear()
+            ps._recheck_ledger()
+            ledger_b, fault_b = ps._ledger_snapshot()
+            with session_state.using_ledger(ledger_b, fault_b):
+                session_state.require_recording()
+                results["b_cost"] = session_state.session_cumulative_cost("sess-race")
+            b_recovered.set()
+
+        t_a = threading.Thread(target=request_a)
+        t_b = threading.Thread(target=request_b)
+        t_a.start()
+        t_b.start()
+        t_a.join(timeout=15.0)
+        t_b.join(timeout=15.0)
+        assert not t_a.is_alive() and not t_b.is_alive()
+
+        assert results["a_before"] == "refused"
+        assert results["b_cost"] == pytest.approx(23.0)
+        assert results["a_after"] == "refused", f"in-flight request leaked spend: {results}"
+
+        # Fresh Request C after recovery measures $23 on the preferred ledger.
+        ledger_c, fault_c = ps._ledger_snapshot()
+        assert Path(str(ledger_c)) == pref_db
+        with session_state.using_ledger(ledger_c, fault_c):
+            session_state.require_recording()
+            assert session_state.session_cumulative_cost("sess-race") == pytest.approx(23.0)
+    finally:
+        with proxy_monitor._DB_LOCK:
+            proxy_monitor._close_db_connection()
