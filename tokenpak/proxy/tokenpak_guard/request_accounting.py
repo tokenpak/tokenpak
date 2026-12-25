@@ -127,6 +127,48 @@ class RequestAccounting:
         asks for them then if a replaced ``evaluate`` decided the request.
         A refusal is returned. A preview reserves nothing.
         """
+        return self._admit_impl(
+            body,
+            model,
+            request_id,
+            headers,
+            precomputed_estimate=precomputed_estimate,
+            precomputed_decision=precomputed_decision,
+            preview=preview,
+        )
+
+    def preview_admit(
+        self,
+        body: bytes,
+        model: str,
+        request_id: str,
+        headers,
+        *,
+        precomputed_estimate=None,
+        precomputed_decision=None,
+    ) -> GuardOutcome | None:
+        """Read-only durable limit preview that neither reserves nor invokes ``admit``."""
+        return self._admit_impl(
+            body,
+            model,
+            request_id,
+            headers,
+            precomputed_estimate=precomputed_estimate,
+            precomputed_decision=precomputed_decision,
+            preview=True,
+        )
+
+    def _admit_impl(
+        self,
+        body: bytes,
+        model: str,
+        request_id: str,
+        headers,
+        *,
+        precomputed_estimate=None,
+        precomputed_decision=None,
+        preview: bool = False,
+    ) -> GuardOutcome | None:
         if self.store is not None and self.config.has_user_limit(
             tagged=bool(self.agent_id), rolling_only=True
         ):

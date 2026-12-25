@@ -123,6 +123,7 @@ class _ReplacedRun:
     inbound_hold_action: str = ""
     inbound_hold_expired: bool = False
     inbound_switched: bool = False
+    superseded_lead_body: Optional[bytes] = None
     authoritative_cfg: Optional[SpendGuardConfig] = None
     admitted: list[tuple[bytes, str, tuple[Any, ...]]] = field(default_factory=list)
 
@@ -721,6 +722,7 @@ class _EvaluatorBodies:
     inbound_hold_action: str = field(default="", repr=False)
     inbound_hold_expired: bool = field(default=False, repr=False)
     inbound_switched: bool = field(default=False, repr=False)
+    superseded_lead_body: Optional[bytes] = field(default=None, repr=False)
     recognized_cancel: bool = field(default=False, repr=False)
     recognized_cancel_hold_id: str = field(default="", repr=False)
     admitted: list[tuple[bytes, str, tuple[Any, ...]]] = field(default_factory=list)
@@ -825,7 +827,8 @@ class _EvaluatorBodies:
                 )
                 or (
                     pre.inbound_hold_expired
-                    and pre.inbound_hold_action in ("cancel", "late_approve")
+                    and pre.inbound_hold_action
+                    in ("cancel", "estimate", "late_approve", "expired_merged")
                 )
             )
         ):
@@ -867,6 +870,7 @@ class _EvaluatorBodies:
                 inbound_hold_action="estimate" if estimate_override else pre.inbound_hold_action,
                 inbound_hold_expired=pre.inbound_hold_expired,
                 inbound_switched=True,
+                superseded_lead_body=pre.superseded_lead_body or self.superseded_lead_body,
                 recognized_cancel=pre.recognized_cancel,
                 recognized_cancel_hold_id=pre.recognized_cancel_hold_id,
             )
@@ -892,6 +896,8 @@ class _EvaluatorBodies:
         )
         next_carried = _merge_constraints(self.carried_constraints, pre.carried_constraints)
         constraints_changed = next_carried != self.carried_constraints
+        superseded_lead = pre.superseded_lead_body or self.superseded_lead_body
+        superseded_carried = superseded_lead != self.superseded_lead_body
         self_keys = set(_removed_keys(self.stripped_directives))
         pre_only = tuple(
             entry
@@ -903,6 +909,7 @@ class _EvaluatorBodies:
             and not cancel_carried
             and not inbound_hold_carried
             and not constraints_changed
+            and not superseded_carried
         ):
             return self
         merged_tip = _merge_constraints(self.limits.tip_directive, pre.carried_constraints)
@@ -937,6 +944,7 @@ class _EvaluatorBodies:
                 carried_constraints=next_carried,
                 inbound_reply_hold_id=next_inbound_hold_id,
                 inbound_switched=switched,
+                superseded_lead_body=superseded_lead,
                 recognized_cancel=next_cancel,
                 recognized_cancel_hold_id=next_cancel_hold_id,
             )
@@ -962,6 +970,7 @@ class _EvaluatorBodies:
             carried_constraints=next_carried,
             inbound_reply_hold_id=next_inbound_hold_id,
             inbound_switched=switched,
+            superseded_lead_body=superseded_lead,
             recognized_cancel=next_cancel,
             recognized_cancel_hold_id=next_cancel_hold_id,
         )
@@ -1008,7 +1017,10 @@ class _EvaluatorBodies:
                 inbound_hold_action=(self.inbound_hold_action if self.limits.cfg.enabled else ""),
                 inbound_hold_expired=self.inbound_hold_expired and self.limits.cfg.enabled,
                 inbound_switched=self.inbound_switched and self.limits.cfg.enabled,
-                authoritative_cfg=self.limits.cfg if self.limits.cfg.enabled else None,
+                superseded_lead_body=(
+                    self.superseded_lead_body if self.limits.cfg.enabled else None
+                ),
+                authoritative_cfg=self.limits.cfg,
                 admitted=self.admitted,
             )
         )
@@ -1171,16 +1183,40 @@ def _evaluator_bodies(
         else:
             inbound_hold_action = "reprompt"
     elif expired_hold:
-        if local_reply:
+        if tip and tip.cancel:
+            inbound_hold_action = "cancel"
+        elif tip and tip.estimate_only:
+            inbound_hold_action = "estimate"
+        elif local_reply:
             inbound_hold_action = "cancel"
         elif not resent and _approves(tip, stripped, reply_at):
             inbound_hold_action = "late_approve"
+        elif reply_at > 0:
+            inbound_hold_action = "expired_merged"
     recognized_cancel = bool(
         (reply_at > 0 or inbound_hold_action == "cancel")
         and local_reply
         and (bool(tip and tip.cancel) or not (tip and tip.estimate_only))
     )
-    expired_inbound_bound = bool(expired_hold and inbound_hold_action in ("cancel", "late_approve"))
+    expired_inbound_bound = bool(
+        expired_hold
+        and inbound_hold_action in ("cancel", "estimate", "late_approve", "expired_merged")
+    )
+    superseded_lead_body: Optional[bytes] = None
+    if reply_at > 0:
+        try:
+            from .directive import _parse_and_strip_directive_with_removed
+
+            lead_dir, lead_stripped, lead_removed = _parse_and_strip_directive_with_removed(body, 0)
+            if (
+                lead_dir is not None
+                and lead_stripped != body
+                and lead_removed
+                and all(slot < reply_at for slot, _ in lead_removed)
+            ):
+                superseded_lead_body = lead_stripped
+        except Exception:
+            pass
     return _EvaluatorBodies(
         stripped,
         hold,
@@ -1201,6 +1237,7 @@ def _evaluator_bodies(
         inbound_hold_model=model if (hold is not None or expired_inbound_bound) else "",
         inbound_hold_action=inbound_hold_action,
         inbound_hold_expired=expired_inbound_bound,
+        superseded_lead_body=superseded_lead_body,
         recognized_cancel=recognized_cancel,
         recognized_cancel_hold_id=matched_hold_id if recognized_cancel else "",
     )
@@ -1823,14 +1860,13 @@ def mandatory_refusal(
             return _refuse_limit(cfg, ctx.session_id, decision, est, tip)
         if estimate_only:
             return None  # Admission answers with the estimate and sends nothing.
-    refusal = accounting.admit(
+    refusal = accounting.preview_admit(
         final_body,
         final_model,
         request_id,
         headers,
         precomputed_estimate=est,
         precomputed_decision=decision,
-        preview=True,
     )
     if refusal is None:
         return None
@@ -2512,7 +2548,7 @@ def evaluate(
         and replaced.inbound_hold_model != model
         and replaced.inbound_reply_hold_id
         and replaced.inbound_hold_action
-        in ("approve", "cancel", "estimate", "reprompt", "late_approve")
+        in ("approve", "cancel", "estimate", "reprompt", "late_approve", "expired_merged")
     ):
         route_cfg = config or replace(load_config(), reservations_enabled=False)
         if route_cfg.enabled:
@@ -2607,8 +2643,13 @@ def evaluate(
                 _carried_constraints=replaced.recognized_constraints,
             )
     spent: list[bool] = []
+    prep_body = (
+        replaced.superseded_lead_body
+        if (replaced is not None and replaced.superseded_lead_body is not None)
+        else body
+    )
     prep = prepare_inbound(
-        body,
+        prep_body,
         model,
         session_id,
         headers,
@@ -2620,7 +2661,7 @@ def evaluate(
             replaced is not None
             and replaced.final_body is not None
             and prep.outcome.kind == "forward"
-            and prep.outcome.body == body
+            and prep.outcome.body == prep_body
         ):
             return replace(prep.outcome, body=replaced.final_body)
         return prep.outcome
@@ -2839,7 +2880,7 @@ def _one_request_tip(tip: Optional[TIPDirective]) -> bool:
     their own expiry. ``allow=once``, ``bypass`` and a bare ``max=`` ceiling
     authorize one send.
     """
-    if tip is None or tip.limit_only or tip.allow_scope in ("15m", "session"):
+    if tip is None or tip.allow_scope in ("15m", "session"):
         return False
     return bool(
         tip.allow_scope == "once"
