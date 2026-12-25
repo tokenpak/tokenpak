@@ -482,6 +482,8 @@ def _hold_rejection_reason(pending: PendingRequest, now: float) -> Optional[str]
         return "hold_cancelled"
     if pending.status == "retired":
         return "hold_retired"
+    if not _is_finite_timestamp(pending.expires_at):
+        raise TransferRejectedError("corrupted_hold_data", "Held request expiry is invalid.")
     if pending.status == "expired" or pending.expires_at <= now:
         return "hold_expired"
     if pending.status != "pending":
@@ -792,6 +794,7 @@ def _load_verified_seed_file(
         hold_expires_at = data.get("hold_expires_at")
         if (
             not _is_finite_timestamp(hold_expires_at)
+            or not _is_finite_timestamp(pending.expires_at)
             or float(hold_expires_at) != float(pending.expires_at)
             or float(data["committed_at"]) >= float(hold_expires_at)
         ):
@@ -988,7 +991,7 @@ def confirm_held_transfer(
         clock_fn = time.time
 
     check_now = clock_fn()
-    if check_now >= binding.expires_at:
+    if not _is_finite_timestamp(binding.expires_at) or check_now >= binding.expires_at:
         return TransferResult(
             status="rejected",
             reason="preview_expired",
@@ -1031,7 +1034,11 @@ def confirm_held_transfer(
             seed_digest=binding.seed_digest,
             generation=current_generation,
         )
-    if current_generation != binding.generation or pending.expires_at != binding.expires_at:
+    if (
+        current_generation != binding.generation
+        or not _is_finite_timestamp(pending.expires_at)
+        or float(pending.expires_at) != float(binding.expires_at)
+    ):
         return TransferResult(
             status="rejected",
             reason="stale_generation",
@@ -1212,14 +1219,26 @@ def confirm_held_transfer(
             )
         current_row, current_gen_after = found_after
         if current_row.status != "transferred":
-            # Affirmative proof of loss: hold is NOT transferred.
-            try:
-                stage_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            # ONLY delete staging when SQLite affirmatively proves BOTH that the hold
+            # is NOT transferred AND that no commit record exists on the row (win_state == 'absent').
+            # Any contradictory or invalid commit record preserves staging fail-closed!
+            if win_state == "absent":
+                try:
+                    stage_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return TransferResult(
+                    status="rejected",
+                    reason="commit_storage_error",
+                    hold_id=binding.hold_id,
+                    destination=dest,
+                    seed_digest=actual_digest,
+                    generation=current_generation,
+                    seed_retrievable=False,
+                )
             return TransferResult(
                 status="rejected",
-                reason="commit_storage_error",
+                reason="commit_outcome_unknown",
                 hold_id=binding.hold_id,
                 destination=dest,
                 seed_digest=actual_digest,
@@ -1242,6 +1261,11 @@ def confirm_held_transfer(
                     generation=current_generation,
                     seed_retrievable=False,
                 )
+            live_expires_matches = (
+                _is_finite_timestamp(current_row.expires_at)
+                and _is_finite_timestamp(binding.expires_at)
+                and float(current_row.expires_at) == float(binding.expires_at)
+            )
             if (
                 current_gen_after == current_generation
                 and current_row.pending_id == pending.pending_id
@@ -1249,7 +1273,7 @@ def confirm_held_transfer(
                 and current_row.request_hash == pending.request_hash
                 and current_row.model == pending.model
                 and current_row.held_route == pending.held_route
-                and float(current_row.expires_at) == float(binding.expires_at)
+                and live_expires_matches
                 and _commit_record_matches_attempt(
                     win_rec,
                     current_generation=current_gen_after,

@@ -64,8 +64,8 @@ def _is_finite_ts(value: Any) -> bool:
 
 def _decompress_bounded(blob: bytes) -> bytes:
     """Decompress a persisted gzip request blob with a hard size bound."""
-    if not isinstance(blob, (bytes, bytearray)):
-        raise HoldDataError("corrupted_hold_body", "Held request blob is not bytes")
+    if not isinstance(blob, (bytes, bytearray)) or not blob:
+        raise HoldDataError("empty_hold_body", "Held request blob is empty or not bytes")
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(blob)) as gz:
             out = gz.read(_MAX_RAW_REQUEST_BYTES + 1)
@@ -73,6 +73,8 @@ def _decompress_bounded(blob: bytes) -> bytes:
         raise HoldDataError(
             "corrupted_hold_body", f"Held request gzip blob is corrupted: {type(exc).__name__}"
         ) from None
+    if not out:
+        raise HoldDataError("empty_hold_body", "Decompressed held request body is empty")
     if len(out) > _MAX_RAW_REQUEST_BYTES:
         raise HoldDataError("hold_body_too_large", "Held request body exceeds 32 MiB limit")
     return out

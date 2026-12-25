@@ -982,6 +982,8 @@ def _handoff_parts(
     seed_meta["request_truncated"] = bool(request_truncated)
     if seed.status == "selected" and seed.objective and seed.objective not in seed_prompt:
         seed_meta["objective_shortened"] = True
+    if seed.candidates and any(cand not in seed_prompt for cand in seed.candidates):
+        seed_meta["candidates_shortened"] = True
     pak_dict["reroute_metadata"] = {
         "source_session_id": session_id,
         "model": model,

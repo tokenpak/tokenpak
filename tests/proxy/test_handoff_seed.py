@@ -821,7 +821,10 @@ def test_a_preview_and_a_background_write_have_the_same_seed(shape, tmp_path):
     with redirect_stdout(out):
         assert args.func(args) in (0, None)
     preview = json.loads(out.getvalue())
-    ours, theirs = saved["pak"]["reroute_metadata"], preview["pak"]["reroute_metadata"]
+    # Body contains a shortened follow-up + uncertain Edit effect, so CLI pack --json
+    # omits portable 'pak' fail-closed while preserving non-portable metadata & seed_prompt.
+    assert preview["authorization_required"] is True and "pak" not in preview
+    ours, theirs = saved["pak"]["reroute_metadata"], preview["reroute_metadata"]
     assert ours.pop("live_request") is True
     theirs.pop("live_request", None)
     for meta in (ours, theirs):
@@ -1755,3 +1758,23 @@ def test_r6_b2_selection_stage_followup_omission_and_shortening_set_request_trun
     assert meta_long_fu["follow_ups_omitted"] == 0
     assert "[shortened]" in meta_long_fu["next_task"]
     assert meta_long_fu["request_truncated"] is True
+
+
+def test_r7_b2_two_unrelated_tasks_shortened_candidate_sets_candidates_shortened_and_request_truncated():
+    """Codex R7-B2: two unrelated tasks where the second exceeds 1,200 chars MUST mark
+    candidates_shortened=True AND request_truncated=True."""
+    long_second = "Rewrite the warehouse ingestion pipeline " + ("segment " * 250)
+    assert len(long_second) > 1_200
+    body = conversation(
+        "messages",
+        user("Migrate billing/ledger.py to WAL mode."),
+        says("Prepared plan."),
+        user(long_second),
+    )
+    meta, prompt = build(body)
+    assert meta["objective_status"] == "needs_selection"
+    assert meta["objective_reason"] == "several_requests"
+    assert meta["next_task"] == ""
+    assert meta["candidates_shortened"] is True
+    assert meta["request_truncated"] is True
+    assert "[shortened]" in prompt

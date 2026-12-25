@@ -304,6 +304,7 @@ class HandoffSeed:
     follow_ups_omitted: int = 0
     candidates: tuple[str, ...] = ()
     candidates_omitted: int = 0
+    candidates_shortened: bool = False
     constraints: tuple[str, ...] = ()
     constraints_omitted: int = 0
     constraints_shortened: bool = False
@@ -330,6 +331,7 @@ class HandoffSeed:
             "follow_ups_omitted": self.follow_ups_omitted,
             "candidates": list(self.candidates),
             "candidates_omitted": self.candidates_omitted,
+            "candidates_shortened": self.candidates_shortened,
             "constraints": list(self.constraints),
             "constraints_omitted": self.constraints_omitted,
             "constraints_shortened": self.constraints_shortened,
@@ -933,9 +935,9 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
         _shorten(redact_handoff_text(r.text), _FOLLOW_UP_CHARS) for r in added[-_MOST_FOLLOW_UPS:]
     )
     openers = [] if selected else [thread.replies[0].text for thread in choices]
-    candidates = tuple(
-        _shorten(redact_handoff_text(text), OBJECTIVE_CHARS) for text in openers[-_MOST_CANDIDATES:]
-    )
+    redacted_openers = [redact_handoff_text(text) for text in openers[-_MOST_CANDIDATES:]]
+    candidates = tuple(_shorten(text, OBJECTIVE_CHARS) for text in redacted_openers)
+    candidates_shortened = any(len(text) > OBJECTIVE_CHARS for text in redacted_openers)
     if changes:
         reason = "instructions_changed"
     elif selected:
@@ -985,6 +987,7 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
         follow_ups_omitted=max(0, len(added) - _MOST_FOLLOW_UPS),
         candidates=candidates,
         candidates_omitted=max(0, len(openers) - _MOST_CANDIDATES),
+        candidates_shortened=candidates_shortened,
         constraints=constraints,
         constraints_omitted=constraints_omitted,
         constraints_shortened=constraints_shortened,
@@ -1030,6 +1033,7 @@ def _render_seed_with_stats(
     )
     active_heading = request_heading
     objective_shortened_at_render = False
+    candidate_shortened_at_render = False
     if seed.status == "selected":
         request_body = _shorten(seed.objective, 1_000)
         if len(seed.objective) > 1_000:
@@ -1038,6 +1042,8 @@ def _render_seed_with_stats(
         request_body = "Not selected. Ask the user which request to continue:"
         room = max(120, 1_000 // len(seed.candidates))
         for number, text in enumerate(seed.candidates, 1):
+            if len(text) > room:
+                candidate_shortened_at_render = True
             request_body += f"\n{number}. {_shorten(text, room)}"
         if seed.candidates_omitted:
             request_body += f"\n({seed.candidates_omitted} earlier requests are not listed)"
@@ -1224,7 +1230,11 @@ def _render_seed_with_stats(
     rendered = "\n".join([*rendered_header, *(parts[place] for place in sorted(parts))])
     request_truncated = bool(
         objective_shortened_at_render
+        or candidate_shortened_at_render
         or body_tightened
+        or seed.candidates_shortened
+        or seed.candidates_omitted > 0
+        or any("[shortened]" in c for c in seed.candidates)
         or (
             seed.status == "selected"
             and (

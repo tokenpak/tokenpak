@@ -190,25 +190,47 @@ def history_digest(history: tuple[Instruction, ...]) -> str:
 def requires_authorization_export(pak: Mapping[str, Any]) -> bool:
     """Whether *pak* carries authorization or omission/truncation controls requiring reader gating.
 
-    Keeps transfer/CLI/ContextBridge export gates aligned with every truncation,
-    omission, and instruction-change condition enforced fail-closed by
-    :func:`_usable_task` so pre-patch v1 readers can never accept an ungated Pak
-    that v2 refuses.
+    Strict superset of every condition that causes :func:`_usable_task` to stop
+    fail-closed so pre-patch v1 readers can never accept an ungated Pak that v2
+    would refuse (including ``needs_selection``, shortened candidates/follow-ups,
+    omitted counts, uncertain effects, or legacy Paks missing ``request_truncated``).
     """
     if not isinstance(pak, Mapping):
         return False
     if AUTHORIZATION_CONTROL_FIELD in pak:
         return True
+    source = pak.get("source")
+    is_reroute = "reroute_metadata" in pak or (
+        isinstance(source, Mapping) and source.get("platform") == "tokenpak_reroute"
+    )
+    if not is_reroute:
+        if "next_task" in pak:
+            nt = pak.get("next_task")
+            if type(nt) is not str or not nt.strip() or "[shortened]" in nt:
+                return True
+        return False
+
     meta = pak.get("reroute_metadata")
     if not isinstance(meta, Mapping):
-        return False
+        return True
+    if meta.get("objective_status") != "selected":
+        return True
     if meta.get("objective_reason") == "instructions_changed":
         return True
+    if meta.get("instructions_changed") not in (None, False):
+        return True
     if (
-        ("request_truncated" in meta and meta.get("request_truncated") is not False)
-        or meta.get("objective_shortened") is True
-        or meta.get("constraints_shortened") is True
+        meta.get("request_truncated") is not False
+        or meta.get("objective_shortened") is not False
+        or meta.get("constraints_shortened") is not False
+        or meta.get("candidates_shortened") not in (None, False)
     ):
+        return True
+    next_task = meta.get("next_task")
+    if type(next_task) is not str or not next_task.strip() or "[shortened]" in next_task:
+        return True
+    uncertain = meta.get("uncertain_effects")
+    if type(uncertain) is not list or len(uncertain) > 0:
         return True
     for count_key in (
         "follow_ups_omitted",
@@ -217,14 +239,14 @@ def requires_authorization_export(pak: Mapping[str, Any]) -> bool:
         "candidates_omitted",
     ):
         val = meta.get(count_key)
-        if type(val) is int and val > 0:
+        if type(val) is not int or val != 0:
             return True
-    next_task = meta.get("next_task")
-    if isinstance(next_task, str) and "[shortened]" in next_task:
-        return True
-    uncertain = meta.get("uncertain_effects")
-    if isinstance(uncertain, (list, tuple)) and len(uncertain) > 0:
-        return True
+    for list_key in ("candidates", "constraints", "follow_ups"):
+        items = meta.get(list_key)
+        if isinstance(items, (list, tuple)) and any(
+            isinstance(item, str) and "[shortened]" in item for item in items
+        ):
+            return True
     return False
 
 
@@ -400,6 +422,7 @@ def _usable_task(pak: Mapping[str, Any], scope: Scope) -> bool:
         and data.get("objective_status") == "selected"
         and data.get("objective_shortened") is False
         and data.get("request_truncated") is False
+        and data.get("candidates_shortened") is not True
         and complete(task)
         and data.get("uncertain_effects") == []
         and data.get("constraints_shortened") is False

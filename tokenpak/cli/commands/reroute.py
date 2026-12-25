@@ -310,9 +310,45 @@ def cmd_reroute_check(args: argparse.Namespace) -> int:
     if not pack:
         decision = checked_decision(decision, payload, build=False, request_text=text)
 
-    if getattr(args, "json", False):
-        print(json.dumps(decision.to_dict(), indent=2))
-        return 0
+    reader_caps_path = getattr(args, "reader_capabilities", None)
+    authz_rec_path = getattr(args, "authorization_record", None)
+    as_json = bool(getattr(args, "json", False))
+    explicit_gate = reader_caps_path is not None or authz_rec_path is not None
+
+    if as_json or explicit_gate:
+        out_dict = decision.to_dict()
+        pak_dict = out_dict.get("tip_handoff_pak")
+        if isinstance(pak_dict, dict) or explicit_gate:
+            from tokenpak.protocol._handoff_limits import ExportControlError
+
+            try:
+                gate_mode, gated_pak, authz_req = _gate_cli_pak_export(
+                    pak_dict if isinstance(pak_dict, dict) else {},
+                    session_id=session
+                    or str(
+                        (pak_dict or {}).get("reroute_metadata", {}).get("source_session_id", "")
+                    ),
+                    reader_caps_path=reader_caps_path,
+                    authz_rec_path=authz_rec_path,
+                )
+            except ExportControlError as exc:
+                if as_json:
+                    print(json.dumps({"status": "rejected", "reason": exc.code}, indent=2))
+                else:
+                    print(f"Handoff export refused ({exc.code}).", file=sys.stderr)
+                return 1
+            if gate_mode == "omit":
+                out_dict.pop("tip_handoff_pak", None)
+                out_dict["authorization_required"] = True
+                out_dict["pak_omitted_reason"] = "authorization_export_gate_required"
+            elif gate_mode == "gated":
+                out_dict["tip_handoff_pak"] = gated_pak
+                out_dict["authorization_required"] = True
+            elif authz_req is False and as_json and isinstance(pak_dict, dict):
+                out_dict["authorization_required"] = False
+        if as_json:
+            print(json.dumps(out_dict, indent=2))
+            return 0
 
     print(_format_decision(decision, show_curve=True, show_pack=bool(getattr(args, "pack", False))))
     return 0
@@ -386,30 +422,65 @@ def cmd_reroute_pack(args: argparse.Namespace) -> int:
         return 1
     pak_dict = decision.tip_handoff_pak or {}
     seed_prompt = decision.seed_prompt
-
+    as_json = bool(getattr(args, "json", False))
     out_path = getattr(args, "out", None)
+    reader_caps_path = getattr(args, "reader_capabilities", None)
+    authz_rec_path = getattr(args, "authorization_record", None)
+    explicit_gate = reader_caps_path is not None or authz_rec_path is not None
+
+    gate_mode = "pass"
+    emitted_pak: Optional[dict[str, Any]] = pak_dict
+    authz_required = False
+    if out_path or as_json or explicit_gate:
+        from tokenpak.protocol._handoff_limits import ExportControlError
+
+        try:
+            gate_mode, emitted_pak, authz_required = _gate_cli_pak_export(
+                pak_dict,
+                session_id=session_id,
+                reader_caps_path=reader_caps_path,
+                authz_rec_path=authz_rec_path,
+            )
+        except ExportControlError as exc:
+            if as_json:
+                print(json.dumps({"status": "rejected", "reason": exc.code}, indent=2))
+            else:
+                print(f"Handoff export refused ({exc.code}).", file=sys.stderr)
+            return 1
+
     if out_path:
-        Path(out_path).write_text(
-            json.dumps({"pak": pak_dict, "seed_prompt": seed_prompt}, indent=2),
-            encoding="utf-8",
-        )
+        if gate_mode == "omit":
+            out_payload: dict[str, Any] = {
+                "seed_prompt": seed_prompt,
+                "authorization_required": True,
+                "pak_omitted_reason": "authorization_export_gate_required",
+                "reroute_metadata": pak_dict.get("reroute_metadata"),
+            }
+        else:
+            out_payload = {"pak": emitted_pak, "seed_prompt": seed_prompt}
+        Path(out_path).write_text(json.dumps(out_payload, indent=2), encoding="utf-8")
 
     if getattr(args, "prompt_only", False):
         print(seed_prompt)
         return 0
 
-    if getattr(args, "json", False):
-        print(
-            json.dumps(
-                {
-                    "pak": pak_dict,
-                    "seed_prompt": seed_prompt,
-                    "decision": decision.to_dict(),
-                    "written_to": out_path,
-                },
-                indent=2,
-            )
-        )
+    if as_json:
+        decision_dict = decision.to_dict()
+        json_payload: dict[str, Any] = {
+            "seed_prompt": seed_prompt,
+            "decision": decision_dict,
+            "written_to": out_path,
+            "authorization_required": authz_required,
+        }
+        if gate_mode == "omit":
+            decision_dict.pop("tip_handoff_pak", None)
+            json_payload["pak_omitted_reason"] = "authorization_export_gate_required"
+            json_payload["reroute_metadata"] = pak_dict.get("reroute_metadata")
+        else:
+            if gate_mode == "gated":
+                decision_dict["tip_handoff_pak"] = emitted_pak
+            json_payload["pak"] = emitted_pak
+        print(json.dumps(json_payload, indent=2))
         return 0
 
     print(f"Generated TIP Handoff Pak: {pak_dict['pak_id']} ({pak_dict['pak_type']})")
@@ -538,6 +609,56 @@ def _load_cli_export_gate_args(
             ) from None
 
     return target_reader, authz_scope, authz_history, authz_complete
+
+
+def _gate_cli_pak_export(
+    pak_dict: dict[str, Any],
+    *,
+    session_id: str,
+    reader_caps_path: Optional[str],
+    authz_rec_path: Optional[str],
+) -> tuple[str, Optional[dict[str, Any]], bool]:
+    """Apply the shared authorization/truncation export gate for CLI pack/check outputs.
+
+    Returns ``(mode, pak_or_none, authorization_required)`` where ``mode`` is one of:
+    - ``"pass"``: complete non-truncated selected Pak with no explicit gate flags.
+    - ``"omit"``: authorization/truncation gate required and no gate flags supplied.
+    - ``"gated"``: verified via :func:`export_handoff_for_reader` (``host_policy_gated``).
+    """
+    from tokenpak.protocol._handoff_limits import (
+        ExportControlError,
+        export_handoff_for_reader,
+        requires_authorization_export,
+    )
+
+    requires_gate = requires_authorization_export(pak_dict)
+    explicit_gate = reader_caps_path is not None or authz_rec_path is not None
+    if not requires_gate and not explicit_gate:
+        return "pass", pak_dict, False
+    if not explicit_gate:
+        return "omit", None, True
+
+    t_reader, a_scope, a_hist, a_complete = _load_cli_export_gate_args(
+        reader_caps_path, authz_rec_path
+    )
+    if t_reader is None or a_scope is None:
+        raise ExportControlError(
+            "incomplete_authorization_history",
+            "Gated export requires both --reader-capabilities and --authorization-record.",
+        )
+    if session_id and a_scope.source_session != session_id:
+        raise ExportControlError(
+            "source_session_mismatch",
+            "Authorization scope source_session does not match the handoff session.",
+        )
+    exported = export_handoff_for_reader(
+        pak_dict,
+        scope=a_scope,
+        history=a_hist if a_hist is not None else (),
+        complete=a_complete,
+        reader=t_reader,
+    )
+    return "gated", exported, True
 
 
 def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
@@ -832,6 +953,16 @@ def build_reroute_parser(sub: Any) -> None:
     p_check.add_argument(
         "--pack", action="store_true", help="Print generated TIP Handoff Pak seed prompt"
     )
+    p_check.add_argument(
+        "--reader-capabilities",
+        default=None,
+        help="Optional JSON file with host-authenticated target reader capabilities for gated export",
+    )
+    p_check.add_argument(
+        "--authorization-record",
+        default=None,
+        help="Optional JSON file with host-authenticated authorization scope and history",
+    )
     p_check.add_argument("--json", action="store_true", help="Emit JSON output")
     p_check.set_defaults(func=cmd_reroute_check)
 
@@ -894,6 +1025,16 @@ def build_reroute_parser(sub: Any) -> None:
     p_pack.add_argument("--out", default=None, help="Optional output file path (.pak.json)")
     p_pack.add_argument(
         "--prompt-only", action="store_true", help="Print only the paste-ready seed prompt"
+    )
+    p_pack.add_argument(
+        "--reader-capabilities",
+        default=None,
+        help="Optional JSON file with host-authenticated target reader capabilities for gated export",
+    )
+    p_pack.add_argument(
+        "--authorization-record",
+        default=None,
+        help="Optional JSON file with host-authenticated authorization scope and history",
     )
     p_pack.add_argument("--json", action="store_true", help="Emit JSON output")
     p_pack.set_defaults(func=cmd_reroute_pack)

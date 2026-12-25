@@ -906,6 +906,21 @@ def prepare_inbound(
 
     if not subagent and existing_pending is None and parse_intent(forward_body) == Intent.NEGATIVE:
         existing_pending = store.latest_hold(session_id, model=model, headers={})
+        if existing_pending is None and store._has_corrupt_open_hold(session_id):
+            approvals.revoke_session(session_scope_key, approval_key, session_id=session_id)
+            _audit(
+                cfg,
+                "revocation_incomplete",
+                session_id,
+                decision_str="block",
+                reason="corrupt_open_hold_in_session",
+                pending_id="",
+                projected_tokens=0,
+                tip=tip_directive,
+            )
+            return InboundGuardResult(
+                outcome=_cancel_incomplete_outcome("corrupt_open_hold_in_session", pending_id=None)
+            )
 
     # Read-only directive turn-dedup check in Phase 1 (commits strictly in
     # Phase 3). For persistent grants (`15m`/`session`), defer the `used &&
