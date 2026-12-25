@@ -1092,6 +1092,24 @@ def _staged_sqlite_readonly(
                 _ACTIVE_STAGED_DIRS.discard(tmp_dir)
 
 
+_ROLLBACK_JOURNAL_HEADER_LEN = 28
+
+
+def _is_cold_persist_journal(journal: Path) -> bool:
+    """True when *journal* is a cleanly committed SQLite PERSIST journal (28-byte zero header).
+
+    SQLite's documented ``PERSIST`` journal mode zeroes the first 28 header bytes on
+    commit/rollback instead of unlinking the journal file. Any shorter file or any
+    non-zero byte in the 28-byte header (including the 8-byte hot-journal magic) is
+    treated as hot/unverifiable and rejected fail-closed.
+    """
+    with open(journal, "rb") as handle:
+        head = handle.read(_ROLLBACK_JOURNAL_HEADER_LEN)
+    return len(head) == _ROLLBACK_JOURNAL_HEADER_LEN and head == (
+        b"\x00" * _ROLLBACK_JOURNAL_HEADER_LEN
+    )
+
+
 @contextmanager
 def _open_monitor_readonly(
     resolved: Path, *, immutable: bool = False
@@ -1100,12 +1118,14 @@ def _open_monitor_readonly(
 
     - Without a non-empty ``-wal`` or hot ``-journal``, opens ``?mode=ro&immutable=1`` directly
       with zero temporary disk copies.
+    - When a non-empty ``-journal`` is a demonstrably cold SQLite ``PERSIST`` journal
+      (28-byte all-zero header), opens directly read-only (``?mode=ro&immutable=1`` when
+      ``immutable=True`` or ``?mode=ro`` when ``immutable=False``) with zero staging.
+    - When a hot or corrupt rollback ``-journal`` (non-zero header or < 28 bytes) exists,
+      fails closed with ``OSError`` without staging or mutating source files.
     - When a non-empty ``-wal`` exists within ``_MAX_STAGED_PROBE_BYTES``, stages a 0o700
       private copy with pre-close zero-overwrite cleanup so real SQLite replays committed
       frames without creating or mutating ``-shm`` next to *resolved*.
-    - When a hot rollback ``-journal`` (non-empty) exists, fails closed with ``OSError``
-      without staging or mutating source files (SQLite can recover and unlink a hot rollback
-      journal during ``SELECT`` before staged-file zeroing runs).
     - When a WAL DB exceeds ``_MAX_STAGED_PROBE_BYTES``:
       - Under ``immutable=True`` (policy / read-only preview inspection), fails
         closed with ``OSError`` so source ``.db``/``-wal``/``-shm`` stay untouched.
@@ -1125,11 +1145,16 @@ def _open_monitor_readonly(
     if journal_present and (journal.is_symlink() or not journal.is_file()):
         raise OSError("unverifiable rollback journal sidecar")
     journal_size = journal.stat().st_size if journal_present else 0
-    has_journal = journal_size > 0
-    if has_journal:
-        raise OSError("cannot safely verify SQLite DB with hot rollback journal")
+    has_cold_persist_journal = False
+    if journal_size > 0:
+        if not _is_cold_persist_journal(journal):
+            raise OSError("cannot safely verify SQLite DB with hot rollback journal")
+        has_cold_persist_journal = True
     if not has_wal:
-        uri = f"{resolved.absolute().as_uri()}?mode=ro&immutable=1"
+        suffix = (
+            "?mode=ro&immutable=1" if (immutable or not has_cold_persist_journal) else "?mode=ro"
+        )
+        uri = f"{resolved.absolute().as_uri()}{suffix}"
         with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
             yield conn
         return
