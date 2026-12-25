@@ -1608,12 +1608,42 @@ def _surgical_revert_claude_code(
         before_ev = _mode_evidence(current)
         before_digests = _all_recorded_digests(before_current)
 
+        def _verify_backup_digest_on_disk(d_stamp: str, recorded_hash: str, label: str) -> None:
+            if d_stamp == "0":
+                return
+            d_bak = target.with_name(f"{target.name}.bak.{d_stamp}")
+            if d_stamp == stamp and backup_bytes is not None:
+                actual_hash = hashlib.sha256(backup_bytes).hexdigest()
+            else:
+                if d_bak.is_symlink() or not d_bak.is_file():
+                    raise _ModeRecoveryError(
+                        f"Backup {d_bak.name} is unavailable; cannot verify {label}."
+                    )
+                actual_hash = hashlib.sha256(d_bak.read_bytes()).hexdigest()
+            if actual_hash != recorded_hash:
+                raise _ModeRecoveryError(
+                    f"Settings backup {d_bak.name} does not match recorded {label} digest; "
+                    "restore the original backup and retry revert."
+                )
+
+        def _validate_post_revert_receipts(candidate_doc: dict[str, Any]) -> None:
+            """Validate combined post-revert receipts and verify every surviving OpenAI digest."""
+            bad_after = _malformed_provenance_marker(candidate_doc)
+            if bad_after is not None:
+                raise _ModeRecoveryError(
+                    f"Post-revert {bad_after} provenance marker is malformed or contradictory; "
+                    "refusing automatic revert."
+                )
+            for d_stamp, recorded_hash in _openai_recorded_digests(candidate_doc).items():
+                _verify_backup_digest_on_disk(d_stamp, recorded_hash, "OpenAI provenance")
+
         def _ensure_surviving_openai_provenance(target_env: dict[str, Any]) -> None:
-            """Preserve, upgrade (R15-B1/R16-B3), or safely backfill (R15-B2/R16-B1) OpenAI provenance."""
+            """Preserve, upgrade (R15-B1/R16-B3/R17-B3), verify (R17-B2), or backfill (R15-B2/R16-B1)."""
             if _INSTALLED_OPENAI_ROUTE_KEY in target_env:
-                # R15-B1 / R16-B3: Always upgrade stamp-only pre-R14 OpenAI receipts
-                # (`route:<o_stamp>`) with verified digest evidence whenever available,
-                # even if a temporary OpenAI gateway is currently selected during revert.
+                # R15-B1 / R16-B3 / R17-B3: Upgrade stamp-only pre-R14 OpenAI receipts
+                # (`route:<o_stamp>`) using ONLY previously recorded verified digest
+                # evidence. If none exists for a nonzero stamp, refuse automatic revert
+                # fail-closed instead of leaving an unverified receipt behind.
                 o_ev = _openai_route_evidence({"env": target_env})
                 if o_ev is not None and o_ev[0] != "0":
                     o_stamp = o_ev[0]
@@ -1651,40 +1681,20 @@ def _surgical_revert_claude_code(
                                 continue
                             _merge_digest(_all_recorded_digests(cand_doc).get(o_stamp))
                             _merge_digest(_openai_recorded_digests(cand_doc).get(o_stamp))
-                        if verified_hash is None and o_stamp == stamp and backup_bytes is not None:
-                            verified_hash = hashlib.sha256(backup_bytes).hexdigest()
-                        if verified_hash is not None:
-                            o_bak = target.with_name(f"{target.name}.bak.{o_stamp}")
-                            if o_stamp != stamp:
-                                if o_bak.is_symlink() or not o_bak.is_file():
-                                    raise _ModeRecoveryError(
-                                        f"Backup {o_bak.name} is unavailable; cannot verify "
-                                        "surviving OpenAI provenance."
-                                    )
-                                if hashlib.sha256(o_bak.read_bytes()).hexdigest() != verified_hash:
-                                    raise _ModeRecoveryError(
-                                        f"Settings backup {o_bak.name} was modified after "
-                                        "installation; restore the original backup and retry revert."
-                                    )
-                            target_env[_INSTALLED_OPENAI_ROUTE_KEY] = (
-                                f"route:{o_stamp}:{verified_hash}"
-                            )
-                    else:
-                        recorded_hash = o_ev[1][o_stamp]
-                        o_bak = target.with_name(f"{target.name}.bak.{o_stamp}")
-                        if o_stamp == stamp and backup_bytes is not None:
-                            actual_hash = hashlib.sha256(backup_bytes).hexdigest()
-                        else:
-                            if o_bak.is_symlink() or not o_bak.is_file():
-                                raise _ModeRecoveryError(
-                                    f"Backup {o_bak.name} is unavailable; cannot verify "
-                                    "surviving OpenAI provenance."
-                                )
-                            actual_hash = hashlib.sha256(o_bak.read_bytes()).hexdigest()
-                        if actual_hash != recorded_hash:
+                        if verified_hash is None:
                             raise _ModeRecoveryError(
-                                f"Settings backup {o_bak.name} does not match recorded OpenAI "
-                                "provenance digest; restore the original backup and retry revert."
+                                f"Cannot verify surviving OpenAI provenance: "
+                                f"{_INSTALLED_OPENAI_ROUTE_KEY}=route:{o_stamp} has no "
+                                "recorded backup digest; refusing automatic revert."
+                            )
+                        _verify_backup_digest_on_disk(o_stamp, verified_hash, "OpenAI provenance")
+                        target_env[_INSTALLED_OPENAI_ROUTE_KEY] = f"route:{o_stamp}:{verified_hash}"
+                    else:
+                        # R17-B2: Verify EVERY surviving nonzero OpenAI digest (both latest
+                        # and first in five-field OpenAI route markers) before commit.
+                        for d_stamp, recorded_hash in o_ev[1].items():
+                            _verify_backup_digest_on_disk(
+                                d_stamp, recorded_hash, "OpenAI provenance"
                             )
                 return
 
@@ -1699,9 +1709,9 @@ def _surgical_revert_claude_code(
                 target_env[_INSTALLED_OPENAI_ROUTE_KEY] = "route:0"
                 return
 
-            # R15-B2: Never bless a Claude-only backup that captured a temporary
-            # unrouted OpenAI gateway alongside an active OpenAI receipt. Trace back
-            # to the earlier origin so uninstall catches the intermediate snapshot.
+            # R15-B2 / R17-B4: Never bless a Claude-only backup that captured a temporary
+            # non-empty unrouted OpenAI gateway alongside an active OpenAI receipt. Trace
+            # back to the earlier origin so uninstall catches the intermediate snapshot.
             cur_doc = original
             cur_stamp = stamp
             cur_bytes = backup_bytes
@@ -1713,11 +1723,12 @@ def _surgical_revert_claude_code(
                     not _owns_openai_base_url(c_env)
                     and isinstance(raw_openai_url, str)
                     and bool(raw_openai_url.strip())
-                    and (_routing_backup_stamp(cur_doc) is not None or _owns_base_url(c_env))
                 )
-                captured_temp_openai = (
-                    _INSTALLED_OPENAI_BASE_URL_KEY in c_env and not _owns_openai_base_url(c_env)
-                ) or has_nonempty_unowned_openai
+                captured_temp_openai = has_nonempty_unowned_openai and (
+                    _INSTALLED_OPENAI_BASE_URL_KEY in c_env
+                    or _routing_backup_stamp(cur_doc) is not None
+                    or _owns_base_url(c_env)
+                )
                 if not captured_temp_openai:
                     if cur_stamp == "0":
                         target_env[_INSTALLED_OPENAI_ROUTE_KEY] = "route:0"
@@ -1806,14 +1817,10 @@ def _surgical_revert_claude_code(
                 cur_env[_INSTALLED_MODE_KEY] = preserved_marker
             if isinstance(cur_env, dict):
                 _ensure_surviving_openai_provenance(cur_env)
-            # R16-B2: Validate combined post-revert receipts BEFORE creating any
-            # pre-retirement backup or committing live settings.json.
-            bad_after = _malformed_provenance_marker(current)
-            if bad_after is not None:
-                raise _ModeRecoveryError(
-                    f"Post-revert {bad_after} provenance marker is malformed or contradictory; "
-                    "refusing automatic revert."
-                )
+            # R16-B2 / R17-B2: Validate combined post-revert receipts and every
+            # surviving nonzero digest BEFORE creating any pre-retirement backup
+            # or committing live settings.json.
+            _validate_post_revert_receipts(current)
             if current != before_current:
                 if before_ev is not None and _mode_evidence(current) is None:
                     pre_bak = _backup_settings(target, expected_bytes=expected_bytes)
@@ -1866,13 +1873,9 @@ def _surgical_revert_claude_code(
         if not cur_env and "env" not in original:
             current.pop("env", None)
 
-        # R16-B2: Validate combined post-revert receipts BEFORE committing.
-        bad_after = _malformed_provenance_marker(current)
-        if bad_after is not None:
-            raise _ModeRecoveryError(
-                f"Post-revert {bad_after} provenance marker is malformed or contradictory; "
-                "refusing automatic revert."
-            )
+        # R16-B2 / R17-B2: Validate combined post-revert receipts and every
+        # surviving nonzero digest BEFORE committing.
+        _validate_post_revert_receipts(current)
 
         _atomic_write_settings(
             current, target, expected_bytes=expected_bytes, trailing_newline=True

@@ -210,6 +210,55 @@ def test_soft_uninstall_after_two_installs(settings_path, backup_kind, capsys):
     assert list(settings_path.parent.glob("*.tmp")) == []
 
 
+def test_soft_uninstall_after_two_installs_later_corrupt_backup_fails_closed(
+    settings_path, monkeypatch, capsys
+):
+    """A corrupt backup one tick AFTER newest on legacy soft uninstall must fail closed."""
+    original = {
+        "env": {
+            "ANTHROPIC_BASE_URL": "https://anthropic.example",
+            "OPENAI_BASE_URL": "https://openai.example",
+            "USER_SETTING": "before",
+        },
+        "theme": "dark",
+    }
+    install._atomic_write_settings(original)
+    seed_legacy_claude_route("install", "http://localhost:9000")
+    first_backup = install._latest_settings_backup()
+    first_backup.rename(settings_path.with_suffix(".json.bak"))
+    install.configure_settings(proxy_url="http://localhost:9001")
+    newest = install._latest_settings_backup()
+    assert json.loads(newest.read_bytes())["env"]["ANTHROPIC_BASE_URL"] == "http://localhost:9000"
+
+    # Place a corrupt backup one tick AFTER the newest pinned backup (inside the active interval).
+    later_corrupt = newest.with_name(f"{settings_path.name}.bak.{int(newest.suffix[1:]) + 1}")
+    later_corrupt.write_bytes(b"{")
+    before_settings = settings_path.read_bytes()
+    backups = {p: p.read_bytes() for p in settings_path.parent.glob("settings.json.bak*")}
+
+    stop_calls: list[str] = []
+    codex_calls: list[str] = []
+    monkeypatch.setattr(
+        uninstall,
+        "_stop_proxy",
+        lambda: (stop_calls.append("stop"), ("done", "stopped"))[1],
+    )
+    monkeypatch.setattr(
+        uninstall,
+        "_teardown_codex",
+        lambda: (codex_calls.append("codex"), ("done", "removed"))[1],
+    )
+
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["operations"][0]["outcome"] == "fail"
+    assert settings_path.read_bytes() == before_settings
+    assert {p: p.read_bytes() for p in settings_path.parent.glob("settings.json.bak*")} == backups
+    assert stop_calls == []
+    assert codex_calls == []
+    assert list(settings_path.parent.glob("*.tmp")) == []
+
+
 CUSTOM_GATEWAY = "https://gateway.example.invalid"
 
 
