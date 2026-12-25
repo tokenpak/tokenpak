@@ -1170,3 +1170,328 @@ def test_dr2_r3_disabled_guard_with_wrapped_evaluate_and_mutating_hook_forwards_
     assert resp.status_code == 200
     assert len(r.sent) == 1
     assert json.loads(r.sent[0])["messages"][-1]["content"] == "[TRANSFORMED] hello"
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 4 regressions:
+#   1. Concurrent hold with [TPK: cancel reroute=skip] / [TPK: estimate=on reroute=skip]
+#   2. Genuine concurrent 'yes' + transform hook dispatches held bytes cleanly
+#   3. Post-PendingStore.expire_old() costly 'no' under enforce (agent-scoped & merged)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("reply_text", "mode", "hold_prompt", "expected_audit", "expected_holds"),
+    [
+        ("[TPK: cancel reroute=skip] continue", "advise", "Hold me.", "cancel", ["discarded"]),
+        (
+            "[TPK: cancel reroute=skip] continue",
+            "enforce",
+            "[TPK: reroute=skip] Hold me.",
+            "cancel",
+            ["discarded"],
+        ),
+        ("[TPK: estimate=on reroute=skip] continue", "off", "Hold me.", "estimate", ["pending"]),
+        (
+            "[TPK: estimate=on reroute=skip] continue",
+            "advise",
+            "Hold me.",
+            "estimate",
+            ["pending"],
+        ),
+        (
+            "[TPK: estimate=on reroute=skip] continue",
+            "enforce",
+            "[TPK: reroute=skip] Hold me.",
+            "estimate",
+            ["pending"],
+        ),
+    ],
+    ids=[
+        "cancel-advise",
+        "cancel-enforce",
+        "estimate-off",
+        "estimate-advise",
+        "estimate-enforce",
+    ],
+)
+def test_dr2_r4_concurrent_hold_honors_cancel_and_estimate_with_reroute_skip(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    reply_text: str,
+    mode: str,
+    hold_prompt: str,
+    expected_audit: str,
+    expected_holds: list[str],
+):
+    """Concurrent holds honor original cancel/estimate directives even with reroute=skip."""
+    import threading
+
+    from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
+    from tokenpak.proxy.tokenpak_guard.contracts import RiskEstimate, TIPDirective
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+
+    held_payload = json.dumps(_request("Hold me.")).encode()
+    race_state = {"armed": False, "fired": False}
+    created_hold: list[dict[str, Any]] = []
+
+    def hook(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+        # Produce bytes identical to the concurrently held request on the reply turn.
+        if b"Hello." in body:
+            return held_payload, 100, 100, 0
+        return body, 100, 100, 0
+
+    r = rig(hook)
+    approvals = ContextApprovals(str(r.dir / "guard.db"))
+    key = scope_key("sess-limits", "gpt-4o", {})
+
+    orig_eval = guard.evaluate
+
+    def wrapped_eval(body: bytes, *args: Any, **kwargs: Any) -> Any:
+        if race_state["armed"] and not race_state["fired"] and body == held_payload:
+            race_state["fired"] = True
+            err_holder: list[dict[str, Any]] = []
+
+            def worker() -> None:
+                err_holder.append(_error(r.post(_request(hold_prompt))))
+
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join(15)
+            assert not t.is_alive()
+            assert err_holder and err_holder[0]["type"] == SOFT
+            approvals.create(
+                key,
+                TIPDirective(allow_scope="session"),
+                RiskEstimate(
+                    model="gpt-4o",
+                    current_context_tokens=0,
+                    request_tokens=0,
+                    projected_input_tokens=100,
+                    projected_output_tokens=0,
+                    projected_cost_usd=0.01,
+                    cache_hit_ratio=0.0,
+                    rates={},
+                ),
+                "grant-turn",
+                session_scope_key=scope_key("sess-limits", "", {}),
+            )
+            assert approvals.active(key)
+            created_hold.append(err_holder[0])
+        return orig_eval(body, *args, **kwargs)
+
+    monkeypatch.setattr(guard, "evaluate", wrapped_eval)
+    race_state["armed"] = True
+    reply = _request(
+        messages=[
+            {"role": "user", "content": "Hello."},
+            {"role": "user", "content": reply_text},
+        ]
+    )
+    resp = r.post(reply)
+    assert len(created_hold) == 1
+    assert resp.status_code == 200
+    assert (r.holds, r.sent, r.handoffs) == (expected_holds, [], [])
+    assert r.audits[-1] == expected_audit
+    if expected_audit == "cancel":
+        assert not approvals.active(key)
+    else:
+        assert approvals.active(key)
+
+
+@pytest.mark.parametrize(
+    ("mode", "hold_prompt"),
+    [
+        ("off", "Hold me please."),
+        ("advise", "Hold me please."),
+        ("enforce", "[TPK: reroute=skip] Hold me please."),
+    ],
+    ids=["off", "advise", "enforce-with-stored-skip"],
+)
+def test_dr2_r4_genuine_concurrent_yes_with_prefix_hook_replays_cleanly(
+    rig, monkeypatch: pytest.MonkeyPatch, mode: str, hold_prompt: str
+):
+    """Genuine 'yes' + transform hook dispatches a concurrently created hold instead of 402."""
+    import threading
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+
+    race_state = {"armed": False, "fired": False}
+    created_hold: list[dict[str, Any]] = []
+
+    def prefix_hook(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+        data = json.loads(body)
+        if data["messages"][-1]["content"] == "yes":
+            data["messages"][-1]["content"] = "[VAULT_CTX] yes"
+            return json.dumps(data).encode(), 10, 10, 0
+        return body, 100, 100, 0
+
+    r = rig(prefix_hook)
+    orig_eval = guard.evaluate
+
+    def wrapped_eval(body: bytes, *args: Any, **kwargs: Any) -> Any:
+        if race_state["armed"] and not race_state["fired"] and b"[VAULT_CTX] yes" in body:
+            race_state["fired"] = True
+            err_holder: list[dict[str, Any]] = []
+
+            def worker() -> None:
+                err_holder.append(_error(r.post(_request(hold_prompt))))
+
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join(15)
+            assert not t.is_alive()
+            assert err_holder and err_holder[0]["type"] == SOFT
+            created_hold.append(err_holder[0])
+        return orig_eval(body, *args, **kwargs)
+
+    monkeypatch.setattr(guard, "evaluate", wrapped_eval)
+    race_state["armed"] = True
+    resp = r.post(_request(messages=[{"role": "user", "content": "yes"}]))
+    assert len(created_hold) == 1
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+    assert resp.status_code == 200
+    assert (r.holds, r.sent, r.handoffs) == (["consumed"], [stored], [])
+
+
+def test_dr2_r4_genuine_concurrent_yes_in_enforce_without_skip_pauses_cleanly(
+    rig, monkeypatch: pytest.MonkeyPatch
+):
+    """Genuine 'yes' + prefix hook pauses cleanly on a concurrent hold without stored skip."""
+    import threading
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    race_state = {"armed": False, "fired": False}
+    created_hold: list[dict[str, Any]] = []
+
+    def prefix_hook(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+        data = json.loads(body)
+        if data["messages"][-1]["content"] == "yes":
+            data["messages"][-1]["content"] = "[VAULT_CTX] yes"
+            return json.dumps(data).encode(), 10, 10, 0
+        return body, 100, 100, 0
+
+    r = rig(prefix_hook)
+    orig_eval = guard.evaluate
+
+    def wrapped_eval(body: bytes, *args: Any, **kwargs: Any) -> Any:
+        if race_state["armed"] and not race_state["fired"] and b"[VAULT_CTX] yes" in body:
+            race_state["fired"] = True
+            err_holder: list[dict[str, Any]] = []
+
+            def worker() -> None:
+                monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+                err_holder.append(_error(r.post(_request("Hold me please."))))
+                monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join(15)
+            assert not t.is_alive()
+            assert err_holder and err_holder[0]["type"] == SOFT
+            created_hold.append(err_holder[0])
+        return orig_eval(body, *args, **kwargs)
+
+    monkeypatch.setattr(guard, "evaluate", wrapped_eval)
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    race_state["armed"] = True
+    resp = r.post(_request(messages=[{"role": "user", "content": "yes"}]))
+    assert len(created_hold) == 1
+    error = _error(resp)
+    assert error["type"] == REROUTE
+    assert error["pending_id"] == created_hold[0]["pending_id"]
+    assert resp.headers["X-TokenPak-Reroute"] == "reroute"
+    assert resp.headers["X-TokenPak-Reroute-Mode"] == "enforce"
+    assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize(
+    "shape",
+    ["standalone", "agent-scoped", "merged", "agent-merged"],
+)
+@pytest.mark.parametrize("rewrite", [False, True], ids=["raw", "hook-rewrites-to-yes"])
+def test_dr2_r4_expire_old_sweep_then_costly_no_under_enforce_cancels_and_revokes(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    wrapped: bool,
+    shape: str,
+    rewrite: bool,
+):
+    """After PendingStore.expire_old(), costly 'no' under enforce still cancels & revokes."""
+    import sqlite3
+    from contextlib import closing
+
+    from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
+    from tokenpak.proxy.tokenpak_guard.contracts import RiskEstimate, TIPDirective
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    agent_headers = {"X_TokenPak_Agent": "builder"} if "agent" in shape else {}
+    scope_headers = {"X-TokenPak-Agent": "builder"} if "agent" in shape else {}
+    calls = {"on": False}
+
+    def hook(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+        if not (calls["on"] and rewrite):
+            return body, 100, 100, 0
+        data = json.loads(body)
+        data["messages"][-1]["content"] = "yes"
+        return json.dumps(data).encode(), 100, 100, 0
+
+    r = rig(hook)
+    question = "Audit the reconciliation ledger."
+    first = _error(r.post(_request(question), **agent_headers))
+    assert first["type"] == SOFT
+
+    approvals = ContextApprovals(str(r.dir / "guard.db"))
+    key = scope_key("sess-limits", "gpt-4o", scope_headers)
+    approvals.create(
+        key,
+        TIPDirective(allow_scope="session"),
+        RiskEstimate(
+            model="gpt-4o",
+            current_context_tokens=0,
+            request_tokens=0,
+            projected_input_tokens=100,
+            projected_output_tokens=0,
+            projected_cost_usd=0.01,
+            cache_hit_ratio=0.0,
+            rates={},
+        ),
+        "grant-turn",
+        session_scope_key=scope_key("sess-limits", "", scope_headers),
+    )
+    assert approvals.active(key)
+
+    # Backdate AND run the real expiry sweep so status='expired' in SQLite.
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+    swept = PendingStore(str(r.dir / "guard.db")).expire_old()
+    assert swept == 1
+    assert r.holds == ["expired"]
+
+    calls["on"] = True
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    reply = _request(question)
+    if "merged" in shape:
+        reply["messages"][-1]["content"] = [
+            {"type": "text", "text": question},
+            {"type": "text", "text": "no"},
+        ]
+    else:
+        reply["messages"].append({"role": "user", "content": "no"})
+
+    resp = r.post(reply, **agent_headers)
+    assert resp.status_code == 200
+    assert (r.holds, r.sent, r.handoffs) == (["discarded"], [], [])
+    assert not approvals.active(key)
+    assert r.audits[-1] == "cancel"

@@ -3156,7 +3156,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sg_ctx = None
         _sg_custom_evaluate = None
         _sg_wrapped_command = None
-        _sg_post_strip = body
         _sg_session = ""
         _sg_durable_guard = False
         _sg_inbound_model = ""
@@ -3492,7 +3491,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                                 Transform.TPK_DIRECTIVE_STRIP
                                             )
                                     body = _rr_stripped
-                                    _sg_post_strip = body
                             except Exception:
                                 pass
 
@@ -4268,9 +4266,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     )
                     if not isinstance(_sg_bodies, _sg_mod.GuardOutcome):
                         if _sg_wrapped_command is not None:
-                            _sg_bodies = _sg_bodies.after_strip(
-                                _sg_wrapped_command, body, post_strip=_sg_post_strip
-                            )
+                            _sg_bodies = _sg_bodies.after_strip(_sg_wrapped_command, body)
                         elif body != _sg_received:
                             _sg_bodies = _sg_bodies.after_strip(_sg_received, body, stripped=False)
                         _sg_wrapped_hold = _sg_bodies.held is not None
@@ -4449,8 +4445,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             _sg_held = None
                             _sg_next = None
                             if _sg_outcome.kind == "replay":
-                                if _sg_bodies.is_approved_hold(_chosen):
-                                    _sg_held = _sg_bodies.held
+                                _sg_held = _sg_bodies.approved_hold(_chosen)
+                                if _sg_held is not None:
                                     _sg_next = _sg_held.raw_request_blob
                             elif _chosen == _sg_bodies.stripped:
                                 _sg_next = _sg_bodies.stripped

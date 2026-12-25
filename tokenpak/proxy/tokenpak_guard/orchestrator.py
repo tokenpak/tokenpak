@@ -110,9 +110,10 @@ class _ReplacedRun:
     """State shared between the proxy and built-in ``evaluate`` during a wrapped call."""
 
     request: tuple[bytes, str, str, dict[str, str]]
-    released: list[str]
+    released: list[PendingRequest]
     before_replay: Optional[Callable[[InboundGuardContext], Optional[GuardOutcome]]] = None
     final_body: Optional[bytes] = None
+    reroute_stripped: bool = False
 
 
 # While the proxy runs a replaced ``evaluate``: the body, model, session and
@@ -561,27 +562,21 @@ class _EvaluatorBodies:
     expected: Optional[bytes]
     limits: _ReplayLimits
     local_reply: bool = False
-    released: list[str] = field(default_factory=list)
+    released: list[PendingRequest] = field(default_factory=list)
     control: Optional[bytes] = field(default=None, repr=False)
+    reroute_stripped: bool = field(default=False, repr=False)
 
     def after_strip(
-        self,
-        original: bytes,
-        transformed: bytes,
-        *,
-        post_strip: Optional[bytes] = None,
-        stripped: bool = True,
+        self, original: bytes, transformed: bytes, *, stripped: bool = True
     ) -> _EvaluatorBodies:
         """Keep the user's original reply private to the built-in evaluator.
 
-        When an open hold or local cancellation applies, built-in ``evaluate``
-        receives ``original`` (pre-strip, pre-transform) so hold resolution,
-        expired-hold cancellation, and session-grant revocation always honor
-        what the user actually wrote. Otherwise, built-in ``evaluate`` sees
-        ``post_strip`` (after any reroute directive strip, before hooks) while
-        fresh admission uses ``transformed``—so a transform hook cannot turn an
-        unclear reply into a concurrent hold approval, while a fresh turn's
-        already-stripped reroute directive stays stripped.
+        Whenever TokenPakGuard is enabled, built-in ``evaluate`` always receives
+        ``original`` (pre-strip, pre-transform) so hold resolution (including
+        concurrently created holds), expired-hold cancellation, session-grant
+        revocation, and explicit ``cancel``/``estimate=on`` directives always
+        honor what the user actually wrote, while fresh admission uses
+        ``transformed`` (stripped and DLP-scanned).
         """
         final = transformed if stripped else _strip_inbound(transformed, None, 0)[1]
         tip = self.limits.tip_directive
@@ -596,17 +591,12 @@ class _EvaluatorBodies:
                 else None
             )
         )
-        control: Optional[bytes] = None
-        if self.limits.cfg.enabled:
-            if self.held is not None or self.local_reply:
-                control = original
-            else:
-                control = post_strip if post_strip is not None else original
         return replace(
             self,
             stripped=final,
             expected=expected,
-            control=control,
+            control=original if self.limits.cfg.enabled else None,
+            reroute_stripped=stripped,
         )
 
     def run(
@@ -632,6 +622,7 @@ class _EvaluatorBodies:
                 released=self.released,
                 before_replay=before_replay,
                 final_body=final_body,
+                reroute_stripped=self.reroute_stripped,
             )
         )
         try:
@@ -639,14 +630,16 @@ class _EvaluatorBodies:
         finally:
             _REPLACED.reset(token)
 
+    def approved_hold(self, chosen: bytes) -> Optional[PendingRequest]:
+        """Return the held request that the built-in guard released for ``chosen``."""
+        for held in self.released:
+            if chosen == held.raw_request_blob:
+                return held
+        return None
+
     def is_approved_hold(self, chosen: bytes) -> bool:
-        """Whether ``chosen`` is the held request and the built-in guard released it."""
-        held = self.held
-        return (
-            held is not None
-            and chosen == held.raw_request_blob
-            and held.pending_id in self.released
-        )
+        """Whether ``chosen`` is a held request that the built-in guard released."""
+        return self.approved_hold(chosen) is not None
 
 
 def _directive_usage(
@@ -690,8 +683,8 @@ def _evaluator_bodies(
     hold, resent, tip, stripped, reply_at = _inbound_hold(
         store, approvals, body, model, session_id, headers
     )
-    expired_hold = hold is not None and hold.status == "pending" and hold.expires_at <= time.time()
-    if hold is not None and (hold.status != "pending" or hold.expires_at <= time.time()):
+    expired_hold = hold is not None and (hold.status != "pending" or hold.expires_at <= time.time())
+    if expired_hold:
         hold = None
     expected = None
     local_reply = False
@@ -2052,19 +2045,39 @@ def evaluate(
             return replace(prep.outcome, body=replaced.final_body)
         return prep.outcome
     assert prep.context is not None
-    if replaced is not None and replaced.before_replay is not None:
-        refusal = replaced.before_replay(prep.context)
-        if refusal is not None:
-            return refusal
-    final_body = prep.context.forward_body
+    ctx = prep.context
     if (
         replaced is not None
-        and replaced.final_body is not None
-        and prep.context.scope_replay is None
+        and replaced.reroute_stripped
+        and ctx.scope_replay is None
+        and ctx.late_pending is None
+        and not ctx.existing_pending_id
+        and ctx.tip_directive is not None
+        and not ctx.tip_directive.estimate_only
+        and (ctx.tip_directive.allow_scope or ctx.tip_directive.bypass)
     ):
+        # Reroute already stripped a fresh turn's approval/skip directive before
+        # hooks ran and no hold existed even at evaluate() time. Keep explicit
+        # ceilings and deferred_cancel, without letting a fresh reroute-bypass
+        # directive skip a fresh spend hold.
+        kept = (
+            _without_approval(ctx.tip_directive)
+            if (
+                ctx.tip_directive.max_cost_usd is not None
+                or ctx.tip_directive.max_tokens is not None
+            )
+            else None
+        )
+        ctx = replace(ctx, tip_directive=kept, tip_turn="", directive_turn="")
+    if replaced is not None and replaced.before_replay is not None:
+        refusal = replaced.before_replay(ctx)
+        if refusal is not None:
+            return refusal
+    final_body = ctx.forward_body
+    if replaced is not None and replaced.final_body is not None and ctx.scope_replay is None:
         final_body = replaced.final_body
     outcome = _admit_final(
-        prep.context,
+        ctx,
         final_body,
         model,
         target_url=target_url,
@@ -2072,8 +2085,13 @@ def evaluate(
     )
     if spent and outcome.kind in ("forward", "forward_modified", "replay"):
         outcome.tip_spent = True
-    if replaced is not None and outcome.kind == "replay" and outcome.pending_id:
-        replaced.released.append(outcome.pending_id)
+    if (
+        replaced is not None
+        and outcome.kind == "replay"
+        and ctx.scope_replay is not None
+        and outcome.pending_id == ctx.scope_replay.pending_id
+    ):
+        replaced.released.append(ctx.scope_replay)
     return outcome
 
 
