@@ -1439,6 +1439,119 @@ def test_monitor_db_wal_validation_matches_sqlite_schema_without_side_files(
     assert not utf16_db.with_name("monitor.db-shm").exists()
 
 
+def test_monitor_db_staging_failure_corrupt_data_page_and_shm_immutability(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """R5-B1, R5-B2, P2-1: staging errors fail closed, corrupt data pages fail integrity, -shm untouched."""
+    import hashlib
+    import shutil
+
+    from tokenpak import _paths
+    from tokenpak.proxy.tokenpak_guard import session_state
+
+    # 1. R5-B1: Staging FileNotFoundError (broken tempdir) is treated as unreadable, never absent!
+    pref_dir = tmp_path / "preferred"
+    fallback_home = tmp_path / "fallback_home"
+    pref_dir.mkdir()
+    fallback_home.mkdir()
+    pref_db = pref_dir / "monitor.db"
+    fallback_db = fallback_home / "monitor.db"
+
+    with closing(sqlite3.connect(fallback_db, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE requests(timestamp TEXT)")
+
+    src_pref = tmp_path / "src_pref.db"
+    with closing(sqlite3.connect(src_pref, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute("CREATE TABLE requests(timestamp TEXT)")
+        conn.execute("INSERT INTO requests VALUES ('2026-12-24T00:00:00')")
+        for suffix in ("", "-wal"):
+            shutil.copyfile(f"{src_pref}{suffix}", f"{pref_db}{suffix}")
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(fallback_home))
+    monkeypatch.setenv("TOKENPAK_DB", str(pref_db))
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+
+    def broken_tempdir(*args: object, **kwargs: object):
+        raise FileNotFoundError("No usable temporary directory found")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_paths.tempfile, "TemporaryDirectory", broken_tempdir)
+        assert _paths._is_valid_monitor_db(pref_db) is False
+        assert _paths._is_unreadable_monitor_db(pref_db) is True
+        with pytest.raises(sqlite3.DatabaseError):
+            session_state.require_recording()
+
+    # 2. R5-B2: Intact sqlite_master + damaged `requests` data page + committed WAL fails closed!
+    corrupt_home = tmp_path / "corrupt_home"
+    corrupt_home.mkdir()
+    corrupt_db = corrupt_home / "monitor.db"
+    with closing(sqlite3.connect(corrupt_db, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE requests(id INTEGER PRIMARY KEY, timestamp TEXT, payload TEXT)")
+        conn.executemany(
+            "INSERT INTO requests(timestamp, payload) VALUES (?, ?)",
+            [("2026-12-24T00:00:00", "x" * 2000) for _ in range(20)],
+        )
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute("INSERT INTO requests(timestamp, payload) VALUES ('2026-12-25', 'live')")
+        # Copy WAL before closing so a committed WAL stays present.
+        wal_bytes = corrupt_db.with_name("monitor.db-wal").read_bytes()
+    # Overwrite a `requests` B-tree data page (page 3, leaving page 1 sqlite_master intact!).
+    raw = bytearray(corrupt_db.read_bytes())
+    assert len(raw) >= 4096 * 4
+    raw[4096 * 2 : 4096 * 3] = b"\xff" * 4096
+    corrupt_db.write_bytes(raw)
+    corrupt_db.with_name("monitor.db-wal").write_bytes(wal_bytes)
+    corrupt_db.with_name("monitor.db-shm").unlink(missing_ok=True)
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(corrupt_home))
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    assert _paths._is_valid_monitor_db(corrupt_db) is False
+    assert _paths._is_unreadable_monitor_db(corrupt_db) is True
+    with pytest.raises(sqlite3.DatabaseError):
+        session_state.require_recording()
+    assert not corrupt_db.with_name("monitor.db-shm").exists()
+
+    # 3. P2-1: Oversized WAL+SHM DB never mutates existing -shm bytes during read-only cleanup --policy!
+    shm_home = tmp_path / "shm_home"
+    shm_home.mkdir()
+    shm_db = shm_home / "monitor.db"
+    src_shm = tmp_path / "src_shm.db"
+    with closing(sqlite3.connect(src_shm, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute("CREATE TABLE requests(timestamp TEXT)")
+        conn.execute("INSERT INTO requests VALUES ('2026-12-24T00:00:00')")
+        for suffix in ("", "-wal", "-shm"):
+            shutil.copyfile(f"{src_shm}{suffix}", f"{shm_db}{suffix}")
+
+    before_hashes = {
+        suffix: hashlib.sha256(Path(f"{shm_db}{suffix}").read_bytes()).hexdigest()
+        for suffix in ("", "-wal", "-shm")
+    }
+    monkeypatch.setenv("TOKENPAK_HOME", str(shm_home))
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    monkeypatch.setattr(_paths, "_MAX_STAGED_PROBE_BYTES", 1)
+
+    rc = cleanup.run_cleanup(
+        apply=False, yes=False, older_than=None, output_json=True, show_policy=True
+    )
+    assert rc == 0
+    capsys.readouterr()
+
+    after_hashes = {
+        suffix: hashlib.sha256(Path(f"{shm_db}{suffix}").read_bytes()).hexdigest()
+        for suffix in ("", "-wal", "-shm")
+    }
+    assert after_hashes == before_hashes, "read-only policy inspection mutated source DB/-wal/-shm"
+
+
 def test_retention_policy_never_creates_directories(tmp_path, monkeypatch, capsys) -> None:
     """V6: policy inspection and `cleanup --policy` never create TOKENPAK_HOME or subdirectories."""
     from tokenpak.security.retention_policy import managed_stores

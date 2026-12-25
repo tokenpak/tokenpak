@@ -257,8 +257,8 @@ def _read_config_guard_db(
 
     merged = guard_settings(data)
     raw = merged.get("audit_db_path")
-    if isinstance(raw, str) and raw.strip():
-        return raw.strip()
+    if raw:
+        return str(raw)
     return None
 
 
@@ -283,9 +283,8 @@ def resolve_configured_guard_db_path(
     and relative-path handling (``Path(os.path.expanduser(raw)).absolute()``).
     """
     source_env = os.environ if env is None else env
-    override = (
-        source_env.get("TOKENPAK_GUARD_AUDIT_DB", "").strip()
-        or source_env.get("TOKENPAK_SPEND_GUARD_AUDIT_DB", "").strip()
+    override = source_env.get("TOKENPAK_GUARD_AUDIT_DB") or source_env.get(
+        "TOKENPAK_SPEND_GUARD_AUDIT_DB"
     )
     if override:
         return _expand_guard_path(override), "env"

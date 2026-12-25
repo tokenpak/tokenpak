@@ -1915,29 +1915,33 @@ def test_ordinary_cleanup_apply_refuses_to_vacuum_mixed_guard_database(
         ]
 
 
-def test_windows_cli_quoting_preserves_literal_dollar_and_quotes_in_powershell(monkeypatch):
-    """P2-2: Windows quoting uses PowerShell-safe single quotes so $vars are never expanded."""
-    import subprocess
-
+def test_windows_cli_quoting_uses_single_quotes_for_dollar_and_quotes(monkeypatch):
+    """P2-2/R5-B4: platform-independent unit check for Windows single-quote literal escaping."""
     from tokenpak.cli.commands import cleanup
 
     monkeypatch.setattr(cleanup.os, "name", "nt")
     dollar_path = r"C:\$archive\my dir\it's.db"
-    quoted = cleanup._quote_cli(dollar_path)
-    assert quoted == r"'C:\$archive\my dir\it''s.db'"
+    assert cleanup._quote_cli(dollar_path) == r"'C:\$archive\my dir\it''s.db'"
 
-    if os.name == "nt":
-        env = {**os.environ, "archive": "EXPANDED_WRONG"}
-        cmd = f'{sys.executable} -c "import sys; print(sys.argv[1])" --guard-store={quoted}'
-        res = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-Command", cmd],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        assert res.returncode == 0, res.stderr
-        assert res.stdout.strip() == f"--guard-store={dollar_path}"
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell subprocess check")
+def test_windows_powershell_round_trips_quoted_guard_store_literally():
+    """P2-2/R5-B4: real PowerShell parses single-quoted store paths without expanding $vars."""
+    from tokenpak.cli.commands import cleanup
+
+    dollar_path = r"C:\$archive\my dir\it's.db"
+    quoted = cleanup._quote_cli(dollar_path)
+    env = {**os.environ, "archive": "EXPANDED_WRONG"}
+    cmd = f'{sys.executable} -c "import sys; print(sys.argv[1])" --guard-store={quoted}'
+    res = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-Command", cmd],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == f"--guard-store={dollar_path}"
 
 
 def test_explicit_guard_store_permission_error_returns_structured_refusal(
@@ -1977,3 +1981,118 @@ def test_explicit_guard_store_permission_error_returns_structured_refusal(
         rc_txt = cleanup.run_cleanup(yes=False, older_than=None, output_json=False, **kwargs)
         assert rc_txt == 2
         assert "could not be accessed" in capsys.readouterr().err
+
+
+def test_cleanup_preserves_yaml_audit_db_path_whitespace_matching_runtime(
+    tmp_path, monkeypatch, capsys
+):
+    """R5-B3: cleanup preserves leading/trailing whitespace in YAML audit_db_path like runtime."""
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core import config_loader
+    from tokenpak.proxy.tokenpak_guard import policy as guard_policy
+    from tokenpak.security.retention_policy import resolve_configured_guard_db_path
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.chdir(tmp_path)
+    spaced_db = tmp_path / " active.db"
+    stripped_db = tmp_path / "active.db"
+    cfg = home / "config.yaml"
+    cfg.write_text("spend_guard:\n  audit_db_path: ' active.db'\n", encoding="utf-8")
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(cfg))
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(config_loader, "_config", None)
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    store = PendingStore(str(spaced_db))
+    try:
+        rec_id = legacy(store, session="ws-s", status="consumed")
+        with closing(sqlite3.connect(spaced_db)) as db:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        reset_schema_cache_for_testing()
+    stripped_db.write_bytes(spaced_db.read_bytes())
+
+    assert (
+        Path(os.path.expanduser(guard_policy.load_config().audit_db_path)).absolute() == spaced_db
+    )
+    assert resolve_configured_guard_db_path() == (spaced_db, "config")
+
+    rc = cleanup.run_cleanup(
+        apply=True, yes=True, older_than=None, output_json=True, guard_records=[rec_id]
+    )
+    assert rc == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert len(receipt["targets"]) == 1
+    assert Path(receipt["targets"][0]["path"]) == spaced_db
+    assert receipt["targets"][0]["outcome"] == "done"
+
+    check_spaced = PendingStore(str(spaced_db))
+    check_stripped = PendingStore(str(stripped_db))
+    try:
+        check_removed(check_spaced, rec_id)
+        assert check_stripped.get_by_id(rec_id).raw_request_blob == question()
+    finally:
+        reset_schema_cache_for_testing()
+
+
+def test_ordinary_cleanup_and_scrub_reject_unrelated_companion_table_schema(
+    tmp_path, monkeypatch, capsys
+):
+    """P2-2: an unrelated table reusing a Guard table name (context_approvals(memo)) blocks VACUUM."""
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core.runtime import _cleanup_plan, lifecycle
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port: False)
+    monkeypatch.setattr(_cleanup_plan, "running_programs", lambda: "some program")
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    db_path = home / "spend_guard.db"
+    store = PendingStore(str(db_path))
+    try:
+        hold(store, session="fake-companion", ttl=600)
+    finally:
+        reset_schema_cache_for_testing()
+
+    with closing(sqlite3.connect(db_path, isolation_level=None)) as db:
+        db.execute("CREATE TABLE context_approvals (memo TEXT)")
+        db.execute("INSERT INTO context_approvals(rowid, memo) VALUES (42, 'keep-my-rowid')")
+        db.execute("CREATE TABLE filler (blob BLOB)")
+        db.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+        db.execute("DROP TABLE filler")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    # Ordinary cleanup --apply refuses to VACUUM and preserves rowid 42.
+    rc_apply = cleanup.run_cleanup(apply=True, yes=True, older_than=None, output_json=True)
+    assert rc_apply == 1
+    receipt = json.loads(capsys.readouterr().out)
+    (db_target,) = [t for t in receipt["targets"] if t["kind"] == "database"]
+    assert db_target["outcome"] == "failed"
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("SELECT rowid, memo FROM context_approvals").fetchall() == [
+            (42, "keep-my-rowid")
+        ]
+
+    # Explicit --scrub-guard --apply also refuses and preserves rowid 42.
+    rc_scrub = cleanup.run_cleanup(
+        apply=True,
+        yes=True,
+        older_than=None,
+        output_json=True,
+        scrub_guard=True,
+        guard_store=str(db_path),
+    )
+    assert rc_scrub == 1
+    capsys.readouterr()
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("SELECT rowid, memo FROM context_approvals").fetchall() == [
+            (42, "keep-my-rowid")
+        ]
