@@ -257,6 +257,7 @@ def _backup_envs(
     observed_out: Optional[dict[str, str]] = None,
     strict_listing: bool = False,
     prelisted: Optional[tuple[list[tuple[int, Path]], list[Path]]] = None,
+    snapshot_cache: Optional[dict[str, tuple[dict[str, Any], bytes, str]]] = None,
 ) -> "list[dict[str, Any]]":
     """Return the ``env`` of each readable settings snapshot, newest first.
 
@@ -266,8 +267,11 @@ def _backup_envs(
     and backups whose ``env`` is not an object are skipped. When ``observed_out``
     is provided, records every enumerated candidate filename and its digest or
     error sentinel so plan-to-apply verification detects disappearing, mutated,
-    or newly appearing fallback backups.
+    or newly appearing fallback backups. Rejects malformed provenance markers
+    inside fallback snapshots (R14-B4).
     """
+    from . import install
+
     if prelisted is not None:
         stamped, legacy_paths = prelisted
     else:
@@ -286,29 +290,53 @@ def _backup_envs(
     if observed_out is not None:
         for path in candidates:
             observed_out.setdefault(_evidence_key(path.name), "<enumerated>")
+
+    def _set_obs(k: str, v: str, name: str) -> None:
+        if observed_out is None:
+            return
+        prev = observed_out.get(k)
+        if prev is not None and prev != "<enumerated>" and prev != v:
+            raise _AmbiguousRouteHistoryError(
+                f"Cannot verify prior Claude Code route: backup {name} changed "
+                f"during inspection. Restore {name} and retry `tokenpak uninstall`."
+            )
+        observed_out[k] = v
+
     envs = []
     for path in candidates:
         key = _evidence_key(path.name)
+        if snapshot_cache is not None and key in snapshot_cache:
+            doc, _raw_bytes, digest = snapshot_cache[key]
+            _set_obs(key, digest, path.name)
+            bad_marker = install._malformed_provenance_marker(doc)
+            if bad_marker is not None:
+                if strict_listing:
+                    raise _AmbiguousRouteHistoryError(
+                        f"Cannot verify prior Claude Code route: {bad_marker} in fallback "
+                        f"backup {path.name} is malformed or inconsistent. Review {path.name} "
+                        f"manually before retrying `tokenpak uninstall`."
+                    )
+                continue
+            env = doc.get("env", {})
+            if isinstance(env, dict):
+                envs.append(env)
+            continue
         try:
             is_sym = path.is_symlink()
             is_reg = path.is_file()
         except OSError:
-            if observed_out is not None:
-                observed_out[key] = "<os_error>"
+            _set_obs(key, "<os_error>", path.name)
             continue
         if is_sym:
-            if observed_out is not None:
-                observed_out[key] = "<symlink>"
+            _set_obs(key, "<symlink>", path.name)
             continue
         if not is_reg:
             try:
                 missing = not path.exists()
             except OSError:
-                if observed_out is not None:
-                    observed_out[key] = "<os_error>"
+                _set_obs(key, "<os_error>", path.name)
                 continue
-            if observed_out is not None:
-                observed_out[key] = "<missing>" if missing else "<non_regular>"
+            _set_obs(key, "<missing>" if missing else "<non_regular>", path.name)
             if strict_listing and missing:
                 raise _AmbiguousRouteHistoryError(
                     f"Cannot verify prior Claude Code route: backup {path.name} "
@@ -319,8 +347,7 @@ def _backup_envs(
         try:
             raw_bytes = path.read_bytes()
         except FileNotFoundError as exc:
-            if observed_out is not None:
-                observed_out[key] = "<missing>"
+            _set_obs(key, "<missing>", path.name)
             if strict_listing:
                 raise _AmbiguousRouteHistoryError(
                     f"Cannot verify prior Claude Code route: backup {path.name} "
@@ -329,22 +356,29 @@ def _backup_envs(
                 ) from exc
             continue
         except OSError:
-            if observed_out is not None:
-                observed_out[key] = "<os_error>"
+            _set_obs(key, "<os_error>", path.name)
             continue
         digest = hashlib.sha256(raw_bytes).hexdigest()
         try:
             doc = json.loads(raw_bytes)
         except (ValueError, RecursionError):
-            if observed_out is not None:
-                observed_out[key] = f"<parse_error:{digest}>"
+            _set_obs(key, f"<parse_error:{digest}>", path.name)
             continue
         if not isinstance(doc, dict):
-            if observed_out is not None:
-                observed_out[key] = f"<non_object:{digest}>"
+            _set_obs(key, f"<non_object:{digest}>", path.name)
             continue
-        if observed_out is not None:
-            observed_out[key] = digest
+        _set_obs(key, digest, path.name)
+        if snapshot_cache is not None:
+            snapshot_cache[key] = (doc, raw_bytes, digest)
+        bad_marker = install._malformed_provenance_marker(doc)
+        if bad_marker is not None:
+            if strict_listing:
+                raise _AmbiguousRouteHistoryError(
+                    f"Cannot verify prior Claude Code route: {bad_marker} in fallback "
+                    f"backup {path.name} is malformed or inconsistent. Review {path.name} "
+                    f"manually before retrying `tokenpak uninstall`."
+                )
+            continue
         env = doc.get("env", {})
         if isinstance(env, dict):
             envs.append(env)
@@ -394,9 +428,9 @@ def _provenance_stamps(doc: dict[str, Any], *, openai_only: bool = False) -> fro
     from . import install
 
     if openai_only:
-        o_stamp = install._openai_route_stamp(doc)
-        if o_stamp is not None:
-            return frozenset({o_stamp})
+        o_ev = install._openai_route_evidence(doc)
+        if o_ev is not None:
+            return frozenset({o_ev[0], *o_ev[1].keys()})
         return frozenset()
     ev = install._mode_evidence(doc)
     if ev is not None:
@@ -421,6 +455,7 @@ def _pinned_backup_envs(
     tracked_url_keys: tuple[str, ...] = ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"),
     prelisted: Optional[tuple[list[tuple[int, Path]], list[Path]]] = None,
     verify_planned: bool = True,
+    snapshot_cache: Optional[dict[str, tuple[dict[str, Any], bytes, str]]] = None,
 ) -> "Optional[list[dict[str, Any]]]":
     """Follow pinned Claude/OpenAI routing provenance instead of scanning unrelated backups.
 
@@ -508,6 +543,18 @@ def _pinned_backup_envs(
     def _read_regular_snapshot(bak: Path) -> tuple[dict[str, Any], bytes]:
         key = _evidence_key(bak.name)
         observed.setdefault(key, "<enumerated>")
+        if snapshot_cache is not None and key in snapshot_cache:
+            doc, raw_bytes, digest = snapshot_cache[key]
+            observed[key] = digest
+            if "env" in doc and not isinstance(doc["env"], dict):
+                raise _ambiguous(f"pinned backup {bak.name} has an invalid 'env' field", bak.name)
+            bad_doc = install._malformed_provenance_marker(doc)
+            if bad_doc is not None:
+                raise _ambiguous(
+                    f"{bad_doc} provenance marker in {bak.name} is malformed or inconsistent",
+                    bak.name,
+                )
+            return doc, raw_bytes
         try:
             is_regular = bak.is_file() and not bak.is_symlink()
         except OSError as exc:
@@ -533,6 +580,8 @@ def _pinned_backup_envs(
             raise _ambiguous(f"pinned backup {bak.name} is unreadable", bak.name) from exc
         digest = hashlib.sha256(raw_bytes).hexdigest()
         observed[key] = digest
+        if snapshot_cache is not None:
+            snapshot_cache[key] = (doc, raw_bytes, digest)
         if "env" in doc and not isinstance(doc["env"], dict):
             raise _ambiguous(f"pinned backup {bak.name} has an invalid 'env' field", bak.name)
         bad_doc = install._malformed_provenance_marker(doc)
@@ -551,17 +600,24 @@ def _pinned_backup_envs(
     cursor_stamp_int: Optional[int] = None
     min_stamp: Optional[int] = None
 
+    failed = False
     try:
         # 1. Always walk and verify the entire pinned routing chain first.
         while True:
-            if not openai_only:
-                try:
-                    recorded_digests = install._all_recorded_digests(cursor)
-                except install._ModeRecoveryError as exc:
-                    raise _ambiguous(str(exc), settings_path.name) from exc
-                for d_stamp, d_hash in recorded_digests.items():
-                    _record_expected_digest(d_stamp, d_hash, f"{settings_path.name}.bak.{d_stamp}")
             hop = _hop_stamp(cursor)
+            try:
+                if openai_only:
+                    recorded_digests = install._openai_recorded_digests(cursor)
+                    if hop is not None and hop != "0" and hop not in recorded_digests:
+                        claude_d = install._all_recorded_digests(cursor).get(hop)
+                        if claude_d is not None:
+                            recorded_digests[hop] = claude_d
+                else:
+                    recorded_digests = install._all_recorded_digests(cursor)
+            except install._ModeRecoveryError as exc:
+                raise _ambiguous(str(exc), settings_path.name) from exc
+            for d_stamp, d_hash in recorded_digests.items():
+                _record_expected_digest(d_stamp, d_hash, f"{settings_path.name}.bak.{d_stamp}")
             if hop is None:
                 break
             if hop == "0":
@@ -638,6 +694,7 @@ def _pinned_backup_envs(
                     observed_out=observed,
                     strict_listing=True,
                     prelisted=(stamped_files, legacy_files),
+                    snapshot_cache=snapshot_cache,
                 )
             )
 
@@ -683,16 +740,28 @@ def _pinned_backup_envs(
                     if not (cand_stamps & node_stamps):
                         continue
 
-                    # R10-B3 / R12-B6 / R13-B4: Enforce retained backup digests inside
-                    # same-provenance interval backups.
-                    if not openai_only:
-                        try:
+                    # R10-B3 / R12-B6 / R13-B4 / R14-B1: Enforce retained backup
+                    # digests inside same-provenance interval backups for BOTH
+                    # Claude and OpenAI walks.
+                    try:
+                        if openai_only:
+                            cand_digests = install._openai_recorded_digests(cand_doc)
+                            for d_stamp, d_hash in install._all_recorded_digests(cand_doc).items():
+                                if d_stamp in node_stamps:
+                                    if d_stamp in cand_digests and cand_digests[d_stamp] != d_hash:
+                                        raise _ambiguous(
+                                            f"conflicting backup digests recorded for "
+                                            f"{settings_path.name}.bak.{d_stamp}",
+                                            cand.name,
+                                        )
+                                    cand_digests[d_stamp] = d_hash
+                        else:
                             cand_digests = install._all_recorded_digests(cand_doc)
-                        except install._ModeRecoveryError as exc:
-                            raise _ambiguous(str(exc), cand.name) from exc
-                        for d_stamp, d_hash in cand_digests.items():
-                            _record_expected_digest(d_stamp, d_hash, cand.name)
-                            retained_digests[d_stamp] = (d_hash, cand.name)
+                    except install._ModeRecoveryError as exc:
+                        raise _ambiguous(str(exc), cand.name) from exc
+                    for d_stamp, d_hash in cand_digests.items():
+                        _record_expected_digest(d_stamp, d_hash, cand.name)
+                        retained_digests[d_stamp] = (d_hash, cand.name)
 
                     cand_env = cand_doc.get("env")
                     if not isinstance(cand_env, dict):
@@ -738,9 +807,23 @@ def _pinned_backup_envs(
         # equality between planning and execution (including empty sets).
         if verify_planned and planned_files is not None:
             _verify_planned_files(observed, planned_files, _ambiguous)
+    except BaseException:
+        failed = True
+        raise
     finally:
         if observed_out is not None:
-            observed_out.update(observed)
+            for k, v in observed.items():
+                prev = observed_out.get(k)
+                if (
+                    not failed
+                    and prev is not None
+                    and prev != "<enumerated>"
+                    and v != "<enumerated>"
+                    and prev != v
+                ):
+                    raise _ambiguous(f"backup {k} changed during inspection", k)
+                if prev is None or prev == "<enumerated>":
+                    observed_out[k] = v
 
     return chain
 
@@ -844,6 +927,7 @@ def _unroute_changes(
             ) from exc
 
     combined_observed: dict[str, str] = {}
+    phase_cache: dict[str, tuple[dict[str, Any], bytes, str]] = {}
     try:
         claude_pinned = (
             _pinned_backup_envs(
@@ -858,6 +942,7 @@ def _unroute_changes(
                 else ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"),
                 prelisted=prelisted,
                 verify_planned=False,
+                snapshot_cache=phase_cache,
             )
             if has_claude_pin
             else None
@@ -873,6 +958,7 @@ def _unroute_changes(
                 tracked_url_keys=("OPENAI_BASE_URL",),
                 prelisted=prelisted,
                 verify_planned=False,
+                snapshot_cache=phase_cache,
             )
             if has_openai_pin
             else None
@@ -918,6 +1004,7 @@ def _unroute_changes(
                 observed_out=combined_observed,
                 strict_listing=True,
                 prelisted=prelisted,
+                snapshot_cache=phase_cache,
             )
 
         if planned_files is not None:

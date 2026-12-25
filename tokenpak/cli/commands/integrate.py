@@ -1486,6 +1486,7 @@ def _surgical_revert_claude_code(
     _validated_backup_out: Optional[list[tuple[bytes, dict[str, Any]]]] = None,
 ) -> Optional[ApplyResult]:
     """Use this apply's snapshot, even if a later or older backup is present."""
+    import hashlib
     from contextlib import nullcontext
 
     from tokenpak.cli.commands.install import (
@@ -1585,8 +1586,21 @@ def _surgical_revert_claude_code(
             if _validated_backup_out is not None and backup_bytes is not None:
                 _validated_backup_out.append((backup_bytes, original))
             return None
-        if bak is not None and stamp is not None and stamp != "0" and backup_bytes is not None:
+        if stamp is not None:
             _verify_retained_backup_digest(current, target, stamp, backup_bytes)
+        openai_backfill_marker = (
+            None
+            if stamp is None
+            else (
+                "route:0"
+                if stamp == "0"
+                else (
+                    f"route:{stamp}:{hashlib.sha256(backup_bytes).hexdigest()}"
+                    if backup_bytes is not None
+                    else f"route:{stamp}"
+                )
+            )
+        )
         before_current = deepcopy(current)
         before_ev = _mode_evidence(current)
         orig_mode_marker = (
@@ -1623,12 +1637,12 @@ def _surgical_revert_claude_code(
                 # active 5-field permission ownership record.
                 cur_env[_INSTALLED_MODE_KEY] = preserved_marker
             if (
-                stamp is not None
+                openai_backfill_marker is not None
                 and isinstance(cur_env, dict)
                 and _owns_openai_base_url(cur_env)
                 and _INSTALLED_OPENAI_ROUTE_KEY not in cur_env
             ):
-                cur_env[_INSTALLED_OPENAI_ROUTE_KEY] = f"route:{stamp}"
+                cur_env[_INSTALLED_OPENAI_ROUTE_KEY] = openai_backfill_marker
             if current != before_current:
                 if before_ev is not None and _mode_evidence(current) is None:
                     _backup_settings(target, expected_bytes=expected_bytes)
@@ -1677,15 +1691,11 @@ def _surgical_revert_claude_code(
         ):
             cur_env[_INSTALLED_MODE_KEY] = preserved_marker
         if (
-            stamp is not None
+            openai_backfill_marker is not None
             and _owns_openai_base_url(cur_env)
             and _INSTALLED_OPENAI_ROUTE_KEY not in cur_env
-            and (
-                not _owns_openai_base_url(orig_env)
-                or orig_env.get("OPENAI_BASE_URL") != cur_env.get("OPENAI_BASE_URL")
-            )
         ):
-            cur_env[_INSTALLED_OPENAI_ROUTE_KEY] = f"route:{stamp}"
+            cur_env[_INSTALLED_OPENAI_ROUTE_KEY] = openai_backfill_marker
         if not cur_env and "env" not in original:
             current.pop("env", None)
 

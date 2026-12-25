@@ -21,6 +21,7 @@ from tokenpak.cli.commands.install import (
     _check_claude_gateway,
     _check_openai_gateway,
     _claude_settings_lock,
+    _format_route_marker_with_digest,
     _load_settings_snapshot,
     _mode_record,
     _openai_route_stamp,
@@ -147,8 +148,9 @@ def configure_claude_code(
                         settings, backup, integrating=True, settings_path=settings_path
                     )
                 if openai_written:
-                    stamp = backup.suffix[1:] if backup else "0"
-                    settings["env"][_INSTALLED_OPENAI_ROUTE_KEY] = f"route:{stamp}"
+                    settings["env"][_INSTALLED_OPENAI_ROUTE_KEY] = _format_route_marker_with_digest(
+                        backup
+                    )
                 _atomic_write_settings(settings, settings_path, expected_bytes=expected_bytes)
             except BaseException:
                 if record_missing and backup is not None:

@@ -439,7 +439,9 @@ class _ModeRecoveryError(ValueError):
 
 
 def _valid_mode_stamp(stamp: str) -> bool:
-    return stamp.isascii() and stamp.isdigit() and len(stamp) <= 20
+    return stamp == "0" or (
+        stamp.isascii() and stamp.isdigit() and not stamp.startswith("0") and len(stamp) <= 20
+    )
 
 
 def _valid_backup_digest(digest: str) -> bool:
@@ -469,6 +471,9 @@ def _legacy_unverified_mode_record(settings: Dict[str, Any]) -> tuple[str, str, 
     else:
         return None
     if mode in CLAUDE_MODE_TO_TIER and _valid_mode_stamp(first) and _valid_mode_stamp(latest):
+        first_int, latest_int = int(first), int(latest)
+        if first_int > 0 and (latest_int == 0 or first_int > latest_int):
+            return None
         return mode, first, latest
     return None
 
@@ -478,9 +483,10 @@ def _mode_evidence(
 ) -> tuple[str, str, str, str, str] | None:
     """Return verified ``(mode, first_stamp, latest_stamp, first_sha256, latest_sha256)``.
 
-    Requires installation-time SHA-256 digests (5-field format). Digest-less
-    legacy 2- or 3-field records are NOT accepted for automatic permission
-    restoration and are preserved for manual reconciliation instead.
+    Requires installation-time SHA-256 digests (5-field format) and valid stamp
+    chronology (``first == 0`` or ``0 < first <= latest``). Digest-less legacy
+    2- or 3-field records are NOT accepted for automatic permission restoration
+    and are preserved for manual reconciliation instead.
     """
     from .permissions import CLAUDE_MODE_TO_TIER
 
@@ -492,15 +498,18 @@ def _mode_evidence(
     if len(parts) != 5:
         return None
     mode, first, latest, first_hash, latest_hash = parts
+    if not (mode in CLAUDE_MODE_TO_TIER and _valid_mode_stamp(first) and _valid_mode_stamp(latest)):
+        return None
     if not _valid_backup_digest(first_hash) or not _valid_backup_digest(latest_hash):
         return None
     if (first == "0") != (first_hash == "0") or (latest == "0") != (latest_hash == "0"):
         return None
+    first_int, latest_int = int(first), int(latest)
+    if first_int > 0 and (latest_int == 0 or first_int > latest_int):
+        return None
     if first == latest and first_hash != latest_hash:
         return None
-    if mode in CLAUDE_MODE_TO_TIER and _valid_mode_stamp(first) and _valid_mode_stamp(latest):
-        return mode, first, latest, first_hash, latest_hash
-    return None
+    return mode, first, latest, first_hash, latest_hash
 
 
 def _mode_record(settings: Dict[str, Any]) -> tuple[str, str, str] | None:
@@ -509,10 +518,8 @@ def _mode_record(settings: Dict[str, Any]) -> tuple[str, str, str] | None:
     return (ev[0], ev[1], ev[2]) if ev is not None else None
 
 
-def _route_evidence(settings: Dict[str, Any]) -> tuple[str, dict[str, str]] | None:
+def _parse_route_marker(raw: Any) -> tuple[str, dict[str, str]] | None:
     """Parse ``route:<stamp>`` or digest-preserving ``route:<latest>:<h>[:<first>:<h1>]``."""
-    env = settings.get("env")
-    raw = env.get(_INSTALLED_MODE_KEY) if isinstance(env, dict) else None
     if not isinstance(raw, str) or not raw.startswith("route:"):
         return None
     parts = raw.split(":")
@@ -538,6 +545,9 @@ def _route_evidence(settings: Dict[str, Any]) -> tuple[str, dict[str, str]] | No
             and (latest == "0") == (latest_hash == "0")
             and (first == "0") == (first_hash == "0")
         ):
+            first_int, latest_int = int(first), int(latest)
+            if first_int > 0 and (latest_int == 0 or first_int > latest_int):
+                return None
             digests: dict[str, str] = {}
             if latest != "0":
                 digests[latest] = latest_hash
@@ -550,21 +560,49 @@ def _route_evidence(settings: Dict[str, Any]) -> tuple[str, dict[str, str]] | No
     return None
 
 
+def _route_evidence(settings: Dict[str, Any]) -> tuple[str, dict[str, str]] | None:
+    """Parse Claude ``route:...`` provenance receipt."""
+    env = settings.get("env")
+    raw = env.get(_INSTALLED_MODE_KEY) if isinstance(env, dict) else None
+    return _parse_route_marker(raw)
+
+
 def _route_stamp(settings: Dict[str, Any]) -> str | None:
     """A route-only receipt never grants ownership of a permission."""
     ev = _route_evidence(settings)
     return ev[0] if ev is not None else None
 
 
-def _openai_route_stamp(settings: Dict[str, Any]) -> str | None:
-    """Return pinned backup stamp from ``TOKENPAK_INSTALLED_OPENAI_ROUTE``."""
+def _openai_route_evidence(settings: Dict[str, Any]) -> tuple[str, dict[str, str]] | None:
+    """Parse ``TOKENPAK_INSTALLED_OPENAI_ROUTE`` stamp and any inline backup digests."""
     env = settings.get("env")
     raw = env.get(_INSTALLED_OPENAI_ROUTE_KEY) if isinstance(env, dict) else None
-    if isinstance(raw, str) and raw.startswith("route:"):
-        stamp = raw[6:]
-        if _valid_mode_stamp(stamp):
-            return stamp
-    return None
+    return _parse_route_marker(raw)
+
+
+def _openai_route_stamp(settings: Dict[str, Any]) -> str | None:
+    """Return pinned backup stamp from ``TOKENPAK_INSTALLED_OPENAI_ROUTE``."""
+    ev = _openai_route_evidence(settings)
+    return ev[0] if ev is not None else None
+
+
+def _format_route_marker_with_digest(
+    backup: Optional[Path], *, backup_digest: Optional[str] = None
+) -> str:
+    """Build a digest-bearing ``route:<stamp>:<sha256>`` (or ``route:0``) receipt."""
+    if backup is None:
+        return "route:0"
+    stamp = backup.suffix[1:]
+    if not _valid_mode_stamp(stamp) or stamp == "0":
+        raise _ModeRecoveryError("Cannot record a route change without a valid settings backup.")
+    digest = backup_digest if backup_digest is not None else _backup_digest(backup)
+    return f"route:{stamp}:{digest}"
+
+
+def _openai_recorded_digests(settings: Dict[str, Any]) -> dict[str, str]:
+    """Return all nonzero backup SHA-256 digests recorded on OpenAI provenance."""
+    ev = _openai_route_evidence(settings)
+    return dict(ev[1]) if ev is not None else {}
 
 
 def _malformed_provenance_marker(settings: Dict[str, Any]) -> str | None:
@@ -580,7 +618,7 @@ def _malformed_provenance_marker(settings: Dict[str, Any]) -> str | None:
         ):
             return _INSTALLED_MODE_KEY
     if _INSTALLED_OPENAI_ROUTE_KEY in env:
-        if _openai_route_stamp(settings) is None:
+        if _openai_route_evidence(settings) is None:
             return _INSTALLED_OPENAI_ROUTE_KEY
     return None
 
@@ -959,13 +997,19 @@ def _verify_retained_backup_digest(
     current: Dict[str, Any],
     settings_path: Path,
     stamp: str,
-    backup_bytes: bytes,
+    backup_bytes: Optional[bytes],
 ) -> None:
-    """Enforce applicable active or retired backup digests before revert."""
-    if stamp == "0":
-        return
-    actual_digest = hashlib.sha256(backup_bytes).hexdigest()
-    bak_name = f"{settings_path.name}.bak.{stamp}"
+    """Enforce applicable active/retired digests and interval provenance before revert.
+
+    Runs even when ``stamp == "0"`` (original settings file absent) so malformed
+    or unreadable interval receipts still fail closed instead of clearing ``route:0``.
+    """
+    actual_digest = (
+        hashlib.sha256(backup_bytes).hexdigest()
+        if (stamp != "0" and backup_bytes is not None)
+        else None
+    )
+    bak_name = f"{settings_path.name}.bak.{stamp}" if stamp != "0" else settings_path.name
 
     def _check_doc(doc: Dict[str, Any], source_name: str) -> None:
         bad = _malformed_provenance_marker(doc)
@@ -974,12 +1018,14 @@ def _verify_retained_backup_digest(
                 f"Malformed or contradictory {bad} provenance marker in {source_name}; "
                 "refusing automatic revert."
             )
-        recorded = _all_recorded_digests(doc).get(stamp)
-        if recorded is not None and recorded != actual_digest:
-            raise _ModeRecoveryError(
-                f"Settings backup {bak_name} was modified after installation; "
-                "restore the original backup and retry revert."
-            )
+        if stamp != "0" and actual_digest is not None:
+            for digest_map in (_all_recorded_digests(doc), _openai_recorded_digests(doc)):
+                recorded = digest_map.get(stamp)
+                if recorded is not None and recorded != actual_digest:
+                    raise _ModeRecoveryError(
+                        f"Settings backup {bak_name} was modified after installation; "
+                        "restore the original backup and retry revert."
+                    )
 
     _check_doc(current, settings_path.name)
 
