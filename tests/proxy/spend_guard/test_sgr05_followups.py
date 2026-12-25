@@ -3460,3 +3460,252 @@ def test_dr2_r12_p6_expired_merged_estimate_only_skips_premature_reroute_handoff
         error = _error(resp)
         assert error["type"] == SOFT
         assert error["reason"] == "session_cumulative_cost_exceeded"
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 13 regressions:
+#   P1-1: model switching must never release an unrelated hold despite carried
+#         estimate=on or max=2k_tokens constraints
+#   P1-2: default evaluator spent-reply branch preserves non-approving
+#         estimate=on constraints on expired holds
+#   P1-3: model-switching cancellation discards the matched inbound hold
+#   P1-4: was_admitted() binds admission evidence to authoritative mandatory
+#         config (rejecting wrappers that delegate with a stale cached config)
+#   P2-1: expired-hold >10% growth fallback preserves default estimate=on
+#   P2-2: wrapped evaluation never reapplies a spent block-0 ceiling to
+#         subsequent tool results
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize(
+    "directive",
+    ["[TPK: estimate=on]", "[TPK: max=2k_tokens]"],
+    ids=["estimate-on", "max-2k-tokens"],
+)
+def test_dr2_r13_p1_model_switch_does_not_release_unrelated_hold_on_carried_constraints(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, directive: str
+):
+    """Switching gpt-4o-mini -> gpt-4o with carried estimate/ceiling never releases unrelated hold."""
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, target_model="gpt-4o"))
+
+    mini_req = _request("Mini report.", model="gpt-4o-mini")
+    assert _error(r.post(mini_req))["type"] == SOFT
+
+    gpt4o_req = _request("Unrelated GPT-4o report.", model="gpt-4o")
+    assert _error(r.post(gpt4o_req))["type"] == SOFT
+
+    active["on"] = True
+    merged = _merged_blocks_request(
+        "[TPK: allow=once] " + mini_req["messages"][-1]["content"],
+        f"{directive} Translate the new report.",
+        model="gpt-4o-mini",
+    )
+    resp = r.post(merged)
+    assert r.sent == []
+    assert sorted(r.holds) == ["pending", "pending"]
+    if directive == "[TPK: estimate=on]":
+        assert resp.status_code == 200
+        assert resp.headers.get("X-TokenPak-Guard") == "estimate"
+    else:
+        assert resp.status_code == 402
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r13_p2_default_spent_late_approval_preserves_new_estimate_on(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str
+):
+    """Default evaluator spent late-approval branch preserves new [TPK: estimate=on]."""
+    import sqlite3
+    from contextlib import closing
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()  # Default unwrapped evaluator.
+
+    first_req = _request("[TPK: max=2k_tokens] Original report.", model="gpt-4o")
+    assert _error(r.post(first_req))["type"] == SOFT
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+
+    approved = r.post(
+        _merged_blocks_request("[TPK: max=2k_tokens] Original report.", "yes", model="gpt-4o")
+    )
+    assert approved.status_code == 200
+    assert len(r.sent) == 1
+    r.sent.clear()
+
+    # Hold and expire the same original request a second time.
+    assert _error(r.post(first_req))["type"] == SOFT
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute(
+            "UPDATE pending_requests SET expires_at = ? WHERE status = 'pending'",
+            (time.time() - 60,),
+        )
+        db.commit()
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+    est_resp = r.post(
+        _merged_blocks_request(
+            "[TPK: max=2k_tokens] Original report.",
+            "[TPK: estimate=on] yes",
+            model="gpt-4o",
+        )
+    )
+    assert est_resp.status_code == 200
+    assert est_resp.headers.get("X-TokenPak-Guard") == "estimate"
+    assert r.sent == []
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r13_p3_model_switching_cancel_discards_inbound_hold(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str
+):
+    """Model-switching cancel discards the matched inbound hold so a later 'yes' cannot run it."""
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, target_model="gpt-4o"))
+
+    mini_req = _request("Mini report.", model="gpt-4o-mini")
+    assert _error(r.post(mini_req))["type"] == SOFT
+
+    active["on"] = True
+    cancel_resp = r.post(
+        _merged_blocks_request(mini_req["messages"][-1]["content"], "no", model="gpt-4o-mini")
+    )
+    assert cancel_resp.status_code == 200
+    assert r.sent == []
+    assert "cancel" in r.audits
+    assert r.holds == ["discarded"]
+
+    active["on"] = False
+    after = r.post(_request(messages=[{"role": "user", "content": "yes"}], model="gpt-4o-mini"))
+    assert after.status_code == 200
+    assert all(b"Mini report." not in sent for sent in r.sent)
+    assert r.holds == ["discarded"]
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r13_p4_was_admitted_rejects_wrapper_using_stale_cached_config(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str
+):
+    """A wrapper delegating with a stale cached config cannot bypass the current session cap."""
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    from tokenpak.proxy.tokenpak_guard.policy import load_config as _load_guard_config
+
+    # Load a stale config BEFORE the $0.0001 session cap is configured.
+    stale_cfg = _load_guard_config()
+    monkeypatch.setenv("TOKENPAK_GUARD_SESSION_BLOCK_COST_USD", "0.0001")
+
+    orig_eval = guard.evaluate
+
+    def stale_wrapper(body, model, session_id, headers=None, **kwargs):
+        kwargs["config"] = stale_cfg
+        return orig_eval(body, model, session_id, headers, **kwargs)
+
+    monkeypatch.setattr(guard, "evaluate", stale_wrapper)
+
+    resp = r.post(_request("Fresh request over current session cap.", model="gpt-4o"))
+    error = _error(resp)
+    assert error["type"] == SOFT
+    assert error["reason"] == "session_cumulative_cost_exceeded"
+    assert r.sent == []
+    assert r.rows("budget_reservations", "status") == []
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+def test_dr2_r13_p5_expired_hold_growth_fallback_preserves_estimate_on(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, wrapped: bool
+):
+    """Expired merged [TPK: estimate=on] yes that grew >10% returns 200 estimate with 0 new holds."""
+    import sqlite3
+    from contextlib import closing
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    first_req = _request("Original report.", model="gpt-4o")
+    assert _error(r.post(first_req))["type"] == SOFT
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+
+    # Grow input after the held question by >10% of gpt-4o's 128k context window (~15k tokens)
+    # while preserving the held prefix so reply_start matches block 1.
+    grown = _request(model="gpt-4o")
+    grown["messages"][-1]["content"] = [
+        {"type": "text", "text": first_req["messages"][-1]["content"]},
+        {"type": "text", "text": "extra context " * 5_000},
+        {"type": "text", "text": "[TPK: estimate=on] yes"},
+    ]
+    resp = r.post(grown)
+    assert resp.status_code == 200
+    assert resp.headers.get("X-TokenPak-Guard") == "estimate"
+    assert r.sent == []
+    assert r.holds == ["pending"]
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+def test_dr2_r13_p6_wrapped_does_not_reapply_spent_block0_ceiling_on_tool_results(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, wrapped: bool
+):
+    """Appending a 120k-char tool result after spent allow=once max=30k_tokens succeeds on both."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    first_req = _request("[TPK: allow=once max=30k_tokens] Short question.", model="gpt-4o")
+    first_resp = r.post(first_req)
+    assert first_resp.status_code == 200
+    assert len(r.sent) == 1
+
+    follow = {
+        **first_req,
+        "messages": [
+            *first_req["messages"],
+            {"role": "tool", "tool_call_id": "1", "content": "x" * 120_000},
+        ],
+    }
+    second_resp = r.post(follow)
+    assert second_resp.status_code == 200
+    assert len(r.sent) == 2
+    assert b"[TPK:" not in r.sent[1]
