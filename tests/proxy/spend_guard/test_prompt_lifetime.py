@@ -2637,3 +2637,176 @@ def test_guard_config_changed_or_unavailable_between_plan_and_apply_refuses_vacu
     assert "no Guard tables" in problem
     with closing(sqlite3.connect(notes_db)) as conn:
         assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-my-rowid")]
+
+
+def test_overlapping_configured_guard_and_journal_or_ledger_enforces_guard_verification(
+    tmp_path, monkeypatch, capsys
+):
+    """R9-B1: deduplication merges all roles so Guard verification applies even when Guard overlaps journal or ledger."""
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core import config_loader
+    from tokenpak.core.runtime import _cleanup_plan, lifecycle
+
+    home = tmp_path / "home"
+    (home / "companion").mkdir(parents=True)
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port: False)
+    monkeypatch.setattr(_cleanup_plan, "running_programs", lambda: "some program")
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    cfg = home / "config.yaml"
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(cfg))
+
+    # Part A: Configured Guard overlaps companion/journal.db (zero Guard tables).
+    journal_db = home / "companion" / "journal.db"
+    with closing(sqlite3.connect(journal_db, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE notes(text TEXT)")
+        conn.execute("INSERT INTO notes(rowid, text) VALUES (42, 'keep-journal')")
+        conn.execute("CREATE TABLE filler(blob BLOB)")
+        conn.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+        conn.execute("DROP TABLE filler")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    cfg.write_text(f"spend_guard:\n  audit_db_path: {journal_db.as_posix()}\n", encoding="utf-8")
+    monkeypatch.setattr(config_loader, "_config", None)
+
+    planned_a = _cleanup_plan._planned_databases_for(None)
+    (journal_entry,) = [e for e in planned_a if _cleanup_plan._same_path(e.path, journal_db)]
+    assert journal_entry.roles == frozenset({"journal", "guard_configured"})
+
+    rc_a = cleanup.run_cleanup(apply=True, yes=True, older_than=None, output_json=True)
+    assert rc_a == 1
+    receipt_a = json.loads(capsys.readouterr().out)
+    (target_a,) = [t for t in receipt_a["targets"] if Path(t["path"]) == journal_db]
+    assert target_a["outcome"] == "failed"
+    assert "no Guard tables" in target_a["reason"]
+    with closing(sqlite3.connect(journal_db)) as conn:
+        assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-journal")]
+
+    # Direct tidy_database() on overlapping journal+configured Guard also refuses!
+    deleted_a, freed_a, prob_a = _cleanup_plan.tidy_database(journal_db)
+    assert deleted_a == 0 and freed_a == 0 and "no Guard tables" in prob_a
+    with closing(sqlite3.connect(journal_db)) as conn:
+        assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-journal")]
+
+    # Part B: Configured Guard overlaps monitor.db ledger (has requests + notes, zero Guard tables).
+    journal_db.unlink()
+    ledger_db = home / "monitor.db"
+    with closing(sqlite3.connect(ledger_db, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE requests(timestamp TEXT)")
+        conn.execute("INSERT INTO requests VALUES ('2001-01-01T00:00:00')")
+        conn.execute("CREATE TABLE notes(text TEXT)")
+        conn.execute("INSERT INTO notes(rowid, text) VALUES (42, 'keep-ledger')")
+        conn.execute("CREATE TABLE filler(blob BLOB)")
+        conn.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+        conn.execute("DROP TABLE filler")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    cfg.write_text(f"spend_guard:\n  audit_db_path: {ledger_db.as_posix()}\n", encoding="utf-8")
+    monkeypatch.setattr(config_loader, "_config", None)
+
+    planned_b = _cleanup_plan._planned_databases_for(ledger_db)
+    (ledger_entry,) = [e for e in planned_b if _cleanup_plan._same_path(e.path, ledger_db)]
+    assert ledger_entry.roles == frozenset({"ledger", "guard_configured"})
+
+    rc_b = cleanup.run_cleanup(apply=True, yes=True, older_than="30d", output_json=True)
+    assert rc_b == 1
+    receipt_b = json.loads(capsys.readouterr().out)
+    ledger_targets = [t for t in receipt_b["targets"] if Path(t["path"]) == ledger_db]
+    assert {t["kind"] for t in ledger_targets} == {"database", "ledger_rows"}
+    assert all(
+        t["outcome"] == "failed" and "no Guard tables" in t["reason"] for t in ledger_targets
+    )
+    with closing(sqlite3.connect(ledger_db)) as conn:
+        assert conn.execute("SELECT timestamp FROM requests").fetchall() == [
+            ("2001-01-01T00:00:00",)
+        ]
+        assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-ledger")]
+
+    # Direct tidy_database() on overlapping ledger+configured Guard refuses both compaction and row deletion!
+    deleted_b, freed_b, prob_b = _cleanup_plan.tidy_database(ledger_db)
+    assert deleted_b == 0 and freed_b == 0 and "no Guard tables" in prob_b
+    with pytest.raises(OSError, match="no Guard tables"):
+        _cleanup_plan.tidy_database(ledger_db, first_day="2020-01-01")
+    with closing(sqlite3.connect(ledger_db)) as conn:
+        assert conn.execute("SELECT timestamp FROM requests").fetchall() == [
+            ("2001-01-01T00:00:00",)
+        ]
+        assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-ledger")]
+
+
+def test_hot_rollback_journal_fails_closed_without_staging_sensitive_bytes(tmp_path, monkeypatch):
+    """R9-P1: genuine spilled hot rollback journal fails closed with zero staged temp copies or source writes."""
+    import hashlib
+    import shutil
+
+    from tokenpak import _paths
+    from tokenpak.proxy.tokenpak_guard import session_state
+
+    sentinel = "HOT_JOURNAL_SECRET_SENTINEL_R9P1"
+    src_db = tmp_path / "src_hot.db"
+    hot_dir = tmp_path / "hot_home"
+    hot_dir.mkdir()
+    hot_db = hot_dir / "monitor.db"
+    hot_journal = hot_dir / "monitor.db-journal"
+
+    # Create a genuine spilled hot rollback journal with SQLite hot-journal magic + sentinel bytes.
+    with closing(sqlite3.connect(src_db, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("CREATE TABLE requests(timestamp TEXT)")
+        conn.execute("INSERT INTO requests VALUES (?)", (sentinel,))
+        conn.execute("PRAGMA cache_size=1")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("UPDATE requests SET timestamp = 'UNCOMMITTED_TX_VALUE'")
+        conn.execute("CREATE TABLE spill(x TEXT)")
+        conn.executemany("INSERT INTO spill VALUES (?)", [("pad" * 500,) for _ in range(30)])
+        src_journal = src_db.with_name(src_db.name + "-journal")
+        shutil.copyfile(src_db, hot_db)
+        shutil.copyfile(src_journal, hot_journal)
+        conn.execute("ROLLBACK")
+
+    raw_journal = hot_journal.read_bytes()
+    assert raw_journal.startswith(b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7")
+    assert sentinel.encode() in raw_journal
+    assert b"UNCOMMITTED_TX_VALUE" in hot_db.read_bytes()
+
+    before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (hot_db, hot_journal)}
+
+    tempdir_calls: list[str] = []
+    real_tempdir = _paths.tempfile.TemporaryDirectory
+
+    class SpyTemporaryDirectory(real_tempdir):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            tempdir_calls.append(self.name)
+
+    monkeypatch.setattr(_paths.tempfile, "TemporaryDirectory", SpyTemporaryDirectory)
+    monkeypatch.setenv("TOKENPAK_HOME", str(hot_dir))
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+
+    # All read-only paths fail closed WITHOUT staging any temporary copy of the hot journal.
+    for immutable in (True, False):
+        with pytest.raises(OSError, match="hot rollback journal"):
+            with _paths._open_monitor_readonly(hot_db, immutable=immutable):
+                pass
+    with pytest.raises(OSError, match="unsupported SQLite sidecar"):
+        with _paths._staged_sqlite_readonly(hot_db, hot_journal, "-journal"):
+            pass
+
+    assert _paths._is_valid_monitor_db(hot_db) is False
+    assert _paths._is_unreadable_monitor_db(hot_db) is True
+    with pytest.raises(sqlite3.DatabaseError):
+        session_state.require_recording()
+    with pytest.raises(OSError):
+        _historical.preview(hot_db)
+
+    assert tempdir_calls == [], "hot rollback journal must never be staged to temp disk"
+    after = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (hot_db, hot_journal)}
+    assert after == before, "hot rollback journal probe must leave source files byte-identical"

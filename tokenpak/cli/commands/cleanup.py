@@ -244,7 +244,7 @@ def _look(first_day: Optional[str]) -> list[Target]:
         if any(_plan._same_path(entry.path, seen) for seen in seen_db_paths):
             continue
         base = _plan.look_at_database(entry.path, _busy(entry.path, proxy, folders))
-        targets.append(_DatabaseTarget(base, role=entry.role, guard_source=entry.guard_source))
+        targets.append(_DatabaseTarget(base, roles=entry.roles, guard_source=entry.guard_source))
     return targets
 
 
@@ -268,9 +268,9 @@ def _busy(path: Path, proxy: Optional[str], folders: list[Target]) -> Optional[s
 
 
 class _DatabaseTarget(Target):
-    """Database target preserving its planned role/config source from discovery through apply."""
+    """Database target preserving all planned roles/config source from discovery through apply."""
 
-    def __init__(self, target: Target, *, role: str, guard_source: str = ""):
+    def __init__(self, target: Target, *, roles: frozenset[str], guard_source: str = ""):
         super().__init__(
             target.kind,
             target.path,
@@ -280,7 +280,7 @@ class _DatabaseTarget(Target):
             target.count,
             target.outcome,
         )
-        self.db_role = role
+        self.db_roles = roles
         self.guard_source = guard_source
 
 
@@ -911,7 +911,7 @@ def _tidy(
         if busy:
             raise _plan.InUse(busy)
         if isinstance(file, _DatabaseTarget):
-            with _plan._with_planned_database(path, file.db_role, file.guard_source):
+            with _plan._with_planned_database(path, file.db_roles, file.guard_source):
                 deleted, freed, problem = _plan.tidy_database(
                     path, first_day if rows else None, stop.is_set
                 )
