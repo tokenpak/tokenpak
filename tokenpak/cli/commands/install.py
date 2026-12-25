@@ -21,6 +21,7 @@ PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", _DEFAULT_CLAUDE_PROXY_URL)
 # apart from a gateway the user points Claude Code at afterwards.
 _INSTALLED_BASE_URL_KEY = "TOKENPAK_INSTALLED_BASE_URL"
 _INSTALLED_OPENAI_BASE_URL_KEY = "TOKENPAK_INSTALLED_OPENAI_BASE_URL"
+_INSTALLED_OPENAI_ROUTE_KEY = "TOKENPAK_INSTALLED_OPENAI_ROUTE"
 _INSTALLED_MODE_KEY = "TOKENPAK_INSTALLED_CLAUDE_MODE"
 _UNSET: Any = object()
 
@@ -495,6 +496,8 @@ def _mode_evidence(
         return None
     if (first == "0") != (first_hash == "0") or (latest == "0") != (latest_hash == "0"):
         return None
+    if first == latest and first_hash != latest_hash:
+        return None
     if mode in CLAUDE_MODE_TO_TIER and _valid_mode_stamp(first) and _valid_mode_stamp(latest):
         return mode, first, latest, first_hash, latest_hash
     return None
@@ -553,10 +556,43 @@ def _route_stamp(settings: Dict[str, Any]) -> str | None:
     return ev[0] if ev is not None else None
 
 
+def _openai_route_stamp(settings: Dict[str, Any]) -> str | None:
+    """Return pinned backup stamp from ``TOKENPAK_INSTALLED_OPENAI_ROUTE``."""
+    env = settings.get("env")
+    raw = env.get(_INSTALLED_OPENAI_ROUTE_KEY) if isinstance(env, dict) else None
+    if isinstance(raw, str) and raw.startswith("route:"):
+        stamp = raw[6:]
+        if _valid_mode_stamp(stamp):
+            return stamp
+    return None
+
+
+def _malformed_provenance_marker(settings: Dict[str, Any]) -> str | None:
+    """Return key name if a present provenance receipt is malformed or contradictory."""
+    env = settings.get("env")
+    if not isinstance(env, dict):
+        return None
+    if _INSTALLED_MODE_KEY in env:
+        if (
+            _mode_evidence(settings) is None
+            and _route_evidence(settings) is None
+            and _legacy_unverified_mode_record(settings) is None
+        ):
+            return _INSTALLED_MODE_KEY
+    if _INSTALLED_OPENAI_ROUTE_KEY in env:
+        if _openai_route_stamp(settings) is None:
+            return _INSTALLED_OPENAI_ROUTE_KEY
+    return None
+
+
 def _format_retired_route_marker(ev: tuple[str, str, str, str, str]) -> str:
     """Retire a verified 5-field mode record to a route marker without losing digests."""
     _mode, first, latest, first_hash, latest_hash = ev
     if first == latest:
+        if first_hash != latest_hash:
+            raise _ModeRecoveryError(
+                f"Conflicting backup digests recorded for stamp {latest}; refusing automatic recovery."
+            )
         return "route:0" if latest == "0" else f"route:{latest}:{latest_hash}"
     return f"route:{latest}:{latest_hash}:{first}:{first_hash}"
 
@@ -566,6 +602,10 @@ def _all_recorded_digests(settings: Dict[str, Any]) -> dict[str, str]:
     ev = _mode_evidence(settings)
     if ev is not None:
         _mode, first, latest, first_hash, latest_hash = ev
+        if first == latest and first_hash != latest_hash:
+            raise _ModeRecoveryError(
+                f"Conflicting backup digests recorded for stamp {latest}; refusing automatic recovery."
+            )
         digests: dict[str, str] = {}
         if latest != "0":
             digests[latest] = latest_hash
@@ -927,7 +967,13 @@ def _verify_retained_backup_digest(
     actual_digest = hashlib.sha256(backup_bytes).hexdigest()
     bak_name = f"{settings_path.name}.bak.{stamp}"
 
-    def _check_doc(doc: Dict[str, Any]) -> None:
+    def _check_doc(doc: Dict[str, Any], source_name: str) -> None:
+        bad = _malformed_provenance_marker(doc)
+        if bad is not None:
+            raise _ModeRecoveryError(
+                f"Malformed or contradictory {bad} provenance marker in {source_name}; "
+                "refusing automatic revert."
+            )
         recorded = _all_recorded_digests(doc).get(stamp)
         if recorded is not None and recorded != actual_digest:
             raise _ModeRecoveryError(
@@ -935,7 +981,7 @@ def _verify_retained_backup_digest(
                 "restore the original backup and retry revert."
             )
 
-    _check_doc(current)
+    _check_doc(current, settings_path.name)
 
     from .uninstall import _list_all_backups
 
@@ -970,7 +1016,7 @@ def _verify_retained_backup_digest(
             raise _ModeRecoveryError(
                 f"Backup {cand.name} has an invalid 'env' field; cannot verify {bak_name}."
             )
-        _check_doc(cand_doc)
+        _check_doc(cand_doc, cand.name)
 
 
 def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[str, Any]:

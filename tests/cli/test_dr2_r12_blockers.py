@@ -144,13 +144,13 @@ def test_r12_b1_managed_openai_survives_revert_when_original_was_empty_or_null(
     live["env"]["OPENAI_BASE_URL"] = OPENAI_PROXY
     settings.write_text(json.dumps(live), encoding="utf-8")
 
-    # Revert Claude integration -> Claude route removed, OpenAI stays active with provenance!
+    # Revert Claude integration -> Claude route removed, OpenAI stays active with its provenance!
     rev = integrate._revert_integration(_claude_integration())
     assert rev.ok is True
     after_revert = json.loads(settings.read_bytes())
     assert "ANTHROPIC_BASE_URL" not in after_revert["env"]
     assert after_revert["env"]["OPENAI_BASE_URL"] == OPENAI_PROXY
-    assert install._route_stamp(after_revert) is not None
+    assert install._openai_route_stamp(after_revert) is not None
 
     # Uninstall MUST fail closed and NEVER reinstate U2!
     stop_calls, _check_calls, _pkg_calls, _cfg = _stub_hard_side_effects(tmp_path, monkeypatch)
@@ -188,7 +188,7 @@ def test_r12_b2_clean_setup_then_setup_openai_then_revert_then_uninstall_succeed
     assert rev.ok is True
     after_revert = json.loads(settings.read_bytes())
     assert after_revert["env"]["OPENAI_BASE_URL"] == OPENAI_PROXY
-    assert install._route_stamp(after_revert) == after_openai_stamp
+    assert install._openai_route_stamp(after_revert) == after_openai_stamp
 
     # 4. Soft uninstall MUST succeed cleanly with exit 0!
     assert uninstall.run_uninstall(soft=True, output_json=True) == 0

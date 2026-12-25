@@ -1491,6 +1491,7 @@ def _surgical_revert_claude_code(
     from tokenpak.cli.commands.install import (
         _INSTALLED_BASE_URL_KEY,
         _INSTALLED_MODE_KEY,
+        _INSTALLED_OPENAI_ROUTE_KEY,
         _UNKNOWN_MODE_NOTE,
         MODE_PROFILE_MAP,
         _atomic_write_settings,
@@ -1499,7 +1500,9 @@ def _surgical_revert_claude_code(
         _format_retired_route_marker,
         _legacy_unverified_mode_record,
         _load_settings_snapshot,
+        _malformed_provenance_marker,
         _mode_evidence,
+        _ModeRecoveryError,
         _owns_openai_base_url,
         _routing_backup_stamp,
         _undo_integrated_mode,
@@ -1513,6 +1516,16 @@ def _surgical_revert_claude_code(
             current, expected_bytes = _locked_snapshot
         else:
             current, expected_bytes = _load_settings_snapshot(target)
+        if expected_bytes is None:
+            return ApplyResult(
+                ok=True, summary="Kept the user's removed Claude Code settings file."
+            )
+        bad_marker = _malformed_provenance_marker(current)
+        if bad_marker is not None:
+            raise _ModeRecoveryError(
+                f"Malformed or contradictory {bad_marker} provenance marker in {target.name}; "
+                "refusing automatic revert."
+            )
         stamp = _routing_backup_stamp(current)
         has_legacy = _legacy_unverified_mode_record(current) is not None
         if stamp is not None:
@@ -1539,6 +1552,12 @@ def _surgical_revert_claude_code(
             if not isinstance(original, dict):
                 raise ValueError(
                     f"expected a JSON object at the top level, found {type(original).__name__}"
+                )
+            bad_orig = _malformed_provenance_marker(original)
+            if bad_orig is not None:
+                raise _ModeRecoveryError(
+                    f"Malformed or contradictory {bad_orig} provenance marker in {bak.name}; "
+                    "refusing automatic revert."
                 )
         else:
             original = {}
@@ -1595,12 +1614,21 @@ def _surgical_revert_claude_code(
             if (
                 preserved_marker is not None
                 and isinstance(cur_env, dict)
-                and (_owns_base_url(cur_env) or _owns_openai_base_url(cur_env))
+                and _mode_evidence(current) is None
+                and _owns_base_url(cur_env)
             ):
-                # Revert did not remove the surviving managed route (e.g. default-proxy
-                # `setup` or `setup` + OpenAI without TOKENPAK_INSTALLED_BASE_URL); keep
-                # its current routing provenance rather than rolling it back or dropping it.
+                # Revert did not remove the surviving managed Claude route (e.g.
+                # default-proxy `setup` without TOKENPAK_INSTALLED_BASE_URL); keep
+                # its current routing provenance without clobbering any restored
+                # active 5-field permission ownership record.
                 cur_env[_INSTALLED_MODE_KEY] = preserved_marker
+            if (
+                stamp is not None
+                and isinstance(cur_env, dict)
+                and _owns_openai_base_url(cur_env)
+                and _INSTALLED_OPENAI_ROUTE_KEY not in cur_env
+            ):
+                cur_env[_INSTALLED_OPENAI_ROUTE_KEY] = f"route:{stamp}"
             if current != before_current:
                 if before_ev is not None and _mode_evidence(current) is None:
                     _backup_settings(target, expected_bytes=expected_bytes)
@@ -1638,19 +1666,26 @@ def _surgical_revert_claude_code(
             elif key in cur_env:
                 cur_env.pop(key, None)
                 changes.append(f"removed env.{key}")
-        if preserved_marker is not None:
-            openai_survives_unreverted = _owns_openai_base_url(
-                cur_env
-            ) and not _owns_openai_base_url(orig_env)
-            if openai_survives_unreverted:
-                if _mode_evidence(current) is not None and isinstance(orig_mode_marker, str):
-                    cur_env[_INSTALLED_MODE_KEY] = orig_mode_marker
-                else:
-                    cur_env[_INSTALLED_MODE_KEY] = preserved_marker
-            elif _INSTALLED_MODE_KEY not in cur_env and (
-                _owns_base_url(cur_env) or _owns_openai_base_url(cur_env)
-            ):
-                cur_env[_INSTALLED_MODE_KEY] = preserved_marker
+        # Keep Claude's undo position independent of surviving OpenAI routing.
+        # Only preserve Claude provenance when Claude routing itself remains
+        # active without a marker; pin pre-R13 surviving OpenAI routes via
+        # TOKENPAK_INSTALLED_OPENAI_ROUTE instead of hijacking Claude's marker.
+        if (
+            preserved_marker is not None
+            and _INSTALLED_MODE_KEY not in cur_env
+            and _owns_base_url(cur_env)
+        ):
+            cur_env[_INSTALLED_MODE_KEY] = preserved_marker
+        if (
+            stamp is not None
+            and _owns_openai_base_url(cur_env)
+            and _INSTALLED_OPENAI_ROUTE_KEY not in cur_env
+            and (
+                not _owns_openai_base_url(orig_env)
+                or orig_env.get("OPENAI_BASE_URL") != cur_env.get("OPENAI_BASE_URL")
+            )
+        ):
+            cur_env[_INSTALLED_OPENAI_ROUTE_KEY] = f"route:{stamp}"
         if not cur_env and "env" not in original:
             current.pop("env", None)
 
@@ -1857,6 +1892,10 @@ def _revert_integration(integration: Integration) -> ApplyResult:
                         ok=True, summary="Kept the user's removed Claude Code settings file."
                     )
                 current, expected_bytes = _load_settings_snapshot(target)
+                if expected_bytes is None:
+                    return ApplyResult(
+                        ok=True, summary="Kept the user's removed Claude Code settings file."
+                    )
                 validated_backup: list[tuple[bytes, dict[str, Any]]] = []
                 surgical = _surgical_revert_claude_code(
                     target,
