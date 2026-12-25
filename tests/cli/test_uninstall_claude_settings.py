@@ -187,8 +187,8 @@ def test_soft_uninstall_after_two_installs(settings_path, backup_kind, capsys):
     newest = install._latest_settings_backup()
     assert json.loads(newest.read_bytes())["env"]["ANTHROPIC_BASE_URL"] == "http://localhost:9000"
     if backup_kind == "legacy":
-        # A broken snapshot must not hide an earlier usable one.
-        invalid = newest.with_name(f"{settings_path.name}.bak.{int(newest.suffix[1:]) + 1}")
+        # A broken pre-stamp snapshot must not hide an earlier usable legacy backup.
+        invalid = newest.with_name(f"{settings_path.name}.bak.{int(newest.suffix[1:]) - 1}")
         invalid.write_bytes(b"{")
     backups = {p: p.read_bytes() for p in settings_path.parent.glob("settings.json.bak*")}
 

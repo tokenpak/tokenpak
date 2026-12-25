@@ -70,9 +70,11 @@ def _seed_legacy_claude(isolated: Path) -> tuple[Path, Path, Path]:
 
 
 def test_r6_b1_permissions_backup_does_not_override_pinned_routing_chain(
-    isolated: Path, capsys: pytest.CaptureFixture[str]
+    isolated: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Exact 4-step Codex R6-B1 reproduction."""
+    """Ambiguous unrouted permissions backup (.4000) fails closed (never restores temporary-gw)."""
     # Step 1: Begin with default:1000 referencing https://original-gw.invalid.
     settings, _bak_1000, _bak_2000 = _seed_legacy_claude(isolated)
 
@@ -90,26 +92,35 @@ def test_r6_b1_permissions_backup_does_not_override_pinned_routing_chain(
     tier_res = permissions.apply_claude_tier("auto")
     assert tier_res.ok is True
     assert tier_res.backup_path is not None
-    perm_bak = json.loads(Path(tier_res.backup_path).read_bytes())
+    perm_bak_path = Path(tier_res.backup_path)
+    perm_bak = json.loads(perm_bak_path.read_bytes())
     assert perm_bak["env"][install._INSTALLED_MODE_KEY] == route_marker
     assert perm_bak["env"]["ANTHROPIC_BASE_URL"] == "https://temporary-gw.invalid"
 
     # Step 4: Restore the managed proxy and run soft uninstall.
+    # Because this on-disk state is bit-for-bit identical to a legacy
+    # `integrate --apply --tier auto` reusing PROXY_2 over a manual user gateway
+    # (Codex R8-B2), uninstall MUST fail closed rather than silently installing
+    # temporary-gw.invalid or discarding a user gateway.
     live = json.loads(settings.read_bytes())
     live["env"]["ANTHROPIC_BASE_URL"] = PROXY_2
     settings.write_text(json.dumps(live), encoding="utf-8")
 
+    stop_calls: list[str] = []
+    monkeypatch.setattr(
+        uninstall, "_stop_proxy", lambda: stop_calls.append("stop") or ("done", "stopped")
+    )
+    before = settings.read_bytes()
     capsys.readouterr()
     rc = uninstall.run_uninstall(soft=True, output_json=True)
-    assert rc == 0
+    assert rc == 1
+    assert stop_calls == []
+    assert settings.read_bytes() == before
     receipt = json.loads(capsys.readouterr().out)
     claude_step = receipt["operations"][0]
-    assert claude_step["outcome"] == "done"
-    assert claude_step["detail"].count("ownership is unknown") == 1
-
-    restored = json.loads(settings.read_bytes())
-    assert restored["env"]["ANTHROPIC_BASE_URL"] == "https://original-gw.invalid"
-    assert restored["permissions"]["defaultMode"] == "bypassPermissions"
+    assert claude_step["outcome"] == "fail"
+    assert perm_bak_path.name in claude_step["detail"]
+    assert "temporary-gw.invalid" not in settings.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("entrypoint", ["install", "integrate"])

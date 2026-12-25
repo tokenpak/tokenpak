@@ -138,9 +138,12 @@ def test_r7_b1_older_installer_same_proxy_over_manual_gateway_fails_closed(
 
 @pytest.mark.parametrize("return_method", ["tier_set", "manual_edit"])
 def test_r7_b1_downgrade_with_permissions_returning_to_earlier_value_ignores_permissions_snapshot(
-    isolated: Path, return_method: str
+    isolated: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    return_method: str,
 ) -> None:
-    """Permissions-only snapshot on temporary-gw must NOT win when permissions later return to default."""
+    """Ambiguous unrouted permissions snapshot on temporary-gw must fail closed (never restore temp-gw)."""
     settings = isolated / ".claude" / "settings.json"
     settings.parent.mkdir(parents=True)
     settings.write_text(
@@ -149,11 +152,14 @@ def test_r7_b1_downgrade_with_permissions_returning_to_earlier_value_ignores_per
     )
 
     install.configure_settings(proxy_url=PROXY_1)
-    # Step 2: temporarily select temporary-gw and apply auto tier (permissions-only backup).
+    # Step 2: temporarily select temporary-gw and apply auto tier (indistinguishable from
+    # legacy integrate --apply --tier auto reusing PROXY_1 over manual U2; Codex R8-B2).
     live = json.loads(settings.read_bytes())
     live["env"]["ANTHROPIC_BASE_URL"] = "https://temporary-gw.invalid"
     settings.write_text(json.dumps(live), encoding="utf-8")
-    assert permissions.apply_claude_tier("auto").ok is True
+    tier_res = permissions.apply_claude_tier("auto")
+    assert tier_res.ok is True and tier_res.backup_path is not None
+    ambiguous_bak = Path(tier_res.backup_path)
 
     # Step 3: return to proxy_1, then older 98f76fcc installer changes proxy_1 -> proxy_2.
     live = json.loads(settings.read_bytes())
@@ -161,7 +167,7 @@ def test_r7_b1_downgrade_with_permissions_returning_to_earlier_value_ignores_per
     settings.write_text(json.dumps(live), encoding="utf-8")
     seed_legacy_claude_route("install", PROXY_2)
 
-    # Step 4: permissions return to "default" (matching the earlier permissions-only snapshot!).
+    # Step 4: permissions return to "default" (matching the earlier snapshot).
     if return_method == "tier_set":
         assert permissions.apply_claude_tier("strict").ok is True
     else:
@@ -169,13 +175,21 @@ def test_r7_b1_downgrade_with_permissions_returning_to_earlier_value_ignores_per
         live["permissions"]["defaultMode"] = "default"
         settings.write_text(json.dumps(live), encoding="utf-8")
 
-    # Step 5: uninstall MUST ignore temporary-gw and restore original unrouted state.
+    # Step 5: uninstall MUST fail closed (preserve settings untouched, skip proxy stop,
+    # never silently restore temporary-gw.invalid or guess across ambiguous history).
+    stop_calls: list[str] = []
+    monkeypatch.setattr(
+        uninstall, "_stop_proxy", lambda: stop_calls.append("stop") or ("done", "stopped")
+    )
+    before = settings.read_bytes()
+    capsys.readouterr()
     rc = uninstall.run_uninstall(soft=True, output_json=True)
-    assert rc == 0
-    restored = json.loads(settings.read_bytes())
-    assert "ANTHROPIC_BASE_URL" not in restored["env"]
-    assert restored["env"]["KEEP"] == "yes"
-    assert restored["permissions"]["defaultMode"] == "default"
+    assert rc == 1
+    assert stop_calls == []
+    assert settings.read_bytes() == before
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["operations"][0]["outcome"] == "fail"
+    assert ambiguous_bak.name in receipt["operations"][0]["detail"]
 
 
 # ---------------------------------------------------------------------------
