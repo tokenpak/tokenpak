@@ -291,6 +291,9 @@ def _backup_envs(
             stamped, legacy_paths = [], []
     backups = [path for ts, path in reversed(stamped) if before_stamp is None or ts < before_stamp]
     candidates = [*backups, *legacy_paths]
+    ts_names_map: dict[int, list[str]] = {}
+    for ts_num, ts_path in stamped:
+        ts_names_map.setdefault(ts_num, []).append(ts_path.name)
     if observed_out is not None:
         for path in candidates:
             observed_out.setdefault(_evidence_key(path.name), "<enumerated>")
@@ -312,6 +315,14 @@ def _backup_envs(
 
     envs = []
     for path in candidates:
+        cand_num_ts = _cand_ts(path)
+        if strict_listing and cand_num_ts >= 0 and len(ts_names_map.get(cand_num_ts, ())) > 1:
+            colliding = ", ".join(ts_names_map[cand_num_ts])
+            raise _AmbiguousRouteHistoryError(
+                f"Cannot verify prior Claude Code route: ambiguous numeric timestamp "
+                f"collision between backups ({colliding}). Remove duplicate zero-padded "
+                f"backup files and retry `tokenpak uninstall`."
+            )
         key = _evidence_key(path.name)
         if snapshot_cache is not None and key in snapshot_cache:
             doc, _raw_bytes, digest = snapshot_cache[key]
@@ -861,6 +872,34 @@ def _collect_unconditional_receipts(
             unverified_openai_out.append(o_ev[0])
 
 
+def _enforce_empty_cycle_boundary_consistency(
+    timeline_entries: list[tuple[int, dict[str, Any], dict[str, Any], str]],
+    chain_groups: Sequence[Optional[list[tuple[int, dict[str, Any]]]]],
+    settings_path: Path,
+    on_error: Callable[[str, str], _AmbiguousRouteHistoryError],
+) -> None:
+    """Ensure restoration chains never cross an active-cycle `{}` boundary (R23-B1)."""
+    latest_empty_ts: Optional[int] = None
+    for t_ts, t_doc, _t_env, _t_name in timeline_entries:
+        if t_ts > 0 and not t_doc:
+            latest_empty_ts = t_ts if latest_empty_ts is None else max(latest_empty_ts, t_ts)
+    if latest_empty_ts is None:
+        return
+    for chain_entries in chain_groups:
+        if not chain_entries:
+            continue
+        for e_ts, _e_env in chain_entries:
+            if e_ts != 0 and e_ts < latest_empty_ts:
+                bak_name = (
+                    f"{settings_path.name}.bak.{e_ts}" if e_ts > 0 else f"{settings_path.name}.bak"
+                )
+                raise on_error(
+                    f"pinned backup chain crosses an empty settings boundary at "
+                    f"{settings_path.name}.bak.{latest_empty_ts} to reach {bak_name}",
+                    bak_name,
+                )
+
+
 def _run_interval_and_reference_closure(
     interval_nodes: list[
         tuple[
@@ -874,7 +913,7 @@ def _run_interval_and_reference_closure(
         ]
     ],
     seed_stamps: set[str],
-    seed_queue: list[tuple[int, Optional[int]]],
+    seed_queue: list[tuple[Optional[int], int, Path, Optional[int]]],
     settings_path: Path,
     stamped_files: list[tuple[int, Path]],
     observed: dict[str, str],
@@ -887,35 +926,121 @@ def _run_interval_and_reference_closure(
     active_stamps_out: Optional[set[str]],
     on_error: Callable[[str, str], _AmbiguousRouteHistoryError],
 ) -> None:
-    """Iterative fixed-point BFS closure over active intervals and cross-channel references.
+    """O(N log N) inverted-index fixed-point BFS closure over intervals and references.
 
-    Closes R20-B6, R21-B3, R21-B4, R22-B1, R22-B2, and R22-B3 in O(N log N):
-    - Uses bisect on sorted `stamped_files` so deep alternating chains (R22-B4)
-      avoid O(N^2) scanning.
-    - Whenever a backup enters the active set (via interval provenance match OR
-      via a backward receipt reference), validates its bytes/markers, records
-      ALL Claude & OpenAI digests and stamp-only OpenAI receipts, adds it to
-      `timeline_out`, and recursively enqueues ALL of its Claude & OpenAI
-      referenced stamps strictly above the authoritative `{}` lower boundary
-      until fixed point.
+    Closes R20-B6, R21-B3, R21-B4, R22-B1, R22-B2, R22-B3, R23-B2, R23-B3, and R23-B4:
+    - Inverted index `ref_to_cands` + Union-Find `next_unindexed` guarantee each
+      backup file is read, parsed for provenance, and indexed AT MOST ONCE (O(N)).
+    - Dynamically expands newly discovered active intervals `(dst_ts, src_ts)` to
+      a fixed point alongside receipt references (R23-B2).
+    - Preserves exact candidate `Path` identities (never reconstructing `.bak.<int>`)
+      and explicitly fails closed on numeric timestamp collisions (R23-B3).
     """
     if not interval_nodes and not seed_queue:
         return
 
+    n_stamped = len(stamped_files)
     stamped_ts = [ts for ts, _ in stamped_files]
-    active_stamps: set[str] = set(seed_stamps)
-    prepared_intervals: list[
-        tuple[
-            frozenset[str],
-            set[str],
-            dict[str, Any],
-            bool,
-            tuple[str, ...],
-            Optional[int],
-            list[tuple[int, Path]],
-        ]
-    ] = []
+    prefix_len = len(f"{settings_path.name}.bak.")
+    num_ts_names: dict[int, list[str]] = {}
+    for ts_num, ts_path in stamped_files:
+        num_ts_names.setdefault(ts_num, []).append(ts_path.name)
 
+    def _check_ts_collision(ts_num: int) -> None:
+        names = num_ts_names.get(ts_num)
+        if names is not None and len(names) > 1:
+            raise on_error(
+                f"ambiguous numeric timestamp collision between backups ({', '.join(names)})",
+                names[0],
+            )
+
+    # Union-Find "next unindexed slot" over `stamped_files` so overlapping dynamic
+    # intervals visit each backup at most once in O(N alpha(N)) time (R23-B2/B4).
+    next_unindexed = list(range(n_stamped + 1))
+
+    def _find_next(idx: int) -> int:
+        while idx < n_stamped and next_unindexed[idx] != idx:
+            next_unindexed[idx] = next_unindexed[next_unindexed[idx]]
+            idx = next_unindexed[idx]
+        return idx
+
+    active_stamps: set[str] = set()
+    ref_to_cands: dict[str, list[tuple[int, Path, Optional[int]]]] = {}
+    indexed_keys: set[str] = set()
+    cand_meta_cache: dict[str, tuple[dict[str, Any], frozenset[str], frozenset[str]]] = {}
+    direct_specs_by_cand: dict[
+        str,
+        list[tuple[frozenset[str], set[str], dict[str, Any], bool, tuple[str, ...]]],
+    ] = {}
+    expanded_keys: set[str] = set()
+    queue: deque[tuple[int, Path, Optional[int]]] = deque()
+
+    def _get_doc_meta(
+        bak: Path,
+    ) -> tuple[dict[str, Any], frozenset[str], frozenset[str]]:
+        key = _evidence_key(bak.name)
+        cached = cand_meta_cache.get(key)
+        if cached is not None:
+            return cached
+        doc, _raw = _read_regular_backup_snapshot(bak, observed, snapshot_cache, on_error)
+        c_stamps = _provenance_stamps(doc, openai_only=False)
+        o_stamps = _provenance_stamps(doc, openai_only=True)
+        meta = (doc, c_stamps, o_stamps)
+        cand_meta_cache[key] = meta
+        return meta
+
+    def _activate_stamp(stamp: str) -> None:
+        if stamp in active_stamps:
+            return
+        active_stamps.add(stamp)
+        waiting = ref_to_cands.pop(stamp, None)
+        if not waiting:
+            return
+        for c_ts, c_path, c_lb in waiting:
+            c_key = _evidence_key(c_path.name)
+            if c_key not in expanded_keys:
+                queue.append((c_ts, c_path, c_lb))
+
+    def _index_candidate(ts: int, cand: Path, cand_lb: Optional[int]) -> None:
+        _check_ts_collision(ts)
+        c_key = _evidence_key(cand.name)
+        if c_key in indexed_keys:
+            return
+        indexed_keys.add(c_key)
+        _doc, c_stamps, o_stamps = _get_doc_meta(cand)
+        cand_all_stamps = c_stamps | o_stamps
+        if not cand_all_stamps:
+            return
+        if cand_all_stamps & active_stamps:
+            if c_key not in expanded_keys:
+                queue.append((ts, cand, cand_lb))
+            return
+        for ref_s in cand_all_stamps:
+            ref_to_cands.setdefault(ref_s, []).append((ts, cand, cand_lb))
+
+    def _register_dynamic_interval(
+        lower_ts: int, upper_ts: Optional[int], lower_bound: Optional[int]
+    ) -> None:
+        effective_lower = max(lower_ts, lower_bound) if lower_bound is not None else lower_ts
+        lo = bisect.bisect_right(stamped_ts, effective_lower)
+        hi = bisect.bisect_left(stamped_ts, upper_ts) if upper_ts is not None else n_stamped
+        if lo >= hi:
+            return
+        # R10-B1: Register all unindexed candidates in `observed` BEFORE reading any.
+        to_index: list[tuple[int, Path]] = []
+        idx = _find_next(lo)
+        while idx < hi:
+            ts, cand = stamped_files[idx]
+            next_unindexed[idx] = _find_next(idx + 1)
+            observed.setdefault(_evidence_key(cand.name), "<enumerated>")
+            to_index.append((ts, cand))
+            idx = _find_next(idx + 1)
+        for ts, cand in to_index:
+            _index_candidate(ts, cand, lower_bound)
+
+    # 1. Register initial channel intervals and direct-match specs ONCE.
+    initial_stamps_to_activate: set[str] = set(seed_stamps)
+    initial_cands_to_index: list[tuple[int, Path, Optional[int]]] = []
     for (
         node_doc,
         upper_ts,
@@ -925,9 +1050,9 @@ def _run_interval_and_reference_closure(
         node_tracked_keys,
         node_lower_bound,
     ) in reversed(interval_nodes):
-        active_stamps.update(_provenance_stamps(node_doc, openai_only=False))
-        active_stamps.update(_provenance_stamps(node_doc, openai_only=True))
-        active_stamps.add(hop_stamp)
+        initial_stamps_to_activate.update(_provenance_stamps(node_doc, openai_only=False))
+        initial_stamps_to_activate.update(_provenance_stamps(node_doc, openai_only=True))
+        initial_stamps_to_activate.add(hop_stamp)
         node_env = node_doc.get("env")
         if not isinstance(node_env, dict):
             continue
@@ -944,154 +1069,130 @@ def _run_interval_and_reference_closure(
             max(lower_ts, node_lower_bound) if node_lower_bound is not None else lower_ts
         )
         lo = bisect.bisect_right(stamped_ts, effective_lower)
-        hi = (
-            bisect.bisect_left(stamped_ts, upper_ts) if upper_ts is not None else len(stamped_files)
-        )
-        cands = stamped_files[lo:hi] if lo < hi else []
-        # R10-B1: Register all enumerated interval candidates BEFORE reading any.
-        for _ts, cand in cands:
-            observed.setdefault(_evidence_key(cand.name), "<enumerated>")
-        prepared_intervals.append(
-            (
-                node_stamps,
-                node_routed,
-                lower_env_dict,
-                node_openai_only,
-                node_tracked_keys,
-                node_lower_bound,
-                cands,
-            )
-        )
-
-    queue: deque[tuple[int, Optional[int]]] = deque()
-    expanded_ts: set[int] = set()
-    checked_direct: set[tuple[int, int]] = set()
-    first_scan_done = False
-
-    for ref_ts, ref_lb in seed_queue:
-        if ref_lb is not None and ref_ts < ref_lb:
+        hi = bisect.bisect_left(stamped_ts, upper_ts) if upper_ts is not None else n_stamped
+        if lo >= hi:
             continue
-        queue.append((ref_ts, ref_lb))
-
-    while True:
-        progressed = False
-
-        # Phase A: Expand every queued timestamp transitively (following ALL
-        # Claude AND OpenAI receipt references at or above `ref_lb`).
-        while queue:
-            ref_ts, ref_lb = queue.popleft()
-            if ref_ts in expanded_ts:
-                continue
-            if ref_lb is not None and ref_ts < ref_lb:
-                continue
-            expanded_ts.add(ref_ts)
-            progressed = True
-            bak_name = f"{settings_path.name}.bak.{ref_ts}"
-            bak = settings_path.with_name(bak_name)
-            ref_doc, _ref_raw = _read_regular_backup_snapshot(
-                bak, observed, snapshot_cache, on_error
-            )
-            ref_env = ref_doc.get("env")
-            ref_env_dict = ref_env if isinstance(ref_env, dict) else {}
-            if ref_doc:
-                _collect_unconditional_receipts(
-                    ref_doc,
-                    bak.name,
-                    settings_path,
-                    ref_lb,
-                    local_expected,
-                    shared_expected_digests,
-                    retained_digests,
-                    unverified_openai_out,
-                    on_error,
-                )
-            timeline_out.append((ref_ts, ref_doc, ref_env_dict, bak.name))
-            active_stamps.add(str(ref_ts))
-            if not ref_doc:
-                continue
-            for child_stamp in _provenance_stamps(ref_doc, openai_only=False) | _provenance_stamps(
-                ref_doc, openai_only=True
-            ):
-                if child_stamp == "0":
-                    active_stamps.add("0")
-                    continue
-                child_ts = int(child_stamp)
-                if child_ts >= ref_ts:
-                    raise on_error(
-                        f"non-monotonic backup link from {bak.name} to "
-                        f"{settings_path.name}.bak.{child_stamp}",
-                        f"{settings_path.name}.bak.{child_stamp}",
-                    )
-                if ref_lb is not None and child_ts < ref_lb:
-                    continue
-                active_stamps.add(child_stamp)
-                if child_ts not in expanded_ts:
-                    queue.append((child_ts, ref_lb))
-
-        # Phase B: Scan prepared interval candidates against expanded `active_stamps`.
-        for iv_idx, (
+        direct_spec = (
             node_stamps,
             node_routed,
             lower_env_dict,
             node_openai_only,
             node_tracked_keys,
-            node_lower_bound,
-            cands,
-        ) in enumerate(prepared_intervals):
-            for ts, cand in cands:
-                if first_scan_done and ts in expanded_ts and (iv_idx, ts) in checked_direct:
-                    continue
-                cand_doc, _cand_raw = _read_regular_backup_snapshot(
-                    cand, observed, snapshot_cache, on_error
-                )
-                cand_stamps = _provenance_stamps(cand_doc, openai_only=node_openai_only)
-                if not cand_stamps and node_openai_only:
-                    cand_stamps = _provenance_stamps(cand_doc, openai_only=False)
-                cand_all_stamps = _provenance_stamps(
-                    cand_doc, openai_only=False
-                ) | _provenance_stamps(cand_doc, openai_only=True)
-                if not (cand_all_stamps & active_stamps):
-                    continue
-                if (iv_idx, ts) not in checked_direct:
-                    checked_direct.add((iv_idx, ts))
-                    direct_match = bool(cand_stamps & node_stamps)
-                    if direct_match:
-                        cand_env = cand_doc.get("env")
-                        if not isinstance(cand_env, dict):
-                            raise on_error(
-                                f"same-provenance backup {cand.name} has an invalid 'env' field",
-                                cand.name,
-                            )
-                        cand_routed = set(_routing_keys(cand_env))
-                        missing_owned = False
-                        for key in node_tracked_keys:
-                            if key in node_routed and key not in cand_routed:
-                                missing_owned = True
-                                break
-                        if (
-                            not node_openai_only
-                            and not missing_owned
-                            and "TOKENPAK_PROFILE" in node_routed
-                        ):
-                            if "TOKENPAK_PROFILE" not in cand_routed and (
-                                "TOKENPAK_PROFILE" in cand_env
-                                or "TOKENPAK_PROFILE" in lower_env_dict
-                            ):
-                                missing_owned = True
-                        if missing_owned:
-                            raise on_error(
-                                f"ambiguous same-provenance backup {cand.name} contains an "
-                                "unrouted or conflicting routing state",
-                                cand.name,
-                            )
-                if ts not in expanded_ts:
-                    active_stamps.add(str(ts))
-                    queue.append((ts, node_lower_bound))
-                    progressed = True
+        )
+        for idx in range(lo, hi):
+            ts, cand = stamped_files[idx]
+            c_key = _evidence_key(cand.name)
+            observed.setdefault(c_key, "<enumerated>")
+            direct_specs_by_cand.setdefault(c_key, []).append(direct_spec)
+            if next_unindexed[idx] == idx:
+                next_unindexed[idx] = _find_next(idx + 1)
+                initial_cands_to_index.append((ts, cand, node_lower_bound))
 
-        first_scan_done = True
-        if not progressed:
-            break
+    for ts, cand, cand_lb in initial_cands_to_index:
+        _index_candidate(ts, cand, cand_lb)
+
+    # 2. Seed initial stamps and cross-channel references (including their intervals!).
+    for stamp in initial_stamps_to_activate:
+        _activate_stamp(stamp)
+    for src_ts, ref_ts, ref_path, ref_lb in seed_queue:
+        if ref_lb is not None and ref_ts < ref_lb:
+            continue
+        _check_ts_collision(ref_ts)
+        _register_dynamic_interval(ref_ts, src_ts, ref_lb)
+        if _evidence_key(ref_path.name) not in expanded_keys:
+            queue.append((ref_ts, ref_path, ref_lb))
+
+    # 3. Single O(N) inverted-index BFS loop (ZERO Phase B rescanning!).
+    while queue:
+        ref_ts, bak, ref_lb = queue.popleft()
+        bak_key = _evidence_key(bak.name)
+        if bak_key in expanded_keys:
+            continue
+        if ref_lb is not None and ref_ts < ref_lb:
+            continue
+        _check_ts_collision(ref_ts)
+        expanded_keys.add(bak_key)
+
+        ref_doc, c_stamps, o_stamps = _get_doc_meta(bak)
+
+        # Enforce any direct-interval `missing_owned` checks for this candidate.
+        for (
+            node_stamps,
+            node_routed,
+            lower_env_dict,
+            node_openai_only,
+            node_tracked_keys,
+        ) in direct_specs_by_cand.pop(bak_key, ()):
+            cand_stamps = (o_stamps or c_stamps) if node_openai_only else c_stamps
+            if not (cand_stamps & node_stamps):
+                continue
+            cand_env = ref_doc.get("env")
+            if not isinstance(cand_env, dict):
+                raise on_error(
+                    f"same-provenance backup {bak.name} has an invalid 'env' field",
+                    bak.name,
+                )
+            cand_routed = set(_routing_keys(cand_env))
+            missing_owned = False
+            for key in node_tracked_keys:
+                if key in node_routed and key not in cand_routed:
+                    missing_owned = True
+                    break
+            if not node_openai_only and not missing_owned and "TOKENPAK_PROFILE" in node_routed:
+                if "TOKENPAK_PROFILE" not in cand_routed and (
+                    "TOKENPAK_PROFILE" in cand_env or "TOKENPAK_PROFILE" in lower_env_dict
+                ):
+                    missing_owned = True
+            if missing_owned:
+                raise on_error(
+                    f"ambiguous same-provenance backup {bak.name} contains an "
+                    "unrouted or conflicting routing state",
+                    bak.name,
+                )
+
+        ref_env = ref_doc.get("env")
+        ref_env_dict = ref_env if isinstance(ref_env, dict) else {}
+        if ref_doc:
+            _collect_unconditional_receipts(
+                ref_doc,
+                bak.name,
+                settings_path,
+                ref_lb,
+                local_expected,
+                shared_expected_digests,
+                retained_digests,
+                unverified_openai_out,
+                on_error,
+            )
+        timeline_out.append((ref_ts, ref_doc, ref_env_dict, bak.name))
+
+        # Preserve exact suffix identity (e.g. "02000" vs "2000", R23-B3).
+        exact_suffix = bak.name[prefix_len:] if len(bak.name) > prefix_len else str(ref_ts)
+        _activate_stamp(exact_suffix)
+        if not ref_doc:
+            continue
+
+        for child_stamp in c_stamps | o_stamps:
+            if child_stamp == "0":
+                _activate_stamp("0")
+                _register_dynamic_interval(0, ref_ts, ref_lb)
+                continue
+            child_ts = int(child_stamp)
+            if child_ts >= ref_ts:
+                raise on_error(
+                    f"non-monotonic backup link from {bak.name} to "
+                    f"{settings_path.name}.bak.{child_stamp}",
+                    f"{settings_path.name}.bak.{child_stamp}",
+                )
+            if ref_lb is not None and child_ts < ref_lb:
+                continue
+            _check_ts_collision(child_ts)
+            _activate_stamp(child_stamp)
+            # R23-B2: Expand the newly discovered historical interval (child_ts, ref_ts)!
+            _register_dynamic_interval(child_ts, ref_ts, ref_lb)
+            child_bak = settings_path.with_name(f"{settings_path.name}.bak.{child_stamp}")
+            if _evidence_key(child_bak.name) not in expanded_keys:
+                queue.append((child_ts, child_bak, ref_lb))
 
     if active_stamps_out is not None:
         active_stamps_out.update(active_stamps)
@@ -1128,15 +1229,17 @@ def _walk_channel_history(
         ]
     ],
     seed_stamps_out: set[str],
-    seed_queue_out: list[tuple[int, Optional[int]]],
+    seed_queue_out: list[tuple[Optional[int], int, Path, Optional[int]]],
     on_error: Callable[[str, str], _AmbiguousRouteHistoryError],
-) -> tuple[list[dict[str, Any]], set[str], list[tuple[int, Path]]]:
+) -> tuple[list[tuple[int, dict[str, Any]]], set[str], list[tuple[int, Path]]]:
     """Iteratively walk alternating pinned chains and fallback scans (O(1) stack).
 
     Closes R21-B2 (receipt-linked fallback selection), R21-B3 (unconditional
     digests), R22-B1 (unconditional stamp-only OpenAI receipts), R22-B2
-    (authoritative `{}` lower boundary preserved across fallback handoffs), and
-    R22-B4 (zero recursion even on 500+ alternating pinned/unpinned pairs).
+    (authoritative `{}` lower boundary preserved across fallback handoffs),
+    R22-B4 (zero recursion even on 500+ alternating pinned/unpinned pairs),
+    R23-B1 (timestamped chain entries for empty-cycle consistency), and
+    R23-B3 (numeric timestamp collision rejection).
     """
     from . import install
 
@@ -1149,6 +1252,7 @@ def _walk_channel_history(
 
     stamped_files: list[tuple[int, Path]] = []
     legacy_files: list[Path] = []
+    num_ts_names: dict[int, list[str]] = {}
     prelisted_loaded = False
 
     def _ensure_prelisted() -> None:
@@ -1165,9 +1269,24 @@ def _walk_channel_history(
                     f"could not inspect backup directory {settings_path.parent}",
                     settings_path.name,
                 ) from exc
+        for ts_num, ts_path in stamped_files:
+            num_ts_names.setdefault(ts_num, []).append(ts_path.name)
         prelisted_loaded = True
 
-    chain: list[dict[str, Any]] = []
+    if prelisted is not None:
+        _ensure_prelisted()
+
+    def _check_hop_collision(ts_num: int) -> None:
+        if not prelisted_loaded:
+            return
+        names = num_ts_names.get(ts_num)
+        if names is not None and len(names) > 1:
+            raise on_error(
+                f"ambiguous numeric timestamp collision between backups ({', '.join(names)})",
+                names[0],
+            )
+
+    chain_with_ts: list[tuple[int, dict[str, Any]]] = []
     seen_hops: set[str] = set()
     all_verified_in_walk: set[str] = set()
     lower_bound_ts: Optional[int] = None
@@ -1185,12 +1304,14 @@ def _walk_channel_history(
         mode = "fallback"
         cursor: Optional[dict[str, Any]] = None
         cursor_stamp_int: Optional[int] = None
+        cursor_source_name: str = settings_path.name
         fallback_before_stamp: Optional[int] = None
         seg_allow_unified = allow_unified_root
     else:
         mode = "pinned"
         cursor = start_doc
         cursor_stamp_int = None
+        cursor_source_name = settings_path.name
         fallback_before_stamp = None
         seg_allow_unified = allow_unified_root
 
@@ -1208,11 +1329,7 @@ def _walk_channel_history(
                 else:
                     hop = _hop_stamp(cursor)
                 first_hop_in_seg = False
-                cur_source = (
-                    settings_path.name
-                    if cursor_stamp_int is None
-                    else f"{settings_path.name}.bak.{cursor_stamp_int}"
-                )
+                cur_source = cursor_source_name
                 try:
                     all_claude_digests = install._all_recorded_digests(cursor)
                     all_openai_digests = install._openai_recorded_digests(cursor)
@@ -1308,7 +1425,14 @@ def _walk_channel_history(
                         continue
                     seed_stamps_out.add(ref_stamp)
                     if ref_stamp != hop and ref_stamp not in seg_chain_required:
-                        seed_queue_out.append((ref_ts, lower_bound_ts))
+                        seed_queue_out.append(
+                            (
+                                cursor_stamp_int,
+                                ref_ts,
+                                settings_path.with_name(f"{settings_path.name}.bak.{ref_stamp}"),
+                                lower_bound_ts,
+                            )
+                        )
 
                 if hop is None:
                     break
@@ -1324,7 +1448,7 @@ def _walk_channel_history(
                             lower_bound_ts,
                         )
                     )
-                    chain.append({})
+                    chain_with_ts.append((0, {}))
                     timeline_out.append((0, {}, {}, settings_path.name))
                     seg_min_stamp = 0
                     break
@@ -1332,11 +1456,11 @@ def _walk_channel_history(
                 if hop in seen_hops:
                     raise on_error(f"backup cycle at {bak_name}", bak_name)
                 hop_int = int(hop)
+                _check_hop_collision(hop_int)
                 # R20-B3: Require strictly decreasing nonzero backup stamps.
                 if cursor_stamp_int is not None and hop_int >= cursor_stamp_int:
                     raise on_error(
-                        f"non-monotonic backup link from "
-                        f"{settings_path.name}.bak.{cursor_stamp_int} to {bak_name}",
+                        f"non-monotonic backup link from {cur_source} to {bak_name}",
                         bak_name,
                     )
                 # R22-B2: Preserve the authoritative `{}` lower cycle boundary
@@ -1353,7 +1477,7 @@ def _walk_channel_history(
                             lower_bound_ts,
                         )
                     )
-                    chain.append({})
+                    chain_with_ts.append((lower_bound_ts, {}))
                     timeline_out.append(
                         (
                             lower_bound_ts,
@@ -1396,9 +1520,10 @@ def _walk_channel_history(
                 )
                 cursor = next_cursor
                 cursor_stamp_int = hop_int
+                cursor_source_name = bak.name
                 bak_env = cursor.get("env")
                 bak_env_dict = bak_env if isinstance(bak_env, dict) else {}
-                chain.append(bak_env_dict)
+                chain_with_ts.append((hop_int, bak_env_dict))
                 timeline_out.append((hop_int, cursor, bak_env_dict, bak.name))
 
             # 1b. R8-B5 / R20-B2: Every recorded nonzero digest on the primary channel
@@ -1424,8 +1549,8 @@ def _walk_channel_history(
                 )
 
             need_fallback = bool(
-                chain
-                and _routing_keys(chain[-1])
+                chain_with_ts
+                and _routing_keys(chain_with_ts[-1][1])
                 and seg_min_stamp is not None
                 and seg_min_stamp > 0
                 and (lower_bound_ts is None or seg_min_stamp > lower_bound_ts)
@@ -1470,12 +1595,14 @@ def _walk_channel_history(
         while fb_idx < len(all_fallback_entries):
             fb_ts, fb_doc, fb_env, fb_name = all_fallback_entries[fb_idx]
             fb_idx += 1
+            if fb_ts >= 0:
+                _check_hop_collision(fb_ts)
             if lower_bound_ts is not None and fb_ts > 0 and fb_ts <= lower_bound_ts:
                 if not fb_doc:
-                    chain.append({})
+                    chain_with_ts.append((fb_ts, {}))
                     timeline_out.append((fb_ts, {}, {}, fb_name))
                 break
-            chain.append(fb_env)
+            chain_with_ts.append((fb_ts, fb_env))
             timeline_out.append((fb_ts, fb_doc, fb_env, fb_name))
             if not fb_doc:
                 break
@@ -1491,6 +1618,7 @@ def _walk_channel_history(
                 # R21-B2 / R22-B4: Iterative handoff back to pinned traversal!
                 cursor = fb_doc
                 cursor_stamp_int = fb_ts if fb_ts > 0 else 0
+                cursor_source_name = fb_name
                 seg_allow_unified = openai_only
                 mode = "pinned"
                 handed_off = True
@@ -1525,14 +1653,21 @@ def _walk_channel_history(
                 if lower_bound_ts is not None and ref_ts < lower_bound_ts:
                     continue
                 seed_stamps_out.add(ref_stamp)
-                seed_queue_out.append((ref_ts, lower_bound_ts))
+                seed_queue_out.append(
+                    (
+                        fb_ts if fb_ts > 0 else None,
+                        ref_ts,
+                        settings_path.with_name(f"{settings_path.name}.bak.{ref_stamp}"),
+                        lower_bound_ts,
+                    )
+                )
 
         if not handed_off:
             break
 
     if interval_nodes_out and not prelisted_loaded:
         _ensure_prelisted()
-    return chain, all_verified_in_walk, stamped_files
+    return chain_with_ts, all_verified_in_walk, stamped_files
 
 
 def _pinned_backup_envs(
@@ -1566,7 +1701,8 @@ def _pinned_backup_envs(
         ]
     ] = None,
     active_stamps_out: Optional[set[str]] = None,
-    seed_queue_out: Optional[list[tuple[int, Optional[int]]]] = None,
+    seed_queue_out: Optional[list[tuple[Optional[int], int, Path, Optional[int]]]] = None,
+    chain_ts_out: Optional[list[tuple[int, dict[str, Any]]]] = None,
     extra_seed_stamps: Optional[set[str]] = None,
     run_chronological: bool = True,
 ) -> "Optional[list[dict[str, Any]]]":
@@ -1616,7 +1752,7 @@ def _pinned_backup_envs(
         ]
     ] = []
     local_seed_stamps: set[str] = set(extra_seed_stamps or ())
-    local_seed_queue: list[tuple[int, Optional[int]]] = []
+    local_seed_queue: list[tuple[Optional[int], int, Path, Optional[int]]] = []
     local_unverified_openai: list[str] = []
     unverified_target = (
         unverified_openai_out if unverified_openai_out is not None else local_unverified_openai
@@ -1625,7 +1761,7 @@ def _pinned_backup_envs(
 
     failed = False
     try:
-        chain, verified_digests, stamped_files = _walk_channel_history(
+        chain_with_ts, verified_digests, stamped_files = _walk_channel_history(
             data,
             settings_path,
             openai_only=openai_only,
@@ -1645,6 +1781,9 @@ def _pinned_backup_envs(
             seed_queue_out=local_seed_queue,
             on_error=_ambiguous,
         )
+        chain = [env_dict for _ts, env_dict in chain_with_ts]
+        if chain_ts_out is not None:
+            chain_ts_out.extend(chain_with_ts)
 
         if interval_nodes_out is not None:
             interval_nodes_out.extend(local_interval_nodes)
@@ -1674,6 +1813,12 @@ def _pinned_backup_envs(
             timeline_out.extend(timeline_entries)
 
         if run_chronological:
+            _enforce_empty_cycle_boundary_consistency(
+                timeline_entries,
+                (chain_with_ts,),
+                settings_path,
+                _ambiguous,
+            )
             _validate_chronological_timeline(
                 timeline_entries,
                 data,
@@ -1870,7 +2015,9 @@ def _unroute_changes(
         if isinstance(settings_data, dict)
         else set()
     )
-    shared_seed_queue: list[tuple[int, Optional[int]]] = []
+    shared_seed_queue: list[tuple[Optional[int], int, Path, Optional[int]]] = []
+    claude_chain_ts: list[tuple[int, dict[str, Any]]] = []
+    openai_chain_ts: list[tuple[int, dict[str, Any]]] = []
 
     claude_fallback: Optional[list[dict[str, Any]]] = None
     openai_fallback: Optional[list[dict[str, Any]]] = None
@@ -1894,6 +2041,7 @@ def _unroute_changes(
                 interval_nodes_out=all_interval_nodes,
                 active_stamps_out=shared_active_stamps,
                 seed_queue_out=shared_seed_queue,
+                chain_ts_out=claude_chain_ts,
                 extra_seed_stamps=shared_active_stamps,
                 run_chronological=False,
             )
@@ -1921,6 +2069,7 @@ def _unroute_changes(
                 interval_nodes_out=all_interval_nodes,
                 active_stamps_out=shared_active_stamps,
                 seed_queue_out=shared_seed_queue,
+                chain_ts_out=openai_chain_ts,
                 extra_seed_stamps=shared_active_stamps,
                 run_chronological=False,
             )
@@ -1953,7 +2102,7 @@ def _unroute_changes(
             if claude_keys and claude_pinned is None:
                 fb_local_expected: dict[str, str] = {}
                 fb_retained: dict[str, tuple[str, str]] = {}
-                claude_fallback, _fb_ver, _fb_stamped = _walk_channel_history(
+                claude_fb_ts, _fb_ver, _fb_stamped = _walk_channel_history(
                     None,
                     settings_path,
                     openai_only=False,
@@ -1974,10 +2123,12 @@ def _unroute_changes(
                     seed_queue_out=shared_seed_queue,
                     on_error=_route_err,
                 )
+                claude_chain_ts.extend(claude_fb_ts)
+                claude_fallback = [env_dict for _ts, env_dict in claude_fb_ts]
             if openai_keys and openai_pinned is None:
                 fb_local_expected_o: dict[str, str] = {}
                 fb_retained_o: dict[str, tuple[str, str]] = {}
-                openai_fallback, _fb_ver_o, _fb_stamped_o = _walk_channel_history(
+                openai_fb_ts, _fb_ver_o, _fb_stamped_o = _walk_channel_history(
                     None,
                     settings_path,
                     openai_only=True,
@@ -1998,9 +2149,12 @@ def _unroute_changes(
                     seed_queue_out=shared_seed_queue,
                     on_error=_route_err,
                 )
+                openai_chain_ts.extend(openai_fb_ts)
+                openai_fallback = [env_dict for _ts, env_dict in openai_fb_ts]
 
-        # ONE unified fixed-point BFS closure over ALL active intervals and
-        # cross-channel receipt references across both channels (R21-B4 / R22-B3).
+        # ONE unified O(N) inverted-index fixed-point BFS closure over ALL active
+        # intervals (including dynamically discovered intervals) and cross-channel
+        # receipt references across both channels (R21-B4 / R22-B3 / R23-B2..B4).
         if all_interval_nodes or shared_seed_queue:
             closure_local_expected: dict[str, str] = {}
             closure_retained: dict[str, tuple[str, str]] = {}
@@ -2045,6 +2199,16 @@ def _unroute_changes(
                     "recorded backup digest to verify integrity",
                     bak_name,
                 )
+
+        # R23-B1: Enforce consistent authoritative `{}` cycle boundary across
+        # closure validation AND restoration chains BEFORE chronological truncation.
+        if keys and combined_timeline:
+            _enforce_empty_cycle_boundary_consistency(
+                combined_timeline,
+                (claude_chain_ts, openai_chain_ts),
+                settings_path,
+                _route_err,
+            )
 
         # Unified chronological cycle validation across BOTH channels,
         # pure-unpinned fallback histories, and transitive BFS closure (R21-B1/B4, R22-B3).
