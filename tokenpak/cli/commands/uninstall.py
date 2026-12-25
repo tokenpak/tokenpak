@@ -197,6 +197,8 @@ def _routing_keys(env: Any) -> list[str]:
         keys.append(install._INSTALLED_BASE_URL_KEY)
     if install._INSTALLED_OPENAI_BASE_URL_KEY in env:
         keys.append(install._INSTALLED_OPENAI_BASE_URL_KEY)
+    if install._INSTALLED_OPENAI_ROUTE_KEY in env:
+        keys.append(install._INSTALLED_OPENAI_ROUTE_KEY)
     if _owns_base_url(env):
         keys.append("ANTHROPIC_BASE_URL")
     if install._owns_openai_base_url(env):
@@ -387,10 +389,15 @@ def _verify_planned_files(
         )
 
 
-def _provenance_stamps(doc: dict[str, Any]) -> frozenset[str]:
+def _provenance_stamps(doc: dict[str, Any], *, openai_only: bool = False) -> frozenset[str]:
     """Return the backup stamp(s) referenced by a settings document's provenance marker."""
     from . import install
 
+    if openai_only:
+        o_stamp = install._openai_route_stamp(doc)
+        if o_stamp is not None:
+            return frozenset({o_stamp})
+        return frozenset()
     ev = install._mode_evidence(doc)
     if ev is not None:
         return frozenset({ev[1], ev[2]})
@@ -410,38 +417,23 @@ def _pinned_backup_envs(
     keys: Optional[list[str]] = None,
     observed_out: Optional[dict[str, str]] = None,
     planned_files: Optional[dict[str, str]] = None,
+    openai_only: bool = False,
+    tracked_url_keys: tuple[str, ...] = ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"),
+    prelisted: Optional[tuple[list[tuple[int, Path]], list[Path]]] = None,
+    verify_planned: bool = True,
 ) -> "Optional[list[dict[str, Any]]]":
-    """Follow pinned Claude routing provenance instead of scanning unrelated backups.
+    """Follow pinned Claude/OpenAI routing provenance instead of scanning unrelated backups.
 
-    Returns ``None`` when ``data`` carries no pinned routing provenance (letting
-    callers fall back to recency scan for genuinely pre-stamp installs). When
-    provenance is present, walks and verifies the ENTIRE pinned chain first:
-
-    - Requires actual regular-file snapshot bytes (never treating a disappeared
-      backup as ``{}``).
-    - Validates every recorded nonzero 5-field SHA-256 backup digest (both
-      ``first_hash`` and ``latest_hash``, including digests retained in retired
-      same-provenance interval backups) against exact backup bytes and requires
-      every recorded active-chain stamp to participate in the chain.
-    - Enumerates active intervals via ``os.listdir`` (case-insensitive on
-      Windows, propagating ``OSError`` / ``PermissionError`` on Python 3.10+),
-      records every enumerated candidate before reading it, validates every
-      file in every active interval even when no routing keys remain, matches
-      candidates by shared provenance stamp, evaluates each interval strictly
-      against keys owned in that interval (never blocking on unowned user
-      ``OPENAI_BASE_URL`` edits), and fails closed on ANY ambiguous unrouted
-      same-provenance snapshot.
-    - Tracks fallback ``_backup_envs`` snapshots as well and verifies that no
-      backup observed during planning vanished or changed before execution.
+    Returns ``None`` when ``data`` carries no pinned routing provenance for the
+    requested channel (letting callers fall back to recency scan for genuinely
+    pre-stamp installs). Fails closed immediately if any present provenance
+    marker on live settings or any traversed/interval backup is malformed or
+    contradictory.
     """
     from . import install
 
     if not isinstance(data, dict):
         return None
-    initial_stamp = install._routing_backup_stamp(data)
-    if initial_stamp is None:
-        return None
-
     has_perm_state = (
         install._mode_record(data) is not None
         or install._legacy_unverified_mode_record(data) is not None
@@ -473,6 +465,30 @@ def _pinned_backup_envs(
             f"(do not remove `{install._INSTALLED_MODE_KEY}` while `permissions.defaultMode` "
             f"still needs reconciliation), then retry `tokenpak uninstall`."
         )
+
+    bad_live = install._malformed_provenance_marker(data)
+    if bad_live is not None:
+        raise _ambiguous(
+            f"{bad_live} provenance marker in {settings_path.name} is malformed or inconsistent",
+            settings_path.name,
+        )
+
+    def _hop_stamp(doc: dict[str, Any]) -> Optional[str]:
+        if openai_only:
+            o_stamp = install._openai_route_stamp(doc)
+            if o_stamp is not None:
+                return o_stamp
+            env_doc = doc.get("env")
+            if isinstance(env_doc, dict) and install._owns_openai_base_url(env_doc):
+                return install._routing_backup_stamp(doc)
+            return None
+        return install._routing_backup_stamp(doc)
+
+    initial_stamp = (
+        install._openai_route_stamp(data) if openai_only else install._routing_backup_stamp(data)
+    )
+    if initial_stamp is None:
+        return None
 
     expected_digests: dict[str, str] = {}
     verified_digests: set[str] = set()
@@ -519,6 +535,12 @@ def _pinned_backup_envs(
         observed[key] = digest
         if "env" in doc and not isinstance(doc["env"], dict):
             raise _ambiguous(f"pinned backup {bak.name} has an invalid 'env' field", bak.name)
+        bad_doc = install._malformed_provenance_marker(doc)
+        if bad_doc is not None:
+            raise _ambiguous(
+                f"{bad_doc} provenance marker in {bak.name} is malformed or inconsistent",
+                bak.name,
+            )
         return doc, raw_bytes
 
     chain: list[dict[str, Any]] = []
@@ -532,9 +554,14 @@ def _pinned_backup_envs(
     try:
         # 1. Always walk and verify the entire pinned routing chain first.
         while True:
-            for d_stamp, d_hash in install._all_recorded_digests(cursor).items():
-                _record_expected_digest(d_stamp, d_hash, f"{settings_path.name}.bak.{d_stamp}")
-            hop = install._routing_backup_stamp(cursor)
+            if not openai_only:
+                try:
+                    recorded_digests = install._all_recorded_digests(cursor)
+                except install._ModeRecoveryError as exc:
+                    raise _ambiguous(str(exc), settings_path.name) from exc
+                for d_stamp, d_hash in recorded_digests.items():
+                    _record_expected_digest(d_stamp, d_hash, f"{settings_path.name}.bak.{d_stamp}")
+            hop = _hop_stamp(cursor)
             if hop is None:
                 break
             if hop == "0":
@@ -588,13 +615,16 @@ def _pinned_backup_envs(
         stamped_files: list[tuple[int, Path]] = []
         legacy_files: list[Path] = []
         if need_fallback or interval_nodes:
-            try:
-                stamped_files, legacy_files = _list_all_backups(settings_path)
-            except OSError as exc:
-                raise _ambiguous(
-                    f"could not inspect backup directory {settings_path.parent}",
-                    settings_path.name,
-                ) from exc
+            if prelisted is not None:
+                stamped_files, legacy_files = prelisted
+            else:
+                try:
+                    stamped_files, legacy_files = _list_all_backups(settings_path)
+                except OSError as exc:
+                    raise _ambiguous(
+                        f"could not inspect backup directory {settings_path.parent}",
+                        settings_path.name,
+                    ) from exc
 
         # 2. If the pinned chain terminated cleanly at a pre-stamp routed backup,
         # only snapshots strictly older than min_stamp may be consulted (never
@@ -626,7 +656,9 @@ def _pinned_backup_envs(
                 node_env = node_doc.get("env")
                 if not isinstance(node_env, dict):
                     continue
-                node_stamps = _provenance_stamps(node_doc)
+                node_stamps = _provenance_stamps(node_doc, openai_only=openai_only)
+                if not node_stamps and openai_only:
+                    node_stamps = _provenance_stamps(node_doc, openai_only=False)
                 if not node_stamps:
                     continue
                 lower_env = lower_doc.get("env")
@@ -645,16 +677,22 @@ def _pinned_backup_envs(
 
                 for cand in interval_cands:
                     cand_doc, _cand_raw = _read_regular_snapshot(cand)
-                    cand_stamps = _provenance_stamps(cand_doc)
+                    cand_stamps = _provenance_stamps(cand_doc, openai_only=openai_only)
+                    if not cand_stamps and openai_only:
+                        cand_stamps = _provenance_stamps(cand_doc, openai_only=False)
                     if not (cand_stamps & node_stamps):
                         continue
 
-                    # R10-B3 / R12-B6: Enforce retained backup digests inside
-                    # same-provenance interval backups (from active 5-field or
-                    # digest-carrying retired route markers).
-                    for d_stamp, d_hash in install._all_recorded_digests(cand_doc).items():
-                        _record_expected_digest(d_stamp, d_hash, cand.name)
-                        retained_digests[d_stamp] = (d_hash, cand.name)
+                    # R10-B3 / R12-B6 / R13-B4: Enforce retained backup digests inside
+                    # same-provenance interval backups.
+                    if not openai_only:
+                        try:
+                            cand_digests = install._all_recorded_digests(cand_doc)
+                        except install._ModeRecoveryError as exc:
+                            raise _ambiguous(str(exc), cand.name) from exc
+                        for d_stamp, d_hash in cand_digests.items():
+                            _record_expected_digest(d_stamp, d_hash, cand.name)
+                            retained_digests[d_stamp] = (d_hash, cand.name)
 
                     cand_env = cand_doc.get("env")
                     if not isinstance(cand_env, dict):
@@ -665,13 +703,14 @@ def _pinned_backup_envs(
                     cand_routed = set(_routing_keys(cand_env))
 
                     # Check user-facing routing keys owned in this interval (`node_routed`),
-                    # ignoring unowned user keys (R9-B4 / R10-N1).
+                    # ignoring unowned user keys (R9-B4 / R10-N1) and scoping Claude vs
+                    # OpenAI independently when both provenance markers exist (R13-B1/B3).
                     missing_owned = False
-                    for key in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"):
+                    for key in tracked_url_keys:
                         if key in node_routed and key not in cand_routed:
                             missing_owned = True
                             break
-                    if not missing_owned and "TOKENPAK_PROFILE" in node_routed:
+                    if not openai_only and not missing_owned and "TOKENPAK_PROFILE" in node_routed:
                         if "TOKENPAK_PROFILE" not in cand_routed and (
                             "TOKENPAK_PROFILE" in cand_env or "TOKENPAK_PROFILE" in lower_env_dict
                         ):
@@ -684,7 +723,7 @@ def _pinned_backup_envs(
                             cand.name,
                         )
 
-            # R10-B3: Verify all retained 5-field digests discovered in interval backups.
+            # R10-B3: Verify all retained backup digests discovered in interval backups.
             for stamp, (digest, _source_name) in retained_digests.items():
                 bak_name = f"{settings_path.name}.bak.{stamp}"
                 bak_key = _evidence_key(bak_name)
@@ -697,7 +736,7 @@ def _pinned_backup_envs(
 
         # 4. R9-B3 / R10-B1 / R10-B2 / R11-B2: Verify exact backup evidence set
         # equality between planning and execution (including empty sets).
-        if planned_files is not None:
+        if verify_planned and planned_files is not None:
             _verify_planned_files(observed, planned_files, _ambiguous)
     finally:
         if observed_out is not None:
@@ -772,52 +811,142 @@ def _unroute_changes(
     )
 
     keys = _routing_keys(env)
-    # Validate pinned routing/mode provenance even when no routing keys remain
-    # so a surviving route/mode marker with a missing or modified backup cannot
-    # bypass validation and be silently deleted.
-    pinned = _pinned_backup_envs(
-        settings_data,
-        settings_path,
-        keys=keys,
-        observed_out=observed_files,
-        planned_files=planned_files if planned_pinned else None,
-    )
-    if evidence_out is not None:
-        evidence_out["pinned"] = pinned is not None
-    if isinstance(planned_evidence, dict) and "pinned" in planned_evidence:
-        if (pinned is not None) != bool(planned_evidence["pinned"]):
+    # Fail closed immediately if any present provenance marker on live settings
+    # is malformed or contradictory (R13-B4 / R13-B5).
+    if isinstance(settings_data, dict):
+        bad_live = install._malformed_provenance_marker(settings_data)
+        if bad_live is not None:
             raise _AmbiguousRouteHistoryError(
-                "Cannot verify prior Claude Code route: Claude Code settings provenance "
-                "changed between planning and execution. Review settings.json and retry "
-                "`tokenpak uninstall`."
+                f"Cannot verify prior Claude Code route: {bad_live} in {settings_path.name} "
+                f"is malformed or inconsistent. Review {settings_path.name} manually before "
+                "retrying `tokenpak uninstall`."
             )
-    if not keys:
-        endpoint = env.get("ANTHROPIC_BASE_URL") if isinstance(env, dict) else None
-        return {}, _KEPT_ENDPOINT if setup._is_http_url(endpoint) else ""
-    if pinned is None:
-        fallback_observed: dict[str, str] = {}
+
+    has_claude_pin = (
+        isinstance(settings_data, dict) and install._routing_backup_stamp(settings_data) is not None
+    )
+    has_openai_pin = (
+        isinstance(settings_data, dict) and install._openai_route_stamp(settings_data) is not None
+    )
+    any_pinned = has_claude_pin or has_openai_pin
+
+    # Perform ONE directory listing shared across Claude and OpenAI provenance
+    # walks (and any fallback) so R11-B4 single-enumeration invariant holds.
+    prelisted: Optional[tuple[list[tuple[int, Path]], list[Path]]] = None
+    if any_pinned or keys:
         try:
-            backups = _backup_envs(
+            prelisted = _list_all_backups(settings_path)
+        except OSError as exc:
+            raise _AmbiguousRouteHistoryError(
+                f"Cannot verify prior Claude Code route: could not inspect backup "
+                f"directory {settings_path.parent}. Restore directory access and retry "
+                f"`tokenpak uninstall`."
+            ) from exc
+
+    combined_observed: dict[str, str] = {}
+    try:
+        claude_pinned = (
+            _pinned_backup_envs(
+                settings_data,
                 settings_path,
-                observed_out=fallback_observed,
-                strict_listing=True,
+                keys=keys,
+                observed_out=combined_observed,
+                planned_files=None,
+                openai_only=False,
+                tracked_url_keys=("ANTHROPIC_BASE_URL",)
+                if has_openai_pin
+                else ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"),
+                prelisted=prelisted,
+                verify_planned=False,
             )
-        finally:
-            if observed_files is not None:
-                observed_files.update(fallback_observed)
+            if has_claude_pin
+            else None
+        )
+        openai_pinned = (
+            _pinned_backup_envs(
+                settings_data,
+                settings_path,
+                keys=keys,
+                observed_out=combined_observed,
+                planned_files=None,
+                openai_only=True,
+                tracked_url_keys=("OPENAI_BASE_URL",),
+                prelisted=prelisted,
+                verify_planned=False,
+            )
+            if has_openai_pin
+            else None
+        )
+
+        if evidence_out is not None:
+            evidence_out["pinned"] = any_pinned
+        if isinstance(planned_evidence, dict) and "pinned" in planned_evidence:
+            if any_pinned != bool(planned_evidence["pinned"]):
+                raise _AmbiguousRouteHistoryError(
+                    "Cannot verify prior Claude Code route: Claude Code settings provenance "
+                    "changed between planning and execution. Review settings.json and retry "
+                    "`tokenpak uninstall`."
+                )
+
+        if not keys:
+            if any_pinned and planned_files is not None:
+                _verify_planned_files(
+                    combined_observed,
+                    planned_files,
+                    lambda reason, bak_name: _AmbiguousRouteHistoryError(
+                        f"Cannot verify prior Claude Code route: {reason}. "
+                        f"Restore {bak_name} and retry `tokenpak uninstall`."
+                    ),
+                )
+            endpoint = env.get("ANTHROPIC_BASE_URL") if isinstance(env, dict) else None
+            return {}, _KEPT_ENDPOINT if setup._is_http_url(endpoint) else ""
+
+        openai_key_set = {
+            "OPENAI_BASE_URL",
+            install._INSTALLED_OPENAI_BASE_URL_KEY,
+            install._INSTALLED_OPENAI_ROUTE_KEY,
+        }
+        claude_keys = [k for k in keys if k not in openai_key_set]
+        openai_keys = [k for k in keys if k in openai_key_set]
+
+        fallback_backups: Optional[list[dict[str, Any]]] = None
+        if (claude_keys and claude_pinned is None) or (
+            openai_keys and openai_pinned is None and claude_pinned is None
+        ):
+            fallback_backups = _backup_envs(
+                settings_path,
+                observed_out=combined_observed,
+                strict_listing=True,
+                prelisted=prelisted,
+            )
+
         if planned_files is not None:
             _verify_planned_files(
-                fallback_observed,
+                combined_observed,
                 planned_files,
                 lambda reason, bak_name: _AmbiguousRouteHistoryError(
                     f"Cannot verify prior Claude Code route: {reason}. "
                     f"Restore {bak_name} and retry `tokenpak uninstall`."
                 ),
             )
-    else:
-        backups = pinned
-    previous = _unrouted_backup_values(backups, keys)
+    finally:
+        if observed_files is not None:
+            observed_files.update(combined_observed)
+
+    previous: dict[str, tuple[Any, dict[str, Any]]] = {}
+    if claude_keys:
+        c_backups = claude_pinned if claude_pinned is not None else (fallback_backups or [])
+        previous.update(_unrouted_backup_values(c_backups, claude_keys))
+    if openai_keys:
+        o_backups = (
+            openai_pinned
+            if openai_pinned is not None
+            else (claude_pinned if claude_pinned is not None else (fallback_backups or []))
+        )
+        previous.update(_unrouted_backup_values(o_backups, openai_keys))
     targets = {key: previous[key][0] if key in previous else _DELETE for key in keys}
+    if install._INSTALLED_OPENAI_ROUTE_KEY in targets:
+        targets[install._INSTALLED_OPENAI_ROUTE_KEY] = _DELETE
     # The endpoint left after un-routing, and the entry that decided it stays.
     if "ANTHROPIC_BASE_URL" in keys:
         endpoint, source = previous.get("ANTHROPIC_BASE_URL", (_DELETE, env))
