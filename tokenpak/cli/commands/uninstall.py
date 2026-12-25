@@ -658,6 +658,10 @@ def _pinned_backup_envs(
     live_routed = set(_routing_keys(data.get("env")))
     tracks_openai = openai_only or ("OPENAI_BASE_URL" in tracked_url_keys)
     unverified_openai_stamps: list[str] = []
+    # R20-B2: Track channel-specific chain linkage digests (`chain_required_digests`)
+    # strictly separately from auxiliary retained digests (`retained_digests`, e.g.
+    # OpenAI digests seen on a Claude walk, interval digests, fallback digests).
+    chain_required_digests: dict[str, str] = {}
     retained_digests: dict[str, tuple[str, str]] = {}
 
     failed = False
@@ -680,8 +684,9 @@ def _pinned_backup_envs(
                 else:
                     recorded_digests = install._all_recorded_digests(cursor)
                     if tracks_openai:
-                        # R19-B2: Also enforce digest-bearing OpenAI receipts encountered
-                        # during unified Claude traversal.
+                        # R19-B2 / R20-B2: Enforce digest-bearing OpenAI receipts
+                        # encountered during unified Claude traversal WITHOUT adding
+                        # them to Claude's chain_required_digests bypass set.
                         for d_stamp, d_hash in install._openai_recorded_digests(cursor).items():
                             _record_expected_digest(d_stamp, d_hash, cur_source)
                             retained_digests[d_stamp] = (d_hash, cur_source)
@@ -689,6 +694,7 @@ def _pinned_backup_envs(
                 raise _ambiguous(str(exc), settings_path.name) from exc
             for d_stamp, d_hash in recorded_digests.items():
                 _record_expected_digest(d_stamp, d_hash, f"{settings_path.name}.bak.{d_stamp}")
+                chain_required_digests[d_stamp] = d_hash
             if tracks_openai:
                 # R18-B2 / R19-B2: Track ANY nonzero stamp-only OpenAI route receipt
                 # encountered along EITHER traversal (openai_only=True or False).
@@ -707,6 +713,14 @@ def _pinned_backup_envs(
                 raise _ambiguous(f"backup cycle at {bak_name}", bak_name)
             seen.add(hop)
             hop_int = int(hop)
+            # R20-B3: Require strictly decreasing nonzero backup stamps during
+            # traversal so forward links cannot defeat chronological cycle checks.
+            if cursor_stamp_int is not None and hop_int >= cursor_stamp_int:
+                raise _ambiguous(
+                    f"non-monotonic backup link from {settings_path.name}.bak.{cursor_stamp_int} "
+                    f"to {bak_name}",
+                    bak_name,
+                )
             min_stamp = hop_int if min_stamp is None else min(min_stamp, hop_int)
             bak = settings_path.with_name(bak_name)
             next_cursor, _raw_bytes = _read_regular_snapshot(bak)
@@ -725,11 +739,12 @@ def _pinned_backup_envs(
             chain.append(bak_env_dict)
             timeline_entries.append((hop_int, cursor, bak_env_dict, bak.name))
 
-        # 1b. R8-B5: Every recorded nonzero digest (both first_hash and latest_hash)
-        # must have been checked against the exact backup bytes AND linked from the
-        # active backup chain before consulting any fallback snapshots or returning.
-        for stamp, expected_hash in expected_digests.items():
-            if stamp in verified_digests or stamp in retained_digests:
+        # 1b. R8-B5 / R20-B2: Every recorded nonzero digest on the primary channel
+        # (`chain_required_digests`) must have been checked against the exact backup
+        # bytes AND linked from the active backup chain — OpenAI digest evidence in
+        # `retained_digests` never bypasses Claude chain linkage.
+        for stamp, expected_hash in chain_required_digests.items():
+            if stamp in verified_digests:
                 continue
             bak_name = f"{settings_path.name}.bak.{stamp}"
             bak = settings_path.with_name(bak_name)
@@ -781,6 +796,31 @@ def _pinned_backup_envs(
                 )
             )
             timeline_entries.extend(fallback_entries)
+            # R20-B5: Enforce digest and stamp-only receipt verification on ALL
+            # active fallback entries through the authoritative `{}` boundary.
+            for _fb_ts, fb_doc, _fb_env, fb_name in fallback_entries:
+                if not fb_doc:
+                    break
+                try:
+                    fb_digests = install._all_recorded_digests(fb_doc)
+                    if tracks_openai:
+                        for d_stamp, d_hash in install._openai_recorded_digests(fb_doc).items():
+                            if d_stamp in fb_digests and fb_digests[d_stamp] != d_hash:
+                                raise _ambiguous(
+                                    f"conflicting backup digests recorded for "
+                                    f"{settings_path.name}.bak.{d_stamp}",
+                                    fb_name,
+                                )
+                            fb_digests[d_stamp] = d_hash
+                except install._ModeRecoveryError as exc:
+                    raise _ambiguous(str(exc), fb_name) from exc
+                for d_stamp, d_hash in fb_digests.items():
+                    _record_expected_digest(d_stamp, d_hash, fb_name)
+                    retained_digests[d_stamp] = (d_hash, fb_name)
+                if tracks_openai:
+                    fb_o_ev = install._openai_route_evidence(fb_doc)
+                    if fb_o_ev is not None and fb_o_ev[0] != "0" and fb_o_ev[0] not in fb_o_ev[1]:
+                        unverified_openai_stamps.append(fb_o_ev[0])
 
         # 3. Validate EVERY active interval (even when no routing keys remain).
         # - R9-B3 / R10-B5 / R11-B4: Reuse single os.listdir result (case-insensitive on Windows).
@@ -815,21 +855,31 @@ def _pinned_backup_envs(
                 for _ts, cand in interval_cands:
                     observed.setdefault(_evidence_key(cand.name), "<enumerated>")
 
+                # R20-B6: Compute transitive provenance closure in ascending timestamp
+                # order so multi-revert chains (e.g., T2 -> T1 -> 0/T0) are included
+                # in the chronological timeline while unrelated unpinned legacy backups
+                # (with no provenance marker) remain excluded.
+                active_stamps = set(node_stamps)
                 for ts, cand in interval_cands:
                     cand_doc, _cand_raw = _read_regular_snapshot(cand)
                     cand_stamps = _provenance_stamps(cand_doc, openai_only=openai_only)
                     if not cand_stamps and openai_only:
                         cand_stamps = _provenance_stamps(cand_doc, openai_only=False)
-                    if not (cand_stamps & node_stamps):
+                    cand_all_stamps = _provenance_stamps(
+                        cand_doc, openai_only=False
+                    ) | _provenance_stamps(cand_doc, openai_only=True)
+                    if not (cand_all_stamps & active_stamps):
                         continue
+                    active_stamps.add(str(ts))
+                    direct_match = bool(cand_stamps & node_stamps)
 
-                    # R10-B3 / R12-B6 / R13-B4 / R14-B1 / R19-B2: Enforce retained
-                    # backup digests inside same-provenance interval backups.
+                    # R10-B3 / R12-B6 / R13-B4 / R14-B1 / R19-B2 / R20-B6: Enforce
+                    # retained backup digests inside transitively linked interval backups.
                     try:
                         if openai_only:
                             cand_digests = install._openai_recorded_digests(cand_doc)
                             for d_stamp, d_hash in install._all_recorded_digests(cand_doc).items():
-                                if d_stamp in node_stamps:
+                                if d_stamp in active_stamps:
                                     if d_stamp in cand_digests and cand_digests[d_stamp] != d_hash:
                                         raise _ambiguous(
                                             f"conflicting backup digests recorded for "
@@ -875,24 +925,31 @@ def _pinned_backup_envs(
 
                     # Check user-facing routing keys owned in this interval (`node_routed`),
                     # ignoring unowned user keys (R9-B4 / R10-N1). Absent-node intervals
-                    # are validated cleanly by the chronological latch in Step 3a below.
-                    missing_owned = False
-                    for key in tracked_url_keys:
-                        if key in node_routed and key not in cand_routed:
-                            missing_owned = True
-                            break
-                    if not openai_only and not missing_owned and "TOKENPAK_PROFILE" in node_routed:
-                        if "TOKENPAK_PROFILE" not in cand_routed and (
-                            "TOKENPAK_PROFILE" in cand_env or "TOKENPAK_PROFILE" in lower_env_dict
+                    # and transitive multi-revert snapshots are validated cleanly by the
+                    # chronological latch in Step 3a below.
+                    if direct_match:
+                        missing_owned = False
+                        for key in tracked_url_keys:
+                            if key in node_routed and key not in cand_routed:
+                                missing_owned = True
+                                break
+                        if (
+                            not openai_only
+                            and not missing_owned
+                            and "TOKENPAK_PROFILE" in node_routed
                         ):
-                            missing_owned = True
+                            if "TOKENPAK_PROFILE" not in cand_routed and (
+                                "TOKENPAK_PROFILE" in cand_env
+                                or "TOKENPAK_PROFILE" in lower_env_dict
+                            ):
+                                missing_owned = True
 
-                    if missing_owned:
-                        raise _ambiguous(
-                            f"ambiguous same-provenance backup {cand.name} contains an unrouted "
-                            "or conflicting routing state",
-                            cand.name,
-                        )
+                        if missing_owned:
+                            raise _ambiguous(
+                                f"ambiguous same-provenance backup {cand.name} contains an "
+                                "unrouted or conflicting routing state",
+                                cand.name,
+                            )
 
         # 3a. Unified chronological cycle validation (oldest -> newest) per channel:
         # Closes R19-B1, R19-B3, R19-B6, R18-B1, R18-B5, R18-B6, R18-B7, R18-B8,
@@ -962,7 +1019,9 @@ def _pinned_backup_envs(
                                 s_name,
                             )
                         unowned_pre_manage_active = True
-                        unowned_pre_manage_has_claude_prov = _has_claude_provenance(s_doc, s_env)
+                        # R20-B1: Accumulate Claude provenance across consecutive
+                        # unowned gateway snapshots until a clean absence clears it.
+                        unowned_pre_manage_has_claude_prov |= _has_claude_provenance(s_doc, s_env)
                         baseline_pre_manage_url = raw_val
                     else:
                         if is_managed:
@@ -1207,13 +1266,86 @@ def _unroute_changes(
         if (claude_keys and claude_pinned is None) or (
             openai_keys and openai_pinned is None and claude_pinned is None
         ):
+            unpinned_entries: list[tuple[int, dict[str, Any], dict[str, Any], str]] = []
             fallback_backups = _backup_envs(
                 settings_path,
                 observed_out=combined_observed,
                 strict_listing=True,
                 prelisted=prelisted,
                 snapshot_cache=local_phase_cache,
+                entries_out=unpinned_entries,
             )
+            # R20-B5: Enforce digest and stamp-only receipt verification on
+            # active fallback entries even when live has no pinned provenance.
+            if openai_keys or claude_keys:
+                fb_expected: dict[str, str] = {}
+                fb_unverified_openai: list[str] = []
+                for _fb_ts, fb_doc, _fb_env, fb_name in unpinned_entries:
+                    if not fb_doc:
+                        break
+                    try:
+                        fb_digests = install._all_recorded_digests(fb_doc)
+                        if openai_keys:
+                            for d_stamp, d_hash in install._openai_recorded_digests(fb_doc).items():
+                                if d_stamp in fb_digests and fb_digests[d_stamp] != d_hash:
+                                    raise _AmbiguousRouteHistoryError(
+                                        f"Cannot verify prior Claude Code route: conflicting backup "
+                                        f"digests recorded for {settings_path.name}.bak.{d_stamp} in "
+                                        f"{fb_name}."
+                                    )
+                                fb_digests[d_stamp] = d_hash
+                    except install._ModeRecoveryError as exc:
+                        raise _AmbiguousRouteHistoryError(
+                            f"Cannot verify prior Claude Code route: {exc}"
+                        ) from exc
+                    for d_stamp, d_hash in fb_digests.items():
+                        prev = fb_expected.get(d_stamp)
+                        if prev is not None and prev != d_hash:
+                            raise _AmbiguousRouteHistoryError(
+                                f"Cannot verify prior Claude Code route: conflicting backup "
+                                f"digests recorded for {settings_path.name}.bak.{d_stamp}."
+                            )
+                        fb_expected[d_stamp] = d_hash
+                    if openai_keys:
+                        fb_o_ev = install._openai_route_evidence(fb_doc)
+                        if (
+                            fb_o_ev is not None
+                            and fb_o_ev[0] != "0"
+                            and fb_o_ev[0] not in fb_o_ev[1]
+                        ):
+                            fb_unverified_openai.append(fb_o_ev[0])
+                for d_stamp, expected_hash in fb_expected.items():
+                    bak_name = f"{settings_path.name}.bak.{d_stamp}"
+                    bak_key = _evidence_key(bak_name)
+                    if bak_key not in combined_observed or combined_observed[bak_key].startswith(
+                        "<"
+                    ):
+                        bak_path = settings_path.with_name(bak_name)
+                        try:
+                            if bak_path.is_symlink() or not bak_path.is_file():
+                                raise _AmbiguousRouteHistoryError(
+                                    f"Cannot verify prior Claude Code route: backup {bak_name} is "
+                                    "unavailable."
+                                )
+                            raw_b = bak_path.read_bytes()
+                        except OSError as exc:
+                            raise _AmbiguousRouteHistoryError(
+                                f"Cannot verify prior Claude Code route: backup {bak_name} is "
+                                "unreadable."
+                            ) from exc
+                        combined_observed[bak_key] = hashlib.sha256(raw_b).hexdigest()
+                    if combined_observed[bak_key] != expected_hash:
+                        raise _AmbiguousRouteHistoryError(
+                            f"Cannot verify prior Claude Code route: pinned backup {bak_name} "
+                            "was modified after installation."
+                        )
+                for u_stamp in fb_unverified_openai:
+                    if u_stamp not in fb_expected:
+                        raise _AmbiguousRouteHistoryError(
+                            f"Cannot verify prior Claude Code route: "
+                            f"{install._INSTALLED_OPENAI_ROUTE_KEY}=route:{u_stamp} has no "
+                            "recorded backup digest to verify integrity."
+                        )
 
         if planned_files is not None:
             _verify_planned_files(

@@ -1835,19 +1835,26 @@ def _surgical_revert_claude_code(
             _validate_post_revert_receipts(current)
             if current != before_current:
                 pre_bak: Optional[Path] = None
-                if before_ev is not None and _mode_evidence(current) is None:
-                    pre_bak = _backup_settings(target, expected_bytes=expected_bytes)
-                    _verified_backup_digest(pre_bak, expected_bytes)
                 try:
-                    # R19-B4: Revalidate active backup bytes and every surviving OpenAI
-                    # digest inside the final before_replace callback (after staging and
-                    # after any pre-retirement backup creation).
+                    if before_ev is not None and _mode_evidence(current) is None:
+                        pre_bak = _backup_settings(target, expected_bytes=expected_bytes)
+                        # R20-B7: Verify pre_bak INSIDE cleanup try so immediate
+                        # corruption unlinks pre_bak instead of stranding a corrupt file.
+                        _verified_backup_digest(pre_bak, expected_bytes)
+
+                    def _final_validate() -> None:
+                        _validate_post_revert_receipts(current)
+                        if pre_bak is not None:
+                            _verified_backup_digest(pre_bak, expected_bytes)
+
+                    # R19-B4 / R20-B7: Revalidate active backup bytes, surviving OpenAI
+                    # digests, and pre_bak inside the final before_replace callback.
                     _atomic_write_settings(
                         current,
                         target,
                         expected_bytes=expected_bytes,
                         trailing_newline=True,
-                        before_replace=lambda: _validate_post_revert_receipts(current),
+                        before_replace=_final_validate,
                     )
                 except BaseException:
                     if pre_bak is not None:

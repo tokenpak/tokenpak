@@ -360,6 +360,14 @@ def _atomic_write_settings(
                 )
         if before_replace is not None:
             before_replace()
+            # R20-B4: Recheck expected_bytes AFTER before_replace() completes so
+            # concurrent user edits arriving during receipt re-reads are never clobbered.
+            if expected_bytes is not _UNSET:
+                live = p.read_bytes() if p.exists() else None
+                if live != expected_bytes:
+                    raise _SettingsChangedError(
+                        "Claude Code settings.json changed during update; no changes were written."
+                    )
 
     with _atomic_replacement(p, before_replace=_revalidate) as tmp:
         with tmp.open("w", encoding="utf-8") as f:
