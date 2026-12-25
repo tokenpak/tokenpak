@@ -410,8 +410,9 @@ class PendingStore:
         for row in rows:
             row_headers = _parse_strict_headers(row["raw_request_headers"])
             if row_headers is None:
-                # Isolate corrupted rows so valid holds remain discoverable.
-                continue
+                # A newer row in this session has unreadable headers: fence the scope
+                # (stop scanning) so an older hold can never be mistakenly replayed.
+                return None
             if key is not None:
                 if scope_key(session_id, row["model"], row_headers) != key:  # type: ignore[arg-type]
                     continue
@@ -421,7 +422,8 @@ class PendingStore:
                 try:
                     return _row_to_pending(row)
                 except HoldDataError:
-                    continue
+                    # Scope is established: a corrupt newer hold fences older holds!
+                    return None
             if principal_key is not None:
                 if scope_key(session_id, "", row_headers) != principal_key:  # type: ignore[arg-type]
                     continue
@@ -434,13 +436,13 @@ class PendingStore:
                 try:
                     return _row_to_pending(row)
                 except HoldDataError:
-                    continue
+                    return None
             if row["status"] not in ("pending", "expired"):
                 return None
             try:
                 return _row_to_pending(row)
             except HoldDataError:
-                continue
+                return None
         return None
 
     def earlier_hold(self, session_id: str, headers: dict[str, str]) -> Optional[PendingRequest]:
@@ -456,13 +458,34 @@ class PendingStore:
         for row in rows:
             row_headers = _parse_strict_headers(row["raw_request_headers"])
             if row_headers is None:
-                continue
+                return None
             if scope_key(session_id, "", row_headers) == key:  # type: ignore[arg-type]
                 try:
                     return _row_to_pending(row)
                 except HoldDataError:
-                    continue
+                    return None
         return None
+
+    def _has_corrupt_open_hold(self, session_id: str) -> bool:
+        """Whether *session_id* has any open ('pending'/'expired') hold that cannot be decoded."""
+        if not session_id:
+            return False
+        from .approvals import _parse_strict_headers
+
+        rows = self._query(
+            "SELECT raw_request_headers, raw_request_blob FROM pending_requests "
+            "WHERE session_id = ? AND status IN ('pending', 'expired') "
+            "ORDER BY created_at DESC, rowid DESC",
+            (session_id,),
+        )
+        for row in rows:
+            if _parse_strict_headers(row["raw_request_headers"]) is None:
+                return True
+            try:
+                _decompress_bounded(row["raw_request_blob"])
+            except HoldDataError:
+                return True
+        return False
 
     def discard_expired(self, session_id: str, *, keep_id: str = "") -> None:
         """Supersede expired holds without touching another session or active hold.

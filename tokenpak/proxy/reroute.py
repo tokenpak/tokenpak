@@ -934,12 +934,14 @@ def _handoff_parts(
     if listed:
         header.append(("Active files: " if pivot else "Referenced files: ") + listed)
 
-    seed_prompt, rendered_constraints_omitted, request_truncated = _render_seed_with_stats(
-        seed,
-        header,
-        established=not pivot,
-        limit=max_summary_chars,
-        request_heading="Task:" if pivot else "Next request:",
+    seed_prompt, rendered_constraints_omitted, rendered_follow_ups_omitted, request_truncated = (
+        _render_seed_with_stats(
+            seed,
+            header,
+            established=not pivot,
+            limit=max_summary_chars,
+            request_heading="Task:" if pivot else "Next request:",
+        )
     )
     now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     source_hash = hashlib.sha256(seed_prompt.encode("utf-8")).hexdigest()
@@ -973,7 +975,13 @@ def _handoff_parts(
         seed_meta["constraints_omitted"] = (
             int(seed_meta["constraints_omitted"]) + rendered_constraints_omitted
         )
+    if rendered_follow_ups_omitted:
+        seed_meta["follow_ups_omitted"] = (
+            int(seed_meta["follow_ups_omitted"]) + rendered_follow_ups_omitted
+        )
     seed_meta["request_truncated"] = bool(request_truncated)
+    if seed.status == "selected" and seed.objective and seed.objective not in seed_prompt:
+        seed_meta["objective_shortened"] = True
     pak_dict["reroute_metadata"] = {
         "source_session_id": session_id,
         "model": model,

@@ -710,9 +710,11 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
         return 1
     if as_json:
         payload = preview.to_dict()
-        if _requires_authorization_export(preview.pak):
-            payload["authorization_required"] = True
-            if reader_caps_path or authz_rec_path:
+        requires_gate = _requires_authorization_export(preview.pak)
+        explicit_gate = bool(reader_caps_path or authz_rec_path)
+        payload["authorization_required"] = requires_gate or explicit_gate
+        if requires_gate or explicit_gate:
+            if explicit_gate:
                 from tokenpak.proxy._handoff_transfer import CommittedTransfer
 
                 try:
@@ -749,7 +751,7 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
                     )
                     return 1
             else:
-                # Never emit a portable ungated instructions_changed Pak in preview JSON.
+                # Never emit a portable ungated authorization-controlled Pak in preview JSON.
                 payload.pop("pak", None)
                 payload["pak_omitted_reason"] = "authorization_export_gate_required"
         print(json.dumps(payload, indent=2))

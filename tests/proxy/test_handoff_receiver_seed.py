@@ -167,3 +167,36 @@ def test_r4_b1_request_truncated_stops_receiver_prompt(tmp_path):
     assert pak["reroute_metadata"]["request_truncated"] is False
     pak["reroute_metadata"]["request_truncated"] = True
     assert decision(tmp_path, pak) == (False, "stop")
+
+
+def test_r5_b4_and_b1_1084_char_objective_and_dropped_followup_stop_signed_v2_receiver(tmp_path):
+    """Codex R5-B4 & Claude R5-B1: real 1,084-char objective and 260-char dropped follow-up
+    and missing/None request_truncated all stop the signed v2 receiver fail-closed."""
+    long_1084 = ("Publish the billing migration example carefully " * 30)[:1_084].strip()
+    pak_1084 = build("chat", user(long_1084))
+    assert pak_1084["reroute_metadata"]["request_truncated"] is True
+    assert pak_1084["reroute_metadata"]["objective_shortened"] is True
+    assert decision(tmp_path / "c1", pak_1084) == (False, "stop")
+
+    pak_fu, _ = build_reroute_handoff_pak(
+        conversation(
+            "chat",
+            user("Publish the example."),
+            says("Ready."),
+            user("Also verify every quarterly checksum before publishing."),
+        ),
+        session_id=SCOPE.source_session,
+        model="test",
+        topic_drift=TopicDriftResult(score=0.1, label="on_topic", reason="test"),
+        tokens_shed=50_000,
+        savings_usd=0.5,
+        max_summary_chars=260,
+    )
+    assert pak_fu["reroute_metadata"]["follow_ups_omitted"] >= 1
+    assert pak_fu["reroute_metadata"]["request_truncated"] is True
+    assert decision(tmp_path / "c2", pak_fu) == (False, "stop")
+
+    # Missing / None request_truncated fails closed.
+    pak_none = build("chat", user("Publish the example."))
+    pak_none["reroute_metadata"]["request_truncated"] = None
+    assert decision(tmp_path / "c3", pak_none) == (False, "stop")

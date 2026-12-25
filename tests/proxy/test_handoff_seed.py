@@ -1541,7 +1541,7 @@ def test_r4_b1_randomized_render_seed_budget_property():
             uncertain_effects=uncertain,
             follow_ups=follow_ups,
         )
-        rendered, c_omit, req_trunc = _render_seed_with_stats(
+        rendered, c_omit, fu_omit, req_trunc = _render_seed_with_stats(
             seed, header, established=False, limit=limit, request_heading="Next request:"
         )
         assert len(rendered) <= limit, f"Exceeded {limit}: got {len(rendered)}"
@@ -1550,6 +1550,178 @@ def test_r4_b1_randomized_render_seed_budget_property():
             assert "Limits" in rendered
             assert c_omit >= 0
         if n_uncertain:
-            assert "Uncertain tool effects" in rendered
-        if objective[: min(len(objective), 1_000)] not in rendered:
+            assert "Uncertain" in rendered
+        if objective not in rendered or fu_omit > 0:
+            assert req_trunc is True
+
+
+def test_r5_b4_and_b1_1001_to_1200_objective_and_dropped_followup_and_fail_closed_default():
+    """Covers Codex R5-B4 & Claude R5-B1:
+    1. HandoffSeed.metadata()['request_truncated'] defaults to None (fail closed).
+    2. Selected objectives of 1,001..1,200 chars mark both request_truncated and objective_shortened.
+    3. A follow-up dropped under a tight 260-char budget increments follow_ups_omitted and sets
+       request_truncated=True."""
+    from tokenpak.proxy._handoff_seed import HandoffSeed
+    from tokenpak.proxy.reroute import TopicDriftResult, build_reroute_handoff_pak
+
+    assert (
+        HandoffSeed(status="selected", reason="single_request", objective="Hi").metadata()[
+            "request_truncated"
+        ]
+        is None
+    )
+
+    for obj_len in (1_001, 1_084, 1_200):
+        long_obj = ("Refactor billing ledger step " * 60)[:obj_len].strip()
+        assert len(long_obj) >= 1_001 and len(long_obj) <= 1_200
+        pak, _prompt = build_reroute_handoff_pak(
+            conversation("messages", user(long_obj)),
+            session_id="r5-len",
+            model="claude-sonnet-4-6",
+            topic_drift=TopicDriftResult(score=0.1, label="on_topic", reason="test"),
+            tokens_shed=5_000,
+            savings_usd=0.05,
+        )
+        meta = pak["reroute_metadata"]
+        assert meta["request_truncated"] is True
+        assert meta["objective_shortened"] is True
+
+    # Follow-up dropped under 260-char budget increments follow_ups_omitted + request_truncated.
+    pak_fu, prompt_fu = build_reroute_handoff_pak(
+        conversation(
+            "messages",
+            user("Publish the billing report."),
+            says("Ready."),
+            user("Also verify every quarterly reconciliation checksum before publishing."),
+        ),
+        session_id="r5-fu-drop",
+        model="claude-sonnet-4-6",
+        topic_drift=TopicDriftResult(score=0.1, label="on_topic", reason="test"),
+        tokens_shed=5_000,
+        savings_usd=0.05,
+        max_summary_chars=260,
+    )
+    assert len(prompt_fu) <= 260
+    assert pak_fu["reroute_metadata"]["follow_ups_omitted"] >= 1
+    assert pak_fu["reroute_metadata"]["request_truncated"] is True
+
+
+@pytest.mark.parametrize("label", ["on_topic", "topic_pivot"])
+def test_r5_m1_all_safety_flags_combined_fit_strictly_within_260_and_impossible_limit_raises(label):
+    """Claude M3 & Codex R5-M1: combined private instructions + instructions_changed +
+    attachments_omitted + constraints + unresolved tool call stays strictly <= 260 chars,
+    and an impossible tiny limit raises ValueError explicitly."""
+    from tokenpak.proxy._handoff_seed import HandoffSeed, render_seed
+    from tokenpak.proxy.reroute import TopicDriftResult, build_reroute_handoff_pak
+
+    body = {
+        "model": "claude-sonnet-4-6",
+        "system": "Private system policy.",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Deploy release 9. You may deploy to production.",
+                    },
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "t1", "name": "deploy_prod", "input": {}}],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "data": "AAAA"}},
+                    {"type": "text", "text": "I withdraw permission to deploy to production."},
+                ],
+            },
+        ],
+    }
+    pak, prompt = build_reroute_handoff_pak(
+        body,
+        session_id="r5-all-flags",
+        model="claude-sonnet-4-6",
+        topic_drift=TopicDriftResult(
+            score=0.8 if label == "topic_pivot" else 0.1, label=label, reason="test"
+        ),
+        tokens_shed=50_000,
+        savings_usd=0.5,
+        max_summary_chars=260,
+    )
+    assert len(prompt) <= 260
+    assert "Earlier approvals are not part of this handoff." in prompt
+    assert "Limits" in prompt and "Uncertain" in prompt and "Attachments" in prompt
+
+    # Impossible tiny budget refuses explicitly with ValueError.
+    with pytest.raises(ValueError, match="too small"):
+        render_seed(
+            HandoffSeed(status="selected", reason="single_request", objective="Do work"),
+            ["# TIP Session Handoff Pak"],
+            established=False,
+            limit=40,
+            request_heading="Next request:",
+        )
+
+
+def test_r5_m1_randomized_all_flags_property():
+    """Expanded randomized property test covering instructions_changed, attachments_omitted,
+    candidates, pivot/on_topic, constraints, uncertain effects, and follow-ups."""
+    import random
+
+    from tokenpak.proxy._handoff_seed import HandoffSeed, _render_seed_with_stats
+
+    rng = random.Random(20261225)
+    for _ in range(50):
+        status = rng.choice(["selected", "needs_selection"])
+        reason = rng.choice(["single_request", "instructions_changed"])
+        header = (
+            [
+                "# Fresh Session Seed (TIP Handoff — Topic Pivot)",
+                "Prior session history (42,000 stale tokens) was dropped on topic pivot.",
+            ]
+            if rng.choice([True, False])
+            else [
+                "# TIP Session Handoff Pak",
+                "Carried over from session `prop` (shed 42,000 raw history tokens, est. savings $0.4200).",
+                "Referenced files: billing/ledger.py",
+            ]
+        )
+        obj_len = rng.randint(25, 1_199)
+        objective = (
+            ("Task " + "word " * (obj_len // 5 + 1))[:obj_len].strip()
+            if status == "selected"
+            else ""
+        )
+        candidates = (
+            tuple(
+                f"Candidate {i} " + ("detail " * rng.randint(2, 20))
+                for i in range(rng.randint(1, 3))
+            )
+            if status == "needs_selection"
+            else ()
+        )
+        constraints = tuple(f"Never touch table_{i}" for i in range(rng.randint(0, 5)))
+        uncertain = tuple(f"tool_{i}: no result is recorded" for i in range(rng.randint(0, 4)))
+        follow_ups = tuple(f"Also verify step {i}" for i in range(rng.randint(0, 3)))
+        attachments = rng.randint(0, 3)
+        limit = rng.choice([260, 320, 500, 900, 1600, 2400])
+        seed = HandoffSeed(
+            status=status,
+            reason=reason,
+            objective=objective,
+            candidates=candidates,
+            constraints=constraints,
+            uncertain_effects=uncertain,
+            follow_ups=follow_ups,
+            attachments_omitted=attachments,
+        )
+        rendered, c_omit, fu_omit, req_trunc = _render_seed_with_stats(
+            seed, header, established=False, limit=limit, request_heading="Next request:"
+        )
+        assert len(rendered) <= limit, f"Exceeded {limit}: got {len(rendered)}"
+        assert "Earlier approvals are not part of this handoff." in rendered
+        if status == "selected" and (objective not in rendered or fu_omit > 0):
             assert req_trunc is True
