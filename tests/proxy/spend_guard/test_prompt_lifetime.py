@@ -2096,3 +2096,193 @@ def test_ordinary_cleanup_and_scrub_reject_unrelated_companion_table_schema(
         assert db.execute("SELECT rowid, memo FROM context_approvals").fetchall() == [
             (42, "keep-my-rowid")
         ]
+
+
+def test_whitespace_guard_record_at_store_and_ordinary_cleanup_env_override(
+    tmp_path, monkeypatch, capsys
+):
+    """R6-B3: preserve literal whitespace in ID@STORE selection and ordinary Guard env override."""
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core.runtime import _cleanup_plan, lifecycle
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port: False)
+    monkeypatch.setattr(_cleanup_plan, "running_programs", lambda: "some program")
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    # Part A: --guard-record='ID@ active.db' disposes ONLY ' active.db', never 'active.db'.
+    spaced_db = tmp_path / " active.db"
+    stripped_db = tmp_path / "active.db"
+    store = PendingStore(str(spaced_db))
+    try:
+        rec_id = legacy(store, session="ws-at", status="consumed")
+        with closing(sqlite3.connect(spaced_db)) as db:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        reset_schema_cache_for_testing()
+    stripped_db.write_bytes(spaced_db.read_bytes())
+
+    rc_at = cleanup.run_cleanup(
+        apply=True,
+        yes=True,
+        older_than=None,
+        output_json=True,
+        guard_records=[f"{rec_id}@ active.db"],
+    )
+    assert rc_at == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert len(receipt["targets"]) == 1
+    assert Path(receipt["targets"][0]["path"]) == spaced_db
+    assert receipt["targets"][0]["outcome"] == "done"
+
+    check_spaced = PendingStore(str(spaced_db))
+    check_stripped = PendingStore(str(stripped_db))
+    try:
+        check_removed(check_spaced, rec_id)
+        assert check_stripped.get_by_id(rec_id).raw_request_blob == question()
+    finally:
+        reset_schema_cache_for_testing()
+
+    # Part B: Ordinary cleanup --apply with whitespace-prefixed TOKENPAK_GUARD_AUDIT_DB never strips to wrong DB.
+    spaced_guard = tmp_path / " active_guard.db"
+    wrong_db = tmp_path / "active_guard.db"
+    gstore = PendingStore(str(spaced_guard))
+    try:
+        hold(gstore, session="ws-env", ttl=600)
+    finally:
+        reset_schema_cache_for_testing()
+
+    with closing(sqlite3.connect(wrong_db, isolation_level=None)) as db:
+        db.execute("CREATE TABLE notes (memo TEXT)")
+        db.execute("INSERT INTO notes(rowid, memo) VALUES (42, 'do-not-vacuum')")
+        db.execute("CREATE TABLE filler (blob BLOB)")
+        db.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+        db.execute("DROP TABLE filler")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", " active_guard.db")
+    rc_ord = cleanup.run_cleanup(apply=True, yes=True, older_than=None, output_json=True)
+    assert rc_ord == 0
+    capsys.readouterr()
+    with closing(sqlite3.connect(wrong_db)) as db:
+        assert db.execute("SELECT rowid, memo FROM notes").fetchall() == [(42, "do-not-vacuum")]
+
+
+def test_ordinary_cleanup_rejects_companion_table_mismatch_without_pending_requests(
+    tmp_path, monkeypatch, capsys
+):
+    """R6-B4: Guard store with spend_guard_audit + unrelated context_approvals(memo) refuses VACUUM."""
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core.runtime import _cleanup_plan, lifecycle
+    from tokenpak.proxy.tokenpak_guard import audit
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port: False)
+    monkeypatch.setattr(_cleanup_plan, "running_programs", lambda: "some program")
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    db_path = home / "spend_guard.db"
+    with closing(sqlite3.connect(db_path, isolation_level=None)) as db:
+        audit._ensure_schema(db)
+        db.execute("CREATE TABLE context_approvals (memo TEXT)")
+        db.execute("INSERT INTO context_approvals(rowid, memo) VALUES (42, 'keep-my-rowid')")
+        db.execute("CREATE TABLE filler (blob BLOB)")
+        db.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+        db.execute("DROP TABLE filler")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    # Confirm pending_requests is genuinely absent.
+    with closing(sqlite3.connect(db_path)) as db:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "spend_guard_audit" in tables
+        assert "pending_requests" not in tables
+
+    rc = cleanup.run_cleanup(apply=True, yes=True, older_than=None, output_json=True)
+    assert rc == 1
+    receipt = json.loads(capsys.readouterr().out)
+    (db_target,) = [t for t in receipt["targets"] if t["kind"] == "database"]
+    assert db_target["outcome"] == "failed"
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("SELECT rowid, memo FROM context_approvals").fetchall() == [
+            (42, "keep-my-rowid")
+        ]
+
+
+def test_ordinary_monitor_and_guard_dry_run_previews_preserve_shm_bytes(
+    tmp_path, monkeypatch, capsys
+):
+    """P2: ordinary monitor and Guard dry-run previews leave .db, -wal, and -shm 100% byte-identical."""
+    import hashlib
+    import shutil
+
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core.runtime import _cleanup_plan, lifecycle
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port: False)
+    monkeypatch.setattr(_cleanup_plan, "running_programs", lambda: "some program")
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    # 1. WAL+SHM monitor.db with old rows in WAL.
+    mon_src = tmp_path / "mon_src.db"
+    mon_db = home / "monitor.db"
+    with closing(sqlite3.connect(mon_src, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute("CREATE TABLE requests(timestamp TEXT)")
+        conn.execute("INSERT INTO requests VALUES ('2001-01-01T00:00:00')")
+        for suffix in ("", "-wal", "-shm"):
+            shutil.copyfile(f"{mon_src}{suffix}", f"{mon_db}{suffix}")
+
+    # 2. WAL+SHM spend_guard.db with eligible legacy record in WAL.
+    guard_src = tmp_path / "guard_src.db"
+    guard_db = home / "spend_guard.db"
+    src_store = PendingStore(str(guard_src))
+    try:
+        rec_id = legacy(src_store, session="shm-guard", status="consumed")
+    finally:
+        reset_schema_cache_for_testing()
+    with closing(sqlite3.connect(guard_src, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute(
+            "UPDATE pending_requests SET status='discarded' WHERE pending_id=?",
+            (rec_id,),
+        )
+        for suffix in ("", "-wal", "-shm"):
+            shutil.copyfile(f"{guard_src}{suffix}", f"{guard_db}{suffix}")
+
+    tracked = [
+        Path(f"{base}{suffix}") for base in (mon_db, guard_db) for suffix in ("", "-wal", "-shm")
+    ]
+    before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in tracked}
+
+    # Run ordinary dry-run cleanup (exercises ledger_file, look_at_old_rows, _historical.inspect).
+    rc = cleanup.run_cleanup(apply=False, yes=False, older_than="30d", output_json=True)
+    assert rc == 0
+    receipt = json.loads(capsys.readouterr().out)
+    kinds = {t["kind"] for t in receipt["targets"]}
+    assert "ledger_rows" in kinds
+    assert "guard_history" in kinds
+
+    # Also invoke _historical.preview and _cleanup_plan.look_at_old_rows directly.
+    assert rec_id in _historical.preview(guard_db)
+    assert _cleanup_plan.look_at_old_rows(mon_db, "2020-01-01", None).count == 1
+
+    after = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in tracked}
+    assert after == before, "ordinary dry-run preview mutated source .db, -wal, or -shm bytes"

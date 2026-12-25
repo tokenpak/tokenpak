@@ -26,6 +26,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from tokenpak import _paths
+from tokenpak.core._guard_path import (
+    resolve_configured_guard_db_path as resolve_configured_guard_db_path,
+)
 from tokenpak.security.dlp import (
     DEFAULT_DLP_MODE,
     HIGH_CONFIDENCE_SEVERITIES,
@@ -239,62 +242,6 @@ def _legacy_pair(
     return candidate, present, err
 
 
-def _read_config_guard_db(
-    config: Optional[Mapping[str, Any]], *, read_config_file: bool
-) -> Optional[str]:
-    """Read configured ``audit_db_path`` using runtime Guard normalization and precedence."""
-    data: Optional[Mapping[str, Any]] = config
-    if data is None and read_config_file:
-        try:
-            from tokenpak.core.config_loader import read_current
-
-            data = read_current()
-        except Exception:
-            data = None
-    if not isinstance(data, Mapping):
-        return None
-    from tokenpak.core.config_loader import guard_settings
-
-    merged = guard_settings(data)
-    raw = merged.get("audit_db_path")
-    if raw:
-        return str(raw)
-    return None
-
-
-def _expand_guard_path(raw: str) -> Path:
-    expanded = Path(os.path.expanduser(raw))
-    if str(expanded).startswith("\\\\"):
-        return expanded
-    return expanded.absolute()
-
-
-def resolve_configured_guard_db_path(
-    *,
-    active_home: Optional[Path] = None,
-    env: Optional[Mapping[str, str]] = None,
-    config: Optional[Mapping[str, Any]] = None,
-    read_config_file: bool = True,
-) -> tuple[Path, str]:
-    """Resolve the active TokenPakGuard DB path and its source (``env``, ``config``, or ``default``).
-
-    Shared by retention policy inspection and ``tokenpak cleanup`` so both match
-    runtime ``audit_db_path`` precedence (env override > YAML/JSON config > home default)
-    and relative-path handling (``Path(os.path.expanduser(raw)).absolute()``).
-    """
-    source_env = os.environ if env is None else env
-    override = source_env.get("TOKENPAK_GUARD_AUDIT_DB") or source_env.get(
-        "TOKENPAK_SPEND_GUARD_AUDIT_DB"
-    )
-    if override:
-        return _expand_guard_path(override), "env"
-    configured = _read_config_guard_db(config, read_config_file=read_config_file)
-    if configured:
-        return _expand_guard_path(configured), "config"
-    home_dir = active_home if active_home is not None else _paths.write_home()
-    return home_dir.absolute() / "spend_guard.db", "default"
-
-
 def _resolve_guard_db_path(
     active_home: Path,
     env: Mapping[str, str],
@@ -345,8 +292,11 @@ def _resolve_monitor_db_path(active_home: Path, env: Mapping[str, str]) -> Path:
     override = env.get("TOKENPAK_DB", "").strip() or env.get("TOKENPAK_MONITOR_DB", "").strip()
     if override:
         return Path(override).expanduser()
-    existing = _paths.monitor_db(mode="read")
-    return existing if existing is not None else active_home / "monitor.db"
+    for candidate in _paths._monitor_db_candidates():
+        state = _paths._probe_monitor_candidate(candidate, immutable=True)
+        if state in ("valid", "unreadable"):
+            return candidate
+    return active_home / "monitor.db"
 
 
 def _resolve_vault_index_path(env: Mapping[str, str]) -> Path:

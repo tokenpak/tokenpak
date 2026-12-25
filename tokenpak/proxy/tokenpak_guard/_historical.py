@@ -17,8 +17,10 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import stat
+import tempfile
 import time
 import zlib
 from collections.abc import Iterator
@@ -144,11 +146,14 @@ def _scrub_after_commit(db: sqlite3.Connection) -> ScrubResult:
         )
 
 
+_MAX_STAGED_PREVIEW_BYTES = 128 * 1024 * 1024
+
+
 @contextmanager
 def _store(
     path: Path, *, write: bool, scrub_out: list[ScrubResult] | None = None
 ) -> Iterator[tuple[sqlite3.Connection, _Identity] | None]:
-    """Use a snapshot for preview and an immediate transaction for disposal."""
+    """Use an immutable or staged read-only snapshot for preview and an immediate tx for disposal."""
     try:
         try:
             identity = _identity(path)
@@ -157,31 +162,58 @@ def _store(
                 raise
             yield None
             return
-        options = "?mode=rw" if write else "?mode=ro"
-        # Opening a quiescent WAL database read-only can create side files.
-        # Only use immutable mode when there is no WAL to read.
         if not write:
-            if not path.with_name(path.name + "-wal").exists():
-                options += "&immutable=1"
-            elif not path.with_name(path.name + "-shm").exists():
+            wal_path = path.with_name(path.name + "-wal")
+            if not wal_path.exists():
+                uri = path.as_uri() + "?mode=ro&immutable=1"
+                with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+                    db.row_factory = sqlite3.Row
+                    db.execute("PRAGMA trusted_schema=OFF")
+                    with db:
+                        db.execute("BEGIN")
+                        if _identity(path) != identity:
+                            raise OSError(_UNVERIFIABLE)
+                        yield db, identity
+                        if _identity(path, writing=False) != identity:
+                            raise OSError(_UNVERIFIABLE)
+                return
+            if not path.with_name(path.name + "-shm").exists():
                 raise OSError(_UNVERIFIABLE)
-        with closing(sqlite3.connect(path.as_uri() + options, uri=True, timeout=2)) as db:
+            if path.stat().st_size + wal_path.stat().st_size > _MAX_STAGED_PREVIEW_BYTES:
+                raise OSError(_UNVERIFIABLE)
+            # Stage DB + WAL into a private temp directory so preview never mutates source -shm.
+            with tempfile.TemporaryDirectory(prefix="tpk-guard-ro-") as tmp_dir:
+                staged = Path(tmp_dir) / "preview.db"
+                staged_wal = Path(tmp_dir) / "preview.db-wal"
+                shutil.copyfile(path, staged)
+                shutil.copyfile(wal_path, staged_wal)
+                if _identity(path) != identity:
+                    raise OSError(_UNVERIFIABLE)
+                with closing(sqlite3.connect(str(staged), timeout=2)) as db:
+                    db.row_factory = sqlite3.Row
+                    db.execute("PRAGMA trusted_schema=OFF")
+                    with db:
+                        db.execute("BEGIN")
+                        yield db, identity
+                        if _identity(path, writing=False) != identity:
+                            raise OSError(_UNVERIFIABLE)
+            return
+
+        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=2)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA trusted_schema=OFF")
-            if write:
-                db.execute("PRAGMA secure_delete=ON")
-                db.execute("PRAGMA wal_autocheckpoint=0")
+            db.execute("PRAGMA secure_delete=ON")
+            db.execute("PRAGMA wal_autocheckpoint=0")
             with db:
-                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                db.execute("BEGIN IMMEDIATE")
                 if _identity(path) != identity:
                     raise OSError(_UNVERIFIABLE)
                 yield db, identity
-                if _identity(path, writing=write) != identity:
+                if _identity(path, writing=True) != identity:
                     raise OSError(_UNVERIFIABLE)
-            if write:
-                result = _scrub_after_commit(db)
-                if scrub_out is not None:
-                    scrub_out.append(result)
+            result = _scrub_after_commit(db)
+            if scrub_out is not None:
+                scrub_out.append(result)
     except (OSError, sqlite3.Error, UnicodeError):
         # SQLite errors can include names, paths or text from the database.
         raise OSError(_UNVERIFIABLE) from None

@@ -1573,3 +1573,156 @@ def test_retention_policy_never_creates_directories(tmp_path, monkeypatch, capsy
     )
     capsys.readouterr()
     assert not missing_root.exists()
+
+
+def test_proxy_open_ledger_transient_staging_failure_preserves_doubt_and_never_reports_zero_spend(
+    tmp_path, monkeypatch
+) -> None:
+    """R6-B1: one transient staging FileNotFoundError preserves ledger doubt so spend never reads $0."""
+    import shutil
+    from datetime import datetime
+
+    from tokenpak import _paths
+    from tokenpak.proxy import config as proxy_cfg
+    from tokenpak.proxy import monitor as proxy_monitor
+    from tokenpak.proxy.server import ProxyServer
+    from tokenpak.proxy.tokenpak_guard import session_state
+
+    pref_dir = tmp_path / "preferred"
+    fallback_home = tmp_path / "fallback_home"
+    pref_dir.mkdir()
+    fallback_home.mkdir()
+    pref_db = pref_dir / "monitor.db"
+    fallback_db = fallback_home / "monitor.db"
+
+    # Build a valid empty fallback ledger and a WAL preferred ledger with $23 of session spend.
+    proxy_monitor.Monitor(fallback_db)
+    src_pref = tmp_path / "src_pref.db"
+    proxy_monitor.Monitor(src_pref)
+    now_iso = datetime.now().isoformat()
+    with closing(sqlite3.connect(src_pref, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute(
+            "INSERT INTO requests(timestamp, session_id, estimated_cost, model) VALUES (?, ?, ?, ?)",
+            (now_iso, "sess-23", 23.0, "claude-sonnet-4-6"),
+        )
+        for suffix in ("", "-wal"):
+            shutil.copyfile(f"{src_pref}{suffix}", f"{pref_db}{suffix}")
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(fallback_home))
+    monkeypatch.setenv("TOKENPAK_DB", str(pref_db))
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    # Ensure production atomic _resolve_monitor_db_for_write() path runs (no patched MONITOR_DB).
+    monkeypatch.delitem(proxy_cfg.__dict__, "MONITOR_DB", raising=False)
+
+    real_tempdir = _paths.tempfile.TemporaryDirectory
+    attempts = 0
+
+    def fail_once_tempdir(*args: object, **kwargs: object):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise FileNotFoundError("transient tempdir unavailability")
+        return real_tempdir(*args, **kwargs)
+
+    monkeypatch.setattr(_paths.tempfile, "TemporaryDirectory", fail_once_tempdir)
+
+    ps = ProxyServer(port=0)
+    try:
+        assert attempts == 1, "destination and doubt must be resolved in ONE probe"
+        assert ps.monitor is not None
+        assert Path(ps.monitor.db_path) == fallback_db
+        assert ps._ledger_doubt == pref_db
+        assert ps._recording_fault() is not None
+
+        # While pointing at fallback, require_recording() MUST fail closed (never allow $0 spend!).
+        with session_state.using_ledger(ps.monitor.db_path, ps._recording_fault):
+            with pytest.raises(sqlite3.DatabaseError):
+                session_state.require_recording()
+
+        # Once the transient failure clears and _recheck_ledger() runs, proxy switches to preferred ($23).
+        ps._recheck_ledger()
+        assert ps._ledger_doubt is None
+        assert Path(ps.monitor.db_path) == pref_db
+        with session_state.using_ledger(ps.monitor.db_path, ps._recording_fault):
+            session_state.require_recording()
+            assert session_state.session_cumulative_cost("sess-23") == pytest.approx(23.0)
+    finally:
+        with proxy_monitor._DB_LOCK:
+            proxy_monitor._close_db_connection()
+
+
+def test_oversized_healthy_wal_shm_ledger_selects_preferred_operationally_while_policy_stays_immutable(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """R6-B2: oversized WAL+SHM preferred ledger stays preferred operationally while policy keeps files immutable."""
+    import hashlib
+    import shutil
+
+    from tokenpak import _paths
+    from tokenpak.proxy import config as proxy_cfg
+    from tokenpak.proxy import monitor as proxy_monitor
+    from tokenpak.proxy.server import ProxyServer
+
+    fake_home = tmp_path / "userhome"
+    canonical = fake_home / ".tpk"
+    legacy = fake_home / ".tokenpak"
+    canonical.mkdir(parents=True)
+    legacy.mkdir(parents=True)
+
+    pref_db = canonical / "monitor.db"
+    fallback_db = legacy / "monitor.db"
+    proxy_monitor.Monitor(fallback_db)
+
+    src_pref = tmp_path / "src_large.db"
+    proxy_monitor.Monitor(src_pref)
+    with closing(sqlite3.connect(src_pref, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute(
+            "INSERT INTO requests(timestamp, session_id, estimated_cost, model) VALUES (?, ?, ?, ?)",
+            ("2026-12-24T00:00:00", "sess-large", 23.0, "claude-sonnet-4-6"),
+        )
+        for suffix in ("", "-wal", "-shm"):
+            shutil.copyfile(f"{src_pref}{suffix}", f"{pref_db}{suffix}")
+
+    monkeypatch.delenv("TOKENPAK_HOME", raising=False)
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.delitem(proxy_cfg.__dict__, "MONITOR_DB", raising=False)
+    monkeypatch.setattr(_paths, "_MAX_STAGED_PROBE_BYTES", 1)
+
+    # 1. Immutable policy inspection reports preferred DB AND leaves .db/-wal/-shm byte-identical!
+    before_hashes = {
+        suffix: hashlib.sha256(Path(f"{pref_db}{suffix}").read_bytes()).hexdigest()
+        for suffix in ("", "-wal", "-shm")
+    }
+    rc = cleanup.run_cleanup(
+        apply=False, yes=False, older_than=None, output_json=True, show_policy=True
+    )
+    assert rc == 0
+    policy = json.loads(capsys.readouterr().out)
+    ledger_store = next(s for s in policy["stores"] if s["store_id"] == "monitor_ledger")
+    assert Path(ledger_store["location"]) == pref_db
+    after_hashes = {
+        suffix: hashlib.sha256(Path(f"{pref_db}{suffix}").read_bytes()).hexdigest()
+        for suffix in ("", "-wal", "-shm")
+    }
+    assert after_hashes == before_hashes, "immutable policy inspection mutated oversized WAL+SHM"
+
+    # 2. Operational read, write, and ProxyServer._open_ledger() all select the preferred ledger!
+    assert _paths.monitor_db(mode="read") == pref_db
+    assert _paths._resolve_monitor_db_for_write() == (pref_db, None)
+    ps = ProxyServer(port=0)
+    try:
+        assert ps.monitor is not None
+        assert Path(ps.monitor.db_path) == pref_db
+        assert ps._ledger_doubt is None
+    finally:
+        with proxy_monitor._DB_LOCK:
+            proxy_monitor._close_db_connection()

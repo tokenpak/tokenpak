@@ -575,7 +575,6 @@ def _parse_guard_selection(
         if "@" in raw:
             req_id, _, raw_store = raw.partition("@")
             req_id = req_id.strip()
-            raw_store = raw_store.strip()
             if not req_id or not raw_store:
                 return (
                     f"Invalid --guard-record selection {raw!r}. "
