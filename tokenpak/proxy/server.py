@@ -3158,6 +3158,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sg_wrapped_command = None
         _sg_tx_stripped = False
         _sg_pre_stripped: tuple[tuple[int, Any], ...] = ()
+        _sg_pre_lookup: Any = None
         _sg_session = ""
         _sg_durable_guard = False
         _sg_inbound_model = ""
@@ -3471,6 +3472,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 self._write_accounting_block(_before)
                                 return
                             _sg_wrapped_command = body
+                            _sg_pre_lookup = _before
                         if _rr_body_has_skip:
                             # TokenPakGuard was disabled or did not strip the leading
                             # [TIP: reroute=skip] directive; strip it before upstream send.
@@ -3837,6 +3839,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if isinstance(_sg_pre_tx, _sg_mod.GuardOutcome):
                     self._write_accounting_block(_sg_pre_tx)
                     return
+                _sg_pre_lookup = _sg_pre_tx
                 if _sg_pre_tx.limits.cfg.enabled and _sg_pre_tx.stripped != body:
                     _sg_pre_tx_orig = body
                     _sg_pre_tx_stripped = _sg_pre_tx.stripped
@@ -4318,6 +4321,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         **_sg_config,
                     )
                     if not isinstance(_sg_bodies, _sg_mod.GuardOutcome):
+                        _sg_was_transformed = bool(
+                            _sg_wrapped_command is not None
+                            or _sg_tx_stripped
+                            or body != _sg_received
+                        )
+                        if _sg_pre_lookup is not None and _sg_guard_model == _sg_inbound_model:
+                            _sg_bodies = _sg_bodies.merge_pre_lookup(
+                                _sg_pre_lookup,
+                                body=body,
+                                transformed=_sg_was_transformed,
+                            )
                         if _sg_wrapped_command is not None:
                             _sg_bodies = _sg_bodies.after_strip(
                                 _sg_wrapped_command,
@@ -4366,7 +4380,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     self._write_accounting_block(_limit_refusal)
                     return
             if _reroute_enforced is not None and not (_sg_wrapped_hold or _sg_wrapped_local):
-                _limit_refusal = self._mandatory_refusal(_sg_ctx, body, _sg_guard_model)
+                _limit_refusal = self._mandatory_refusal(
+                    _sg_bodies.limits if _sg_custom_evaluate is not None else _sg_ctx,
+                    _sg_bodies.stripped if _sg_custom_evaluate is not None else body,
+                    _sg_guard_model,
+                )
                 if _limit_refusal is not None:
                     self._write_accounting_block(_limit_refusal)
                     return
@@ -4374,6 +4392,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     for _write_audit in _sg_question_audit:
                         _write_audit()
                     self._write_guard_outcome(_sg_question, body, target_url)
+                    return
+                if (
+                    _sg_custom_evaluate is not None
+                    and _sg_bodies.limits.cfg.enabled
+                    and _sg_bodies.verified_stripped is None
+                ):
+                    self._write_accounting_block(
+                        _sg_mod._fail_closed_outcome(
+                            ValueError(
+                                "could not safely strip control directive from transformed body"
+                            )
+                        )
+                    )
                     return
                 if _reroute_pause:
                     self._write_reroute_pause(*_reroute_handoff, _dlp_scanned)
@@ -4384,7 +4415,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # ── TokenPakGuard Phase 3: single authoritative post-transform admission ──
             if _sg_ctx is not None or _sg_custom_evaluate is not None:
                 _sg_refusal = None
-                _sg_fresh_reroute_pause = False
+                _sg_fresh_reroute_outcome: Any = None
                 _sg_fresh_enforced_checked = False
                 try:
                     from tokenpak.proxy.tokenpak_guard import (
@@ -4415,9 +4446,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             # passthrough replacement that leaves the hold untouched.
                             def _sg_before_replay(_ctx: Any, _final_body: bytes) -> Any:
                                 nonlocal _sg_replay_refusal, _sg_scanned_expected
-                                nonlocal _sg_fresh_reroute_pause, _sg_fresh_enforced_checked
+                                nonlocal _sg_fresh_reroute_outcome, _sg_fresh_enforced_checked
                                 _sg_replay_refusal = None
-                                _sg_fresh_reroute_pause = False
+                                _sg_fresh_reroute_outcome = None
                                 _sg_fresh_enforced_checked = False
                                 if _ctx.scope_replay is not None:
                                     _replay_advice.clear()
@@ -4483,11 +4514,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                             _sg_replay_refusal = _limit
                                             return _limit
                                         if _reroute_pause:
-                                            _sg_fresh_reroute_pause = True
-                                            _sg_replay_refusal = _sg_mod.GuardOutcome(
+                                            _sg_fresh_reroute_outcome = _sg_mod.GuardOutcome(
                                                 kind="block", http_status=402
                                             )
-                                            return _sg_replay_refusal
+                                            _sg_replay_refusal = _sg_fresh_reroute_outcome
+                                            return _sg_fresh_reroute_outcome
                                         _sg_fresh_enforced_checked = True
                                     if not _ctx.spent:
                                         # Prefer the unnormalized original directive's
@@ -4665,11 +4696,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         # A custom evaluator can choose to forward the reply
                         # itself. It still needs the reply's own checks.
                         if (
-                            (_sg_wrapped_hold or _sg_wrapped_local)
+                            _sg_custom_evaluate is not None
                             and not _is_guard_replay
                             and _sg_refusal is None
                             and _reroute_enforced is not None
                             and not _sg_fresh_enforced_checked
+                            and (
+                                _sg_wrapped_hold
+                                or _sg_wrapped_local
+                                or (
+                                    _sg_bodies.limits.tip_directive is not None
+                                    and _sg_bodies.limits.tip_directive.estimate_only
+                                )
+                            )
                         ):
                             from dataclasses import replace as _sg_replace
 
@@ -4697,7 +4736,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _sg_admit_model = _sg_guard_model
                         model = _logged_model
                     else:
-                        if _sg_custom_evaluate is not None and _sg_fresh_reroute_pause:
+                        if (
+                            _sg_custom_evaluate is not None
+                            and _sg_fresh_reroute_outcome is not None
+                            and _sg_outcome is _sg_fresh_reroute_outcome
+                        ):
                             self._write_reroute_pause(*_reroute_handoff, _dlp_scanned)
                             return
                         if (
