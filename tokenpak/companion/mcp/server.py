@@ -28,6 +28,7 @@ import tokenpak
 from .tools import TOOLS, CompanionState, active_tools, current_session_id
 
 if _TYPE_CHECKING:
+    from tokenpak.companion._task_access import Actor, Task, TaskService, TaskSession
     from tokenpak.companion.codex._statusline import CodexFooter
 
 _NO_METHOD = -32601
@@ -162,13 +163,42 @@ class _Connection:
     """
 
     def __init__(self, state: CompanionState) -> None:
+        from tokenpak.status.binding import ENV
+
         self._state = state
+        self._closed = False
+        self._aborted = False
+        self._launch_dir = os.environ.get(ENV, "")
         self._footer_on = _footer_offered("")
         self._footer: CodexFooter | None = None
         self._calls: queue.Queue[tuple[int | str, dict[str, Any]] | None] = queue.Queue(
             _MAX_WAITING_CALLS
         )
         self._worker: threading.Thread | None = None
+
+    def bind_task(
+        self, service: TaskService, task: Task, actor: Actor, version: int
+    ) -> TaskSession:
+        """Bind a trusted service caller separately from the client's JSON-RPC methods."""
+        from tokenpak.status.binding import ENV
+
+        # Ordinary tools also support a shared marker and cached session. A
+        # task binding requires a live marker scoped to this original launch.
+        live = True
+
+        def current_session() -> str:
+            nonlocal live
+            live = (
+                live
+                and bool(self._launch_dir)
+                and os.path.isabs(self._launch_dir)
+                and os.environ.get(ENV) == self._launch_dir
+                and current_session_id() == actor.session
+                and not self._closed
+            )
+            return actor.session if live else ""
+
+        return service.bind(task, actor, version, current_session=current_session)
 
     def receive(self, line: bytes | str) -> None:
         """Handle one line of stdin. A wrong line never ends the server."""
@@ -206,11 +236,22 @@ class _Connection:
             )
             _refuse(req_id, _INTERNAL_ERROR, "Internal error")
 
-    def close(self) -> None:
-        """Wait for the calls that the client sent before it closed stdin."""
-        if self._worker is not None:
+    def close(self, *, wait: bool = True) -> None:
+        """Drain calls at EOF. A broken or interrupted input must not block shutdown."""
+        self._closed = True
+        if self._worker is None:
+            return
+        if wait:
             self._calls.put(None)
             self._worker.join()
+        else:
+            # Wake an idle daemon. A full queue already wakes it, and the
+            # worker will exit before handling the next call.
+            self._aborted = True
+            try:
+                self._calls.put_nowait(None)
+            except queue.Full:
+                pass
 
     def _answer(self, req_id: int | str, method: str, params: dict[str, Any]) -> None:
         if method == "initialize":
@@ -252,6 +293,8 @@ class _Connection:
 
     def _run_calls(self) -> None:
         while (call := self._calls.get()) is not None:
+            if self._aborted:
+                return
             req_id, params = call
             try:
                 _handle_tools_call(req_id, params, self._state)
@@ -280,12 +323,16 @@ class _Connection:
 def main() -> None:
     """MCP server main loop — read JSON-RPC from stdin, dispatch, respond."""
     connection = _Connection(CompanionState())
-    print(f"tokenpak-companion-mcp v{tokenpak.__version__} ready", file=sys.stderr, flush=True)
+    try:
+        print(f"tokenpak-companion-mcp v{tokenpak.__version__} ready", file=sys.stderr, flush=True)
 
-    # The protocol is UTF-8. The text mode of Windows would read it as cp1252.
-    for line in getattr(sys.stdin, "buffer", sys.stdin):
-        if line.strip():
-            connection.receive(line)
+        # The protocol is UTF-8. The text mode of Windows would read it as cp1252.
+        for line in getattr(sys.stdin, "buffer", sys.stdin):
+            if line.strip():
+                connection.receive(line)
+    except BaseException:
+        connection.close(wait=False)
+        raise
     connection.close()
 
 
