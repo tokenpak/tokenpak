@@ -448,40 +448,19 @@ def _check_without_a_change(path: Path) -> bool:
     return True
 
 
-_GUARD_TABLES = frozenset(
-    {
-        "pending_requests",
-        "spend_guard_audit",
-        "context_approvals",
-        "expired_approval_uses",
-        "budget_reservations",
-        "budget_reservation_generation",
-        "budget_guard_coverage",
-    }
-)
-_GUARD_PENDING_COLUMNS = frozenset(
-    "pending_id session_id created_at expires_at request_hash provider model projected_tokens "
-    "projected_cost_usd raw_request_blob raw_request_headers target_url status "
-    "projected_input_tokens block_response held_route".split()
-)
-
-
 def _has_mixed_guard_tables(connection: sqlite3.Connection) -> bool:
-    """True when *connection* mixes ``pending_requests`` with unrelated tables or schema."""
-    tables = [
-        str(row[0])
+    """True when *connection* mixes ``pending_requests`` with unrelated tables or schemas."""
+    from tokenpak.core._guard_schema import verify_companion_guard_tables
+
+    tables = {
+        str(row[0]).lower()
         for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
         if not str(row[0]).startswith("sqlite_")
-    ]
-    lowered = {name.lower() for name in tables}
-    if "pending_requests" not in lowered:
+    }
+    if "pending_requests" not in tables:
         return False
-    if any(name not in _GUARD_TABLES for name in lowered):
+    if not verify_companion_guard_tables(connection):
         return True
-    cols = list(connection.execute("PRAGMA table_xinfo(pending_requests)"))
-    names = {c[1] for c in cols}
-    pks = [c[1] for c in cols if c[5]]
-    hidden = any(c[6] for c in cols)
     has_trigger = (
         connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='trigger' "
@@ -489,12 +468,7 @@ def _has_mixed_guard_tables(connection: sqlite3.Connection) -> bool:
         ).fetchone()
         is not None
     )
-    return (
-        names not in (_GUARD_PENDING_COLUMNS, _GUARD_PENDING_COLUMNS | {"expired_question"})
-        or pks != ["pending_id"]
-        or hidden
-        or has_trigger
-    )
+    return has_trigger
 
 
 def tidy_database(

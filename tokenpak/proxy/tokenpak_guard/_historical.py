@@ -69,17 +69,6 @@ _COLUMNS = frozenset(
     "projected_cost_usd raw_request_blob raw_request_headers target_url status "
     "projected_input_tokens block_response held_route".split()
 )
-_KNOWN_GUARD_TABLES = frozenset(
-    {
-        "pending_requests",
-        "spend_guard_audit",
-        "context_approvals",
-        "expired_approval_uses",
-        "budget_reservations",
-        "budget_reservation_generation",
-        "budget_guard_coverage",
-    }
-)
 _UNVERIFIABLE = "Cannot verify the historical Guard store."
 _CHANGED = "The selected Guard records changed or cannot be verified. Preview again."
 _Identity = tuple[str, int, int]
@@ -199,17 +188,13 @@ def _store(
 
 
 def _layout(db: sqlite3.Connection) -> set[str]:
+    from tokenpak.core._guard_schema import verify_companion_guard_tables
+
     columns = list(db.execute("PRAGMA table_xinfo(pending_requests)"))
     names = {c["name"] for c in columns}
     if names:
-        extra_tables = [
-            row[0]
-            for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
-            if not str(row[0]).startswith("sqlite_")
-            and str(row[0]).lower() not in _KNOWN_GUARD_TABLES
-        ]
         if (
-            extra_tables
+            not verify_companion_guard_tables(db)
             or names not in (_COLUMNS, _COLUMNS | {"expired_question"})
             or [c["name"] for c in columns if c["pk"]] != ["pending_id"]
             or any(c["hidden"] for c in columns)

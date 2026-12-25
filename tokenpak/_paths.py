@@ -972,13 +972,14 @@ def _open_monitor_readonly(resolved: Path) -> Iterator[sqlite3.Connection]:
     - Without ``-wal`` or a hot ``-journal``, opens ``?mode=ro&immutable=1`` directly.
     - When ``-wal`` (or a hot ``-journal``) exists, stages a bounded copy into a
       private temporary directory so real SQLite replays committed WAL frames and
-      validates the schema accurately without creating ``-shm`` or touching the
-      original directory.
-    - Rejects symlinked sidecars and oversized WAL-only databases fail-closed so
-      unreadable-ledger protection stays active whenever verification is inconclusive.
+      validates the schema accurately without creating or mutating ``-shm`` or
+      touching the original directory.
+    - Rejects symlinked sidecars and oversized WAL/journal databases fail-closed
+      (never falling back to direct source opens) so source files stay immutable
+      and unreadable-ledger protection stays active whenever verification is
+      inconclusive.
     """
     wal = resolved.with_name(resolved.name + "-wal")
-    shm = resolved.with_name(resolved.name + "-shm")
     journal = resolved.with_name(resolved.name + "-journal")
     has_wal = wal.exists() or wal.is_symlink()
     has_journal = (journal.exists() or journal.is_symlink()) and (
@@ -994,12 +995,7 @@ def _open_monitor_readonly(resolved: Path) -> Iterator[sqlite3.Connection]:
             raise OSError("unverifiable WAL sidecar")
         total_bytes = resolved.stat().st_size + wal.stat().st_size
         if total_bytes > _MAX_STAGED_PROBE_BYTES:
-            if shm.exists() and not shm.is_symlink() and shm.is_file():
-                uri = f"{resolved.absolute().as_uri()}?mode=ro"
-                with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
-                    yield conn
-                return
-            raise OSError("WAL-only monitor DB exceeds safe staged-probe size limit")
+            raise OSError("WAL-mode monitor DB exceeds safe staged-probe size limit")
         with tempfile.TemporaryDirectory(prefix="tpk-ro-") as tmp_dir:
             staged = Path(tmp_dir) / "probe.db"
             staged_wal = Path(tmp_dir) / "probe.db-wal"
@@ -1022,7 +1018,7 @@ def _open_monitor_readonly(resolved: Path) -> Iterator[sqlite3.Connection]:
 
 
 def _is_valid_monitor_db(p: Path) -> bool:
-    """Check whether *p* is a usable monitor DB (exists, SQLite, has schema) strictly read-only."""
+    """Check whether *p* is a usable, intact monitor DB strictly read-only."""
     try:
         resolved = p.resolve() if p.is_symlink() else p
         if not resolved.is_file():
@@ -1034,7 +1030,10 @@ def _is_valid_monitor_db(p: Path) -> bool:
                 "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
                 (_MONITOR_TABLE,),
             )
-            return cur.fetchone() is not None
+            if cur.fetchone() is None:
+                return False
+            check = conn.execute("PRAGMA quick_check(1)").fetchone()
+            return check is not None and check[0] == "ok"
     except sqlite3.OperationalError as exc:
         # It is a database that another program uses. Another file must not take its place.
         return "locked" in str(exc)
@@ -1046,20 +1045,27 @@ def _is_unreadable_monitor_db(p: Path) -> bool:
     """Whether *p* has content that SQLite cannot read, or that nobody may look at.
 
     A file below the size of the SQLite header never held a request.
-    Never creates ``-shm`` side files when a ``-wal`` exists without ``-shm``, and
-    preserves unreadable-ledger protection whenever verification is inconclusive.
+    Missing-file handling applies strictly to the original database lookup;
+    staging failures (such as a broken temporary directory) are treated as
+    unverifiable/unreadable so fail-closed ledger protection stays intact.
     """
     try:
-        if p.stat().st_size < 100 and p.is_file():
+        info = p.stat()
+        if info.st_size < 100 and stat.S_ISREG(info.st_mode):
             return False
         resolved = p.resolve() if p.is_symlink() else p
+        if not resolved.is_file():
+            return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    try:
         with _open_monitor_readonly(resolved) as conn:
             conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
             check = conn.execute("PRAGMA quick_check(1)").fetchone()
             if check is None or check[0] != "ok":
                 return True
-        return False
-    except (FileNotFoundError, NotADirectoryError):
         return False
     except (OSError, sqlite3.Error):
         return True
