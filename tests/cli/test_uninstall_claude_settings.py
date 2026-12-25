@@ -679,20 +679,20 @@ def test_soft_uninstall_judges_each_snapshot_by_its_own_record(
     if history == "unrecorded-snapshot":
         # The user's gateway, from before any routing, is the URL TokenPak installs.
         install._atomic_write_settings({"env": {**PRIOR, "ANTHROPIC_BASE_URL": CUSTOM_GATEWAY}})
-        _route(router, CUSTOM_GATEWAY)
+        seed_legacy_claude_route(router, CUSTOM_GATEWAY)
     elif history == "snapshot-records-other-url":
         install._atomic_write_settings({"env": dict(PRIOR)})
-        _route(router, CUSTOM_PROXY)
+        seed_legacy_claude_route(router, CUSTOM_PROXY)
         _set_endpoint(CUSTOM_GATEWAY)
-        _route(router, CUSTOM_GATEWAY)
+        seed_legacy_claude_route(router, CUSTOM_GATEWAY)
     else:
         # Each snapshot records a different URL. The user's gateway, set between
         # two routings, matches the record of an older, unrelated snapshot.
         install._atomic_write_settings({"env": dict(PRIOR)})
-        _route(router, CUSTOM_GATEWAY)
-        _route(router, CUSTOM_PROXY)
+        seed_legacy_claude_route(router, CUSTOM_GATEWAY)
+        seed_legacy_claude_route(router, CUSTOM_PROXY)
         _set_endpoint(CUSTOM_GATEWAY)
-        _route(router, OTHER_PROXY)
+        seed_legacy_claude_route(router, OTHER_PROXY)
 
     plan, step = _plan_then_uninstall(settings_path, capsys)
     restored = {"env": {**PRIOR, "ANTHROPIC_BASE_URL": CUSTOM_GATEWAY}}

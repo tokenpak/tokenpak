@@ -40,9 +40,13 @@ def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.mark.parametrize("prior_gw", [None, "https://u1-original.invalid"])
 @pytest.mark.parametrize("tier_method", ["permissions_set", "integrate_tier"])
 def test_r7_b1_older_installer_proxy_b_over_manual_gateway_then_tier_restores_u2(
-    isolated: Path, tier_method: str, prior_gw: str | None
+    isolated: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tier_method: str,
+    prior_gw: str | None,
 ) -> None:
-    """98f76fcc installer changing proxy_A -> proxy_B over manual U2 + tier apply restores U2."""
+    """98f76fcc installer changing proxy_A -> proxy_B over manual U2 + tier MUST fail closed (R9-B2)."""
     settings = isolated / ".claude" / "settings.json"
     settings.parent.mkdir(parents=True)
     if prior_gw is None:
@@ -80,6 +84,8 @@ def test_r7_b1_older_installer_proxy_b_over_manual_gateway_then_tier_restores_u2
 
     # 3. Older 98f76fcc installer runs with proxy_B, preserving route:<t1>.
     seed_legacy_claude_route("install", PROXY_2)
+    u2_bak = install._latest_settings_backup()
+    assert u2_bak is not None
     after_old = json.loads(settings.read_bytes())
     assert after_old["env"][install._INSTALLED_MODE_KEY] == marker
     assert after_old["env"]["ANTHROPIC_BASE_URL"] == PROXY_2
@@ -90,12 +96,20 @@ def test_r7_b1_older_installer_proxy_b_over_manual_gateway_then_tier_restores_u2
     else:
         assert integrate._apply_claude_code(PROXY_2, tier="auto").ok is True
 
-    # 5. Uninstall MUST restore U2 (never silently discard it).
+    # 5. Uninstall MUST fail closed (never silently discard U2 or guess across ambiguous history).
+    stop_calls: list[str] = []
+    monkeypatch.setattr(
+        uninstall, "_stop_proxy", lambda: stop_calls.append("stop") or ("done", "stopped")
+    )
+    before = settings.read_bytes()
+    capsys.readouterr()
     rc = uninstall.run_uninstall(soft=True, output_json=True)
-    assert rc == 0
-    restored = json.loads(settings.read_bytes())
-    assert restored["env"]["ANTHROPIC_BASE_URL"] == "https://u2-gateway.invalid"
-    assert restored["env"]["KEEP"] == "yes"
+    assert rc == 1
+    assert stop_calls == []
+    assert settings.read_bytes() == before
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["operations"][0]["outcome"] == "fail"
+    assert u2_bak.name in receipt["operations"][0]["detail"]
 
 
 @pytest.mark.parametrize("with_tier", [False, True])
