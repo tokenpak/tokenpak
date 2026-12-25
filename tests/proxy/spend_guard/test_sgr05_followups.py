@@ -4780,14 +4780,18 @@ def test_dr2_r17_p1_expired_inbound_hold_keeps_merged_reply_off_unrelated_target
     r = rig(_model_switch_hook(active, target_model="gpt-4o"))
 
     mini_req = _request("Mini report.", model="gpt-4o-mini")
-    assert _error(r.post(mini_req))["type"] == SOFT
+    mini_err = _error(r.post(mini_req))
+    assert mini_err["type"] == SOFT
+    mini_pid = mini_err["pending_id"]
     gpt4o_req = _request("Unrelated GPT-4o report.", model="gpt-4o")
-    assert _error(r.post(gpt4o_req))["type"] == SOFT
+    target_err = _error(r.post(gpt4o_req))
+    assert target_err["type"] == SOFT
+    target_pid = target_err["pending_id"]
 
     with closing(sqlite3.connect(r.dir / "guard.db")) as db:
         db.execute(
-            "UPDATE pending_requests SET expires_at = ? WHERE model = 'gpt-4o-mini'",
-            (time.time() - 60,),
+            "UPDATE pending_requests SET expires_at = ? WHERE pending_id = ?",
+            (time.time() - 60, mini_pid),
         )
         db.commit()
 
@@ -4800,33 +4804,61 @@ def test_dr2_r17_p1_expired_inbound_hold_keeps_merged_reply_off_unrelated_target
         )
         resp = r.post(merged)
         assert resp.status_code == 200
+        assert len(r.sent) == 1
         assert all(b"Unrelated GPT-4o report." not in sent for sent in r.sent)
         assert all(b"[TPK:" not in sent for sent in r.sent)
         with closing(sqlite3.connect(r.dir / "guard.db")) as db:
-            by_model = dict(db.execute("SELECT model, status FROM pending_requests").fetchall())
+            rows = db.execute(
+                "SELECT pending_id, model, status FROM pending_requests ORDER BY rowid"
+            ).fetchall()
             grants = db.execute("SELECT count(*) FROM context_approvals").fetchone()[0]
-        assert by_model == {"gpt-4o-mini": "discarded", "gpt-4o": "pending"}
+        assert rows == [(mini_pid, "gpt-4o-mini", "discarded"), (target_pid, "gpt-4o", "pending")]
         assert grants == 0
+
+        # Identical retry must neither revive block-0 allow=session nor replay/duplicate target.
+        r.sent.clear()
+        retry = r.post(merged)
+        retry_err = _error(retry)
+        assert retry.status_code == 402
+        assert retry_err["pending_id"] == target_pid
+        assert r.sent == []
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+            rows_after = db.execute(
+                "SELECT pending_id, model, status FROM pending_requests ORDER BY rowid"
+            ).fetchall()
+            grants_after = db.execute("SELECT count(*) FROM context_approvals").fetchone()[0]
+        assert rows_after == [
+            (mini_pid, "gpt-4o-mini", "discarded"),
+            (target_pid, "gpt-4o", "pending"),
+        ]
+        assert grants_after == 0
     else:
         merged = _merged_blocks_request(
             "[TPK: cancel] " + mini_req["messages"][-1]["content"],
             "[TPK: estimate=on]",
             model="gpt-4o-mini",
         )
-        resp = r.post(merged)
-        assert resp.status_code == 200
-        assert resp.headers.get("X-TokenPak-Guard") == "estimate"
-        assert r.sent == []
-        with closing(sqlite3.connect(r.dir / "guard.db")) as db:
-            by_model = dict(db.execute("SELECT model, status FROM pending_requests").fetchall())
-        assert by_model["gpt-4o"] == "pending"
+        for _ in range(2):
+            resp = r.post(merged)
+            assert resp.status_code == 200
+            assert resp.headers.get("X-TokenPak-Guard") == "estimate"
+            assert r.sent == []
+            with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+                pending_rows = db.execute(
+                    "SELECT pending_id, model, status FROM pending_requests "
+                    "WHERE status = 'pending' ORDER BY rowid"
+                ).fetchall()
+            assert (target_pid, "gpt-4o", "pending") in pending_rows
+            assert [row for row in pending_rows if row[1] == "gpt-4o"] == [
+                (target_pid, "gpt-4o", "pending")
+            ]
 
 
 @pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
 def test_dr2_r17_p2_expiry_during_hook_never_revives_superseded_session_grant(
     rig, monkeypatch: pytest.MonkeyPatch, reservations: str
 ):
-    """Ambiguous merged reply behind [TPK: allow=session] returns 402 if hold expires mid-hook."""
+    """Ambiguous merged reply behind [TPK: allow=session] stays 402 on initial and retry."""
     import sqlite3
     from contextlib import closing
 
@@ -4853,7 +4885,9 @@ def test_dr2_r17_p2_expiry_during_hook_never_revives_superseded_session_grant(
 
     monkeypatch.setenv("TOKENPAK_GUARD_PENDING_TTL", "2")
     mini_req = _request("Mini report.", model="gpt-4o-mini")
-    assert _error(r.post(mini_req))["type"] == SOFT
+    mini_err = _error(r.post(mini_req))
+    assert mini_err["type"] == SOFT
+    mini_pid = mini_err["pending_id"]
     monkeypatch.setenv("TOKENPAK_GUARD_PENDING_TTL", "600")
 
     state["active"] = True
@@ -4864,11 +4898,33 @@ def test_dr2_r17_p2_expiry_during_hook_never_revives_superseded_session_grant(
         model="gpt-4o-mini",
     )
     resp = r.post(merged)
+    first_err = _error(resp)
     assert resp.status_code == 402
     assert r.sent == []
+    new_pid = first_err["pending_id"]
+    assert new_pid and new_pid != mini_pid
     with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        rows = db.execute(
+            "SELECT pending_id, model, status FROM pending_requests ORDER BY rowid"
+        ).fetchall()
         grants = db.execute("SELECT count(*) FROM context_approvals").fetchone()[0]
+    assert rows == [(mini_pid, "gpt-4o-mini", "discarded"), (new_pid, "gpt-4o", "pending")]
     assert grants == 0
+
+    # Identical retry must never revive superseded block-0 allow=session or consume new_pid.
+    state["delay"] = 0.0
+    retry = r.post(merged)
+    retry_err = _error(retry)
+    assert retry.status_code == 402
+    assert retry_err["pending_id"] == new_pid
+    assert r.sent == []
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        rows_after = db.execute(
+            "SELECT pending_id, model, status FROM pending_requests ORDER BY rowid"
+        ).fetchall()
+        grants_after = db.execute("SELECT count(*) FROM context_approvals").fetchone()[0]
+    assert rows_after == [(mini_pid, "gpt-4o-mini", "discarded"), (new_pid, "gpt-4o", "pending")]
+    assert grants_after == 0
 
 
 @pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
@@ -4876,7 +4932,7 @@ def test_dr2_r17_p2_expiry_during_hook_never_revives_superseded_session_grant(
 def test_dr2_r17_p3_concurrent_cancel_in_hook_never_revives_superseded_block0(
     rig, monkeypatch: pytest.MonkeyPatch, reservations: str, scenario: str
 ):
-    """Cancelling mini hold mid-hook never revives block-0 [TPK: cancel]/[TPK: allow=session]."""
+    """Cancelling mini hold mid-hook never revives block-0 cancel/allow=session on first or retry."""
     import sqlite3
     import threading
     from contextlib import closing
@@ -4927,10 +4983,15 @@ def test_dr2_r17_p3_concurrent_cancel_in_hook_never_revives_superseded_block0(
     state["rig"] = r
 
     mini_req = _request("Mini report.", model="gpt-4o-mini")
-    assert _error(r.post(mini_req))["type"] == SOFT
+    mini_err = _error(r.post(mini_req))
+    assert mini_err["type"] == SOFT
+    mini_pid = mini_err["pending_id"]
+    target_pid = ""
     if scenario == "cancel-with-target":
         gpt4o_req = _request("Unrelated GPT-4o report.", model="gpt-4o")
-        assert _error(r.post(gpt4o_req))["type"] == SOFT
+        target_err = _error(r.post(gpt4o_req))
+        assert target_err["type"] == SOFT
+        target_pid = target_err["pending_id"]
 
     state["active"] = True
     lead = "[TPK: cancel] " if scenario == "cancel-with-target" else "[TPK: allow=session] "
@@ -4940,19 +5001,43 @@ def test_dr2_r17_p3_concurrent_cancel_in_hook_never_revives_superseded_block0(
         model="gpt-4o-mini",
     )
     resp = r.post(merged)
+    first_err = _error(resp)
     assert state["cancel_status"] == 200
     assert resp.status_code == 402
     assert r.sent == []
 
     with closing(sqlite3.connect(r.dir / "guard.db")) as db:
-        by_model = dict(db.execute("SELECT model, status FROM pending_requests").fetchall())
+        rows = db.execute(
+            "SELECT pending_id, model, status FROM pending_requests ORDER BY rowid"
+        ).fetchall()
         grants = db.execute("SELECT count(*) FROM context_approvals").fetchone()[0]
 
     if scenario == "cancel-with-target":
-        assert by_model == {"gpt-4o-mini": "discarded", "gpt-4o": "pending"}
+        assert first_err["pending_id"] == target_pid
+        assert rows == [(mini_pid, "gpt-4o-mini", "discarded"), (target_pid, "gpt-4o", "pending")]
+        expected_pid = target_pid
     else:
         assert grants == 0
-        assert by_model["gpt-4o-mini"] == "discarded"
+        expected_pid = first_err["pending_id"]
+        assert expected_pid and expected_pid != mini_pid
+        assert rows == [(mini_pid, "gpt-4o-mini", "discarded"), (expected_pid, "gpt-4o", "pending")]
+
+    # Identical retry must never revive superseded block-0 cancel or allow=session.
+    retry = r.post(merged)
+    retry_err = _error(retry)
+    assert retry.status_code == 402
+    assert retry_err["pending_id"] == expected_pid
+    assert r.sent == []
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        rows_after = db.execute(
+            "SELECT pending_id, model, status FROM pending_requests ORDER BY rowid"
+        ).fetchall()
+        grants_after = db.execute("SELECT count(*) FROM context_approvals").fetchone()[0]
+    assert rows_after == [
+        (mini_pid, "gpt-4o-mini", "discarded"),
+        (expected_pid, "gpt-4o", "pending"),
+    ]
+    assert grants_after == 0
 
 
 @pytest.mark.parametrize("case", ["bare-ceiling", "session-grant-balance"])
@@ -5126,3 +5211,251 @@ def test_dr2_r17_p6_cached_enabled_config_cannot_override_disabled_live_guard(
     assert b"Original held report." not in r.sent[0]
     assert json.loads(r.sent[0])["messages"][-1]["content"] == "yes"
     assert r.holds == ["pending"]
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 18 regressions:
+#   P1-1: single-use merged approval fingerprint stays identical between
+#         default and wrapped evaluators even when block 0 has a superseded
+#         directive ([TPK: reason=original])
+#   P1-2: retrying a merged reply after inbound hold discard never revives
+#         superseded block-0 directives, and retrying a rejected oversized
+#         late approval (earlier_hold_expired) never releases its replacement
+#         hold
+#   P2-1: expired inbound merged replies switched to a target model with an
+#         existing active hold preserve that hold (reprompting its pending_id)
+#         instead of creating duplicate pending target-model rows
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize(
+    "sequence",
+    ["default-to-wrapped", "wrapped-to-default"],
+)
+def test_dr2_r18_p1_single_use_merged_approval_consistent_across_evaluators(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, sequence: str
+):
+    """Same merged [TPK: reason=original] + [TPK: allow=once] reply cannot release two holds."""
+    import sqlite3
+    from contextlib import closing
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    orig_eval = guard.evaluate
+
+    def _set_wrapped(enabled: bool) -> None:
+        if enabled:
+            _wrap_evaluate(monkeypatch)
+        else:
+            monkeypatch.setattr(guard, "evaluate", orig_eval)
+
+    # Hold question 1 (distinct payload via max_tokens=128) and approve with merged reply.
+    q1 = _request("Shared report.", model="gpt-4o")
+    q1["max_tokens"] = 128
+    q1_err = _error(r.post(q1))
+    assert q1_err["type"] == SOFT
+    q1_pid = q1_err["pending_id"]
+
+    merged = _merged_blocks_request(
+        "[TPK: reason=original] " + q1["messages"][-1]["content"],
+        "[TPK: allow=once] go",
+        model="gpt-4o",
+    )
+
+    _set_wrapped(sequence == "wrapped-to-default")
+    first_reply = r.post(merged)
+    assert first_reply.status_code == 200
+    assert len(r.sent) == 1
+    assert json.loads(r.sent[0])["max_tokens"] == 128
+    r.sent.clear()
+
+    # Hold question 2 (distinct payload via max_tokens=256) and replay the EXACT same merged reply
+    # using the other evaluator: must be refused (402) and leave q2 pending.
+    _set_wrapped(False)
+    q2 = _request("Shared report.", model="gpt-4o")
+    q2["max_tokens"] = 256
+    q2_err = _error(r.post(q2))
+    assert q2_err["type"] == SOFT
+    q2_pid = q2_err["pending_id"]
+    assert q2_pid != q1_pid
+
+    _set_wrapped(sequence == "default-to-wrapped")
+    second_reply = r.post(merged)
+    assert second_reply.status_code == 402
+    assert r.sent == []
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        rows = db.execute(
+            "SELECT pending_id, status FROM pending_requests ORDER BY rowid"
+        ).fetchall()
+    assert rows == [(q1_pid, "consumed"), (q2_pid, "pending")]
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "wrapped-same-model-reason-allow-once",
+        "wrapped-same-model-session-yes",
+        "wrapped-switched-plain-yes",
+        "default-same-model-session-yes",
+    ],
+)
+def test_dr2_r18_p2_oversized_late_approval_retry_never_releases_replacement_hold(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, case: str
+):
+    """Identical retry of an oversized late approval (earlier_hold_expired) stays held."""
+    import sqlite3
+    from contextlib import closing
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    switched = case == "wrapped-switched-plain-yes"
+    if not case.startswith("default-"):
+        _wrap_evaluate(monkeypatch)
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, target_model="gpt-4o") if switched else None)
+
+    hold_model = "gpt-4o-mini" if switched else "gpt-4o"
+    first_req = _request("Original report.", model=hold_model)
+    first_err = _error(r.post(first_req))
+    assert first_err["type"] == SOFT
+    first_pid = first_err["pending_id"]
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute(
+            "UPDATE pending_requests SET expires_at = ? WHERE pending_id = ?",
+            (time.time() - 60, first_pid),
+        )
+        db.commit()
+
+    # Grow by >10% of gpt-4o's 128k context window (~15k tokens).
+    huge = "Extra grown context payload. " * 2600
+    base_text = first_req["messages"][-1]["content"]
+    if case == "wrapped-same-model-reason-allow-once":
+        merged = _request(model=hold_model)
+        merged["messages"][-1]["content"] = [
+            {"type": "text", "text": "[TPK: reason=original] " + base_text},
+            {"type": "text", "text": huge},
+            {"type": "text", "text": "[TPK: allow=once] go"},
+        ]
+    elif case in ("wrapped-same-model-session-yes", "default-same-model-session-yes"):
+        merged = _request(model=hold_model)
+        merged["messages"][-1]["content"] = [
+            {"type": "text", "text": "[TPK: allow=session] " + base_text},
+            {"type": "text", "text": huge},
+            {"type": "text", "text": "yes"},
+        ]
+    else:
+        active["on"] = True
+        merged = _request(model=hold_model)
+        merged["messages"][-1]["content"] = [
+            {"type": "text", "text": base_text},
+            {"type": "text", "text": huge},
+            {"type": "text", "text": "yes"},
+        ]
+
+    first_late = r.post(merged)
+    first_late_err = _error(first_late)
+    assert first_late.status_code == 402
+    assert first_late_err["reason"] == "earlier_hold_expired"
+    replacement_pid = first_late_err["pending_id"]
+    assert replacement_pid and replacement_pid != first_pid
+    assert r.sent == []
+
+    retry = r.post(merged)
+    retry_err = _error(retry)
+    assert retry.status_code == 402
+    assert retry_err["pending_id"] == replacement_pid
+    assert r.sent == []
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        pending_rows = db.execute(
+            "SELECT pending_id, model, status FROM pending_requests "
+            "WHERE status = 'pending' ORDER BY rowid"
+        ).fetchall()
+        grants = db.execute("SELECT count(*) FROM context_approvals").fetchone()[0]
+    assert pending_rows == [(replacement_pid, "gpt-4o", "pending")]
+    assert grants == 0
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("reply_kind", ["plain", "max-2k-tokens"])
+def test_dr2_r18_p3_expired_merged_reply_preserves_target_hold_without_duplicates(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, reply_kind: str
+):
+    """Switching an ambiguous merged reply off an expired mini hold preserves active 4o hold."""
+    import sqlite3
+    from contextlib import closing
+
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, target_model="gpt-4o"))
+
+    mini_req = _request("Mini report.", model="gpt-4o-mini")
+    mini_err = _error(r.post(mini_req))
+    assert mini_err["type"] == SOFT
+    mini_pid = mini_err["pending_id"]
+
+    gpt4o_req = _request("Unrelated GPT-4o report.", model="gpt-4o")
+    target_err = _error(r.post(gpt4o_req))
+    assert target_err["type"] == SOFT
+    target_pid = target_err["pending_id"]
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute(
+            "UPDATE pending_requests SET expires_at = ? WHERE pending_id = ?",
+            (time.time() - 60, mini_pid),
+        )
+        db.commit()
+
+    active["on"] = True
+    second_block = (
+        "Translate the new report."
+        if reply_kind == "plain"
+        else "[TPK: max=2k_tokens] Translate the new report."
+    )
+    merged = _merged_blocks_request(
+        mini_req["messages"][-1]["content"],
+        second_block,
+        model="gpt-4o-mini",
+    )
+
+    for _ in range(2):
+        resp = r.post(merged)
+        err = _error(resp)
+        assert resp.status_code == 402
+        assert err["type"] == REPROMPT
+        assert err["pending_id"] == target_pid
+        assert r.sent == []
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+            rows = db.execute(
+                "SELECT pending_id, model, status FROM pending_requests ORDER BY rowid"
+            ).fetchall()
+        assert rows == [(mini_pid, "gpt-4o-mini", "discarded"), (target_pid, "gpt-4o", "pending")]
+
+    # A subsequent yes consumes the original target hold, leaving zero pending rows.
+    active["on"] = False
+    approve = r.post(_request(messages=[{"role": "user", "content": "yes"}], model="gpt-4o"))
+    assert approve.status_code == 200
+    assert len(r.sent) == 1
+    assert b"Unrelated GPT-4o report." in r.sent[0]
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        pending_after = db.execute(
+            "SELECT pending_id, model, status FROM pending_requests WHERE status = 'pending'"
+        ).fetchall()
+    assert pending_after == []

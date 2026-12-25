@@ -279,6 +279,40 @@ class ContextApprovals:
                 (key, reply_hash, time.time()),
             )
 
+    def mark_superseded_lead(self, session_scope_key: str, lead_turn: str, reply_at: int) -> None:
+        """Record that block 0's directive in ``lead_turn`` was superseded at ``reply_at``."""
+        if not session_scope_key or not lead_turn or reply_at <= 0:
+            return
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
+                (session_scope_key, f"superseded_lead:{lead_turn}:{reply_at}", time.time()),
+            )
+
+    def superseded_reply_at(self, session_scope_key: str, lead_turn: str) -> int:
+        """Return the recorded ``reply_at`` (> 0) if block 0 in ``lead_turn`` was superseded."""
+        if not session_scope_key or not lead_turn:
+            return 0
+        prefix = f"superseded_lead:{lead_turn}:"
+        row = _sqlite.query_one(
+            self.path,
+            "SELECT reply_hash FROM expired_approval_uses "
+            "WHERE scope_key = ? AND reply_hash LIKE ? "
+            "ORDER BY used_at DESC LIMIT 1",
+            (session_scope_key, f"{prefix}%"),
+            (_ensure_schema,),
+        )
+        if row is None:
+            return 0
+        raw = row[0] if not isinstance(row, sqlite3.Row) else row["reply_hash"]
+        if isinstance(raw, str) and raw.startswith(prefix):
+            try:
+                value = int(raw[len(prefix) :])
+                return value if value > 0 else 0
+            except ValueError:
+                return 0
+        return 0
+
     @staticmethod
     def _answered_another(conn: sqlite3.Connection, key: str, answer: tuple[str, str]) -> bool:
         found = conn.execute(
