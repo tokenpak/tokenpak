@@ -283,10 +283,12 @@ def _has_requests(path: Path) -> bool:
 def _same_path(left: Path, right: Path) -> bool:
     """True when *left* and *right* identify the same database as opened by the OS.
 
-    Configured Guard paths are lexically normalized at resolution time (matching
-    ``_sqlite._key``) before reaching this check, whereas raw ledger/journal paths
-    are opened directly by the OS. Checking raw OS identity (``os.stat`` with
-    non-zero inodes, then ``Path.resolve(strict=False)``) handles both directions:
+    All Guard-side paths (env, config, and default) are lexically normalized via
+    ``_guard_path._expand_guard_path`` (matching ``_sqlite._key``) before reaching
+    this check, whereas raw ledger/journal paths are opened directly by the OS.
+    Checking raw OS identity (``os.stat`` with non-zero inodes, then
+    ``Path.resolve(strict=False)``, reserving lexical ``abspath`` strictly for
+    resolution failures) handles both directions:
     - Guard YAML ``/a/link/../guard.db`` -> normalized to ``/a/guard.db`` != ``/b/guard.db``
     - Ledger ``/a/link/../monitor.db`` -> OS identity ``/b/monitor.db`` == Guard ``/b/monitor.db``
     """
@@ -298,18 +300,17 @@ def _same_path(left: Path, right: Path) -> bool:
         # Only trust (st_dev, st_ino) identity when both inodes are non-zero (avoids 0-inode VFS collisions).
         if st_left.st_ino != 0 and st_right.st_ino != 0:
             return os.path.samestat(st_left, st_right)
-    with contextlib.suppress(OSError, RuntimeError):
-        if os.path.normcase(str(left.resolve(strict=False))) == os.path.normcase(
-            str(right.resolve(strict=False))
-        ):
-            return True
-    raw_left, raw_right = str(left), str(right)
-    if not raw_left.startswith("\\\\") and not raw_right.startswith("\\\\"):
-        if os.path.normcase(os.path.abspath(raw_left)) == os.path.normcase(
-            os.path.abspath(raw_right)
-        ):
-            return True
-    return False
+    try:
+        resolved_left = left.resolve(strict=False)
+        resolved_right = right.resolve(strict=False)
+    except (OSError, RuntimeError):
+        raw_left, raw_right = str(left), str(right)
+        if not raw_left.startswith("\\\\") and not raw_right.startswith("\\\\"):
+            return os.path.normcase(os.path.abspath(raw_left)) == os.path.normcase(
+                os.path.abspath(raw_right)
+            )
+        return False
+    return os.path.normcase(str(resolved_left)) == os.path.normcase(str(resolved_right))
 
 
 def _probe_ledger_file() -> tuple[Optional[Path], Optional[str]]:
