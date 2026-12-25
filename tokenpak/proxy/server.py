@@ -4371,9 +4371,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                         _sg_replay_refusal = _ref
                                         return _ref
                                 elif not _ctx.spent:
+                                    # Prefer the unnormalized original directive's
+                                    # reroute choice (which keeps limit_only=False
+                                    # when unspent) so fresh-turn ceiling
+                                    # normalization never drops an explicit skip.
                                     held_route._remember_skip(
                                         _sg_route,
-                                        _ctx.tip_directive or _sg_bodies.limits.tip_directive,
+                                        _sg_bodies.limits.tip_directive or _ctx.tip_directive,
                                     )
                                 return None
 

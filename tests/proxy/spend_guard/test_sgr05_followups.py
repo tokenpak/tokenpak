@@ -1495,3 +1495,88 @@ def test_dr2_r4_expire_old_sweep_then_costly_no_under_enforce_cancels_and_revoke
     assert (r.holds, r.sent, r.handoffs) == (["discarded"], [], [])
     assert not approvals.active(key)
     assert r.audits[-1] == "cancel"
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 5 regressions:
+#   1. Standalone max=$5 / max=100k_tokens with reroute=skip never bypasses fresh hold
+#   2. Combined approval + ceiling + reroute=skip retains stored reroute skip
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["advise", "enforce"])
+@pytest.mark.parametrize(
+    "directive",
+    ["[TPK: max=$5 reroute=skip]", "[TPK: max=100k_tokens reroute=skip]"],
+    ids=["max-usd", "max-tokens"],
+)
+def test_dr2_r5_fresh_wrapped_max_ceiling_with_reroute_skip_still_holds(
+    rig, monkeypatch: pytest.MonkeyPatch, mode: str, directive: str
+):
+    """Standalone max ceilings with reroute=skip do not bypass a fresh spend hold."""
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+    r = rig()
+
+    resp = r.post(_request(f"{directive} Go on."))
+    error = _error(resp)
+    assert error["type"] == SOFT
+    assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
+    assert "tip_bypass" not in r.audits
+    assert r.audits[-1] == "block"
+    route = json.loads(r.rows("pending_requests", "held_route")[0])
+    assert route[3:] == ["reroute=skip"]
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+
+    # Subsequent 'yes' releases the hold without a second reroute pause.
+    yes = r.post(_request(messages=[{"role": "user", "content": "yes"}]))
+    assert yes.status_code == 200
+    assert (r.holds, r.sent, r.handoffs) == (["consumed"], [stored], [])
+
+
+def test_dr2_r5_fresh_wrapped_breached_max_ceiling_with_reroute_skip_still_blocks_on_ceiling(
+    rig, monkeypatch: pytest.MonkeyPatch
+):
+    """A breached max ceiling with reroute=skip still blocks with projected_exceeds_tip_ceiling."""
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    r = rig()
+
+    resp = r.post(_request("[TPK: max=$0.0001 reroute=skip] Go on."))
+    error = _error(resp)
+    assert error["type"] == SOFT
+    assert error["reason"] == "projected_exceeds_tip_ceiling"
+    assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
+
+
+@pytest.mark.parametrize(
+    "directive",
+    [
+        "[TPK: allow=once max=$5 reroute=skip]",
+        "[TPK: allow=once max=100k_tokens reroute=skip]",
+        "[TPK: bypass max=$5 reroute=skip]",
+        "[TPK: bypass max=100k_tokens reroute=skip]",
+    ],
+    ids=["allow-once-usd", "allow-once-tokens", "bypass-usd", "bypass-tokens"],
+)
+def test_dr2_r5_combined_approval_and_ceiling_preserves_stored_reroute_skip(
+    rig, monkeypatch: pytest.MonkeyPatch, directive: str
+):
+    """Combined approval + ceiling + reroute=skip keeps the explicit skip on the new hold."""
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    r = rig()
+
+    first = r.post(_request(f"{directive} Go on."))
+    assert _error(first)["type"] == SOFT
+    assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
+    route = json.loads(r.rows("pending_requests", "held_route")[0])
+    assert route[3:] == ["reroute=skip"]
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+
+    yes = r.post(_request(messages=[{"role": "user", "content": "yes"}]))
+    assert yes.status_code == 200
+    assert (r.holds, r.sent, r.handoffs) == (["consumed"], [stored], [])
