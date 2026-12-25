@@ -372,13 +372,19 @@ def _cleanup_abandoned_stages(
 
 
 def _requires_authorization_export(pak: Mapping[str, Any]) -> bool:
-    """Whether *pak* carries authorization-controlled changes requiring reader gating."""
+    """Whether *pak* carries authorization or render-truncation controls requiring reader gating."""
     if not isinstance(pak, Mapping):
         return False
     if "authorization_control" in pak:
         return True
     meta = pak.get("reroute_metadata")
-    return isinstance(meta, Mapping) and meta.get("objective_reason") == "instructions_changed"
+    if not isinstance(meta, Mapping):
+        return False
+    return (
+        meta.get("objective_reason") == "instructions_changed"
+        or meta.get("request_truncated") is True
+        or meta.get("objective_shortened") is True
+    )
 
 
 def _is_finite_timestamp(value: Any) -> bool:
@@ -839,6 +845,31 @@ def _load_verified_seed_file(
         return None
 
 
+def _commit_record_matches_attempt(
+    rec: Mapping[str, Any],
+    *,
+    current_generation: int,
+    stage_nonce: str,
+    seed_digest: str,
+    confirmation_digest: str,
+    destination: str,
+    expires_at: float,
+    store_fingerprint: str,
+) -> bool:
+    """Verify every field of a recovered SQLite commit record matches this exact attempt."""
+    return (
+        rec.get("nonce") == stage_nonce
+        and rec.get("generation") == current_generation
+        and rec.get("seed_digest") == seed_digest
+        and rec.get("confirmation_digest") == confirmation_digest
+        and rec.get("destination") == destination
+        and _is_finite_timestamp(rec.get("expires_at"))
+        and float(rec["expires_at"]) == float(expires_at)
+        and rec.get("store_fingerprint") == store_fingerprint
+        and _is_finite_timestamp(rec.get("committed_at"))
+    )
+
+
 def _resolve_verified_artifact(
     final_path: Path,
     stage_path: Optional[Path],
@@ -1149,12 +1180,11 @@ def confirm_held_transfer(
         )
     except Exception:
         # Never blindly delete our stage file: SQLite COMMIT may have succeeded before
-        # the exception surfaced. Re-check SQLite safely.
+        # the exception surfaced. Re-check SQLite safely and validate the FULL binding.
         try:
-            current_row = store.get_by_id(pending.pending_id)
+            found_after = store._get_with_generation(pending.pending_id)
             win_state, win_rec = store._get_transfer_commit_record(pending.pending_id)
         except Exception:
-            # Outcome is genuinely unknown: keep stage file on disk and report explicitly.
             return TransferResult(
                 status="rejected",
                 reason="commit_outcome_unknown",
@@ -1164,18 +1194,19 @@ def confirm_held_transfer(
                 generation=current_generation,
                 seed_retrievable=False,
             )
-        if (
-            current_row is not None
-            and current_row.status == "transferred"
-            and win_state == "valid"
-            and win_rec is not None
-            and win_rec.get("nonce") == stage_nonce
-        ):
-            # Commit affirmatively succeeded for THIS attempt's nonce: continue cleanly
-            # into Phase 3 & Phase 4 promotion, delivery, and status persistence.
-            committed_ok = True
-            tx_committed_at = float(win_rec["committed_at"])
-        elif current_row is not None and current_row.status != "transferred":
+        if found_after is None:
+            # Row disappeared or unreadable: ambiguous outcome -> preserve staging!
+            return TransferResult(
+                status="rejected",
+                reason="commit_outcome_unknown",
+                hold_id=binding.hold_id,
+                destination=dest,
+                seed_digest=actual_digest,
+                generation=current_generation,
+                seed_retrievable=False,
+            )
+        current_row, current_gen_after = found_after
+        if current_row.status != "transferred":
             # Affirmative proof of loss: hold is NOT transferred.
             try:
                 stage_path.unlink(missing_ok=True)
@@ -1190,30 +1221,53 @@ def confirm_held_transfer(
                 generation=current_generation,
                 seed_retrievable=False,
             )
-        elif (
-            current_row is not None
-            and current_row.status == "transferred"
-            and win_state == "valid"
-            and win_rec is not None
-            and win_rec.get("nonce") != stage_nonce
-        ):
-            # Affirmative proof of loss: a valid commit record names a different winner.
-            try:
-                stage_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            return TransferResult(
-                status="rejected",
-                reason="hold_unavailable",
-                hold_id=binding.hold_id,
-                destination=dest,
-                seed_digest=actual_digest,
-                generation=current_generation,
-                seed_retrievable=False,
-            )
+        if win_state == "valid" and win_rec is not None:
+            if win_rec.get("nonce") != stage_nonce:
+                # Affirmative proof of loss: a valid commit record names a different winner.
+                try:
+                    stage_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return TransferResult(
+                    status="rejected",
+                    reason="hold_unavailable",
+                    hold_id=binding.hold_id,
+                    destination=dest,
+                    seed_digest=actual_digest,
+                    generation=current_generation,
+                    seed_retrievable=False,
+                )
+            if (
+                current_gen_after == current_generation
+                and float(current_row.expires_at) == float(binding.expires_at)
+                and _commit_record_matches_attempt(
+                    win_rec,
+                    current_generation=current_gen_after,
+                    stage_nonce=stage_nonce,
+                    seed_digest=actual_digest,
+                    confirmation_digest=expected_conf_digest,
+                    destination=dest,
+                    expires_at=binding.expires_at,
+                    store_fingerprint=store_fp,
+                )
+            ):
+                # Full recovered binding matches THIS attempt: continue into Phase 3 & Phase 4.
+                committed_ok = True
+                tx_committed_at = float(win_rec["committed_at"])
+            else:
+                # Recovered binding disagrees on expiry/generation/fingerprint/digests:
+                # preserve staging, skip delivery, and report commit_outcome_unknown!
+                return TransferResult(
+                    status="rejected",
+                    reason="commit_outcome_unknown",
+                    hold_id=binding.hold_id,
+                    destination=dest,
+                    seed_digest=actual_digest,
+                    generation=current_generation,
+                    seed_retrievable=False,
+                )
         else:
-            # Ambiguous outcome (missing row, or transferred with absent/invalid commit
-            # metadata): PRESERVE staging file and report commit_outcome_unknown!
+            # Transferred with absent or invalid commit metadata: preserve staging!
             return TransferResult(
                 status="rejected",
                 reason="commit_outcome_unknown",
@@ -1444,6 +1498,16 @@ def retrieve_committed_transfer(
     commit_state, commit_rec = store._get_transfer_commit_record(hold_id)
     if commit_state == "invalid":
         return None
+    commit_fp = (
+        commit_rec.get("store_fingerprint")
+        if commit_state == "valid" and commit_rec is not None
+        else None
+    )
+    if commit_fp is not None and commit_fp != store_fp:
+        # Commit record belongs to another SQLite store path (e.g., cloned DB);
+        # refuse to read, promote, or clean up another store's artifacts!
+        return None
+
     winning_nonce = (
         commit_rec["nonce"]
         if commit_state == "valid"
@@ -1453,6 +1517,7 @@ def retrieve_committed_transfer(
         else None
     )
 
+    allow_legacy_paths = commit_state == "absent" or (commit_state == "valid" and commit_fp is None)
     active_final_path = final_path
     active_status_path = status_path
     data = _load_verified_seed_file(
@@ -1463,15 +1528,15 @@ def retrieve_committed_transfer(
         commit_state=commit_state,
         expected_commit=commit_rec,
     )
-    if data is None and commit_state == "absent":
-        # Legacy nonce-less transfer stored under pre-namespaced filename.
+    if data is None and allow_legacy_paths:
+        # Pre-namespacing artifact (either legacy nonce-less or pre-fingerprint nonce-bearing).
         legacy_data = _load_verified_seed_file(
             legacy_final_path,
             hold_id=hold_id,
             pending=pending,
             current_generation=current_generation,
-            commit_state="absent",
-            expected_commit=None,
+            commit_state=commit_state,
+            expected_commit=commit_rec,
         )
         if legacy_data is not None:
             data = legacy_data
@@ -1485,6 +1550,9 @@ def retrieve_committed_transfer(
             stage_candidates.append(
                 _stage_path(hold_id, nonce=winning_nonce, transfer_dir=transfer_dir)
             )
+            if allow_legacy_paths:
+                active_final_path = legacy_final_path
+                active_status_path = legacy_status_path
         else:
             stage_candidates.append(_stage_path(hold_id, nonce=None, transfer_dir=transfer_dir))
             active_final_path = legacy_final_path

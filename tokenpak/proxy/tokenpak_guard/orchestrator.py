@@ -90,7 +90,7 @@ from .contracts import (
 )
 from .estimator import estimate as run_estimate
 from .intent import Intent, approval_fingerprint, approval_turn, has_human_text, parse_intent
-from .pending import PendingStore, hash_request
+from .pending import HoldDataError, PendingStore, hash_request
 from .policy import SpendGuardConfig, decide, load_config
 from .usage_anchor import project_or_none, reply_start
 
@@ -768,6 +768,39 @@ def prepare_inbound(
                             )
                         store.discard_expired(session_id, keep_id=existing.pending_id)
                 else:
+                    if store._has_corrupt_open_hold(session_id):
+                        approvals.revoke_session(
+                            session_scope_key, approval_key, session_id=session_id
+                        )
+                        _audit(
+                            cfg,
+                            "revocation_incomplete",
+                            session_id,
+                            decision_str="block",
+                            reason="corrupt_open_hold_in_session",
+                            pending_id="",
+                            projected_tokens=0,
+                            tip=tip_directive,
+                        )
+                        return InboundGuardResult(
+                            outcome=GuardOutcome(
+                                kind="block",
+                                response_body=json.dumps(
+                                    {
+                                        "error": {
+                                            "type": "tokenpak_guard_cancel_incomplete",
+                                            "message": (
+                                                "Cannot cleanly cancel: an unreadable open hold "
+                                                "exists in this session."
+                                            ),
+                                        }
+                                    }
+                                ).encode("utf-8"),
+                                http_status=402,
+                                pending_id=None,
+                                audit_event="cancel_incomplete",
+                            )
+                        )
                     corrupted = approvals.revoke_session(
                         session_scope_key, approval_key, session_id=session_id
                     )
@@ -795,11 +828,24 @@ def prepare_inbound(
                     tip=tip_directive,
                 )
                 if tip_directive.bare and existing is not None:
+                    # Return HTTP 402 (not 409, which SDKs auto-retry into a false cancel).
                     return InboundGuardResult(
                         outcome=GuardOutcome(
                             kind="block",
-                            response_body=build_pending_waiting(existing),
-                            http_status=409,
+                            response_body=json.dumps(
+                                {
+                                    "error": {
+                                        "type": "tokenpak_guard_hold_already_settled",
+                                        "reason": cancel_race_reason,
+                                        "pending_id": existing.pending_id,
+                                        "message": (
+                                            "Held request was already transferred or settled "
+                                            "and cannot be cancelled."
+                                        ),
+                                    }
+                                }
+                            ).encode("utf-8"),
+                            http_status=402,
                             pending_id=existing.pending_id,
                             audit_event="cancel_race",
                         )
@@ -1806,8 +1852,6 @@ def _admit_final(
                 grant_created_in_tx = bool(claimed and has_persistent_grant)
                 if consumed is None:
                     _cancel_admission()
-                    from .pending import HoldDataError
-
                     try:
                         latest_row = store.get_by_id(scope_replay.pending_id)
                     except HoldDataError:

@@ -248,7 +248,11 @@ class ContextBridge:
             )
             or (
                 isinstance(pak_meta, Mapping)
-                and pak_meta.get("objective_reason") == "instructions_changed"
+                and (
+                    pak_meta.get("objective_reason") == "instructions_changed"
+                    or pak_meta.get("request_truncated") is True
+                    or pak_meta.get("objective_shortened") is True
+                )
             )
         )
         authz_ctrl: Optional[dict[str, Any]] = None
