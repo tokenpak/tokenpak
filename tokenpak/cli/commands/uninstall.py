@@ -259,6 +259,7 @@ def _backup_envs(
     prelisted: Optional[tuple[list[tuple[int, Path]], list[Path]]] = None,
     snapshot_cache: Optional[dict[str, tuple[dict[str, Any], bytes, str]]] = None,
     docs_out: Optional[list[dict[str, Any]]] = None,
+    entries_out: Optional[list[tuple[int, dict[str, Any], dict[str, Any], str]]] = None,
 ) -> "list[dict[str, Any]]":
     """Return the ``env`` of each readable settings snapshot, newest first.
 
@@ -303,12 +304,25 @@ def _backup_envs(
             )
         observed_out[k] = v
 
+    def _cand_ts(path: Path) -> int:
+        suffix = path.suffix[1:]
+        return int(suffix) if suffix.isdigit() else -1
+
     envs = []
     for path in candidates:
         key = _evidence_key(path.name)
         if snapshot_cache is not None and key in snapshot_cache:
             doc, _raw_bytes, digest = snapshot_cache[key]
             _set_obs(key, digest, path.name)
+            if not doc:
+                # R19-B7: An authoritative empty `{}` snapshot terminates this
+                # install cycle; stop before validating older obsolete backups.
+                envs.append({})
+                if docs_out is not None:
+                    docs_out.append(doc)
+                if entries_out is not None:
+                    entries_out.append((_cand_ts(path), doc, {}, path.name))
+                break
             bad_marker = install._malformed_provenance_marker(doc)
             if bad_marker is not None:
                 if strict_listing:
@@ -323,6 +337,8 @@ def _backup_envs(
                 envs.append(env)
                 if docs_out is not None:
                     docs_out.append(doc)
+                if entries_out is not None:
+                    entries_out.append((_cand_ts(path), doc, env, path.name))
             continue
         try:
             is_sym = path.is_symlink()
@@ -373,6 +389,15 @@ def _backup_envs(
         _set_obs(key, digest, path.name)
         if snapshot_cache is not None:
             snapshot_cache[key] = (doc, raw_bytes, digest)
+        if not doc:
+            # R19-B7: An authoritative empty `{}` snapshot terminates this
+            # install cycle; stop before validating older obsolete backups.
+            envs.append({})
+            if docs_out is not None:
+                docs_out.append(doc)
+            if entries_out is not None:
+                entries_out.append((_cand_ts(path), doc, {}, path.name))
+            break
         bad_marker = install._malformed_provenance_marker(doc)
         if bad_marker is not None:
             if strict_listing:
@@ -387,6 +412,8 @@ def _backup_envs(
             envs.append(env)
             if docs_out is not None:
                 docs_out.append(doc)
+            if entries_out is not None:
+                entries_out.append((_cand_ts(path), doc, env, path.name))
     return envs
 
 
@@ -518,18 +545,6 @@ def _pinned_backup_envs(
             o_stamp = install._openai_route_stamp(doc)
             if o_stamp is not None:
                 return o_stamp
-            env_doc = doc.get("env")
-            if isinstance(env_doc, dict):
-                if install._owns_openai_base_url(env_doc):
-                    return install._routing_backup_stamp(doc)
-                raw_openai = env_doc.get("OPENAI_BASE_URL")
-                has_nonempty = isinstance(raw_openai, str) and bool(raw_openai.strip())
-                if not has_nonempty:
-                    # R17-B1: Follow linked Claude provenance behind an absent
-                    # OpenAI hop so conflicting earlier OpenAI gateways cannot
-                    # be concealed behind absence.
-                    return install._routing_backup_stamp(doc)
-            return None
         return install._routing_backup_stamp(doc)
 
     initial_stamp = (
@@ -605,29 +620,17 @@ def _pinned_backup_envs(
             )
         return doc, raw_bytes
 
-    def _channel_has_tpk_provenance(
+    def _channel_is_managed(
         doc: dict[str, Any],
         env_dict: dict[str, Any],
         url_key: str,
     ) -> bool:
-        """Channel-orthogonal check for TokenPak routing/provenance on *doc*.
-
-        - Anthropic provenance includes default-8766 routing even when
-          ``TOKENPAK_INSTALLED_BASE_URL`` is omitted (R18-B5) and ignores
-          OpenAI-only routing (R18-B8).
-        - OpenAI provenance checks OpenAI-channel markers when separately pinned
-          (R10-N1 / R18-B6), and also recognizes shared Claude provenance in
-          pre-R13 unified histories where ``not openai_only`` (R18-B1).
-        """
+        """Strictly channel-orthogonal check for explicit TokenPak management on *doc*."""
         if url_key == "OPENAI_BASE_URL":
-            if (
+            return (
                 install._owns_openai_base_url(env_dict)
                 or install._INSTALLED_OPENAI_BASE_URL_KEY in env_dict
                 or install._openai_route_stamp(doc) is not None
-            ):
-                return True
-            return not openai_only and (
-                install._routing_backup_stamp(doc) is not None or _owns_base_url(env_dict)
             )
         return (
             _owns_base_url(env_dict)
@@ -635,8 +638,17 @@ def _pinned_backup_envs(
             or install._routing_backup_stamp(doc) is not None
         )
 
+    def _has_claude_provenance(doc: dict[str, Any], env_dict: dict[str, Any]) -> bool:
+        return (
+            _owns_base_url(env_dict)
+            or install._INSTALLED_BASE_URL_KEY in env_dict
+            or install._routing_backup_stamp(doc) is not None
+        )
+
     chain: list[dict[str, Any]] = []
-    chain_docs: list[dict[str, Any]] = []
+    # Active-cycle timeline entries: (timestamp, full_doc, env_dict, source_name)
+    # Ordered chronologically in Step 3a for monotonic latch validation.
+    timeline_entries: list[tuple[int, dict[str, Any], dict[str, Any], str]] = []
     # Each entry: (node_doc, upper_ts, hop_stamp, lower_doc)
     interval_nodes: list[tuple[dict[str, Any], Optional[int], str, dict[str, Any]]] = []
     seen: set[str] = set()
@@ -644,13 +656,20 @@ def _pinned_backup_envs(
     cursor_stamp_int: Optional[int] = None
     min_stamp: Optional[int] = None
     live_routed = set(_routing_keys(data.get("env")))
+    tracks_openai = openai_only or ("OPENAI_BASE_URL" in tracked_url_keys)
     unverified_openai_stamps: list[str] = []
+    retained_digests: dict[str, tuple[str, str]] = {}
 
     failed = False
     try:
         # 1. Always walk and verify the entire pinned routing chain first.
         while True:
             hop = _hop_stamp(cursor)
+            cur_source = (
+                settings_path.name
+                if cursor_stamp_int is None
+                else f"{settings_path.name}.bak.{cursor_stamp_int}"
+            )
             try:
                 if openai_only:
                     recorded_digests = install._openai_recorded_digests(cursor)
@@ -660,23 +679,28 @@ def _pinned_backup_envs(
                             recorded_digests[hop] = claude_d
                 else:
                     recorded_digests = install._all_recorded_digests(cursor)
+                    if tracks_openai:
+                        # R19-B2: Also enforce digest-bearing OpenAI receipts encountered
+                        # during unified Claude traversal.
+                        for d_stamp, d_hash in install._openai_recorded_digests(cursor).items():
+                            _record_expected_digest(d_stamp, d_hash, cur_source)
+                            retained_digests[d_stamp] = (d_hash, cur_source)
             except install._ModeRecoveryError as exc:
                 raise _ambiguous(str(exc), settings_path.name) from exc
             for d_stamp, d_hash in recorded_digests.items():
                 _record_expected_digest(d_stamp, d_hash, f"{settings_path.name}.bak.{d_stamp}")
+            if tracks_openai:
+                # R18-B2 / R19-B2: Track ANY nonzero stamp-only OpenAI route receipt
+                # encountered along EITHER traversal (openai_only=True or False).
+                o_ev = install._openai_route_evidence(cursor)
+                if o_ev is not None and o_ev[0] != "0" and o_ev[0] not in o_ev[1]:
+                    unverified_openai_stamps.append(o_ev[0])
             if hop is None:
                 break
-            if (
-                openai_only
-                and hop != "0"
-                and install._openai_route_stamp(cursor) == hop
-                and hop not in expected_digests
-            ):
-                unverified_openai_stamps.append(hop)
             if hop == "0":
                 interval_nodes.append((cursor, cursor_stamp_int, "0", {}))
                 chain.append({})
-                chain_docs.append({})
+                timeline_entries.append((0, {}, {}, settings_path.name))
                 break
             bak_name = f"{settings_path.name}.bak.{hop}"
             if hop in seen:
@@ -693,37 +717,19 @@ def _pinned_backup_envs(
                         f"pinned backup {bak.name} was modified after installation", bak.name
                     )
                 verified_digests.add(hop)
-            # R16-B1 / R17-B4 / R18-B1 / R18-B8: Reject any chain hop that captured
-            # a non-empty unowned temporary gateway inside that channel's TokenPak history.
-            cur_routed = set(_routing_keys(cursor.get("env")))
-            next_env = next_cursor.get("env")
-            next_env_dict = next_env if isinstance(next_env, dict) else {}
-            next_routed = set(_routing_keys(next_env_dict))
-            for url_key in tracked_url_keys:
-                if url_key not in (live_routed | cur_routed) or url_key in next_routed:
-                    continue
-                raw_url = next_env_dict.get(url_key)
-                has_nonempty_unowned_url = isinstance(raw_url, str) and bool(raw_url.strip())
-                if has_nonempty_unowned_url and _channel_has_tpk_provenance(
-                    next_cursor, next_env_dict, url_key
-                ):
-                    raise _ambiguous(
-                        f"backup {bak.name} captured an unrouted {url_key} inside a "
-                        "TokenPak-routed history",
-                        bak.name,
-                    )
             interval_nodes.append((cursor, cursor_stamp_int, hop, next_cursor))
             cursor = next_cursor
             cursor_stamp_int = hop_int
             bak_env = cursor.get("env")
-            chain.append(bak_env if isinstance(bak_env, dict) else {})
-            chain_docs.append(cursor)
+            bak_env_dict = bak_env if isinstance(bak_env, dict) else {}
+            chain.append(bak_env_dict)
+            timeline_entries.append((hop_int, cursor, bak_env_dict, bak.name))
 
         # 1b. R8-B5: Every recorded nonzero digest (both first_hash and latest_hash)
         # must have been checked against the exact backup bytes AND linked from the
         # active backup chain before consulting any fallback snapshots or returning.
         for stamp, expected_hash in expected_digests.items():
-            if stamp in verified_digests:
+            if stamp in verified_digests or stamp in retained_digests:
                 continue
             bak_name = f"{settings_path.name}.bak.{stamp}"
             bak = settings_path.with_name(bak_name)
@@ -759,10 +765,10 @@ def _pinned_backup_envs(
         # 2. If the pinned chain terminated cleanly at a pre-stamp routed backup,
         # only snapshots strictly older than min_stamp may be consulted (never
         # unrelated newer backups). Record all fallback backups into `observed`
-        # for plan-to-apply verification (R10-B2 / R11-B2).
-        fallback_start = len(chain)
+        # for plan-to-apply verification (R10-B2 / R11-B2). Truncation at any
+        # empty `{}` cycle boundary happens inside `_backup_envs()` (R19-B7).
         if need_fallback:
-            fallback_docs: list[dict[str, Any]] = []
+            fallback_entries: list[tuple[int, dict[str, Any], dict[str, Any], str]] = []
             chain.extend(
                 _backup_envs(
                     settings_path,
@@ -771,72 +777,10 @@ def _pinned_backup_envs(
                     strict_listing=True,
                     prelisted=(stamped_files, legacy_files),
                     snapshot_cache=snapshot_cache,
-                    docs_out=fallback_docs,
+                    entries_out=fallback_entries,
                 )
             )
-            chain_docs.extend(fallback_docs)
-
-        # 2a. R17-B1 / R18-B6 / R18-B7 / R18-B8: Validate conflicting linked and
-        # fallback history within the current install cycle (stopping cleanly at
-        # any empty `{}` cycle boundary) before accepting an absent URL.
-        for hop_doc, hop_env in zip(chain_docs[fallback_start:], chain[fallback_start:]):
-            if not hop_doc:
-                # R18-B7: A clean empty snapshot (`{}`) terminates this install cycle.
-                break
-            if not isinstance(hop_env, dict):
-                continue
-            hop_routed = set(_routing_keys(hop_env))
-            for url_key in tracked_url_keys:
-                if url_key not in live_routed or url_key in hop_routed:
-                    continue
-                raw_val = hop_env.get(url_key)
-                has_nonempty = isinstance(raw_val, str) and bool(raw_val.strip())
-                if has_nonempty and _channel_has_tpk_provenance(hop_doc, hop_env, url_key):
-                    raise _ambiguous(
-                        f"fallback backup history captured an unrouted {url_key} inside a "
-                        "TokenPak-routed history",
-                        settings_path.name,
-                    )
-
-        for url_key in tracked_url_keys:
-            if url_key not in live_routed:
-                continue
-            saw_absent_unrouted = False
-            crossed_pre_openai_boundary = False
-            for hop_doc, hop_env in zip(chain_docs, chain):
-                if not hop_doc:
-                    # R18-B7: Empty `{}` snapshot cleanly ends this install cycle.
-                    break
-                if url_key in _routing_keys(hop_env):
-                    continue
-                raw_val = hop_env.get(url_key) if isinstance(hop_env, dict) else None
-                has_nonempty = isinstance(raw_val, str) and bool(raw_val.strip())
-                if not has_nonempty:
-                    saw_absent_unrouted = True
-                    # R18-B6: Once an OpenAI-only walk crosses an absent hop with no
-                    # OpenAI-channel markers, strictly earlier unowned user gateways
-                    # (deleted before first OpenAI setup) are outside this cycle.
-                    if (
-                        openai_only
-                        and url_key == "OPENAI_BASE_URL"
-                        and isinstance(hop_env, dict)
-                        and not _channel_has_tpk_provenance(hop_doc, hop_env, "OPENAI_BASE_URL")
-                    ):
-                        crossed_pre_openai_boundary = True
-                    continue
-                if not saw_absent_unrouted:
-                    break
-                if (
-                    crossed_pre_openai_boundary
-                    and isinstance(hop_env, dict)
-                    and not _channel_has_tpk_provenance(hop_doc, hop_env, "OPENAI_BASE_URL")
-                ):
-                    continue
-                raise _ambiguous(
-                    f"pinned backup chain has conflicting {url_key} absence and "
-                    "an earlier gateway value",
-                    settings_path.name,
-                )
+            timeline_entries.extend(fallback_entries)
 
         # 3. Validate EVERY active interval (even when no routing keys remain).
         # - R9-B3 / R10-B5 / R11-B4: Reuse single os.listdir result (case-insensitive on Windows).
@@ -848,7 +792,6 @@ def _pinned_backup_envs(
         # - R9-B2: Zero-heuristic fail-closed on ANY same-provenance interval
         #   snapshot containing an unrouted or conflicting routing state.
         if interval_nodes:
-            retained_digests: dict[str, tuple[str, str]] = {}
             for node_doc, upper_ts, hop_stamp, lower_doc in interval_nodes:
                 node_env = node_doc.get("env")
                 if not isinstance(node_env, dict):
@@ -864,15 +807,15 @@ def _pinned_backup_envs(
                 lower_ts = int(hop_stamp)
 
                 interval_cands = [
-                    cand
+                    (ts, cand)
                     for ts, cand in stamped_files
                     if ts > lower_ts and (upper_ts is None or ts < upper_ts)
                 ]
                 # R10-B1: Register all enumerated candidates BEFORE reading any.
-                for cand in interval_cands:
+                for _ts, cand in interval_cands:
                     observed.setdefault(_evidence_key(cand.name), "<enumerated>")
 
-                for cand in interval_cands:
+                for ts, cand in interval_cands:
                     cand_doc, _cand_raw = _read_regular_snapshot(cand)
                     cand_stamps = _provenance_stamps(cand_doc, openai_only=openai_only)
                     if not cand_stamps and openai_only:
@@ -880,9 +823,8 @@ def _pinned_backup_envs(
                     if not (cand_stamps & node_stamps):
                         continue
 
-                    # R10-B3 / R12-B6 / R13-B4 / R14-B1: Enforce retained backup
-                    # digests inside same-provenance interval backups for BOTH
-                    # Claude and OpenAI walks.
+                    # R10-B3 / R12-B6 / R13-B4 / R14-B1 / R19-B2: Enforce retained
+                    # backup digests inside same-provenance interval backups.
                     try:
                         if openai_only:
                             cand_digests = install._openai_recorded_digests(cand_doc)
@@ -897,11 +839,30 @@ def _pinned_backup_envs(
                                     cand_digests[d_stamp] = d_hash
                         else:
                             cand_digests = install._all_recorded_digests(cand_doc)
+                            if tracks_openai:
+                                for d_stamp, d_hash in install._openai_recorded_digests(
+                                    cand_doc
+                                ).items():
+                                    if d_stamp in cand_digests and cand_digests[d_stamp] != d_hash:
+                                        raise _ambiguous(
+                                            f"conflicting backup digests recorded for "
+                                            f"{settings_path.name}.bak.{d_stamp}",
+                                            cand.name,
+                                        )
+                                    cand_digests[d_stamp] = d_hash
                     except install._ModeRecoveryError as exc:
                         raise _ambiguous(str(exc), cand.name) from exc
                     for d_stamp, d_hash in cand_digests.items():
                         _record_expected_digest(d_stamp, d_hash, cand.name)
                         retained_digests[d_stamp] = (d_hash, cand.name)
+                    if tracks_openai:
+                        cand_o_ev = install._openai_route_evidence(cand_doc)
+                        if (
+                            cand_o_ev is not None
+                            and cand_o_ev[0] != "0"
+                            and cand_o_ev[0] not in cand_o_ev[1]
+                        ):
+                            unverified_openai_stamps.append(cand_o_ev[0])
 
                     cand_env = cand_doc.get("env")
                     if not isinstance(cand_env, dict):
@@ -910,27 +871,16 @@ def _pinned_backup_envs(
                             cand.name,
                         )
                     cand_routed = set(_routing_keys(cand_env))
+                    timeline_entries.append((ts, cand_doc, cand_env, cand.name))
 
                     # Check user-facing routing keys owned in this interval (`node_routed`),
-                    # ignoring unowned user keys (R9-B4 / R10-N1) and scoping Claude vs
-                    # OpenAI independently when both provenance markers exist (R13-B1/B3).
-                    # For absent-node intervals, also detect non-empty unowned gateways
-                    # carrying channel-appropriate TokenPak provenance (R18-B5 default-8766
-                    # Claude proxy and R17-B1 OpenAI intervals).
+                    # ignoring unowned user keys (R9-B4 / R10-N1). Absent-node intervals
+                    # are validated cleanly by the chronological latch in Step 3a below.
                     missing_owned = False
                     for key in tracked_url_keys:
                         if key in node_routed and key not in cand_routed:
                             missing_owned = True
                             break
-                        if key in live_routed and key not in cand_routed:
-                            raw_val = cand_env.get(key)
-                            if (
-                                isinstance(raw_val, str)
-                                and raw_val.strip()
-                                and _channel_has_tpk_provenance(cand_doc, cand_env, key)
-                            ):
-                                missing_owned = True
-                                break
                     if not openai_only and not missing_owned and "TOKENPAK_PROFILE" in node_routed:
                         if "TOKENPAK_PROFILE" not in cand_routed and (
                             "TOKENPAK_PROFILE" in cand_env or "TOKENPAK_PROFILE" in lower_env_dict
@@ -944,20 +894,111 @@ def _pinned_backup_envs(
                             cand.name,
                         )
 
-            # R10-B3: Verify all retained backup digests discovered in interval backups.
-            for stamp, (digest, _source_name) in retained_digests.items():
-                bak_name = f"{settings_path.name}.bak.{stamp}"
-                bak_key = _evidence_key(bak_name)
-                if bak_key not in observed or observed[bak_key].startswith("<"):
-                    _read_regular_snapshot(settings_path.with_name(bak_name))
-                if observed[bak_key] != digest:
-                    raise _ambiguous(
-                        f"pinned backup {bak_name} was modified after installation", bak_name
-                    )
+        # 3a. Unified chronological cycle validation (oldest -> newest) per channel:
+        # Closes R19-B1, R19-B3, R19-B6, R18-B1, R18-B5, R18-B6, R18-B7, R18-B8,
+        # R17-B1, R17-B4, and R10-N1 with one monotonic latch model:
+        # - Truncates at the latest authoritative empty `{}` cycle boundary.
+        # - Latches `ever_managed = True` once explicit channel management appears
+        #   (never resetting within the cycle).
+        # - Rejects unowned gateways appearing after management (Rule A), self-
+        #   contradictory managed+unowned hops (Rule B), managed absence over a
+        #   live pre-manage gateway (Rule C), direct unowned->owned OpenAI jumps
+        #   inside Claude-era unified history without an intervening clean absent
+        #   baseline (Rule D), and post-manage absence hiding an original baseline
+        #   gateway (Rule E).
+        if timeline_entries:
+            dedup: dict[tuple[int, str], tuple[int, dict[str, Any], dict[str, Any], str]] = {}
+            for entry in timeline_entries:
+                dedup[(entry[0], entry[3])] = entry
+            ordered = sorted(dedup.values(), key=lambda e: (e[0], e[3]))
+            live_env = data.get("env")
+            live_env_dict = live_env if isinstance(live_env, dict) else {}
+            live_ts = (ordered[-1][0] + 1) if ordered else 1
+            ordered.append((live_ts, data, live_env_dict, settings_path.name))
 
-        # 3b. R18-B2: Enforce R17-B3 symmetry during uninstall — refuse automatic
-        # recovery when a nonzero stamp-only TOKENPAK_INSTALLED_OPENAI_ROUTE has
-        # no verified backup digest anywhere in live, chain, or interval evidence.
+            # Start from the latest empty `{}` cycle boundary (if any).
+            cycle_start = 0
+            for idx, (_ts, s_doc, _s_env, _s_name) in enumerate(ordered[:-1]):
+                if not s_doc:
+                    cycle_start = idx + 1
+            active_cycle = ordered[cycle_start:]
+
+            for url_key in tracked_url_keys:
+                if url_key not in live_routed:
+                    continue
+                ever_managed = False
+                unowned_pre_manage_active = False
+                unowned_pre_manage_has_claude_prov = False
+                baseline_pre_manage_url: Optional[str] = None
+                for _ts, s_doc, s_env, s_name in active_cycle:
+                    is_owned = (
+                        install._owns_openai_base_url(s_env)
+                        if url_key == "OPENAI_BASE_URL"
+                        else _owns_base_url(s_env)
+                    )
+                    is_managed = _channel_is_managed(s_doc, s_env, url_key)
+                    raw_val = s_env.get(url_key)
+                    has_nonempty = isinstance(raw_val, str) and bool(raw_val.strip())
+
+                    if is_owned:
+                        if (
+                            url_key == "OPENAI_BASE_URL"
+                            and unowned_pre_manage_active
+                            and unowned_pre_manage_has_claude_prov
+                        ):
+                            raise _ambiguous(
+                                f"backup history captured an unrouted {url_key} inside a "
+                                "TokenPak-routed cycle before managed routing resumed",
+                                s_name,
+                            )
+                        ever_managed = True
+                        unowned_pre_manage_active = False
+                        unowned_pre_manage_has_claude_prov = False
+                    elif has_nonempty:
+                        if ever_managed or is_managed:
+                            raise _ambiguous(
+                                f"backup {s_name} captured an unrouted {url_key} inside a "
+                                "TokenPak-managed cycle",
+                                s_name,
+                            )
+                        unowned_pre_manage_active = True
+                        unowned_pre_manage_has_claude_prov = _has_claude_provenance(s_doc, s_env)
+                        baseline_pre_manage_url = raw_val
+                    else:
+                        if is_managed:
+                            if unowned_pre_manage_active or baseline_pre_manage_url is not None:
+                                raise _ambiguous(
+                                    f"pinned backup chain has conflicting {url_key} absence "
+                                    "and an earlier gateway value",
+                                    s_name,
+                                )
+                            ever_managed = True
+                        elif not ever_managed:
+                            # Clean pre-first-setup deletion of user's own gateway.
+                            unowned_pre_manage_active = False
+                            unowned_pre_manage_has_claude_prov = False
+                            baseline_pre_manage_url = None
+                        elif baseline_pre_manage_url is not None:
+                            raise _ambiguous(
+                                f"pinned backup chain has conflicting {url_key} absence "
+                                "and an earlier gateway value",
+                                s_name,
+                            )
+
+        # Verify all retained backup digests discovered in interval or unified backups.
+        for stamp, (digest, _source_name) in retained_digests.items():
+            bak_name = f"{settings_path.name}.bak.{stamp}"
+            bak_key = _evidence_key(bak_name)
+            if bak_key not in observed or observed[bak_key].startswith("<"):
+                _read_regular_snapshot(settings_path.with_name(bak_name))
+            if observed[bak_key] != digest:
+                raise _ambiguous(
+                    f"pinned backup {bak_name} was modified after installation", bak_name
+                )
+
+        # 3b. R18-B2 / R19-B2: Enforce R17-B3 symmetry during uninstall across
+        # BOTH traversals — refuse automatic recovery when any nonzero stamp-only
+        # TOKENPAK_INSTALLED_OPENAI_ROUTE lacks a verified backup digest.
         for u_stamp in unverified_openai_stamps:
             if u_stamp not in expected_digests:
                 bak_name = f"{settings_path.name}.bak.{u_stamp}"
@@ -2228,6 +2269,14 @@ def run_uninstall(
             outcome, detail = _OUTCOME_SKIP, proxy_skip_detail
             if op.phase == "check":
                 detail = "the proxy still runs"
+        elif claude_recovery_failed and op.run is _unroute_settings:
+            # R19-B5: Always record the known Claude preflight failure even when a
+            # preserved harness entry is also present, so exit code is 1 and errors >= 1.
+            token = _PLANNED_CLAUDE_EVIDENCE.set(harness_state.get("claude_evidence") or None)
+            try:
+                outcome, detail = op.run()
+            finally:
+                _PLANNED_CLAUDE_EVIDENCE.reset(token)
         elif claude_recovery_failed and op.harness_op:
             outcome = _OUTCOME_SKIP
             detail = (
