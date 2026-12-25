@@ -218,9 +218,13 @@ CUSTOM_GATEWAY = "https://gateway.example.invalid"
 def test_soft_uninstall_restores_gateway_from_mixed_backup(
     settings_path, monkeypatch, backup_kind, router, capsys
 ):
-    # Setup with an OpenAI key routes both providers and, with no file yet, leaves no backup.
+    # Older pre-stamp setup with an OpenAI key routed both providers with no backup.
     monkeypatch.setattr(setup, "detect_openai", lambda: True)
-    setup.configure_claude_code(proxy_url=DEFAULT_PROXY)
+    seed_legacy_claude_route("setup", DEFAULT_PROXY)
+    mixed = install._load_settings_for_update()
+    mixed["env"]["OPENAI_BASE_URL"] = setup.OPENAI_PROXY_URL
+    mixed["env"][install._INSTALLED_OPENAI_BASE_URL_KEY] = setup.OPENAI_PROXY_URL
+    install._atomic_write_settings(mixed)
     assert list(settings_path.parent.glob("settings.json.bak*")) == []
     # The user then points Claude Code at their own gateway and routes again.
     mixed = install._load_settings_for_update()
@@ -938,9 +942,14 @@ def test_setup_command_uses_process_proxy_override(settings_path, capsys, tmp_pa
         check=True,
     )
     assert result.stdout == ""
-    assert install._load_settings_for_update()["env"] == {
-        "ANTHROPIC_BASE_URL": CUSTOM_PROXY,
-        RECORD: CUSTOM_PROXY,
+    saved = install._load_settings_for_update()
+    assert saved["env"]["ANTHROPIC_BASE_URL"] == CUSTOM_PROXY
+    assert saved["env"][RECORD] == CUSTOM_PROXY
+    assert install._route_stamp(saved) is not None
+    assert set(saved["env"]) == {
+        "ANTHROPIC_BASE_URL",
+        RECORD,
+        install._INSTALLED_MODE_KEY,
     }
     plan, step = _plan_then_uninstall(settings_path, capsys)
     assert install._load_settings_for_update() == {"env": {}}
@@ -962,6 +971,8 @@ def test_setup_does_not_record_non_url_input(settings_path, capsys):
     setup.configure_claude_code(proxy_url=CUSTOM_PROXY)
     with pytest.raises(ValueError, match="HTTP"):
         setup.configure_claude_code(proxy_url="not-a-url")
+    # Simulate an older pre-stamp setup that wrote a non-URL without a route marker.
+    settings_path.unlink()
     seed_legacy_claude_route("setup", "not-a-url")
     before = settings_path.read_bytes()
     assert install._load_settings_for_update() == {"env": {"ANTHROPIC_BASE_URL": "not-a-url"}}
@@ -1069,11 +1080,20 @@ def test_valid_custom_setup_url_with_uri_components(settings_path, capsys, value
             setup.configure_claude_code(proxy_url=value)
         assert not settings_path.exists()
         seed_legacy_claude_route("setup", value)
+        assert install._load_settings_for_update() == {
+            "env": {"ANTHROPIC_BASE_URL": value, RECORD: value}
+        }
     else:
         setup.configure_claude_code(proxy_url=value)
-    assert install._load_settings_for_update() == {
-        "env": {"ANTHROPIC_BASE_URL": value, RECORD: value}
-    }
+        saved = install._load_settings_for_update()
+        assert saved["env"]["ANTHROPIC_BASE_URL"] == value
+        assert saved["env"][RECORD] == value
+        assert install._route_stamp(saved) is not None
+        assert set(saved["env"]) == {
+            "ANTHROPIC_BASE_URL",
+            RECORD,
+            install._INSTALLED_MODE_KEY,
+        }
     plan, step = _plan_then_uninstall(settings_path, capsys)
     _assert_reported(plan, step, settings_path, kept=False)
     assert install._load_settings_for_update() == {"env": {}}

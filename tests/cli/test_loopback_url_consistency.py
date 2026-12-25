@@ -275,9 +275,23 @@ def test_second_routing_walks_back_to_user_gateway(settings_path, capsys, url, r
 
 @pytest.mark.parametrize("url", UNRELATED_ENDPOINTS)
 def test_user_edit_to_unrelated_endpoint_is_kept(settings_path, capsys, url):
-    """After a route without a profile, the user's own endpoint is theirs."""
+    """After modern setup (with pinned route provenance), the user's own endpoint is kept."""
     _write(settings_path, {"env": {"USER_SETTING": "keep"}})
     _route("setup")
+    _set_live_url(url)
+
+    assert doctor._route_state() == ("other", url)
+    assert _uninstall_and_repeat(settings_path, capsys) == {
+        "env": {"ANTHROPIC_BASE_URL": url, "USER_SETTING": "keep"}
+    }
+    assert doctor._route_state() == ("other", url)
+
+
+@pytest.mark.parametrize("url", UNRELATED_ENDPOINTS)
+def test_legacy_setup_user_edit_to_unrelated_endpoint_is_left_alone(settings_path, capsys, url):
+    """After a legacy route without a profile or route marker, settings stay untouched."""
+    _write(settings_path, {"env": {"USER_SETTING": "keep"}})
+    seed_legacy_claude_route("setup", CANONICAL)
     _set_live_url(url)
 
     assert doctor._route_state() == ("other", url)
