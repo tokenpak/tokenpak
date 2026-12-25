@@ -6,6 +6,112 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.38.0] — 2026-12-24
+
+### Added
+
+- `tokenpak statusline` lists, shows, orders and switches the footer fields, with presets and an interactive picker. ([#917](https://github.com/tokenpak/tokenpak/pull/917))
+- You can choose the fields of the companion footer in `footer.json`, `TOKENPAK_FOOTER_ITEMS` or `TOKENPAK_FOOTER_PRESET`. `tokenpak claude` on Linux and macOS shows a chosen footer too, and keeps a `statusLine` of your own. ([#884](https://github.com/tokenpak/tokenpak/pull/884), [#909](https://github.com/tokenpak/tokenpak/pull/909))
+- The companion MCP server gives Codex the footer as a status line, and Codex draws it itself if its version supports that. ([#885](https://github.com/tokenpak/tokenpak/pull/885), [#887](https://github.com/tokenpak/tokenpak/pull/887))
+- The footer field `connection` shows if the client pays with a plan (`Sub`) or an API key (`API`). The cache clock follows the documented rules of that way to pay and says "unknown" instead of a guess. A dollar figure of a plan is marked `API-equiv`. ([#888](https://github.com/tokenpak/tokenpak/pull/888), [#910](https://github.com/tokenpak/tokenpak/pull/910))
+- `tokenpak.plugin_api`, version 1 of an interface for packages that add commands to `tokenpak`. ([#892](https://github.com/tokenpak/tokenpak/pull/892))
+- `tokenpak.harnesses`, an interface for client adapters. `tokenpak integrate <client> --default on|off|status` uses it, with an exact way back. This release has no adapter, so `--default on` does not work for a client yet. ([#895](https://github.com/tokenpak/tokenpak/pull/895), [#912](https://github.com/tokenpak/tokenpak/pull/912))
+- Signed handoffs (`tokenpak.local.handoff.v2`) with a trust store of the receiver, and a mailbox for a later session. `tokenpak pak import` checks the signature. ([#903](https://github.com/tokenpak/tokenpak/pull/903), [#913](https://github.com/tokenpak/tokenpak/pull/913))
+- `RoutePlan` and `ProviderRegistry` describe what the proxy may change in a request. Receipts show the cache window and the way to pay. ([#904](https://github.com/tokenpak/tokenpak/pull/904))
+- `tokenpak.protocol.pak_mappings` converts between the Pak formats without loss. ([#906](https://github.com/tokenpak/tokenpak/pull/906))
+- Shared functions for safe changes of configuration files in `tokenpak.core`. ([#877](https://github.com/tokenpak/tokenpak/pull/877))
+- `tokenpak validate --profile` checks a document against the strict, receiver or compat rules. ([#926](https://github.com/tokenpak/tokenpak/pull/926))
+- A test with real clients (`tests/realclient/`), off by default. ([#905](https://github.com/tokenpak/tokenpak/pull/905))
+
+### Fixed
+
+- TokenPakGuard keeps a request on hold when Session Reroute requires another decision before sending it. ([#940](https://github.com/tokenpak/tokenpak/pull/940))
+  If spending and rerouting both pause the request, reply `[TPK: allow=once reroute=skip] continue` to proceed once or `no` to cancel. In advisory mode, replay headers use the held model and conversation.
+- Custom providers on the same host keep separate circuit breakers and request limits. Route receipts preserve the case of each custom provider name. ([#937](https://github.com/tokenpak/tokenpak/pull/937))
+- Vault notes use the OpenAI format for custom Chat Completions and Responses requests even with `x-api-key` or `anthropic-version`. ([#937](https://github.com/tokenpak/tokenpak/pull/937))
+- The guard recognizes identical settings when a default value is written explicitly. ([#938](https://github.com/tokenpak/tokenpak/pull/938))
+- A request that may have reached the provider is not sent again after a broken connection. A one-time approval leads to at most one send. ([#934](https://github.com/tokenpak/tokenpak/pull/934))
+- The model in the address of a Gemini or Azure request decides the limits, the price and the ledger entry. ([#932](https://github.com/tokenpak/tokenpak/pull/932))
+- TokenPak changes only its own lines in the `AGENTS.md` of Codex. ([#889](https://github.com/tokenpak/tokenpak/pull/889))
+- `tokenpak codex` starts again after a crash on macOS and Windows. In the default Codex home, it starts beside a session whose state is unknown and leaves its record alone. ([#924](https://github.com/tokenpak/tokenpak/pull/924))
+- `tokenpak start` no longer reports a failed start on a Mac whose own name does not resolve. ([#924](https://github.com/tokenpak/tokenpak/pull/924))
+- The proxy does not change the content of requests of Claude Code and of a Claude subscription, and keeps their settings for the 1-hour prompt cache. TokenPak still removes its own directives and, on the standard proxy, old session cost summaries ([#928](https://github.com/tokenpak/tokenpak/pull/928)). ([#900](https://github.com/tokenpak/tokenpak/pull/900))
+- `TOKENPAK_UPSTREAM_*` addresses work for normal HTTP requests, also for Google. ([#900](https://github.com/tokenpak/tokenpak/pull/900), [#932](https://github.com/tokenpak/tokenpak/pull/932))
+- `tokenpak integrate --revert` changes only the keys of TokenPak, and earlier Claude Code backups stay (Codex reuses `config.toml.bak`; see Known issues). ([#876](https://github.com/tokenpak/tokenpak/pull/876))
+- `tokenpak install` does not change the configuration of OpenClaw without a message, and makes a backup. The proxy does not load unused plugins at its start. ([#875](https://github.com/tokenpak/tokenpak/pull/875))
+- Each launch of `tokenpak codex` gives the companion MCP server the current settings. Codex starts also if that server is not registered. ([#886](https://github.com/tokenpak/tokenpak/pull/886))
+- `tokenpak codex --status-surface` works on Windows, and `-p` selects a Codex profile without losing the footer. ([#887](https://github.com/tokenpak/tokenpak/pull/887))
+- The companion MCP server reads and writes UTF-8 on Windows, and a long tool call no longer holds other answers. ([#885](https://github.com/tokenpak/tokenpak/pull/885))
+- `tokenpak claude` does not start on a proxy that is stopping. ([#890](https://github.com/tokenpak/tokenpak/pull/890))
+- `tokenpak prove` never names a failed, cut or unpriced side as the winner, and ends with exit code 1 if a side is not complete. ([#891](https://github.com/tokenpak/tokenpak/pull/891))
+- `tokenpak optimize` shows only recorded values and says which of them are estimates. `tokenpak preview` shows the size of each message before and after compression. ([#891](https://github.com/tokenpak/tokenpak/pull/891))
+- `tokenpak compliance` starts the command of TokenPak Pro if Pro is installed. `tokenpak audit` says that it is not implemented. ([#892](https://github.com/tokenpak/tokenpak/pull/892))
+- The Codex launcher uses the audit database of the guard that you set. ([#914](https://github.com/tokenpak/tokenpak/pull/914))
+- A `cancel` directive takes effect also when the request is refused. ([#927](https://github.com/tokenpak/tokenpak/pull/927))
+- Code decorators no longer count as e-mail addresses in the secret scan. ([#933](https://github.com/tokenpak/tokenpak/pull/933))
+- `PricingContext` has its six fields again. ([#918](https://github.com/tokenpak/tokenpak/pull/918))
+- An empty stage registry that you pass to the optimization pipeline is kept. ([#920](https://github.com/tokenpak/tokenpak/pull/920))
+- `from tokenpak.validator import TokenPakValidator` works again. ([#921](https://github.com/tokenpak/tokenpak/pull/921))
+- The teacher pack builder and the TOML structure extraction work on Python 3.10. ([#922](https://github.com/tokenpak/tokenpak/pull/922))
+- An edit of the list from `FROZEN_TOOL_SCHEMAS()` no longer changes later provider requests. ([#923](https://github.com/tokenpak/tokenpak/pull/923))
+- The proxy records request plans again after its execution ledger file is deleted while it runs. ([#923](https://github.com/tokenpak/tokenpak/pull/923))
+- `tokenpak validate` reports malformed input instead of raising an exception, and the capability schema accepts `tpk` labels. ([#926](https://github.com/tokenpak/tokenpak/pull/926))
+
+### Changed
+
+- Spend Guard is now TokenPakGuard: `tokenpak_guard:`, `TOKENPAK_GUARD_*`, `/v1/guard/summary` and `X-TokenPak-Guard`. The old names still work. ([#894](https://github.com/tokenpak/tokenpak/pull/894), [#902](https://github.com/tokenpak/tokenpak/pull/902))
+- TIP is now the TokenPak Protocol (TPK-1.0): `[TPK: ...]` and `tokenpak protocol`. `[TIP: ...]` and `tokenpak tip` still work. ([#901](https://github.com/tokenpak/tokenpak/pull/901), [#902](https://github.com/tokenpak/tokenpak/pull/902))
+- The guard checks the cost once, after the changes of the proxy and after the secret scan. ([#915](https://github.com/tokenpak/tokenpak/pull/915))
+- The secret scan reads each different text of a request once and takes less time. ([#933](https://github.com/tokenpak/tokenpak/pull/933))
+- The proxy no longer switches on the mirror addresses for OpenRouter, LiteLLM and Vercel AI Gateway by itself. Vault notes are no longer added to requests of Claude Code or of a Claude subscription. ([#900](https://github.com/tokenpak/tokenpak/pull/900))
+- When `tokenpak codex` refuses a workspace or isolated home, the message says which file to remove and when that is safe. ([#924](https://github.com/tokenpak/tokenpak/pull/924))
+- `tokenpak.core.extensions`, `tokenpak.core.registry.claude_code.register`, `tokenpak.plugins.registry` and `tokenpak.proxy.server_async` are deprecated. ([#906](https://github.com/tokenpak/tokenpak/pull/906))
+
+### Compatibility
+
+- An open question of an earlier version is not sent after the update; send the request again. Approve through the same address and with the same kind of key as the held request. ([#932](https://github.com/tokenpak/tokenpak/pull/932))
+- On/off settings of the guard refuse requests if the value is wrong or empty. Before, such a value switched the guard off. If both names are set, `tokenpak_guard` and `TOKENPAK_GUARD_*` count. ([#908](https://github.com/tokenpak/tokenpak/pull/908))
+- Before you go back to 1.37.x, move `tokenpak_guard:` to `spend_guard:` and `TOKENPAK_GUARD_*` to `TOKENPAK_SPEND_GUARD_*`, and end approvals with `[TPK: cancel]`. 1.37.x ignores the new names. The release log has all steps. ([#894](https://github.com/tokenpak/tokenpak/pull/894), [#901](https://github.com/tokenpak/tokenpak/pull/901))
+- After a broken connection the client gets an error instead of a silent repeat. ([#934](https://github.com/tokenpak/tokenpak/pull/934))
+- The proxy refuses a key that clearly belongs to another provider and a request with the same key header more than once (HTTP 400), and more than one `Content-Encoding` value (HTTP 415). ([#873](https://github.com/tokenpak/tokenpak/pull/873), [#908](https://github.com/tokenpak/tokenpak/pull/908))
+- For Claude Code, and for other clients with a sign-in instead of a key, the proxy passes on the headers of the client to Anthropic. Remove private headers before the upgrade. ([#900](https://github.com/tokenpak/tokenpak/pull/900))
+- In `redact` mode, a request that must reach the provider unchanged gets HTTP 403 if it has a finding. `redact` and `block` can also refuse uploads, embeddings and batches. ([#900](https://github.com/tokenpak/tokenpak/pull/900), [#925](https://github.com/tokenpak/tokenpak/pull/925), [#933](https://github.com/tokenpak/tokenpak/pull/933))
+- `ROUTE_POLICIES` has no entries `"openclaw"` and `"sdk"` and no keys `compaction`, `headers`, `stable_cache_stamps` and `cache_cap`; `get_policy(ROUTE_SDK)` and `get_policy(ROUTE_OPENCLAW)` still work. `is_compaction_enabled()` is always `False`. ([#904](https://github.com/tokenpak/tokenpak/pull/904))
+- `optimize_cmd` has no parameter `apply`, and the JSON of `tokenpak optimize` has no invented gains. ([#891](https://github.com/tokenpak/tokenpak/pull/891))
+- The default of `bypass_directive` in the reroute answer is `[TPK: reroute=skip]`. ([#901](https://github.com/tokenpak/tokenpak/pull/901))
+- An extension that replaces `evaluate` of the guard can choose only the scanned body, that body without its directive, or the held body. ([#932](https://github.com/tokenpak/tokenpak/pull/932))
+- With `reroute.mode=enforce`, a bare `yes` no longer releases a held request when Session Reroute also pauses it; reply `[TPK: allow=once reroute=skip] continue` to proceed once or `no` to cancel. ([#940](https://github.com/tokenpak/tokenpak/pull/940))
+- `route_policy.is_anthropic_oauth_headers` (present in 1.37.1) is removed; import it from `tokenpak.proxy.url_credentials`.
+- The [release log](docs/release-log/v1.38.0.md#compatibility) has the full compatibility list.
+
+### Known issues
+
+- **Client permissions can survive uninstall.** `tokenpak integrate <client> --apply` uses `standard` when you press Enter at the tier prompt or run noninteractively without `--tier` (setting Claude Code's `permissions.defaultMode` to `acceptEdits` or Codex's `approval_policy = "on-request"` and `sandbox_mode = "workspace-write"`). Uninstall, including `tokenpak uninstall --soft`, leaves the permission keys that `integrate` wrote in place for every tier — whether `standard` came from Enter or the noninteractive default, or you chose any tier with `--tier` or at the prompt. [Save the original backups](docs/release-log/v1.38.0.md#known-issues) before resetting, reapplying or uninstalling. To remove these keys, run `tokenpak permissions reset` before uninstalling. Reset cannot restore previous choices.
+- Check the [custom provider limitations](docs/release-log/v1.38.0.md#known-issues) before removing a provider. An old key can reach another provider. The ledger estimates input usage, and the credential types of the client and the connection can differ.
+- The answer 503 to an ordinary request is still repeated, by default up to three sends in all. `TOKENPAK_UPSTREAM_RETRIES=1` prevents that.
+- Google Vertex requests with `:rawPredict` or `:streamRawPredict`, and `:generateContent` or `:streamGenerateContent` requests with a full Vertex address, can go past the limits, and their cost is not recorded.
+- `redact` does not remove a secret that is the name of a JSON field, a password that only its field name shows, or all of a private key that is split over several strings.
+- On non-message routes (such as embeddings, file uploads and batches), bodies over 8 MiB, binary files (containing NUL bytes) and text not in UTF-8, UTF-16 or UTF-32 are skipped by the secret scan and forwarded without scanning, even in `redact` or `block` mode.
+- In `redact` mode, e-mail addresses (including `git@github.com`) and phone numbers in Claude Code instructions trigger HTTP 403 (`TOKENPAK_DLP_PII_EMAIL=0` disables the e-mail check; phone numbers have no switch). An unknown DLP mode such as `blok` acts as `warn` and sends secrets.
+- In `redact` mode, a JSON file with a finding that is uploaded to Google in resumable steps fails.
+- Handoff files of earlier versions stay in `paks/handoffs` and can contain secrets. Delete them. A new handoff can still contain a secret that is split or has no known form.
+- An approval can be used up without a send, for example if earlier cost could not be recorded.
+- While the usage database is locked, an answer can take more than 10 seconds. The first request after a write error can still go out.
+- Removing old cost summaries needs more memory for a moment.
+- **Extensions that replace `evaluate` have known edge cases** (the built-in guard is not affected). A replacement does not see a `max=` or a one-time approval that Session Reroute already read. When a host application's request-rewriting hook turns an unclear reply into `yes`, a replacement `evaluate` can treat it as approval and release the held request; Session Reroute in `enforce` mode can still pause the release if the held request triggers a reroute recommendation (`1.37.1` asked again and sent nothing in this case, as the built-in guard still does in `1.38.0`; held-destination checks still apply). When a replacement forwards every request unconditionally while `reroute.mode=enforce` is active and an older hold is open, a short `yes` receives the held-request reroute pause instead of forwarding `yes`, leaving the hold pending and sending nothing extra.
+- The [release log](docs/release-log/v1.38.0.md#known-issues) has all known issues.
+
+### Security
+
+- Session Reroute writes no handoff of a conversation in which the secret scan finds a credential, and none for a refused request. Checked files are in `paks/handoffs/checked`. ([#931](https://github.com/tokenpak/tokenpak/pull/931))
+- An approved request goes only to the address that it was held for, and an extension that replaces the guard decision cannot send another body. ([#932](https://github.com/tokenpak/tokenpak/pull/932))
+- The secret scan also covers embeddings, text uploads, batches, bodies in UTF-16 and UTF-32, and text that is added to a request; see Known issues for non-message bodies over 8 MiB, binary files or other encodings. ([#904](https://github.com/tokenpak/tokenpak/pull/904), [#925](https://github.com/tokenpak/tokenpak/pull/925), [#933](https://github.com/tokenpak/tokenpak/pull/933))
+- In `redact` and `block` modes, the proxy refuses a request if the secret scan fails. In `redact` mode, it also refuses a request with a finding when the route requires an unchanged body. ([#900](https://github.com/tokenpak/tokenpak/pull/900), [#908](https://github.com/tokenpak/tokenpak/pull/908), [#925](https://github.com/tokenpak/tokenpak/pull/925))
+- A session cap or rolling cap that you set refuses requests when the usage database cannot be read or written; before, the request was sent. The first request after a write error can still go out; see Known issues. ([#929](https://github.com/tokenpak/tokenpak/pull/929))
+- With reroute in enforce mode, a request over a hard spending or context limit is refused by that limit; before, it got a reroute pause that could be skipped. ([#927](https://github.com/tokenpak/tokenpak/pull/927))
+- Old session cost summaries are removed from every request on the standard proxy before it goes to the provider, also for Claude Code, subscription sign-in and transparent mode. The experimental async server does not unpack compressed requests; see the [release log](docs/release-log/v1.38.0.md#known-issues). ([#928](https://github.com/tokenpak/tokenpak/pull/928))
+- A key that clearly belongs to another provider is not sent to Anthropic, OpenAI or Google, also for `/codex/*`, full addresses, keys in the URL and WebSocket connections. The proxy recognizes only some key formats; see Known issues before removing a custom provider. ([#873](https://github.com/tokenpak/tokenpak/pull/873), [#908](https://github.com/tokenpak/tokenpak/pull/908))
+
 ## [1.37.1] — 2026-12-22
 
 ### Fixed
