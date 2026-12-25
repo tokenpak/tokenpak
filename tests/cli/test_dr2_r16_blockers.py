@@ -42,7 +42,8 @@ def _claude_integration() -> integrate.Integration:
 
 def _stub_hard_side_effects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> tuple[list[str], list[str], list[str], Path]:
+) -> tuple[list[str], list[str], list[str], list[str], Path]:
+    codex_calls: list[str] = []
     stop_calls: list[str] = []
     check_calls: list[str] = []
     pkg_calls: list[str] = []
@@ -51,6 +52,11 @@ def _stub_hard_side_effects(
     cfg = tpk_home / "config.json"
     cfg.write_text('{"keep": true}', encoding="utf-8")
 
+    monkeypatch.setattr(
+        uninstall,
+        "_teardown_codex",
+        lambda: (codex_calls.append("codex"), ("done", "removed codex"))[1],
+    )
     monkeypatch.setattr(
         uninstall,
         "_stop_proxy",
@@ -66,7 +72,7 @@ def _stub_hard_side_effects(
         "_remove_package",
         lambda receipt, pkg: pkg_calls.append(getattr(pkg, "text", "pkg")),
     )
-    return stop_calls, check_calls, pkg_calls, cfg
+    return codex_calls, stop_calls, check_calls, pkg_calls, cfg
 
 
 def _seed_r16_b1_longer_chain(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -108,11 +114,14 @@ def test_r16_b1_longer_claude_chain_temp_openai_gateway_fails_closed(
     for _ in range(revert_count):
         assert integrate._revert_integration(_claude_integration()).ok is True
 
-    stop_calls, check_calls, pkg_calls, cfg = _stub_hard_side_effects(tmp_path, monkeypatch)
+    codex_calls, stop_calls, check_calls, pkg_calls, cfg = _stub_hard_side_effects(
+        tmp_path, monkeypatch
+    )
     before = settings.read_bytes()
     assert uninstall.run_uninstall(hard=True, yes=True, output_json=True) == 1
     assert settings.read_bytes() == before
     assert U2 not in settings.read_text(encoding="utf-8")
+    assert codex_calls == []
     assert stop_calls == []
     assert check_calls == []
     assert pkg_calls == []
@@ -213,11 +222,14 @@ def test_r16_b3_temp_openai_gateway_during_claude_revert_still_upgrades_receipt(
     tampered["env"]["OPENAI_BASE_URL"] = ATTACKER
     openai_bak.write_text(json.dumps(tampered), encoding="utf-8")
 
-    stop_calls, check_calls, pkg_calls, cfg = _stub_hard_side_effects(tmp_path, monkeypatch)
+    codex_calls, stop_calls, check_calls, pkg_calls, cfg = _stub_hard_side_effects(
+        tmp_path, monkeypatch
+    )
     before = settings.read_bytes()
     assert uninstall.run_uninstall(hard=True, yes=True, output_json=True) == 1
     assert settings.read_bytes() == before
     assert ATTACKER not in settings.read_text(encoding="utf-8")
+    assert codex_calls == []
     assert stop_calls == []
     assert check_calls == []
     assert pkg_calls == []
@@ -262,11 +274,14 @@ def test_r16_b3_temp_openai_gateway_during_pre_r13_claude_revert_still_backfills
     tampered["env"]["OPENAI_BASE_URL"] = ATTACKER
     openai_bak.write_text(json.dumps(tampered), encoding="utf-8")
 
-    stop_calls, check_calls, pkg_calls, cfg = _stub_hard_side_effects(tmp_path, monkeypatch)
+    codex_calls, stop_calls, check_calls, pkg_calls, cfg = _stub_hard_side_effects(
+        tmp_path, monkeypatch
+    )
     before = settings.read_bytes()
     assert uninstall.run_uninstall(hard=True, yes=True, output_json=True) == 1
     assert settings.read_bytes() == before
     assert ATTACKER not in settings.read_text(encoding="utf-8")
+    assert codex_calls == []
     assert stop_calls == []
     assert check_calls == []
     assert pkg_calls == []

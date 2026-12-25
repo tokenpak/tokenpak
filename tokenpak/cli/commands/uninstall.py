@@ -514,8 +514,16 @@ def _pinned_backup_envs(
             if o_stamp is not None:
                 return o_stamp
             env_doc = doc.get("env")
-            if isinstance(env_doc, dict) and install._owns_openai_base_url(env_doc):
-                return install._routing_backup_stamp(doc)
+            if isinstance(env_doc, dict):
+                if install._owns_openai_base_url(env_doc):
+                    return install._routing_backup_stamp(doc)
+                raw_openai = env_doc.get("OPENAI_BASE_URL")
+                has_nonempty = isinstance(raw_openai, str) and bool(raw_openai.strip())
+                if not has_nonempty:
+                    # R17-B1: Follow linked Claude provenance behind an absent
+                    # OpenAI hop so conflicting earlier OpenAI gateways cannot
+                    # be concealed behind absence.
+                    return install._routing_backup_stamp(doc)
             return None
         return install._routing_backup_stamp(doc)
 
@@ -663,9 +671,18 @@ def _pinned_backup_envs(
                 )
                 raw_url = next_env_dict.get(url_key)
                 has_nonempty_unowned_url = isinstance(raw_url, str) and bool(raw_url.strip())
-                if installed_key in next_env_dict or (
-                    has_nonempty_unowned_url and next_has_tpk_provenance
-                ):
+                # R17-B4 / R10-N1: Require an actual non-empty unowned URL AND
+                # channel-appropriate TokenPak provenance (never flagging an unowned
+                # user OPENAI_BASE_URL captured before TokenPak ever routed OpenAI).
+                has_channel_provenance = (
+                    (
+                        installed_key in next_env_dict
+                        or install._openai_route_stamp(next_cursor) is not None
+                    )
+                    if url_key == "OPENAI_BASE_URL"
+                    else (installed_key in next_env_dict or next_has_tpk_provenance)
+                )
+                if has_nonempty_unowned_url and has_channel_provenance:
                     raise _ambiguous(
                         f"backup {bak.name} captured an unrouted {url_key} inside a "
                         "TokenPak-routed history",
@@ -676,30 +693,6 @@ def _pinned_backup_envs(
             cursor_stamp_int = hop_int
             bak_env = cursor.get("env")
             chain.append(bak_env if isinstance(bak_env, dict) else {})
-
-        # 1a. If an owned tracked URL disappeared in a non-terminal hop while a
-        # deeper hop in the same pinned chain still records a non-empty URL, fail
-        # closed instead of silently losing the earlier gateway.
-        for url_key in tracked_url_keys:
-            if url_key not in live_routed:
-                continue
-            saw_absent_unrouted = False
-            for hop_env in chain:
-                if url_key in _routing_keys(hop_env):
-                    continue
-                raw_val = hop_env.get(url_key)
-                has_nonempty = isinstance(raw_val, str) and bool(raw_val.strip())
-                if not saw_absent_unrouted:
-                    if not has_nonempty:
-                        saw_absent_unrouted = True
-                    else:
-                        break
-                elif has_nonempty:
-                    raise _ambiguous(
-                        f"pinned backup chain has conflicting {url_key} absence and "
-                        "an earlier gateway value",
-                        settings_path.name,
-                    )
 
         # 1b. R8-B5: Every recorded nonzero digest (both first_hash and latest_hash)
         # must have been checked against the exact backup bytes AND linked from the
@@ -742,6 +735,7 @@ def _pinned_backup_envs(
         # only snapshots strictly older than min_stamp may be consulted (never
         # unrelated newer backups). Record all fallback backups into `observed`
         # for plan-to-apply verification (R10-B2 / R11-B2).
+        fallback_start = len(chain)
         if need_fallback:
             chain.extend(
                 _backup_envs(
@@ -753,6 +747,81 @@ def _pinned_backup_envs(
                     snapshot_cache=snapshot_cache,
                 )
             )
+
+        # 2a. R17-B1: Validate conflicting linked/fallback history across the
+        # COMPLETE chain (including any snapshots appended via Step 2 fallback)
+        # before accepting an absent URL as authoritative.
+        for hop_env in chain[fallback_start:]:
+            if not isinstance(hop_env, dict):
+                continue
+            hop_routed = set(_routing_keys(hop_env))
+            hop_doc = {"env": hop_env}
+            hop_has_tpk_provenance = (
+                install._routing_backup_stamp(hop_doc) is not None
+                or install._openai_route_stamp(hop_doc) is not None
+                or _owns_base_url(hop_env)
+                or install._owns_openai_base_url(hop_env)
+            )
+            for url_key in tracked_url_keys:
+                if url_key not in live_routed or url_key in hop_routed:
+                    continue
+                installed_key = (
+                    install._INSTALLED_OPENAI_BASE_URL_KEY
+                    if url_key == "OPENAI_BASE_URL"
+                    else install._INSTALLED_BASE_URL_KEY
+                )
+                raw_val = hop_env.get(url_key)
+                has_nonempty = isinstance(raw_val, str) and bool(raw_val.strip())
+                has_channel_provenance = (
+                    (installed_key in hop_env or install._openai_route_stamp(hop_doc) is not None)
+                    if url_key == "OPENAI_BASE_URL"
+                    else (installed_key in hop_env or hop_has_tpk_provenance)
+                )
+                if has_nonempty and has_channel_provenance:
+                    raise _ambiguous(
+                        f"fallback backup history captured an unrouted {url_key} inside a "
+                        "TokenPak-routed history",
+                        settings_path.name,
+                    )
+
+        for url_key in tracked_url_keys:
+            if url_key not in live_routed:
+                continue
+            saw_absent_unrouted = False
+            absent_had_openai_pin = False
+            for hop_env in chain:
+                if url_key in _routing_keys(hop_env):
+                    continue
+                hop_doc = {"env": hop_env} if isinstance(hop_env, dict) else {}
+                raw_val = hop_env.get(url_key) if isinstance(hop_env, dict) else None
+                has_nonempty = isinstance(raw_val, str) and bool(raw_val.strip())
+                if not saw_absent_unrouted:
+                    if not has_nonempty:
+                        saw_absent_unrouted = True
+                        absent_had_openai_pin = isinstance(hop_env, dict) and (
+                            install._INSTALLED_OPENAI_BASE_URL_KEY in hop_env
+                            or install._openai_route_stamp(hop_doc) is not None
+                        )
+                    else:
+                        break
+                elif has_nonempty:
+                    # For OpenAI-only walks, a pre-OpenAI Claude backup carrying an
+                    # unowned user OPENAI_BASE_URL that the user deleted before ever
+                    # configuring OpenAI (R10-N1) is NOT a conflicting TokenPak route.
+                    if (
+                        openai_only
+                        and url_key == "OPENAI_BASE_URL"
+                        and not absent_had_openai_pin
+                        and isinstance(hop_env, dict)
+                        and install._INSTALLED_OPENAI_BASE_URL_KEY not in hop_env
+                        and install._openai_route_stamp(hop_doc) is None
+                    ):
+                        continue
+                    raise _ambiguous(
+                        f"pinned backup chain has conflicting {url_key} absence and "
+                        "an earlier gateway value",
+                        settings_path.name,
+                    )
 
         # 3. Validate EVERY active interval (even when no routing keys remain).
         # - R9-B3 / R10-B5 / R11-B4: Reuse single os.listdir result (case-insensitive on Windows).
@@ -835,6 +904,20 @@ def _pinned_backup_envs(
                         if key in node_routed and key not in cand_routed:
                             missing_owned = True
                             break
+                        if key in live_routed and key not in cand_routed:
+                            raw_val = cand_env.get(key)
+                            if isinstance(raw_val, str) and raw_val.strip():
+                                installed_key = (
+                                    install._INSTALLED_OPENAI_BASE_URL_KEY
+                                    if key == "OPENAI_BASE_URL"
+                                    else install._INSTALLED_BASE_URL_KEY
+                                )
+                                if installed_key in cand_env or (
+                                    key == "OPENAI_BASE_URL"
+                                    and install._openai_route_stamp(cand_doc) is not None
+                                ):
+                                    missing_owned = True
+                                    break
                     if not openai_only and not missing_owned and "TOKENPAK_PROFILE" in node_routed:
                         if "TOKENPAK_PROFILE" not in cand_routed and (
                             "TOKENPAK_PROFILE" in cand_env or "TOKENPAK_PROFILE" in lower_env_dict
@@ -2131,6 +2214,12 @@ def run_uninstall(
                 "for both Claude Code and Codex) BEFORE removing "
                 "`TOKENPAK_INSTALLED_CLAUDE_MODE`, and clear only TokenPak-owned routing "
                 "keys (preserve any custom gateway URL in ANTHROPIC_BASE_URL that you own)."
+            )
+        elif claude_recovery_failed and op.phase == "soft" and not op.harness_op:
+            outcome = _OUTCOME_SKIP
+            detail = (
+                "skipped: Claude Code settings recovery failed; refusing companion "
+                "teardown until Claude Code recovery state is repaired"
             )
         elif claude_recovery_failed and op.phase == "check":
             outcome = _OUTCOME_SKIP
