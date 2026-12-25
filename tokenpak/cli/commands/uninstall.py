@@ -291,24 +291,28 @@ def _pinned_backup_envs(
             return _AmbiguousRouteHistoryError(
                 f"Cannot verify prior Claude Code route: {reason}. "
                 f"Restore {backup_name} and retry `tokenpak uninstall`. "
-                f"If the backup is gone, first reconcile `permissions.defaultMode` "
-                f"(run `tokenpak permissions reset` or edit `permissions.defaultMode` in "
-                f"{settings_path.name} to your intended mode) BEFORE removing "
-                f"`{install._INSTALLED_MODE_KEY}`; clear routing keys "
-                f"(ANTHROPIC_BASE_URL, TOKENPAK_INSTALLED_BASE_URL, TOKENPAK_PROFILE) "
-                f"separately, then retry `tokenpak uninstall`."
+                f"If reconciling {settings_path.name} manually, first review or edit "
+                f"`permissions.defaultMode` directly in {settings_path.name} (or run "
+                f"`tokenpak permissions reset --client claude-code`; note that "
+                f"`tokenpak permissions reset` also clears TokenPak's launcher default "
+                f"and targets both Claude Code and Codex without `--client`) BEFORE "
+                f"removing `{install._INSTALLED_MODE_KEY}`; clear only TokenPak-owned "
+                f"routing keys (preserve any custom gateway URL in ANTHROPIC_BASE_URL "
+                f"that you own), then retry `tokenpak uninstall`."
             )
         return _AmbiguousRouteHistoryError(
             f"Cannot verify prior Claude Code route: {reason}. "
             f"Restore {backup_name} and retry `tokenpak uninstall`. "
-            f"If the backup is gone, clear only the routing keys "
-            f"(ANTHROPIC_BASE_URL, TOKENPAK_INSTALLED_BASE_URL, TOKENPAK_PROFILE) "
-            f"and `{install._INSTALLED_MODE_KEY}` from {settings_path.name} manually "
+            f"If reconciling {settings_path.name} manually, remove only TokenPak-owned "
+            f"routing keys (TOKENPAK_INSTALLED_BASE_URL, TOKENPAK_PROFILE, and "
+            f"ANTHROPIC_BASE_URL only if it points at TokenPak—preserve any custom "
+            f"gateway URL that you own) and `{install._INSTALLED_MODE_KEY}` "
             f"(do not remove `{install._INSTALLED_MODE_KEY}` while `permissions.defaultMode` "
             f"still needs reconciliation), then retry `tokenpak uninstall`."
         )
 
     expected_digests: dict[str, str] = {}
+    verified_digests: set[str] = set()
 
     def _record_expected_digest(stamp: str, digest: str, source_name: str) -> None:
         if stamp == "0":
@@ -344,7 +348,9 @@ def _pinned_backup_envs(
         return doc, raw_bytes
 
     chain: list[dict[str, Any]] = []
-    route_nodes: list[tuple[dict[str, Any], Optional[int], str, int]] = []
+    # Track every pinned provenance node (route:, 5-field mode, and legacy default:)
+    # so preserved markers of all kinds participate in same-marker interval checks.
+    interval_nodes: list[tuple[dict[str, Any], Optional[int], str, int]] = []
     seen: set[str] = set()
     cursor: dict[str, Any] = data
     cursor_stamp_int: Optional[int] = None
@@ -364,8 +370,7 @@ def _pinned_backup_envs(
         hop = install._routing_backup_stamp(cursor)
         if hop is None:
             break
-        if install._route_stamp(cursor) is not None:
-            route_nodes.append((cursor, cursor_stamp_int, hop, len(chain)))
+        interval_nodes.append((cursor, cursor_stamp_int, hop, len(chain)))
         if hop == "0":
             chain.append({})
             break
@@ -378,11 +383,32 @@ def _pinned_backup_envs(
         bak = settings_path.with_name(bak_name)
         cursor, raw_bytes = _read_regular_snapshot(bak)
         expected_hash = expected_digests.get(hop)
-        if expected_hash is not None and hashlib.sha256(raw_bytes).hexdigest() != expected_hash:
-            raise _ambiguous(f"pinned backup {bak.name} was modified after installation", bak.name)
+        if expected_hash is not None:
+            if hashlib.sha256(raw_bytes).hexdigest() != expected_hash:
+                raise _ambiguous(
+                    f"pinned backup {bak.name} was modified after installation", bak.name
+                )
+            verified_digests.add(hop)
         cursor_stamp_int = hop_int
         bak_env = cursor.get("env")
         chain.append(bak_env if isinstance(bak_env, dict) else {})
+
+    # 1b. R8-B5: Every recorded nonzero digest (both first_hash and latest_hash)
+    # must have been checked against the exact backup bytes AND linked from the
+    # active backup chain before consulting any fallback snapshots or returning.
+    for stamp, expected_hash in expected_digests.items():
+        if stamp in verified_digests:
+            continue
+        bak_name = f"{settings_path.name}.bak.{stamp}"
+        bak = settings_path.with_name(bak_name)
+        _doc, raw_bytes = _read_regular_snapshot(bak)
+        if hashlib.sha256(raw_bytes).hexdigest() != expected_hash:
+            raise _ambiguous(f"pinned backup {bak.name} was modified after installation", bak.name)
+        raise _ambiguous(
+            f"pinned provenance is inconsistent: recorded backup {bak.name} is not linked "
+            "from the active backup chain",
+            bak.name,
+        )
 
     # 2. If the pinned chain terminated cleanly at a pre-stamp routed backup,
     # only snapshots strictly older than min_stamp may be consulted (never
@@ -390,17 +416,27 @@ def _pinned_backup_envs(
     if chain and _routing_keys(chain[-1]) and min_stamp is not None:
         chain.extend(_backup_envs(settings_path, before_stamp=min_stamp))
 
-    # 3. Inspect chronological same-marker snapshots within each `route:<hop>`
-    # interval. Distinguish provably permissions-only snapshots (ignored) from
-    # provably pre-route-stamp routing overwrites (preserved), and fail closed
-    # on any conflicting snapshot that cannot be classified reliably.
+    # 3. Inspect chronological snapshots within each pinned node's interval
+    # (lower_ts < ts < upper_ts).
+    # - R8-B4: Any unavailable, disappearing, symlink, unreadable, or invalid
+    #   backup inside an active interval fails closed immediately.
+    # - R8-B1: Evaluate every unrouted same-marker snapshot chronologically
+    #   without dropping snapshots that match the original baseline or explicit
+    #   absence, so newer proven routing overwrites strictly supersede older ones.
+    # - R8-B2: Only unchanged-permissions + unchanged-marker + changed
+    #   TOKENPAK_INSTALLED_*_URL proves a pre-route-stamp routing overwrite;
+    #   any other unrouted same-marker snapshot (including changed permissions
+    #   with unchanged receipt URL, or same-proxy reinstall over manual gateway)
+    #   fails closed.
     check_keys = list(keys) if keys is not None else _routing_keys(data.get("env"))
-    if route_nodes and check_keys:
+    if interval_nodes and check_keys:
         legacy = settings_path.with_suffix(".json.bak")
         try:
             raw_candidates = list(legacy.parent.glob(f"{legacy.name}.*"))
-        except OSError:
-            raw_candidates = []
+        except OSError as exc:
+            raise _ambiguous(
+                f"could not inspect backup directory {legacy.parent}", settings_path.name
+            ) from exc
         stamped_files = sorted(
             (
                 (int(path.suffix[1:]), path)
@@ -410,7 +446,7 @@ def _pinned_backup_envs(
             key=lambda pair: pair[0],
         )
         insertions: list[tuple[int, list[dict[str, Any]]]] = []
-        for node_doc, upper_ts, hop_stamp, tail_idx in route_nodes:
+        for node_doc, upper_ts, hop_stamp, tail_idx in interval_nodes:
             node_env = node_doc.get("env")
             if not isinstance(node_env, dict):
                 continue
@@ -424,19 +460,11 @@ def _pinned_backup_envs(
                     continue
                 if upper_ts is not None and ts >= upper_ts:
                     break
-                try:
-                    if cand.is_symlink() or not cand.is_file():
-                        continue
-                    cand_doc, cand_raw = install._load_settings_snapshot(cand)
-                except (install.ClaudeSettingsError, OSError, RecursionError):
-                    continue
-                if cand_raw is None:
-                    continue
+                cand_doc, _cand_raw = _read_regular_snapshot(cand)
                 interval_docs.append((cand, cand_doc))
             if not interval_docs:
                 continue
 
-            baseline_values = _unrouted_backup_values(chain[tail_idx:], check_keys)
             proven_envs: list[dict[str, Any]] = []
             for idx, (cand_path, cand_doc) in enumerate(interval_docs):
                 cand_env = cand_doc.get("env")
@@ -446,16 +474,9 @@ def _pinned_backup_envs(
                     continue
 
                 cand_routed = set(_routing_keys(cand_env))
-                conflicts = False
-                for key in check_keys:
-                    if key in cand_routed:
-                        continue
-                    cand_val = cand_env[key] if key in cand_env else _DELETE
-                    base_val = baseline_values[key][0] if key in baseline_values else _DELETE
-                    if cand_val != base_val:
-                        conflicts = True
-                        break
-                if not conflicts:
+                if all(key in cand_routed for key in check_keys):
+                    # Fully routed snapshot (e.g. normal permissions backup while
+                    # proxy is active, or Apply A -> Apply B -> Revert).
                     continue
 
                 next_doc = interval_docs[idx + 1][1] if idx + 1 < len(interval_docs) else node_doc
@@ -477,22 +498,16 @@ def _pinned_backup_envs(
                     if isinstance(next_env, dict)
                     else None
                 )
-                same_installed = cand_inst == next_inst and cand_oai == next_oai
                 installed_changed = (
                     isinstance(cand_inst, str) and bool(cand_inst) and cand_inst != next_inst
                 ) or (isinstance(cand_oai, str) and bool(cand_oai) and cand_oai != next_oai)
 
-                if not same_perms and same_mode and same_installed:
-                    # Provably a permissions-only backup (e.g. `permissions set/reset`).
-                    continue
                 if same_perms and same_mode and installed_changed:
-                    # Provably a pre-route-stamp routing overwrite that changed
-                    # TOKENPAK_INSTALLED_*_URL without advancing `route:<stamp>`.
                     proven_envs.append(cand_env)
                     continue
                 raise _ambiguous(
-                    f"conflicting same-marker backup {cand_path.name} cannot be "
-                    "distinguished reliably from a permissions or manual snapshot",
+                    f"ambiguous same-marker backup {cand_path.name} cannot be "
+                    "classified reliably as routing or permissions history",
                     cand_path.name,
                 )
             if proven_envs:
@@ -1537,10 +1552,13 @@ def run_uninstall(
                 "skipped: Claude Code settings recovery failed and Claude Code may still "
                 "route to the proxy; leaving proxy running so Claude stays reachable. "
                 "Restore the missing settings backup and retry `tokenpak uninstall`. "
-                "If reconciling manually, reset or review `permissions.defaultMode` "
-                "(`tokenpak permissions reset`) BEFORE removing `TOKENPAK_INSTALLED_CLAUDE_MODE`, "
-                "and clear routing keys (ANTHROPIC_BASE_URL, TOKENPAK_INSTALLED_BASE_URL, "
-                "TOKENPAK_PROFILE) separately."
+                "If reconciling settings.json manually, first edit `permissions.defaultMode` "
+                "directly in settings.json to your intended mode (or run "
+                "`tokenpak permissions reset --client claude-code`; note that reset also "
+                "clears TokenPak's Claude launcher default and targets both Claude Code "
+                "and Codex without `--client`) BEFORE removing "
+                "`TOKENPAK_INSTALLED_CLAUDE_MODE`, and clear only TokenPak-owned routing "
+                "keys (preserve any custom gateway URL in ANTHROPIC_BASE_URL that you own)."
             )
         elif claude_recovery_failed and op.phase == "check":
             outcome = _OUTCOME_SKIP
