@@ -42,8 +42,12 @@ def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.mark.parametrize("final_manual", ["delete", "baseline_match"])
 def test_r8_b1_repeated_legacy_installs_preserve_chronological_absence_and_baseline_match(
-    isolated: Path, final_manual: str
+    isolated: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    final_manual: str,
 ) -> None:
+    """Repeated legacy installs preserving route:<stamp> over manual U2 fail closed (never resurrect U2)."""
     settings = isolated / ".claude" / "settings.json"
     settings.parent.mkdir(parents=True)
 
@@ -77,6 +81,8 @@ def test_r8_b1_repeated_legacy_installs_preserve_chronological_absence_and_basel
     live["env"]["ANTHROPIC_BASE_URL"] = "https://u2-deleted.invalid"
     settings.write_text(json.dumps(live), encoding="utf-8")
     seed_legacy_claude_route("install", PROXY_2)
+    u2_bak = install._latest_settings_backup()
+    assert u2_bak is not None
 
     # Manual delete (or manual return to baseline U1) -> legacy installer installs PROXY_3.
     live = json.loads(settings.read_bytes())
@@ -87,14 +93,20 @@ def test_r8_b1_repeated_legacy_installs_preserve_chronological_absence_and_basel
     settings.write_text(json.dumps(live), encoding="utf-8")
     seed_legacy_claude_route("install", PROXY_3)
 
+    stop_calls: list[str] = []
+    monkeypatch.setattr(
+        uninstall, "_stop_proxy", lambda: stop_calls.append("stop") or ("done", "stopped")
+    )
+    before = settings.read_bytes()
+    capsys.readouterr()
     rc = uninstall.run_uninstall(soft=True, output_json=True)
-    assert rc == 0
-    restored = json.loads(settings.read_bytes())
-    assert restored["env"]["KEEP"] == "yes"
-    if final_manual == "delete":
-        assert "ANTHROPIC_BASE_URL" not in restored["env"]
-    else:
-        assert restored["env"]["ANTHROPIC_BASE_URL"] == "https://u1.invalid"
+    assert rc == 1
+    assert stop_calls == []
+    assert settings.read_bytes() == before
+    assert "u2-deleted.invalid" not in settings.read_text(encoding="utf-8")
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["operations"][0]["outcome"] == "fail"
+    assert u2_bak.name in receipt["operations"][0]["detail"]
 
 
 # ---------------------------------------------------------------------------
@@ -250,23 +262,15 @@ def test_r8_b3_five_field_mode_marker_participates_in_downgrade_classification(
     before = settings.read_bytes()
     capsys.readouterr()
     rc = uninstall.run_uninstall(soft=True, output_json=True)
-    if legacy_proxy == PROXY_2:
-        # Provable routing overwrite (PROXY_1 -> PROXY_2, perms & marker unchanged):
-        # restores U2 AND independently restores permissions.defaultMode from bak.T1!
-        assert rc == 0
-        assert len(stop_calls) == 1
-        restored = json.loads(settings.read_bytes())
-        assert restored["env"]["ANTHROPIC_BASE_URL"] == "https://u2-five-field.invalid"
-        assert restored["env"]["KEEP"] == "yes"
-        assert restored["permissions"]["defaultMode"] == "plan"
-    else:
-        # Same-proxy overwrite over manual U2 is ambiguous -> must fail closed!
-        assert rc == 1
-        assert stop_calls == []
-        assert settings.read_bytes() == before
-        receipt = json.loads(capsys.readouterr().out)
-        assert receipt["operations"][0]["outcome"] == "fail"
-        assert downgrade_bak.name in receipt["operations"][0]["detail"]
+    # Under zero-heuristic R9-B2, ANY legacy overwrite preserving a 5-field
+    # marker over manual U2 (both PROXY_2 and PROXY_1) is ambiguous and MUST
+    # fail closed rather than silently discarding U2 or guessing.
+    assert rc == 1
+    assert stop_calls == []
+    assert settings.read_bytes() == before
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["operations"][0]["outcome"] == "fail"
+    assert downgrade_bak.name in receipt["operations"][0]["detail"]
 
 
 # ---------------------------------------------------------------------------
