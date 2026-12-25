@@ -599,6 +599,7 @@ def _pinned_backup_envs(
     cursor: dict[str, Any] = data
     cursor_stamp_int: Optional[int] = None
     min_stamp: Optional[int] = None
+    live_routed = set(_routing_keys(data.get("env")))
 
     failed = False
     try:
@@ -639,11 +640,66 @@ def _pinned_backup_envs(
                         f"pinned backup {bak.name} was modified after installation", bak.name
                     )
                 verified_digests.add(hop)
+            # R16-B1: Reject any chain hop that captured an unrouted temporary
+            # gateway inside an already TokenPak-routed history (both direct
+            # uninstall and post-revert OpenAI traversal).
+            cur_routed = set(_routing_keys(cursor.get("env")))
+            next_env = next_cursor.get("env")
+            next_env_dict = next_env if isinstance(next_env, dict) else {}
+            next_routed = set(_routing_keys(next_env_dict))
+            next_has_tpk_provenance = (
+                install._routing_backup_stamp(next_cursor) is not None
+                or install._openai_route_stamp(next_cursor) is not None
+                or _owns_base_url(next_env_dict)
+                or install._owns_openai_base_url(next_env_dict)
+            )
+            for url_key in tracked_url_keys:
+                if url_key not in (live_routed | cur_routed) or url_key in next_routed:
+                    continue
+                installed_key = (
+                    install._INSTALLED_OPENAI_BASE_URL_KEY
+                    if url_key == "OPENAI_BASE_URL"
+                    else install._INSTALLED_BASE_URL_KEY
+                )
+                raw_url = next_env_dict.get(url_key)
+                has_nonempty_unowned_url = isinstance(raw_url, str) and bool(raw_url.strip())
+                if installed_key in next_env_dict or (
+                    has_nonempty_unowned_url and next_has_tpk_provenance
+                ):
+                    raise _ambiguous(
+                        f"backup {bak.name} captured an unrouted {url_key} inside a "
+                        "TokenPak-routed history",
+                        bak.name,
+                    )
             interval_nodes.append((cursor, cursor_stamp_int, hop, next_cursor))
             cursor = next_cursor
             cursor_stamp_int = hop_int
             bak_env = cursor.get("env")
             chain.append(bak_env if isinstance(bak_env, dict) else {})
+
+        # 1a. If an owned tracked URL disappeared in a non-terminal hop while a
+        # deeper hop in the same pinned chain still records a non-empty URL, fail
+        # closed instead of silently losing the earlier gateway.
+        for url_key in tracked_url_keys:
+            if url_key not in live_routed:
+                continue
+            saw_absent_unrouted = False
+            for hop_env in chain:
+                if url_key in _routing_keys(hop_env):
+                    continue
+                raw_val = hop_env.get(url_key)
+                has_nonempty = isinstance(raw_val, str) and bool(raw_val.strip())
+                if not saw_absent_unrouted:
+                    if not has_nonempty:
+                        saw_absent_unrouted = True
+                    else:
+                        break
+                elif has_nonempty:
+                    raise _ambiguous(
+                        f"pinned backup chain has conflicting {url_key} absence and "
+                        "an earlier gateway value",
+                        settings_path.name,
+                    )
 
         # 1b. R8-B5: Every recorded nonzero digest (both first_hash and latest_hash)
         # must have been checked against the exact backup bytes AND linked from the
