@@ -2083,7 +2083,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             from urllib.parse import urlparse as _up_ca
 
             from tokenpak.proxy.cache_audit import run_cache_audit as _run_ca
-            from tokenpak.proxy.config import MONITOR_DB as _CA_DB
 
             qs = _pqs_ca(_up_ca(path).query)
             hours_raw = qs.get("hours", ["24"])[0]
@@ -2097,7 +2096,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 hours_v = 24
             model_q = str(qs.get("model", [""])[0] or "").strip()
             sess_q = str(qs.get("session_id", [""])[0] or "").strip()
-            db_target = str(ps.monitor.db_path) if ps.monitor is not None else str(_CA_DB)
+            db_target = ps._active_monitor_db_path()
             try:
                 audit_report = _run_ca(
                     db_target,
@@ -2133,7 +2132,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             from urllib.parse import parse_qs as _pqs_rr
             from urllib.parse import urlparse as _up_rr
 
-            from tokenpak.proxy.config import MONITOR_DB as _RR_DB
             from tokenpak.proxy.reroute import (
                 load_reroute_config as _rr_cfg_load2,
             )
@@ -2150,7 +2148,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             except (ValueError, TypeError):
                 hours_rr = 24
             cfg = _rr_cfg_load2()
-            db_target = str(ps.monitor.db_path) if ps.monitor is not None else str(_RR_DB)
+            db_target = ps._active_monitor_db_path()
             try:
                 scan = _rr_scan(db_target, hours=hours_rr, config=cfg)
             except Exception as exc:
@@ -2588,6 +2586,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         ps = self._ps
         ps._recheck_ledger()
         ledger, ledger_fault_fn = ps._ledger_snapshot()
+        self._request_ledger_path = ledger
         try:
             self._guard_accounting = RequestAccounting(ps, self.headers, ledger_path=ledger)
         except Exception as exc:
@@ -2599,6 +2598,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if fault
                 else _fail_closed_outcome(exc)
             )
+            self._request_ledger_path = None
             return
         try:
             from tokenpak.proxy.tokenpak_guard.session_state import using_ledger
@@ -2606,6 +2606,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             with using_ledger(ledger, ledger_fault_fn):
                 forward()
         finally:
+            self._request_ledger_path = None
             self._release_request_holds()
 
     def _release_request_holds(self) -> None:
@@ -3425,7 +3426,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             try:
                 from dataclasses import replace as _rr_replace
 
-                from tokenpak.proxy.config import MONITOR_DB as _RR_DB
                 from tokenpak.proxy.request_pipeline import (
                     _resolve_session_id as _rr_resolve_session,
                 )
@@ -3441,6 +3441,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 from tokenpak.proxy.reroute import (
                     load_reroute_config as _rr_load_cfg,
                 )
+
+                _RR_DB = getattr(self, "_request_ledger_path", None) or ps._active_monitor_db_path()
 
                 _rr_cfg = _rr_load_cfg()
                 if _rr_cfg.enabled:
@@ -3787,8 +3789,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _submit_cache_invalidator_events,
                         _tracking_key,
                     )
-                    from tokenpak.proxy.config import MONITOR_DB as _CI_DB
                     from tokenpak.proxy.request_pipeline import _resolve_session_id
+
+                    _CI_DB = (
+                        getattr(self, "_request_ledger_path", None) or ps._active_monitor_db_path()
+                    )
 
                     _ci_session_id = _resolve_session_id(self.headers, model)
                     _ci_cache = _get_session_cache()
@@ -6395,7 +6400,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         ``forecast_endpoint``.
         """
         from tokenpak.proxy._request_text import has_request_content
-        from tokenpak.proxy.config import MONITOR_DB
         from tokenpak.proxy.forecast_endpoint import build_calibrated_request_forecast
         from tokenpak.proxy.request_pipeline import _resolve_session_id
         from tokenpak.proxy.token_cache import counter_name
@@ -6422,7 +6426,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         try:
             session_id = _resolve_session_id(self.headers, "").strip()
-            result = build_calibrated_request_forecast(payload, MONITOR_DB, session_id=session_id)
+            result = build_calibrated_request_forecast(
+                payload, self._ps._active_monitor_db_path(), session_id=session_id
+            )
         except Exception as exc:
             _send_err(f"forecast error: {exc}")
             return
@@ -6445,7 +6451,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         above win. No upstream calls or API key required.
         """
         from tokenpak.proxy._request_text import has_request_content
-        from tokenpak.proxy.config import MONITOR_DB
         from tokenpak.proxy.request_pipeline import _resolve_session_id
         from tokenpak.proxy.reroute import (
             checked_decision,
@@ -6453,6 +6458,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             load_reroute_config,
         )
         from tokenpak.proxy.token_cache import counter_name
+
+        MONITOR_DB = self._ps._active_monitor_db_path()
 
         def _send_err(msg: str) -> None:
             body = json.dumps({"error": {"type": "invalid_request_error", "message": msg}}).encode()
@@ -6681,10 +6688,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     def _dashboard_summary(self) -> dict[str, object]:
         from tokenpak.proxy._dashboard_summary import window_hours, window_totals
-        from tokenpak.proxy.config import MONITOR_DB
 
         ps = self._ps
-        db_path = str(MONITOR_DB if ps.monitor is None else ps.monitor.db_path)
+        db_path = ps._active_monitor_db_path()
         return window_totals(db_path, window_hours(self.path), ps.session["start_time"])
 
     def _handle_metrics_dashboard(self) -> None:
@@ -8045,6 +8051,21 @@ class ProxyServer:
             return recording_fault(db_path)
 
         return db_path, _fault
+
+    def _active_monitor_db_path(self) -> str:
+        """Return the already-open ledger path without re-probing/staging on every request.
+
+        Honors explicit ``proxy.config.__dict__["MONITOR_DB"]`` overrides (used by tests)
+        and falls back to ``proxy.config.MONITOR_DB`` only when ``self.monitor`` is None.
+        """
+        from tokenpak.proxy import config as _proxy_cfg
+
+        if "MONITOR_DB" in _proxy_cfg.__dict__:
+            return str(_proxy_cfg.__dict__["MONITOR_DB"])
+        with self._ledger_lock:
+            if self.monitor is not None:
+                return str(self.monitor.db_path)
+        return str(_proxy_cfg.MONITOR_DB)
 
     def _recording_fault(self) -> Exception | None:
         """Why the spend of requests is not recorded or not known, or None."""

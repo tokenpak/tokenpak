@@ -893,7 +893,11 @@ def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) 
             file=sys.stderr,
         )
     for path in databases:
-        group = {target.kind: target for target in targets if _plan._same_path(target.path, path)}
+        group = {
+            target.kind: target
+            for target in targets
+            if target.kind in (_plan.DATABASE, _plan.ROWS) and _plan._same_path(target.path, path)
+        }
         # A proxy or a client can have started since the first look.
         busy = _busy(path, _busy_proxy(), _plan.launch_folders(programs))
         if stop.is_set():

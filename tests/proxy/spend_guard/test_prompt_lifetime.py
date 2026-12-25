@@ -2866,7 +2866,11 @@ def test_dotdot_path_aliases_enforce_guard_verification_across_yaml_env_and_dire
 
     rc_rows = cleanup.run_cleanup(apply=True, yes=True, older_than="30d", output_json=True)
     assert rc_rows == 1
-    capsys.readouterr()
+    rows_receipt = json.loads(capsys.readouterr().out)
+    assert any(
+        t["outcome"] == "failed" and "no Guard tables" in t["reason"]
+        for t in rows_receipt["targets"]
+    )
     with closing(sqlite3.connect(ledger_db)) as conn:
         assert conn.execute("SELECT timestamp FROM requests").fetchall() == [
             ("2001-01-01T00:00:00",)
@@ -2882,7 +2886,11 @@ def test_dotdot_path_aliases_enforce_guard_verification_across_yaml_env_and_dire
 
     rc_ledger = cleanup.run_cleanup(apply=True, yes=True, older_than="30d", output_json=True)
     assert rc_ledger == 1
-    capsys.readouterr()
+    ledger_receipt = json.loads(capsys.readouterr().out)
+    assert any(
+        t["outcome"] == "failed" and "no Guard tables" in t["reason"]
+        for t in ledger_receipt["targets"]
+    )
     with closing(sqlite3.connect(ledger_db)) as conn:
         assert conn.execute("SELECT timestamp FROM requests").fetchall() == [
             ("2001-01-01T00:00:00",)
@@ -2916,7 +2924,11 @@ def test_dotdot_path_aliases_enforce_guard_verification_across_yaml_env_and_dire
     configure_guard(journal_alias)
     rc_journal = cleanup.run_cleanup(apply=True, yes=True, older_than=None, output_json=True)
     assert rc_journal == 1
-    capsys.readouterr()
+    journal_receipt = json.loads(capsys.readouterr().out)
+    assert any(
+        t["outcome"] == "failed" and "no Guard tables" in t["reason"]
+        for t in journal_receipt["targets"]
+    )
     with closing(sqlite3.connect(journal_db)) as conn:
         assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [
             (42, "keep-journal-alias")
@@ -2992,6 +3004,10 @@ def test_newly_configured_guard_overlap_between_plan_and_apply_refuses_mutation(
     receipt = json.loads(capsys.readouterr().out)
     affected = [t for t in receipt["targets"] if Path(t["path"]) == db_path]
     assert affected and all(t["outcome"] == "failed" for t in affected)
+    if target_kind == "journal_broken_yaml":
+        assert all("became unavailable" in t["reason"] for t in affected)
+    else:
+        assert all("no Guard tables" in t["reason"] for t in affected)
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [
             (42, "keep-newly-guarded")
@@ -3077,8 +3093,13 @@ def test_clean_persist_rollback_journal_keeps_preferred_ledger_while_hot_journal
         p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (pref_db, pref_journal)
     } == before
 
-    # 2. Any non-zero byte in the 28-byte rollback journal header fails closed with zero staging!
+    # 2. Short zeroed journal (< 28 bytes) and any non-zero header byte both fail closed with zero staging!
     orig_journal = pref_journal.read_bytes()
+    pref_journal.write_bytes(b"\x00" * 16)
+    assert _paths._is_valid_monitor_db(pref_db) is False
+    assert _paths._is_unreadable_monitor_db(pref_db) is True
+    assert tempdir_calls == []
+
     corrupted = bytearray(orig_journal)
     corrupted[27] = 1
     pref_journal.write_bytes(corrupted)
@@ -3087,7 +3108,25 @@ def test_clean_persist_rollback_journal_keeps_preferred_ledger_while_hot_journal
     assert _paths._resolve_monitor_db_for_write() == (fallback_db, pref_db)
     assert tempdir_calls == []
 
-    # 3. Restore clean cold PERSIST journal; ProxyServer._open_ledger() opens preferred ledger with zero doubt.
+    # 3. WAL-mode DB with leftover zeroed -journal (and no -wal/-shm) stays immutable and creates ZERO sidecars!
+    wal_leftover_dir = tmp_path / "wal_leftover"
+    wal_leftover_dir.mkdir()
+    wal_db = wal_leftover_dir / "monitor.db"
+    with closing(sqlite3.connect(wal_db, isolation_level=None)) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        conn.execute("CREATE TABLE requests(timestamp TEXT)")
+        conn.execute("INSERT INTO requests VALUES ('2026-12-25T00:00:00')")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    wal_db.with_name("monitor.db-wal").unlink(missing_ok=True)
+    wal_db.with_name("monitor.db-shm").unlink(missing_ok=True)
+    wal_db.with_name("monitor.db-journal").write_bytes(b"\x00" * 512)
+    assert _paths._is_rollback_mode_header(wal_db) is False
+    assert _paths._is_valid_monitor_db(wal_db, immutable=False) is True
+    assert not wal_db.with_name("monitor.db-wal").exists()
+    assert not wal_db.with_name("monitor.db-shm").exists()
+    assert tempdir_calls == []
+
+    # 4. Restore clean cold PERSIST journal; ProxyServer._open_ledger() opens preferred ledger with zero doubt.
     pref_journal.write_bytes(orig_journal)
     ps = ProxyServer(port=0)
     try:
@@ -3113,3 +3152,160 @@ def test_empty_guard_store_with_older_than_apply_is_refused(tmp_path, monkeypatc
     assert rc == 2
     err = json.loads(capsys.readouterr().err)["error"]
     assert "--guard-store requires" in err
+
+
+def test_lexical_symlink_dotdot_guard_config_change_and_zero_inode_safety(
+    tmp_path, monkeypatch, capsys
+):
+    """R11-B1 & Claude P2: lexical path normalization matches _sqlite._key and ignores 0-inode VFS collisions."""
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core import config_loader
+    from tokenpak.core._guard_path import resolve_configured_guard_db_path
+    from tokenpak.core.runtime import _cleanup_plan, lifecycle
+    from tokenpak.proxy.tokenpak_guard import _sqlite, audit
+
+    home = tmp_path / "home"
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_b_child = dir_b / "child"
+    home.mkdir()
+    dir_a.mkdir()
+    dir_b_child.mkdir(parents=True)
+
+    # Create symlink/junction /a/link -> /b/child so OS resolution of /a/link/../guard.db is /b/guard.db
+    # while lexical normalization (_sqlite._key) resolves /a/link/../guard.db -> /a/guard.db!
+    link_path = dir_a / "link"
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(dir_b_child), str(link_path))
+    else:
+        link_path.symlink_to(dir_b_child, target_is_directory=True)
+
+    guard_a = dir_a / "guard.db"
+    guard_b = dir_b / "guard.db"
+    for gdb in (guard_a, guard_b):
+        with closing(sqlite3.connect(gdb, isolation_level=None)) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            audit._ensure_schema(conn)
+            conn.execute("CREATE TABLE filler(blob BLOB)")
+            conn.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+            conn.execute("DROP TABLE filler")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    alias_str = str(link_path / ".." / "guard.db")
+    # Runtime writer resolves alias lexically to guard_a, NOT guard_b.
+    assert Path(_sqlite._key(alias_str)) == guard_a
+    assert _cleanup_plan._same_path(guard_b, Path(alias_str)) is False
+
+    cfg = home / "config.yaml"
+    cfg.write_text(f"spend_guard:\n  audit_db_path: {guard_b.as_posix()}\n", encoding="utf-8")
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(cfg))
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(config_loader, "_config", None)
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port: False)
+    monkeypatch.setattr(_cleanup_plan, "running_programs", lambda: "some program")
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    size_b_before = guard_b.stat().st_size
+    real_do = cleanup._do
+
+    def change_to_symlink_dotdot_alias(targets, first_day, stop):
+        cfg.write_text(
+            f"spend_guard:\n  audit_db_path: {Path(alias_str).as_posix()}\n",
+            encoding="utf-8",
+        )
+        config_loader._config = None
+        resolved_after, source_after = resolve_configured_guard_db_path(strict=True)
+        assert resolved_after == guard_a and source_after == "config"
+        return real_do(targets, first_day, stop)
+
+    monkeypatch.setattr(cleanup, "_do", change_to_symlink_dotdot_alias)
+
+    rc = cleanup.run_cleanup(apply=True, yes=True, older_than=None, output_json=True)
+    assert rc == 1
+    receipt = json.loads(capsys.readouterr().out)
+    (target_b,) = [t for t in receipt["targets"] if Path(t["path"]) == guard_b]
+    assert target_b["outcome"] == "failed"
+    assert "changed since planning" in target_b["reason"]
+    assert guard_b.stat().st_size == size_b_before
+
+    # Claude P2: two distinct paths reporting st_ino == 0 (WinFsp/Dokan VFS) must NOT match!
+    zero_stat = os.stat_result((0o100600, 0, 0, 1, 0, 0, 100, 0, 0, 0))
+    real_stat = os.stat
+
+    def stat_zero_for_guards(path_arg, *args, **kwargs):
+        if Path(path_arg) in (guard_a, guard_b):
+            return zero_stat
+        return real_stat(path_arg, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_cleanup_plan.os, "stat", stat_zero_for_guards)
+        assert _cleanup_plan._same_path(guard_a, guard_b) is False
+
+
+def test_same_path_handles_symlink_loop_runtime_error_and_do_ignores_handoff_targets(
+    tmp_path, monkeypatch, capsys
+):
+    """R11-B2: RuntimeError from symlink loops never crashes _same_path or aborts DB cleanup."""
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core.runtime import _cleanup_plan, lifecycle
+
+    # 1. Direct _same_path() survives RuntimeError from Path.resolve(strict=False) on symlink loops.
+    loop_a = tmp_path / "loop_a"
+    other_b = tmp_path / "other_b"
+    real_resolve = Path.resolve
+
+    def fail_loop(self: Path, *args: object, **kwargs: object) -> Path:
+        if self.name == "loop_a":
+            raise RuntimeError("Symlink loop from loop_a")
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", fail_loop)
+    assert _cleanup_plan._same_path(loop_a, other_b) is False
+
+    # 2. Unverifiable cyclic handoffs target must NOT be passed to DB grouping or abort cleanup.
+    home = tmp_path / "home"
+    home.mkdir()
+    mon_db = home / "monitor.db"
+    with closing(sqlite3.connect(mon_db, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE requests(timestamp TEXT)")
+        conn.execute("CREATE TABLE filler(blob BLOB)")
+        conn.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+        conn.execute("DROP TABLE filler")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port: False)
+    monkeypatch.setattr(_cleanup_plan, "running_programs", lambda: "some program")
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    cyclic_handoffs = _cleanup_plan.Target(
+        cleanup._HANDOFFS, loop_a, _cleanup_plan.UNVERIFIABLE, "is a link"
+    )
+    monkeypatch.setattr(cleanup, "_look_at_handoffs", lambda: [cyclic_handoffs])
+
+    seen_same_path_args: list[tuple[Path, Path]] = []
+    real_same_path = _cleanup_plan._same_path
+
+    def spy_same_path(left: Path, right: Path) -> bool:
+        seen_same_path_args.append((left, right))
+        return real_same_path(left, right)
+
+    monkeypatch.setattr(_cleanup_plan, "_same_path", spy_same_path)
+
+    rc = cleanup.run_cleanup(apply=True, yes=True, older_than=None, output_json=True)
+    assert rc == 0
+    receipt = json.loads(capsys.readouterr().out)
+    (mon_target,) = [t for t in receipt["targets"] if t["kind"] == "database"]
+    assert mon_target["outcome"] == "done"
+    assert not any(loop_a in pair for pair in seen_same_path_args), (
+        "non-DB handoff targets must never enter database target grouping"
+    )

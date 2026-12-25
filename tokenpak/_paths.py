@@ -1110,6 +1110,13 @@ def _is_cold_persist_journal(journal: Path) -> bool:
     )
 
 
+def _is_rollback_mode_header(db_path: Path) -> bool:
+    """True when *db_path*'s SQLite header indicates rollback-journal format (bytes 18-19 == 1, 1)."""
+    with open(db_path, "rb") as handle:
+        head = handle.read(20)
+    return len(head) == 20 and head[:16] == b"SQLite format 3\0" and head[18:20] == b"\x01\x01"
+
+
 @contextmanager
 def _open_monitor_readonly(
     resolved: Path, *, immutable: bool = False
@@ -1120,7 +1127,8 @@ def _open_monitor_readonly(
       with zero temporary disk copies.
     - When a non-empty ``-journal`` is a demonstrably cold SQLite ``PERSIST`` journal
       (28-byte all-zero header), opens directly read-only (``?mode=ro&immutable=1`` when
-      ``immutable=True`` or ``?mode=ro`` when ``immutable=False``) with zero staging.
+      ``immutable=True``, or ``?mode=ro`` when ``immutable=False`` and no ``-wal`` exists on
+      a rollback-mode DB header) with zero staging.
     - When a hot or corrupt rollback ``-journal`` (non-zero header or < 28 bytes) exists,
       fails closed with ``OSError`` without staging or mutating source files.
     - When a non-empty ``-wal`` exists within ``_MAX_STAGED_PROBE_BYTES``, stages a 0o700
@@ -1151,9 +1159,13 @@ def _open_monitor_readonly(
             raise OSError("cannot safely verify SQLite DB with hot rollback journal")
         has_cold_persist_journal = True
     if not has_wal:
-        suffix = (
-            "?mode=ro&immutable=1" if (immutable or not has_cold_persist_journal) else "?mode=ro"
+        use_plain_ro = (
+            not immutable
+            and has_cold_persist_journal
+            and not wal_present
+            and _is_rollback_mode_header(resolved)
         )
+        suffix = "?mode=ro" if use_plain_ro else "?mode=ro&immutable=1"
         uri = f"{resolved.absolute().as_uri()}{suffix}"
         with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
             yield conn

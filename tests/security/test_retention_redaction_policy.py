@@ -1936,3 +1936,140 @@ def test_transient_recheck_lock_failure_preserves_fallback_and_recovers_on_next_
     finally:
         with proxy_monitor._DB_LOCK:
             proxy_monitor._close_db_connection()
+
+
+def test_live_proxy_request_on_wal_ledger_never_stages_or_reprobes_monitor_db(
+    tmp_path, monkeypatch
+) -> None:
+    """Cross-packet fix: handling proxied model requests uses open ledger without per-request WAL staging."""
+    import threading
+    from contextlib import contextmanager
+    from http.client import HTTPConnection
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlsplit
+
+    from tokenpak import _paths
+    from tokenpak.proxy import config as proxy_cfg
+    from tokenpak.proxy import monitor as proxy_monitor
+    from tokenpak.proxy.server import ProxyServer
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_CAPSULE_BUILDER", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")
+    monkeypatch.delitem(proxy_cfg.__dict__, "MONITOR_DB", raising=False)
+    from tokenpak.core.config import get_config
+
+    monkeypatch.setitem(
+        get_config(), "auth", {"oauth_auto_refresh": False, "auto_clear_cooldowns": False}
+    )
+
+    reply_body = b'{"id":"msg_ok","type":"message","content":[{"type":"text","text":"ok"}]}'
+
+    class StubUpstream(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply_body)))
+            self.end_headers()
+            self.wfile.write(reply_body)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), StubUpstream)
+    up_thread = threading.Thread(
+        target=lambda: upstream.serve_forever(poll_interval=0.01), daemon=True
+    )
+    up_thread.start()
+
+    # Pre-seed WAL monitor.db with a non-empty -wal file so any accidental monitor_db() call would stage it!
+    mon_db = home / "monitor.db"
+    proxy_monitor.Monitor(mon_db)
+    wal_holder = sqlite3.connect(mon_db, isolation_level=None)
+    wal_holder.execute("PRAGMA wal_autocheckpoint=0")
+    wal_holder.execute(
+        "INSERT INTO requests(timestamp, session_id, estimated_cost, model) VALUES (?, ?, ?, ?)",
+        ("2026-12-25T00:00:00", "sess-live-wal", 1.0, "claude-sonnet-4-6"),
+    )
+    assert mon_db.with_name("monitor.db-wal").stat().st_size > 0
+
+    proxy = ProxyServer(host="127.0.0.1", port=0)
+    pool = proxy._connection_pool
+
+    class LocalPool:
+        def request(self, method: str, url: str, **kwargs: object):
+            local = f"http://127.0.0.1:{upstream.server_port}{urlsplit(url).path}"
+            return pool.request(method, local, **kwargs)
+
+        @contextmanager
+        def stream(self, method: str, url: str, **kwargs: object):
+            local = f"http://127.0.0.1:{upstream.server_port}{urlsplit(url).path}"
+            with pool.stream(method, local, **kwargs) as resp:
+                yield resp
+
+        def __getattr__(self, name: str):
+            return getattr(pool, name)
+
+    proxy._connection_pool = LocalPool()
+    proxy.start(blocking=False)
+    try:
+        assert proxy.monitor is not None
+        assert Path(proxy.monitor.db_path) == mon_db
+
+        # Spy AFTER startup: handling requests MUST make 0 staging/re-probe calls!
+        staged_calls: list[object] = []
+        resolve_calls: list[object] = []
+        real_staged = _paths._staged_sqlite_readonly
+        real_resolve = _paths._resolve_monitor_db_for_write
+
+        def spy_staged(*args: object, **kwargs: object):
+            staged_calls.append(args)
+            return real_staged(*args, **kwargs)
+
+        def spy_resolve(*args: object, **kwargs: object):
+            resolve_calls.append(args)
+            return real_resolve(*args, **kwargs)
+
+        monkeypatch.setattr(_paths, "_staged_sqlite_readonly", spy_staged)
+        monkeypatch.setattr(_paths, "_resolve_monitor_db_for_write", spy_resolve)
+
+        payload = json.dumps(
+            {
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hello world"}],
+            }
+        ).encode()
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": "test-key",
+            "anthropic-version": "2023-06-01",
+            "X-TokenPak-Session": "sess-live-wal",
+        }
+        conn = HTTPConnection("127.0.0.1", proxy.port, timeout=5)
+        try:
+            conn.request("POST", "/v1/messages", payload, headers)
+            resp = conn.getresponse()
+            body = resp.read()
+        finally:
+            conn.close()
+
+        assert resp.status == 200, body
+        assert staged_calls == [], f"per-request WAL staging occurred: {staged_calls}"
+        assert resolve_calls == [], f"per-request monitor DB re-probe occurred: {resolve_calls}"
+    finally:
+        proxy.stop()
+        wal_holder.close()
+        upstream.shutdown()
+        upstream.server_close()
+        up_thread.join(timeout=2)
+        with proxy_monitor._DB_LOCK:
+            proxy_monitor._close_db_connection()
