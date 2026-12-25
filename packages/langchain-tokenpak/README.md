@@ -1,5 +1,7 @@
 # langchain-tokenpak
 
+> **Canonical in-repo SDK path:** For in-repo Python usage with the core `tokenpak` package, prefer importing from `tokenpak.sdk.langchain`, which is the canonical in-repo LangChain SDK path. This standalone `packages/langchain-tokenpak` package is retained for compatibility and standalone packaging.
+
 TokenPak integration for LangChain — automatic context compression for RAG and chat chains.
 
 Reduces token costs on retrieved documents and chat history while preserving recent context — measure your savings with `tokenpak savings`.
