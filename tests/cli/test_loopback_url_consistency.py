@@ -235,10 +235,12 @@ def test_route_spelling_found_before_routing_is_not_restored(
 ):
     """A loopback route in the backup is TokenPak's in any spelling."""
     _write(settings_path, {"env": {"ANTHROPIC_BASE_URL": url, "USER_SETTING": "keep"}})
-    _route(router)
     if backup_kind == "legacy":
+        seed_legacy_claude_route(router, CANONICAL)
         for backup in settings_path.parent.glob("settings.json.bak.*"):
             backup.rename(settings_path.with_suffix(".json.bak"))
+    else:
+        _route(router)
 
     assert _uninstall_and_repeat(settings_path, capsys) == {"env": {"USER_SETTING": "keep"}}
     assert doctor._route_state() == ("not routed", None)

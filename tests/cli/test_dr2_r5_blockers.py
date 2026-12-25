@@ -346,12 +346,13 @@ def test_r5_b2_receipt_only_health_probe_uses_single_resolved_proxy_url_on_port_
         return True
 
     captured_cmd: list[list[str]] = []
+    captured_env: list[dict[str, str]] = []
     monkeypatch.setattr(codex_launcher, "_local_proxy_is_healthy", fake_health)
     monkeypatch.setattr(
         codex_launcher,
         "_run_codex_process",
         lambda cmd, env, on_start=None: (
-            captured_cmd.append(list(cmd)) or 0,
+            captured_cmd.append(list(cmd)) or captured_env.append(dict(env)) or 0,
             codex_launcher.empty_usage(),
         ),
     )
@@ -363,10 +364,14 @@ def test_r5_b2_receipt_only_health_probe_uses_single_resolved_proxy_url_on_port_
         run_id="run-r5-b2",
     )
     assert rc == 0
-    # Health probe MUST receive the exact initial resolved URL (8766), NOT drifted 9766!
+    # Proxy base URL must be resolved ONCE (Codex R6-N1), and health probe,
+    # command, child env, and receipt must never observe drifted PROXY_2 (Claude N8).
+    assert calls == 1
     assert probed_urls == [PROXY_1]
     assert any(f'base_url="{PROXY_1}/v1"' in arg for arg in captured_cmd[0])
     assert not any(PROXY_2 in arg for arg in captured_cmd[0])
+    assert PROXY_2 not in json.dumps(captured_env[0])
+    assert PROXY_2 not in receipt_out.read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------

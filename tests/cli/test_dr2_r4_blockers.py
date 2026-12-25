@@ -292,6 +292,23 @@ def test_r4_t2_receipt_only_main_wires_selected_env_config_and_parent_proxy_url(
 
     monkeypatch.setitem(sys.modules, "tokenpak.companion.codex.session_home", fake_session_home)
     monkeypatch.setattr(codex_pkg, "session_home", fake_session_home, raising=False)
+    route_calls: list[dict[str, object]] = []
+    real_with_route = codex_launcher._with_tokenpak_proxy_route
+
+    def spy_with_route(argv, *args, env=None, config_path=None, proxy_base_url=None, **kwargs):
+        route_calls.append(
+            {"env": env, "config_path": config_path, "proxy_base_url": proxy_base_url}
+        )
+        return real_with_route(
+            argv,
+            *args,
+            env=env,
+            config_path=config_path,
+            proxy_base_url=proxy_base_url,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(codex_launcher, "_with_tokenpak_proxy_route", spy_with_route)
     monkeypatch.setattr(
         codex_launcher,
         "_local_proxy_is_healthy",
@@ -313,6 +330,12 @@ def test_r4_t2_receipt_only_main_wires_selected_env_config_and_parent_proxy_url(
         run_id="run-r4-t2-cfg",
     )
     assert rc == 0
+    assert len(route_calls) == 1
+    assert isinstance(route_calls[0]["env"], dict)
+    assert route_calls[0]["env"].get("CODEX_HOME") == str(codex_home)
+    assert "TOKENPAK_PROXY_URL" not in route_calls[0]["env"]
+    assert route_calls[0]["config_path"] == cfg
+    assert route_calls[0]["proxy_base_url"] == PROXY_2
     assert captured_cmd[-1] == ["codex", "exec", "hi"]
     saved = json.loads(receipt_out.read_text(encoding="utf-8"))
     assert saved["tokenpak_setup"]["traffic_routing"] == "client_default"
@@ -328,6 +351,11 @@ def test_r4_t2_receipt_only_main_wires_selected_env_config_and_parent_proxy_url(
         run_id="run-r4-t2-env",
     )
     assert rc2 == 0
+    assert len(route_calls) == 2
+    assert isinstance(route_calls[1]["env"], dict)
+    assert route_calls[1]["env"].get("OPENAI_BASE_URL") == f"{PROXY_1}/v1"
+    assert route_calls[1]["config_path"] == cfg
+    assert route_calls[1]["proxy_base_url"] == PROXY_2
     assert captured_cmd[-1] == ["codex", "exec", "hi"]
     saved2 = json.loads(receipt_out.read_text(encoding="utf-8"))
     assert saved2["tokenpak_setup"]["traffic_routing"] == "client_default"
@@ -507,7 +535,14 @@ def test_r4_b5_full_copy_fallback_rejects_when_current_contains_permissions(
     bak = settings.with_name("settings.json.bak.1000")
     bak.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
     settings.write_text(json.dumps({"permissions": {"defaultMode": "plan"}}), encoding="utf-8")
-    monkeypatch.setattr(integrate, "_surgical_revert_claude_code", lambda *a, **kw: None)
+
+    def fake_surgical(*args, _validated_backup_out=None, **kwargs):
+        if _validated_backup_out is not None:
+            raw = bak.read_bytes()
+            _validated_backup_out.append((raw, json.loads(raw)))
+        return None
+
+    monkeypatch.setattr(integrate, "_surgical_revert_claude_code", fake_surgical)
 
     rev = integrate._revert_integration(integrate._find("claude-code"))
     assert rev.ok is False and rev.error == "manual_review"

@@ -137,15 +137,17 @@ def test_unreadable_mode_backup_does_not_guess(settings_path, damage):
     assert damage in uninstall._routing_status()[1]
     assert settings_path.read_bytes() == before
     assert uninstall.run_uninstall(soft=True, output_json=True) == 1
+    assert settings_path.read_bytes() == before
     live = install._load_settings_for_update()
     assert live["permissions"] == {"defaultMode": "bypassPermissions"}
     assert install._INSTALLED_MODE_KEY in live["env"]
-    assert "ANTHROPIC_BASE_URL" not in live["env"]
+    assert live["env"]["ANTHROPIC_BASE_URL"] == DEFAULT_PROXY
     backup.write_bytes(recoverable)
     assert uninstall.run_uninstall(soft=True, output_json=True) == 0
     restored = install._load_settings_for_update()
     assert restored["permissions"] == {"defaultMode": "plan"}
-    assert install._INSTALLED_MODE_KEY not in restored["env"]
+    assert "ANTHROPIC_BASE_URL" not in restored.get("env", {})
+    assert install._INSTALLED_MODE_KEY not in restored.get("env", {})
 
 
 def test_hard_uninstall_keeps_recovery_command_on_missing_backup(

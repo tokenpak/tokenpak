@@ -236,8 +236,8 @@ def _claude_lock_dir() -> Path:
             if part == "locks":
                 if info.st_uid != uid:
                     raise _SettingsChangedError(f"Lock directory not owned by current user: {cur}")
-                if os.name != "nt" and (mode & 0o077):
-                    os.chmod(cur, 0o700)
+                if mode & 0o077:
+                    raise _SettingsChangedError(f"Unsafe lock directory permissions: {cur}")
             else:
                 if info.st_uid not in (uid, 0):
                     raise _SettingsChangedError(f"Unsafe lock directory owner: {cur}")
@@ -867,6 +867,7 @@ def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[st
         profile = MODE_PROFILE_MAP[mode]
 
         _retire_stale_mode(settings)
+        env = settings.setdefault("env", {})
         mode_retired = env.get(_INSTALLED_MODE_KEY) != prev_mode_key
         route_changed = (
             prev_base != proxy_url or prev_profile != profile or previous_marker != proxy_url

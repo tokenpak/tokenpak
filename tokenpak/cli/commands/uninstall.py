@@ -215,13 +215,16 @@ def _backup_envs(
     from . import install
 
     legacy = settings_path.with_suffix(".json.bak")
+    try:
+        raw_backups = list(legacy.parent.glob(f"{legacy.name}.*"))
+    except OSError:
+        raw_backups = []
     backups = sorted(
         (
             path
-            for path in legacy.parent.glob(f"{legacy.name}.*")
+            for path in raw_backups
             if path.suffix[1:].isascii()
             and path.suffix[1:].isdigit()
-            and path.is_file()
             and (before_stamp is None or int(path.suffix[1:]) < before_stamp)
         ),
         key=lambda path: int(path.suffix[1:]),
@@ -229,12 +232,13 @@ def _backup_envs(
     )
     envs = []
     for path in [*backups, legacy]:
-        if not path.is_file():
-            continue
         try:
-            env = install._load_settings_for_update(path).get("env", {})
-        except install.ClaudeSettingsError:
+            if path.is_symlink() or not path.is_file():
+                continue
+            doc = install._load_settings_for_update(path)
+        except (install.ClaudeSettingsError, OSError, RecursionError):
             continue
+        env = doc.get("env", {})
         if isinstance(env, dict):
             envs.append(env)
     return envs
@@ -251,9 +255,10 @@ def _pinned_backup_envs(
 
     Returns ``None`` when ``data`` carries no pinned routing provenance (letting
     callers fall back to recency scan for genuinely pre-stamp installs). When
-    provenance is present, walks each pinned backup strictly in chain order and
-    never consults unrelated newer backups (e.g. ``.2000`` when ``.1000`` is
-    pinned). If the chain ends cleanly at a pre-stamp routed backup, appends
+    provenance is present, walks and verifies the ENTIRE pinned chain first and
+    raises ``_AmbiguousRouteHistoryError`` on any missing, unreadable, symlink,
+    malformed-env, or cyclic backup so incomplete histories fail closed and stay
+    retryable. If the chain ends cleanly at a pre-stamp routed backup, appends
     strictly older snapshots (``ts < min_stamp``) to locate the pre-install value.
     """
     from . import install
@@ -264,92 +269,108 @@ def _pinned_backup_envs(
     if initial_stamp is None:
         return None
 
+    def _ambiguous(reason: str, backup_name: str) -> _AmbiguousRouteHistoryError:
+        return _AmbiguousRouteHistoryError(
+            f"Cannot verify prior Claude Code route: {reason}. "
+            f"Restore {backup_name} (or remove ANTHROPIC_BASE_URL and TokenPak env keys "
+            f"from {settings_path.name} manually) and retry `tokenpak uninstall`."
+        )
+
     chain: list[dict[str, Any]] = []
     seen: set[str] = set()
     cursor: dict[str, Any] = data
     min_stamp: Optional[int] = None
-    has_legacy = install._legacy_unverified_mode_record(data) is not None
 
-    # If a pre-route-stamp installer later wrote a backup on top of settings
-    # carrying the exact same route marker (without advancing it), include
-    # those same-marker snapshots first without consulting unrelated backups.
-    initial_env = data.get("env")
-    initial_marker = (
-        initial_env.get(install._INSTALLED_MODE_KEY) if isinstance(initial_env, dict) else None
-    )
-    if (
-        isinstance(initial_marker, str)
-        and install._route_stamp(data) is not None
-        and initial_stamp != "0"
-    ):
-        legacy = settings_path.with_suffix(".json.bak")
-        newer_candidates = sorted(
-            (
-                path
-                for path in legacy.parent.glob(f"{legacy.name}.*")
-                if path.suffix[1:].isascii()
-                and path.suffix[1:].isdigit()
-                and int(path.suffix[1:]) > int(initial_stamp)
-                and path.is_file()
-            ),
-            key=lambda path: int(path.suffix[1:]),
-            reverse=True,
-        )
-        for cand in newer_candidates:
-            try:
-                cand_doc = install._load_settings_for_update(cand)
-            except install.ClaudeSettingsError:
-                continue
-            cand_env = cand_doc.get("env")
-            if (
-                isinstance(cand_env, dict)
-                and cand_env.get(install._INSTALLED_MODE_KEY) == initial_marker
-            ):
-                chain.append(cand_env)
-
+    # 1. Always walk and verify the entire pinned routing chain first.
     while True:
         hop = install._routing_backup_stamp(cursor)
         if hop is None:
             break
         if hop == "0":
             chain.append({})
-            return chain
+            break
+        bak_name = f"{settings_path.name}.bak.{hop}"
         if hop in seen:
-            if has_legacy:
-                raise _AmbiguousRouteHistoryError(
-                    f"Cannot verify prior Claude Code route: backup cycle at {settings_path.name}.bak.{hop}."
-                )
-            # Broken route-only history: never consult unrelated backups.
-            return chain
+            raise _ambiguous(f"backup cycle at {bak_name}", bak_name)
         seen.add(hop)
         hop_int = int(hop)
         min_stamp = hop_int if min_stamp is None else min(min_stamp, hop_int)
-        bak = settings_path.with_name(f"{settings_path.name}.bak.{hop}")
-        if not bak.is_file() or bak.is_symlink():
-            if has_legacy:
-                raise _AmbiguousRouteHistoryError(
-                    f"Cannot verify prior Claude Code route: pinned backup {bak.name} is unavailable."
-                )
-            return chain
+        bak = settings_path.with_name(bak_name)
+        try:
+            is_regular = bak.is_file() and not bak.is_symlink()
+        except OSError as exc:
+            raise _ambiguous(f"pinned backup {bak.name} is unreadable", bak.name) from exc
+        if not is_regular:
+            raise _ambiguous(f"pinned backup {bak.name} is unavailable", bak.name)
         try:
             cursor = install._load_settings_for_update(bak)
-        except install.ClaudeSettingsError as exc:
-            if has_legacy:
-                raise _AmbiguousRouteHistoryError(
-                    f"Cannot verify prior Claude Code route: pinned backup {bak.name} is unreadable."
-                ) from exc
-            return chain
-        if install._legacy_unverified_mode_record(cursor) is not None:
-            has_legacy = True
-        bak_env = cursor.get("env", {})
-        if isinstance(bak_env, dict):
-            chain.append(bak_env)
+        except (install.ClaudeSettingsError, OSError, RecursionError) as exc:
+            raise _ambiguous(f"pinned backup {bak.name} is unreadable", bak.name) from exc
+        if "env" in cursor and not isinstance(cursor["env"], dict):
+            raise _ambiguous(f"pinned backup {bak.name} has an invalid 'env' field", bak.name)
+        bak_env = cursor.get("env")
+        chain.append(bak_env if isinstance(bak_env, dict) else {})
 
-    # If the pinned chain terminated cleanly at a pre-stamp routed backup,
+    # 2. If the pinned chain terminated cleanly at a pre-stamp routed backup,
     # only snapshots strictly older than min_stamp may be consulted (never
     # unrelated newer backups).
     if chain and _routing_keys(chain[-1]) and min_stamp is not None:
         chain.extend(_backup_envs(settings_path, before_stamp=min_stamp))
+
+    # 3. Only if a pre-route-stamp installer later overwrote
+    # TOKENPAK_INSTALLED_BASE_URL on top of a `route:<stamp>` marker without
+    # advancing it (leaving identical permissions and a strictly different
+    # TOKENPAK_INSTALLED_BASE_URL), prepend that downgrade-installer snapshot
+    # ahead of the verified chain. Permissions-only backups (same
+    # INSTALLED_BASE_URL or changed permissions) and reverted future applies
+    # (same INSTALLED_BASE_URL) never qualify.
+    initial_env = data.get("env")
+    initial_marker = (
+        initial_env.get(install._INSTALLED_MODE_KEY) if isinstance(initial_env, dict) else None
+    )
+    live_installed = (
+        initial_env.get(install._INSTALLED_BASE_URL_KEY) if isinstance(initial_env, dict) else None
+    )
+    if isinstance(initial_marker, str) and install._route_stamp(data) is not None:
+        legacy = settings_path.with_suffix(".json.bak")
+        try:
+            raw_newer = list(legacy.parent.glob(f"{legacy.name}.*"))
+        except OSError:
+            raw_newer = []
+        newer_candidates = sorted(
+            (
+                path
+                for path in raw_newer
+                if path.suffix[1:].isascii()
+                and path.suffix[1:].isdigit()
+                and int(path.suffix[1:]) > int(initial_stamp)
+            ),
+            key=lambda path: int(path.suffix[1:]),
+            reverse=True,
+        )
+        downgrade_envs: list[dict[str, Any]] = []
+        for cand in newer_candidates:
+            try:
+                if cand.is_symlink() or not cand.is_file():
+                    continue
+                cand_doc = install._load_settings_for_update(cand)
+            except (install.ClaudeSettingsError, OSError, RecursionError):
+                continue
+            cand_env = cand_doc.get("env")
+            if not isinstance(cand_env, dict):
+                continue
+            cand_installed = cand_env.get(install._INSTALLED_BASE_URL_KEY)
+            if (
+                cand_env.get(install._INSTALLED_MODE_KEY) == initial_marker
+                and cand_doc.get("permissions") == data.get("permissions")
+                and isinstance(cand_installed, str)
+                and cand_installed
+                and cand_installed != live_installed
+            ):
+                downgrade_envs.append(cand_env)
+        if downgrade_envs:
+            chain = downgrade_envs + chain
+
     return chain
 
 
@@ -453,12 +474,9 @@ def _unroute_settings() -> "tuple[str, str]":
             try:
                 mode_note = install._undo_integrated_mode(data, settings_path=settings_path)
             except install._ModeRecoveryError as exc:
-                # Detach the client before the proxy stops, but keep the mode record
-                # and a failing exit status so restoration is safely retryable.
-                if not changes:
-                    return _OUTCOME_FAIL, str(exc)
-                mode_note = str(exc)
-                outcome = _OUTCOME_FAIL
+                # Preserve settings untouched so recovery stays retryable;
+                # run_uninstall leaves the proxy running whenever Claude recovery fails.
+                return _OUTCOME_FAIL, str(exc)
             if not changes and not has_record:
                 note = "; ".join(part for part in (note, mode_note) if part)
                 detail = f"already un-routed ({settings_path})"
@@ -1381,6 +1399,23 @@ def run_uninstall(
             outcome, detail = _OUTCOME_SKIP, proxy_skip_detail
             if op.phase == "check":
                 detail = "the proxy still runs"
+        elif claude_recovery_failed and op.run is _stop_proxy:
+            outcome = _OUTCOME_SKIP
+            detail = (
+                "skipped: Claude Code settings recovery failed and Claude Code may still "
+                "route to the proxy; leaving proxy running so Claude stays reachable. "
+                "Restore the missing settings backup or remove ANTHROPIC_BASE_URL and "
+                "TokenPak env keys from settings.json manually, then retry `tokenpak uninstall`."
+            )
+        elif claude_recovery_failed and op.phase == "check":
+            outcome = _OUTCOME_SKIP
+            detail = "skipped: proxy was left running because Claude Code settings recovery failed"
+        elif claude_recovery_failed and op.phase == "hard":
+            outcome = _OUTCOME_SKIP
+            detail = (
+                "not deleted: Claude Code settings recovery failed; refusing hard purge "
+                "until recovery state is repaired"
+            )
         elif (
             (harness_list_failed or harness_revert_failed or harness_state["has_preserved"])
             and op.phase == "soft"

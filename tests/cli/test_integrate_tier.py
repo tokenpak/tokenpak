@@ -328,10 +328,13 @@ def test_unavailable_route_history_cannot_silently_clear_a_permission(tmp_home, 
     else:
         linked.write_bytes(path.read_bytes())
     before = path.read_bytes()
-    assert "ownership is unknown" in uninstall._routing_status()[1]
+    plan_note, plan_detail = uninstall._routing_status()
+    assert plan_note == "routing recovery incomplete"
+    assert linked.name in plan_detail
     assert path.read_bytes() == before
     status, note = uninstall._unroute_settings()
-    assert status == "done" and "ownership is unknown" in note
+    assert status == "fail" and linked.name in note
+    assert path.read_bytes() == before
     assert json.loads(path.read_bytes())["permissions"] == data["permissions"]
 
 
