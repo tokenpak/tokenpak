@@ -4384,6 +4384,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # ── TokenPakGuard Phase 3: single authoritative post-transform admission ──
             if _sg_ctx is not None or _sg_custom_evaluate is not None:
                 _sg_refusal = None
+                _sg_fresh_reroute_pause = False
+                _sg_fresh_enforced_checked = False
                 try:
                     from tokenpak.proxy.tokenpak_guard import (
                         admit_final as _sg_admit_final,
@@ -4413,7 +4415,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             # passthrough replacement that leaves the hold untouched.
                             def _sg_before_replay(_ctx: Any, _final_body: bytes) -> Any:
                                 nonlocal _sg_replay_refusal, _sg_scanned_expected
+                                nonlocal _sg_fresh_reroute_pause, _sg_fresh_enforced_checked
                                 _sg_replay_refusal = None
+                                _sg_fresh_reroute_pause = False
+                                _sg_fresh_enforced_checked = False
                                 if _ctx.scope_replay is not None:
                                     _replay_advice.clear()
                                     _ref = held_route.refuse_other_route(
@@ -4444,12 +4449,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                         _sg_replay_refusal = _ref
                                         return _ref
                                 else:
+                                    _is_est_only = bool(
+                                        _ctx.tip_directive and _ctx.tip_directive.estimate_only
+                                    )
                                     if (
                                         _final_body != body
                                         and _final_body != _sg_scanned_expected
-                                        and not (
-                                            _ctx.tip_directive and _ctx.tip_directive.estimate_only
-                                        )
+                                        and not _is_est_only
                                     ):
                                         _ref = self._scan_evaluator_body(
                                             _final_body,
@@ -4460,6 +4466,29 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                             _sg_replay_refusal = _ref
                                             return _ref
                                         _sg_scanned_expected = _final_body
+                                    if (
+                                        (_sg_wrapped_hold or _sg_wrapped_local)
+                                        and _reroute_enforced is not None
+                                        and not _is_est_only
+                                    ):
+                                        # The hold expired or was cancelled between
+                                        # lookup and evaluation, switching this turn
+                                        # to fresh admission. Enforce mandatory limits
+                                        # and the reroute pause before _admit_final can
+                                        # mutate any guard row.
+                                        _limit = self._mandatory_refusal(
+                                            _ctx, _final_body, _sg_guard_model
+                                        )
+                                        if _limit is not None:
+                                            _sg_replay_refusal = _limit
+                                            return _limit
+                                        if _reroute_pause:
+                                            _sg_fresh_reroute_pause = True
+                                            _sg_replay_refusal = _sg_mod.GuardOutcome(
+                                                kind="block", http_status=402
+                                            )
+                                            return _sg_replay_refusal
+                                        _sg_fresh_enforced_checked = True
                                     if not _ctx.spent:
                                         # Prefer the unnormalized original directive's
                                         # reroute choice (which keeps limit_only=False
@@ -4529,17 +4558,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             and _chosen is not None
                             and _sg_bodies.is_approved_hold(_chosen)
                         )
+                        _sg_guard_active = bool(
+                            _sg_custom_evaluate is not None and _sg_bodies.limits.cfg.enabled
+                        )
                         _sg_passthrough_unstripped = (
-                            _sg_custom_evaluate is not None
+                            _sg_guard_active
                             and not _sg_approved_replay
-                            and _sg_bodies.control is not None
                             and _sg_bodies.stripped != body
                             and (_chosen is None or _chosen == body)
                         )
                         if (
-                            _sg_custom_evaluate is not None
+                            _sg_guard_active
                             and not _sg_approved_replay
-                            and _sg_bodies.control is not None
                             and _sg_bodies.verified_stripped is None
                         ):
                             _sg_refusal = _sg_mod._fail_closed_outcome(
@@ -4555,11 +4585,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         ):
                             _sg_held = None
                             _sg_next = None
-                            if _sg_outcome.kind == "replay":
+                            if _sg_approved_replay:
                                 _sg_held = _sg_bodies.approved_hold(_chosen)
                                 if _sg_held is not None:
                                     _sg_next = _sg_held.raw_request_blob
-                            elif _chosen == _sg_bodies.stripped or _sg_passthrough_unstripped:
+                            elif _sg_passthrough_unstripped:
+                                _sg_next = _sg_bodies.stripped
+                            elif _sg_outcome.kind != "replay" and _chosen == _sg_bodies.stripped:
                                 _sg_next = _sg_bodies.stripped
                             _sg_next_model, _sg_next_bad = (
                                 ("", True)
@@ -4637,6 +4669,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             and not _is_guard_replay
                             and _sg_refusal is None
                             and _reroute_enforced is not None
+                            and not _sg_fresh_enforced_checked
                         ):
                             from dataclasses import replace as _sg_replace
 
@@ -4664,6 +4697,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _sg_admit_model = _sg_guard_model
                         model = _logged_model
                     else:
+                        if _sg_custom_evaluate is not None and _sg_fresh_reroute_pause:
+                            self._write_reroute_pause(*_reroute_handoff, _dlp_scanned)
+                            return
                         if (
                             _sg_custom_evaluate is not None
                             and _sg_replay_refusal is not None
