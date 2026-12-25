@@ -3156,6 +3156,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sg_ctx = None
         _sg_custom_evaluate = None
         _sg_wrapped_command = None
+        _sg_tx_stripped = False
         _sg_session = ""
         _sg_durable_guard = False
         _sg_inbound_model = ""
@@ -3801,6 +3802,42 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass  # fail-open: never break a request over telemetry
 
+            # When a replaced evaluate runs and reroute did not already strip a
+            # directive, remove any recognized leading [TPK: ...] directive
+            # before mutating transforms (vault injection, tool normalization,
+            # request hooks) can move it away from the start of the message.
+            # If no transform mutates the body, restore the pre-transform bytes
+            # so Phase 3 keeps its exact original-body and stripped-body DLP path.
+            _sg_pre_tx_orig = None
+            _sg_pre_tx_stripped = None
+            if (
+                _sg_custom_evaluate is not None
+                and _sg_wrapped_command is None
+                and not _is_byte_preserved
+                and not _is_guard_replay
+                and not _sg_inbound_malformed
+                and body
+            ):
+                try:
+                    _sg_pre_tx = _sg_mod._evaluator_bodies(
+                        body,
+                        _sg_inbound_model,
+                        _sg_session,
+                        dict(self.headers),
+                        config=(
+                            self._guard_accounting.preflight_config if _sg_durable_guard else None
+                        ),
+                    )
+                except Exception as _sg_pre_tx_err:
+                    _sg_pre_tx = _sg_mod._fail_closed_outcome(_sg_pre_tx_err)
+                if isinstance(_sg_pre_tx, _sg_mod.GuardOutcome):
+                    self._write_accounting_block(_sg_pre_tx)
+                    return
+                if _sg_pre_tx.limits.cfg.enabled and _sg_pre_tx.stripped != body:
+                    _sg_pre_tx_orig = body
+                    _sg_pre_tx_stripped = _sg_pre_tx.stripped
+                    body = _sg_pre_tx_stripped
+
             if _is_byte_preserved:
                 # Byte-exact path (Claude Code, Anthropic OAuth, transparent
                 # mode): READ-ONLY JSON parse for top-level ``stream`` boolean
@@ -3964,6 +4001,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         # body is unchanged (assignment failed, original value retained)
                 else:
                     _skipped_transforms.append((Transform.CAPSULE, "disallowed_by_route_plan"))
+
+            if _sg_pre_tx_orig is not None:
+                if body == _sg_pre_tx_stripped:
+                    body = _sg_pre_tx_orig
+                else:
+                    _sg_tx_stripped = True
+                    _directive_stripped = True
+                    if _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP):
+                        if Transform.TPK_DIRECTIVE_STRIP not in _applied_transforms:
+                            _applied_transforms.append(Transform.TPK_DIRECTIVE_STRIP)
 
             # Reconcile canonical post-transform model BEFORE Phase 2b cross-model
             # hold lookup and final outbound DLP so cross-model replays are
@@ -4266,9 +4313,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     )
                     if not isinstance(_sg_bodies, _sg_mod.GuardOutcome):
                         if _sg_wrapped_command is not None:
-                            _sg_bodies = _sg_bodies.after_strip(_sg_wrapped_command, body)
+                            _sg_bodies = _sg_bodies.after_strip(
+                                _sg_wrapped_command, body, stripped=True, reroute_stripped=True
+                            )
+                        elif _sg_tx_stripped:
+                            _sg_bodies = _sg_bodies.after_strip(
+                                _sg_received, body, stripped=True, reroute_stripped=False
+                            )
                         elif body != _sg_received:
-                            _sg_bodies = _sg_bodies.after_strip(_sg_received, body, stripped=False)
+                            _sg_bodies = _sg_bodies.after_strip(
+                                _sg_received, body, stripped=False, reroute_stripped=False
+                            )
                         _sg_wrapped_hold = _sg_bodies.held is not None
                         _sg_wrapped_local = _sg_bodies.local_reply
                 except Exception as _sg_lookup_error:

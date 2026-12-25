@@ -1688,3 +1688,188 @@ def test_dr2_r6_expired_hold_genuine_late_approval_still_works(
     assert resp.status_code == 200
     assert r.holds == ["consumed"]
     assert len(r.sent) == 1
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 7 regressions: wrapped evaluation must strip recognized inbound
+# control directives BEFORE prefix transforms run, while preserving original
+# approval intent and never leaking [TPK: ...] tokens upstream or into holds.
+# ---------------------------------------------------------------------------
+
+
+def _vault_prefix_hook(active: dict[str, bool] | None = None):
+    def hook(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+        if active is not None and not active["on"]:
+            return body, 100, 100, 0
+        data = json.loads(body)
+        if isinstance(data.get("messages"), list) and data["messages"]:
+            last = data["messages"][-1]
+            if isinstance(last.get("content"), str):
+                last["content"] = "[VAULT_CTX] " + last["content"]
+        return json.dumps(data).encode(), 100, 100, 0
+
+    return hook
+
+
+def _sent_user_content(raw_body: bytes) -> str:
+    return json.loads(raw_body)["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize(
+    "directive",
+    ["[TPK: max=$5 reroute=skip]", "[TPK: max=100k_tokens reroute=skip]"],
+    ids=["max-usd-skip", "max-tokens-skip"],
+)
+@pytest.mark.parametrize("reroute_off", ["disabled", "mode-off"])
+@pytest.mark.parametrize("swept", [False, True], ids=["unswept", "swept"])
+def test_dr2_r7_expired_hold_reroute_disabled_prefix_hook_strips_directive(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    directive: str,
+    reroute_off: str,
+    swept: bool,
+):
+    """Expired hold + reroute disabled + prefix hook honors directive without forwarding [TPK:]."""
+    import sqlite3
+    from contextlib import closing
+
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    if reroute_off == "disabled":
+        monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    else:
+        monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    active = {"on": False}
+    r = rig(_vault_prefix_hook(active))
+
+    first = _error(r.post(_request("Original report.")))
+    assert first["type"] == SOFT
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+    if swept:
+        assert PendingStore(str(r.dir / "guard.db")).expire_old() == 1
+
+    active["on"] = True
+    resp = r.post(_request(f"{directive} Translate the new report."))
+    assert resp.status_code == 200
+    assert r.holds == ["discarded"]
+    assert len(r.sent) == 1
+    assert b"[TPK:" not in r.sent[0]
+    assert b"[TIP:" not in r.sent[0]
+    assert _sent_user_content(r.sent[0]).startswith("[VAULT_CTX] Translate the new report.")
+
+
+@pytest.mark.parametrize(
+    "directive",
+    [
+        "[TPK: allow=once]",
+        "[TPK: bypass]",
+        "[TPK: max=$5]",
+        "[TPK: max=100k_tokens]",
+        "[TPK: allow=once max=$5]",
+    ],
+    ids=["allow-once", "bypass", "max-usd", "max-tokens", "allow-once-max-usd"],
+)
+@pytest.mark.parametrize("reroute_off", ["disabled", "mode-off"])
+def test_dr2_r7_prefix_hook_strips_approved_directives_when_reroute_disabled_or_off(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    directive: str,
+    reroute_off: str,
+):
+    """Wrapped fresh turn + prefix hook + reroute off/disabled strips [TPK:] before transform."""
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    if reroute_off == "disabled":
+        monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    else:
+        monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig(_vault_prefix_hook())
+
+    resp = r.post(_request(f"{directive} Translate the new report."))
+    assert resp.status_code == 200
+    assert (r.holds, len(r.sent)) == ([], 1)
+    assert b"[TPK:" not in r.sent[0]
+    assert b"[TIP:" not in r.sent[0]
+    assert _sent_user_content(r.sent[0]).startswith("[VAULT_CTX] Translate the new report.")
+
+
+@pytest.mark.parametrize(
+    "directive",
+    ["[TPK: max=$5]", "[TPK: max=100k_tokens]"],
+    ids=["max-usd", "max-tokens"],
+)
+def test_dr2_r7_prefix_hook_strips_standalone_ceilings_in_advise_mode(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    directive: str,
+):
+    """Standalone ceiling directives in advise mode + prefix hook never leak [TPK:] upstream."""
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "advise")
+    r = rig(_vault_prefix_hook())
+
+    resp = r.post(_request(f"{directive} Translate the new report."))
+    assert resp.status_code == 200
+    assert (r.holds, len(r.sent)) == ([], 1)
+    assert b"[TPK:" not in r.sent[0]
+    assert b"[TIP:" not in r.sent[0]
+    assert _sent_user_content(r.sent[0]).startswith("[VAULT_CTX] Translate the new report.")
+
+
+@pytest.mark.parametrize(
+    ("reroute_mode", "directive"),
+    [
+        ("disabled", "[TPK: max=$0.001]"),
+        ("disabled", "[TPK: reason=audit]"),
+        ("advise", "[TPK: allow=once]"),
+    ],
+    ids=["disabled-low-ceiling", "disabled-reason", "advise-allow-once"],
+)
+def test_dr2_r7_prefix_hook_held_turn_stores_and_replays_clean_bytes(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    reroute_mode: str,
+    directive: str,
+):
+    """A held turn with directive + prefix hook stores and replays clean bytes without [TPK:]."""
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    if reroute_mode == "disabled":
+        monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    else:
+        monkeypatch.setenv("TOKENPAK_REROUTE_MODE", reroute_mode)
+    r = rig(_vault_prefix_hook())
+
+    first = r.post(_request(f"{directive} Translate the new report."))
+    assert _error(first)["type"] == SOFT
+    assert (r.holds, r.sent) == (["pending"], [])
+    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
+    assert b"[TPK:" not in stored
+    assert b"[TIP:" not in stored
+    assert _sent_user_content(stored).startswith("[VAULT_CTX] Translate the new report.")
+
+    yes = r.post(_request(messages=[{"role": "user", "content": "yes"}]))
+    assert yes.status_code == 200
+    assert r.holds == ["consumed"]
+    assert r.sent == [stored]
+    assert b"[TPK:" not in r.sent[0]
+
+
+def test_dr2_r7_prefix_hook_cancel_with_text_strips_directive(rig, monkeypatch: pytest.MonkeyPatch):
+    """[TPK: cancel] with message text (no hold) + prefix hook strips [TPK: cancel] before send."""
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "90")
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    r = rig(_vault_prefix_hook())
+
+    resp = r.post(_request(messages=[{"role": "user", "content": "[TPK: cancel] Short question."}]))
+    assert resp.status_code == 200
+    assert (r.holds, len(r.sent)) == ([], 1)
+    assert b"[TPK:" not in r.sent[0]
+    assert _sent_user_content(r.sent[0]) == "[VAULT_CTX] Short question."

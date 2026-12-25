@@ -114,6 +114,7 @@ class _ReplacedRun:
     before_replay: Optional[Callable[[InboundGuardContext], Optional[GuardOutcome]]] = None
     final_body: Optional[bytes] = None
     reroute_stripped: bool = False
+    directive_stripped: bool = False
 
 
 # While the proxy runs a replaced ``evaluate``: the body, model, session and
@@ -565,9 +566,15 @@ class _EvaluatorBodies:
     released: list[PendingRequest] = field(default_factory=list)
     control: Optional[bytes] = field(default=None, repr=False)
     reroute_stripped: bool = field(default=False, repr=False)
+    directive_stripped: bool = field(default=False, repr=False)
 
     def after_strip(
-        self, original: bytes, transformed: bytes, *, stripped: bool = True
+        self,
+        original: bytes,
+        transformed: bytes,
+        *,
+        stripped: bool = True,
+        reroute_stripped: Optional[bool] = None,
     ) -> _EvaluatorBodies:
         """Keep the user's original reply private to the built-in evaluator.
 
@@ -578,8 +585,21 @@ class _EvaluatorBodies:
         honor what the user actually wrote, while fresh admission uses
         ``transformed`` (stripped and DLP-scanned).
         """
-        final = transformed if stripped else _strip_inbound(transformed, None, 0)[1]
         tip = self.limits.tip_directive
+        directive_stripped = stripped
+        if stripped:
+            final = transformed
+        else:
+            _, final, _ = _strip_inbound(transformed, None, 0)
+            if final != transformed:
+                directive_stripped = True
+            elif tip is not None and self.stripped != original:
+                from .directive import _strip_expected_merged_directive
+
+                merged_stripped = _strip_expected_merged_directive(transformed, tip)
+                if merged_stripped is not None:
+                    final = merged_stripped
+                    directive_stripped = True
         expected = (
             self.expected
             if self.held is not None
@@ -596,7 +616,8 @@ class _EvaluatorBodies:
             stripped=final,
             expected=expected,
             control=original if self.limits.cfg.enabled else None,
-            reroute_stripped=stripped,
+            reroute_stripped=stripped if reroute_stripped is None else reroute_stripped,
+            directive_stripped=directive_stripped,
         )
 
     def run(
@@ -623,6 +644,7 @@ class _EvaluatorBodies:
                 before_replay=before_replay,
                 final_body=final_body,
                 reroute_stripped=self.reroute_stripped,
+                directive_stripped=self.directive_stripped,
             )
         )
         try:
@@ -2081,6 +2103,12 @@ def evaluate(
             return refusal
     final_body = ctx.forward_body
     if replaced is not None and replaced.final_body is not None and ctx.scope_replay is None:
+        if not replaced.directive_stripped and ctx.forward_body != ctx.raw_body:
+            from . import _fail_closed_outcome
+
+            return _fail_closed_outcome(
+                ValueError("could not safely strip control directive from transformed body")
+            )
         final_body = replaced.final_body
     outcome = _admit_final(
         ctx,
