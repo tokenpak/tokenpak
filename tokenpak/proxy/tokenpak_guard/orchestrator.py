@@ -111,7 +111,7 @@ class _ReplacedRun:
 
     request: tuple[bytes, str, str, dict[str, str]]
     released: list[PendingRequest]
-    before_replay: Optional[Callable[[InboundGuardContext], Optional[GuardOutcome]]] = None
+    before_replay: Optional[Callable[[InboundGuardContext, bytes], Optional[GuardOutcome]]] = None
     final_body: Optional[bytes] = None
     reroute_stripped: bool = False
     verified_stripped: Optional[tuple[tuple[int, tuple[Any, ...]], ...]] = None
@@ -690,7 +690,9 @@ class _EvaluatorBodies:
         session_id: str,
         headers: dict[str, str],
         *,
-        before_replay: Optional[Callable[[InboundGuardContext], Optional[GuardOutcome]]] = None,
+        before_replay: Optional[Callable[[InboundGuardContext, bytes], Optional[GuardOutcome]]] = (
+            None
+        ),
         **kwargs: Any,
     ) -> Any:
         """Call ``evaluate`` and note the holds that the built-in guard releases in it.
@@ -2175,15 +2177,11 @@ def evaluate(
             else None
         )
         ctx = replace(ctx, tip_directive=kept, tip_turn="", directive_turn="")
-    if replaced is not None and replaced.before_replay is not None:
-        refusal = replaced.before_replay(ctx)
-        if refusal is not None:
-            return refusal
     final_body = ctx.forward_body
     if replaced is not None and replaced.final_body is not None and ctx.scope_replay is None:
-        if ctx.forward_body != ctx.raw_body and (
-            replaced.verified_stripped is None
-            or not set(ctx.inbound_stripped).issubset(set(replaced.verified_stripped))
+        if replaced.verified_stripped is None or (
+            ctx.forward_body != ctx.raw_body
+            and not set(ctx.inbound_stripped).issubset(set(replaced.verified_stripped))
         ):
             from . import _fail_closed_outcome
 
@@ -2191,6 +2189,10 @@ def evaluate(
                 ValueError("could not safely strip control directive from transformed body")
             )
         final_body = replaced.final_body
+    if replaced is not None and replaced.before_replay is not None:
+        refusal = replaced.before_replay(ctx, final_body)
+        if refusal is not None:
+            return refusal
     outcome = _admit_final(
         ctx,
         final_body,
