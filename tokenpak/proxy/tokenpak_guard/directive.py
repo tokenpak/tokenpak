@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from typing import Any, Callable, Optional
 
 from tokenpak.core import shared_json
@@ -181,37 +182,46 @@ def parse_directive(text: str) -> tuple[Optional[ProtocolDirective], str]:
 _Change = tuple[dict[str, Any], str, str]
 
 
-def _in_blocks(content: list, start: int) -> tuple[Optional[ProtocolDirective], list[_Change]]:
-    """The directive in the text blocks of a message, and how to remove it."""
+def _in_blocks(
+    content: list, start: int
+) -> tuple[Optional[ProtocolDirective], list[_Change], list[tuple[int, ProtocolDirective]]]:
+    """The directive in the text blocks of a message, how to remove it, and removed slots."""
     from .intent import human_block
 
     block, last = human_block(content, start), human_block(content, start or 1)
     if block is None:
-        return None, []
+        return None, [], []
+    block_idx = next((i for i, item in enumerate(content) if item is block), 0)
     directive, rest = parse_directive(str(block["text"]))
     changes: list[_Change] = [(block, "text", rest)]
+    removed: list[tuple[int, ProtocolDirective]] = []
+    if directive is not None:
+        removed.append((block_idx, replace(directive)))
     if last is not None and last is not block:
         # "[TPK: cancel]" approves nothing. So it also counts as the last text of any message.
         stop, text = parse_directive(str(last["text"]))
         if stop is not None and stop.cancel:
+            last_idx = next((i for i, item in enumerate(content) if item is last), block_idx)
+            removed.append((last_idx, replace(stop)))
             if directive and stop.max_cost_usd is None and stop.max_tokens is None:
                 # It ends a hold, and it does not lift the limit of the message.
                 stop.max_cost_usd, stop.max_tokens = directive.max_cost_usd, directive.max_tokens
             directive = stop
             changes.append((last, "text", text))
-    return directive, changes
+    return directive, changes, removed
 
 
 def _find_directive(
     request: dict[str, Any], start: int
-) -> tuple[Optional[ProtocolDirective], list[_Change]]:
-    """The directive of the latest user turn, and how to remove it from *request*."""
+) -> tuple[Optional[ProtocolDirective], list[_Change], list[tuple[int, ProtocolDirective]]]:
+    """The directive of the latest user turn, how to remove it, and removed slots."""
     view = guard_view(request)  # Its text parts are the objects of the request.
     for field in ("messages", "input"):
         history = view.get(field)
         if field == "input" and isinstance(history, str):
             directive, rest = parse_directive(history)
-            return directive, [(request, "input", rest)]
+            removed = [(-1, replace(directive))] if directive is not None else []
+            return directive, [(request, "input", rest)], removed
         # A client can send its complete history. A directive in an earlier
         # question is not for this request.
         for message in reversed(history) if isinstance(history, list) else ():
@@ -220,13 +230,41 @@ def _find_directive(
             content = message.get("content")
             if isinstance(content, str):
                 directive, rest = parse_directive(content)
-                return directive, [(message, "content", rest)]
+                removed = [(-1, replace(directive))] if directive is not None else []
+                return directive, [(message, "content", rest)], removed
             if isinstance(content, list):
-                directive, changes = _in_blocks(content, start)
+                directive, changes, removed = _in_blocks(content, start)
                 if directive is not None:
-                    return directive, changes
+                    return directive, changes, removed
             break
-    return None, []
+    return None, [], []
+
+
+def _parse_and_strip_directive_with_removed(
+    body: bytes, start: int = 0
+) -> tuple[Optional[ProtocolDirective], bytes, tuple[tuple[int, ProtocolDirective], ...]]:
+    """Strip a leading directive and return ``(directive, modified_body, removed_slots)``."""
+    if not body:
+        return None, body, ()
+
+    try:
+        body_json = shared_json.read(body, "replace")
+    except Exception:
+        # Non-JSON body — try a raw-prefix strip.
+        d, rem = parse_directive(body.decode("utf-8", errors="replace"))
+        if d is None:
+            return None, body, ()
+        return d, rem.encode("utf-8"), ((-1, replace(d)),)
+
+    if not isinstance(body_json, dict) or _find_directive(body_json, start)[0] is None:
+        return None, body, ()
+
+    # Other code reads the same parsed body, so the directive leaves a copy.
+    own = json.loads(body.decode("utf-8", errors="replace"))
+    directive, changes, removed = _find_directive(own, start)
+    for holder, field, text in changes:
+        holder[field] = text
+    return directive, json.dumps(own).encode("utf-8"), tuple(removed)
 
 
 def parse_and_strip_directive(
@@ -245,25 +283,8 @@ def parse_and_strip_directive(
     Returns ``(directive, modified_body)``. ``modified_body is body``
     when no directive is present (zero-cost path).
     """
-    if not body:
-        return None, body
-
-    try:
-        body_json = shared_json.read(body, "replace")
-    except Exception:
-        # Non-JSON body — try a raw-prefix strip.
-        d, rem = parse_directive(body.decode("utf-8", errors="replace"))
-        return d, rem.encode("utf-8") if d else body
-
-    if not isinstance(body_json, dict) or _find_directive(body_json, start)[0] is None:
-        return None, body
-
-    # Other code reads the same parsed body, so the directive leaves a copy.
-    own = json.loads(body.decode("utf-8", errors="replace"))
-    directive, changes = _find_directive(own, start)
-    for holder, field, text in changes:
-        holder[field] = text
-    return directive, json.dumps(own).encode("utf-8")
+    directive, modified, _ = _parse_and_strip_directive_with_removed(body, start)
+    return directive, modified
 
 
 def _directive_identity(d: ProtocolDirective) -> tuple[Any, ...]:
