@@ -399,12 +399,26 @@ class ContextApprovals:
         Raises :class:`ReplyClaimLost` (after rolling back) when another request
         already used ``reply_hash``.
         """
+        from .pending import HoldDataError, _is_finite_ts, _row_to_pending
+
         with self._connect() as conn:
             now = time.time()
             if conn.execute(
                 "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? LIMIT 1",
                 (f"transfer:{pending_id}",),
             ).fetchone():
+                return False
+            row = conn.execute(
+                "SELECT * FROM pending_requests WHERE pending_id = ?",
+                (pending_id,),
+            ).fetchone()
+            if row is None or row["status"] != "pending" or not row["held_route"]:
+                return False
+            if not _is_finite_ts(row["expires_at"]) or float(row["expires_at"]) <= now:
+                return False
+            try:
+                _row_to_pending(row)
+            except HoldDataError:
                 return False
             changed = conn.execute(
                 "UPDATE pending_requests SET status='consumed' "
@@ -443,6 +457,8 @@ class ContextApprovals:
         answer: tuple[str, str] | None = None,
     ) -> bool:
         """Consume an expired hold, its approval(s), and optional persistent grant atomically."""
+        from .pending import HoldDataError, _is_finite_ts, _row_to_pending
+
         with self._connect() as conn:
             now = time.time()
             if conn.execute(
@@ -464,6 +480,18 @@ class ContextApprovals:
                 ).fetchone()
             ):
                 raise ReplyClaimLost(extra_reply_hash)
+            row = conn.execute(
+                "SELECT * FROM pending_requests WHERE pending_id = ?",
+                (pending_id,),
+            ).fetchone()
+            if row is None or row["status"] not in ("pending", "expired"):
+                return False
+            if not _is_finite_ts(row["expires_at"]) or float(row["expires_at"]) > now:
+                return False
+            try:
+                _row_to_pending(row)
+            except HoldDataError:
+                return False
             changed = conn.execute(
                 "UPDATE pending_requests SET status='consumed' "
                 "WHERE pending_id = ? AND status IN ('pending', 'expired') "

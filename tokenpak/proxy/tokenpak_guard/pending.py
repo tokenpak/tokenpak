@@ -30,6 +30,7 @@ import sqlite3
 import time
 import zlib
 from contextvars import ContextVar
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -600,28 +601,45 @@ class PendingStore:
 
         _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))
         with self._write() as conn:
+            now = time.time()
             if conn.execute(
                 "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? LIMIT 1",
                 (f"transfer:{pending_id}",),
             ).fetchone():
+                return None
+            row = conn.execute(
+                "SELECT * FROM pending_requests WHERE pending_id = ?",
+                (pending_id,),
+            ).fetchone()
+            if row is None or row["status"] != "pending" or not row["held_route"]:
+                return None
+            if not _is_finite_ts(row["expires_at"]) or float(row["expires_at"]) <= now:
+                return None
+            try:
+                parsed = _row_to_pending(row)
+            except HoldDataError:
                 return None
             cur = conn.execute(
                 "UPDATE pending_requests SET status='consumed' "
                 "WHERE pending_id = ? AND status = 'pending' "
                 "AND typeof(expires_at) IN ('integer', 'real') AND expires_at > ? "
                 "AND held_route != ''",
-                (pending_id, time.time()),
+                (pending_id, now),
             )
             if cur.rowcount != 1:
                 return None
-            row = conn.execute(
-                "SELECT * FROM pending_requests WHERE pending_id = ?",
-                (pending_id,),
-            ).fetchone()
-        return _row_to_pending(row) if row else None
+        return replace(parsed, status="consumed")
 
     def discard(self, pending_id: str) -> bool:
+        from .approvals import _ensure_schema as _ensure_approvals_schema
+
+        _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))
         with self._write() as conn:
+            if conn.execute(
+                "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? LIMIT 1",
+                (f"transfer:{pending_id}",),
+            ).fetchone():
+                return False
             cur = conn.execute(
                 "UPDATE pending_requests SET status='discarded' "
                 "WHERE pending_id = ? AND status IN ('pending', 'expired')",
@@ -850,6 +868,11 @@ class PendingStore:
                 return False, "hold_already_transferred", gen
             if status == "retired":
                 return False, "hold_retired", gen
+            if conn.execute(
+                "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? LIMIT 1",
+                (f"transfer:{pending_id}",),
+            ).fetchone():
+                return False, "hold_already_transferred", gen
             if expected_generation is not None and gen != expected_generation:
                 return False, "stale_generation", gen
             if status not in ("pending", "expired", "discarded"):
