@@ -121,7 +121,10 @@ class _ReplacedRun:
     inbound_reply_hold_id: str = ""
     inbound_hold_model: str = ""
     inbound_hold_action: str = ""
+    inbound_hold_expired: bool = False
     inbound_switched: bool = False
+    authoritative_cfg: Optional[SpendGuardConfig] = None
+    stale_config_overridden: list[bool] = field(default_factory=list)
     admitted: list[tuple[bytes, str, tuple[Any, ...]]] = field(default_factory=list)
 
 
@@ -716,9 +719,11 @@ class _EvaluatorBodies:
     inbound_reply_hold_id: str = field(default="", repr=False)
     inbound_hold_model: str = field(default="", repr=False)
     inbound_hold_action: str = field(default="", repr=False)
+    inbound_hold_expired: bool = field(default=False, repr=False)
     inbound_switched: bool = field(default=False, repr=False)
     recognized_cancel: bool = field(default=False, repr=False)
     recognized_cancel_hold_id: str = field(default="", repr=False)
+    stale_config_overridden: list[bool] = field(default_factory=list, repr=False)
     admitted: list[tuple[bytes, str, tuple[Any, ...]]] = field(default_factory=list)
 
     def after_strip(
@@ -806,27 +811,62 @@ class _EvaluatorBodies:
 
         if not self.limits.cfg.enabled:
             return self
-        # When an active inbound hold matched a concrete hold action (approve,
-        # cancel, or estimate) before a model-switching hook changed models,
-        # keep the inbound hold authoritative — matching default Phase 1.
+        # When an inbound hold (active or expired) matched a concrete hold
+        # action before a model-switching hook changed models, keep the inbound
+        # hold authoritative — matching default Phase 1 — while preserving
+        # final-model directive stripping, verification, and non-approving
+        # constraints independently of hold ownership.
         if (
-            pre.held is not None
-            and pre.inbound_hold_model
+            pre.inbound_hold_model
             and pre.lookup_model != self.lookup_model
-            and pre.inbound_hold_action in ("approve", "cancel", "estimate")
+            and (
+                (
+                    pre.held is not None
+                    and pre.inbound_hold_action in ("approve", "cancel", "estimate", "reprompt")
+                )
+                or (
+                    pre.inbound_hold_expired
+                    and pre.inbound_hold_action in ("cancel", "late_approve")
+                )
+            )
         ):
+            self_keys = set(_removed_keys(self.stripped_directives))
+            pre_only = tuple(
+                entry
+                for entry in pre.stripped_directives
+                if (entry[0], _directive_identity(entry[1])) not in self_keys
+            )
+            combined = self.stripped_directives + pre_only
+            pre_cancel = bool(
+                pre.recognized_cancel
+                or (pre.limits.tip_directive and pre.limits.tip_directive.cancel)
+            )
+            next_carried = (
+                pre.carried_constraints
+                if pre_cancel
+                else _merge_constraints(self.carried_constraints, pre.carried_constraints)
+            )
+            estimate_override = bool(
+                not pre_cancel and next_carried is not None and next_carried.estimate_only
+            )
+            next_tip = (
+                pre.limits.tip_directive
+                if pre_cancel
+                else _merge_constraints(pre.limits.tip_directive, next_carried)
+            )
             return replace(
                 self,
                 held=pre.held,
-                expected=pre.expected,
-                limits=replace(self.limits, tip_directive=pre.limits.tip_directive),
-                local_reply=pre.local_reply,
-                stripped_directives=pre.stripped_directives,
-                verified_stripped=_removed_keys(pre.stripped_directives),
-                carried_constraints=pre.carried_constraints,
+                expected=None if estimate_override else pre.expected,
+                limits=replace(self.limits, tip_directive=next_tip),
+                local_reply=True if estimate_override else pre.local_reply,
+                stripped_directives=combined,
+                verified_stripped=_removed_keys(combined),
+                carried_constraints=next_carried,
                 inbound_reply_hold_id=pre.inbound_reply_hold_id,
                 inbound_hold_model=pre.inbound_hold_model,
-                inbound_hold_action=pre.inbound_hold_action,
+                inbound_hold_action="estimate" if estimate_override else pre.inbound_hold_action,
+                inbound_hold_expired=pre.inbound_hold_expired,
                 inbound_switched=True,
                 recognized_cancel=pre.recognized_cancel,
                 recognized_cancel_hold_id=pre.recognized_cancel_hold_id,
@@ -967,7 +1007,10 @@ class _EvaluatorBodies:
                 ),
                 inbound_hold_model=(self.inbound_hold_model if self.limits.cfg.enabled else ""),
                 inbound_hold_action=(self.inbound_hold_action if self.limits.cfg.enabled else ""),
+                inbound_hold_expired=self.inbound_hold_expired and self.limits.cfg.enabled,
                 inbound_switched=self.inbound_switched and self.limits.cfg.enabled,
+                authoritative_cfg=self.limits.cfg if self.limits.cfg.enabled else None,
+                stale_config_overridden=self.stale_config_overridden,
                 admitted=self.admitted,
             )
         )
@@ -1094,22 +1137,8 @@ def _evaluator_bodies(
         if not local_reply and not resent and _approves(tip, stripped, reply_at):
             expected = hold.raw_request_blob
     limits = _ReplayLimits(cfg, session_id, headers, tip)
-    inbound_hold_action = ""
-    if hold is not None:
-        if tip and tip.estimate_only:
-            if parse_intent(stripped, reply_at) == Intent.POSITIVE:
-                inbound_hold_action = "estimate"
-        elif local_reply:
-            inbound_hold_action = "cancel"
-        elif expected == hold.raw_request_blob:
-            inbound_hold_action = "approve"
-    recognized_cancel = bool(
-        (reply_at > 0 or inbound_hold_action == "cancel")
-        and local_reply
-        and not (tip and tip.estimate_only)
-    )
     carried_constraints: Optional[TIPDirective] = None
-    if reply_at > 0 and tip is not None:
+    if reply_at > 0 and tip is not None and not tip.cancel:
         reply_used = False
         if _one_request_tip(tip):
             _, _, reply_used = _directive_usage(
@@ -1131,6 +1160,30 @@ def _evaluator_bodies(
                 )
         else:
             carried_constraints = _non_approving_constraints(tip)
+    inbound_hold_action = ""
+    if hold is not None:
+        if tip and tip.cancel:
+            inbound_hold_action = "cancel"
+        elif tip and tip.estimate_only:
+            if parse_intent(stripped, reply_at) == Intent.POSITIVE:
+                inbound_hold_action = "estimate"
+        elif local_reply:
+            inbound_hold_action = "cancel"
+        elif expected == hold.raw_request_blob:
+            inbound_hold_action = "approve"
+        elif carried_constraints is None:
+            inbound_hold_action = "reprompt"
+    elif expired_hold:
+        if local_reply:
+            inbound_hold_action = "cancel"
+        elif not resent and _approves(tip, stripped, reply_at):
+            inbound_hold_action = "late_approve"
+    recognized_cancel = bool(
+        (reply_at > 0 or inbound_hold_action == "cancel")
+        and local_reply
+        and (bool(tip and tip.cancel) or not (tip and tip.estimate_only))
+    )
+    expired_inbound_bound = bool(expired_hold and inbound_hold_action in ("cancel", "late_approve"))
     return _EvaluatorBodies(
         stripped,
         hold,
@@ -1144,10 +1197,13 @@ def _evaluator_bodies(
         carried_constraints=carried_constraints,
         lookup_model=model,
         inbound_reply_hold_id=(
-            hold.pending_id if hold is not None else (matched_hold_id if reply_at > 0 else "")
+            hold.pending_id
+            if hold is not None
+            else (matched_hold_id if (reply_at > 0 or expired_inbound_bound) else "")
         ),
-        inbound_hold_model=model if hold is not None else "",
+        inbound_hold_model=model if (hold is not None or expired_inbound_bound) else "",
         inbound_hold_action=inbound_hold_action,
+        inbound_hold_expired=expired_inbound_bound,
         recognized_cancel=recognized_cancel,
         recognized_cancel_hold_id=matched_hold_id if recognized_cancel else "",
     )
@@ -2449,74 +2505,55 @@ def evaluate(
     replaced = _REPLACED.get()
     if replaced is not None:
         body, model, session_id, headers = replaced.request
+        if replaced.authoritative_cfg is not None:
+            effective_cfg = config or replace(load_config(), reservations_enabled=False)
+            if _mandatory_config_key(effective_cfg) != _mandatory_config_key(
+                replaced.authoritative_cfg
+            ) or (
+                config is not None
+                and config is not replaced.authoritative_cfg
+                and replaced.authoritative_cfg.reservations_enabled
+            ):
+                config = replaced.authoritative_cfg
+                replaced.stale_config_overridden.append(True)
+    admit_model = model
     routed_inbound_hold = False
     if (
         replaced is not None
         and replaced.inbound_hold_model
         and replaced.inbound_hold_model != model
-        and replaced.inbound_hold_action in ("approve", "cancel", "estimate")
         and replaced.inbound_reply_hold_id
+        and (
+            (
+                not replaced.inbound_hold_expired
+                and replaced.inbound_hold_action in ("approve", "cancel", "estimate", "reprompt")
+            )
+            or (
+                replaced.inbound_hold_expired
+                and replaced.inbound_hold_action in ("cancel", "late_approve")
+            )
+        )
     ):
         route_cfg = config or replace(load_config(), reservations_enabled=False)
         if route_cfg.enabled:
             route_store = PendingStore(route_cfg.audit_db_path)
             inbound_hold = route_store.get_by_id(replaced.inbound_reply_hold_id)
-            if (
-                inbound_hold is not None
-                and inbound_hold.status == "pending"
-                and inbound_hold.expires_at > time.time()
+            if inbound_hold is not None and (
+                (
+                    not replaced.inbound_hold_expired
+                    and inbound_hold.status == "pending"
+                    and inbound_hold.expires_at > time.time()
+                )
+                or (
+                    replaced.inbound_hold_expired
+                    and inbound_hold.status in ("pending", "expired")
+                    and inbound_hold.expires_at <= time.time()
+                )
             ):
-                # Active inbound hold takes precedence over a model-switching
-                # hook's target model, matching default Phase 1 semantics.
+                # Active or expired inbound hold takes precedence over a
+                # model-switching hook's target model, matching default Phase 1.
                 model = replaced.inbound_hold_model
                 routed_inbound_hold = True
-    if (
-        replaced is not None
-        and not routed_inbound_hold
-        and replaced.inbound_switched
-        and replaced.recognized_constraints is not None
-        and replaced.recognized_constraints.estimate_only
-        and replaced.final_body is not None
-    ):
-        # Resolve carried estimate-only intent before terminal cancel/reprompt
-        # on an unrelated hold can mutate state or block the estimate.
-        est_cfg = config or replace(load_config(), reservations_enabled=False)
-        if est_cfg.enabled:
-            est_ctx = InboundGuardContext(
-                cfg=est_cfg,
-                raw_body=body,
-                forward_body=replaced.final_body,
-                inbound_model=model,
-                session_id=session_id,
-                headers=dict(headers),
-                subagent=_subagent(headers),
-                tip_directive=replaced.recognized_constraints,
-                tip_turn="",
-                directive_turn="",
-                spent=False,
-                scope_replay=None,
-                late_pending=None,
-                late_reply_hash="",
-                reply_at=0,
-                existing_pending_id="",
-                expired_to_discard="",
-                replay_from_directive=False,
-                deferred_cancel=False,
-                resent_hold=False,
-                inbound_stripped=(),
-            )
-            if replaced.before_replay is not None:
-                refusal = replaced.before_replay(est_ctx, replaced.final_body)
-                if refusal is not None:
-                    return refusal
-            return _admit_final(
-                est_ctx,
-                replaced.final_body,
-                model,
-                target_url=target_url,
-                _spent=[],
-                _carried_constraints=replaced.recognized_constraints,
-            )
     if (
         replaced is not None
         and not routed_inbound_hold
@@ -2552,6 +2589,53 @@ def evaluate(
                     pending_id=inbound_hold.pending_id,
                     audit_event="cancel",
                 )
+    if (
+        replaced is not None
+        and replaced.inbound_switched
+        and not replaced.recognized_cancel
+        and replaced.recognized_constraints is not None
+        and replaced.recognized_constraints.estimate_only
+        and replaced.final_body is not None
+    ):
+        # Resolve carried estimate-only intent before terminal cancel/reprompt
+        # on an unrelated hold can mutate state or block the estimate.
+        est_cfg = config or replace(load_config(), reservations_enabled=False)
+        if est_cfg.enabled:
+            est_ctx = InboundGuardContext(
+                cfg=est_cfg,
+                raw_body=body,
+                forward_body=replaced.final_body,
+                inbound_model=admit_model,
+                session_id=session_id,
+                headers=dict(headers),
+                subagent=_subagent(headers),
+                tip_directive=replaced.recognized_constraints,
+                tip_turn="",
+                directive_turn="",
+                spent=False,
+                scope_replay=None,
+                late_pending=None,
+                late_reply_hash="",
+                reply_at=0,
+                existing_pending_id="",
+                expired_to_discard="",
+                replay_from_directive=False,
+                deferred_cancel=False,
+                resent_hold=False,
+                inbound_stripped=(),
+            )
+            if replaced.before_replay is not None:
+                refusal = replaced.before_replay(est_ctx, replaced.final_body)
+                if refusal is not None:
+                    return refusal
+            return _admit_final(
+                est_ctx,
+                replaced.final_body,
+                admit_model,
+                target_url=target_url,
+                _spent=[],
+                _carried_constraints=replaced.recognized_constraints,
+            )
     spent: list[bool] = []
     prep = prepare_inbound(
         body,
@@ -2603,9 +2687,7 @@ def evaluate(
         ctx = replace(ctx, tip_directive=kept, tip_turn="", directive_turn="")
     final_body = ctx.forward_body
     carried_constraints: Optional[TIPDirective] = (
-        None
-        if routed_inbound_hold
-        else (replaced.recognized_constraints if replaced is not None else None)
+        replaced.recognized_constraints if replaced is not None else None
     )
     if replaced is not None and not routed_inbound_hold and replaced.recognized_cancel:
         discarded = None
@@ -2713,10 +2795,11 @@ def evaluate(
         refusal = replaced.before_replay(ctx, final_body)
         if refusal is not None:
             return refusal
+    final_model = model if ctx.scope_replay is not None else admit_model
     outcome = _admit_final(
         ctx,
         final_body,
-        model,
+        final_model,
         target_url=target_url,
         _spent=spent,
         _carried_constraints=carried_constraints,
@@ -2725,7 +2808,7 @@ def evaluate(
         outcome.tip_spent = True
     if replaced is not None and outcome.kind in ("forward", "forward_modified", "replay"):
         admitted_body = outcome.body if outcome.body is not None else final_body
-        replaced.admitted.append((admitted_body, model, _mandatory_config_key(ctx.cfg)))
+        replaced.admitted.append((admitted_body, final_model, _mandatory_config_key(ctx.cfg)))
     if (
         replaced is not None
         and outcome.kind == "replay"

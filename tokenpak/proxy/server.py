@@ -4465,12 +4465,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _sg_replay_refusal = None
                                 _sg_fresh_reroute_outcome = None
                                 _sg_fresh_enforced_checked = False
-                                _stale_cfg = _sg_bodies.limits.cfg.enabled and (
-                                    _sg_mandatory_key(_ctx.cfg)
+                                _stale_cfg = bool(_sg_bodies.stale_config_overridden) or (
+                                    _sg_bodies.limits.cfg.enabled
+                                    and _sg_mandatory_key(_ctx.cfg)
                                     != _sg_mandatory_key(_sg_bodies.limits.cfg)
                                 )
                                 _auth_ctx = (
-                                    _sg_replace(_sg_bodies.limits, tip_directive=_ctx.tip_directive)
+                                    _sg_replace(_ctx, cfg=_sg_bodies.limits.cfg)
                                     if _stale_cfg
                                     else _ctx
                                 )
