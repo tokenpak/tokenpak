@@ -4,7 +4,7 @@
 Covers:
   - --tier writes the per-client mapping additively (backup first,
     unrelated keys untouched)
-  - non-interactive --apply with no --tier defaults to the standard tier
+  - --apply leaves permissions alone unless the user chooses a tier
   - --tier auto prints a warning and requires explicit opt-in
   - --tier fleet prints a warning, requires explicit opt-in (--yes when
     non-interactive), sets launcher state, and never persists bypass
@@ -128,13 +128,130 @@ def test_auto_from_the_list_is_also_a_question(tmp_home, monkeypatch, capsys, an
     assert {path: path.read_bytes() for path in tmp_home.rglob("*") if path.is_file()} == files
 
 
-def test_apply_no_tier_non_tty_defaults_standard(tmp_home):
-    """Non-interactive --apply with no --tier silently uses standard."""
+@pytest.mark.parametrize("terminal", [False, True])
+@pytest.mark.parametrize("prior", [None, "plan"])
+def test_apply_no_tier_preserves_mode(tmp_home, monkeypatch, terminal, prior):
     p = _seed_claude(tmp_home)
-    rc = run_integrate(_args(tier=None))
-    assert rc == 0
+    original = json.loads(p.read_bytes())
+    if prior:
+        original["permissions"]["defaultMode"] = prior
+        p.write_text(json.dumps(original))
+    monkeypatch.setattr("tokenpak.cli.commands.integrate._is_interactive", lambda: terminal)
+    for name in ("CI", "TOKENPAK_NONINTERACTIVE", "TERM"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("sys.stdin.readline", lambda: "\n" if terminal else pytest.fail("prompt"))
+    assert run_integrate(_args(tier=None, yes=True)) == 0
     data = json.loads(p.read_text())
-    assert data["permissions"]["defaultMode"] == "acceptEdits"
+    assert data["permissions"] == original["permissions"]
+    assert data["env"]["ANTHROPIC_BASE_URL"] == PROXY
+    assert perms.get_last_set_tier("claude-code") is None
+
+
+def test_codex_without_tier_preserves_file(tmp_home, monkeypatch):
+    p = _seed_codex(tmp_home)
+    before = p.read_bytes()
+    monkeypatch.setattr("tokenpak.cli.commands.integrate._is_interactive", lambda: False)
+    assert run_integrate(_args(client="codex", tier=None)) == 0
+    assert p.read_bytes() == before
+    assert perms.get_last_set_tier("codex") is None
+
+
+def test_interactive_tier_choice_applies_and_reverts(tmp_home, monkeypatch):
+    p = _seed_claude(tmp_home)
+    original = json.loads(p.read_bytes())
+    monkeypatch.setattr("tokenpak.cli.commands.integrate._is_interactive", lambda: True)
+    for name in ("CI", "TOKENPAK_NONINTERACTIVE", "TERM"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("sys.stdin.readline", lambda: "1\n")
+    assert run_integrate(_args()) == 0
+    assert json.loads(p.read_bytes())["permissions"]["defaultMode"] == "default"
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    assert json.loads(p.read_bytes()) == original
+
+
+@pytest.mark.parametrize("remove", ["route", "env", "replace"])
+def test_revert_never_restores_over_later_edits(tmp_home, remove):
+    path = _seed_claude(tmp_home)
+    assert run_integrate(_args(tier="standard")) == 0
+    current = json.loads(path.read_bytes())
+    if remove == "route":
+        del current["env"]["TOKENPAK_INSTALLED_BASE_URL"]
+    elif remove == "env":
+        del current["env"]
+    else:
+        current["env"] = {"USER": "new"}
+    current["theme"] = "light"
+    current["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(current))
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    after = json.loads(path.read_bytes())
+    assert after["theme"] == "light"
+    assert after["permissions"] == current["permissions"]
+    assert after.get("env", {}).get("USER") == current.get("env", {}).get("USER")
+
+
+def test_mode_uses_its_own_marker_after_route_marker_removal(tmp_home):
+    path = _seed_claude(tmp_home)
+    previous = json.loads(path.read_bytes())["permissions"]
+    assert run_integrate(_args(tier="strict")) == 0
+    current = json.loads(path.read_bytes())
+    del current["env"]["TOKENPAK_INSTALLED_BASE_URL"]
+    current["env"]["USER"] = "new"
+    path.write_text(json.dumps(current))
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    after = json.loads(path.read_bytes())
+    assert after["permissions"] == previous
+    assert after["env"]["USER"] == "new"
+
+
+@pytest.mark.parametrize("undo", ["revert", "uninstall"])
+def test_legacy_permission_ownership_is_not_inferred(tmp_home, undo, capsys):
+    from tokenpak.cli.commands import install, uninstall
+
+    # Older integrated tiers and a later manual edit have the same on-disk shape.
+    path = _seed_claude(tmp_home)
+    original = json.loads(path.read_bytes())
+    original["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(original))
+    install._backup_settings()
+    live = json.loads(path.read_bytes())
+    live["env"].update(
+        ANTHROPIC_BASE_URL=PROXY, TOKENPAK_INSTALLED_BASE_URL=PROXY, TOKENPAK_PROFILE="balanced"
+    )
+    live["permissions"]["defaultMode"] = "acceptEdits"
+    path.write_text(json.dumps(live))
+    if undo == "revert":
+        assert run_integrate(_args(apply=False, revert=True)) == 0
+        note = capsys.readouterr().out
+    else:
+        outcome, note = uninstall._unroute_settings()
+        assert outcome == "done"
+    assert "ownership" in note
+    assert "defaultMode" in note
+    assert json.loads(path.read_bytes())["permissions"]["defaultMode"] == "acceptEdits"
+
+
+@pytest.mark.parametrize("backup", ["missing", "legacy"])
+def test_bad_backup_cannot_trigger_a_tier_write(tmp_home, backup, monkeypatch):
+    from tokenpak.cli.commands import install
+
+    path = _seed_claude(tmp_home)
+    original = path.read_bytes()
+    bad = path.with_suffix(".json.bak") if backup == "legacy" else None
+    monkeypatch.setattr(install, "_backup_settings", lambda *args, **kwargs: bad)
+    assert run_integrate(_args(tier="standard")) == 1
+    assert path.read_bytes() == original
+
+
+def test_malformed_revert_backup_cannot_replace_live_settings(tmp_home):
+    from tokenpak.cli.commands import install
+
+    path = _seed_claude(tmp_home)
+    assert run_integrate(_args(tier="standard")) == 0
+    before = path.read_bytes()
+    install._latest_settings_backup().write_bytes(b"{")
+    assert run_integrate(_args(apply=False, revert=True)) == 1
+    assert path.read_bytes() == before
 
 
 def test_legacy_namespace_without_tier_attr_writes_no_tier(tmp_home):
@@ -196,7 +313,7 @@ def test_apply_tier_strict_codex(tmp_home):
 
 
 def test_apply_tier_fleet_with_yes(tmp_home, capsys):
-    """Fleet: warning printed, default persistent tier applied, launcher
+    """Fleet: warning printed, persistent tier left alone, launcher
     state enabled, and no bypass values persisted into client config."""
     claude_p = _seed_claude(tmp_home)
     rc = run_integrate(_args(tier="fleet", yes=True))
@@ -206,9 +323,8 @@ def test_apply_tier_fleet_with_yes(tmp_home, capsys):
     assert "enabled" in out
     # Launcher state set
     assert perms.fleet_mode_enabled() is True
-    # Persistent tier written as the default (fleet itself never persists)
     data = json.loads(claude_p.read_text())
-    assert data["permissions"]["defaultMode"] == "acceptEdits"
+    assert "defaultMode" not in data["permissions"]
     # Fleet never leaks bypass values into client config
     assert "bypassPermissions" not in claude_p.read_text()
 
@@ -236,20 +352,11 @@ def test_apply_tier_fleet_without_yes_non_tty_refuses(tmp_home, capsys):
 
 def test_apply_tier_fleet_codex_no_bypass_leak(tmp_home):
     codex_p = _seed_codex(tmp_home)
+    before = codex_p.read_text()
     rc = run_integrate(_args(client="codex", tier="fleet", yes=True))
     assert rc == 0
     text = codex_p.read_text()
-    # Default tier persisted; never the bypass-shaped values
-    try:
-        import tomllib
-    except ModuleNotFoundError:
-        import tomli as tomllib
-
-    cfg = tomllib.loads(text)
-    assert cfg["approval_policy"] == "on-request"
-    assert cfg["sandbox_mode"] == "workspace-write"
-    assert '"never"' not in text
-    assert "danger-full-access" not in text
+    assert text == before
     assert perms.fleet_mode_enabled() is True
 
 
@@ -283,3 +390,370 @@ def test_integrate_tier_preserves_allow_deny_ask(tmp_home):
     assert data["permissions"]["additionalDirectories"] == ["/srv/data"]
     assert data["hooks"] == {"SessionStart": []}
     assert data["permissions"]["defaultMode"] == "bypassPermissions"
+
+
+@pytest.mark.parametrize("tier", ["auto", "strict", "standard"])
+def test_first_apply_reverts_without_preexisting_file(tmp_home, tier):
+    path = tmp_home / ".claude" / "settings.json"
+    assert run_integrate(_args(tier=tier, yes=True)) == 0
+    live = json.loads(path.read_bytes())
+    live["theme"] = "dark"
+    path.write_text(json.dumps(live))
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    assert json.loads(path.read_bytes()) == {"theme": "dark"}
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_missing_apply_backup_refuses_unrelated_cycle(tmp_home, stale):
+    from tokenpak.cli.commands import install
+
+    path = _seed_claude(tmp_home)
+    original = json.loads(path.read_bytes())
+    original["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(original))
+    if stale:
+        path.with_suffix(".json.bak.1").write_text(
+            json.dumps({"permissions": {"defaultMode": "bypassPermissions"}})
+        )
+    assert run_integrate(_args(tier="strict")) == 0
+    current = path.read_bytes()
+    backup = install._latest_settings_backup()
+    backup.unlink()
+    assert run_integrate(_args(apply=False, revert=True)) == 1
+    assert path.read_bytes() == current
+    backup.write_text(json.dumps(original))
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    assert json.loads(path.read_bytes()) == original
+
+
+@pytest.mark.parametrize("tier", ["standard", "strict", None])
+def test_repeated_revert_uses_previous_apply_each_time(tmp_home, tier):
+    path = _seed_claude(tmp_home)
+    original = json.loads(path.read_bytes())
+    original["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(original))
+    assert run_integrate(_args(tier="strict")) == 0
+    first = json.loads(path.read_bytes())
+    assert run_integrate(_args(tier=tier, yes=True)) == 0
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    assert json.loads(path.read_bytes()) == first
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    assert json.loads(path.read_bytes()) == original
+
+
+@pytest.mark.parametrize("edit", ["clear", "replace", "remove"])
+def test_revert_preserves_user_gateway_or_cleared_settings(tmp_home, edit):
+    path = _seed_claude(tmp_home)
+    assert run_integrate(_args(tier="strict")) == 0
+    current = json.loads(path.read_bytes())
+    if edit == "replace":
+        current["env"]["ANTHROPIC_BASE_URL"] = "https://changed.invalid"
+    elif edit == "remove":
+        del current["env"]["ANTHROPIC_BASE_URL"]
+    else:
+        current = {}
+    path.write_text(json.dumps(current))
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    after = json.loads(path.read_bytes())
+    if edit == "clear":
+        assert after == {}
+    else:
+        assert after["env"].get("ANTHROPIC_BASE_URL") == current["env"].get("ANTHROPIC_BASE_URL")
+        assert "defaultMode" not in after["permissions"]
+
+
+@pytest.mark.parametrize("undo", ["revert", "uninstall"])
+def test_restoring_unset_mode_does_not_report_external_drift(tmp_home, undo):
+    from tokenpak.cli.commands import uninstall
+
+    _seed_claude(tmp_home)
+    assert run_integrate(_args(tier="strict")) == 0
+    if undo == "revert":
+        assert run_integrate(_args(apply=False, revert=True)) == 0
+    else:
+        assert uninstall._unroute_settings()[0] == "done"
+    assert perms.read_claude_tier()[0] == "standard"
+    assert perms.doctor_rows()[1] is False
+
+
+@pytest.mark.parametrize("bad", [None, [], 1, "broken", {"defaultMode": []}])
+@pytest.mark.parametrize("undo", ["revert", "uninstall"])
+def test_corrupt_nested_permissions_do_not_lose_recovery_state(tmp_home, bad, undo):
+    from tokenpak.cli.commands import install, uninstall
+
+    path = _seed_claude(tmp_home)
+    assert run_integrate(_args(tier="strict")) == 0
+    backup = install._latest_settings_backup()
+    original = backup.read_bytes()
+    backup.write_text(json.dumps({"permissions": bad}))
+    if undo == "revert":
+        assert run_integrate(_args(apply=False, revert=True)) == 1
+    else:
+        assert uninstall._unroute_settings()[0] == "fail"
+    state = json.loads(path.read_bytes())
+    assert state["permissions"]["defaultMode"] == "default"
+    assert install._INSTALLED_MODE_KEY in state["env"]
+    backup.write_bytes(original)
+    assert uninstall._unroute_settings()[0] == "done"
+    assert "defaultMode" not in json.loads(path.read_bytes())["permissions"]
+
+
+@pytest.mark.parametrize("delete_first", [False, True])
+def test_route_reapply_after_user_mode_edit_undoes_just_that_route(tmp_home, delete_first):
+    from tokenpak.cli.commands import install
+
+    path = _seed_claude(tmp_home)
+    assert run_integrate(_args(tier="standard")) == 0
+    first = install._latest_settings_backup()
+    data = json.loads(path.read_bytes())
+    data["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(data))
+    assert run_integrate(_args(proxy_url="http://localhost:9999", yes=True)) == 0
+    if delete_first:
+        first.unlink()
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    reverted = json.loads(path.read_bytes())
+    assert reverted["env"]["ANTHROPIC_BASE_URL"] == PROXY
+    assert reverted["permissions"]["defaultMode"] == "plan"
+    assert install._mode_record(reverted) is None
+    assert install._route_stamp(reverted) == first.suffix[1:]
+
+
+def test_no_tier_revert_skips_spurious_legacy_note(tmp_home, capsys):
+    path = _seed_claude(tmp_home)
+    settings = json.loads(path.read_bytes())
+    settings["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(settings))
+    assert run_integrate(_args(yes=True)) == 0
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    assert "ownership is unknown" not in capsys.readouterr().out
+    assert json.loads(path.read_bytes()) == settings
+
+
+@pytest.mark.parametrize("action", ["tier_revert", "configure", "setup"])
+@pytest.mark.parametrize("edit", ["plan", None])
+def test_route_writers_never_revive_permission_ownership(tmp_home, action, edit):
+    from tokenpak.cli.commands import install, setup, uninstall
+
+    path = _seed_claude(tmp_home)
+    data = json.loads(path.read_bytes())
+    data["permissions"]["defaultMode"] = "bypassPermissions"
+    path.write_text(json.dumps(data))
+    assert run_integrate(_args(tier="strict")) == 0
+    data = json.loads(path.read_bytes())
+    if edit is None:
+        del data["permissions"]["defaultMode"]
+    else:
+        data["permissions"]["defaultMode"] = edit
+    path.write_text(json.dumps(data))
+    changed = "http://localhost:9999"
+    if action == "tier_revert":
+        assert run_integrate(_args(tier="standard", proxy_url=changed)) == 0
+        assert run_integrate(_args(apply=False, revert=True)) == 0
+    elif action == "configure":
+        install.configure_settings(proxy_url=changed)
+    else:
+        setup.configure_claude_code(proxy_url=changed)
+    data = json.loads(path.read_bytes())
+    assert data["permissions"].get("defaultMode") == edit
+    data["permissions"]["defaultMode"] = "default"
+    path.write_text(json.dumps(data))
+    assert uninstall._unroute_settings()[0] == "done"
+    assert json.loads(path.read_bytes())["permissions"]["defaultMode"] == "default"
+    assert install._mode_record(data) is None
+    assert install._route_stamp(data) is not None
+
+
+@pytest.mark.parametrize("action", ["configure", "setup"])
+def test_route_writer_updates_only_latest_undo_step(tmp_home, action):
+    from tokenpak.cli.commands import install, setup
+
+    path = _seed_claude(tmp_home)
+    assert run_integrate(_args(tier="strict")) == 0
+    changed = "http://localhost:9999"
+    if action == "configure":
+        install.configure_settings(proxy_url=changed)
+    else:
+        setup.configure_claude_code(proxy_url=changed)
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    data = json.loads(path.read_bytes())
+    assert data["permissions"]["defaultMode"] == "default"
+    assert data["env"]["ANTHROPIC_BASE_URL"] == PROXY
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    assert "defaultMode" not in json.loads(path.read_bytes())["permissions"]
+
+
+def test_launcher_alias_leaves_unrecognized_claude_mode_alone(tmp_home):
+    path = _seed_claude(tmp_home)
+    data = json.loads(path.read_bytes())
+    data["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(data))
+    assert run_integrate(_args(tier="fleet", yes=True)) == 0
+    assert json.loads(path.read_bytes())["permissions"] == data["permissions"]
+
+
+def test_first_no_tier_apply_can_be_reverted_without_a_backup(tmp_home):
+    path = tmp_home / ".claude/settings.json"
+    assert not path.exists()
+    assert run_integrate(_args(yes=True)) == 0
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    assert not json.loads(path.read_bytes()).get("env")
+
+
+@pytest.mark.parametrize("choice", ["unset", "manual"])
+def test_unmodified_mode_does_not_report_unknown_ownership_on_uninstall(tmp_home, choice):
+    from tokenpak.cli.commands import uninstall
+
+    path = _seed_claude(tmp_home)
+    data = json.loads(path.read_bytes())
+    data["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(data))
+    if choice == "unset":
+        assert run_integrate(_args(yes=True)) == 0
+    else:
+        assert run_integrate(_args(tier="standard")) == 0
+        assert perms.apply_claude_tier("strict").ok
+    assert "ownership is unknown" not in uninstall._routing_status()[1]
+    status, note = uninstall._unroute_settings()
+    assert status == "done" and "ownership is unknown" not in note
+    assert uninstall._unroute_settings()[0] == "noop"
+    assert json.loads(path.read_bytes())["permissions"]["defaultMode"] == (
+        "plan" if choice == "unset" else "default"
+    )
+
+
+def test_legacy_warning_alone_does_not_rewrite_user_settings(tmp_home, monkeypatch):
+    from tokenpak.cli.commands import install, uninstall
+
+    path = _seed_claude(tmp_home)
+    original = {
+        "env": {
+            "ANTHROPIC_BASE_URL": "http://127.0.0.1:8766",
+            install._INSTALLED_BASE_URL_KEY: "http://localhost:9999",
+        },
+        "permissions": {"defaultMode": "acceptEdits"},
+    }
+    path.write_text(json.dumps(original))
+
+    def forbidden(*args):
+        pytest.fail("warning alone must not write")
+
+    monkeypatch.setattr(install, "_atomic_write_settings", forbidden)
+    assert "active" not in uninstall._routing_status()[0]
+    status, detail = uninstall._unroute_settings()
+    assert status == "noop" and "ownership is unknown" in detail
+
+
+@pytest.mark.parametrize("edit", ["delete", "profile"])
+def test_revert_preserves_removed_file_or_user_profile(tmp_home, edit):
+    path = _seed_claude(tmp_home)
+    assert run_integrate(_args(tier="standard")) == 0
+    if edit == "delete":
+        path.unlink()
+    else:
+        data = json.loads(path.read_bytes())
+        data["env"]["TOKENPAK_PROFILE"] = "personal"
+        path.write_text(json.dumps(data))
+    assert run_integrate(_args(apply=False, revert=True)) == 0
+    if edit == "delete":
+        assert not path.exists()
+    else:
+        assert json.loads(path.read_bytes())["env"]["TOKENPAK_PROFILE"] == "personal"
+
+
+@pytest.mark.parametrize("edit", ["key", "section"])
+def test_permission_reset_after_deletion_does_not_revive_old_mode(tmp_home, edit):
+    from tokenpak.cli.commands import install, uninstall
+
+    path = _seed_claude(tmp_home)
+    data = json.loads(path.read_bytes())
+    data["permissions"]["defaultMode"] = "bypassPermissions"
+    path.write_text(json.dumps(data))
+    assert run_integrate(_args(tier="strict")) == 0
+    data = json.loads(path.read_bytes())
+    if edit == "key":
+        del data["permissions"]["defaultMode"]
+    else:
+        del data["permissions"]
+    path.write_text(json.dumps(data))
+    assert perms.reset_claude_tier().ok
+    after = json.loads(path.read_bytes())
+    after.setdefault("permissions", {})["defaultMode"] = "default"
+    path.write_text(json.dumps(after))
+    assert uninstall._unroute_settings()[0] == "done"
+    assert json.loads(path.read_bytes())["permissions"]["defaultMode"] == "default"
+    assert install._mode_record(after) is None
+
+
+@pytest.mark.parametrize("edit", ["set", "reset", "manual", "stale_before", "no_tier"])
+def test_permission_edits_cannot_reorder_route_recovery(tmp_home, edit):
+    from tokenpak.cli.commands import install
+
+    path = _seed_claude(tmp_home)
+    assert run_integrate(_args(tier="strict")) == 0
+    if edit in ("stale_before", "no_tier"):
+        data = json.loads(path.read_bytes())
+        data["permissions"]["defaultMode"] = "plan"
+        path.write_text(json.dumps(data))
+    assert (
+        run_integrate(
+            _args(
+                tier=None if edit == "no_tier" else "auto",
+                yes=True,
+                proxy_url="http://localhost:9999",
+            )
+        )
+        == 0
+    )
+    if edit == "set":
+        assert perms.apply_claude_tier("standard").ok
+    elif edit == "reset":
+        assert perms.reset_claude_tier().ok
+    elif edit == "manual":
+        data = json.loads(path.read_bytes())
+        data["permissions"]["defaultMode"] = "plan"
+        path.write_text(json.dumps(data))
+    install._backup_settings()
+    for expected in (PROXY, None):
+        assert run_integrate(_args(apply=False, revert=True)) == 0
+        after = json.loads(path.read_bytes())
+        assert after.get("env", {}).get("ANTHROPIC_BASE_URL") == expected
+        assert after["permissions"].get("defaultMode") == {"reset": None, "set": "acceptEdits"}.get(
+            edit, "plan"
+        )
+        assert install._mode_record(after) is None
+
+
+def test_unchanged_setup_retires_user_changed_mode(tmp_home, monkeypatch):
+    from tokenpak.cli.commands import install, setup, uninstall
+
+    monkeypatch.setattr(setup, "detect_openai", lambda: False)
+    path = _seed_claude(tmp_home)
+    data = json.loads(path.read_bytes())
+    data["permissions"]["defaultMode"] = "bypassPermissions"
+    path.write_text(json.dumps(data))
+    assert run_integrate(_args(tier="strict")) == 0
+    data = json.loads(path.read_bytes())
+    first = install._mode_record(data)[2]
+    data["permissions"]["defaultMode"] = "plan"
+    path.write_text(json.dumps(data))
+    setup.configure_claude_code(proxy_url=PROXY)
+    data = json.loads(path.read_bytes())
+    assert install._route_stamp(data) == first
+    data["permissions"]["defaultMode"] = "default"
+    path.write_text(json.dumps(data))
+    assert uninstall._unroute_settings()[0] == "done"
+    assert json.loads(path.read_bytes())["permissions"]["defaultMode"] == "default"
+
+
+def test_setup_return_to_default_retains_prior_undo(tmp_home, monkeypatch):
+    from tokenpak.cli.commands import setup
+
+    monkeypatch.setattr(setup, "detect_openai", lambda: False)
+    path = _seed_claude(tmp_home)
+    gateway = "http://localhost:9999"
+    assert run_integrate(_args(tier="strict", proxy_url=gateway)) == 0
+    setup.configure_claude_code(proxy_url=PROXY)
+    for expected in (gateway, None):
+        assert run_integrate(_args(apply=False, revert=True)) == 0
+        assert json.loads(path.read_bytes())["env"].get("ANTHROPIC_BASE_URL") == expected

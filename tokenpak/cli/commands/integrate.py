@@ -475,10 +475,13 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
             _INSTALLED_BASE_URL_KEY,
             MODE_PROFILE_MAP,
             ClaudeSettingsError,
+            _advance_route_record,
             _atomic_write_settings,
             _backup_settings,
             _load_settings_for_update,
+            _route_stamp,
             _settings_path,
+            _valid_mode_stamp,
             auto_detect_mode,
         )
     except Exception as exc:  # pragma: no cover — import failure
@@ -502,6 +505,7 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
         env = settings.setdefault("env", {})
         prev_base = env.get("ANTHROPIC_BASE_URL")
         prev_profile = env.get("TOKENPAK_PROFILE")
+        previous_marker = env.get(_INSTALLED_BASE_URL_KEY)
 
         mode = auto_detect_mode()
         profile = MODE_PROFILE_MAP.get(mode, "balanced")
@@ -513,6 +517,20 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
         # An empty snapshot keeps uninstall and revert within this routing cycle.
         record_missing = not settings_p.exists()
         bak = _backup_settings(settings_p, record_missing=record_missing)
+        if (bak is None and not record_missing) or (
+            bak is not None and (not _valid_mode_stamp(bak.suffix[1:]) or bak.suffix == ".0")
+        ):
+            return ApplyResult(
+                ok=False, summary="Missing or invalid settings backup. No changes made."
+            )
+        # An identical route-only reapply has no new change to undo.
+        if (
+            _route_stamp(settings) is None
+            or prev_profile != profile
+            or prev_base != proxy_url
+            or previous_marker != proxy_url
+        ):
+            _advance_route_record(settings, bak, integrating=True)
         try:
             _atomic_write_settings(settings, settings_p)
         except BaseException:
@@ -595,7 +613,6 @@ _CONTINUE_MANAGED_TITLES: tuple[str, ...] = (
     "tokenpak-opus",
     "tokenpak-gpt4o",
 )
-_CLAUDE_TIER_DEFAULT_MODES: frozenset[str] = frozenset({"plan", "acceptEdits", "bypassPermissions"})
 
 
 def _latest_file_backup(path: Path) -> Optional[Path]:
@@ -1279,56 +1296,90 @@ def _surgical_revert_aider(target: Path, bak: Path) -> ApplyResult:
     )
 
 
-def _surgical_revert_claude_code(target: Path, bak: Path) -> Optional[ApplyResult]:
-    """Surgically revert TokenPak keys in Claude Code settings when TokenPak-managed.
+def _surgical_revert_claude_code(target: Path, bak: Optional[Path]) -> Optional[ApplyResult]:
+    """Use this apply's snapshot, even if a later or older backup is present."""
+    from tokenpak.cli.commands.install import (
+        _INSTALLED_BASE_URL_KEY,
+        _INSTALLED_MODE_KEY,
+        MODE_PROFILE_MAP,
+        _mode_record,
+        _route_stamp,
+        _undo_integrated_mode,
+    )
+    from tokenpak.cli.commands.uninstall import _owns_base_url
 
-    Returns ``None`` to fall back to whole-file restore when *target* does not
-    carry TokenPak's installed marker (e.g. a wiped or synthetic file).
-    """
-    from tokenpak.cli.commands.install import _INSTALLED_BASE_URL_KEY
-
-    try:
-        current = _load_json_dict(target)
-        original = _load_json_dict(bak)
-    except Exception:
+    current = _load_json_dict(target)
+    record = _mode_record(current)
+    stamp = record[2] if record else _route_stamp(current)
+    if stamp is not None:
+        if stamp == "0":
+            # First apply created the file. Preserve any later user keys.
+            bak = None
+        else:
+            bak = target.with_name(f"{target.name}.bak.{stamp}")
+            if not bak.is_file() or bak.is_symlink():
+                raise ValueError(f"Restore the missing backup {bak.name} and retry.")
+    elif bak is None:
         return None
-    cur_env = current.get("env")
-    if not isinstance(cur_env, dict) or _INSTALLED_BASE_URL_KEY not in cur_env:
+
+    original = _load_json_dict(bak) if bak else {}
+    source = bak.name if bak else "the initial empty settings"
+    if (
+        bak
+        and bak.suffix == ".bak"
+        and not {"env", "permissions"}.intersection(current.keys() | original.keys())
+    ):
         return None
 
     orig_env = original.get("env") if isinstance(original.get("env"), dict) else {}
+    route_keys = {"ANTHROPIC_BASE_URL", _INSTALLED_BASE_URL_KEY, "TOKENPAK_PROFILE"}
+    if _route_stamp(original) is not None:
+        route_keys.add(_INSTALLED_MODE_KEY)
+    # Retain legacy recovery for a routing-only reinstall. Never restore
+    # permissions or unrelated user settings into a deliberately cleared file.
+    if (
+        not current
+        and set(original) == {"env"}
+        and set(orig_env) == route_keys
+        and _owns_base_url(orig_env)
+    ):
+        return None
     changes: list[str] = []
+    mode_note = _undo_integrated_mode(current, original)
+    if mode_note:
+        changes.append(mode_note)
+    cur_env = current.get("env")
+    if not isinstance(cur_env, dict) or _INSTALLED_BASE_URL_KEY not in cur_env:
+        if stamp is not None:
+            _atomic_write_text(target, json.dumps(current, indent=2) + "\n")
+        return ApplyResult(
+            ok=True,
+            summary="Kept settings without a TokenPak routing record.",
+            changes=changes,
+            backup_path=str(bak) if bak else None,
+        )
+    owned = _owns_base_url(cur_env)
     for key in ("ANTHROPIC_BASE_URL", _INSTALLED_BASE_URL_KEY, "TOKENPAK_PROFILE"):
+        if key == "ANTHROPIC_BASE_URL" and not owned:
+            continue
+        if key == "TOKENPAK_PROFILE" and cur_env.get(key) not in MODE_PROFILE_MAP.values():
+            continue
         if key in orig_env:
             if cur_env.get(key) != orig_env[key]:
                 cur_env[key] = orig_env[key]
-                changes.append(f"restored env.{key} from {bak.name}")
+                changes.append(f"restored env.{key} from {source}")
         elif key in cur_env:
             cur_env.pop(key, None)
             changes.append(f"removed env.{key}")
     if not cur_env and "env" not in original:
         current.pop("env", None)
 
-    cur_perms = current.get("permissions")
-    orig_perms = original.get("permissions")
-    if isinstance(cur_perms, dict) and cur_perms.get("defaultMode") in _CLAUDE_TIER_DEFAULT_MODES:
-        orig_has_mode = isinstance(orig_perms, dict) and "defaultMode" in orig_perms
-        if orig_has_mode:
-            if cur_perms.get("defaultMode") != orig_perms["defaultMode"]:
-                cur_perms["defaultMode"] = orig_perms["defaultMode"]
-                changes.append(f"restored permissions.defaultMode from {bak.name}")
-        else:
-            cur_perms.pop("defaultMode", None)
-            changes.append("removed permissions.defaultMode")
-            if not cur_perms and "permissions" not in original:
-                current.pop("permissions", None)
-
     _atomic_write_text(target, json.dumps(current, indent=2) + "\n")
     return ApplyResult(
         ok=True,
-        summary=f"Reverted TokenPak settings in {target} from {bak.name} (other edits preserved).",
-        changes=changes or [f"verified TokenPak keys in {target} match {bak.name}"],
-        backup_path=str(bak),
+        summary=f"Reverted TokenPak settings in {target} from {source} (other edits preserved).",
+        changes=changes or [f"verified TokenPak keys in {target} match {source}"],
+        backup_path=str(bak) if bak else None,
     )
 
 
@@ -1342,6 +1393,17 @@ def _revert_integration(integration: Integration) -> ApplyResult:
         )
     bak = integration.backup_locator()
     if bak is None:
+        if integration.key == "claude-code":
+            from tokenpak.cli.commands.install import _settings_path
+
+            target = _settings_path()
+            try:
+                if target.is_file():
+                    result = _surgical_revert_claude_code(target, None)
+                    if result is not None:
+                        return result
+            except (OSError, ValueError) as exc:
+                return ApplyResult(ok=False, summary="Claude Code revert failed.", error=str(exc))
         return ApplyResult(
             ok=True,
             summary=f"Nothing to revert — no backup found for {integration.label}.",
@@ -1349,6 +1411,8 @@ def _revert_integration(integration: Integration) -> ApplyResult:
     from tokenpak.cli.commands.install import _atomic_replacement
 
     target = _target_from_backup(bak)
+    if integration.key == "claude-code" and not target.exists():
+        return ApplyResult(ok=True, summary="Kept the user's removed Claude Code settings file.")
     try:
         if target.is_file():
             if integration.key == "cursor":
@@ -1489,29 +1553,28 @@ def _run_guided_form(integration: Integration, proxy_url: str) -> int:
 # ---------------------------------------------------------------------------
 
 _TIER_CLIENTS: frozenset[str] = frozenset({"claude-code", "codex"})
+_KEEP_TIER = ""
 
 
 def _prompt_tier() -> Optional[str]:
     """Interactive tier picker (TTY path). Returns None on cancel."""
     from tokenpak.cli.commands.permissions import (
         ALL_TIERS,
-        DEFAULT_TIER,
         TIER_DESCRIPTIONS,
     )
 
     print()
     print("  Permission tier:")
     for i, t in enumerate(ALL_TIERS, 1):
-        marker = " (default)" if t == DEFAULT_TIER else ""
-        print(f"    {i}. {t:<8}{marker} — {TIER_DESCRIPTIONS[t]}")
-    sys.stdout.write(f"  Choose [1-{len(ALL_TIERS)}] (Enter = {DEFAULT_TIER}): ")
+        print(f"    {i}. {t:<8} — {TIER_DESCRIPTIONS[t]}")
+    sys.stdout.write(f"  Choose [1-{len(ALL_TIERS)}] (Enter keeps your current permissions): ")
     sys.stdout.flush()
     try:
         line = sys.stdin.readline().strip().lower()
     except (EOFError, KeyboardInterrupt):
         return None
     if not line:
-        return DEFAULT_TIER
+        return _KEEP_TIER
     if line in ALL_TIERS:
         return line
     if line.isdigit() and 1 <= int(line) <= len(ALL_TIERS):
@@ -1523,8 +1586,8 @@ def _prompt_tier() -> Optional[str]:
 def _resolve_apply_tier(args: argparse.Namespace, client_key: str) -> Optional[str]:
     """Resolve the tier for an --apply run. Returns None when aborted.
 
-    Flag wins; otherwise prompt on a TTY; otherwise silently default to
-    ``standard``. The tier ``auto`` and the legacy ``fleet`` alias always
+    Flag wins, otherwise prompt on a TTY. No choice keeps existing permissions.
+    The tier ``auto`` and the legacy ``fleet`` alias always
     require explicit confirmation (TTY prompt or --yes) and print a warning
     first.
     """
@@ -1542,7 +1605,7 @@ def _resolve_apply_tier(args: argparse.Namespace, client_key: str) -> Optional[s
             if tier is None:
                 return None
         else:
-            tier = "standard"
+            return _KEEP_TIER
     if tier == "fleet":
         from tokenpak.cli.commands.permissions import (
             _FLEET_WARNING,
@@ -1596,23 +1659,20 @@ def _render_tier_result(client_key: str, title: str, result: Any) -> str:
     return "\n".join(lines)
 
 
-def _apply_tier_and_render(client_key: str, tier: str, backup: bool) -> int:
+def _apply_tier_and_render(client_key: str, tier: str, backup_path: Optional[str] = None) -> int:
     """Apply a tier, or the legacy full-bypass launcher alias, and print outcome."""
     from tokenpak.cli.commands import permissions as _perms
 
+    def apply(selected: str) -> Any:
+        if client_key == "claude-code":
+            # Pin the exact pre-route snapshot. A new settings file had no predecessor.
+            stamp = Path(backup_path).suffix[1:] if backup_path else "0"
+            return _perms._apply_claude_tier(selected, backup=False, integration_stamp=stamp)
+        return _perms.apply_tier(client_key, selected, backup=True)
+
     if tier == "fleet":
-        # Fleet never persists into client config. It is a compatibility alias
-        # for full-bypass on both launchers. The persistent tier is
-        # left exactly as-is when one is already applied; on a fresh config
-        # the default tier is applied so the client has a defined baseline.
-        applied = _perms.applied_tier(client_key)
-        if applied is None:
-            result = _perms.apply_tier(client_key, _perms.DEFAULT_TIER, backup=backup)
-            print(_render_tier_result(client_key, f"persistent: {_perms.DEFAULT_TIER}", result))
-            if not result.ok:
-                return 1
-        else:
-            print(f"\n  Persistent tier unchanged ({applied}) — fleet never persists.")
+        # This explicit launcher choice does not select a persistent client tier.
+        print("\n  Persistent tier unchanged — fleet never persists.")
         _perms.set_fleet_mode(True, f"tokenpak integrate {client_key} --apply --tier fleet")
         print("  ✅ Legacy fleet mode: enabled (full-bypass for both launchers).")
         print(
@@ -1621,7 +1681,7 @@ def _apply_tier_and_render(client_key: str, tier: str, backup: bool) -> int:
         )
         return 0
 
-    result = _perms.apply_tier(client_key, tier, backup=backup)
+    result = apply(tier)
     print(_render_tier_result(client_key, f"tier: {tier}", result))
     return 0 if result.ok else 1
 
@@ -2324,10 +2384,10 @@ def run_integrate(args: argparse.Namespace) -> int:
                 return 1
 
         if integration.applier is None:
-            if tier_engaged and tier is not None:
+            if tier:
                 # No base-config applier (codex): apply the tier, then print
                 # the manual base-URL instructions.
-                rc = _apply_tier_and_render(integration.key, tier, backup=True)
+                rc = _apply_tier_and_render(integration.key, tier)
                 print(_render_one(integration, proxy_url))
                 return rc
             # Graceful fallback — print instructions + a note that auto-apply
@@ -2339,6 +2399,8 @@ def run_integrate(args: argparse.Namespace) -> int:
                 else "Auto-apply not supported for this client yet — paste the "
                 "instructions above manually."
             )
+            if integration.key == "codex":
+                kind_note = "Kept current permissions. Follow the manual routing steps above."
             print(f"  (--apply: {kind_note})")
             print()
             return 0
@@ -2353,11 +2415,11 @@ def run_integrate(args: argparse.Namespace) -> int:
         print(_render_apply(integration, result))
         if not result.ok:
             return 1
-        if tier_engaged and tier is not None:
+        if tier:
             # Claude Code backups use unique numeric timestamp suffixes.
             # Skip a post-apply backup for the tier write so --revert still
             # selects the original pre-apply snapshot.
-            return _apply_tier_and_render(integration.key, tier, backup=False)
+            return _apply_tier_and_render(integration.key, tier, result.backup_path)
         return 0
 
     # Default path — no flags.

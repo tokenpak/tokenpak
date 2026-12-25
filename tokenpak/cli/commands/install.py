@@ -18,6 +18,7 @@ PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", _DEFAULT_CLAUDE_PROXY_URL)
 # Records the ANTHROPIC_BASE_URL value TokenPak wrote, so uninstall can tell it
 # apart from a gateway the user points Claude Code at afterwards.
 _INSTALLED_BASE_URL_KEY = "TOKENPAK_INSTALLED_BASE_URL"
+_INSTALLED_MODE_KEY = "TOKENPAK_INSTALLED_CLAUDE_MODE"
 
 MODE_PROFILE_MAP: Dict[str, str] = {
     "cli": "balanced",
@@ -161,6 +162,159 @@ def _latest_settings_backup(path: Optional[Path] = None) -> Optional[Path]:
     )
 
 
+class _ModeRecoveryError(ValueError):
+    """The pinned permission backup needs repair before a retry."""
+
+
+def _valid_mode_stamp(stamp: str) -> bool:
+    return stamp.isascii() and stamp.isdigit() and len(stamp) <= 20
+
+
+def _mode_record(settings: Dict[str, Any]) -> tuple[str, str, str] | None:
+    """Return installed mode, first backup for uninstall and current backup for revert."""
+    from .permissions import CLAUDE_MODE_TO_TIER
+
+    env = settings.get("env")
+    raw = env.get(_INSTALLED_MODE_KEY) if isinstance(env, dict) else None
+    if not isinstance(raw, str):
+        return None
+    mode, _, stamps = raw.partition(":")
+    first, sep, latest = stamps.partition(":")
+    if not sep:
+        latest = first
+    if mode in CLAUDE_MODE_TO_TIER and _valid_mode_stamp(first) and _valid_mode_stamp(latest):
+        return mode, first, latest
+    return None
+
+
+def _route_stamp(settings: Dict[str, Any]) -> str | None:
+    """A route-only receipt never grants ownership of a permission."""
+    env = settings.get("env")
+    raw = env.get(_INSTALLED_MODE_KEY) if isinstance(env, dict) else None
+    if isinstance(raw, str) and raw.startswith("route:") and _valid_mode_stamp(raw[6:]):
+        return raw[6:]
+    return None
+
+
+def _record_integrated_mode(settings: Dict[str, Any], mode: str, stamp: str) -> None:
+    """Save the ownership marker in the same atomic write as the new mode."""
+    record = _mode_record(settings)
+    first = stamp
+    if record and settings["permissions"].get("defaultMode") == record[0]:
+        first = record[1]
+    settings["env"][_INSTALLED_MODE_KEY] = f"{mode}:{first}:{stamp}"
+
+
+def _retire_stale_mode(settings: Dict[str, Any]) -> None:
+    """An observed user edit permanently ends ownership for this apply."""
+    record = _mode_record(settings)
+    perms = settings.get("permissions")
+    if record and (not isinstance(perms, dict) or perms.get("defaultMode") != record[0]):
+        settings["env"][_INSTALLED_MODE_KEY] = f"route:{record[2]}"
+
+
+def _advance_route_record(
+    settings: Dict[str, Any], backup: Optional[Path], *, integrating: bool = False
+) -> None:
+    """Preserve the route undo chain independently of permission ownership."""
+    _retire_stale_mode(settings)
+    record = _mode_record(settings)
+    if not (integrating or record or _route_stamp(settings) is not None):
+        return
+    stamp = backup.suffix[1:] if backup else "0"
+    if not _valid_mode_stamp(stamp) or (stamp == "0" and (backup or not integrating)):
+        raise _ModeRecoveryError("Cannot record a route change without a valid settings backup.")
+    if record:
+        _record_integrated_mode(settings, record[0], stamp)
+    else:
+        settings["env"][_INSTALLED_MODE_KEY] = f"route:{stamp}"
+
+
+def _previous_route(env: Dict[str, Any], original: Optional[Dict[str, Any]]) -> None:
+    """Pop the current step without reviving previously relinquished permissions."""
+    env.pop(_INSTALLED_MODE_KEY, None)
+    if original is not None:
+        previous = _mode_record(original)
+        stamp = previous[2] if previous else _route_stamp(original)
+        if stamp is not None:
+            env[_INSTALLED_MODE_KEY] = f"route:{stamp}"
+
+
+def _undo_integrated_mode(
+    settings: Dict[str, Any], original: Optional[Dict[str, Any]] = None
+) -> str:
+    """Undo the latest apply for --revert, or the whole integration for uninstall."""
+    record = _mode_record(settings)
+    env = settings.get("env")
+    perms = settings.get("permissions")
+    if not record:
+        if _route_stamp(settings) is not None:
+            assert isinstance(env, dict)
+            _previous_route(env, original)
+            return ""
+        if (
+            isinstance(env, dict)
+            and _INSTALLED_BASE_URL_KEY in env
+            and isinstance(perms, dict)
+            and "defaultMode" in perms
+        ):
+            if original is not None:
+                prior = original.get("permissions")
+                if isinstance(prior, dict) and prior.get("defaultMode") == perms["defaultMode"]:
+                    return ""
+            # A backup and a tier name alone cannot distinguish an older
+            # integration from a later independent user choice.
+            return (
+                "Warning: kept permissions.defaultMode because ownership is unknown. "
+                "Compare it with your pre-install settings backup before changing it."
+            )
+        return ""
+    mode, stamp, _ = record
+    assert isinstance(env, dict)
+    if not isinstance(perms, dict) or perms.get("defaultMode") != mode:
+        _previous_route(env, original)
+        return "kept the user's later permission setting"
+
+    reverting = original is not None
+    if original is None:
+        original = {}
+        if stamp != "0":
+            path = _settings_path()
+            backup = path.with_name(f"{path.name}.bak.{stamp}")
+            try:
+                if not backup.is_file() or backup.is_symlink():
+                    raise _ModeRecoveryError(
+                        f"permissions.defaultMode unchanged. Restore unavailable {backup.name} and retry uninstall."
+                    )
+                # Missing files must never be interpreted as empty backups.
+                original = json.loads(backup.read_bytes())
+                if not isinstance(original, dict):
+                    raise TypeError("invalid settings backup")
+            except (OSError, TypeError, json.JSONDecodeError, UnicodeError) as exc:
+                raise _ModeRecoveryError(
+                    f"permissions.defaultMode unchanged. Repair unreadable {backup.name} and retry uninstall."
+                ) from exc
+    prior_permissions = original.get("permissions", {})
+    if not isinstance(prior_permissions, dict) or (
+        "defaultMode" in prior_permissions and not isinstance(prior_permissions["defaultMode"], str)
+    ):
+        raise _ModeRecoveryError("Invalid permissions in the backup. Repair it and retry.")
+    _previous_route(env, original if reverting else None)
+    previous_record = _mode_record(original) if reverting else None
+    if previous_record and prior_permissions.get("defaultMode") == previous_record[0]:
+        # Reverting one apply leaves an earlier integration in place.
+        env[_INSTALLED_MODE_KEY] = original["env"][_INSTALLED_MODE_KEY]
+
+    previous = original.get("permissions")
+    if isinstance(previous, dict) and "defaultMode" in previous:
+        perms["defaultMode"] = previous["defaultMode"]
+        return "restored permissions.defaultMode"
+    del perms["defaultMode"]
+    if not perms and "permissions" not in original:
+        del settings["permissions"]
+    return "removed permissions.defaultMode"
+
+
 def restore_backup(bak: Optional[Path]) -> bool:
     if bak and bak.exists():
         with _atomic_replacement(_settings_path()) as tmp:
@@ -216,6 +370,7 @@ def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[st
     record_missing = not _settings_path().exists()
     backup = _backup_settings(record_missing=record_missing)
     try:
+        _advance_route_record(settings, backup)
         _atomic_write_settings(settings)
     except BaseException:
         if record_missing and backup is not None:

@@ -13,9 +13,13 @@ from tokenpak.cli.commands._loopback_url import same_endpoint
 from tokenpak.cli.commands.install import (
     _DEFAULT_CLAUDE_PROXY_URL,
     _INSTALLED_BASE_URL_KEY,
+    _advance_route_record,
     _atomic_write_settings,
     _backup_settings,
     _load_settings_for_update,
+    _mode_record,
+    _retire_stale_mode,
+    _route_stamp,
 )
 
 PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", _DEFAULT_CLAUDE_PROXY_URL)
@@ -89,7 +93,11 @@ def configure_claude_code(
     env = settings.setdefault("env", {})
     if env.get("ANTHROPIC_BASE_URL") != proxy_url:
         # The backup keeps the prior ownership record with the URL it describes.
-        if _is_http_url(proxy_url) and not same_endpoint(proxy_url, _DEFAULT_CLAUDE_PROXY_URL):
+        if _is_http_url(proxy_url) and (
+            not same_endpoint(proxy_url, _DEFAULT_CLAUDE_PROXY_URL)
+            or _mode_record(settings)
+            or _route_stamp(settings) is not None
+        ):
             env[_INSTALLED_BASE_URL_KEY] = proxy_url
         else:
             env.pop(_INSTALLED_BASE_URL_KEY, None)
@@ -97,11 +105,15 @@ def configure_claude_code(
     if detect_openai():
         env["OPENAI_BASE_URL"] = openai_proxy_url
 
+    route_changed = settings != original
+    _retire_stale_mode(settings)
     if settings != original:
         # An empty snapshot keeps uninstall within this routing cycle.
         record_missing = not settings_path.exists()
         backup = _backup_settings(settings_path, record_missing=record_missing)
         try:
+            if route_changed:
+                _advance_route_record(settings, backup)
             _atomic_write_settings(settings, settings_path)
         except BaseException:
             if record_missing and backup is not None:

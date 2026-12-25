@@ -649,6 +649,8 @@ def test_show_default_rows_exact_shape(tmp_home, capsys):
     assert rc == 0
     out = capsys.readouterr().out
     assert "Claude Code persistent tier:  standard" in out
+    assert "permissions.defaultMode is unset" in out
+    assert "acceptEdits" not in out
     assert "Codex persistent tier:        standard" in out
     assert "Claude Code launcher default: inherit" in out
     assert "Codex launcher default:       inherit" in out
@@ -661,6 +663,9 @@ def test_show_json_is_one_schema_versioned_object(tmp_home, capsys):
     captured = capsys.readouterr()
     payload = json.loads(captured.out)
     assert payload["schema"] == "tokenpak.permissions.v1"
+    assert (
+        payload["persistent_tiers"]["claude-code"]["resolved"] == "permissions.defaultMode is unset"
+    )
     assert payload["persistent_tiers"]["codex"]["tier"] == "standard"
     assert payload["launcher_defaults"]["codex"]["mode"] == "inherit"
     assert payload["legacy_fleet_alias"]["enabled"] is False
@@ -768,7 +773,7 @@ def test_show_never_displays_fleet_as_persistent_tier(tmp_home, capsys, tier, fl
 def test_doctor_rows_exact_shape_and_values(tmp_home):
     rows, drift = perms.doctor_rows()
     assert rows == [
-        "Claude Code persistent tier:  standard",
+        "Claude Code persistent tier:  standard (suggested only, permissions.defaultMode is unset)",
         "Codex persistent tier:        standard",
         "Claude Code launcher default: inherit",
         "Codex launcher default:       inherit",
