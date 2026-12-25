@@ -242,7 +242,7 @@ def _legacy_pair(
 def _read_config_guard_db(
     config: Optional[Mapping[str, Any]], *, read_config_file: bool
 ) -> Optional[str]:
-    """Read configured ``audit_db_path`` from *config* or the active config file read-only."""
+    """Read configured ``audit_db_path`` using runtime Guard normalization and precedence."""
     data: Optional[Mapping[str, Any]] = config
     if data is None and read_config_file:
         try:
@@ -253,15 +253,12 @@ def _read_config_guard_db(
             data = None
     if not isinstance(data, Mapping):
         return None
-    for section_name in ("tokenpak_guard", "spend_guard", "tip_spend_guard"):
-        section = data.get(section_name)
-        if isinstance(section, Mapping):
-            raw = section.get("audit_db_path")
-            if isinstance(raw, str) and raw.strip():
-                return raw.strip()
-        flat = data.get(f"{section_name}.audit_db_path")
-        if isinstance(flat, str) and flat.strip():
-            return flat.strip()
+    from tokenpak.core.config_loader import guard_settings
+
+    merged = guard_settings(data)
+    raw = merged.get("audit_db_path")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
     return None
 
 

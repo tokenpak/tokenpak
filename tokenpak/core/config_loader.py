@@ -381,7 +381,7 @@ def get(
             env_val.strip() or cast not in (int, float) or key == "security.dlp_mode"
         ):
             if key == "security.dlp_mode":
-                from tokenpak.security.dlp import normalize_dlp_mode
+                from tokenpak.core._dlp_mode import normalize_dlp_mode
 
                 return normalize_dlp_mode(env_val, source=env_var)
             if cast is bool:
@@ -396,7 +396,7 @@ def get(
         file_val = _nested_proxy_port(cfg)
     if file_val is not None:
         if key == "security.dlp_mode":
-            from tokenpak.security.dlp import normalize_dlp_mode
+            from tokenpak.core._dlp_mode import normalize_dlp_mode
 
             return normalize_dlp_mode(file_val, source=key)
         if cast is bool and isinstance(file_val, str):
@@ -406,7 +406,7 @@ def get(
         return file_val
 
     if key == "security.dlp_mode" and default is not None:
-        from tokenpak.security.dlp import normalize_dlp_mode
+        from tokenpak.core._dlp_mode import normalize_dlp_mode
 
         return normalize_dlp_mode(default, source=key)
 

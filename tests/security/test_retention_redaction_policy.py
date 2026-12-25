@@ -1348,6 +1348,97 @@ def test_policy_handles_telemetry_permission_error_and_wal_only_monitor_without_
     assert not shm_path.exists()
 
 
+def test_monitor_db_wal_validation_matches_sqlite_schema_without_side_files(
+    tmp_path, monkeypatch
+) -> None:
+    """R4-B2: WAL-only monitor DB validation uses real SQLite (no -shm created, safeguards intact)."""
+    import shutil
+
+    from tokenpak import _paths
+    from tokenpak.proxy.tokenpak_guard import session_state
+
+    def make_wal_only(name: str, setup_sql: list[str], *, checkpoint_first: list[str] = ()) -> Path:
+        src = tmp_path / f"src_{name}.db"
+        dst_dir = tmp_path / f"dir_{name}"
+        dst_dir.mkdir()
+        dst = dst_dir / "monitor.db"
+        with closing(sqlite3.connect(src, isolation_level=None)) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            for stmt in checkpoint_first:
+                conn.execute(stmt)
+            if checkpoint_first:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            for stmt in setup_sql:
+                conn.execute(stmt)
+            for suffix in ("", "-wal"):
+                src_part = Path(f"{src}{suffix}")
+                if src_part.exists():
+                    shutil.copyfile(src_part, Path(f"{dst}{suffix}"))
+        assert not Path(f"{dst}-shm").exists()
+        return dst
+
+    # 1. `notes` table containing literal "two requests" in WAL -> MUST be Invalid (False).
+    notes_db = make_wal_only(
+        "notes_literal",
+        [
+            "CREATE TABLE notes(text TEXT)",
+            "INSERT INTO notes VALUES ('two requests')",
+        ],
+    )
+    assert _paths._is_valid_monitor_db(notes_db) is False
+    assert _paths._is_unreadable_monitor_db(notes_db) is False
+    assert not notes_db.with_name("monitor.db-shm").exists()
+
+    # 2. Checkpointed `requests` table subsequently dropped in WAL -> MUST be Invalid (False).
+    dropped_db = make_wal_only(
+        "dropped_requests",
+        ["DROP TABLE requests"],
+        checkpoint_first=["CREATE TABLE requests(timestamp TEXT)"],
+    )
+    assert _paths._is_valid_monitor_db(dropped_db) is False
+    assert _paths._is_unreadable_monitor_db(dropped_db) is False
+    assert not dropped_db.with_name("monitor.db-shm").exists()
+
+    # 3. UTF-16 `requests` table created in WAL -> MUST be Valid (True).
+    utf16_db = make_wal_only(
+        "utf16_requests",
+        [
+            "PRAGMA encoding = 'UTF-16le'",
+            "CREATE TABLE requests(timestamp TEXT)",
+        ],
+    )
+    assert _paths._is_valid_monitor_db(utf16_db) is True
+    assert _paths._is_unreadable_monitor_db(utf16_db) is False
+    assert not utf16_db.with_name("monitor.db-shm").exists()
+
+    # 4. Malformed DB with intact 16-byte header + intact WAL magic -> unreadable & require_recording raises.
+    bad_home = tmp_path / "bad_home"
+    bad_home.mkdir()
+    bad_db = bad_home / "monitor.db"
+    # Valid SQLite header + garbage body; valid WAL magic + garbage frames.
+    bad_db.write_bytes(b"SQLite format 3\0" + b"\xff" * 8192)
+    bad_db.with_name("monitor.db-wal").write_bytes(b"\x37\x7f\x06\x82" + b"\xff" * 4096)
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(bad_home))
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    assert _paths._is_valid_monitor_db(bad_db) is False
+    assert _paths._is_unreadable_monitor_db(bad_db) is True
+    with pytest.raises(sqlite3.DatabaseError):
+        session_state.require_recording()
+    assert not bad_db.with_name("monitor.db-shm").exists()
+
+    # 5. Inconclusive oversized WAL-only DB (no -shm) fails closed and preserves require_recording().
+    monkeypatch.setattr(_paths, "_MAX_STAGED_PROBE_BYTES", 1)
+    monkeypatch.setenv("TOKENPAK_HOME", str(utf16_db.parent))
+    assert _paths._is_valid_monitor_db(utf16_db) is False
+    assert _paths._is_unreadable_monitor_db(utf16_db) is True
+    with pytest.raises(sqlite3.DatabaseError):
+        session_state.require_recording()
+    assert not utf16_db.with_name("monitor.db-shm").exists()
+
+
 def test_retention_policy_never_creates_directories(tmp_path, monkeypatch, capsys) -> None:
     """V6: policy inspection and `cleanup --policy` never create TOKENPAK_HOME or subdirectories."""
     from tokenpak.security.retention_policy import managed_stores

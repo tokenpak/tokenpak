@@ -67,8 +67,8 @@ def run_cleanup(
                 "Use --policy on its own (optionally with --json). Nothing was changed.",
                 output_json,
             )
-        from tokenpak.security.dlp import InvalidDLPModeError
-        from tokenpak.security.retention_policy import (
+        from tokenpak.proxy._retention_policy import (
+            InvalidDLPModeError,
             build_retention_redaction_policy,
             format_retention_redaction_policy,
         )
@@ -131,12 +131,9 @@ def run_cleanup(
             return _refuse(scrub_or_err, output_json)
         targets = scrub_or_err
     elif guard_store is not None:
-        explicit = _to_candidate_path(guard_store)
-        if not (explicit.exists() or is_link(explicit)):
-            return _refuse(
-                f"Guard store {explicit} does not exist. Nothing was changed.",
-                output_json,
-            )
+        refusal = _check_explicit_guard_store(guard_store)
+        if refusal is not None:
+            return _refuse(refusal, output_json)
         targets = _look_at_guard_history(_busy_proxy(), guard_store=guard_store)
         _apply_guard_listing_hints(
             targets,
@@ -323,13 +320,23 @@ _SAFE_CLI_TOKEN = re.compile(r"^[A-Za-z0-9_./:\\@+-]+$")
 
 
 def _quote_cli(value: str) -> str:
-    """Quote a CLI argument value when it contains spaces or shell metacharacters."""
+    """Quote a CLI argument value safely without shell/PowerShell variable expansion."""
     if _SAFE_CLI_TOKEN.fullmatch(value):
         return value
     if os.name == "nt":
-        escaped = value.replace('"', '\\"')
-        return f'"{escaped}"'
+        return "'" + value.replace("'", "''") + "'"
     return shlex.quote(value)
+
+
+def _check_explicit_guard_store(guard_store: str) -> Optional[str]:
+    """Return a refusal message if *guard_store* is missing or inaccessible, else None."""
+    explicit = _to_candidate_path(guard_store)
+    try:
+        if not (explicit.exists() or is_link(explicit)):
+            return f"Guard store {explicit} does not exist. Nothing was changed."
+    except OSError:
+        return f"Guard store {explicit} could not be accessed. Nothing was changed."
+    return None
 
 
 def _guard_needs_store_qualifier(
@@ -403,7 +410,7 @@ def _guard_history_db_paths(
     if guard_store is not None:
         candidates.append(_to_candidate_path(guard_store))
     else:
-        from tokenpak.security.retention_policy import resolve_configured_guard_db_path
+        from tokenpak.proxy._retention_policy import resolve_configured_guard_db_path
 
         configured_path, source = resolve_configured_guard_db_path()
         candidates.append(configured_path)
@@ -603,9 +610,9 @@ def _select_guard_records(
     requests, extra_stores = parsed_or_err
 
     if guard_store is not None:
-        explicit = _to_candidate_path(guard_store)
-        if not (explicit.exists() or is_link(explicit)):
-            return f"Guard store {explicit} does not exist. Nothing was changed."
+        refusal = _check_explicit_guard_store(guard_store)
+        if refusal is not None:
+            return refusal
 
     discovered = _look_at_guard_history(
         _busy_proxy(), guard_store=guard_store, extra_stores=extra_stores
@@ -669,9 +676,9 @@ def _look_at_guard_scrub(
     from tokenpak.proxy.tokenpak_guard import _historical
 
     if guard_store is not None:
-        explicit = _to_candidate_path(guard_store)
-        if not (explicit.exists() or is_link(explicit)):
-            return f"Guard store {explicit} does not exist. Nothing was changed."
+        refusal = _check_explicit_guard_store(guard_store)
+        if refusal is not None:
+            return refusal
     targets: list[Target] = []
     for db_path in _guard_history_db_paths(guard_store=guard_store):
         should_inspect, problem = _may_contain_pending_requests(db_path)
