@@ -3709,3 +3709,247 @@ def test_dr2_r13_p6_wrapped_does_not_reapply_spent_block0_ceiling_on_tool_result
     assert second_resp.status_code == 200
     assert len(r.sent) == 2
     assert b"[TPK:" not in r.sent[1]
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 14 regressions:
+#   P1-1: cached wrapper config enforces authoritative mandatory limits before
+#         consuming a hold on 'yes' replay (0 sends, hold pending, 0 reservations)
+#   P1-2: cached wrapper config refusal commits zero approval mutations (no
+#         persistent session grant created; expired hold not consumed on late yes)
+#   P1-3: model switching preserves inbound hold identity for standalone
+#         yes/no/[TPK: cancel] and shared-question different-max_tokens merges
+#   P1-4: active inbound hold rejects consuming an unrelated expired final-model
+#         hold via ctx.late_pending
+#   P1-5: model-switched merged [TPK: estimate=on] yes returns 200 estimate with
+#         both holds pending, both with and without earlier [TPK: cancel] lead
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r14_p1_cached_config_blocks_over_cap_yes_replay(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str
+):
+    """Cached wrapper config cannot bypass authoritative session cap on 'yes' replay."""
+    from tokenpak.proxy.tokenpak_guard.policy import load_config as _load_guard_config
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    assert _error(r.post(_request("Original report.", model="gpt-4o")))["type"] == SOFT
+
+    stale_cfg = _load_guard_config()
+    monkeypatch.setenv("TOKENPAK_GUARD_SESSION_BLOCK_COST_USD", "0.0001")
+
+    orig_eval = guard.evaluate
+
+    def stale_wrapper(body, model, session_id, headers=None, **kwargs):
+        kwargs["config"] = stale_cfg
+        return orig_eval(body, model, session_id, headers, **kwargs)
+
+    monkeypatch.setattr(guard, "evaluate", stale_wrapper)
+
+    resp = r.post(_request(messages=[{"role": "user", "content": "yes"}], model="gpt-4o"))
+    error = _error(resp)
+    assert error["type"] == SOFT
+    assert error["reason"] == "session_cumulative_cost_exceeded"
+    assert r.sent == []
+    assert r.holds == ["pending"]
+    assert r.rows("budget_reservations", "status") == []
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("case", ["session-grant", "late-yes"])
+def test_dr2_r14_p2_cached_config_refusal_leaves_no_approval_mutations(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, case: str
+):
+    """Cached wrapper refusal creates no session grant and consumes no expired hold."""
+    import sqlite3
+    from contextlib import closing
+
+    from tokenpak.proxy.tokenpak_guard.policy import load_config as _load_guard_config
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    if case == "late-yes":
+        assert _error(r.post(_request("Original report.", model="gpt-4o")))["type"] == SOFT
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+            db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+            db.commit()
+
+    stale_cfg = _load_guard_config()
+    monkeypatch.setenv("TOKENPAK_GUARD_SESSION_BLOCK_COST_USD", "0.0001")
+
+    orig_eval = guard.evaluate
+
+    def stale_wrapper(body, model, session_id, headers=None, **kwargs):
+        kwargs["config"] = stale_cfg
+        return orig_eval(body, model, session_id, headers, **kwargs)
+
+    monkeypatch.setattr(guard, "evaluate", stale_wrapper)
+
+    if case == "session-grant":
+        resp = r.post(_request("[TPK: allow=session] Original report.", model="gpt-4o"))
+        error = _error(resp)
+        assert error["type"] == SOFT
+        assert error["reason"] == "session_cumulative_cost_exceeded"
+        assert r.sent == []
+        assert r.rows("budget_reservations", "status") == []
+
+        # Restore previous cap and verify no persistent grant was leaked.
+        monkeypatch.setenv("TOKENPAK_GUARD_SESSION_BLOCK_COST_USD", "0")
+        monkeypatch.setattr(guard, "evaluate", orig_eval)
+        follow = r.post(_request("Unrelated follow-up after cap restored.", model="gpt-4o"))
+        assert _error(follow)["type"] == SOFT
+        assert r.sent == []
+    else:
+        before_uses = sorted(r.rows("expired_approval_uses", "reply_hash"))
+        resp = r.post(_request("yes", model="gpt-4o"))
+        error = _error(resp)
+        assert error["type"] == SOFT
+        assert error["reason"] == "session_cumulative_cost_exceeded"
+        assert r.sent == []
+        assert r.holds == ["pending"]
+        assert sorted(r.rows("expired_approval_uses", "reply_hash")) == before_uses
+        assert r.rows("budget_reservations", "status") == []
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize(
+    "action",
+    ["standalone-yes", "standalone-no", "standalone-cancel", "shared-text-merged-yes"],
+)
+def test_dr2_r14_p3_model_switch_selects_inbound_hold_for_standalone_and_shared_text(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, action: str
+):
+    """Model switching resolves standalone yes/no/cancel and shared-text merges on inbound hold."""
+    import sqlite3
+    from contextlib import closing
+
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, target_model="gpt-4o"))
+
+    mini_req = _request("Original report.", model="gpt-4o-mini", max_tokens=128)
+    assert _error(r.post(mini_req))["type"] == SOFT
+    gpt4o_text = (
+        "Original report." if action == "shared-text-merged-yes" else "Unrelated GPT-4o report."
+    )
+    gpt4o_req = _request(gpt4o_text, model="gpt-4o", max_tokens=4096)
+    assert _error(r.post(gpt4o_req))["type"] == SOFT
+
+    active["on"] = True
+    if action == "standalone-yes":
+        req = _request(messages=[{"role": "user", "content": "yes"}], model="gpt-4o-mini")
+    elif action == "standalone-no":
+        req = _request(messages=[{"role": "user", "content": "no"}], model="gpt-4o-mini")
+    elif action == "standalone-cancel":
+        req = _request(messages=[{"role": "user", "content": "[TPK: cancel]"}], model="gpt-4o-mini")
+    else:
+        req = _merged_blocks_request("Original report.", "yes", model="gpt-4o-mini")
+
+    resp = r.post(req)
+    assert resp.status_code == 200
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        by_model = dict(db.execute("SELECT model, status FROM pending_requests").fetchall())
+
+    if action in ("standalone-yes", "shared-text-merged-yes"):
+        assert len(r.sent) == 1
+        sent_json = json.loads(r.sent[0])
+        assert sent_json["model"] == "gpt-4o-mini"
+        assert sent_json["max_tokens"] == 128
+        assert by_model == {"gpt-4o-mini": "consumed", "gpt-4o": "pending"}
+    else:
+        assert r.sent == []
+        assert by_model == {"gpt-4o-mini": "discarded", "gpt-4o": "pending"}
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r14_p4_active_inbound_hold_does_not_consume_unrelated_expired_hold(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str
+):
+    """Active mini hold + unrelated expired gpt-4o hold never consumes the expired hold."""
+    import sqlite3
+    from contextlib import closing
+
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, target_model="gpt-4o"))
+
+    mini_req = _request("Mini report.", model="gpt-4o-mini")
+    assert _error(r.post(mini_req))["type"] == SOFT
+
+    gpt4o_req = _request("Unrelated GPT-4o report.", model="gpt-4o")
+    assert _error(r.post(gpt4o_req))["type"] == SOFT
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute(
+            "UPDATE pending_requests SET expires_at = ? WHERE model = 'gpt-4o'",
+            (time.time() - 60,),
+        )
+        db.commit()
+
+    active["on"] = True
+    merged = _merged_blocks_request(
+        "[TPK: allow=once] Mini report.",
+        "Translate the new report.",
+        model="gpt-4o-mini",
+    )
+    resp = r.post(merged)
+    assert resp.status_code == 402
+    assert r.sent == []
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        by_model = dict(db.execute("SELECT model, status FROM pending_requests").fetchall())
+    assert by_model == {"gpt-4o-mini": "pending", "gpt-4o": "pending"}
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("lead", ["with-cancel", "plain"])
+def test_dr2_r14_p5_model_switch_estimate_on_overrides_earlier_cancel_and_reprompt(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, lead: str
+):
+    """Merged [TPK: estimate=on] yes on mini->4o returns 200 estimate with both holds pending."""
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, target_model="gpt-4o"))
+
+    mini_req = _request("Mini report.", model="gpt-4o-mini")
+    assert _error(r.post(mini_req))["type"] == SOFT
+    gpt4o_req = _request("Unrelated GPT-4o report.", model="gpt-4o")
+    assert _error(r.post(gpt4o_req))["type"] == SOFT
+
+    active["on"] = True
+    first_block = "[TPK: cancel] Mini report." if lead == "with-cancel" else "Mini report."
+    merged = _merged_blocks_request(first_block, "[TPK: estimate=on] yes", model="gpt-4o-mini")
+    resp = r.post(merged)
+    assert resp.status_code == 200
+    assert resp.headers.get("X-TokenPak-Guard") == "estimate"
+    assert r.sent == []
+    assert sorted(r.holds) == ["pending", "pending"]

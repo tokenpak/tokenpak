@@ -119,6 +119,9 @@ class _ReplacedRun:
     recognized_cancel: bool = False
     recognized_cancel_hold_id: str = ""
     inbound_reply_hold_id: str = ""
+    inbound_hold_model: str = ""
+    inbound_hold_action: str = ""
+    inbound_switched: bool = False
     admitted: list[tuple[bytes, str, tuple[Any, ...]]] = field(default_factory=list)
 
 
@@ -709,7 +712,11 @@ class _EvaluatorBodies:
         default=None, repr=False
     )
     carried_constraints: Optional[TIPDirective] = field(default=None, repr=False)
+    lookup_model: str = field(default="", repr=False)
     inbound_reply_hold_id: str = field(default="", repr=False)
+    inbound_hold_model: str = field(default="", repr=False)
+    inbound_hold_action: str = field(default="", repr=False)
+    inbound_switched: bool = field(default=False, repr=False)
     recognized_cancel: bool = field(default=False, repr=False)
     recognized_cancel_hold_id: str = field(default="", repr=False)
     admitted: list[tuple[bytes, str, tuple[Any, ...]]] = field(default_factory=list)
@@ -799,14 +806,49 @@ class _EvaluatorBodies:
 
         if not self.limits.cfg.enabled:
             return self
-        if self.reply_at > 0 and pre.reply_at == 0:
-            # Final model matched a merged reply to its own hold; do not let
-            # an inbound block-0 directive override the final-model reply.
+        # When an active inbound hold matched a concrete hold action (approve,
+        # cancel, or estimate) before a model-switching hook changed models,
+        # keep the inbound hold authoritative — matching default Phase 1.
+        if (
+            pre.held is not None
+            and pre.inbound_hold_model
+            and pre.lookup_model != self.lookup_model
+            and pre.inbound_hold_action in ("approve", "cancel", "estimate")
+        ):
+            return replace(
+                self,
+                held=pre.held,
+                expected=pre.expected,
+                limits=replace(self.limits, tip_directive=pre.limits.tip_directive),
+                local_reply=pre.local_reply,
+                stripped_directives=pre.stripped_directives,
+                verified_stripped=_removed_keys(pre.stripped_directives),
+                carried_constraints=pre.carried_constraints,
+                inbound_reply_hold_id=pre.inbound_reply_hold_id,
+                inbound_hold_model=pre.inbound_hold_model,
+                inbound_hold_action=pre.inbound_hold_action,
+                inbound_switched=True,
+                recognized_cancel=pre.recognized_cancel,
+                recognized_cancel_hold_id=pre.recognized_cancel_hold_id,
+            )
+        if self.reply_at > 0 and pre.reply_at == 0 and pre.held is None:
+            # Final model matched a merged reply to its own hold and no active
+            # inbound hold existed; do not let an inbound block-0 directive
+            # override the final-model reply.
             return self
         cancel_carried = bool(pre.recognized_cancel and not self.recognized_cancel)
         inbound_hold_carried = (
             pre.inbound_reply_hold_id
-            if (self.reply_at == 0 and not self.inbound_reply_hold_id and pre.inbound_reply_hold_id)
+            if (
+                pre.inbound_reply_hold_id
+                and (
+                    (
+                        pre.held is not None
+                        and pre.inbound_reply_hold_id != self.inbound_reply_hold_id
+                    )
+                    or (self.reply_at == 0 and not self.inbound_reply_hold_id)
+                )
+            )
             else ""
         )
         next_carried = _merge_constraints(self.carried_constraints, pre.carried_constraints)
@@ -831,7 +873,7 @@ class _EvaluatorBodies:
         next_cancel_hold_id = self.recognized_cancel_hold_id or (
             pre.recognized_cancel_hold_id if cancel_carried else ""
         )
-        next_inbound_hold_id = self.inbound_reply_hold_id or inbound_hold_carried
+        next_inbound_hold_id = inbound_hold_carried or self.inbound_reply_hold_id
         next_local = (
             self.local_reply or cancel_carried or bool(merged_tip and merged_tip.estimate_only)
         )
@@ -839,6 +881,10 @@ class _EvaluatorBodies:
             next_inbound_hold_id
             and self.held is not None
             and self.held.pending_id != next_inbound_hold_id
+        )
+        switched = bool(
+            self.inbound_switched
+            or (pre.lookup_model and self.lookup_model and pre.lookup_model != self.lookup_model)
         )
         if transformed or not pre_only:
             next_expected = None if (next_local or unrelated_hold) else self.expected
@@ -851,6 +897,7 @@ class _EvaluatorBodies:
                 verified_stripped=_removed_keys(combined),
                 carried_constraints=next_carried,
                 inbound_reply_hold_id=next_inbound_hold_id,
+                inbound_switched=switched,
                 recognized_cancel=next_cancel,
                 recognized_cancel_hold_id=next_cancel_hold_id,
             )
@@ -875,6 +922,7 @@ class _EvaluatorBodies:
             verified_stripped=_removed_keys(combined),
             carried_constraints=next_carried,
             inbound_reply_hold_id=next_inbound_hold_id,
+            inbound_switched=switched,
             recognized_cancel=next_cancel,
             recognized_cancel_hold_id=next_cancel_hold_id,
         )
@@ -917,6 +965,9 @@ class _EvaluatorBodies:
                 inbound_reply_hold_id=(
                     self.inbound_reply_hold_id if self.limits.cfg.enabled else ""
                 ),
+                inbound_hold_model=(self.inbound_hold_model if self.limits.cfg.enabled else ""),
+                inbound_hold_action=(self.inbound_hold_action if self.limits.cfg.enabled else ""),
+                inbound_switched=self.inbound_switched and self.limits.cfg.enabled,
                 admitted=self.admitted,
             )
         )
@@ -978,7 +1029,9 @@ def _evaluator_bodies(
     if not cfg.enabled:
         limits = _ReplayLimits(cfg, session_id, headers, None)
         _, stripped, _, removed = _strip_inbound_detailed(body, None, 0)
-        return _EvaluatorBodies(stripped, None, None, limits, stripped_directives=removed)
+        return _EvaluatorBodies(
+            stripped, None, None, limits, stripped_directives=removed, lookup_model=model
+        )
     store = PendingStore(cfg.audit_db_path)
     approvals = ContextApprovals(store.path)
     removed_list: list[tuple[int, TIPDirective]] = []
@@ -1041,7 +1094,20 @@ def _evaluator_bodies(
         if not local_reply and not resent and _approves(tip, stripped, reply_at):
             expected = hold.raw_request_blob
     limits = _ReplayLimits(cfg, session_id, headers, tip)
-    recognized_cancel = bool(reply_at > 0 and local_reply and not (tip and tip.estimate_only))
+    inbound_hold_action = ""
+    if hold is not None:
+        if tip and tip.estimate_only:
+            if parse_intent(stripped, reply_at) == Intent.POSITIVE:
+                inbound_hold_action = "estimate"
+        elif local_reply:
+            inbound_hold_action = "cancel"
+        elif expected == hold.raw_request_blob:
+            inbound_hold_action = "approve"
+    recognized_cancel = bool(
+        (reply_at > 0 or inbound_hold_action == "cancel")
+        and local_reply
+        and not (tip and tip.estimate_only)
+    )
     carried_constraints: Optional[TIPDirective] = None
     if reply_at > 0 and tip is not None:
         reply_used = False
@@ -1076,7 +1142,12 @@ def _evaluator_bodies(
         reply_hold_blob=reply_hold_blob,
         verified_stripped=_removed_keys(removed),
         carried_constraints=carried_constraints,
-        inbound_reply_hold_id=matched_hold_id if reply_at > 0 else "",
+        lookup_model=model,
+        inbound_reply_hold_id=(
+            hold.pending_id if hold is not None else (matched_hold_id if reply_at > 0 else "")
+        ),
+        inbound_hold_model=model if hold is not None else "",
+        inbound_hold_action=inbound_hold_action,
         recognized_cancel=recognized_cancel,
         recognized_cancel_hold_id=matched_hold_id if recognized_cancel else "",
     )
@@ -2378,7 +2449,80 @@ def evaluate(
     replaced = _REPLACED.get()
     if replaced is not None:
         body, model, session_id, headers = replaced.request
-    if replaced is not None and replaced.recognized_cancel and replaced.recognized_cancel_hold_id:
+    routed_inbound_hold = False
+    if (
+        replaced is not None
+        and replaced.inbound_hold_model
+        and replaced.inbound_hold_model != model
+        and replaced.inbound_hold_action in ("approve", "cancel", "estimate")
+        and replaced.inbound_reply_hold_id
+    ):
+        route_cfg = config or replace(load_config(), reservations_enabled=False)
+        if route_cfg.enabled:
+            route_store = PendingStore(route_cfg.audit_db_path)
+            inbound_hold = route_store.get_by_id(replaced.inbound_reply_hold_id)
+            if (
+                inbound_hold is not None
+                and inbound_hold.status == "pending"
+                and inbound_hold.expires_at > time.time()
+            ):
+                # Active inbound hold takes precedence over a model-switching
+                # hook's target model, matching default Phase 1 semantics.
+                model = replaced.inbound_hold_model
+                routed_inbound_hold = True
+    if (
+        replaced is not None
+        and not routed_inbound_hold
+        and replaced.inbound_switched
+        and replaced.recognized_constraints is not None
+        and replaced.recognized_constraints.estimate_only
+        and replaced.final_body is not None
+    ):
+        # Resolve carried estimate-only intent before terminal cancel/reprompt
+        # on an unrelated hold can mutate state or block the estimate.
+        est_cfg = config or replace(load_config(), reservations_enabled=False)
+        if est_cfg.enabled:
+            est_ctx = InboundGuardContext(
+                cfg=est_cfg,
+                raw_body=body,
+                forward_body=replaced.final_body,
+                inbound_model=model,
+                session_id=session_id,
+                headers=dict(headers),
+                subagent=_subagent(headers),
+                tip_directive=replaced.recognized_constraints,
+                tip_turn="",
+                directive_turn="",
+                spent=False,
+                scope_replay=None,
+                late_pending=None,
+                late_reply_hash="",
+                reply_at=0,
+                existing_pending_id="",
+                expired_to_discard="",
+                replay_from_directive=False,
+                deferred_cancel=False,
+                resent_hold=False,
+                inbound_stripped=(),
+            )
+            if replaced.before_replay is not None:
+                refusal = replaced.before_replay(est_ctx, replaced.final_body)
+                if refusal is not None:
+                    return refusal
+            return _admit_final(
+                est_ctx,
+                replaced.final_body,
+                model,
+                target_url=target_url,
+                _spent=[],
+                _carried_constraints=replaced.recognized_constraints,
+            )
+    if (
+        replaced is not None
+        and not routed_inbound_hold
+        and replaced.recognized_cancel
+        and replaced.recognized_cancel_hold_id
+    ):
         cancel_cfg = config or replace(load_config(), reservations_enabled=False)
         if cancel_cfg.enabled:
             cancel_store = PendingStore(cancel_cfg.audit_db_path)
@@ -2459,9 +2603,11 @@ def evaluate(
         ctx = replace(ctx, tip_directive=kept, tip_turn="", directive_turn="")
     final_body = ctx.forward_body
     carried_constraints: Optional[TIPDirective] = (
-        replaced.recognized_constraints if replaced is not None else None
+        None
+        if routed_inbound_hold
+        else (replaced.recognized_constraints if replaced is not None else None)
     )
-    if replaced is not None and replaced.recognized_cancel:
+    if replaced is not None and not routed_inbound_hold and replaced.recognized_cancel:
         discarded = None
         if not _subagent(ctx.headers):
             store = PendingStore(ctx.cfg.audit_db_path)
@@ -2516,6 +2662,39 @@ def evaluate(
                 ctx,
                 tip_directive=_merge_constraints(ctx.tip_directive, carried_constraints),
             )
+    if replaced is not None and ctx.late_pending is not None:
+        unrelated_late = bool(
+            replaced.inbound_reply_hold_id
+            and ctx.late_pending.pending_id != replaced.inbound_reply_hold_id
+        )
+        if unrelated_late:
+            if carried_constraints is not None and carried_constraints.estimate_only:
+                ctx = replace(
+                    ctx,
+                    late_pending=None,
+                    late_reply_hash="",
+                    expired_to_discard="",
+                    tip_directive=_merge_constraints(ctx.tip_directive, carried_constraints),
+                )
+            else:
+                inbound_hold = PendingStore(ctx.cfg.audit_db_path).get_by_id(
+                    replaced.inbound_reply_hold_id
+                )
+                if (
+                    inbound_hold is not None
+                    and inbound_hold.status == "pending"
+                    and inbound_hold.expires_at > time.time()
+                ):
+                    return _held_response(inbound_hold)
+                ctx = replace(
+                    ctx,
+                    late_pending=None,
+                    late_reply_hash="",
+                    expired_to_discard="",
+                    tip_directive=carried_constraints,
+                    tip_turn="",
+                    directive_turn="",
+                )
     if replaced is not None and replaced.final_body is not None and ctx.scope_replay is None:
         if replaced.verified_stripped is None or (
             ctx.forward_body != ctx.raw_body

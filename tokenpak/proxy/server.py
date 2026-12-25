@@ -4456,13 +4456,31 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             def _sg_before_replay(_ctx: Any, _final_body: bytes) -> Any:
                                 nonlocal _sg_replay_refusal, _sg_scanned_expected
                                 nonlocal _sg_fresh_reroute_outcome, _sg_fresh_enforced_checked
+                                from dataclasses import replace as _sg_replace
+
+                                from tokenpak.proxy.tokenpak_guard.orchestrator import (
+                                    _mandatory_config_key as _sg_mandatory_key,
+                                )
+
                                 _sg_replay_refusal = None
                                 _sg_fresh_reroute_outcome = None
                                 _sg_fresh_enforced_checked = False
+                                _stale_cfg = _sg_bodies.limits.cfg.enabled and (
+                                    _sg_mandatory_key(_ctx.cfg)
+                                    != _sg_mandatory_key(_sg_bodies.limits.cfg)
+                                )
+                                _auth_ctx = (
+                                    _sg_replace(_sg_bodies.limits, tip_directive=_ctx.tip_directive)
+                                    if _stale_cfg
+                                    else _ctx
+                                )
                                 if _ctx.scope_replay is not None:
+                                    _replay_model = (
+                                        _ctx.scope_replay.model or ""
+                                    ).strip() or _sg_guard_model
                                     _replay_advice.clear()
                                     _ref = held_route.refuse_other_route(
-                                        _ctx.scope_replay, _sg_route, _ctx.cfg.audit_db_path
+                                        _ctx.scope_replay, _sg_route, _auth_ctx.cfg.audit_db_path
                                     )
                                     if _ref is not None:
                                         _sg_replay_refusal = _ref
@@ -4476,13 +4494,20 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                         _sg_replay_refusal = _ref
                                         return _ref
                                     _sg_scanned_expected = _ctx.forward_body
+                                    if _stale_cfg:
+                                        _limit = self._mandatory_refusal(
+                                            _auth_ctx, _ctx.forward_body, _replay_model
+                                        )
+                                        if _limit is not None:
+                                            _sg_replay_refusal = _limit
+                                            return _limit
                                     _ref = held_route._replay_pause(
                                         _ctx.scope_replay,
                                         _ctx.forward_body,
                                         _ctx.tip_directive,
                                         _replay_advice,
                                         lambda: self._mandatory_refusal(
-                                            _ctx, _ctx.forward_body, _sg_guard_model
+                                            _auth_ctx, _ctx.forward_body, _replay_model
                                         ),
                                     )
                                     if _ref is not None:
@@ -4506,6 +4531,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                             _sg_replay_refusal = _ref
                                             return _ref
                                         _sg_scanned_expected = _final_body
+                                    if _stale_cfg:
+                                        _limit = self._mandatory_refusal(
+                                            _auth_ctx, _final_body, _sg_guard_model
+                                        )
+                                        if _limit is not None:
+                                            _sg_replay_refusal = _limit
+                                            return _limit
                                     if (
                                         (_sg_wrapped_hold or _sg_wrapped_local)
                                         and _reroute_enforced is not None
@@ -4517,7 +4549,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                         # and the reroute pause before _admit_final can
                                         # mutate any guard row.
                                         _limit = self._mandatory_refusal(
-                                            _ctx, _final_body, _sg_guard_model
+                                            _auth_ctx, _final_body, _sg_guard_model
                                         )
                                         if _limit is not None:
                                             _sg_replay_refusal = _limit
