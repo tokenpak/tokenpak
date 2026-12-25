@@ -4766,3 +4766,551 @@ def test_r7_b3_commit_exception_malformed_live_expires_at_fails_closed(
     assert res.seed_retrievable is False
     assert delivered == []
     assert len(list(transfers.glob(f"staging_{ht._hold_file_key(held.pending_id)}_*.json"))) == 1
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 8 regression tests: R8-B1..R8-B4
+# ---------------------------------------------------------------------------
+
+
+def test_r8_b1_cli_and_autosave_never_persist_ungated_portable_pak_for_four_followup(
+    tmp_path, monkeypatch, capsys
+):
+    """Codex R8-B1(b): neither CLI evaluation (even when explicit export is rejected) nor
+    automatic background persistence may write an ungated portable Pak to disk when
+    requires_authorization_export() is True."""
+    import argparse
+    from datetime import datetime, timedelta, timezone
+
+    from tokenpak.cli.commands.reroute import build_reroute_parser
+    from tokenpak.proxy.reroute import RerouteConfig, evaluate_reroute
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", "1")
+    handoff_dir = home / "paks" / "handoffs" / "checked"
+
+    body_4fu = {
+        "model": "claude-sonnet-4-6",
+        "messages": [
+            {"role": "user", "content": "Migrate billing/ledger.py carefully."},
+            {"role": "assistant", "content": "Working on it."},
+            {"role": "user", "content": "Also check shard 1."},
+            {"role": "user", "content": "Also check shard 2."},
+            {"role": "user", "content": "Also check shard 3."},
+            {"role": "user", "content": "Also check shard 4."},
+        ],
+    }
+    req_file = tmp_path / "req_4fu.json"
+    req_file.write_text(json.dumps(body_4fu), encoding="utf-8")
+
+    old_reader = tmp_path / "old_reader.json"
+    old_reader.write_text(
+        json.dumps({"reader_id": "agent:dest-v1", "protocol_version": "tokenpak.local.handoff.v1"}),
+        encoding="utf-8",
+    )
+    now_dt = datetime.now(timezone.utc)
+    authz_file = tmp_path / "authz.json"
+    authz_file.write_text(
+        json.dumps(
+            {
+                "scope": {
+                    "project": "proj",
+                    "workspace": "ws:1",
+                    "recipient": "agent:dest-v1",
+                    "revision": "rev1",
+                    "source_session": "r8-b1-cli",
+                },
+                "complete": True,
+                "history": [
+                    {
+                        "role": "user",
+                        "turn": 1,
+                        "authority": "u1",
+                        "effect": {"action": "migrate", "target": "billing"},
+                        "state": "historical",
+                        "expires": (now_dt + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+                        "conditions": [],
+                        "supersedes": None,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    root = argparse.ArgumentParser()
+    build_reroute_parser(root.add_subparsers(dest="cmd"))
+
+    # 1. Rejected explicit CLI export MUST leave ZERO files in handoff_dir!
+    args_rej = root.parse_args(
+        [
+            "reroute",
+            "pack",
+            "--request-json",
+            str(req_file),
+            "--session",
+            "r8-b1-cli",
+            "--reader-capabilities",
+            str(old_reader),
+            "--authorization-record",
+            str(authz_file),
+            "--json",
+        ]
+    )
+    assert args_rej.func(args_rej) == 1
+    out_rej = json.loads(capsys.readouterr().out)
+    assert out_rej["status"] == "rejected"
+    assert not handoff_dir.exists() or list(handoff_dir.iterdir()) == []
+
+    # 2. CLI check --pack --json MUST also leave ZERO files in handoff_dir!
+    args_chk = root.parse_args(
+        [
+            "reroute",
+            "check",
+            "--request-json",
+            str(req_file),
+            "--session",
+            "r8-b1-cli",
+            "--history-tokens",
+            "85000",
+            "--cache",
+            "expired",
+            "--pack",
+            "--json",
+        ]
+    )
+    assert args_chk.func(args_chk) == 0
+    out_chk = json.loads(capsys.readouterr().out)
+    assert out_chk["authorization_required"] is True
+    assert "tip_handoff_pak" not in out_chk
+    assert out_chk["handoff_pak_path"] is None
+    assert not handoff_dir.exists() or list(handoff_dir.iterdir()) == []
+
+    # 3. Direct evaluate_reroute with write_handoff_pak=True MUST NOT write a portable Pak
+    #    (writes only a non-portable omitted record rejected by unmodified 98f76fcc v1!).
+    direct_dir = tmp_path / "direct_handoffs"
+    dec = evaluate_reroute(
+        body_4fu,
+        session_id="r8-b1-direct",
+        config=RerouteConfig(write_handoff_pak=True, handoff_dir=str(direct_dir)),
+        cache_state_override="expired",
+        history_tokens_override=85_000,
+        include_handoff=True,
+    )
+    assert dec.action == "reroute"
+    assert dec.handoff_pak_path is not None
+    saved_direct = json.loads(Path(dec.handoff_pak_path).read_text(encoding="utf-8"))
+    assert saved_direct["authorization_required"] is True
+    assert saved_direct["pak_omitted_reason"] == "authorization_export_gate_required"
+    assert "pak_type" not in saved_direct["pak"] and "authority" not in saved_direct["pak"]
+    from tokenpak.core._verified_json import digest as verified_digest
+
+    fact_line = "FACT-1 billing ledger ready"
+    wire_saved = json.dumps(saved_direct["pak"])
+    rc_v1, _, _ = _run_unmodified_98f76fcc_v1_verify(
+        tmp_path,
+        wire_saved,
+        {
+            "workspace": "ws:1",
+            "revision": "rev1",
+            "session": "r8-b1-direct",
+            "sha256": verified_digest(wire_saved),
+            "expires": (now_dt + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+            "required": {"FACT-1": verified_digest(fact_line)},
+        },
+        workspace="ws:1",
+        revision="rev1",
+        session="r8-b1-direct",
+        records={
+            "workspace": "ws:1",
+            "revision": "rev1",
+            "session": "r8-b1-direct",
+            "facts": {"FACT-1": fact_line},
+        },
+    )
+    assert rc_v1 != 0
+
+
+@pytest.mark.parametrize("terminal_status", ["discarded", "expired", "consumed", "retired"])
+def test_r8_b2_retrieve_preserves_contradictory_stage_on_terminal_statuses(
+    tmp_path, monkeypatch, terminal_status
+):
+    """Codex R8-B2(a): when row.status is a terminal non-transferred status BUT a transfer
+    commit record exists in SQLite, retrieve_committed_transfer() MUST return None and
+    PRESERVE the winning stage file (never delete it!)."""
+    from tokenpak.proxy import _handoff_transfer as ht
+
+    db = tmp_path / f"r8_b2_{terminal_status}.db"
+    transfers = tmp_path / f"transfers_{terminal_status}"
+    _, held = _store_hold(db, session_id=f"r8-b2-{terminal_status}")
+    prev = preview_held_transfer(
+        held.pending_id, destination="agent:dest-b2", audit_db_path=str(db)
+    )
+
+    real_commit = PendingStore._commit_transfer
+
+    def _commit_flip_and_raise(self, **kwargs):
+        ok, reason, ts = real_commit(self, **kwargs)
+        assert ok is True
+        with sqlite3.connect(str(db)) as conn:
+            conn.execute(
+                "UPDATE pending_requests SET status = ? WHERE pending_id = ?",
+                (terminal_status, held.pending_id),
+            )
+            conn.commit()
+        raise sqlite3.OperationalError("simulated post-commit contradiction")
+
+    monkeypatch.setattr(PendingStore, "_commit_transfer", _commit_flip_and_raise)
+    res = confirm_held_transfer(
+        prev.binding,
+        expected_destination="agent:dest-b2",
+        audit_db_path=str(db),
+        transfer_dir=transfers,
+    )
+    monkeypatch.setattr(PendingStore, "_commit_transfer", real_commit)
+    assert res.status == "rejected" and res.reason == "commit_outcome_unknown"
+    stages_before = list(transfers.glob(f"staging_{ht._hold_file_key(held.pending_id)}_*.json"))
+    assert len(stages_before) == 1
+
+    # One step further: retrieve_committed_transfer() MUST fail closed AND preserve the stage!
+    assert (
+        retrieve_committed_transfer(held.pending_id, audit_db_path=str(db), transfer_dir=transfers)
+        is None
+    )
+    assert stages_before[0].exists()
+
+
+def test_r8_b2_repeated_confirm_blocked_atomically_when_commit_record_exists(tmp_path, monkeypatch):
+    """Codex R8-B2(b): if pending_requests.status is contradictory ('pending') while an
+    existing transfer commit record already exists in expired_approval_uses, a second
+    confirm_held_transfer() MUST be rejected atomically without overwriting the original
+    commit record, deleting the original stage, or invoking deliver()."""
+    from tokenpak.proxy import _handoff_transfer as ht
+
+    db = tmp_path / "r8_b2_repeat.db"
+    transfers = tmp_path / "transfers_repeat"
+    _, held = _store_hold(db, session_id="r8-b2-repeat")
+    prev = preview_held_transfer(
+        held.pending_id, destination="agent:dest-b2", audit_db_path=str(db)
+    )
+
+    real_commit = PendingStore._commit_transfer
+
+    def _commit_flip_pending_and_raise(self, **kwargs):
+        ok, reason, ts = real_commit(self, **kwargs)
+        assert ok is True
+        with sqlite3.connect(str(db)) as conn:
+            conn.execute(
+                "UPDATE pending_requests SET status = 'pending' WHERE pending_id = ?",
+                (held.pending_id,),
+            )
+            conn.commit()
+        raise sqlite3.OperationalError("simulated post-commit contradiction")
+
+    monkeypatch.setattr(PendingStore, "_commit_transfer", _commit_flip_pending_and_raise)
+    first = confirm_held_transfer(
+        prev.binding,
+        expected_destination="agent:dest-b2",
+        audit_db_path=str(db),
+        transfer_dir=transfers,
+    )
+    monkeypatch.setattr(PendingStore, "_commit_transfer", real_commit)
+    assert first.status == "rejected" and first.reason == "commit_outcome_unknown"
+
+    orig_stages = list(transfers.glob(f"staging_{ht._hold_file_key(held.pending_id)}_*.json"))
+    assert len(orig_stages) == 1
+    with sqlite3.connect(str(db)) as conn:
+        orig_commit_row = conn.execute(
+            "SELECT reply_hash, used_at FROM expired_approval_uses WHERE scope_key = ?",
+            (f"transfer:{held.pending_id}",),
+        ).fetchone()
+    assert orig_commit_row is not None
+
+    # Second confirm MUST reject atomically, keep original commit + stage intact, skip deliver!
+    delivered: list[str] = []
+    second = confirm_held_transfer(
+        prev.binding,
+        expected_destination="agent:dest-b2",
+        audit_db_path=str(db),
+        transfer_dir=transfers,
+        deliver=lambda c: delivered.append(c.hold_id) or True,
+    )
+    assert second.status == "rejected"
+    assert second.reason == "commit_record_conflict"
+    assert second.seed_retrievable is False
+    assert delivered == []
+    assert orig_stages[0].exists()
+    with sqlite3.connect(str(db)) as conn:
+        after_commit_row = conn.execute(
+            "SELECT reply_hash, used_at FROM expired_approval_uses WHERE scope_key = ?",
+            (f"transfer:{held.pending_id}",),
+        ).fetchone()
+    assert after_commit_row == orig_commit_row
+
+
+def test_r8_b3_corrupt_expires_at_revokes_approvals_and_rejects_cli_confirm_decline(
+    tmp_path, capsys
+):
+    """Codex R8-B3: persisted expires_at='not-a-float' MUST be treated as a corrupt hold:
+    - [TPK: cancel] and 'no' both revoke active session approvals, audit revocation_incomplete,
+      and return HTTP 402 tokenpak_guard_cancel_incomplete;
+    - CLI --confirm --json and --decline --json return structured JSON rejections (no traceback)."""
+    import argparse
+
+    from tokenpak.cli.commands.reroute import build_reroute_parser
+    from tokenpak.proxy.tokenpak_guard.orchestrator import evaluate
+    from tokenpak.proxy.tokenpak_guard.policy import SpendGuardConfig
+
+    db = tmp_path / "r8_b3_exp.db"
+    transfers = tmp_path / "transfers_exp"
+    session_id = "r8-b3-exp-sess"
+    hdrs = {"x-tokenpak-session": session_id}
+    cfg = SpendGuardConfig(
+        enabled=True,
+        audit_db_path=str(db),
+        block_cost_usd=0.01,
+        hard_block_cost_usd=100.0,
+        reservations_enabled=False,
+    )
+    _, held = _store_hold(db, session_id=session_id)
+    prev = preview_held_transfer(
+        held.pending_id, destination="agent:dest-b3", audit_db_path=str(db)
+    )
+
+    # Corrupt persisted expires_at to 'not-a-float'
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute(
+            "UPDATE pending_requests SET expires_at = 'not-a-float' WHERE pending_id = ?",
+            (held.pending_id,),
+        )
+        conn.commit()
+
+    # 1. [TPK: cancel] MUST revoke active session approvals & return HTTP 402 cancel_incomplete!
+    appr = ContextApprovals(str(db))
+    for reply_text in ("[TPK: cancel]", "no"):
+        appr.create(
+            scope_key(session_id, "claude-sonnet-4-6", hdrs),
+            TIPDirective(allow_scope="15m"),
+            RiskEstimate("claude-sonnet-4-6", 100, 100, 200, 100, 0.01, 0.0),
+            session_scope_key=scope_key(session_id, "", hdrs),
+        )
+        assert _approval_count(db) == 1
+        body = json.dumps(
+            {
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": reply_text}],
+            }
+        ).encode("utf-8")
+        out = evaluate(body, "claude-sonnet-4-6", session_id, hdrs, config=cfg)
+        assert out.kind == "block"
+        assert out.http_status == 402
+        assert out.audit_event == "cancel_incomplete"
+        assert _approval_count(db) == 0
+
+    with sqlite3.connect(str(db)) as conn:
+        events = [
+            r[0]
+            for r in conn.execute(
+                "SELECT event_type FROM spend_guard_audit WHERE session_id = ?", (session_id,)
+            ).fetchall()
+        ]
+    assert events.count("revocation_incomplete") >= 2
+    assert "cancel" not in events
+
+    # 2. CLI --decline --json and --confirm --json return structured JSON rejections cleanly!
+    root = argparse.ArgumentParser()
+    build_reroute_parser(root.add_subparsers(dest="cmd"))
+
+    args_dec = root.parse_args(
+        [
+            "reroute",
+            "transfer",
+            "--hold-id",
+            held.pending_id,
+            "--decline",
+            "--db",
+            str(db),
+            "--json",
+        ]
+    )
+    assert args_dec.func(args_dec) == 1
+    out_dec = json.loads(capsys.readouterr().out)
+    assert out_dec["status"] == "rejected"
+    assert out_dec["reason"] in ("corrupt_expires_at", "corrupted_hold_data")
+
+    b = prev.binding
+    args_conf = root.parse_args(
+        [
+            "reroute",
+            "transfer",
+            "--hold-id",
+            b.hold_id,
+            "--destination",
+            b.destination,
+            "--generation",
+            str(b.generation),
+            "--seed-digest",
+            b.seed_digest,
+            "--expires-at",
+            str(b.expires_at),
+            "--confirmation-digest",
+            b.confirmation_digest,
+            "--confirm",
+            "--db",
+            str(db),
+            "--transfer-dir",
+            str(transfers),
+            "--json",
+        ]
+    )
+    assert args_conf.func(args_conf) == 1
+    out_conf = json.loads(capsys.readouterr().out)
+    assert out_conf["status"] == "rejected"
+    assert out_conf["reason"] in ("corrupt_expires_at", "corrupted_hold_data")
+
+
+def test_r8_b4_cli_check_pack_without_session_rejects_mismatched_authz_record(tmp_path, capsys):
+    """Codex R8-B4: explicit gated exports MUST require a non-empty source_session_id
+    matching the authorization record; reroute check --pack --json without --session MUST
+    reject an authorization record naming a different source_session."""
+    import argparse
+    from datetime import datetime, timedelta, timezone
+
+    from tokenpak.cli.commands.reroute import build_reroute_parser
+    from tokenpak.protocol._handoff_limits import (
+        AUTHORIZATION_RECORD_CAPABILITY,
+        Effect,
+        ExportControlError,
+        Instruction,
+        ReaderCapabilities,
+        Scope,
+    )
+    from tokenpak.protocol.handoff_v2 import HANDOFF_V2_PROFILE
+    from tokenpak.proxy._handoff_transfer import CommittedTransfer, export_transfer_for_reader
+
+    req_file = tmp_path / "req_4fu.json"
+    req_file.write_text(
+        json.dumps(
+            {
+                "model": "claude-sonnet-4-6",
+                "messages": [
+                    {"role": "user", "content": "Migrate billing/ledger.py carefully."},
+                    {"role": "assistant", "content": "Working."},
+                    {"role": "user", "content": "Also check shard 1."},
+                    {"role": "user", "content": "Also check shard 2."},
+                    {"role": "user", "content": "Also check shard 3."},
+                    {"role": "user", "content": "Also check shard 4."},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    now_dt = datetime.now(timezone.utc)
+    v2_reader = tmp_path / "v2_reader.json"
+    v2_reader.write_text(
+        json.dumps(
+            {
+                "reader_id": "agent:dest-v2",
+                "protocol_version": HANDOFF_V2_PROFILE,
+                "capabilities": [AUTHORIZATION_RECORD_CAPABILITY],
+                "enforces_restrictions": True,
+                "max_authorization_schema": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    authz_file = tmp_path / "authz.json"
+    authz_file.write_text(
+        json.dumps(
+            {
+                "scope": {
+                    "project": "proj",
+                    "workspace": "ws:1",
+                    "recipient": "agent:dest-v2",
+                    "revision": "rev1",
+                    "source_session": "named-other-session",
+                },
+                "complete": True,
+                "history": [
+                    {
+                        "role": "user",
+                        "turn": 1,
+                        "authority": "u1",
+                        "effect": {"action": "migrate", "target": "billing"},
+                        "state": "historical",
+                        "expires": (now_dt + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+                        "conditions": [],
+                        "supersedes": None,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    root = argparse.ArgumentParser()
+    build_reroute_parser(root.add_subparsers(dest="cmd"))
+    args_chk = root.parse_args(
+        [
+            "reroute",
+            "check",
+            "--request-json",
+            str(req_file),
+            "--history-tokens",
+            "85000",
+            "--cache",
+            "expired",
+            "--pack",
+            "--reader-capabilities",
+            str(v2_reader),
+            "--authorization-record",
+            str(authz_file),
+            "--json",
+        ]
+    )
+    rc = args_chk.func(args_chk)
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert out["status"] == "rejected"
+    assert out["reason"] == "source_session_required"
+    assert "tip_handoff_pak" not in out
+
+    # Also verify export_transfer_for_reader rejects empty committed.session_id!
+    empty_sess_transfer = CommittedTransfer(
+        hold_id="tpg_empty",
+        session_id="",
+        generation=1,
+        destination="agent:dest-v2",
+        seed_digest="0" * 64,
+        confirmation_digest="1" * 64,
+        pak={"pak_type": "handoff", "authority": "llm_generated"},
+        seed_prompt="Seed",
+        committed_at=100.0,
+        delivery_status="committed_local",
+    )
+    with pytest.raises(ExportControlError) as exc_info:
+        export_transfer_for_reader(
+            empty_sess_transfer,
+            scope=Scope("proj", "ws:1", "agent:dest-v2", "rev1", "named-other-session"),
+            history=(
+                Instruction(
+                    role="user",
+                    turn=1,
+                    authority="u1",
+                    effect=Effect("migrate", "billing"),
+                    state="historical",
+                    expires=now_dt + timedelta(hours=1),
+                ),
+            ),
+            complete=True,
+            reader=ReaderCapabilities(
+                reader_id="agent:dest-v2",
+                protocol_version=HANDOFF_V2_PROFILE,
+                capabilities=frozenset({AUTHORIZATION_RECORD_CAPABILITY}),
+                enforces_restrictions=True,
+                max_authorization_schema=1,
+            ),
+        )
+    assert exc_info.value.code == "source_session_required"

@@ -627,9 +627,16 @@ def test_a_withdrawal_on_its_own_replaces_a_saved_task_and_is_redacted(tmp_path)
     assert "withdraw permission" in prompt and "REDACTED" in prompt
 
     # On disk, a credential-bearing withdrawal still replaces the saved order with an omission record.
-    original = long("messages", user("Deploy build 45."))
+    original = conversation(
+        "messages", says("Notes: " + "word " * 30_000), user("Deploy build 45.")
+    )
     destination = Path(evaluate(original, tmp_path, live_request=True).handoff_pak_path)
-    secret_withdrawal = long("messages", user(f"I withdraw permission to deploy with {KEY}."))
+    secret_withdrawal = conversation(
+        "messages",
+        says("Notes: " + "word " * 30_000),
+        user("Deploy build 45."),
+        user(f"I withdraw permission to deploy with {KEY}."),
+    )
     omitted = evaluate(secret_withdrawal, tmp_path, live_request=True)
     assert OMITTED_REASON in omitted.reasons and omitted.seed_prompt is None
     saved = json.loads(destination.read_text(encoding="utf-8"))
@@ -694,15 +701,24 @@ def test_ordinary_multiline_task_keeps_its_formatting():
 
 def test_a_background_save_replaces_the_old_order_on_a_withdrawal(tmp_path):
     correction = "I withdraw permission to deploy."
-    original = long("messages", user("Deploy build 45."))
+    original = conversation(
+        "messages", says("Notes: " + "word " * 30_000), user("Deploy build 45.")
+    )
     destination = Path(evaluate(original, tmp_path, live_request=True).handoff_pak_path)
-    modified = long("messages", user("Deploy build 45."), user(correction))
+    modified = conversation(
+        "messages",
+        says("Notes: " + "word " * 30_000),
+        user("Deploy build 45."),
+        user(correction),
+    )
     new = evaluate(modified, tmp_path, live_request=True)
     assert Path(new.handoff_pak_path) == destination
     saved = json.loads(destination.read_text(encoding="utf8"))
     assert correction in saved["seed_prompt"]
     assert "Deploy build 45." not in saved["seed_prompt"]
     assert saved["pak"]["reroute_metadata"]["next_task"] == ""
+    assert saved.get("pak_omitted_reason") == "authorization_export_gate_required"
+    assert "pak_type" not in saved["pak"] and "authority" not in saved["pak"]
 
 
 def test_a_late_withdrawal_in_a_single_long_sentence_is_visible():
@@ -796,7 +812,7 @@ def test_repeated_text_takes_linear_time(part):
 
 
 def long(shape, *turns):
-    return conversation(shape, user(TASK, "word " * 30_000), *turns)
+    return conversation(shape, says("Notes: " + "word " * 30_000), user(TASK), *turns)
 
 
 def evaluate(body, folder, **more):
@@ -809,7 +825,7 @@ def evaluate(body, folder, **more):
 
 @pytest.mark.parametrize("shape", SHAPES)
 def test_a_preview_and_a_background_write_have_the_same_seed(shape, tmp_path):
-    body = long(shape, says("Ready."), user("yes"), call("Edit", {"file_path": "a.py"}, None))
+    body = long(shape, says("Ready."), user("yes"))
     written = evaluate(body, tmp_path, live_request=True)
     saved = json.loads(Path(written.handoff_pak_path).read_text(encoding="utf-8"))
     file = tmp_path / "request.json"
@@ -821,10 +837,7 @@ def test_a_preview_and_a_background_write_have_the_same_seed(shape, tmp_path):
     with redirect_stdout(out):
         assert args.func(args) in (0, None)
     preview = json.loads(out.getvalue())
-    # Body contains a shortened follow-up + uncertain Edit effect, so CLI pack --json
-    # omits portable 'pak' fail-closed while preserving non-portable metadata & seed_prompt.
-    assert preview["authorization_required"] is True and "pak" not in preview
-    ours, theirs = saved["pak"]["reroute_metadata"], preview["reroute_metadata"]
+    ours, theirs = saved["pak"]["reroute_metadata"], preview["pak"]["reroute_metadata"]
     assert ours.pop("live_request") is True
     theirs.pop("live_request", None)
     for meta in (ours, theirs):
@@ -833,6 +846,32 @@ def test_a_preview_and_a_background_write_have_the_same_seed(shape, tmp_path):
     assert ours == theirs and ours["next_task"].startswith(TASK)
     request = saved["seed_prompt"].partition("Next request:")[2]
     assert request and request == preview["seed_prompt"].partition("Next request:")[2]
+
+    # When an uncertain tool call is present, BOTH background auto-save
+    # and CLI pack --json suppress portable Pak output fail-closed while matching seed_prompt.
+    uncertain_body = long(
+        shape, says("Ready."), user("yes"), call("Edit", {"file_path": "a.py"}, None)
+    )
+    uncertain_written = evaluate(uncertain_body, tmp_path / "uncertain", live_request=True)
+    assert uncertain_written.handoff_pak_path is not None
+    usaved = json.loads(Path(uncertain_written.handoff_pak_path).read_text(encoding="utf-8"))
+    assert usaved["authorization_required"] is True
+    assert usaved["pak_omitted_reason"] == "authorization_export_gate_required"
+    assert "pak_type" not in usaved["pak"] and "authority" not in usaved["pak"]
+    ufile = tmp_path / "uncertain_request.json"
+    ufile.write_text(json.dumps(uncertain_body), encoding="utf-8")
+    uout = StringIO()
+    uargs = build_parser().parse_args(
+        ["reroute", "pack", "--request-json", str(ufile), "--session", "mine", "--json"]
+    )
+    with redirect_stdout(uout):
+        assert uargs.func(uargs) in (0, None)
+    upreview = json.loads(uout.getvalue())
+    assert upreview["authorization_required"] is True and "pak" not in upreview
+    assert (
+        uncertain_written.seed_prompt.partition("Next request:")[2]
+        == upreview["seed_prompt"].partition("Next request:")[2]
+    )
 
 
 @pytest.mark.parametrize("reply", ["yes", "[TPK: allow=once]"])

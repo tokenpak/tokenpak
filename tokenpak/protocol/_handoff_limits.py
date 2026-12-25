@@ -199,6 +199,8 @@ def requires_authorization_export(pak: Mapping[str, Any]) -> bool:
         return False
     if AUTHORIZATION_CONTROL_FIELD in pak:
         return True
+    if pak.get("pak_type") != "handoff":
+        return False
     source = pak.get("source")
     is_reroute = "reroute_metadata" in pak or (
         isinstance(source, Mapping) and source.get("platform") == "tokenpak_reroute"

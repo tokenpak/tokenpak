@@ -1018,6 +1018,57 @@ def _saved_metadata(path: Path, session_id: str) -> dict[str, Any]:
     return {}
 
 
+def _persist_checked_handoff(
+    pak_dict: dict[str, Any],
+    seed_prompt: str,
+    text: str,
+    cfg: RerouteConfig,
+    session_id: str,
+    keep_live: bool,
+) -> Optional[str]:
+    """Persist a checked handoff without ever auto-saving an ungated portable Pak.
+
+    When :func:`requires_authorization_export` is ``True``, never persist a
+    portable ``pak_type == "handoff"`` / ``authority == "llm_generated"`` Pak to
+    disk. Write only a non-portable local seed record marked
+    ``authorization_required = True`` / ``pak_omitted_reason =
+    "authorization_export_gate_required"`` (omitting ``pak_type``, ``authority``,
+    ``scope``, and ``summary`` so older/v1 readers fail closed) while still
+    erasing any superseded on-disk task on withdrawal and keeping local
+    ``seed_prompt`` available to operators.
+    """
+    from tokenpak.protocol._handoff_limits import requires_authorization_export
+
+    new_meta = pak_dict.get("reroute_metadata") if isinstance(pak_dict, Mapping) else None
+    if requires_authorization_export(pak_dict):
+        source = pak_dict.get("source") if isinstance(pak_dict, Mapping) else None
+        created_at = source.get("created_at", "") if isinstance(source, Mapping) else ""
+        pak_id = (
+            pak_dict.get("pak_id")
+            if isinstance(pak_dict, Mapping) and isinstance(pak_dict.get("pak_id"), str)
+            else "local_seed"
+        )
+        gated_record = {
+            "pak": {
+                "title": "Handoff requires authorization export",
+                "pak_id": pak_id,
+                "source": {"created_at": created_at},
+                "reroute_metadata": dict(new_meta) if isinstance(new_meta, Mapping) else {},
+            },
+            "seed_prompt": seed_prompt,
+            "authorization_required": True,
+            "pak_omitted_reason": "authorization_export_gate_required",
+        }
+        gated_text = json.dumps(gated_record, indent=2)
+        with contextlib.suppress(Exception):
+            check_json(gated_text)
+            return _write_text(gated_text, cfg, session_id, keep_live, new_metadata=new_meta)
+        return None
+    with contextlib.suppress(Exception):
+        return _write_text(text, cfg, session_id, keep_live, new_metadata=new_meta)
+    return None
+
+
 def persist_handoff_pak(
     pak_dict: dict[str, Any],
     seed_prompt: str,
@@ -1043,10 +1094,7 @@ def persist_handoff_pak(
         if not _write_omission(cfg, session_id, is_live(pak_dict), keep_live):
             raise HandoffOmitted(NOT_REPLACED_REASON) from None
         raise
-    new_meta = pak_dict.get("reroute_metadata") if isinstance(pak_dict, Mapping) else None
-    with contextlib.suppress(Exception):
-        return _write_text(text, cfg, session_id, keep_live, new_metadata=new_meta)
-    return None
+    return _persist_checked_handoff(pak_dict, seed_prompt, text, cfg, session_id, keep_live)
 
 
 def _write_text(
@@ -1407,14 +1455,9 @@ def checked_decision(
         return omitted
     path = None
     if save_to:
-        with contextlib.suppress(Exception):
-            path = _write_text(
-                text,
-                save_to,
-                decision.session_id,
-                keep_live,
-                new_metadata=pak_dict.get("reroute_metadata"),
-            )
+        path = _persist_checked_handoff(
+            pak_dict, seed_prompt, text, save_to, decision.session_id, keep_live
+        )
     return replace(
         decision, handoff_pak_path=path, seed_prompt=seed_prompt, tip_handoff_pak=pak_dict
     )

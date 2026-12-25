@@ -6428,6 +6428,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     decision, payload, build=False, request_text=request_text
                 )
             result = decision.to_dict()
+            pak_dict = result.get("tip_handoff_pak")
+            if isinstance(pak_dict, dict):
+                from tokenpak.protocol._handoff_limits import requires_authorization_export
+
+                if requires_authorization_export(pak_dict):
+                    result.pop("tip_handoff_pak", None)
+                    result["authorization_required"] = True
+                    result["pak_omitted_reason"] = "authorization_export_gate_required"
+                    result["reroute_metadata"] = pak_dict.get("reroute_metadata")
+                else:
+                    result["authorization_required"] = False
         except Exception as exc:
             _send_err(f"reroute evaluation error: {type(exc).__name__}")
             return

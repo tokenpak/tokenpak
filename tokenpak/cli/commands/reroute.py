@@ -291,7 +291,9 @@ def cmd_reroute_check(args: argparse.Namespace) -> int:
         last_model = _read_session_cache_context(db_path, session)[3]
         payload["model"] = last_model or "claude-sonnet-4-6"
 
-    cfg = load_reroute_config()
+    from dataclasses import replace as _dc_replace
+
+    cfg = _dc_replace(load_reroute_config(), write_handoff_pak=False)
     pack = bool(getattr(args, "pack", False))
     text = f"[{raw},{json.dumps(payload)}]"  # The payload also has the options.
     decision = evaluate_reroute(
@@ -400,13 +402,22 @@ def cmd_reroute_pack(args: argparse.Namespace) -> int:
 
     if getattr(args, "model", None):
         payload["model"] = args.model
+    from dataclasses import replace as _dc_replace
+
+    reader_caps_path = getattr(args, "reader_capabilities", None)
+    authz_rec_path = getattr(args, "authorization_record", None)
+    explicit_gate = reader_caps_path is not None or authz_rec_path is not None
+    pack_cfg = load_reroute_config()
+    if explicit_gate:
+        pack_cfg = _dc_replace(pack_cfg, write_handoff_pak=False)
+
     session_id = getattr(args, "session", "") or "cli"
     text = f"[{raw},{json.dumps(payload)}]"  # The payload also has the options.
     decision = evaluate_reroute(
         payload,
         db_path=None,
         session_id=session_id,
-        config=load_reroute_config(),
+        config=pack_cfg,
         include_handoff=True,
         request_text=text,
     )
@@ -424,9 +435,6 @@ def cmd_reroute_pack(args: argparse.Namespace) -> int:
     seed_prompt = decision.seed_prompt
     as_json = bool(getattr(args, "json", False))
     out_path = getattr(args, "out", None)
-    reader_caps_path = getattr(args, "reader_capabilities", None)
-    authz_rec_path = getattr(args, "authorization_record", None)
-    explicit_gate = reader_caps_path is not None or authz_rec_path is not None
 
     gate_mode = "pass"
     emitted_pak: Optional[dict[str, Any]] = pak_dict
@@ -646,7 +654,19 @@ def _gate_cli_pak_export(
             "incomplete_authorization_history",
             "Gated export requires both --reader-capabilities and --authorization-record.",
         )
-    if session_id and a_scope.source_session != session_id:
+    pak_meta = pak_dict.get("reroute_metadata") if isinstance(pak_dict, dict) else None
+    pak_session = (
+        pak_meta.get("source_session_id")
+        if isinstance(pak_meta, dict) and isinstance(pak_meta.get("source_session_id"), str)
+        else ""
+    )
+    effective_session = (session_id or pak_session).strip()
+    if not effective_session or (pak_session and pak_session.strip() != effective_session):
+        raise ExportControlError(
+            "source_session_required",
+            "Gated export requires a non-empty source_session_id matching the authorization record.",
+        )
+    if a_scope.source_session != effective_session:
         raise ExportControlError(
             "source_session_mismatch",
             "Authorization scope source_session does not match the handoff session.",
@@ -674,6 +694,7 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
         preview_held_transfer,
         retrieve_committed_transfer,
     )
+    from tokenpak.proxy.tokenpak_guard.pending import HoldDataError
 
     hold_id = str(args.hold_id)
     db_path = getattr(args, "db", None)
@@ -733,11 +754,22 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
         return 0
 
     if getattr(args, "cancel", False):
-        res = cancel_held_transfer(
-            hold_id,
-            audit_db_path=db_path,
-            expected_generation=getattr(args, "generation", None),
-        )
+        try:
+            res = cancel_held_transfer(
+                hold_id,
+                audit_db_path=db_path,
+                expected_generation=getattr(args, "generation", None),
+            )
+        except (TransferRejectedError, HoldDataError) as exc:
+            if as_json:
+                print(
+                    json.dumps(
+                        {"status": "rejected", "reason": exc.code, "hold_id": hold_id}, indent=2
+                    )
+                )
+            else:
+                print(f"Transfer cancel refused ({exc.code}).", file=sys.stderr)
+            return 1
         if as_json:
             print(json.dumps(res.to_dict(), indent=2))
         else:
@@ -745,7 +777,18 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
         return 0 if res.status == "cancelled" else 1
 
     if getattr(args, "decline", False):
-        res = decline_held_transfer(hold_id, audit_db_path=db_path)
+        try:
+            res = decline_held_transfer(hold_id, audit_db_path=db_path)
+        except (TransferRejectedError, HoldDataError) as exc:
+            if as_json:
+                print(
+                    json.dumps(
+                        {"status": "rejected", "reason": exc.code, "hold_id": hold_id}, indent=2
+                    )
+                )
+            else:
+                print(f"Transfer decline refused ({exc.code}).", file=sys.stderr)
+            return 1
         if as_json:
             print(json.dumps(res.to_dict(), indent=2))
         else:
@@ -803,17 +846,28 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
                 )
 
             deliver_fn = _deliver_file
-        res = confirm_held_transfer(
-            binding,
-            expected_destination=str(destination),
-            audit_db_path=db_path,
-            transfer_dir=transfer_dir,
-            deliver=deliver_fn,
-            target_reader=t_reader,
-            authorization_scope=a_scope,
-            authorization_history=a_hist,
-            authorization_complete=a_complete,
-        )
+        try:
+            res = confirm_held_transfer(
+                binding,
+                expected_destination=str(destination),
+                audit_db_path=db_path,
+                transfer_dir=transfer_dir,
+                deliver=deliver_fn,
+                target_reader=t_reader,
+                authorization_scope=a_scope,
+                authorization_history=a_hist,
+                authorization_complete=a_complete,
+            )
+        except (TransferRejectedError, HoldDataError) as exc:
+            if as_json:
+                print(
+                    json.dumps(
+                        {"status": "rejected", "reason": exc.code, "hold_id": hold_id}, indent=2
+                    )
+                )
+            else:
+                print(f"Transfer confirm refused ({exc.code}).", file=sys.stderr)
+            return 1
         if as_json:
             print(json.dumps(res.to_dict(), indent=2))
         else:

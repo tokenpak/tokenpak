@@ -475,13 +475,15 @@ class PendingStore:
         from .approvals import _parse_strict_headers
 
         rows = self._query(
-            "SELECT raw_request_headers, raw_request_blob FROM pending_requests "
+            "SELECT raw_request_headers, raw_request_blob, expires_at FROM pending_requests "
             "WHERE session_id = ? AND status IN ('pending', 'expired') "
             "ORDER BY created_at DESC, rowid DESC",
             (session_id,),
         )
         for row in rows:
             if _parse_strict_headers(row["raw_request_headers"]) is None:
+                return True
+            if not _is_finite_ts(row["expires_at"]):
                 return True
             try:
                 _decompress_bounded(row["raw_request_blob"])
@@ -680,10 +682,18 @@ class PendingStore:
                 return False, "hold_cancelled", tx_now
             if status == "retired":
                 return False, "hold_retired", tx_now
+            if not _is_finite_ts(row["expires_at"]):
+                return False, "corrupt_expires_at", tx_now
             if status == "expired" or float(row["expires_at"]) <= tx_now:
                 return False, "hold_expired", tx_now
             if status != "pending":
                 return False, "hold_unavailable", tx_now
+            existing_commit = conn.execute(
+                "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? LIMIT 1",
+                (f"transfer:{pending_id}",),
+            ).fetchone()
+            if existing_commit is not None:
+                return False, "commit_record_conflict", tx_now
             if (
                 int(row["_tpk_generation"]) != expected_generation
                 or str(row["request_hash"]) != expected_request_hash
@@ -919,6 +929,8 @@ def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
     headers = _parse_strict_headers(row["raw_request_headers"])
     if headers is None:
         raise HoldDataError("corrupted_hold_headers", "Persisted raw_request_headers is invalid")
+    if not _is_finite_ts(row["expires_at"]):
+        raise HoldDataError("corrupt_expires_at", "Persisted expires_at is not a finite timestamp")
     return PendingRequest(
         pending_id=row["pending_id"],
         session_id=row["session_id"],
