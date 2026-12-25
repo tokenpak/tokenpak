@@ -42,10 +42,11 @@ def _read_config_guard_db(
 
 
 def _expand_guard_path(raw: str) -> Path:
-    expanded = Path(os.path.expanduser(raw))
-    if str(expanded).startswith("\\\\"):
-        return expanded
-    return expanded.absolute()
+    """Normalize *raw* lexically to match runtime ``_sqlite._key(os.path.expanduser(raw))``."""
+    expanded = os.path.expanduser(raw)
+    if expanded.startswith("\\\\"):
+        return Path(expanded)
+    return Path(os.path.abspath(expanded))
 
 
 def resolve_configured_guard_db_path(
