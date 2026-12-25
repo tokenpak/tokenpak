@@ -913,7 +913,7 @@ def _run_interval_and_reference_closure(
         ]
     ],
     seed_stamps: set[str],
-    seed_queue: list[tuple[Optional[int], int, Path, Optional[int]]],
+    seed_queue: list[tuple[Optional[int], int, Optional[Path], Optional[int]]],
     settings_path: Path,
     stamped_files: list[tuple[int, Path]],
     observed: dict[str, str],
@@ -974,6 +974,49 @@ def _run_interval_and_reference_closure(
     ] = {}
     expanded_keys: set[str] = set()
     queue: deque[tuple[int, Path, Optional[int]]] = deque()
+    pending_zero_node_intervals: deque[
+        tuple[
+            Optional[int],
+            Optional[int],
+            tuple[frozenset[str], set[str], dict[str, Any], bool, tuple[str, ...]],
+        ]
+    ] = deque()
+    pending_zero_intervals: deque[tuple[Optional[int], Optional[int]]] = deque()
+
+    def _enforce_direct_spec(
+        bak: Path,
+        ref_doc: dict[str, Any],
+        c_stamps: frozenset[str],
+        o_stamps: frozenset[str],
+        direct_spec: tuple[frozenset[str], set[str], dict[str, Any], bool, tuple[str, ...]],
+    ) -> None:
+        node_stamps, node_routed, lower_env_dict, node_openai_only, node_tracked_keys = direct_spec
+        cand_stamps = (o_stamps or c_stamps) if node_openai_only else c_stamps
+        if not (cand_stamps & node_stamps):
+            return
+        cand_env = ref_doc.get("env")
+        if not isinstance(cand_env, dict):
+            raise on_error(
+                f"same-provenance backup {bak.name} has an invalid 'env' field",
+                bak.name,
+            )
+        cand_routed = set(_routing_keys(cand_env))
+        missing_owned = False
+        for key in node_tracked_keys:
+            if key in node_routed and key not in cand_routed:
+                missing_owned = True
+                break
+        if not node_openai_only and not missing_owned and "TOKENPAK_PROFILE" in node_routed:
+            if "TOKENPAK_PROFILE" not in cand_routed and (
+                "TOKENPAK_PROFILE" in cand_env or "TOKENPAK_PROFILE" in lower_env_dict
+            ):
+                missing_owned = True
+        if missing_owned:
+            raise on_error(
+                f"ambiguous same-provenance backup {bak.name} contains an "
+                "unrouted or conflicting routing state",
+                bak.name,
+            )
 
     def _get_doc_meta(
         bak: Path,
@@ -1018,10 +1061,27 @@ def _run_interval_and_reference_closure(
         for ref_s in cand_all_stamps:
             ref_to_cands.setdefault(ref_s, []).append((ts, cand, cand_lb))
 
+    # R24-B4: Propagate every authoritative `{}` boundary already present in
+    # `timeline_out` (from pinned traversal OR fallback scans) AND tighten it
+    # dynamically whenever closure encounters an empty `{}` snapshot so dynamic
+    # interval expansion never reopens an obsolete cycle.
+    known_empty_ts: Optional[int] = None
+    for t_ts, t_doc, _t_env, _t_name in timeline_out:
+        if t_ts > 0 and not t_doc:
+            known_empty_ts = t_ts if known_empty_ts is None else max(known_empty_ts, t_ts)
+
+    def _effective_lb(lb: Optional[int]) -> Optional[int]:
+        if lb is None:
+            return known_empty_ts
+        if known_empty_ts is None:
+            return lb
+        return max(lb, known_empty_ts)
+
     def _register_dynamic_interval(
         lower_ts: int, upper_ts: Optional[int], lower_bound: Optional[int]
     ) -> None:
-        effective_lower = max(lower_ts, lower_bound) if lower_bound is not None else lower_ts
+        eff_lb = _effective_lb(lower_bound)
+        effective_lower = max(lower_ts, eff_lb) if eff_lb is not None else lower_ts
         lo = bisect.bisect_right(stamped_ts, effective_lower)
         hi = bisect.bisect_left(stamped_ts, upper_ts) if upper_ts is not None else n_stamped
         if lo >= hi:
@@ -1036,7 +1096,7 @@ def _run_interval_and_reference_closure(
             to_index.append((ts, cand))
             idx = _find_next(idx + 1)
         for ts, cand in to_index:
-            _index_candidate(ts, cand, lower_bound)
+            _index_candidate(ts, cand, eff_lb)
 
     # 1. Register initial channel intervals and direct-match specs ONCE.
     initial_stamps_to_activate: set[str] = set(seed_stamps)
@@ -1064,14 +1124,6 @@ def _run_interval_and_reference_closure(
         lower_env = lower_doc.get("env")
         lower_env_dict = lower_env if isinstance(lower_env, dict) else {}
         node_routed = set(_routing_keys(node_env))
-        lower_ts = int(hop_stamp)
-        effective_lower = (
-            max(lower_ts, node_lower_bound) if node_lower_bound is not None else lower_ts
-        )
-        lo = bisect.bisect_right(stamped_ts, effective_lower)
-        hi = bisect.bisect_left(stamped_ts, upper_ts) if upper_ts is not None else n_stamped
-        if lo >= hi:
-            continue
         direct_spec = (
             node_stamps,
             node_routed,
@@ -1079,6 +1131,18 @@ def _run_interval_and_reference_closure(
             node_openai_only,
             node_tracked_keys,
         )
+        lower_ts = int(hop_stamp)
+        eff_node_lb = _effective_lb(node_lower_bound)
+        if lower_ts == 0:
+            # R24-B4: Defer zero-origin intervals until nonzero references discover
+            # all reachable `{}` boundaries so obsolete cycles are never reopened.
+            pending_zero_node_intervals.append((upper_ts, eff_node_lb, direct_spec))
+            continue
+        effective_lower = max(lower_ts, eff_node_lb) if eff_node_lb is not None else lower_ts
+        lo = bisect.bisect_right(stamped_ts, effective_lower)
+        hi = bisect.bisect_left(stamped_ts, upper_ts) if upper_ts is not None else n_stamped
+        if lo >= hi:
+            continue
         for idx in range(lo, hi):
             ts, cand = stamped_files[idx]
             c_key = _evidence_key(cand.name)
@@ -1086,7 +1150,7 @@ def _run_interval_and_reference_closure(
             direct_specs_by_cand.setdefault(c_key, []).append(direct_spec)
             if next_unindexed[idx] == idx:
                 next_unindexed[idx] = _find_next(idx + 1)
-                initial_cands_to_index.append((ts, cand, node_lower_bound))
+                initial_cands_to_index.append((ts, cand, eff_node_lb))
 
     for ts, cand, cand_lb in initial_cands_to_index:
         _index_candidate(ts, cand, cand_lb)
@@ -1094,21 +1158,69 @@ def _run_interval_and_reference_closure(
     # 2. Seed initial stamps and cross-channel references (including their intervals!).
     for stamp in initial_stamps_to_activate:
         _activate_stamp(stamp)
+    nonzero_seeds: list[tuple[Optional[int], int, Path, Optional[int]]] = []
     for src_ts, ref_ts, ref_path, ref_lb in seed_queue:
-        if ref_lb is not None and ref_ts < ref_lb:
+        eff_lb = _effective_lb(ref_lb)
+        if ref_path is None:
+            # R24-B2 / R24-B4: Defer zero-origin interval until nonzero refs discover
+            # all reachable `{}` boundaries so obsolete cycles are never reopened.
+            pending_zero_intervals.append((src_ts, eff_lb))
+            continue
+        nonzero_seeds.append((src_ts, ref_ts, ref_path, ref_lb))
+    nonzero_seeds.sort(key=lambda item: item[1], reverse=True)
+    for src_ts, ref_ts, ref_path, ref_lb in nonzero_seeds:
+        eff_lb = _effective_lb(ref_lb)
+        if eff_lb is not None and ref_ts < eff_lb:
             continue
         _check_ts_collision(ref_ts)
-        _register_dynamic_interval(ref_ts, src_ts, ref_lb)
+        ref_doc_seed, _c_s_seed, _o_s_seed = _get_doc_meta(ref_path)
+        if not ref_doc_seed and ref_ts > 0:
+            known_empty_ts = ref_ts if known_empty_ts is None else max(known_empty_ts, ref_ts)
+            eff_lb = _effective_lb(eff_lb)
+        _register_dynamic_interval(ref_ts, src_ts, eff_lb)
         if _evidence_key(ref_path.name) not in expanded_keys:
-            queue.append((ref_ts, ref_path, ref_lb))
+            queue.append((ref_ts, ref_path, eff_lb))
 
     # 3. Single O(N) inverted-index BFS loop (ZERO Phase B rescanning!).
-    while queue:
+    # Always drain nonzero reference hops before expanding zero-origin intervals
+    # so any reachable `{}` boundary tightens `known_empty_ts` first (R24-B4).
+    while queue or pending_zero_node_intervals or pending_zero_intervals:
+        if not queue and pending_zero_node_intervals:
+            z_upper, z_lb, direct_spec = pending_zero_node_intervals.popleft()
+            eff_node_lb = _effective_lb(z_lb)
+            effective_lower = max(0, eff_node_lb) if eff_node_lb is not None else 0
+            lo = bisect.bisect_right(stamped_ts, effective_lower)
+            hi = bisect.bisect_left(stamped_ts, z_upper) if z_upper is not None else n_stamped
+            if lo < hi:
+                to_index: list[tuple[int, Path]] = []
+                already_expanded: list[Path] = []
+                for idx in range(lo, hi):
+                    ts, cand = stamped_files[idx]
+                    c_key = _evidence_key(cand.name)
+                    observed.setdefault(c_key, "<enumerated>")
+                    if c_key in expanded_keys:
+                        already_expanded.append(cand)
+                    else:
+                        direct_specs_by_cand.setdefault(c_key, []).append(direct_spec)
+                    if next_unindexed[idx] == idx:
+                        next_unindexed[idx] = _find_next(idx + 1)
+                        to_index.append((ts, cand))
+                for cand in already_expanded:
+                    doc_c, c_s, o_s = _get_doc_meta(cand)
+                    _enforce_direct_spec(cand, doc_c, c_s, o_s, direct_spec)
+                for ts, cand in to_index:
+                    _index_candidate(ts, cand, eff_node_lb)
+            continue
+        if not queue:
+            z_upper, z_lb = pending_zero_intervals.popleft()
+            _register_dynamic_interval(0, z_upper, z_lb)
+            continue
         ref_ts, bak, ref_lb = queue.popleft()
+        eff_lb = _effective_lb(ref_lb)
         bak_key = _evidence_key(bak.name)
         if bak_key in expanded_keys:
             continue
-        if ref_lb is not None and ref_ts < ref_lb:
+        if eff_lb is not None and ref_ts < eff_lb:
             continue
         _check_ts_collision(ref_ts)
         expanded_keys.add(bak_key)
@@ -1116,39 +1228,8 @@ def _run_interval_and_reference_closure(
         ref_doc, c_stamps, o_stamps = _get_doc_meta(bak)
 
         # Enforce any direct-interval `missing_owned` checks for this candidate.
-        for (
-            node_stamps,
-            node_routed,
-            lower_env_dict,
-            node_openai_only,
-            node_tracked_keys,
-        ) in direct_specs_by_cand.pop(bak_key, ()):
-            cand_stamps = (o_stamps or c_stamps) if node_openai_only else c_stamps
-            if not (cand_stamps & node_stamps):
-                continue
-            cand_env = ref_doc.get("env")
-            if not isinstance(cand_env, dict):
-                raise on_error(
-                    f"same-provenance backup {bak.name} has an invalid 'env' field",
-                    bak.name,
-                )
-            cand_routed = set(_routing_keys(cand_env))
-            missing_owned = False
-            for key in node_tracked_keys:
-                if key in node_routed and key not in cand_routed:
-                    missing_owned = True
-                    break
-            if not node_openai_only and not missing_owned and "TOKENPAK_PROFILE" in node_routed:
-                if "TOKENPAK_PROFILE" not in cand_routed and (
-                    "TOKENPAK_PROFILE" in cand_env or "TOKENPAK_PROFILE" in lower_env_dict
-                ):
-                    missing_owned = True
-            if missing_owned:
-                raise on_error(
-                    f"ambiguous same-provenance backup {bak.name} contains an "
-                    "unrouted or conflicting routing state",
-                    bak.name,
-                )
+        for direct_spec in direct_specs_by_cand.pop(bak_key, ()):
+            _enforce_direct_spec(bak, ref_doc, c_stamps, o_stamps, direct_spec)
 
         ref_env = ref_doc.get("env")
         ref_env_dict = ref_env if isinstance(ref_env, dict) else {}
@@ -1157,7 +1238,7 @@ def _run_interval_and_reference_closure(
                 ref_doc,
                 bak.name,
                 settings_path,
-                ref_lb,
+                eff_lb,
                 local_expected,
                 shared_expected_digests,
                 retained_digests,
@@ -1170,12 +1251,16 @@ def _run_interval_and_reference_closure(
         exact_suffix = bak.name[prefix_len:] if len(bak.name) > prefix_len else str(ref_ts)
         _activate_stamp(exact_suffix)
         if not ref_doc:
+            if ref_ts > 0:
+                known_empty_ts = ref_ts if known_empty_ts is None else max(known_empty_ts, ref_ts)
             continue
 
-        for child_stamp in c_stamps | o_stamps:
+        # Sort children descending so a direct `{}` boundary child (e.g. `2000`)
+        # tightens `known_empty_ts` BEFORE sibling `"0"` or older references run.
+        for child_stamp in sorted(c_stamps | o_stamps, key=int, reverse=True):
             if child_stamp == "0":
                 _activate_stamp("0")
-                _register_dynamic_interval(0, ref_ts, ref_lb)
+                pending_zero_intervals.append((ref_ts, _effective_lb(eff_lb)))
                 continue
             child_ts = int(child_stamp)
             if child_ts >= ref_ts:
@@ -1184,15 +1269,22 @@ def _run_interval_and_reference_closure(
                     f"{settings_path.name}.bak.{child_stamp}",
                     f"{settings_path.name}.bak.{child_stamp}",
                 )
-            if ref_lb is not None and child_ts < ref_lb:
+            cur_eff_lb = _effective_lb(eff_lb)
+            if cur_eff_lb is not None and child_ts < cur_eff_lb:
                 continue
             _check_ts_collision(child_ts)
-            _activate_stamp(child_stamp)
-            # R23-B2: Expand the newly discovered historical interval (child_ts, ref_ts)!
-            _register_dynamic_interval(child_ts, ref_ts, ref_lb)
             child_bak = settings_path.with_name(f"{settings_path.name}.bak.{child_stamp}")
+            child_doc, _c_s, _o_s = _get_doc_meta(child_bak)
+            if not child_doc and child_ts > 0:
+                known_empty_ts = (
+                    child_ts if known_empty_ts is None else max(known_empty_ts, child_ts)
+                )
+                cur_eff_lb = _effective_lb(cur_eff_lb)
+            _activate_stamp(child_stamp)
+            # R23-B2 / R24-B4: Expand newly discovered interval `(child_ts, ref_ts)` clamped by `cur_eff_lb`.
+            _register_dynamic_interval(child_ts, ref_ts, cur_eff_lb)
             if _evidence_key(child_bak.name) not in expanded_keys:
-                queue.append((child_ts, child_bak, ref_lb))
+                queue.append((child_ts, child_bak, cur_eff_lb))
 
     if active_stamps_out is not None:
         active_stamps_out.update(active_stamps)
@@ -1229,7 +1321,7 @@ def _walk_channel_history(
         ]
     ],
     seed_stamps_out: set[str],
-    seed_queue_out: list[tuple[Optional[int], int, Path, Optional[int]]],
+    seed_queue_out: list[tuple[Optional[int], int, Optional[Path], Optional[int]]],
     on_error: Callable[[str, str], _AmbiguousRouteHistoryError],
 ) -> tuple[list[tuple[int, dict[str, Any]]], set[str], list[tuple[int, Path]]]:
     """Iteratively walk alternating pinned chains and fallback scans (O(1) stack).
@@ -1290,6 +1382,7 @@ def _walk_channel_history(
     seen_hops: set[str] = set()
     all_verified_in_walk: set[str] = set()
     lower_bound_ts: Optional[int] = None
+    lower_bound_name: Optional[str] = None
     all_fallback_entries: Optional[list[tuple[int, dict[str, Any], dict[str, Any], str]]] = None
     fb_idx = 0
 
@@ -1300,7 +1393,12 @@ def _walk_channel_history(
             and not all_fallback_entries[-1][1]
             and all_fallback_entries[-1][0] > 0
         ):
-            lower_bound_ts = all_fallback_entries[-1][0]
+            empty_ts, _empty_doc, _empty_env, empty_name = all_fallback_entries[-1]
+            lower_bound_ts = empty_ts
+            lower_bound_name = empty_name
+            # R24-B1: Preserve discovered authoritative `{}` boundary immediately,
+            # even if fallback hands off to pinned traversal before consuming it.
+            timeline_out.append((empty_ts, {}, {}, empty_name))
         mode = "fallback"
         cursor: Optional[dict[str, Any]] = None
         cursor_stamp_int: Optional[int] = None
@@ -1413,6 +1511,9 @@ def _walk_channel_history(
                 ):
                     if ref_stamp == "0":
                         seed_stamps_out.add("0")
+                        if hop != "0":
+                            # R24-B2: Register cross-channel zero-origin interval `(0, cur_ts)`.
+                            seed_queue_out.append((cursor_stamp_int, 0, None, lower_bound_ts))
                         continue
                     ref_ts = int(ref_stamp)
                     if cursor_stamp_int is not None and ref_ts >= cursor_stamp_int:
@@ -1456,15 +1557,14 @@ def _walk_channel_history(
                 if hop in seen_hops:
                     raise on_error(f"backup cycle at {bak_name}", bak_name)
                 hop_int = int(hop)
-                _check_hop_collision(hop_int)
                 # R20-B3: Require strictly decreasing nonzero backup stamps.
                 if cursor_stamp_int is not None and hop_int >= cursor_stamp_int:
                     raise on_error(
                         f"non-monotonic backup link from {cur_source} to {bak_name}",
                         bak_name,
                     )
-                # R22-B2: Preserve the authoritative `{}` lower cycle boundary
-                # across fallback handoffs for both traversal and restoration.
+                # R22-B2 / R24-B3: Apply authoritative `{}` lower cycle boundary BEFORE
+                # checking timestamp collisions for an excluded pre-boundary hop.
                 if lower_bound_ts is not None and hop_int < lower_bound_ts:
                     interval_nodes_out.append(
                         (
@@ -1483,11 +1583,12 @@ def _walk_channel_history(
                             lower_bound_ts,
                             {},
                             {},
-                            f"{settings_path.name}.bak.{lower_bound_ts}",
+                            lower_bound_name or f"{settings_path.name}.bak.{lower_bound_ts}",
                         )
                     )
                     seg_min_stamp = lower_bound_ts
                     break
+                _check_hop_collision(hop_int)
                 seen_hops.add(hop)
                 seg_min_stamp = hop_int if seg_min_stamp is None else min(seg_min_stamp, hop_int)
                 bak = settings_path.with_name(bak_name)
@@ -1580,10 +1681,13 @@ def _walk_channel_history(
                 and not all_fallback_entries[-1][1]
                 and all_fallback_entries[-1][0] > 0
             ):
-                empty_ts = all_fallback_entries[-1][0]
-                lower_bound_ts = (
-                    empty_ts if lower_bound_ts is None else max(lower_bound_ts, empty_ts)
-                )
+                empty_ts, _empty_doc, _empty_env, empty_name = all_fallback_entries[-1]
+                if lower_bound_ts is None or empty_ts >= lower_bound_ts:
+                    lower_bound_ts = empty_ts
+                    lower_bound_name = empty_name
+                # R24-B1: Preserve discovered authoritative `{}` boundary immediately,
+                # even if fallback hands off to pinned traversal before consuming it.
+                timeline_out.append((empty_ts, {}, {}, empty_name))
         elif fallback_before_stamp is not None:
             while (
                 fb_idx < len(all_fallback_entries)
@@ -1642,6 +1746,8 @@ def _walk_channel_history(
             ):
                 if ref_stamp == "0":
                     seed_stamps_out.add("0")
+                    # R24-B2: Register zero-origin interval `(0, fb_ts)` for unpinned fallback entry.
+                    seed_queue_out.append((fb_ts if fb_ts > 0 else None, 0, None, lower_bound_ts))
                     continue
                 ref_ts = int(ref_stamp)
                 if fb_ts > 0 and ref_ts >= fb_ts:
@@ -1665,7 +1771,7 @@ def _walk_channel_history(
         if not handed_off:
             break
 
-    if interval_nodes_out and not prelisted_loaded:
+    if (interval_nodes_out or seed_queue_out) and not prelisted_loaded:
         _ensure_prelisted()
     return chain_with_ts, all_verified_in_walk, stamped_files
 
@@ -1701,7 +1807,7 @@ def _pinned_backup_envs(
         ]
     ] = None,
     active_stamps_out: Optional[set[str]] = None,
-    seed_queue_out: Optional[list[tuple[Optional[int], int, Path, Optional[int]]]] = None,
+    seed_queue_out: Optional[list[tuple[Optional[int], int, Optional[Path], Optional[int]]]] = None,
     chain_ts_out: Optional[list[tuple[int, dict[str, Any]]]] = None,
     extra_seed_stamps: Optional[set[str]] = None,
     run_chronological: bool = True,
@@ -1752,7 +1858,7 @@ def _pinned_backup_envs(
         ]
     ] = []
     local_seed_stamps: set[str] = set(extra_seed_stamps or ())
-    local_seed_queue: list[tuple[Optional[int], int, Path, Optional[int]]] = []
+    local_seed_queue: list[tuple[Optional[int], int, Optional[Path], Optional[int]]] = []
     local_unverified_openai: list[str] = []
     unverified_target = (
         unverified_openai_out if unverified_openai_out is not None else local_unverified_openai
@@ -2015,7 +2121,7 @@ def _unroute_changes(
         if isinstance(settings_data, dict)
         else set()
     )
-    shared_seed_queue: list[tuple[Optional[int], int, Path, Optional[int]]] = []
+    shared_seed_queue: list[tuple[Optional[int], int, Optional[Path], Optional[int]]] = []
     claude_chain_ts: list[tuple[int, dict[str, Any]]] = []
     openai_chain_ts: list[tuple[int, dict[str, Any]]] = []
 
