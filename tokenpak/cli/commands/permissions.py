@@ -469,8 +469,9 @@ def _apply_claude_tier(
             _atomic_write_settings,
             _backup_settings,
             _claude_settings_lock,
+            _format_retired_route_marker,
             _load_settings_snapshot,
-            _mode_record,
+            _mode_evidence,
             _record_integrated_mode,
             _settings_path,
         )
@@ -502,10 +503,12 @@ def _apply_claude_tier(
             prev = perms.get("defaultMode")
             new = CLAUDE_TIER_TO_MODE[tier]
             changes: list[str] = []
-            record = _mode_record(settings)
-            if integration_stamp is None and record:
+            ev = _mode_evidence(settings)
+            if integration_stamp is None and ev:
                 # A later explicit 'permissions set' owns the value, even on a same-tier set.
-                settings["env"][_INSTALLED_MODE_KEY] = f"route:{record[2]}"
+                # Retain backup digests directly in the retired route marker (required when
+                # backup=False writes no pre-retirement snapshot).
+                settings["env"][_INSTALLED_MODE_KEY] = _format_retired_route_marker(ev)
                 changes.append("cleared the integration's permission record")
             if prev != new:
                 if integration_stamp is not None:
@@ -554,8 +557,9 @@ def reset_claude_tier() -> TierApplyResult:
             _atomic_write_settings,
             _backup_settings,
             _claude_settings_lock,
+            _format_retired_route_marker,
             _load_settings_snapshot,
-            _mode_record,
+            _mode_evidence,
             _settings_path,
         )
     except Exception as exc:  # pragma: no cover
@@ -578,9 +582,9 @@ def reset_claude_tier() -> TierApplyResult:
             if isinstance(perms, dict) and "defaultMode" in perms:
                 prev = perms.pop("defaultMode", None)
                 changes.append(f"removed permissions.defaultMode (was: {prev})")
-            record = _mode_record(settings)
-            if record:
-                settings["env"][_INSTALLED_MODE_KEY] = f"route:{record[2]}"
+            ev = _mode_evidence(settings)
+            if ev:
+                settings["env"][_INSTALLED_MODE_KEY] = _format_retired_route_marker(ev)
                 changes.append("cleared the integration's permission record")
             if changes:
                 bak = _backup_settings(settings_p, expected_bytes=expected_bytes)

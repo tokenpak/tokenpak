@@ -28,6 +28,7 @@ def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "tpk"))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     monkeypatch.setattr(install, "PROXY_URL", PROXY_1)
+    monkeypatch.setattr(install, "auto_detect_mode", lambda: "cli")
     monkeypatch.setattr(setup, "PROXY_URL", PROXY_1)
     monkeypatch.setattr(setup, "detect_openai", lambda: False)
     monkeypatch.setattr(uninstall, "_stop_proxy", lambda: ("noop", "no proxy"))
