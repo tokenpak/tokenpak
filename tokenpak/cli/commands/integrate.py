@@ -496,6 +496,7 @@ def _apply_claude_code(proxy_url: str, *, tier: Optional[str] = None) -> ApplyRe
             _routing_backup_stamp,
             _settings_path,
             _valid_mode_stamp,
+            _verified_backup_digest,
             auto_detect_mode,
         )
         from tokenpak.cli.commands.permissions import (
@@ -600,6 +601,7 @@ def _apply_claude_code(proxy_url: str, *, tier: Optional[str] = None) -> ApplyRe
             env["TOKENPAK_PROFILE"] = profile
 
             record_missing = expected_bytes is None
+            bak_digest: Optional[str] = None
             if needs_advance:
                 # An empty snapshot keeps uninstall and revert within this routing cycle.
                 bak = _backup_settings(
@@ -612,11 +614,19 @@ def _apply_claude_code(proxy_url: str, *, tier: Optional[str] = None) -> ApplyRe
                     return ApplyResult(
                         ok=False, summary="Missing or invalid settings backup. No changes made."
                     )
-                _advance_route_record(settings, bak, integrating=True, settings_path=settings_p)
+                bak_digest = _verified_backup_digest(bak, expected_bytes)
+                _advance_route_record(
+                    settings,
+                    bak,
+                    integrating=True,
+                    settings_path=settings_p,
+                    backup_digest=bak_digest,
+                )
             elif mode_retired:
                 # Preserve the pre-retirement 5-field mode record (and its backup
                 # digests) in the active interval without advancing the route pointer.
                 bak = _backup_settings(settings_p, expected_bytes=expected_bytes)
+                bak_digest = _verified_backup_digest(bak, expected_bytes)
 
             if tier in PERSISTENT_TIERS:
                 perms = settings.setdefault("permissions", {})
@@ -629,7 +639,7 @@ def _apply_claude_code(proxy_url: str, *, tier: Optional[str] = None) -> ApplyRe
                         settings,
                         new_mode,
                         stamp,
-                        backup_digest=_backup_digest(bak),
+                        backup_digest=bak_digest if bak_digest is not None else _backup_digest(bak),
                         settings_path=settings_p,
                     )
                     perms["defaultMode"] = new_mode
@@ -1492,9 +1502,12 @@ def _surgical_revert_claude_code(
     from tokenpak.cli.commands.install import (
         _INSTALLED_BASE_URL_KEY,
         _INSTALLED_MODE_KEY,
+        _INSTALLED_OPENAI_BASE_URL_KEY,
         _INSTALLED_OPENAI_ROUTE_KEY,
         _UNKNOWN_MODE_NOTE,
         MODE_PROFILE_MAP,
+        ClaudeSettingsError,
+        _all_recorded_digests,
         _atomic_write_settings,
         _backup_settings,
         _claude_settings_lock,
@@ -1504,6 +1517,8 @@ def _surgical_revert_claude_code(
         _malformed_provenance_marker,
         _mode_evidence,
         _ModeRecoveryError,
+        _openai_recorded_digests,
+        _openai_route_evidence,
         _owns_openai_base_url,
         _routing_backup_stamp,
         _undo_integrated_mode,
@@ -1588,21 +1603,149 @@ def _surgical_revert_claude_code(
             return None
         if stamp is not None:
             _verify_retained_backup_digest(current, target, stamp, backup_bytes)
-        openai_backfill_marker = (
-            None
-            if stamp is None
-            else (
-                "route:0"
-                if stamp == "0"
-                else (
-                    f"route:{stamp}:{hashlib.sha256(backup_bytes).hexdigest()}"
-                    if backup_bytes is not None
-                    else f"route:{stamp}"
-                )
-            )
-        )
         before_current = deepcopy(current)
         before_ev = _mode_evidence(current)
+        before_digests = _all_recorded_digests(before_current)
+
+        def _ensure_surviving_openai_provenance(target_env: dict[str, Any]) -> None:
+            """Preserve, upgrade (R15-B1), or safely backfill (R15-B2) OpenAI provenance."""
+            if not _owns_openai_base_url(target_env):
+                return
+            if _INSTALLED_OPENAI_ROUTE_KEY in target_env:
+                # R15-B1: Upgrade stamp-only pre-R14 OpenAI receipts (`route:<o_stamp>`)
+                # with verified digest evidence whenever available.
+                o_ev = _openai_route_evidence({"env": target_env})
+                if o_ev is not None and o_ev[0] != "0" and o_ev[0] not in o_ev[1]:
+                    o_stamp = o_ev[0]
+                    verified_hash = before_digests.get(o_stamp)
+
+                    def _merge_digest(candidate: Optional[str]) -> None:
+                        nonlocal verified_hash
+                        if candidate is None:
+                            return
+                        if verified_hash is not None and verified_hash != candidate:
+                            raise _ModeRecoveryError(
+                                f"Contradictory digest evidence for {target.name}.bak.{o_stamp}; "
+                                "refusing automatic revert."
+                            )
+                        verified_hash = candidate
+
+                    _merge_digest(_all_recorded_digests(original).get(o_stamp))
+                    _merge_digest(_openai_recorded_digests(original).get(o_stamp))
+                    from .uninstall import _list_all_backups
+
+                    try:
+                        stamped_files, _legacy = _list_all_backups(target)
+                    except OSError:
+                        stamped_files = []
+                    o_ts = int(o_stamp)
+                    for ts, cand in stamped_files:
+                        if ts <= o_ts or cand.is_symlink() or not cand.is_file():
+                            continue
+                        try:
+                            cand_doc, cand_raw = _load_settings_snapshot(cand)
+                        except (ClaudeSettingsError, OSError, RecursionError):
+                            continue
+                        if cand_raw is None:
+                            continue
+                        _merge_digest(_all_recorded_digests(cand_doc).get(o_stamp))
+                        _merge_digest(_openai_recorded_digests(cand_doc).get(o_stamp))
+                    if verified_hash is None and o_stamp == stamp and backup_bytes is not None:
+                        verified_hash = hashlib.sha256(backup_bytes).hexdigest()
+                    if verified_hash is not None:
+                        o_bak = target.with_name(f"{target.name}.bak.{o_stamp}")
+                        if o_stamp != stamp:
+                            if o_bak.is_symlink() or not o_bak.is_file():
+                                raise _ModeRecoveryError(
+                                    f"Backup {o_bak.name} is unavailable; cannot verify "
+                                    "surviving OpenAI provenance."
+                                )
+                            if hashlib.sha256(o_bak.read_bytes()).hexdigest() != verified_hash:
+                                raise _ModeRecoveryError(
+                                    f"Settings backup {o_bak.name} was modified after "
+                                    "installation; restore the original backup and retry revert."
+                                )
+                        target_env[_INSTALLED_OPENAI_ROUTE_KEY] = f"route:{o_stamp}:{verified_hash}"
+                return
+
+            if stamp is None:
+                return
+            if stamp == "0":
+                target_env[_INSTALLED_OPENAI_ROUTE_KEY] = "route:0"
+                return
+
+            # R15-B2: Never bless a Claude-only backup that captured a temporary
+            # unrouted OpenAI gateway alongside an active OpenAI receipt. Trace back
+            # to the earlier origin so uninstall catches the intermediate snapshot.
+            cur_doc = original
+            cur_stamp = stamp
+            cur_bytes = backup_bytes
+            seen_stamps = {stamp}
+            while True:
+                c_env = cur_doc.get("env") if isinstance(cur_doc.get("env"), dict) else {}
+                raw_openai_url = c_env.get("OPENAI_BASE_URL")
+                has_nonempty_unowned_openai = (
+                    not _owns_openai_base_url(c_env)
+                    and isinstance(raw_openai_url, str)
+                    and bool(raw_openai_url.strip())
+                    and (_routing_backup_stamp(cur_doc) is not None or _owns_base_url(c_env))
+                )
+                captured_temp_openai = (
+                    _INSTALLED_OPENAI_BASE_URL_KEY in c_env and not _owns_openai_base_url(c_env)
+                ) or has_nonempty_unowned_openai
+                if not captured_temp_openai:
+                    if cur_stamp == "0":
+                        target_env[_INSTALLED_OPENAI_ROUTE_KEY] = "route:0"
+                    elif cur_bytes is not None:
+                        target_env[_INSTALLED_OPENAI_ROUTE_KEY] = (
+                            f"route:{cur_stamp}:{hashlib.sha256(cur_bytes).hexdigest()}"
+                        )
+                    else:
+                        target_env[_INSTALLED_OPENAI_ROUTE_KEY] = f"route:{cur_stamp}"
+                    return
+                prev_s = _routing_backup_stamp(cur_doc)
+                if prev_s is None or prev_s in seen_stamps:
+                    raise _ModeRecoveryError(
+                        "Cannot verify surviving OpenAI provenance: Claude backup captured "
+                        "an unrouted OPENAI_BASE_URL without a verifiable earlier origin."
+                    )
+                if prev_s == "0":
+                    target_env[_INSTALLED_OPENAI_ROUTE_KEY] = "route:0"
+                    return
+                if int(prev_s) >= int(cur_stamp):
+                    raise _ModeRecoveryError(
+                        "Cannot verify surviving OpenAI provenance: non-monotonic backup "
+                        f"chain at {target.name}.bak.{cur_stamp}."
+                    )
+                seen_stamps.add(prev_s)
+                prev_bak = target.with_name(f"{target.name}.bak.{prev_s}")
+                if prev_bak.is_symlink() or not prev_bak.is_file():
+                    raise _ModeRecoveryError(
+                        f"Restore the missing backup {prev_bak.name} and retry."
+                    )
+                prev_doc, prev_raw = _load_settings_snapshot(prev_bak)
+                if prev_raw is None:
+                    raise _ModeRecoveryError(
+                        f"Restore the missing backup {prev_bak.name} and retry."
+                    )
+                bad_prev = _malformed_provenance_marker(prev_doc)
+                if bad_prev is not None:
+                    raise _ModeRecoveryError(
+                        f"Malformed or contradictory {bad_prev} provenance marker in "
+                        f"{prev_bak.name}; refusing automatic revert."
+                    )
+                prev_actual = hashlib.sha256(prev_raw).hexdigest()
+                for dmap in (_all_recorded_digests(cur_doc), _openai_recorded_digests(cur_doc)):
+                    expected_prev = dmap.get(prev_s)
+                    if expected_prev is not None and prev_actual != expected_prev:
+                        raise _ModeRecoveryError(
+                            f"Settings backup {prev_bak.name} was modified after "
+                            "installation; restore the original backup and retry revert."
+                        )
+                cur_doc = prev_doc
+                cur_stamp = prev_s
+                cur_bytes = prev_raw
+
         orig_mode_marker = (
             current["env"].get(_INSTALLED_MODE_KEY)
             if isinstance(current.get("env"), dict)
@@ -1636,13 +1779,8 @@ def _surgical_revert_claude_code(
                 # its current routing provenance without clobbering any restored
                 # active 5-field permission ownership record.
                 cur_env[_INSTALLED_MODE_KEY] = preserved_marker
-            if (
-                openai_backfill_marker is not None
-                and isinstance(cur_env, dict)
-                and _owns_openai_base_url(cur_env)
-                and _INSTALLED_OPENAI_ROUTE_KEY not in cur_env
-            ):
-                cur_env[_INSTALLED_OPENAI_ROUTE_KEY] = openai_backfill_marker
+            if isinstance(cur_env, dict):
+                _ensure_surviving_openai_provenance(cur_env)
             if current != before_current:
                 if before_ev is not None and _mode_evidence(current) is None:
                     _backup_settings(target, expected_bytes=expected_bytes)
@@ -1682,20 +1820,15 @@ def _surgical_revert_claude_code(
                 changes.append(f"removed env.{key}")
         # Keep Claude's undo position independent of surviving OpenAI routing.
         # Only preserve Claude provenance when Claude routing itself remains
-        # active without a marker; pin pre-R13 surviving OpenAI routes via
-        # TOKENPAK_INSTALLED_OPENAI_ROUTE instead of hijacking Claude's marker.
+        # active without a marker; upgrade/backfill surviving OpenAI provenance
+        # via TOKENPAK_INSTALLED_OPENAI_ROUTE without hijacking Claude's marker.
         if (
             preserved_marker is not None
             and _INSTALLED_MODE_KEY not in cur_env
             and _owns_base_url(cur_env)
         ):
             cur_env[_INSTALLED_MODE_KEY] = preserved_marker
-        if (
-            openai_backfill_marker is not None
-            and _owns_openai_base_url(cur_env)
-            and _INSTALLED_OPENAI_ROUTE_KEY not in cur_env
-        ):
-            cur_env[_INSTALLED_OPENAI_ROUTE_KEY] = openai_backfill_marker
+        _ensure_surviving_openai_provenance(cur_env)
         if not cur_env and "env" not in original:
             current.pop("env", None)
 

@@ -605,6 +605,31 @@ def _openai_recorded_digests(settings: Dict[str, Any]) -> dict[str, str]:
     return dict(ev[1]) if ev is not None else {}
 
 
+def _verified_backup_digest(backup: Optional[Path], expected_bytes: Optional[bytes]) -> str:
+    """Compute backup digest from *expected_bytes* and verify *backup* matches on disk."""
+    if backup is None:
+        return "0"
+    canonical_bytes = b"{}" if expected_bytes is None else expected_bytes
+    try:
+        if backup.is_symlink() or not backup.is_file():
+            raise _SettingsChangedError(
+                f"Settings backup {backup.name} disappeared or changed before commit; "
+                "no changes were written."
+            )
+        actual_bytes = backup.read_bytes()
+    except _SettingsChangedError:
+        raise
+    except OSError as exc:
+        raise _SettingsChangedError(
+            f"Could not verify settings backup {backup.name} before commit: {exc}"
+        ) from exc
+    if actual_bytes != canonical_bytes:
+        raise _SettingsChangedError(
+            f"Settings backup {backup.name} changed after creation; no changes were written."
+        )
+    return hashlib.sha256(canonical_bytes).hexdigest()
+
+
 def _malformed_provenance_marker(settings: Dict[str, Any]) -> str | None:
     """Return key name if a present provenance receipt is malformed or contradictory."""
     env = settings.get("env")
@@ -620,6 +645,15 @@ def _malformed_provenance_marker(settings: Dict[str, Any]) -> str | None:
     if _INSTALLED_OPENAI_ROUTE_KEY in env:
         if _openai_route_evidence(settings) is None:
             return _INSTALLED_OPENAI_ROUTE_KEY
+    # R15-B4: Reject cross-receipt digest contradictions where Claude and OpenAI
+    # provenance markers reference the same backup stamp with different digests.
+    if _INSTALLED_MODE_KEY in env and _INSTALLED_OPENAI_ROUTE_KEY in env:
+        claude_digests = _all_recorded_digests(settings)
+        openai_digests = _openai_recorded_digests(settings)
+        for stamp, c_hash in claude_digests.items():
+            o_hash = openai_digests.get(stamp)
+            if o_hash is not None and o_hash != c_hash:
+                return _INSTALLED_OPENAI_ROUTE_KEY
     return None
 
 
@@ -711,6 +745,7 @@ def _advance_route_record(
     *,
     integrating: bool = False,
     settings_path: Optional[Path] = None,
+    backup_digest: Optional[str] = None,
 ) -> None:
     """Preserve the route undo chain independently of permission ownership."""
     _retire_stale_mode(settings)
@@ -730,11 +765,13 @@ def _advance_route_record(
             settings,
             record[0],
             stamp,
-            backup_digest=_backup_digest(backup),
+            backup_digest=backup_digest if backup_digest is not None else _backup_digest(backup),
             settings_path=settings_path,
         )
     else:
-        settings["env"][_INSTALLED_MODE_KEY] = f"route:{stamp}"
+        settings["env"][_INSTALLED_MODE_KEY] = _format_route_marker_with_digest(
+            backup, backup_digest=backup_digest
+        )
 
 
 def _previous_route(env: Dict[str, Any], original: Optional[Dict[str, Any]]) -> None:
@@ -759,8 +796,138 @@ _UNKNOWN_MODE_NOTE = (
 )
 
 
+def _read_cached_backup(
+    backup: Path,
+    snapshot_cache: Optional[dict[str, tuple[Dict[str, Any], bytes, str]]] = None,
+) -> tuple[Dict[str, Any], bytes, str]:
+    """Read a regular settings backup once per phase using *snapshot_cache*."""
+    from .uninstall import _evidence_key
+
+    key = _evidence_key(backup.name)
+    if snapshot_cache is not None and key in snapshot_cache:
+        return snapshot_cache[key]
+    if backup.is_symlink() or not backup.is_file():
+        raise _ModeRecoveryError(
+            f"permissions.defaultMode unchanged. Restore unavailable {backup.name} and retry."
+        )
+    doc, raw_bytes = _load_settings_snapshot(backup)
+    if raw_bytes is None:
+        raise _ModeRecoveryError(
+            f"permissions.defaultMode unchanged. Restore unavailable {backup.name} and retry."
+        )
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    if snapshot_cache is not None:
+        snapshot_cache[key] = (doc, raw_bytes, digest)
+    return doc, raw_bytes, digest
+
+
+def _validate_mode_origin_chain(
+    settings: Dict[str, Any],
+    *,
+    settings_path: Optional[Path] = None,
+    snapshot_cache: Optional[dict[str, tuple[Dict[str, Any], bytes, str]]] = None,
+) -> tuple[Dict[str, Any], Optional[bytes]]:
+    """Verify a 5-field mode record's claimed origin against the linked backup chain.
+
+    Returns ``(origin_doc, origin_bytes)`` for ``first_stamp`` (or ``({}, None)``
+    when ``first_stamp == "0"``). Raises ``_ModeRecoveryError`` if the linked
+    backup chain contradicts ``first_stamp`` / ``first_hash`` (e.g. forged
+    ``first == latest`` hiding an earlier active mode record, or forged
+    ``first == 0`` hiding pre-existing settings).
+    """
+    ev = _mode_evidence(settings)
+    if ev is None:
+        return {}, None
+    _mode, first, latest, first_hash, latest_hash = ev
+    if latest == "0":
+        return {}, None
+    path = settings_path if settings_path is not None else _settings_path()
+    hop = latest
+    expected_hop_hash: Optional[str] = latest_hash
+    seen: set[str] = set()
+    while True:
+        if hop in seen:
+            raise _ModeRecoveryError(
+                f"permissions.defaultMode unchanged. Backup cycle at {path.name}.bak.{hop}; "
+                "refusing automatic recovery."
+            )
+        seen.add(hop)
+        backup = path.with_name(f"{path.name}.bak.{hop}")
+        try:
+            doc, raw_bytes, actual_digest = _read_cached_backup(backup, snapshot_cache)
+        except _ModeRecoveryError:
+            raise
+        except (ClaudeSettingsError, OSError, RecursionError, TypeError, ValueError) as exc:
+            raise _ModeRecoveryError(
+                f"permissions.defaultMode unchanged. Repair unreadable {backup.name} and retry."
+            ) from exc
+        bad_marker = _malformed_provenance_marker(doc)
+        if bad_marker is not None:
+            raise _ModeRecoveryError(
+                f"permissions.defaultMode unchanged. Malformed {bad_marker} in {backup.name}; "
+                "refusing automatic recovery."
+            )
+        if expected_hop_hash is not None and actual_digest != expected_hop_hash:
+            raise _ModeRecoveryError(
+                f"permissions.defaultMode unchanged. Backup {backup.name} was modified "
+                "after installation; restore the original backup and retry."
+            )
+        if hop == first:
+            if actual_digest != first_hash:
+                raise _ModeRecoveryError(
+                    f"permissions.defaultMode unchanged. Backup {backup.name} was modified "
+                    "after installation; restore the original backup and retry."
+                )
+            orig_ev = _mode_evidence(doc)
+            orig_perms = doc.get("permissions")
+            if (
+                orig_ev is not None
+                and isinstance(orig_perms, dict)
+                and orig_perms.get("defaultMode") == orig_ev[0]
+            ):
+                raise _ModeRecoveryError(
+                    f"permissions.defaultMode unchanged. Backup {backup.name} still carries "
+                    f"an active permission ownership record, contradicting claimed origin "
+                    f"{first}; refusing automatic recovery."
+                )
+            return doc, raw_bytes
+
+        doc_ev = _mode_evidence(doc)
+        doc_perms = doc.get("permissions")
+        if (
+            doc_ev is None
+            or not isinstance(doc_perms, dict)
+            or doc_perms.get("defaultMode") != doc_ev[0]
+            or doc_ev[1] != first
+            or doc_ev[3] != first_hash
+        ):
+            raise _ModeRecoveryError(
+                f"permissions.defaultMode unchanged. Claimed permission origin {first} "
+                f"contradicts backup history at {backup.name}; refusing automatic recovery."
+            )
+        next_hop = doc_ev[2]
+        next_hash = doc_ev[4]
+        if next_hop == "0":
+            if first != "0":
+                raise _ModeRecoveryError(
+                    f"permissions.defaultMode unchanged. Claimed permission origin {first} "
+                    f"contradicts zero-origin history at {backup.name}; refusing automatic recovery."
+                )
+            return {}, None
+        if int(next_hop) >= int(hop):
+            raise _ModeRecoveryError(
+                f"permissions.defaultMode unchanged. Non-monotonic backup chain at {backup.name}; "
+                "refusing automatic recovery."
+            )
+        hop = next_hop
+        expected_hop_hash = next_hash
+
+
 def _has_legacy_mode_in_chain(
-    settings: Dict[str, Any], *, settings_path: Optional[Path] = None
+    settings: Dict[str, Any],
+    *,
+    settings_path: Optional[Path] = None,
+    snapshot_cache: Optional[dict[str, tuple[Dict[str, Any], bytes, str]]] = None,
 ) -> bool:
     """Return True if *settings* or any backup along its ``route:`` chain has a legacy mode record."""
     if _legacy_unverified_mode_record(settings) is not None:
@@ -774,17 +941,20 @@ def _has_legacy_mode_in_chain(
         seen.add(stamp)
         backup = path.with_name(f"{path.name}.bak.{stamp}")
         try:
-            if backup.is_symlink() or not backup.is_file():
-                return False
-            cur = _load_settings_for_update(backup)
-        except (OSError, ClaudeSettingsError, RecursionError):
+            cur, _raw, _digest = _read_cached_backup(backup, snapshot_cache)
+        except (_ModeRecoveryError, OSError, ClaudeSettingsError, RecursionError):
             return False
         if _legacy_unverified_mode_record(cur) is not None:
             return True
     return False
 
 
-def _route_mode_note(settings: Dict[str, Any], *, settings_path: Optional[Path] = None) -> str:
+def _route_mode_note(
+    settings: Dict[str, Any],
+    *,
+    settings_path: Optional[Path] = None,
+    snapshot_cache: Optional[dict[str, tuple[Dict[str, Any], bytes, str]]] = None,
+) -> str:
     """Follow only this route's backups for a warning, never for permission ownership."""
     if _legacy_unverified_mode_record(settings) is not None:
         return _UNKNOWN_MODE_NOTE
@@ -798,11 +968,11 @@ def _route_mode_note(settings: Dict[str, Any], *, settings_path: Optional[Path] 
             return ""
         backup = path.with_name(f"{path.name}.bak.{stamp}")
         try:
-            if stamp in seen or backup.is_symlink() or not backup.is_file():
+            if stamp in seen:
                 return _UNKNOWN_MODE_NOTE
             seen.add(stamp)
-            settings = _load_settings_for_update(backup)
-        except (OSError, ClaudeSettingsError, RecursionError):
+            settings, _raw, _digest = _read_cached_backup(backup, snapshot_cache)
+        except (_ModeRecoveryError, OSError, ClaudeSettingsError, RecursionError):
             return _UNKNOWN_MODE_NOTE
         if _legacy_unverified_mode_record(settings) is not None:
             return _UNKNOWN_MODE_NOTE
@@ -827,6 +997,7 @@ def _undo_integrated_mode(
     *,
     backup_bytes: Optional[bytes] = None,
     settings_path: Optional[Path] = None,
+    snapshot_cache: Optional[dict[str, tuple[Dict[str, Any], bytes, str]]] = None,
 ) -> str:
     """Undo the latest apply for --revert, or the whole integration for uninstall."""
     ev = _mode_evidence(settings)
@@ -835,7 +1006,9 @@ def _undo_integrated_mode(
     if not ev:
         if _route_stamp(settings) is not None:
             assert isinstance(env, dict)
-            note = _route_mode_note(settings)
+            note = _route_mode_note(
+                settings, settings_path=settings_path, snapshot_cache=snapshot_cache
+            )
             _previous_route(env, original)
             return note
         if _legacy_unverified_mode_record(settings) is not None:
@@ -869,32 +1042,25 @@ def _undo_integrated_mode(
         _previous_route(env, original)
         return "kept the user's later permission setting"
 
+    path = settings_path if settings_path is not None else _settings_path()
+    # R15-B5: Validate the claimed permission origin (first_stamp/first_hash)
+    # against the linked backup chain before restoring permissions.
+    local_cache: dict[str, tuple[Dict[str, Any], bytes, str]] = (
+        snapshot_cache if snapshot_cache is not None else {}
+    )
+    if reverting and latest_stamp != "0" and backup_bytes is not None:
+        from .uninstall import _evidence_key
+
+        latest_bak_key = _evidence_key(f"{path.name}.bak.{latest_stamp}")
+        local_cache.setdefault(
+            latest_bak_key,
+            (original, backup_bytes, hashlib.sha256(backup_bytes).hexdigest()),
+        )
+    origin_doc, _origin_raw = _validate_mode_origin_chain(
+        settings, settings_path=path, snapshot_cache=local_cache
+    )
     if not reverting:
-        original = {}
-        if stamp != "0":
-            path = settings_path if settings_path is not None else _settings_path()
-            backup = path.with_name(f"{path.name}.bak.{stamp}")
-            try:
-                if not backup.is_file() or backup.is_symlink():
-                    raise _ModeRecoveryError(
-                        f"permissions.defaultMode unchanged. Restore unavailable {backup.name} and retry uninstall."
-                    )
-                raw_backup = backup.read_bytes()
-                # Missing files must never be interpreted as empty backups.
-                original = json.loads(raw_backup)
-                if not isinstance(original, dict):
-                    raise TypeError("invalid settings backup")
-                if hashlib.sha256(raw_backup).hexdigest() != first_hash:
-                    raise _ModeRecoveryError(
-                        f"permissions.defaultMode unchanged. Backup {backup.name} was modified "
-                        "after installation; restore the original backup and retry uninstall."
-                    )
-            except _ModeRecoveryError:
-                raise
-            except (OSError, TypeError, json.JSONDecodeError, UnicodeError) as exc:
-                raise _ModeRecoveryError(
-                    f"permissions.defaultMode unchanged. Repair unreadable {backup.name} and retry uninstall."
-                ) from exc
+        original = origin_doc
     prior_permissions = original.get("permissions", {})
     if not isinstance(prior_permissions, dict) or (
         "defaultMode" in prior_permissions and not isinstance(prior_permissions["defaultMode"], str)
@@ -909,7 +1075,9 @@ def _undo_integrated_mode(
     previous = original.get("permissions")
     legacy_tail = (
         f"; {_UNKNOWN_MODE_NOTE}"
-        if _has_legacy_mode_in_chain(original, settings_path=settings_path)
+        if _has_legacy_mode_in_chain(
+            original, settings_path=settings_path, snapshot_cache=local_cache
+        )
         else ""
     )
     if isinstance(previous, dict) and "defaultMode" in previous:
@@ -1108,7 +1276,14 @@ def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[st
                 settings_p, record_missing=record_missing, expected_bytes=expected_bytes
             )
             try:
-                _advance_route_record(settings, backup, integrating=True, settings_path=settings_p)
+                bak_digest = _verified_backup_digest(backup, expected_bytes)
+                _advance_route_record(
+                    settings,
+                    backup,
+                    integrating=True,
+                    settings_path=settings_p,
+                    backup_digest=bak_digest,
+                )
             except BaseException:
                 if record_missing and backup is not None:
                     backup.unlink(missing_ok=True)
@@ -1117,6 +1292,7 @@ def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[st
             # Preserve the pre-retirement 5-field mode record (and its backup
             # digests) in the active interval without advancing the route pointer.
             backup = _backup_settings(settings_p, expected_bytes=expected_bytes)
+            _verified_backup_digest(backup, expected_bytes)
         try:
             _atomic_write_settings(settings, settings_p, expected_bytes=expected_bytes)
         except BaseException:
