@@ -570,11 +570,28 @@ def _parse_route_marker(raw: Any) -> tuple[str, dict[str, str]] | None:
     return None
 
 
+def _parse_route_marker_stamps(raw: Any) -> frozenset[str]:
+    """Return all backup stamp(s) referenced by a valid ``route:...`` marker, including ``'0'``."""
+    if _parse_route_marker(raw) is None:
+        return frozenset()
+    parts = raw.split(":")
+    if len(parts) == 5:
+        return frozenset({parts[1], parts[3]})
+    return frozenset({parts[1]})
+
+
 def _route_evidence(settings: Dict[str, Any]) -> tuple[str, dict[str, str]] | None:
     """Parse Claude ``route:...`` provenance receipt."""
     env = settings.get("env")
     raw = env.get(_INSTALLED_MODE_KEY) if isinstance(env, dict) else None
     return _parse_route_marker(raw)
+
+
+def _route_stamps(settings: Dict[str, Any]) -> frozenset[str]:
+    """Return all backup stamps (including explicit ``'0'`` origin) from Claude ``route:...``."""
+    env = settings.get("env")
+    raw = env.get(_INSTALLED_MODE_KEY) if isinstance(env, dict) else None
+    return _parse_route_marker_stamps(raw)
 
 
 def _route_stamp(settings: Dict[str, Any]) -> str | None:
@@ -588,6 +605,13 @@ def _openai_route_evidence(settings: Dict[str, Any]) -> tuple[str, dict[str, str
     env = settings.get("env")
     raw = env.get(_INSTALLED_OPENAI_ROUTE_KEY) if isinstance(env, dict) else None
     return _parse_route_marker(raw)
+
+
+def _openai_route_stamps(settings: Dict[str, Any]) -> frozenset[str]:
+    """Return all backup stamps (including explicit ``'0'`` origin) from OpenAI ``route:...``."""
+    env = settings.get("env")
+    raw = env.get(_INSTALLED_OPENAI_ROUTE_KEY) if isinstance(env, dict) else None
+    return _parse_route_marker_stamps(raw)
 
 
 def _openai_route_stamp(settings: Dict[str, Any]) -> str | None:
