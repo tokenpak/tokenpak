@@ -1873,3 +1873,250 @@ def test_dr2_r7_prefix_hook_cancel_with_text_strips_directive(rig, monkeypatch: 
     assert (r.holds, len(r.sent)) == ([], 1)
     assert b"[TPK:" not in r.sent[0]
     assert _sent_user_content(r.sent[0]) == "[VAULT_CTX] Short question."
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 8 regressions: wrapped cross-model merged replies must verify
+# removal of the specific final-model recognized directive before admission
+# (for both direct forwarding and stored-hold creation/replay), and fail
+# closed whenever removal cannot be established.
+# ---------------------------------------------------------------------------
+
+
+def _model_switch_hook(
+    active: dict[str, bool],
+    *,
+    target_model: str = "gpt-4o",
+    prefix_blocks: bool = False,
+):
+    def hook(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+        if not active["on"]:
+            return body, 100, 100, 0
+        data = json.loads(body)
+        if data.get("model") == "gpt-4o-mini":
+            data["model"] = target_model
+        if prefix_blocks and isinstance(data.get("messages"), list) and data["messages"]:
+            last = data["messages"][-1]
+            if isinstance(last.get("content"), list):
+                for blk in last["content"]:
+                    if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                        blk["text"] = "[VAULT_CTX] " + blk["text"]
+        return json.dumps(data).encode(), 100, 100, 0
+
+    return hook
+
+
+def _merged_blocks_request(
+    first_block: str,
+    second_block: str,
+    *,
+    model: str = "gpt-4o-mini",
+) -> dict[str, Any]:
+    req = _request(model=model)
+    req["messages"][-1]["content"] = [
+        {"type": "text", "text": first_block},
+        {"type": "text", "text": second_block},
+    ]
+    return req
+
+
+@pytest.mark.parametrize("swept", [False, True], ids=["unswept", "swept"])
+def test_dr2_r8_cross_model_merged_allow_once_reroute_off_strips_directive(
+    rig, monkeypatch: pytest.MonkeyPatch, swept: bool
+):
+    """Reroute off + original ceiling + merged allow=once across model switch strips both."""
+    import sqlite3
+    from contextlib import closing
+
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    active = {"on": False}
+    r = rig(_model_switch_hook(active))
+
+    first_req = _request("Original report.", model="gpt-4o")
+    first = _error(r.post(first_req))
+    assert first["type"] == SOFT
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+    if swept:
+        assert PendingStore(str(r.dir / "guard.db")).expire_old() == 1
+
+    active["on"] = True
+    merged = _merged_blocks_request(
+        "[TPK: max=$5] " + first_req["messages"][-1]["content"],
+        "[TPK: allow=once] go",
+        model="gpt-4o-mini",
+    )
+    resp = r.post(merged)
+    assert resp.status_code == 200
+    assert r.holds == ["consumed"]
+    assert len(r.sent) == 1
+    assert b"[TPK:" not in r.sent[0]
+    assert b"[TIP:" not in r.sent[0]
+    sent_json = json.loads(r.sent[0])
+    assert sent_json["model"] == "gpt-4o"
+    assert sent_json["messages"][-1]["content"][1]["text"] == "go"
+
+
+@pytest.mark.parametrize("mode", ["advise", "off"])
+@pytest.mark.parametrize("swept", [False, True], ids=["unswept", "swept"])
+def test_dr2_r8_cross_model_merged_allow_once_advise_strips_directive(
+    rig, monkeypatch: pytest.MonkeyPatch, mode: str, swept: bool
+):
+    """Plain original + merged allow=once across model switch never leaks [TPK:] (advise/off)."""
+    import sqlite3
+    from contextlib import closing
+
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    active = {"on": False}
+    r = rig(_model_switch_hook(active))
+
+    first_req = _request("Original report.", model="gpt-4o")
+    first = _error(r.post(first_req))
+    assert first["type"] == SOFT
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+    if swept:
+        assert PendingStore(str(r.dir / "guard.db")).expire_old() == 1
+
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+    active["on"] = True
+    merged = _merged_blocks_request(
+        first_req["messages"][-1]["content"],
+        "[TPK: allow=once] go",
+        model="gpt-4o-mini",
+    )
+    resp = r.post(merged)
+    assert resp.status_code == 200
+    assert r.holds == ["consumed"]
+    assert len(r.sent) == 1
+    assert b"[TPK:" not in r.sent[0]
+    assert b"[TIP:" not in r.sent[0]
+    sent_json = json.loads(r.sent[0])
+    assert sent_json["model"] == "gpt-4o"
+    assert sent_json["messages"][-1]["content"][1]["text"] == "go"
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("swept", [False, True], ids=["unswept", "swept"])
+def test_dr2_r8_cross_model_merged_ceiling_hold_and_replay_strip_directive(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, swept: bool
+):
+    """Reroute off + original ceiling + merged max=2k_tokens stores and replays clean bytes."""
+    import sqlite3
+    from contextlib import closing
+
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    active = {"on": False}
+    r = rig(_model_switch_hook(active))
+
+    first_req = _request("Original report.", model="gpt-4o")
+    first = _error(r.post(first_req))
+    assert first["type"] == SOFT
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+    if swept:
+        assert PendingStore(str(r.dir / "guard.db")).expire_old() == 1
+
+    active["on"] = True
+    merged = _merged_blocks_request(
+        "[TPK: max=$5] " + first_req["messages"][-1]["content"],
+        "[TPK: max=2k_tokens] Translate the new report.",
+        model="gpt-4o-mini",
+    )
+    resp = r.post(merged)
+    error = _error(resp)
+    assert error["type"] == SOFT
+    assert error["reason"] == "projected_exceeds_tip_ceiling"
+    assert error["pending_id"] != first["pending_id"]
+    assert sorted(r.holds) == ["discarded", "pending"]
+    assert r.sent == []
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        (new_blob,) = db.execute(
+            "SELECT raw_request_blob FROM pending_requests WHERE pending_id = ?",
+            (error["pending_id"],),
+        ).fetchone()
+    new_stored = gzip.decompress(new_blob)
+    assert b"[TPK:" not in new_stored
+    assert b"[TIP:" not in new_stored
+    stored_json = json.loads(new_stored)
+    assert stored_json["model"] == "gpt-4o"
+    assert stored_json["messages"][-1]["content"][1]["text"] == "Translate the new report."
+
+    yes = r.post(_request(messages=[{"role": "user", "content": "yes"}], model="gpt-4o"))
+    assert yes.status_code == 200
+    assert sorted(r.holds) == ["consumed", "discarded"]
+    assert r.sent == [new_stored]
+    assert b"[TPK:" not in r.sent[0]
+
+
+@pytest.mark.parametrize(
+    ("mode", "first_prefix", "second_block"),
+    [
+        ("off", "[TPK: max=$5] ", "[TPK: allow=once] go"),
+        ("advise", "", "[TPK: allow=once] go"),
+        ("off", "[TPK: max=$5] ", "[TPK: max=2k_tokens] Translate the new report."),
+    ],
+    ids=["off-ceiling-allow-once", "advise-plain-allow-once", "off-ceiling-max-tokens"],
+)
+def test_dr2_r8_cross_model_merged_buried_directive_fails_closed(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    first_prefix: str,
+    second_block: str,
+):
+    """When a hook buries a final-model merged directive mid-text, admission fails closed."""
+    import sqlite3
+    from contextlib import closing
+
+    _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, prefix_blocks=True))
+
+    first_req = _request("Original report.", model="gpt-4o")
+    first = _error(r.post(first_req))
+    assert first["type"] == SOFT
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+        db.commit()
+
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+    active["on"] = True
+    merged = _merged_blocks_request(
+        first_prefix + first_req["messages"][-1]["content"],
+        second_block,
+        model="gpt-4o-mini",
+    )
+    resp = r.post(merged)
+    assert resp.status_code == 402
+    assert r.sent == []
+    # Only the original expired hold row may exist — never a tainted new hold or consumption.
+    assert r.holds == ["pending"]
+    assert "consumed" not in r.holds

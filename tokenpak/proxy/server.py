@@ -3157,6 +3157,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sg_custom_evaluate = None
         _sg_wrapped_command = None
         _sg_tx_stripped = False
+        _sg_pre_stripped: tuple[tuple[int, Any], ...] = ()
         _sg_session = ""
         _sg_durable_guard = False
         _sg_inbound_model = ""
@@ -3474,17 +3475,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             # TokenPakGuard was disabled or did not strip the leading
                             # [TIP: reroute=skip] directive; strip it before upstream send.
                             try:
-                                from tokenpak.proxy.tokenpak_guard.tip_header import (
-                                    parse_and_strip_tip_header as _rr_strip_tip,
+                                from tokenpak.proxy.tokenpak_guard.directive import (
+                                    _parse_and_strip_directive_with_removed as _rr_strip_tip,
                                 )
 
                                 # A merged reply lookup can start after the first
                                 # block. Still strip a leading control on a forward.
                                 if _sg_wrapped_command is not None and _before.stripped != body:
                                     _rr_stripped = _before.stripped
+                                    _rr_removed = _before.stripped_directives
                                 else:
-                                    _, _rr_stripped = _rr_strip_tip(body)
+                                    _, _rr_stripped, _rr_removed = _rr_strip_tip(body)
                                 if _rr_stripped != body:
+                                    _sg_pre_stripped = _rr_removed
                                     _directive_stripped = True
                                     if _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP):
                                         if Transform.TPK_DIRECTIVE_STRIP not in _applied_transforms:
@@ -3810,6 +3813,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # so Phase 3 keeps its exact original-body and stripped-body DLP path.
             _sg_pre_tx_orig = None
             _sg_pre_tx_stripped = None
+            _sg_pre_tx_removed: tuple[tuple[int, Any], ...] = ()
             if (
                 _sg_custom_evaluate is not None
                 and _sg_wrapped_command is None
@@ -3836,6 +3840,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if _sg_pre_tx.limits.cfg.enabled and _sg_pre_tx.stripped != body:
                     _sg_pre_tx_orig = body
                     _sg_pre_tx_stripped = _sg_pre_tx.stripped
+                    _sg_pre_tx_removed = _sg_pre_tx.stripped_directives
                     body = _sg_pre_tx_stripped
 
             if _is_byte_preserved:
@@ -4007,6 +4012,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     body = _sg_pre_tx_orig
                 else:
                     _sg_tx_stripped = True
+                    _sg_pre_stripped = _sg_pre_tx_removed
                     _directive_stripped = True
                     if _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP):
                         if Transform.TPK_DIRECTIVE_STRIP not in _applied_transforms:
@@ -4314,15 +4320,27 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     if not isinstance(_sg_bodies, _sg_mod.GuardOutcome):
                         if _sg_wrapped_command is not None:
                             _sg_bodies = _sg_bodies.after_strip(
-                                _sg_wrapped_command, body, stripped=True, reroute_stripped=True
+                                _sg_wrapped_command,
+                                body,
+                                stripped=bool(_sg_pre_stripped),
+                                reroute_stripped=True,
+                                pre_stripped=_sg_pre_stripped,
                             )
                         elif _sg_tx_stripped:
                             _sg_bodies = _sg_bodies.after_strip(
-                                _sg_received, body, stripped=True, reroute_stripped=False
+                                _sg_received,
+                                body,
+                                stripped=True,
+                                reroute_stripped=False,
+                                pre_stripped=_sg_pre_stripped,
                             )
                         elif body != _sg_received:
                             _sg_bodies = _sg_bodies.after_strip(
-                                _sg_received, body, stripped=False, reroute_stripped=False
+                                _sg_received,
+                                body,
+                                stripped=False,
+                                reroute_stripped=False,
+                                pre_stripped=(),
                             )
                         _sg_wrapped_hold = _sg_bodies.held is not None
                         _sg_wrapped_local = _sg_bodies.local_reply

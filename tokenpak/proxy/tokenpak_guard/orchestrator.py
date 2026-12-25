@@ -114,7 +114,7 @@ class _ReplacedRun:
     before_replay: Optional[Callable[[InboundGuardContext], Optional[GuardOutcome]]] = None
     final_body: Optional[bytes] = None
     reroute_stripped: bool = False
-    directive_stripped: bool = False
+    verified_stripped: Optional[tuple[tuple[int, tuple[Any, ...]], ...]] = None
 
 
 # While the proxy runs a replaced ``evaluate``: the body, model, session and
@@ -257,6 +257,7 @@ class InboundGuardContext:
     resent_hold: bool = False
     cross_merged_directive: Optional[TIPDirective] = None
     cross_merged_held_blob: bytes = b""
+    inbound_stripped: tuple[tuple[int, tuple[Any, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -476,6 +477,15 @@ def _resolve_pending_step(
         )
 
 
+def _removed_keys(
+    removed: tuple[tuple[int, TIPDirective], ...],
+) -> tuple[tuple[int, tuple[Any, ...]], ...]:
+    """Canonical ``(slot_index, directive_identity)`` keys for stripped directives."""
+    from .directive import _directive_identity
+
+    return tuple((slot, _directive_identity(directive)) for slot, directive in removed)
+
+
 def _inbound_hold(
     store: PendingStore,
     approvals: ContextApprovals,
@@ -483,6 +493,8 @@ def _inbound_hold(
     model: str,
     session_id: str,
     headers: dict[str, str],
+    *,
+    removed_out: Optional[list[tuple[int, TIPDirective]]] = None,
 ) -> tuple[Optional[PendingRequest], bool, Optional[TIPDirective], bytes, int]:
     """The hold in scope, whether ``body`` resends its question, and :func:`_strip_inbound`.
 
@@ -492,14 +504,24 @@ def _inbound_hold(
     subagent = _subagent(headers)
     hold = None if subagent else store.latest_hold(session_id, model=model, headers=headers)
     if hold is None:
-        reply = _strip_inbound(body, None, 0)
-        if not subagent and _approves(*reply):
+        tip, stripped, reply_at, removed = _strip_inbound_detailed(body, None, 0)
+        if not subagent and _approves(tip, stripped, reply_at):
             hold = store.earlier_hold(session_id, headers)
         if hold is None:
-            return None, False, *reply
+            if removed_out is not None:
+                removed_out.extend(removed)
+            return None, False, tip, stripped, reply_at
     elif approvals.reply_used(scope_key(session_id, model, headers), _question(hold, body)):
-        return hold, True, *_strip_inbound(body, hold, 0)
-    return hold, False, *_strip_inbound(body, hold, reply_start(body, hold.raw_request_blob))
+        tip, stripped, reply_at, removed = _strip_inbound_detailed(body, hold, 0)
+        if removed_out is not None:
+            removed_out.extend(removed)
+        return hold, True, tip, stripped, reply_at
+    tip, stripped, reply_at, removed = _strip_inbound_detailed(
+        body, hold, reply_start(body, hold.raw_request_blob)
+    )
+    if removed_out is not None:
+        removed_out.extend(removed)
+    return hold, False, tip, stripped, reply_at
 
 
 def _approves(tip: Optional[TIPDirective], stripped: bytes, reply_at: int) -> bool:
@@ -512,17 +534,20 @@ def _approves(tip: Optional[TIPDirective], stripped: bytes, reply_at: int) -> bo
     )
 
 
-def _strip_inbound(
+def _strip_inbound_detailed(
     body: bytes, hold: Optional[PendingRequest], reply_at: int
-) -> tuple[Optional[TIPDirective], bytes, int]:
-    """Remove the control directive. Returns it, the body without it and the reply position."""
+) -> tuple[Optional[TIPDirective], bytes, int, tuple[tuple[int, TIPDirective], ...]]:
+    """Remove the control directive(s) and return ``(tip, body, reply_at, removed_slots)``."""
     tip_directive = None
     forward_body = body
+    removed: tuple[tuple[int, TIPDirective], ...] = ()
     failure = ""
     try:
-        from .tip_header import parse_and_strip_tip_header
+        from .directive import _parse_and_strip_directive_with_removed
 
-        tip_directive, forward_body = parse_and_strip_tip_header(body, reply_at)
+        tip_directive, forward_body, removed = _parse_and_strip_directive_with_removed(
+            body, reply_at
+        )
         if (
             reply_at
             and hold is not None
@@ -531,14 +556,25 @@ def _strip_inbound(
             and not (tip_directive and tip_directive.cancel)
             and parse_intent(forward_body, reply_at) == Intent.AMBIGUOUS
         ):
-            first, stripped = parse_and_strip_tip_header(forward_body)
+            first, stripped, fallback_removed = _parse_and_strip_directive_with_removed(
+                forward_body, 0
+            )
             if first is not None and not first.cancel:
                 reply_at, tip_directive, forward_body = 0, first, stripped
+                removed = removed + fallback_removed
     except ImportError:
         pass
     except Exception as e:
         failure = type(e).__name__
     _log_failure("TIP header parse", failure)
+    return tip_directive, forward_body, reply_at, removed
+
+
+def _strip_inbound(
+    body: bytes, hold: Optional[PendingRequest], reply_at: int
+) -> tuple[Optional[TIPDirective], bytes, int]:
+    """Remove the control directive. Returns it, the body without it and the reply position."""
+    tip_directive, forward_body, reply_at, _ = _strip_inbound_detailed(body, hold, reply_at)
     return tip_directive, forward_body, reply_at
 
 
@@ -566,7 +602,12 @@ class _EvaluatorBodies:
     released: list[PendingRequest] = field(default_factory=list)
     control: Optional[bytes] = field(default=None, repr=False)
     reroute_stripped: bool = field(default=False, repr=False)
-    directive_stripped: bool = field(default=False, repr=False)
+    stripped_directives: tuple[tuple[int, TIPDirective], ...] = field(default=(), repr=False)
+    reply_at: int = field(default=0, repr=False)
+    reply_hold_blob: bytes = field(default=b"", repr=False)
+    verified_stripped: Optional[tuple[tuple[int, tuple[Any, ...]], ...]] = field(
+        default=None, repr=False
+    )
 
     def after_strip(
         self,
@@ -575,6 +616,7 @@ class _EvaluatorBodies:
         *,
         stripped: bool = True,
         reroute_stripped: Optional[bool] = None,
+        pre_stripped: Optional[tuple[tuple[int, TIPDirective], ...]] = None,
     ) -> _EvaluatorBodies:
         """Keep the user's original reply private to the built-in evaluator.
 
@@ -582,32 +624,52 @@ class _EvaluatorBodies:
         ``original`` (pre-strip, pre-transform) so hold resolution (including
         concurrently created holds), expired-hold cancellation, session-grant
         revocation, and explicit ``cancel``/``estimate=on`` directives always
-        honor what the user actually wrote, while fresh admission uses
-        ``transformed`` (stripped and DLP-scanned).
+        honor what the user actually wrote, while fresh admission and new holds
+        use ``final`` after verifying that every directive recognized under the
+        final model has been removed.
         """
-        tip = self.limits.tip_directive
-        directive_stripped = stripped
-        if stripped:
-            final = transformed
-        else:
-            _, final, _ = _strip_inbound(transformed, None, 0)
-            if final != transformed:
-                directive_stripped = True
-            elif tip is not None and self.stripped != original:
-                from .directive import _strip_expected_merged_directive
+        from .directive import _directive_identity, _strip_expected_merged_directive
 
-                merged_stripped = _strip_expected_merged_directive(transformed, tip)
-                if merged_stripped is not None:
-                    final = merged_stripped
-                    directive_stripped = True
+        tip = self.limits.tip_directive
+        required = self.stripped_directives
+        if pre_stripped is None:
+            # Legacy callers passing only ``stripped=True/False`` without
+            # explicit slot provenance: treat ``stripped=True`` as having
+            # stripped the same directives already recognized here.
+            pre_keys = set(_removed_keys(required)) if stripped else set()
+        else:
+            pre_keys = set(_removed_keys(pre_stripped))
+
+        missing = [
+            (slot, directive)
+            for slot, directive in required
+            if (slot, _directive_identity(directive)) not in pre_keys
+        ]
+        final = transformed
+        all_verified = True
+        if missing:
+            tx_at = reply_start(final, self.reply_hold_blob) if self.reply_hold_blob else 0
+            for slot, directive in missing:
+                strip_at = tx_at if (self.reply_at > 0 and slot >= self.reply_at) else 0
+                stripped_next = _strip_expected_merged_directive(
+                    final, directive, reply_at=strip_at
+                )
+                if stripped_next is None:
+                    all_verified = False
+                    break
+                final = stripped_next
+        elif not stripped and not required:
+            # Guard against a hook injecting a synthetic leading [TPK: ...]
+            # directive onto a non-directive user turn.
+            _, final, _ = _strip_inbound(transformed, None, 0)
+
+        verified_stripped = _removed_keys(required) if all_verified else None
         expected = (
             self.expected
             if self.held is not None
             else (
                 final
-                if not stripped
-                and final != transformed
-                and not (tip and (tip.cancel or tip.estimate_only))
+                if final != transformed and not (tip and (tip.cancel or tip.estimate_only))
                 else None
             )
         )
@@ -617,7 +679,7 @@ class _EvaluatorBodies:
             expected=expected,
             control=original if self.limits.cfg.enabled else None,
             reroute_stripped=stripped if reroute_stripped is None else reroute_stripped,
-            directive_stripped=directive_stripped,
+            verified_stripped=verified_stripped,
         )
 
     def run(
@@ -644,7 +706,7 @@ class _EvaluatorBodies:
                 before_replay=before_replay,
                 final_body=final_body,
                 reroute_stripped=self.reroute_stripped,
-                directive_stripped=self.directive_stripped,
+                verified_stripped=self.verified_stripped,
             )
         )
         try:
@@ -699,12 +761,16 @@ def _evaluator_bodies(
     cfg = config or replace(load_config(), reservations_enabled=False)
     if not cfg.enabled:
         limits = _ReplayLimits(cfg, session_id, headers, None)
-        return _EvaluatorBodies(_strip_inbound(body, None, 0)[1], None, None, limits)
+        _, stripped, _, removed = _strip_inbound_detailed(body, None, 0)
+        return _EvaluatorBodies(stripped, None, None, limits, stripped_directives=removed)
     store = PendingStore(cfg.audit_db_path)
     approvals = ContextApprovals(store.path)
+    removed_list: list[tuple[int, TIPDirective]] = []
     hold, resent, tip, stripped, reply_at = _inbound_hold(
-        store, approvals, body, model, session_id, headers
+        store, approvals, body, model, session_id, headers, removed_out=removed_list
     )
+    removed = tuple(removed_list)
+    reply_hold_blob = hold.raw_request_blob if hold is not None else b""
     expired_hold = hold is not None and (hold.status != "pending" or hold.expires_at <= time.time())
     if expired_hold:
         hold = None
@@ -758,7 +824,16 @@ def _evaluator_bodies(
         if not local_reply and not resent and _approves(tip, stripped, reply_at):
             expected = hold.raw_request_blob
     limits = _ReplayLimits(cfg, session_id, headers, tip)
-    return _EvaluatorBodies(stripped, hold, expected, limits, local_reply=local_reply)
+    return _EvaluatorBodies(
+        stripped,
+        hold,
+        expected,
+        limits,
+        local_reply=local_reply,
+        stripped_directives=removed,
+        reply_at=reply_at,
+        reply_hold_blob=reply_hold_blob,
+    )
 
 
 def prepare_inbound(
@@ -792,9 +867,11 @@ def prepare_inbound(
     approvals = ContextApprovals(store.path)
     approval_key = scope_key(session_id, model, headers)
     session_scope_key = scope_key(session_id, "", headers)
+    inbound_removed_list: list[tuple[int, TIPDirective]] = []
     existing_pending, resent, tip_directive, forward_body, reply_at = _inbound_hold(
-        store, approvals, body, model, session_id, headers
+        store, approvals, body, model, session_id, headers, removed_out=inbound_removed_list
     )
+    inbound_stripped = _removed_keys(tuple(inbound_removed_list))
     any_no = bool(existing_pending and existing_pending.expires_at > time.time())
     if subagent and _tip_acts(tip_directive):
         tip_directive = _without_approval(tip_directive)
@@ -956,6 +1033,7 @@ def prepare_inbound(
             replay_from_directive=replay_from_directive,
             deferred_cancel=deferred_cancel,
             resent_hold=resent,
+            inbound_stripped=inbound_stripped,
         )
     )
 
@@ -2103,7 +2181,10 @@ def evaluate(
             return refusal
     final_body = ctx.forward_body
     if replaced is not None and replaced.final_body is not None and ctx.scope_replay is None:
-        if not replaced.directive_stripped and ctx.forward_body != ctx.raw_body:
+        if ctx.forward_body != ctx.raw_body and (
+            replaced.verified_stripped is None
+            or not set(ctx.inbound_stripped).issubset(set(replaced.verified_stripped))
+        ):
             from . import _fail_closed_outcome
 
             return _fail_closed_outcome(
