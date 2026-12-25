@@ -185,8 +185,13 @@ def _load_settings_snapshot(
         return {}, None
     try:
         raw = p.read_bytes()
+    except FileNotFoundError:
+        return {}, None
+    except OSError as exc:
+        raise ClaudeSettingsError(p, str(exc)) from exc
+    try:
         data = json.loads(raw)
-    except (OSError, ValueError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise ClaudeSettingsError(p, str(exc)) from exc
     if not isinstance(data, dict):
         raise ClaudeSettingsError(
@@ -501,13 +506,76 @@ def _mode_record(settings: Dict[str, Any]) -> tuple[str, str, str] | None:
     return (ev[0], ev[1], ev[2]) if ev is not None else None
 
 
-def _route_stamp(settings: Dict[str, Any]) -> str | None:
-    """A route-only receipt never grants ownership of a permission."""
+def _route_evidence(settings: Dict[str, Any]) -> tuple[str, dict[str, str]] | None:
+    """Parse ``route:<stamp>`` or digest-preserving ``route:<latest>:<h>[:<first>:<h1>]``."""
     env = settings.get("env")
     raw = env.get(_INSTALLED_MODE_KEY) if isinstance(env, dict) else None
-    if isinstance(raw, str) and raw.startswith("route:") and _valid_mode_stamp(raw[6:]):
-        return raw[6:]
+    if not isinstance(raw, str) or not raw.startswith("route:"):
+        return None
+    parts = raw.split(":")
+    if len(parts) == 2:
+        stamp = parts[1]
+        return (stamp, {}) if _valid_mode_stamp(stamp) else None
+    if len(parts) == 3:
+        latest, latest_hash = parts[1], parts[2]
+        if (
+            _valid_mode_stamp(latest)
+            and _valid_backup_digest(latest_hash)
+            and (latest == "0") == (latest_hash == "0")
+        ):
+            return latest, ({} if latest == "0" else {latest: latest_hash})
+        return None
+    if len(parts) == 5:
+        latest, latest_hash, first, first_hash = parts[1], parts[2], parts[3], parts[4]
+        if (
+            _valid_mode_stamp(latest)
+            and _valid_mode_stamp(first)
+            and _valid_backup_digest(latest_hash)
+            and _valid_backup_digest(first_hash)
+            and (latest == "0") == (latest_hash == "0")
+            and (first == "0") == (first_hash == "0")
+        ):
+            digests: dict[str, str] = {}
+            if latest != "0":
+                digests[latest] = latest_hash
+            if first != "0":
+                if first in digests and digests[first] != first_hash:
+                    return None
+                digests[first] = first_hash
+            return latest, digests
+        return None
     return None
+
+
+def _route_stamp(settings: Dict[str, Any]) -> str | None:
+    """A route-only receipt never grants ownership of a permission."""
+    ev = _route_evidence(settings)
+    return ev[0] if ev is not None else None
+
+
+def _format_retired_route_marker(ev: tuple[str, str, str, str, str]) -> str:
+    """Retire a verified 5-field mode record to a route marker without losing digests."""
+    _mode, first, latest, first_hash, latest_hash = ev
+    if first == latest:
+        return "route:0" if latest == "0" else f"route:{latest}:{latest_hash}"
+    return f"route:{latest}:{latest_hash}:{first}:{first_hash}"
+
+
+def _all_recorded_digests(settings: Dict[str, Any]) -> dict[str, str]:
+    """Return all nonzero backup SHA-256 digests recorded directly on *settings*."""
+    ev = _mode_evidence(settings)
+    if ev is not None:
+        _mode, first, latest, first_hash, latest_hash = ev
+        digests: dict[str, str] = {}
+        if latest != "0":
+            digests[latest] = latest_hash
+        if first != "0":
+            digests[first] = first_hash
+        return digests
+    route_ev = _route_evidence(settings)
+    if route_ev is not None:
+        return dict(route_ev[1])
+    return {}
 
 
 def _routing_backup_stamp(settings: Dict[str, Any]) -> str | None:
@@ -553,10 +621,10 @@ def _record_integrated_mode(
 
 def _retire_stale_mode(settings: Dict[str, Any]) -> None:
     """An observed user edit permanently ends ownership for this apply."""
-    record = _mode_record(settings)
+    ev = _mode_evidence(settings)
     perms = settings.get("permissions")
-    if record and (not isinstance(perms, dict) or perms.get("defaultMode") != record[0]):
-        settings["env"][_INSTALLED_MODE_KEY] = f"route:{record[2]}"
+    if ev and (not isinstance(perms, dict) or perms.get("defaultMode") != ev[0]):
+        settings["env"][_INSTALLED_MODE_KEY] = _format_retired_route_marker(ev)
 
 
 def _advance_route_record(
@@ -599,10 +667,12 @@ def _previous_route(env: Dict[str, Any], original: Optional[Dict[str, Any]]) -> 
             # Preserve legacy permission uncertainty and its pinned backup stamp.
             env[_INSTALLED_MODE_KEY] = original["env"][_INSTALLED_MODE_KEY]
             return
-        previous = _mode_record(original)
-        stamp = previous[2] if previous else _route_stamp(original)
-        if stamp is not None:
-            env[_INSTALLED_MODE_KEY] = f"route:{stamp}"
+        previous_ev = _mode_evidence(original)
+        if previous_ev is not None:
+            env[_INSTALLED_MODE_KEY] = _format_retired_route_marker(previous_ev)
+            return
+        if _route_evidence(original) is not None:
+            env[_INSTALLED_MODE_KEY] = original["env"][_INSTALLED_MODE_KEY]
 
 
 _UNKNOWN_MODE_NOTE = (
@@ -851,28 +921,21 @@ def _verify_retained_backup_digest(
     stamp: str,
     backup_bytes: bytes,
 ) -> None:
-    """Enforce applicable 5-field backup digests (active or retired) before revert."""
+    """Enforce applicable active or retired backup digests before revert."""
     if stamp == "0":
         return
     actual_digest = hashlib.sha256(backup_bytes).hexdigest()
     bak_name = f"{settings_path.name}.bak.{stamp}"
 
-    def _check_ev(ev: tuple[str, str, str, str, str] | None) -> None:
-        if ev is None:
-            return
-        _m, first_s, latest_s, first_h, latest_h = ev
-        if latest_s == stamp and latest_h != actual_digest:
-            raise _ModeRecoveryError(
-                f"Settings backup {bak_name} was modified after installation; "
-                "restore the original backup and retry revert."
-            )
-        if first_s == stamp and first_h != actual_digest:
+    def _check_doc(doc: Dict[str, Any]) -> None:
+        recorded = _all_recorded_digests(doc).get(stamp)
+        if recorded is not None and recorded != actual_digest:
             raise _ModeRecoveryError(
                 f"Settings backup {bak_name} was modified after installation; "
                 "restore the original backup and retry revert."
             )
 
-    _check_ev(_mode_evidence(current))
+    _check_doc(current)
 
     from .uninstall import _list_all_backups
 
@@ -907,7 +970,7 @@ def _verify_retained_backup_digest(
             raise _ModeRecoveryError(
                 f"Backup {cand.name} has an invalid 'env' field; cannot verify {bak_name}."
             )
-        _check_ev(_mode_evidence(cand_doc))
+        _check_doc(cand_doc)
 
 
 def configure_settings(mode: str = "cli", proxy_url: str = PROXY_URL) -> Dict[str, Any]:

@@ -1496,6 +1496,7 @@ def _surgical_revert_claude_code(
         _atomic_write_settings,
         _backup_settings,
         _claude_settings_lock,
+        _format_retired_route_marker,
         _legacy_unverified_mode_record,
         _load_settings_snapshot,
         _mode_evidence,
@@ -1504,7 +1505,7 @@ def _surgical_revert_claude_code(
         _undo_integrated_mode,
         _verify_retained_backup_digest,
     )
-    from tokenpak.cli.commands.uninstall import _owns_base_url
+    from tokenpak.cli.commands.uninstall import _is_default_claude_endpoint, _owns_base_url
 
     lock_ctx = nullcontext() if _locked_snapshot is not None else _claude_settings_lock(target)
     with lock_ctx:
@@ -1568,7 +1569,21 @@ def _surgical_revert_claude_code(
         if bak is not None and stamp is not None and stamp != "0" and backup_bytes is not None:
             _verify_retained_backup_digest(current, target, stamp, backup_bytes)
         before_current = deepcopy(current)
-        had_active_ev = _mode_evidence(current) is not None
+        before_ev = _mode_evidence(current)
+        orig_mode_marker = (
+            current["env"].get(_INSTALLED_MODE_KEY)
+            if isinstance(current.get("env"), dict)
+            else None
+        )
+        preserved_marker = (
+            _format_retired_route_marker(before_ev)
+            if before_ev is not None
+            else (
+                orig_mode_marker
+                if isinstance(orig_mode_marker, str)
+                else (f"route:{stamp}" if stamp is not None else None)
+            )
+        )
         changes: list[str] = []
         mode_note = _undo_integrated_mode(
             current, original, backup_bytes=backup_bytes, settings_path=target
@@ -1578,17 +1593,16 @@ def _surgical_revert_claude_code(
         cur_env = current.get("env")
         if not isinstance(cur_env, dict) or _INSTALLED_BASE_URL_KEY not in cur_env:
             if (
-                stamp is not None
+                preserved_marker is not None
                 and isinstance(cur_env, dict)
-                and _INSTALLED_MODE_KEY not in cur_env
                 and (_owns_base_url(cur_env) or _owns_openai_base_url(cur_env))
             ):
-                # Revert left a managed route active (e.g. default-proxy `setup`
-                # without TOKENPAK_INSTALLED_BASE_URL); preserve its routing
-                # provenance so uninstall never falls back to permission backups.
-                cur_env[_INSTALLED_MODE_KEY] = f"route:{stamp}"
+                # Revert did not remove the surviving managed route (e.g. default-proxy
+                # `setup` or `setup` + OpenAI without TOKENPAK_INSTALLED_BASE_URL); keep
+                # its current routing provenance rather than rolling it back or dropping it.
+                cur_env[_INSTALLED_MODE_KEY] = preserved_marker
             if current != before_current:
-                if had_active_ev and _mode_evidence(current) is None:
+                if before_ev is not None and _mode_evidence(current) is None:
                     _backup_settings(target, expected_bytes=expected_bytes)
                 _atomic_write_settings(
                     current, target, expected_bytes=expected_bytes, trailing_newline=True
@@ -1600,8 +1614,20 @@ def _surgical_revert_claude_code(
                 backup_path=str(bak) if bak else None,
             )
         owned = _owns_base_url(cur_env)
+        remaining_endpoint = (
+            orig_env.get("ANTHROPIC_BASE_URL") if owned else cur_env.get("ANTHROPIC_BASE_URL")
+        )
+        endpoint_source = orig_env if owned else cur_env
+        keep_record = (
+            _is_default_claude_endpoint(remaining_endpoint)
+            and _INSTALLED_BASE_URL_KEY in endpoint_source
+            and not _owns_base_url(endpoint_source)
+        )
         for key in ("ANTHROPIC_BASE_URL", _INSTALLED_BASE_URL_KEY, "TOKENPAK_PROFILE"):
             if key == "ANTHROPIC_BASE_URL" and not owned:
+                continue
+            if key == _INSTALLED_BASE_URL_KEY and keep_record:
+                cur_env[key] = endpoint_source[key]
                 continue
             if key == "TOKENPAK_PROFILE" and cur_env.get(key) not in MODE_PROFILE_MAP.values():
                 continue
@@ -1612,14 +1638,19 @@ def _surgical_revert_claude_code(
             elif key in cur_env:
                 cur_env.pop(key, None)
                 changes.append(f"removed env.{key}")
-        if (
-            stamp is not None
-            and _INSTALLED_MODE_KEY not in cur_env
-            and not _owns_base_url(cur_env)
-            and _owns_openai_base_url(cur_env)
-            and "OPENAI_BASE_URL" not in orig_env
-        ):
-            cur_env[_INSTALLED_MODE_KEY] = f"route:{stamp}"
+        if preserved_marker is not None:
+            openai_survives_unreverted = _owns_openai_base_url(
+                cur_env
+            ) and not _owns_openai_base_url(orig_env)
+            if openai_survives_unreverted:
+                if _mode_evidence(current) is not None and isinstance(orig_mode_marker, str):
+                    cur_env[_INSTALLED_MODE_KEY] = orig_mode_marker
+                else:
+                    cur_env[_INSTALLED_MODE_KEY] = preserved_marker
+            elif _INSTALLED_MODE_KEY not in cur_env and (
+                _owns_base_url(cur_env) or _owns_openai_base_url(cur_env)
+            ):
+                cur_env[_INSTALLED_MODE_KEY] = preserved_marker
         if not cur_env and "env" not in original:
             current.pop("env", None)
 

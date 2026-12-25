@@ -266,8 +266,6 @@ def _backup_envs(
     error sentinel so plan-to-apply verification detects disappearing, mutated,
     or newly appearing fallback backups.
     """
-    from . import install
-
     if prelisted is not None:
         stamped, legacy_paths = prelisted
     else:
@@ -292,35 +290,59 @@ def _backup_envs(
         try:
             is_sym = path.is_symlink()
             is_reg = path.is_file()
-            if is_sym or not is_reg:
-                if observed_out is not None:
-                    observed_out[key] = "<unavailable>"
-                if strict_listing and not is_sym and not path.exists():
-                    raise _AmbiguousRouteHistoryError(
-                        f"Cannot verify prior Claude Code route: backup {path.name} "
-                        f"disappeared during inspection. Restore {path.name} and retry "
-                        f"`tokenpak uninstall`."
-                    )
-                continue
-            doc, raw_bytes = install._load_settings_snapshot(path)
-        except _AmbiguousRouteHistoryError:
-            raise
-        except (install.ClaudeSettingsError, OSError, RecursionError):
+        except OSError:
             if observed_out is not None:
-                observed_out[key] = "<unreadable>"
+                observed_out[key] = "<os_error>"
             continue
-        if raw_bytes is None:
+        if is_sym:
             if observed_out is not None:
-                observed_out[key] = "<unavailable>"
-            if strict_listing:
+                observed_out[key] = "<symlink>"
+            continue
+        if not is_reg:
+            try:
+                missing = not path.exists()
+            except OSError:
+                if observed_out is not None:
+                    observed_out[key] = "<os_error>"
+                continue
+            if observed_out is not None:
+                observed_out[key] = "<missing>" if missing else "<non_regular>"
+            if strict_listing and missing:
                 raise _AmbiguousRouteHistoryError(
                     f"Cannot verify prior Claude Code route: backup {path.name} "
                     f"disappeared during inspection. Restore {path.name} and retry "
                     f"`tokenpak uninstall`."
                 )
             continue
+        try:
+            raw_bytes = path.read_bytes()
+        except FileNotFoundError as exc:
+            if observed_out is not None:
+                observed_out[key] = "<missing>"
+            if strict_listing:
+                raise _AmbiguousRouteHistoryError(
+                    f"Cannot verify prior Claude Code route: backup {path.name} "
+                    f"disappeared during inspection. Restore {path.name} and retry "
+                    f"`tokenpak uninstall`."
+                ) from exc
+            continue
+        except OSError:
+            if observed_out is not None:
+                observed_out[key] = "<os_error>"
+            continue
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        try:
+            doc = json.loads(raw_bytes)
+        except (ValueError, RecursionError):
+            if observed_out is not None:
+                observed_out[key] = f"<parse_error:{digest}>"
+            continue
+        if not isinstance(doc, dict):
+            if observed_out is not None:
+                observed_out[key] = f"<non_object:{digest}>"
+            continue
         if observed_out is not None:
-            observed_out[key] = hashlib.sha256(raw_bytes).hexdigest()
+            observed_out[key] = digest
         env = doc.get("env", {})
         if isinstance(env, dict):
             envs.append(env)
@@ -372,9 +394,9 @@ def _provenance_stamps(doc: dict[str, Any]) -> frozenset[str]:
     ev = install._mode_evidence(doc)
     if ev is not None:
         return frozenset({ev[1], ev[2]})
-    route = install._route_stamp(doc)
-    if route is not None:
-        return frozenset({route})
+    route_ev = install._route_evidence(doc)
+    if route_ev is not None:
+        return frozenset({route_ev[0], *route_ev[1].keys()})
     legacy = install._legacy_unverified_mode_record(doc)
     if legacy is not None:
         return frozenset({legacy[1], legacy[2]})
@@ -510,15 +532,8 @@ def _pinned_backup_envs(
     try:
         # 1. Always walk and verify the entire pinned routing chain first.
         while True:
-            ev = install._mode_evidence(cursor)
-            if ev is not None:
-                _mode, first_stamp, latest_stamp, first_hash, latest_hash = ev
-                _record_expected_digest(
-                    latest_stamp, latest_hash, f"{settings_path.name}.bak.{latest_stamp}"
-                )
-                _record_expected_digest(
-                    first_stamp, first_hash, f"{settings_path.name}.bak.{first_stamp}"
-                )
+            for d_stamp, d_hash in install._all_recorded_digests(cursor).items():
+                _record_expected_digest(d_stamp, d_hash, f"{settings_path.name}.bak.{d_stamp}")
             hop = install._routing_backup_stamp(cursor)
             if hop is None:
                 break
@@ -634,17 +649,12 @@ def _pinned_backup_envs(
                     if not (cand_stamps & node_stamps):
                         continue
 
-                    # R10-B3: Enforce retained 5-field digests inside same-provenance
-                    # interval backups (even after permissions set/reset retired the
-                    # live marker to `route:<stamp>`).
-                    cand_ev = install._mode_evidence(cand_doc)
-                    if cand_ev is not None:
-                        _cm, c_first, c_latest, c_first_hash, c_latest_hash = cand_ev
-                        for stamp, digest in ((c_latest, c_latest_hash), (c_first, c_first_hash)):
-                            if stamp == "0":
-                                continue
-                            _record_expected_digest(stamp, digest, cand.name)
-                            retained_digests[stamp] = (digest, cand.name)
+                    # R10-B3 / R12-B6: Enforce retained backup digests inside
+                    # same-provenance interval backups (from active 5-field or
+                    # digest-carrying retired route markers).
+                    for d_stamp, d_hash in install._all_recorded_digests(cand_doc).items():
+                        _record_expected_digest(d_stamp, d_hash, cand.name)
+                        retained_digests[d_stamp] = (d_hash, cand.name)
 
                     cand_env = cand_doc.get("env")
                     if not isinstance(cand_env, dict):
@@ -838,15 +848,6 @@ def _unroute_settings() -> "tuple[str, str]":
     planned_has_settings = (
         isinstance(planned_evidence, dict) and "settings_exists" in planned_evidence
     )
-    if not settings_path.exists():
-        if planned_has_settings and planned_evidence["settings_exists"]:
-            return (
-                _OUTCOME_FAIL,
-                f"Cannot verify prior Claude Code route: {settings_path.name} disappeared "
-                "between planning and execution. Review Claude Code configuration and retry "
-                "`tokenpak uninstall`.",
-            )
-        return _OUTCOME_NOOP, f"no Claude Code settings to un-route ({settings_path})"
     try:
         with install._claude_settings_lock(settings_path):
             data, expected_bytes = install._load_settings_snapshot(settings_path)
@@ -875,6 +876,8 @@ def _unroute_settings() -> "tuple[str, str]":
                         "between planning and execution. Review settings.json and retry "
                         "`tokenpak uninstall`.",
                     )
+            elif expected_bytes is None:
+                return _OUTCOME_NOOP, f"no Claude Code settings to un-route ({settings_path})"
             env = data.get("env")
             try:
                 changes, note = _unroute_changes(
