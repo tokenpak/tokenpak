@@ -3160,7 +3160,7 @@ def test_lexical_symlink_dotdot_guard_config_change_and_zero_inode_safety(
     """R11-B1 & Claude P2: lexical path normalization matches _sqlite._key and ignores 0-inode VFS collisions."""
     from tokenpak.cli.commands import cleanup
     from tokenpak.core import config_loader
-    from tokenpak.core._guard_path import resolve_configured_guard_db_path
+    from tokenpak.core._guard_path import _expand_guard_path, resolve_configured_guard_db_path
     from tokenpak.core.runtime import _cleanup_plan, lifecycle
     from tokenpak.proxy.tokenpak_guard import _sqlite, audit
 
@@ -3194,9 +3194,10 @@ def test_lexical_symlink_dotdot_guard_config_change_and_zero_inode_safety(
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     alias_str = str(link_path / ".." / "guard.db")
-    # Runtime writer resolves alias lexically to guard_a, NOT guard_b.
+    # Runtime writer resolves alias lexically to guard_a, NOT guard_b; configured Guard path matches.
     assert Path(_sqlite._key(alias_str)) == guard_a
-    assert _cleanup_plan._same_path(guard_b, Path(alias_str)) is False
+    assert _expand_guard_path(alias_str) == guard_a
+    assert _cleanup_plan._same_path(guard_b, _expand_guard_path(alias_str)) is False
 
     cfg = home / "config.yaml"
     cfg.write_text(f"spend_guard:\n  audit_db_path: {guard_b.as_posix()}\n", encoding="utf-8")
@@ -3309,3 +3310,144 @@ def test_same_path_handles_symlink_loop_runtime_error_and_do_ignores_handoff_tar
     assert not any(loop_a in pair for pair in seen_same_path_args), (
         "non-DB handoff targets must never enter database target grouping"
     )
+
+
+def test_reversed_symlink_dotdot_ledger_alias_matches_configured_guard_and_blocks_mutation(
+    tmp_path, monkeypatch, capsys
+):
+    """R12-B1: when raw ledger path carries symlink/.. alias to Guard DB, OS identity matches & blocks mutation."""
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core import config_loader
+    from tokenpak.core.runtime import _cleanup_plan, lifecycle
+
+    home = tmp_path / "home"
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_b_child = dir_b / "child"
+    home.mkdir()
+    dir_a.mkdir()
+    dir_b_child.mkdir(parents=True)
+
+    # Create monitor.db in dir_b with old requests, notes(rowid=42), and 3 MiB free space (zero Guard tables).
+    monitor_b = dir_b / "monitor.db"
+    with closing(sqlite3.connect(monitor_b, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE requests(timestamp TEXT)")
+        conn.execute("INSERT INTO requests VALUES ('2001-01-01T00:00:00')")
+        conn.execute("CREATE TABLE notes(text TEXT)")
+        conn.execute("INSERT INTO notes(rowid, text) VALUES (42, 'keep-reversed-alias')")
+        conn.execute("CREATE TABLE filler(blob BLOB)")
+        conn.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+        conn.execute("DROP TABLE filler")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    # Distinct file at /a/monitor.db so lexical normalization of /a/link/../monitor.db would miss /b/monitor.db!
+    monitor_a = dir_a / "monitor.db"
+    monitor_a.write_bytes(b"unrelated")
+
+    # Simulate POSIX symlink /a/link -> /b/child where OS opens /a/link/../monitor.db as /b/monitor.db.
+    alias_path = dir_a / "link" / ".." / "monitor.db"
+    real_stat = os.stat
+    real_b_stat = real_stat(monitor_b)
+    # Use a guaranteed non-zero synthetic (st_dev, st_ino) pair matching monitor_b for POSIX-portable verification.
+    shared_stat = os.stat_result(
+        (
+            real_b_stat.st_mode,
+            real_b_stat.st_ino or 987654,
+            real_b_stat.st_dev or 42,
+            real_b_stat.st_nlink,
+            real_b_stat.st_uid,
+            real_b_stat.st_gid,
+            real_b_stat.st_size,
+            real_b_stat.st_atime,
+            real_b_stat.st_mtime,
+            real_b_stat.st_ctime,
+        )
+    )
+
+    def posix_alias_stat(path_arg, *args, **kwargs):
+        if str(path_arg) in (str(alias_path), str(monitor_b)):
+            return shared_stat
+        return real_stat(path_arg, *args, **kwargs)
+
+    # 1. Verify _same_path matches raw alias_path against monitor_b despite distinct lexical /a/monitor.db!
+    with monkeypatch.context() as mp:
+        mp.setattr(_cleanup_plan.os, "stat", posix_alias_stat)
+        assert _cleanup_plan._same_path(alias_path, monitor_b) is True
+        assert _cleanup_plan._same_path(monitor_a, monitor_b) is False
+
+    # 2. End-to-end cleanup --older-than=30d --apply + direct tidy_database() with alias ledger & Guard=monitor_b:
+    #    simulate OS opening alias_path by redirecting _probe_ledger_file/Path to monitor_b's inode!
+    cfg = home / "config.yaml"
+    cfg.write_text(f"spend_guard:\n  audit_db_path: {monitor_b.as_posix()}\n", encoding="utf-8")
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(cfg))
+    monkeypatch.setenv("TOKENPAK_DB", str(alias_path))
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(config_loader, "_config", None)
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port: False)
+    monkeypatch.setattr(_cleanup_plan, "running_programs", lambda: "some program")
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    # Create real junction/symlink so OS actually opens alias_path on POSIX; on Windows where junction+..
+    # resolves lexically, also verify the planned role merge + tidy_database refusal under simulated POSIX stat!
+    with monkeypatch.context() as mp:
+        mp.setattr(_cleanup_plan.os, "stat", posix_alias_stat)
+        mp.setattr(_cleanup_plan, "_probe_ledger_file", lambda: (alias_path, None))
+        real_is_file = Path.is_file
+        mp.setattr(
+            Path,
+            "is_file",
+            lambda self: True if str(self) == str(alias_path) else real_is_file(self),
+        )
+        planned = _cleanup_plan._planned_databases_for(alias_path)
+        assert len(planned) == 1
+        assert planned[0].roles == frozenset({"ledger", "guard_configured"})
+
+        # Run full cleanup._look -> _do -> tidy_database with real monitor_b backing alias_path.
+        real_pages = _cleanup_plan._pages
+        real_size = _cleanup_plan._size
+        real_check = _cleanup_plan._check_without_a_change
+        real_schema_ro = _cleanup_plan._schema_problem_without_a_change
+        real_lock = _cleanup_plan._maintenance_lock
+        real_read = _cleanup_plan._read
+        real_is_link = _cleanup_plan.is_link
+
+        def _deref(p: Path) -> Path:
+            return monitor_b if str(p) == str(alias_path) else p
+
+        mp.setattr(_cleanup_plan, "_pages", lambda p: real_pages(_deref(p)))
+        mp.setattr(_cleanup_plan, "_size", lambda p: real_size(_deref(p)))
+        mp.setattr(_cleanup_plan, "_check_without_a_change", lambda p: real_check(_deref(p)))
+        mp.setattr(
+            _cleanup_plan,
+            "_schema_problem_without_a_change",
+            lambda p, **kw: real_schema_ro(_deref(p), **kw),
+        )
+        mp.setattr(_cleanup_plan, "_maintenance_lock", lambda p: real_lock(_deref(p)))
+        mp.setattr(_cleanup_plan, "_read", lambda p, q: real_read(_deref(p), q))
+        mp.setattr(_cleanup_plan, "is_link", lambda p: real_is_link(_deref(p)))
+
+        rc = cleanup.run_cleanup(apply=True, yes=True, older_than="30d", output_json=True)
+        assert rc == 1
+        receipt = json.loads(capsys.readouterr().out)
+        assert any(
+            t["outcome"] == "failed" and "no Guard tables" in t["reason"]
+            for t in receipt["targets"]
+        )
+
+        # Direct tidy_database() on alias_path also refuses both compaction and row deletion!
+        deleted, freed, prob = _cleanup_plan.tidy_database(alias_path)
+        assert deleted == 0 and freed == 0 and "no Guard tables" in prob
+        with pytest.raises(OSError, match="no Guard tables"):
+            _cleanup_plan.tidy_database(alias_path, first_day="2020-01-01")
+
+    with closing(sqlite3.connect(monitor_b)) as conn:
+        assert conn.execute("SELECT timestamp FROM requests").fetchall() == [
+            ("2001-01-01T00:00:00",)
+        ]
+        assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [
+            (42, "keep-reversed-alias")
+        ]
