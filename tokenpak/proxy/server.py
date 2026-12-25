@@ -3156,6 +3156,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sg_ctx = None
         _sg_custom_evaluate = None
         _sg_wrapped_command = None
+        _sg_post_strip = body
         _sg_session = ""
         _sg_durable_guard = False
         _sg_inbound_model = ""
@@ -3491,6 +3492,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                                 Transform.TPK_DIRECTIVE_STRIP
                                             )
                                     body = _rr_stripped
+                                    _sg_post_strip = body
                             except Exception:
                                 pass
 
@@ -4240,6 +4242,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # release or cancel that hold even if its own history is costly.
             _replay_advice: dict[str, str] = {}
             _sg_wrapped_hold = False
+            _sg_wrapped_local = False
             if _sg_custom_evaluate is not None:
                 try:
                     _sg_config = (
@@ -4247,12 +4250,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         if _sg_durable_guard
                         else {}
                     )
-                    # Evaluate against the original client body first so that
-                    # whenever an open hold exists on the final model, built-in
-                    # evaluate always sees the user's real reply rather than a
-                    # hook-rewritten body (e.g. unclear -> 'yes'). For a fresh
-                    # transformed request without a pre-strip skip command,
-                    # compute expected stripped bytes on the final body.
+                    # Always evaluate control intent against the original client
+                    # body so built-in evaluate sees the user's real reply even
+                    # if a hold is created concurrently before evaluation or an
+                    # expired hold must be cancelled and its session grant
+                    # revoked. Keep the scanned, transformed body as final_body
+                    # for forwarding / fresh admission.
                     _sg_orig = (
                         _sg_wrapped_command if _sg_wrapped_command is not None else _sg_received
                     )
@@ -4265,22 +4268,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     )
                     if not isinstance(_sg_bodies, _sg_mod.GuardOutcome):
                         if _sg_wrapped_command is not None:
-                            _sg_bodies = _sg_bodies.after_strip(_sg_wrapped_command, body)
+                            _sg_bodies = _sg_bodies.after_strip(
+                                _sg_wrapped_command, body, post_strip=_sg_post_strip
+                            )
                         elif body != _sg_received:
-                            if _sg_bodies.held is not None:
-                                _sg_bodies = _sg_bodies.after_strip(
-                                    _sg_received, body, stripped=False
-                                )
-                            else:
-                                _sg_bodies = _sg_mod._evaluator_bodies(
-                                    body,
-                                    _sg_guard_model,
-                                    _sg_session,
-                                    dict(self.headers),
-                                    **_sg_config,
-                                )
-                        if not isinstance(_sg_bodies, _sg_mod.GuardOutcome):
-                            _sg_wrapped_hold = _sg_bodies.held is not None
+                            _sg_bodies = _sg_bodies.after_strip(_sg_received, body, stripped=False)
+                        _sg_wrapped_hold = _sg_bodies.held is not None
+                        _sg_wrapped_local = _sg_bodies.local_reply
                 except Exception as _sg_lookup_error:
                     _sg_bodies = _sg_mod._fail_closed_outcome(_sg_lookup_error)
                 if isinstance(_sg_bodies, _sg_mod.GuardOutcome):
@@ -4302,7 +4296,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if _limit_refusal is not None:
                     self._write_accounting_block(_limit_refusal)
                     return
-            if _reroute_enforced is not None and not _sg_wrapped_hold:
+            if _reroute_enforced is not None and not (_sg_wrapped_hold or _sg_wrapped_local):
                 _limit_refusal = self._mandatory_refusal(_sg_ctx, body, _sg_guard_model)
                 if _limit_refusal is not None:
                     self._write_accounting_block(_limit_refusal)
@@ -4532,7 +4526,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         # A custom evaluator can choose to forward the reply
                         # itself. It still needs the reply's own checks.
                         if (
-                            _sg_wrapped_hold
+                            (_sg_wrapped_hold or _sg_wrapped_local)
                             and not _is_guard_replay
                             and _sg_refusal is None
                             and _reroute_enforced is not None
