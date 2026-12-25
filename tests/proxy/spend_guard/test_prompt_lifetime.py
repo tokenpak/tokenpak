@@ -2415,10 +2415,14 @@ def test_configured_guard_db_without_guard_tables_refuses_vacuum(tmp_path, monke
 def test_guard_preview_avoids_temp_copies_when_quiescent_and_wipes_staged_wal_copies(
     tmp_path, monkeypatch
 ):
-    """Privacy polish: quiescent preview creates zero temp copies; WAL preview zero-wipes and deletes staged dir."""
+    """R8-P1 & R8-P2: quiescent/0-byte WAL creates zero temp copies; WAL preview zero-wipes pinned WAL fd."""
+    import os
     import shutil
 
-    # 1. Quiescent DB (checkpointed, 0-byte or absent -wal) -> ZERO mkdtemp calls.
+    from tokenpak import _paths
+    from tokenpak.core.runtime import _cleanup_plan
+
+    # 1. Quiescent DB (absent -wal AND 0-byte -wal) -> ZERO TemporaryDirectory calls in preview OR preflight.
     db_clean = tmp_path / "quiescent.db"
     store = PendingStore(str(db_clean))
     try:
@@ -2428,24 +2432,46 @@ def test_guard_preview_avoids_temp_copies_when_quiescent_and_wipes_staged_wal_co
     finally:
         reset_schema_cache_for_testing()
 
-    mkdtemp_calls: list[Path] = []
-    real_mkdtemp = _historical.tempfile.mkdtemp
+    tempdir_calls: list[Path] = []
+    real_tempdir = _paths.tempfile.TemporaryDirectory
 
-    def spy_mkdtemp(*args: object, **kwargs: object) -> str:
-        created = real_mkdtemp(*args, **kwargs)
-        mkdtemp_calls.append(Path(created))
-        return created
+    class SpyTemporaryDirectory(real_tempdir):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            tempdir_calls.append(Path(self.name))
 
-    monkeypatch.setattr(_historical.tempfile, "mkdtemp", spy_mkdtemp)
+    monkeypatch.setattr(_paths.tempfile, "TemporaryDirectory", SpyTemporaryDirectory)
+
+    # Absent -wal: zero temp copies for both _historical.preview and _cleanup_plan preflight.
+    db_clean.with_name("quiescent.db-wal").unlink(missing_ok=True)
+    db_clean.with_name("quiescent.db-shm").unlink(missing_ok=True)
     assert rec_id in _historical.preview(db_clean)
-    assert mkdtemp_calls == [], "quiescent preview must not copy replay bodies to temp disk"
+    assert (
+        _cleanup_plan._schema_problem_without_a_change(
+            db_clean, is_ledger=False, is_configured_guard=True
+        )
+        == ""
+    )
+    assert tempdir_calls == [], "absent-WAL preview/preflight must not copy to temp disk"
 
-    # 2. Active uncheckpointed WAL -> stages into private temp dir, wipes & removes on exit.
+    # 0-byte -wal (with -shm): STILL zero temp copies for both _historical.preview and _cleanup_plan preflight!
+    db_clean.with_name("quiescent.db-wal").write_bytes(b"")
+    db_clean.with_name("quiescent.db-shm").write_bytes(b"")
+    assert rec_id in _historical.preview(db_clean)
+    assert (
+        _cleanup_plan._schema_problem_without_a_change(
+            db_clean, is_ledger=False, is_configured_guard=True
+        )
+        == ""
+    )
+    assert tempdir_calls == [], "0-byte-WAL preview/preflight must not copy to temp disk"
+
+    # 2. Active uncheckpointed WAL -> verify pinned WAL fd actually contains marker BEFORE wipe and ALL zeros AFTER!
     wal_src = tmp_path / "wal_src.db"
     wal_db = tmp_path / "active_wal.db"
     wal_store = PendingStore(str(wal_src))
     try:
-        wal_id = legacy(wal_store, session="wal-priv", status="consumed")
+        wal_id = legacy(wal_store, session="wal-priv-sentinel-r8p1", status="consumed")
     finally:
         reset_schema_cache_for_testing()
     with closing(sqlite3.connect(wal_src, isolation_level=None)) as conn:
@@ -2455,7 +2481,159 @@ def test_guard_preview_avoids_temp_copies_when_quiescent_and_wipes_staged_wal_co
         for suffix in ("", "-wal", "-shm"):
             shutil.copyfile(f"{wal_src}{suffix}", f"{wal_db}{suffix}")
 
+    marker = b"wal-priv-sentinel-r8p1"
+    assert marker in wal_db.with_name("active_wal.db-wal").read_bytes()
+
+    wiped_records: list[tuple[str, int, bool, bool]] = []
+    real_wipe = _paths._wipe_open_handle
+
+    def spy_wipe(handle, *, min_size: int = 0) -> None:
+        handle.seek(0)
+        before_bytes = handle.read()
+        had_marker = marker in before_bytes
+        real_wipe(handle, min_size=min_size)
+        handle.seek(0)
+        after_bytes = handle.read()
+        expected_len = max(min_size, os.fstat(handle.fileno()).st_size)
+        all_zero = len(after_bytes) == expected_len and after_bytes == (b"\x00" * expected_len)
+        wiped_records.append((str(getattr(handle, "name", "")), expected_len, had_marker, all_zero))
+
+    monkeypatch.setattr(_paths, "_wipe_open_handle", spy_wipe)
+
     assert wal_id in _historical.preview(wal_db)
-    assert len(mkdtemp_calls) == 1
-    assert not mkdtemp_calls[0].exists(), "staged temp directory was left behind"
+    assert len(tempdir_calls) == 1
+    assert not tempdir_calls[0].exists(), "staged temp directory was left behind"
     assert not _historical._ACTIVE_STAGED_DIRS
+
+    wal_wipes = [r for r in wiped_records if r[0].endswith("-wal")]
+    assert wal_wipes, f"expected pinned -wal handle to be zero-wiped, saw: {wiped_records}"
+    assert any(had_marker and all_zero for _name, _sz, had_marker, all_zero in wal_wipes), (
+        f"staged -wal handle must contain marker before wipe and all zeros after: {wal_wipes}"
+    )
+    assert all(all_zero for _name, _sz, _had, all_zero in wiped_records)
+
+
+@pytest.mark.parametrize("kind", ["view", "trigger"])
+def test_view_or_trigger_named_requests_never_triggers_ledger_discovery_or_vacuum(
+    tmp_path, monkeypatch, capsys, kind
+):
+    """R8-B2: a SQLite VIEW or TRIGGER named 'requests' is never mistaken for the monitor ledger."""
+    from tokenpak import _paths
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core.runtime import _cleanup_plan, lifecycle
+
+    home = tmp_path / "home"
+    home.mkdir()
+    valid_mon = home / "monitor.db"
+    with closing(sqlite3.connect(valid_mon, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE requests(timestamp TEXT)")
+
+    fake_db = tmp_path / f"fake_{kind}.db"
+    with closing(sqlite3.connect(fake_db, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE notes(text TEXT)")
+        conn.execute("INSERT INTO notes(rowid, text) VALUES (42, 'keep-my-rowid')")
+        if kind == "view":
+            conn.execute("CREATE VIEW requests AS SELECT text AS timestamp FROM notes")
+        else:
+            conn.execute("CREATE TRIGGER requests AFTER INSERT ON notes BEGIN SELECT 1; END")
+        conn.execute("CREATE TABLE filler(blob BLOB)")
+        conn.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+        conn.execute("DROP TABLE filler")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.setenv("TOKENPAK_DB", str(fake_db))
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port: False)
+    monkeypatch.setattr(_cleanup_plan, "running_programs", lambda: "some program")
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    # Discovery matches operational monitor_db: skips fake_db and selects valid_mon.
+    assert _paths.monitor_db("read") == valid_mon
+    assert _cleanup_plan.ledger_file() == valid_mon
+
+    rc = cleanup.run_cleanup(apply=True, yes=True, older_than=None, output_json=True)
+    assert rc == 0
+    capsys.readouterr()
+    with closing(sqlite3.connect(fake_db)) as conn:
+        assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-my-rowid")]
+
+    # Defense-in-depth: direct tidy_database() on fake_db also rejects it (not a table!).
+    deleted, freed, problem = _cleanup_plan.tidy_database(fake_db)
+    assert deleted == 0 and freed == 0
+    assert "missing requests table" in problem
+    with closing(sqlite3.connect(fake_db)) as conn:
+        assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-my-rowid")]
+
+
+@pytest.mark.parametrize("mutation", ["changed", "deleted", "corrupted"])
+def test_guard_config_changed_or_unavailable_between_plan_and_apply_refuses_vacuum(
+    tmp_path, monkeypatch, capsys, mutation
+):
+    """R8-B3: mutating, deleting, or corrupting YAML between plan and apply never bypasses Guard verification."""
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core import config_loader
+    from tokenpak.core.runtime import _cleanup_plan, lifecycle
+
+    home = tmp_path / "home"
+    home.mkdir()
+    notes_db = tmp_path / "notes.db"
+    other_db = tmp_path / "other_guard.db"
+    with closing(sqlite3.connect(notes_db, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE notes(text TEXT)")
+        conn.execute("INSERT INTO notes(rowid, text) VALUES (42, 'keep-my-rowid')")
+        conn.execute("CREATE TABLE filler(blob BLOB)")
+        conn.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+        conn.execute("DROP TABLE filler")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    cfg = home / "config.yaml"
+    cfg.write_text(f"spend_guard:\n  audit_db_path: {notes_db.as_posix()}\n", encoding="utf-8")
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(cfg))
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(config_loader, "_config", None)
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port: False)
+    monkeypatch.setattr(_cleanup_plan, "running_programs", lambda: "some program")
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    real_do = cleanup._do
+
+    def mutate_config_then_do(targets, first_day, stop):
+        if mutation == "changed":
+            cfg.write_text(
+                f"spend_guard:\n  audit_db_path: {other_db.as_posix()}\n", encoding="utf-8"
+            )
+        elif mutation == "deleted":
+            cfg.unlink()
+        else:
+            cfg.write_text("spend_guard: [unclosed\n", encoding="utf-8")
+        config_loader._config = None
+        return real_do(targets, first_day, stop)
+
+    monkeypatch.setattr(cleanup, "_do", mutate_config_then_do)
+
+    rc = cleanup.run_cleanup(apply=True, yes=True, older_than=None, output_json=True)
+    assert rc == 1
+    receipt = json.loads(capsys.readouterr().out)
+    (target,) = [t for t in receipt["targets"] if Path(t["path"]) == notes_db]
+    assert target["outcome"] == "failed"
+    assert ("changed since planning" in target["reason"]) or (
+        "became unavailable" in target["reason"]
+    )
+    with closing(sqlite3.connect(notes_db)) as conn:
+        assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-my-rowid")]
+
+    # Direct tidy_database() call even after YAML is gone still refuses unrelated non-default DB!
+    deleted, freed, problem = _cleanup_plan.tidy_database(notes_db)
+    assert deleted == 0 and freed == 0
+    assert "no Guard tables" in problem
+    with closing(sqlite3.connect(notes_db)) as conn:
+        assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [(42, "keep-my-rowid")]

@@ -44,6 +44,7 @@ Callsites that need a directory must call ``ensure_home()`` (creates
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
@@ -51,11 +52,12 @@ import shutil
 import sqlite3
 import stat
 import tempfile
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Optional
+from typing import IO, Any, Optional
 
 CANONICAL_DIRNAME = ".tpk"
 LEGACY_DIRNAME = ".tokenpak"
@@ -963,6 +965,125 @@ def is_legacy() -> bool:
 
 
 _MAX_STAGED_PROBE_BYTES = 128 * 1024 * 1024  # Bounded staged copy limit for WAL/journal probes
+_STAGED_DIRS_LOCK = threading.Lock()
+_ACTIVE_STAGED_DIRS: set[Path] = set()
+
+
+def _wipe_open_handle(handle: IO[bytes], *, min_size: int = 0) -> None:
+    """Zero-overwrite an open binary file handle across its full byte length and fsync."""
+    try:
+        current = os.fstat(handle.fileno()).st_size
+        total = max(min_size, current)
+        if total > 0:
+            zeros = b"\x00" * min(total, 65_536)
+            handle.seek(0)
+            remaining = total
+            while remaining > 0:
+                chunk = zeros if remaining >= len(zeros) else b"\x00" * remaining
+                handle.write(chunk)
+                remaining -= len(chunk)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _wipe_staged_dir_files(tmp_dir: Path, *, remove_dir: bool = False) -> None:
+    """Zero-overwrite and unlink any remaining regular files inside *tmp_dir*."""
+    try:
+        if tmp_dir.is_dir():
+            for entry in list(tmp_dir.iterdir()):
+                if entry.is_file() and not entry.is_symlink():
+                    try:
+                        with open(entry, "r+b") as handle:
+                            _wipe_open_handle(handle)
+                    except OSError:
+                        pass
+                    try:
+                        entry.unlink()
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    if remove_dir:
+        with _STAGED_DIRS_LOCK:
+            _ACTIVE_STAGED_DIRS.discard(tmp_dir)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _cleanup_all_staged_dirs() -> None:
+    with _STAGED_DIRS_LOCK:
+        pending_dirs = list(_ACTIVE_STAGED_DIRS)
+    for tmp_dir in pending_dirs:
+        _wipe_staged_dir_files(tmp_dir, remove_dir=True)
+
+
+atexit.register(_cleanup_all_staged_dirs)
+
+
+@contextmanager
+def _staged_sqlite_readonly(
+    resolved: Path,
+    sidecar: Path,
+    sidecar_suffix: str,
+    *,
+    prefix: str = "tpk-ro-",
+    after_copy: Optional[Callable[[], None]] = None,
+) -> Iterator[sqlite3.Connection]:
+    """Stage *resolved* + *sidecar* in a 0o700 temp dir and zero-wipe all staged files on close.
+
+    Overwrites the staged ``-wal``/``-journal`` sidecar with zero bytes + ``fsync`` BEFORE
+    ``conn.close()`` so SQLite cannot unlink an unwiped WAL on close (and avoids Windows
+    ``DeleteFileW`` sharing-violation stalls), then overwrites the staged ``.db`` and any
+    remaining files after ``conn.close()`` before removing the directory.
+    """
+    with tempfile.TemporaryDirectory(prefix=prefix) as raw_dir:
+        tmp_dir = Path(raw_dir)
+        try:
+            os.chmod(tmp_dir, 0o700)
+        except OSError:
+            pass
+        with _STAGED_DIRS_LOCK:
+            _ACTIVE_STAGED_DIRS.add(tmp_dir)
+        staged = tmp_dir / "probe.db"
+        staged_sidecar = tmp_dir / f"probe.db{sidecar_suffix}"
+        sidecar_size = 0
+        try:
+            shutil.copyfile(resolved, staged)
+            shutil.copyfile(sidecar, staged_sidecar)
+            sidecar_size = staged_sidecar.stat().st_size
+            for part in (staged, staged_sidecar):
+                try:
+                    os.chmod(part, 0o600)
+                except OSError:
+                    pass
+            if after_copy is not None:
+                after_copy()
+            conn = sqlite3.connect(str(staged), timeout=2)
+            try:
+                yield conn
+            finally:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                # Wipe staged -wal/-journal BEFORE conn.close() while SQLite still keeps it
+                # on disk; closing the wipe handle before conn.close() lets SQLite unlink the
+                # already-zeroed sidecar immediately on both POSIX and Windows.
+                if staged_sidecar.exists() and not staged_sidecar.is_symlink():
+                    try:
+                        with open(staged_sidecar, "r+b") as handle:
+                            _wipe_open_handle(handle, min_size=sidecar_size)
+                    except OSError:
+                        pass
+                conn.close()
+        finally:
+            _wipe_staged_dir_files(tmp_dir, remove_dir=False)
+            with _STAGED_DIRS_LOCK:
+                _ACTIVE_STAGED_DIRS.discard(tmp_dir)
 
 
 @contextmanager
@@ -971,10 +1092,11 @@ def _open_monitor_readonly(
 ) -> Iterator[sqlite3.Connection]:
     """Open *resolved* through real SQLite for schema and integrity inspection.
 
-    - Without ``-wal`` or a hot ``-journal``, opens ``?mode=ro&immutable=1`` directly.
-    - When ``-wal`` (or a hot ``-journal``) exists within ``_MAX_STAGED_PROBE_BYTES``,
-      stages a private copy into ``TemporaryDirectory`` so real SQLite replays
-      committed WAL frames without creating or mutating ``-shm`` next to *resolved*.
+    - Without a non-empty ``-wal`` or hot ``-journal``, opens ``?mode=ro&immutable=1`` directly
+      with zero temporary disk copies.
+    - When a non-empty ``-wal`` (or hot ``-journal``) exists within ``_MAX_STAGED_PROBE_BYTES``,
+      stages a 0o700 private copy with pinned-fd zero-overwrite cleanup so real SQLite replays
+      committed frames without creating or mutating ``-shm`` next to *resolved*.
     - When a WAL DB exceeds ``_MAX_STAGED_PROBE_BYTES``:
       - Under ``immutable=True`` (policy / read-only preview inspection), fails
         closed with ``OSError`` so source ``.db``/``-wal``/``-shm`` stay untouched.
@@ -985,19 +1107,23 @@ def _open_monitor_readonly(
     wal = resolved.with_name(resolved.name + "-wal")
     shm = resolved.with_name(resolved.name + "-shm")
     journal = resolved.with_name(resolved.name + "-journal")
-    has_wal = wal.exists() or wal.is_symlink()
-    has_journal = (journal.exists() or journal.is_symlink()) and (
-        journal.is_symlink() or journal.stat().st_size > 0
-    )
+    wal_present = wal.exists() or wal.is_symlink()
+    if wal_present and (wal.is_symlink() or not wal.is_file()):
+        raise OSError("unverifiable WAL sidecar")
+    wal_size = wal.stat().st_size if wal_present else 0
+    has_wal = wal_size > 0
+    journal_present = journal.exists() or journal.is_symlink()
+    if journal_present and (journal.is_symlink() or not journal.is_file()):
+        raise OSError("unverifiable rollback journal sidecar")
+    journal_size = journal.stat().st_size if journal_present else 0
+    has_journal = journal_size > 0
     if not has_wal and not has_journal:
         uri = f"{resolved.absolute().as_uri()}?mode=ro&immutable=1"
         with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
             yield conn
         return
     if has_wal:
-        if wal.is_symlink() or not wal.is_file():
-            raise OSError("unverifiable WAL sidecar")
-        total_bytes = resolved.stat().st_size + wal.stat().st_size
+        total_bytes = resolved.stat().st_size + wal_size
         if total_bytes > _MAX_STAGED_PROBE_BYTES:
             if not immutable and shm.exists() and not shm.is_symlink() and shm.is_file():
                 uri = f"{resolved.absolute().as_uri()}?mode=ro"
@@ -1005,25 +1131,13 @@ def _open_monitor_readonly(
                     yield conn
                 return
             raise OSError("WAL-mode monitor DB exceeds safe staged-probe size limit")
-        with tempfile.TemporaryDirectory(prefix="tpk-ro-") as tmp_dir:
-            staged = Path(tmp_dir) / "probe.db"
-            staged_wal = Path(tmp_dir) / "probe.db-wal"
-            shutil.copyfile(resolved, staged)
-            shutil.copyfile(wal, staged_wal)
-            with closing(sqlite3.connect(str(staged), timeout=2)) as conn:
-                yield conn
-        return
-    if journal.is_symlink() or not journal.is_file():
-        raise OSError("unverifiable rollback journal sidecar")
-    if resolved.stat().st_size + journal.stat().st_size > _MAX_STAGED_PROBE_BYTES:
-        raise OSError("journaled monitor DB exceeds safe staged-probe size limit")
-    with tempfile.TemporaryDirectory(prefix="tpk-ro-") as tmp_dir:
-        staged = Path(tmp_dir) / "probe.db"
-        staged_journal = Path(tmp_dir) / "probe.db-journal"
-        shutil.copyfile(resolved, staged)
-        shutil.copyfile(journal, staged_journal)
-        with closing(sqlite3.connect(str(staged), timeout=2)) as conn:
+        with _staged_sqlite_readonly(resolved, wal, "-wal", prefix="tpk-ro-") as conn:
             yield conn
+        return
+    if resolved.stat().st_size + journal_size > _MAX_STAGED_PROBE_BYTES:
+        raise OSError("journaled monitor DB exceeds safe staged-probe size limit")
+    with _staged_sqlite_readonly(resolved, journal, "-journal", prefix="tpk-ro-") as conn:
+        yield conn
 
 
 def _probe_monitor_candidate(p: Path, *, immutable: bool = False) -> str:
