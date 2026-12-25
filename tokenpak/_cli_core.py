@@ -7433,7 +7433,10 @@ def _build_cleanup_parser(sub: Subparsers) -> None:
         "--guard-store",
         dest="guard_store",
         metavar="PATH",
-        help="Limit --guard-record or --scrub-guard to this specific TokenPakGuard database path.",
+        help=(
+            "Limit Guard inventory, --guard-record, or --scrub-guard to this specific "
+            "TokenPakGuard database path."
+        ),
     )
     p.add_argument(
         "--scrub-guard",

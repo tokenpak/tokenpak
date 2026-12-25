@@ -959,23 +959,51 @@ def is_legacy() -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _wal_contains_bytes(wal: Path, needle: bytes) -> bool:
+    """Scan a WAL file read-only in bounded chunks without creating ``-shm``."""
+    lowered = needle.lower()
+    overlap = len(lowered) + 8
+    tail = b""
+    with wal.open("rb") as stream:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                return False
+            buf = tail + chunk.lower()
+            if lowered in buf:
+                return True
+            tail = buf[-overlap:]
+
+
 def _is_valid_monitor_db(p: Path) -> bool:
-    """Check whether *p* is a usable monitor DB (exists, SQLite, has schema) read-only."""
+    """Check whether *p* is a usable monitor DB (exists, SQLite, has schema) strictly read-only."""
     try:
         resolved = p.resolve() if p.is_symlink() else p
         if not resolved.is_file():
             return False
         if resolved.stat().st_size < 100:
             return False
+        wal = resolved.with_name(resolved.name + "-wal")
+        shm = resolved.with_name(resolved.name + "-shm")
+        wal_only = wal.exists() and not shm.exists()
         uri = f"{resolved.absolute().as_uri()}?mode=ro"
-        if not resolved.with_name(resolved.name + "-wal").exists():
+        if not wal.exists() or wal_only:
+            # Never open a WAL-present, SHM-absent DB with plain mode=ro (SQLite creates -shm).
             uri += "&immutable=1"
-        with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
-            cur = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-                (_MONITOR_TABLE,),
-            )
-            return cur.fetchone() is not None
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+                cur = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                    (_MONITOR_TABLE,),
+                )
+                if cur.fetchone() is not None:
+                    return True
+        except sqlite3.DatabaseError:
+            if not wal_only:
+                raise
+        if wal_only:
+            return _wal_contains_bytes(wal, _MONITOR_TABLE.encode("ascii"))
+        return False
     except sqlite3.OperationalError as exc:
         # It is a database that another program uses. Another file must not take its place.
         return "locked" in str(exc)
@@ -987,17 +1015,33 @@ def _is_unreadable_monitor_db(p: Path) -> bool:
     """Whether *p* has content that SQLite cannot read, or that nobody may look at.
 
     A file below the size of the SQLite header never held a request.
+    Never creates ``-shm`` side files when a ``-wal`` exists without ``-shm``.
     """
     try:
         if p.stat().st_size < 100 and p.is_file():
             return False
         resolved = p.resolve() if p.is_symlink() else p
+        wal = resolved.with_name(resolved.name + "-wal")
+        shm = resolved.with_name(resolved.name + "-shm")
+        wal_only = wal.exists() and not shm.exists()
         uri = f"{resolved.absolute().as_uri()}?mode=ro"
-        if not resolved.with_name(resolved.name + "-wal").exists():
+        if not wal.exists() or wal_only:
             uri += "&immutable=1"
-        with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
-            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-        return False
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            return False
+        except sqlite3.DatabaseError:
+            if not wal_only:
+                return True
+            with resolved.open("rb") as main_f:
+                header = main_f.read(16)
+            with wal.open("rb") as wal_f:
+                wal_magic = wal_f.read(4)
+            return header != b"SQLite format 3\0" or wal_magic not in (
+                b"\x37\x7f\x06\x82",
+                b"\x37\x7f\x06\x83",
+            )
     except (FileNotFoundError, NotADirectoryError):
         return False
     except (OSError, sqlite3.Error):

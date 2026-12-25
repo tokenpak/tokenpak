@@ -1526,7 +1526,7 @@ def test_cleanup_hints_and_retry_commands_preserve_custom_store_and_unverifiable
     # Plain dry-run qualifies hint because peer store is unverifiable.
     assert cleanup.run_cleanup(apply=False, yes=False, older_than=None, output_json=False) == 0
     plain_out = capsys.readouterr().out
-    assert f"--guard-record={dup_id}@{default_db}" in plain_out
+    assert f"--guard-record={cleanup._quote_cli(f'{dup_id}@{default_db}')}" in plain_out
 
     # Unqualified selection is refused with exit 2.
     rc_unverif = cleanup.run_cleanup(
@@ -1621,3 +1621,179 @@ def test_historical_inspect_does_not_materialize_oversized_blob(tmp_path):
     assert report.eligible == {}
     assert report.ineligible_counts == {"oversized_blob": 1}
     assert peak < 4 * 1024 * 1024, f"oversized blob materialized in Python memory ({peak} bytes)"
+
+
+def test_cleanup_discovers_yaml_configured_guard_db_and_refuses_duplicate_with_default(
+    tmp_path, monkeypatch, capsys
+):
+    """R3-B1: cleanup discovers YAML audit_db_path (including relative) and refuses duplicate IDs."""
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core import config_loader
+
+    home = tmp_path / "home"
+    home.mkdir()
+    yaml_db = tmp_path / "yaml_guard.db"
+    cfg = home / "config.yaml"
+    cfg.write_text(f"spend_guard:\n  audit_db_path: {yaml_db.as_posix()}\n", encoding="utf-8")
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(cfg))
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(config_loader, "_config", None)
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    store = PendingStore(str(yaml_db))
+    try:
+        yaml_id = legacy(store, session="yaml-only", status="consumed")
+        with closing(sqlite3.connect(yaml_db)) as db:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        reset_schema_cache_for_testing()
+
+    # 1. YAML-only Guard DB (no default spend_guard.db) is discovered and scrubbed by --scrub-guard.
+    rc_scrub = cleanup.run_cleanup(
+        apply=True, yes=True, older_than=None, output_json=True, scrub_guard=True
+    )
+    assert rc_scrub == 0
+    scrub_receipt = json.loads(capsys.readouterr().out)
+    assert len(scrub_receipt["targets"]) == 1
+    assert scrub_receipt["targets"][0]["path"] == str(yaml_db)
+    assert scrub_receipt["targets"][0]["outcome"] == "done"
+
+    # Relative YAML audit_db_path resolves identically to runtime (relative to cwd).
+    monkeypatch.chdir(tmp_path)
+    cfg.write_text("spend_guard:\n  audit_db_path: yaml_guard.db\n", encoding="utf-8")
+    monkeypatch.setattr(config_loader, "_config", None)
+    assert cleanup.run_cleanup(apply=False, yes=False, older_than=None, output_json=True) == 0
+    rel_targets = [
+        t for t in json.loads(capsys.readouterr().out)["targets"] if t["kind"] == "guard_history"
+    ]
+    assert len(rel_targets) == 1 and rel_targets[0]["record_id"] == yaml_id
+
+    # 2. Duplicate ID across YAML-configured DB and default DB refuses unqualified selection (exit 2).
+    default_db = home / "spend_guard.db"
+    default_db.write_bytes(yaml_db.read_bytes())
+    rc_dup = cleanup.run_cleanup(
+        apply=True, yes=True, older_than=None, output_json=True, guard_records=[yaml_id]
+    )
+    assert rc_dup == 2
+    err = json.loads(capsys.readouterr().err)["error"]
+    assert "matches multiple stores" in err
+    assert str(yaml_db) in err and str(default_db) in err
+
+
+def test_cleanup_preserves_explicit_store_qualification_for_env_store_and_listing_mode(
+    tmp_path, monkeypatch, capsys
+):
+    """R3-B2 & Claude F1: explicit ID@STORE and --guard-store listing always keep store qualifiers."""
+    from tokenpak.cli.commands import cleanup
+
+    home = tmp_path / "home"
+    home.mkdir()
+    env_db = tmp_path / "env_guard.db"
+    custom_db = tmp_path / "custom dir" / "copy_guard.db"
+    custom_db.parent.mkdir()
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", str(env_db))
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    store = PendingStore(str(env_db))
+    try:
+        rec_id = legacy(store, session="env-s", status="consumed")
+        with closing(sqlite3.connect(env_db)) as db:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        reset_schema_cache_for_testing()
+    custom_db.write_bytes(env_db.read_bytes())
+
+    # 1. Explicit ID@env_db matching sole env-configured store MUST keep @env_db in "To do this:".
+    assert (
+        cleanup.run_cleanup(
+            apply=False,
+            yes=False,
+            older_than=None,
+            output_json=False,
+            guard_records=[f"{rec_id}@{env_db}"],
+        )
+        == 0
+    )
+    out_env = capsys.readouterr().out
+    assert f"--guard-record={cleanup._quote_cli(f'{rec_id}@{env_db}')}" in out_env
+
+    # 2. Listing mode with --guard-store=custom_db (no --guard-record) keeps store qualifier per row.
+    assert (
+        cleanup.run_cleanup(
+            apply=False,
+            yes=False,
+            older_than=None,
+            output_json=False,
+            guard_store=str(custom_db),
+        )
+        == 0
+    )
+    out_list = capsys.readouterr().out
+    assert f"--guard-record={cleanup._quote_cli(f'{rec_id}@{custom_db}')}" in out_list
+
+
+def test_scrub_guard_exits_nonzero_when_default_store_is_busy_and_rejects_mixed_tables(
+    tmp_path, monkeypatch, capsys
+):
+    """Claude F2 & Codex P2: BUSY default scrub exits 1; mixed-table DB refuses VACUUM."""
+    from tokenpak.cli.commands import cleanup
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+
+    # 1. BUSY default store returns exit 1 on --scrub-guard --apply.
+    default_db = home / "spend_guard.db"
+    store = PendingStore(str(default_db))
+    try:
+        hold(store, session="busy-s", ttl=600)
+    finally:
+        reset_schema_cache_for_testing()
+
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: "the proxy runs (PID 999)")
+    rc_busy = cleanup.run_cleanup(
+        apply=True, yes=True, older_than=None, output_json=True, scrub_guard=True
+    )
+    assert rc_busy == 1
+    busy_receipt = json.loads(capsys.readouterr().out)
+    assert busy_receipt["targets"][0]["state"] == "busy"
+
+    # 2. Valid Guard schema PLUS an unrelated user table must be rejected before VACUUM.
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+    mixed_db = tmp_path / "mixed_guard.db"
+    mstore = PendingStore(str(mixed_db))
+    try:
+        hold(mstore, session="mixed-s", ttl=600)
+    finally:
+        reset_schema_cache_for_testing()
+    with closing(sqlite3.connect(mixed_db)) as db, db:
+        db.execute("CREATE TABLE unrelated_notes (text TEXT)")
+        db.execute("INSERT INTO unrelated_notes(rowid, text) VALUES (42, 'keep-my-rowid')")
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    with pytest.raises(OSError):
+        _historical.scrub(mixed_db)
+    rc_mixed = cleanup.run_cleanup(
+        apply=True,
+        yes=True,
+        older_than=None,
+        output_json=True,
+        scrub_guard=True,
+        guard_store=str(mixed_db),
+    )
+    assert rc_mixed == 1
+    mixed_receipt = json.loads(capsys.readouterr().out)
+    assert mixed_receipt["targets"][0]["state"] == "unverifiable"
+    with closing(sqlite3.connect(mixed_db)) as db:
+        assert db.execute("SELECT rowid, text FROM unrelated_notes").fetchall() == [
+            (42, "keep-my-rowid")
+        ]

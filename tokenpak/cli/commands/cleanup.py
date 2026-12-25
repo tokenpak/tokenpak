@@ -83,10 +83,12 @@ def run_cleanup(
             print(format_retention_redaction_policy(policy))
         return 0
     if guard_store and not (guard_records or scrub_guard):
-        return _refuse(
-            "--guard-store requires --guard-record or --scrub-guard. Nothing was changed.",
-            output_json,
-        )
+        if apply or older_than or recovery_records:
+            return _refuse(
+                "--guard-store requires --guard-record, --scrub-guard, or a dry-run listing "
+                "without --apply. Nothing was changed.",
+                output_json,
+            )
     if scrub_guard and (older_than or recovery_records or guard_records):
         return _refuse(
             "Use --scrub-guard on its own (optionally with --guard-store, --apply, --yes, --json). "
@@ -99,6 +101,9 @@ def run_cleanup(
         return _refuse(str(exc), output_json)
     if recovery_records and guard_records:
         return _refuse("Choose either --recovery-record or --guard-record.", output_json)
+    explicit_guard_store = bool(
+        guard_store is not None or any("@" in raw for raw in (guard_records or ()))
+    )
     if recovery_records:
         if older_than:
             return _refuse("Choose either --recovery-record or --older-than.", output_json)
@@ -125,28 +130,30 @@ def run_cleanup(
         if isinstance(scrub_or_err, str):
             return _refuse(scrub_or_err, output_json)
         targets = scrub_or_err
+    elif guard_store is not None:
+        explicit = _to_candidate_path(guard_store)
+        if not (explicit.exists() or is_link(explicit)):
+            return _refuse(
+                f"Guard store {explicit} does not exist. Nothing was changed.",
+                output_json,
+            )
+        targets = _look_at_guard_history(_busy_proxy(), guard_store=guard_store)
+        _apply_guard_listing_hints(
+            targets,
+            guard_store=guard_store,
+            explicit_store=explicit_guard_store,
+        )
     else:
         targets = _look(first_day)
-        guard_stores = {_norm_path(item.path) for item in targets if isinstance(item, _GuardRecord)}
-        guard_id_counts = Counter(
-            item.pending_id for item in targets if isinstance(item, _GuardRecord)
+        _apply_guard_listing_hints(
+            targets,
+            guard_store=None,
+            explicit_store=False,
         )
-        has_unverifiable_guard = any(
-            item.kind == _GUARD_HISTORY and item.state == UNVERIFIABLE for item in targets
-        )
-        multi_store = len(guard_stores) > 1 or has_unverifiable_guard
         for item in targets:
             if isinstance(item, _Preview) and item.state == RECLAIMABLE:
                 item.state = RETAINED
                 item.reason = f"select with --recovery-record={item.path.name}"
-            elif isinstance(item, _GuardRecord) and item.state == RECLAIMABLE:
-                item.state = RETAINED
-                if multi_store or guard_id_counts[item.pending_id] > 1:
-                    item.reason = (
-                        f"select with --guard-record={_quote_cli(f'{item.pending_id}@{item.path}')}"
-                    )
-                else:
-                    item.reason = f"select with --guard-record={item.pending_id}"
     ready = [target for target in targets if target.state == RECLAIMABLE]
     stopped = False
     if apply and ready:
@@ -159,7 +166,13 @@ def run_cleanup(
                     "Nothing was changed.",
                     output_json,
                 )
-            _show(targets, first_day, older_than, guard_store=guard_store)
+            _show(
+                targets,
+                first_day,
+                older_than,
+                guard_store=guard_store,
+                explicit_store=explicit_guard_store,
+            )
             if not _ask(ready, first_day):
                 print("  Cancelled. Nothing was changed.")
                 return 1
@@ -171,15 +184,22 @@ def run_cleanup(
     if output_json:
         print(json.dumps(_receipt(targets, apply, first_day), indent=2))
     else:
-        _show(targets, first_day, older_than, applied=apply, guard_store=guard_store)
+        _show(
+            targets,
+            first_day,
+            older_than,
+            applied=apply,
+            guard_store=guard_store,
+            explicit_store=explicit_guard_store,
+        )
     if stopped:
         return 130
     if any(target.outcome in (_plan.FAILED, _PARTIAL) for target in targets):
         return 1
     if apply and scrub_guard:
-        if any(target.state == UNVERIFIABLE for target in targets):
+        if any(target.kind == _GUARD_SCRUB and target.outcome != _plan.DONE for target in targets):
             return 1
-        if guard_store is not None and not any(target.outcome == _plan.DONE for target in targets):
+        if guard_store is not None and not targets:
             return 1
     return 0
 
@@ -304,7 +324,56 @@ _SAFE_CLI_TOKEN = re.compile(r"^[A-Za-z0-9_./:\\@+-]+$")
 
 def _quote_cli(value: str) -> str:
     """Quote a CLI argument value when it contains spaces or shell metacharacters."""
-    return value if _SAFE_CLI_TOKEN.fullmatch(value) else shlex.quote(value)
+    if _SAFE_CLI_TOKEN.fullmatch(value):
+        return value
+    if os.name == "nt":
+        escaped = value.replace('"', '\\"')
+        return f'"{escaped}"'
+    return shlex.quote(value)
+
+
+def _guard_needs_store_qualifier(
+    store_paths: list[Path],
+    *,
+    guard_store: Optional[str],
+    explicit_store: bool,
+    has_unverifiable: bool = False,
+) -> bool:
+    """Shared rule for deciding when Guard CLI hints must preserve store qualification."""
+    if explicit_store or guard_store is not None or has_unverifiable:
+        return True
+    store_keys = {_norm_path(p) for p in store_paths}
+    default_keys = {_norm_path(p) for p in _guard_history_db_paths()}
+    return len(store_keys) > 1 or len(default_keys) > 1 or not store_keys <= default_keys
+
+
+def _apply_guard_listing_hints(
+    targets: list[Target], *, guard_store: Optional[str], explicit_store: bool
+) -> None:
+    """Retain listed Guard records and annotate each with an unambiguous selection hint."""
+    records = [item for item in targets if isinstance(item, _GuardRecord)]
+    if not records:
+        return
+    guard_id_counts = Counter(item.pending_id for item in records)
+    has_unverifiable = any(
+        item.kind == _GUARD_HISTORY and item.state == UNVERIFIABLE for item in targets
+    )
+    qualify = _guard_needs_store_qualifier(
+        [item.path for item in records],
+        guard_store=guard_store,
+        explicit_store=explicit_store,
+        has_unverifiable=has_unverifiable,
+    )
+    for item in records:
+        if item.state != RECLAIMABLE:
+            continue
+        item.state = RETAINED
+        if qualify or guard_id_counts[item.pending_id] > 1:
+            item.reason = (
+                f"select with --guard-record={_quote_cli(f'{item.pending_id}@{item.path}')}"
+            )
+        else:
+            item.reason = f"select with --guard-record={item.pending_id}"
 
 
 def _norm_path(path: Path) -> str:
@@ -329,19 +398,18 @@ def _to_candidate_path(raw: str) -> Path:
 def _guard_history_db_paths(
     guard_store: Optional[str] = None, extra_stores: Optional[list[Path]] = None
 ) -> list[Path]:
-    """Locate configured (and distinct legacy) spend_guard.db stores without following links."""
+    """Locate configured (env/YAML) and distinct default/legacy spend_guard.db stores safely."""
     candidates: list[Path] = []
     if guard_store is not None:
         candidates.append(_to_candidate_path(guard_store))
     else:
-        guard_env = (
-            os.environ.get("TOKENPAK_GUARD_AUDIT_DB", "").strip()
-            or os.environ.get("TOKENPAK_SPEND_GUARD_AUDIT_DB", "").strip()
-        )
-        if guard_env:
-            candidates.append(_to_candidate_path(guard_env))
-        else:
-            candidates.append(_paths.write_home().absolute() / "spend_guard.db")
+        from tokenpak.security.retention_policy import resolve_configured_guard_db_path
+
+        configured_path, source = resolve_configured_guard_db_path()
+        candidates.append(configured_path)
+        if source != "env":
+            default_path = _paths.write_home().absolute() / "spend_guard.db"
+            candidates.append(default_path)
             if not os.environ.get(_paths.ENV_VAR, "").strip():
                 legacy = _paths.legacy_home().absolute() / "spend_guard.db"
                 candidates.append(legacy)
@@ -916,6 +984,7 @@ def _show(
     *,
     applied: bool = False,
     guard_store: Optional[str] = None,
+    explicit_store: bool = False,
 ) -> None:
     print("TokenPak cleanup" + ("" if applied else " (a look only, nothing changes)"))
     for kind, title in _TITLES.items():
@@ -949,7 +1018,6 @@ def _show(
                 )
         return
     if any(target.state == RECLAIMABLE for target in targets):
-        default_guard_keys = {_norm_path(p) for p in _guard_history_db_paths()}
         selected = "".join(
             f" --recovery-record={target.path.name}"
             for target in targets
@@ -962,11 +1030,10 @@ def _show(
         ]
         if ready_guards:
             ready_store_keys = {_norm_path(t.path) for t in ready_guards}
-            needs_store = (
-                guard_store is not None
-                or len(ready_store_keys) > 1
-                or len(default_guard_keys) > 1
-                or not ready_store_keys <= default_guard_keys
+            needs_store = _guard_needs_store_qualifier(
+                [t.path for t in ready_guards],
+                guard_store=guard_store,
+                explicit_store=explicit_store,
             )
             if guard_store is not None and len(ready_store_keys) == 1:
                 selected += f" --guard-store={_quote_cli(str(ready_guards[0].path))}"
@@ -988,11 +1055,10 @@ def _show(
             if isinstance(target, _GuardScrubTarget) and target.state == RECLAIMABLE
         ]
         if ready_scrubs:
-            ready_scrub_keys = {_norm_path(t.path) for t in ready_scrubs}
-            scrub_needs_store = (
-                guard_store is not None
-                or not ready_scrub_keys <= default_guard_keys
-                or (len(ready_scrub_keys) == 1 and len(default_guard_keys) > 1)
+            scrub_needs_store = _guard_needs_store_qualifier(
+                [t.path for t in ready_scrubs],
+                guard_store=guard_store,
+                explicit_store=explicit_store,
             )
             if scrub_needs_store and len(ready_scrubs) == 1:
                 selected += f" --scrub-guard --guard-store={_quote_cli(str(ready_scrubs[0].path))}"

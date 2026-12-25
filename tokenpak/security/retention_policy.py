@@ -265,6 +265,40 @@ def _read_config_guard_db(
     return None
 
 
+def _expand_guard_path(raw: str) -> Path:
+    expanded = Path(os.path.expanduser(raw))
+    if str(expanded).startswith("\\\\"):
+        return expanded
+    return expanded.absolute()
+
+
+def resolve_configured_guard_db_path(
+    *,
+    active_home: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    read_config_file: bool = True,
+) -> tuple[Path, str]:
+    """Resolve the active TokenPakGuard DB path and its source (``env``, ``config``, or ``default``).
+
+    Shared by retention policy inspection and ``tokenpak cleanup`` so both match
+    runtime ``audit_db_path`` precedence (env override > YAML/JSON config > home default)
+    and relative-path handling (``Path(os.path.expanduser(raw)).absolute()``).
+    """
+    source_env = os.environ if env is None else env
+    override = (
+        source_env.get("TOKENPAK_GUARD_AUDIT_DB", "").strip()
+        or source_env.get("TOKENPAK_SPEND_GUARD_AUDIT_DB", "").strip()
+    )
+    if override:
+        return _expand_guard_path(override), "env"
+    configured = _read_config_guard_db(config, read_config_file=read_config_file)
+    if configured:
+        return _expand_guard_path(configured), "config"
+    home_dir = active_home if active_home is not None else _paths.write_home()
+    return home_dir.absolute() / "spend_guard.db", "default"
+
+
 def _resolve_guard_db_path(
     active_home: Path,
     env: Mapping[str, str],
@@ -272,16 +306,13 @@ def _resolve_guard_db_path(
     config: Optional[Mapping[str, Any]] = None,
     read_config_file: bool = True,
 ) -> Path:
-    override = (
-        env.get("TOKENPAK_GUARD_AUDIT_DB", "").strip()
-        or env.get("TOKENPAK_SPEND_GUARD_AUDIT_DB", "").strip()
+    path, _source = resolve_configured_guard_db_path(
+        active_home=active_home,
+        env=env,
+        config=config,
+        read_config_file=read_config_file,
     )
-    if override:
-        return Path(override).expanduser()
-    configured = _read_config_guard_db(config, read_config_file=read_config_file)
-    if configured:
-        return Path(configured).expanduser()
-    return active_home / "spend_guard.db"
+    return path
 
 
 def _resolve_telemetry_db_path(active_home: Path, env: Mapping[str, str]) -> Path:
@@ -292,7 +323,18 @@ def _resolve_telemetry_db_path(active_home: Path, env: Mapping[str, str]) -> Pat
         return Path(override).expanduser()
     if env.get(_paths.ENV_VAR, "").strip():
         return active_home / "telemetry.db"
-    existing = _paths.resolve_existing("telemetry.db")
+    try:
+        existing = _paths.resolve_existing("telemetry.db")
+    except OSError:
+        # Preserve unreadable candidate so _probe_exists() records exists=None + exists_error.
+        for candidate in (
+            _paths.canonical_home() / "telemetry.db",
+            _paths.legacy_home() / "telemetry.db",
+        ):
+            present, err = _probe_exists(candidate)
+            if present is True or err is not None:
+                return candidate
+        return active_home / "telemetry.db"
     return existing if existing is not None else active_home / "telemetry.db"
 
 
