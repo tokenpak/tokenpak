@@ -523,19 +523,27 @@ def _load_cli_export_gate_args(
             raw = json.loads(Path(reader_path).read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 raise ValueError("reader capabilities must be a JSON object")
+            reader_id = raw.get("reader_id", "")
+            protocol_version = raw.get("protocol_version", "")
+            if not isinstance(reader_id, str):
+                raise ValueError("reader_id must be a string")
+            if not isinstance(protocol_version, str):
+                raise ValueError("protocol_version must be a string")
             caps_raw = raw.get("capabilities", [])
             if not isinstance(caps_raw, list) or not all(isinstance(c, str) for c in caps_raw):
                 raise ValueError("capabilities must be a list of strings")
+            enforces_raw = raw.get("enforces_restrictions", False)
+            if type(enforces_raw) is not bool:
+                raise ValueError("enforces_restrictions must be a boolean")
+            max_schema_raw = raw.get("max_authorization_schema", 0)
+            if type(max_schema_raw) is not int:
+                raise ValueError("max_authorization_schema must be an integer")
             target_reader = ReaderCapabilities(
-                reader_id=str(raw.get("reader_id", "")),
-                protocol_version=str(raw.get("protocol_version", "")),
+                reader_id=reader_id,
+                protocol_version=protocol_version,
                 capabilities=frozenset(caps_raw),
-                enforces_restrictions=bool(raw.get("enforces_restrictions", False))
-                if type(raw.get("enforces_restrictions")) is bool
-                else False,
-                max_authorization_schema=raw.get("max_authorization_schema", 0)
-                if type(raw.get("max_authorization_schema")) is int
-                else 0,
+                enforces_restrictions=enforces_raw,
+                max_authorization_schema=max_schema_raw,
             )
         except Exception as exc:
             raise ExportControlError(
@@ -555,12 +563,19 @@ def _load_cli_export_gate_args(
             s = raw.get("scope")
             if not isinstance(s, dict):
                 raise ValueError("scope must be an object")
+            for scope_field in ("project", "workspace", "recipient", "revision"):
+                scope_val = s.get(scope_field, "")
+                if not isinstance(scope_val, str):
+                    raise ValueError(f"scope.{scope_field} must be a string")
+            raw_source_session = s.get("source_session")
+            if not isinstance(raw_source_session, str):
+                raise ValueError("scope.source_session must be a string")
             authz_scope = Scope(
-                project=str(s.get("project", "")),
-                workspace=str(s.get("workspace", "")),
-                recipient=str(s.get("recipient", "")),
-                revision=str(s.get("revision", "")),
-                source_session=str(s.get("source_session", "")),
+                project=s.get("project", ""),
+                workspace=s.get("workspace", ""),
+                recipient=s.get("recipient", ""),
+                revision=s.get("revision", ""),
+                source_session=raw_source_session,
             )
             authz_complete = raw.get("complete") is True
             rows = raw.get("history")

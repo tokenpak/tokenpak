@@ -1726,16 +1726,30 @@ def export_transfer_for_reader(
             "Gated export requires an exact, non-empty source session identifier.",
         )
     pak_meta = committed.pak.get("reroute_metadata") if isinstance(committed.pak, Mapping) else None
-    if isinstance(pak_meta, Mapping) and "source_session_id" in pak_meta:
-        if pak_meta.get("source_session_id") != committed.session_id:
-            raise ExportControlError(
-                "source_session_mismatch",
-                "Pak reroute_metadata.source_session_id does not match held session.",
-            )
-    if scope.source_session != committed.session_id:
+    if not isinstance(pak_meta, Mapping):
+        raise ExportControlError(
+            "source_session_required",
+            "Gated export requires pak.reroute_metadata with an exact source_session_id.",
+        )
+    pak_session = pak_meta.get("source_session_id")
+    if not isinstance(pak_session, str) or not pak_session or pak_session != pak_session.strip():
+        raise ExportControlError(
+            "source_session_required",
+            "Gated export requires a non-empty string pak.reroute_metadata.source_session_id.",
+        )
+    if (
+        not isinstance(scope.source_session, str)
+        or not scope.source_session
+        or scope.source_session != scope.source_session.strip()
+    ):
+        raise ExportControlError(
+            "source_session_required",
+            "Gated export requires an exact, non-empty authorization scope source_session.",
+        )
+    if pak_session != committed.session_id or scope.source_session != committed.session_id:
         raise ExportControlError(
             "source_session_mismatch",
-            "Authorization scope source_session does not match held session.",
+            "Authorization scope, held session, and Pak source_session_id must match exactly.",
         )
     if type(reader) is not ReaderCapabilities:
         raise ExportControlError(
