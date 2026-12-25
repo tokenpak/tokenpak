@@ -560,6 +560,45 @@ def _has_claude_provenance(doc: dict[str, Any], env_dict: dict[str, Any]) -> boo
     )
 
 
+def _check_candidate_local_rule_b(
+    doc: dict[str, Any],
+    env_dict: dict[str, Any],
+    name: str,
+    tracked_url_keys: tuple[str, ...],
+    live_routed: set[str],
+    has_any_provenance: bool,
+    on_error: Callable[[str, str], _AmbiguousRouteHistoryError],
+) -> Optional[_AmbiguousRouteHistoryError]:
+    """Enforce candidate-local chronological Rule B (managed + unowned URL contradiction).
+
+    Mirrors `_validate_chronological_timeline` Rule B exactly for applicable tracked
+    channels so a self-contradictory candidate discovered via cross-channel or dynamic
+    provenance cannot activate its timestamp or expand references (R28-B1).
+    """
+    from . import install
+
+    for url_key in tracked_url_keys:
+        if url_key not in live_routed:
+            continue
+        if url_key == "ANTHROPIC_BASE_URL" and not has_any_provenance:
+            continue
+        is_owned = (
+            install._owns_openai_base_url(env_dict)
+            if url_key == "OPENAI_BASE_URL"
+            else _owns_base_url(env_dict)
+        )
+        if is_owned:
+            continue
+        raw_val = env_dict.get(url_key)
+        has_nonempty = isinstance(raw_val, str) and bool(raw_val.strip())
+        if has_nonempty and _channel_is_managed(doc, env_dict, url_key):
+            return on_error(
+                f"backup {name} captured an unrouted {url_key} inside a TokenPak-managed cycle",
+                name,
+            )
+    return None
+
+
 def _validate_chronological_timeline(
     timeline_entries: list[tuple[int, dict[str, Any], dict[str, Any], str]],
     live_doc: dict[str, Any],
@@ -1025,6 +1064,10 @@ def _run_interval_and_reference_closure(
     timeline_out: list[tuple[int, dict[str, Any], dict[str, Any], str]],
     active_stamps_out: Optional[set[str]],
     on_error: Callable[[str, str], _AmbiguousRouteHistoryError],
+    *,
+    tracked_url_keys: tuple[str, ...] = (),
+    live_routed: Optional[set[str]] = None,
+    any_provenance_hint: bool = False,
 ) -> None:
     """Two-phase O(N log N) inverted-index fixed-point closure over intervals and references.
 
@@ -1435,7 +1478,8 @@ def _run_interval_and_reference_closure(
             continue
         ref_doc, c_stamps, o_stamps = meta
 
-        # R27-B1: Pre-validate complete candidate self-validity (direct-spec ownership,
+        # R27-B1 / R28-B1: Pre-validate complete candidate self-validity (direct-spec
+        # ownership, candidate-local chronological Rule B ownership contradictions,
         # strict monotonicity across ALL nonzero references, and receipt consistency)
         # BEFORE activating `ref_ts`, updating `timeline_out`, or expanding any children.
         err_count_before = len(deferred_errors)
@@ -1444,6 +1488,21 @@ def _run_interval_and_reference_closure(
         for z_spec_lb, z_spec_upper, z_direct_spec in zero_node_specs:
             if ref_ts > (z_spec_lb or 0) and (z_spec_upper is None or ref_ts < z_spec_upper):
                 _check_direct_spec(ref_ts, bak, ref_doc, c_stamps, o_stamps, z_direct_spec)
+
+        ref_env = ref_doc.get("env")
+        ref_env_dict = ref_env if isinstance(ref_env, dict) else {}
+        if tracked_url_keys and live_routed:
+            rule_b_err = _check_candidate_local_rule_b(
+                ref_doc,
+                ref_env_dict,
+                bak.name,
+                tracked_url_keys,
+                live_routed,
+                any_provenance_hint or bool(c_stamps or o_stamps or active_stamps),
+                on_error,
+            )
+            if rule_b_err is not None:
+                deferred_errors.append((ref_ts, rule_b_err))
 
         all_child_stamps = sorted(c_stamps | o_stamps, key=int, reverse=True)
         for child_stamp in all_child_stamps:
@@ -1481,8 +1540,6 @@ def _run_interval_and_reference_closure(
 
         auxiliary_digests_out.extend(cand_aux_digests)
         unverified_openai_out.extend(cand_unverified_openai)
-        ref_env = ref_doc.get("env")
-        ref_env_dict = ref_env if isinstance(ref_env, dict) else {}
         timeline_out.append((ref_ts, ref_doc, ref_env_dict, bak.name))
 
         # Preserve exact suffix identity (e.g. "02000" vs "2000", R23-B3).
@@ -2165,6 +2222,9 @@ def _pinned_backup_envs(
                 timeline_entries,
                 active_stamps_out,
                 _ambiguous,
+                tracked_url_keys=tracked_url_keys,
+                live_routed=live_routed,
+                any_provenance_hint=True,
             )
 
         if timeline_out is not None:
@@ -2523,6 +2583,9 @@ def _unroute_changes(
                 combined_timeline,
                 shared_active_stamps,
                 _route_err,
+                tracked_url_keys=("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"),
+                live_routed=set(keys),
+                any_provenance_hint=any_pinned,
             )
 
         # Phase 2 (R25-B4): Reconcile all auxiliary digest and stamp-only OpenAI
