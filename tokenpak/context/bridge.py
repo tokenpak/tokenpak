@@ -233,7 +233,24 @@ class ContextBridge:
         ts = None if now is None else issued_dt.timestamp()
         mid = manifest_id or f"tpk-hv2-{uuid.uuid4().hex}"
 
-        from tokenpak.protocol._handoff_limits import requires_authorization_export
+        from tokenpak.protocol._handoff_limits import (
+            ExportControlError,
+            requires_authorization_export,
+        )
+
+        if not isinstance(continuation_pak, Mapping):
+            raise ExportControlError("invalid_handoff", "continuation_pak must be a mapping.")
+        if continuation_pak.get("local_seed_only") is True or (
+            continuation_pak.get("pak_type") != "handoff"
+            and (
+                "reroute_metadata" in continuation_pak
+                or continuation_pak.get("authorization_required") is True
+            )
+        ):
+            raise ExportControlError(
+                "local_seed_not_exportable",
+                "Non-portable local reroute seed records cannot be published via ContextBridge.",
+            )
 
         needs_authz_export = (
             authorization_history is not None

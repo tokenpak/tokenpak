@@ -624,7 +624,11 @@ def cancel_held_transfer(
         revoke_session_approvals=revoke_session_approvals,
     )
     if not ok:
-        if reason in ("corrupted_hold_headers", "corrupted_session_hold_headers"):
+        if reason in (
+            "corrupted_hold_headers",
+            "corrupted_session_hold_headers",
+            "corrupt_expires_at",
+        ):
             return TransferResult(
                 status="cancelled_revocation_incomplete",
                 reason=reason,
@@ -1712,11 +1716,22 @@ def export_transfer_for_reader(
             "destination_recipient_mismatch",
             "Authorization scope recipient does not match confirmed transfer destination.",
         )
-    if not isinstance(committed.session_id, str) or not committed.session_id.strip():
+    if (
+        not isinstance(committed.session_id, str)
+        or not committed.session_id
+        or committed.session_id != committed.session_id.strip()
+    ):
         raise ExportControlError(
             "source_session_required",
-            "Gated export requires a non-empty source session identifier.",
+            "Gated export requires an exact, non-empty source session identifier.",
         )
+    pak_meta = committed.pak.get("reroute_metadata") if isinstance(committed.pak, Mapping) else None
+    if isinstance(pak_meta, Mapping) and "source_session_id" in pak_meta:
+        if pak_meta.get("source_session_id") != committed.session_id:
+            raise ExportControlError(
+                "source_session_mismatch",
+                "Pak reroute_metadata.source_session_id does not match held session.",
+            )
     if scope.source_session != committed.session_id:
         raise ExportControlError(
             "source_session_mismatch",
