@@ -3323,10 +3323,9 @@ def test_reversed_symlink_dotdot_ledger_alias_matches_configured_guard_and_block
     home = tmp_path / "home"
     dir_a = tmp_path / "a"
     dir_b = tmp_path / "b"
-    dir_b_child = dir_b / "child"
     home.mkdir()
     dir_a.mkdir()
-    dir_b_child.mkdir(parents=True)
+    dir_b.mkdir()
 
     # Create monitor.db in dir_b with old requests, notes(rowid=42), and 3 MiB free space (zero Guard tables).
     monitor_b = dir_b / "monitor.db"
@@ -3391,8 +3390,8 @@ def test_reversed_symlink_dotdot_ledger_alias_matches_configured_guard_and_block
     monkeypatch.setattr(_cleanup_plan, "running_programs", lambda: "some program")
     monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
 
-    # Create real junction/symlink so OS actually opens alias_path on POSIX; on Windows where junction+..
-    # resolves lexically, also verify the planned role merge + tidy_database refusal under simulated POSIX stat!
+    # Simulate POSIX symlink /a/link -> /b/child where OS opens alias_path as monitor_b;
+    # verify planned role merge + tidy_database refusal under simulated POSIX stat identity.
     with monkeypatch.context() as mp:
         mp.setattr(_cleanup_plan.os, "stat", posix_alias_stat)
         mp.setattr(_cleanup_plan, "_probe_ledger_file", lambda: (alias_path, None))
@@ -3451,3 +3450,135 @@ def test_reversed_symlink_dotdot_ledger_alias_matches_configured_guard_and_block
         assert conn.execute("SELECT rowid, text FROM notes").fetchall() == [
             (42, "keep-reversed-alias")
         ]
+    assert monitor_a.read_bytes() == b"unrelated"
+
+
+@pytest.mark.parametrize("new_target_state", ["missing", "zero_inode"])
+def test_guard_target_change_to_missing_or_zero_inode_alias_refuses_vacuum(
+    tmp_path, monkeypatch, capsys, new_target_state
+):
+    """R13-B1: resolved distinct paths return False directly (never falling through to lexical match)."""
+    from tokenpak.cli.commands import cleanup
+    from tokenpak.core import config_loader
+    from tokenpak.core._guard_path import resolve_configured_guard_db_path
+    from tokenpak.core.runtime import _cleanup_plan, lifecycle
+    from tokenpak.proxy.tokenpak_guard import audit
+
+    home = tmp_path / "home"
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    home.mkdir()
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    # Existing Guard/journal store at /b/journal.db with 3 MiB free space.
+    journal_b = dir_b / "journal.db"
+    with closing(sqlite3.connect(journal_b, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        audit._ensure_schema(conn)
+        conn.execute("CREATE TABLE filler(blob BLOB)")
+        conn.execute("INSERT INTO filler VALUES (zeroblob(?))", (3 * 1024 * 1024,))
+        conn.execute("DROP TABLE filler")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    size_b_before = journal_b.stat().st_size
+    assert size_b_before >= 3 * 1024 * 1024
+
+    # Alias /a/link/../journal.db resolves via POSIX symlink /a/link -> /b/child to /b/journal.db,
+    # whereas Guard lexical normalization turns /a/link/../journal.db into /a/journal.db.
+    alias_path = dir_a / "link" / ".." / "journal.db"
+    journal_a = dir_a / "journal.db"
+    if new_target_state == "zero_inode":
+        journal_a.write_bytes(b"zero-inode-placeholder")
+
+    real_stat = os.stat
+    real_resolve = Path.resolve
+    zero_stat = os.stat_result((0o100600, 0, 0, 1, 0, 0, 22, 0, 0, 0))
+    b_stat = real_stat(journal_b)
+
+    def simulated_posix_stat(path_arg, *args, **kwargs):
+        if str(path_arg) == str(alias_path):
+            return b_stat
+        if new_target_state == "zero_inode" and str(path_arg) == str(journal_a):
+            return zero_stat
+        return real_stat(path_arg, *args, **kwargs)
+
+    def simulated_posix_resolve(self: Path, *args, **kwargs) -> Path:
+        if str(self) == str(alias_path):
+            return journal_b
+        return real_resolve(self, *args, **kwargs)
+
+    cfg = home / "config.yaml"
+    cfg.write_text(f"spend_guard:\n  audit_db_path: {journal_b.as_posix()}\n", encoding="utf-8")
+    monkeypatch.setenv("TOKENPAK_HOME", str(home))
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(cfg))
+    monkeypatch.delenv("TOKENPAK_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_MONITOR_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.delenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", raising=False)
+    monkeypatch.setattr(config_loader, "_config", None)
+    monkeypatch.setattr(lifecycle, "port_in_use", lambda port: False)
+    monkeypatch.setattr(_cleanup_plan, "running_programs", lambda: "some program")
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_cleanup_plan.os, "stat", simulated_posix_stat)
+        mp.setattr(Path, "resolve", simulated_posix_resolve)
+
+        # Direct _same_path check: resolved alias (/b/journal.db) != resolved lexical target (/a/journal.db)!
+        assert _cleanup_plan._same_path(alias_path, journal_a) is False
+        assert _cleanup_plan._same_path(alias_path, journal_b) is True
+
+        # End-to-end _look -> _do: journal lives at alias_path (backing journal_b), Guard starts at journal_b,
+        # then YAML changes between planning and apply to alias_path (lexically journal_a).
+        real_companion = _cleanup_plan._paths.companion_write_dir
+        mp.setattr(_cleanup_plan._paths, "companion_write_dir", lambda: alias_path.parent)
+        real_is_file = Path.is_file
+        mp.setattr(
+            Path,
+            "is_file",
+            lambda self: True if str(self) == str(alias_path) else real_is_file(self),
+        )
+        real_pages = _cleanup_plan._pages
+        real_size = _cleanup_plan._size
+        real_check = _cleanup_plan._check_without_a_change
+        real_schema_ro = _cleanup_plan._schema_problem_without_a_change
+        real_lock = _cleanup_plan._maintenance_lock
+        real_is_link = _cleanup_plan.is_link
+
+        def _deref(p: Path) -> Path:
+            return journal_b if str(p) == str(alias_path) else p
+
+        mp.setattr(_cleanup_plan, "_pages", lambda p: real_pages(_deref(p)))
+        mp.setattr(_cleanup_plan, "_size", lambda p: real_size(_deref(p)))
+        mp.setattr(_cleanup_plan, "_check_without_a_change", lambda p: real_check(_deref(p)))
+        mp.setattr(
+            _cleanup_plan,
+            "_schema_problem_without_a_change",
+            lambda p, **kw: real_schema_ro(_deref(p), **kw),
+        )
+        mp.setattr(_cleanup_plan, "_maintenance_lock", lambda p: real_lock(_deref(p)))
+        mp.setattr(_cleanup_plan, "is_link", lambda p: real_is_link(_deref(p)))
+
+        real_do = cleanup._do
+
+        def mutate_guard_to_alias(targets, first_day, stop):
+            cfg.write_text(
+                f"spend_guard:\n  audit_db_path: {alias_path.as_posix()}\n", encoding="utf-8"
+            )
+            config_loader._config = None
+            new_guard, new_src = resolve_configured_guard_db_path(strict=True)
+            assert new_guard == journal_a and new_src == "config"
+            return real_do(targets, first_day, stop)
+
+        mp.setattr(cleanup, "_do", mutate_guard_to_alias)
+
+        rc = cleanup.run_cleanup(apply=True, yes=True, older_than=None, output_json=True)
+        assert rc == 1
+        receipt = json.loads(capsys.readouterr().out)
+        assert any(
+            t["outcome"] == "failed" and "changed since planning" in t["reason"]
+            for t in receipt["targets"]
+        )
+        assert journal_b.stat().st_size == size_b_before
+        _ = real_companion

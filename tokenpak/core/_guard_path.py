@@ -73,4 +73,4 @@ def resolve_configured_guard_db_path(
     if configured:
         return _expand_guard_path(configured), "config"
     home_dir = active_home if active_home is not None else _paths.write_home()
-    return home_dir.absolute() / "spend_guard.db", "default"
+    return _expand_guard_path(str(home_dir / "spend_guard.db")), "default"
