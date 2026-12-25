@@ -1521,7 +1521,10 @@ def _surgical_revert_claude_code(
             if bak.is_symlink() or not bak.is_file():
                 raise ValueError(f"Backup {bak.name} is not a regular file.")
             backup_bytes = bak.read_bytes()
-            original = json.loads(backup_bytes)
+            try:
+                original = json.loads(backup_bytes)
+            except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
+                raise ValueError(f"Backup {bak.name} is not valid JSON: {exc}") from exc
             if not isinstance(original, dict):
                 raise ValueError(
                     f"expected a JSON object at the top level, found {type(original).__name__}"
@@ -1800,22 +1803,20 @@ def _revert_integration(integration: Integration) -> ApplyResult:
                     return surgical
 
                 # Carry the exact validated backup bytes from surgical
-                # classification (never re-reading bak as a new baseline).
-                # Only read bak once here if a test stub bypassed surgical read.
-                if validated_backup:
-                    bak_bytes, bak_obj = validated_backup[0]
-                else:
-                    try:
-                        if bak.is_symlink() or not bak.is_file():
-                            raise ValueError("unverified backup file")
-                        bak_bytes = bak.read_bytes()
-                        bak_obj = json.loads(bak_bytes)
-                    except (OSError, ValueError, RecursionError):
-                        bak_bytes = None
-                        bak_obj = None
+                # classification (never re-reading bak from disk as a new baseline).
+                if not validated_backup:
+                    return ApplyResult(
+                        ok=False,
+                        summary=(
+                            "Partial revert. Review Claude Code permissions and settings "
+                            "manually before restoring the backup."
+                        ),
+                        error="manual_review",
+                        backup_path=str(bak),
+                    )
+                bak_bytes, bak_obj = validated_backup[0]
                 has_mode_or_perms = (
-                    bak_bytes is None
-                    or "permissions" in current
+                    "permissions" in current
                     or _mode_record(current) is not None
                     or _legacy_unverified_mode_record(current) is not None
                     or not isinstance(bak_obj, dict)
@@ -1833,7 +1834,6 @@ def _revert_integration(integration: Integration) -> ApplyResult:
                         error="manual_review",
                         backup_path=str(bak),
                     )
-                assert bak_bytes is not None
 
                 def _check_unchanged() -> None:
                     live = target.read_bytes() if target.exists() else None

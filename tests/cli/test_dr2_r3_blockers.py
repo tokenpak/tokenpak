@@ -288,8 +288,16 @@ def test_r3_3_full_copy_fallback_refuses_unverified_backup_with_mode_record_or_p
         encoding="utf-8",
     )
     settings.write_text("{}", encoding="utf-8")
-    # Force surgical revert to return None so we directly exercise the full-copy fallback guard.
-    monkeypatch.setattr(integrate, "_surgical_revert_claude_code", lambda *a, **kw: None)
+
+    # Force surgical revert to return None while supplying validated backup bytes so
+    # we directly exercise the full-copy fallback's mode/permissions rejection guard.
+    def fake_surgical(*args, _validated_backup_out=None, **kwargs):
+        if _validated_backup_out is not None:
+            raw = tampered_bak.read_bytes()
+            _validated_backup_out.append((raw, json.loads(raw)))
+        return None
+
+    monkeypatch.setattr(integrate, "_surgical_revert_claude_code", fake_surgical)
 
     rev = integrate._revert_integration(integrate._find("claude-code"))
     assert rev.ok is False

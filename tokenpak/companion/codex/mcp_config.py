@@ -131,17 +131,28 @@ def _search_windows_path_excluding_cwd(name: str) -> str | None:
             continue
         if resolved_dir == cwd:
             continue
-        directory = Path(cleaned)
-        # Match Windows case-insensitive filename semantics even when run on
-        # case-sensitive POSIX filesystems during cross-platform tests.
         try:
-            files_by_lower = {p.name.lower(): p for p in directory.iterdir() if p.is_file()}
+            entries = os.listdir(cleaned)
         except OSError:
             continue
+        # Match Windows case-insensitive filename semantics without stat-ing
+        # unrelated files (e.g. thousands of entries in System32), and sort
+        # matches deterministically if a case-sensitive filesystem holds both.
+        wanted = {f"{name}{ext}".lower() for ext in pathext}
+        names_by_lower: dict[str, list[str]] = {}
+        for filename in entries:
+            lowered = filename.lower()
+            if lowered in wanted:
+                names_by_lower.setdefault(lowered, []).append(filename)
+        directory = Path(cleaned)
         for ext in pathext:
-            candidate = files_by_lower.get(f"{name}{ext}".lower())
-            if candidate is not None:
-                return str(candidate)
+            for matched in sorted(names_by_lower.get(f"{name}{ext}".lower(), ())):
+                candidate = directory / matched
+                try:
+                    if candidate.is_file():
+                        return str(candidate)
+                except OSError:
+                    continue
     return None
 
 
