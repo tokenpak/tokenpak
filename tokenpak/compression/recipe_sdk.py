@@ -29,6 +29,17 @@ from typing import Any
 
 import yaml
 
+from tokenpak.compression._recipe_data import load_exact_json as _load_exact_json
+from tokenpak.compression._recipe_ops import (
+    OPERATIONS as _CATALOG_OPS,
+)
+from tokenpak.compression._recipe_ops import (
+    apply_operation as _apply_catalog_operation,
+)
+from tokenpak.compression._recipe_ops import (
+    validate_operation as _validate_catalog_operation,
+)
+
 # ── Schema ────────────────────────────────────────────────────────────────────
 
 RECIPE_SCHEMA: dict[str, Any] = {
@@ -59,6 +70,7 @@ RECIPE_SCHEMA: dict[str, Any] = {
         "remove_filler_phrases",
         "json_compact",
         "keyword_filter",
+        *sorted(_CATALOG_OPS),
     ],
     "known_categories": [
         "python",
@@ -342,7 +354,12 @@ class RecipeSDK:
                         errors.append(f"action.operations[{i}] missing 'type'.")
                         continue
                     op_type = op["type"]
-                    if op_type not in known_ops:
+                    if isinstance(op_type, str) and op_type in _CATALOG_OPS:
+                        try:
+                            _validate_catalog_operation(op)
+                        except ValueError as exc:
+                            errors.append(f"action.operations[{i}]: {exc}")
+                    elif op_type not in known_ops:
                         warnings.append(
                             f"action.operations[{i}].type '{op_type}' is not a built-in operation. "
                             "This is allowed for custom engines but verify spelling."
@@ -412,6 +429,16 @@ class RecipeSDK:
         result_text, ops_applied = _apply_operations(
             text, raw.get("action", {}).get("operations", [])
         )
+
+        remaining = ops_applied.copy()
+        for op in recipe_obj.operations:
+            kind = op.get("type")
+            if isinstance(kind, str) and kind in remaining:
+                remaining.remove(kind)
+            elif isinstance(kind, str) and (kind in _CATALOG_OPS or kind == "json_compact"):
+                warnings.append(
+                    f"Skipped {kind}: input was not a supported document for this operation."
+                )
 
         input_size = len(text)
         output_size = len(result_text)
@@ -587,11 +614,13 @@ def _apply_operations(text: str, operations: list[dict[str, Any]]) -> tuple[str,
             applied.append(op_type)
 
         elif op_type == "json_compact":
+            # Leave input unchanged when a duplicate key or an inexact number
+            # would make the compact form differ from the data.
             try:
-                parsed = json.loads(result)
+                parsed = _load_exact_json(result)
                 result = json.dumps(parsed, separators=(",", ":"))
                 applied.append(op_type)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 pass
 
         elif op_type == "keyword_filter":
@@ -601,6 +630,12 @@ def _apply_operations(text: str, operations: list[dict[str, Any]]) -> tuple[str,
                     line for line in result.splitlines() if any(kw in line for kw in keep_keywords)
                 ]
                 result = "\n".join(lines)
+                applied.append(op_type)
+
+        elif isinstance(op_type, str) and op_type in _CATALOG_OPS:
+            preview = _apply_catalog_operation(result, op)
+            if preview is not None:
+                result = preview
                 applied.append(op_type)
 
     return result, applied

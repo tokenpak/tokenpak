@@ -15,5 +15,5 @@ action:
   - type: regex_replace
     pattern: ^\s*console\.(log|debug|info|warn)\(.*\);\s*$
     replacement: ''
-    flags: multiline
+    flags: [MULTILINE]
   compression_hint: 0.05
