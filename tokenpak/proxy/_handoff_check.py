@@ -143,10 +143,22 @@ def _load(path: Path) -> dict[str, Any]:
     try:
         raw = json.loads(saved_bytes(path) or b"")
         pak = raw["pak"]
+        if (
+            raw.get("authorization_required") is True
+            or raw.get("local_seed_only") is True
+            or pak.get("authorization_required") is True
+            or pak.get("local_seed_only") is True
+        ):
+            pak = {**pak, "authorization_required": True, "local_seed_only": True}
         item = {name: pak.get(name) for name in ("title", "pak_id", "pak_type")}
         item |= {"path": str(path), "pak": pak, "created_at": pak["source"].get("created_at")}
         item["source_session_id"] = pak["reroute_metadata"].get("source_session_id") or ""
         item["seed_prompt"] = "" if "omitted" in pak else raw["seed_prompt"]
+        if pak.get("authorization_required") is True:
+            item["authorization_required"] = True
+            item["local_seed_only"] = True
+            if isinstance(raw.get("pak_omitted_reason"), str):
+                item["pak_omitted_reason"] = raw["pak_omitted_reason"]
         needed = ("title", "pak_id", "seed_prompt")
         if "omitted" in pak:
             item["omitted"], needed = pak["omitted"], ("omitted",)
@@ -198,15 +210,19 @@ def remove_stale_files(folder: Path) -> None:
 
 
 def write_private_text(path: Path, text: str) -> None:
-    """Replace *path* with *text* in one step, in a file that only the owner can read (POSIX).
+    """Replace *path* with *text* atomically in a file that only the owner can read (POSIX).
 
+    Provides process-crash consistency by flushing and fsyncing the temporary file
+    before atomic ``os.replace``, with best-effort POSIX parent-directory fsync.
     A failure leaves the old file as it was.
     """
     # ``mkstemp`` creates the file for its owner only.
     handle, name = tempfile.mkstemp(prefix=_TEMPORARY, suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
             stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
         for attempt in range(10):
             try:
                 os.replace(name, path)
@@ -216,6 +232,13 @@ def write_private_text(path: Path, text: str) -> None:
                 if os.name != "nt" or attempt == 9:
                     raise
                 time.sleep(0.02)
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                dir_fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(name)

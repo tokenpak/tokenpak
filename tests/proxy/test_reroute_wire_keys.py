@@ -234,12 +234,100 @@ def test_a_live_request_always_replaces_the_handoff_of_its_session(live):
     assert "docs/b.md" in path.read_text(encoding="utf-8")
 
 
+def test_a_merged_reply_and_tool_output_keep_the_task_in_the_handoff(live):
+    task = "Repair the parser in src/parser.py"
+    note = {"type": "text", "text": "Preserve existing error messages."}
+    call = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "git push"}}
+    result = {"type": "tool_result", "tool_use_id": "t1", "content": "RAW-OUTPUT"}
+    for reply in ("yes", "[TPK: allow=once]"):
+        path = live(
+            [
+                {"role": "user", "content": [{"type": "text", "text": task}, note]},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Started.\n" + "word " * 60_000}, call],
+                },
+                {"role": "user", "content": [result, {"type": "text", "text": reply}]},
+            ]
+        )
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert saved["pak"]["reroute_metadata"]["next_task"].startswith(task)
+        assert task in saved["seed_prompt"] and "Bash (git push)" in saved["seed_prompt"]
+        assert "RAW-OUTPUT" not in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("reply", ["yes", "[TPK: allow=once]"])
+def test_responses_handoff_preserves_task_across_merged_replies_and_tool_output(
+    recording_proxy, monkeypatch, reply
+):
+    """Synthetic Responses handoff keeps the substantive task on both turn 1 and turn 2
+    after tool output and merged control replies (seed_second_contains_task == True)."""
+    monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", "1")
+    task = "Repair the ledger migration in billing/ledger.py and keep WAL mode."
+    filler = "Keep existing WAL checkpoint tests passing."
+    turn1_input = [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": task},
+                {"type": "input_text", "text": filler},
+            ],
+        }
+    ]
+    turn2_input = [
+        *turn1_input,
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Checking billing/ledger.py."}],
+        },
+        {
+            "type": "function_call",
+            "call_id": "call_resp_1",
+            "name": "Bash",
+            "arguments": json.dumps({"command": "pytest tests/billing"}),
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "call_resp_1",
+            "output": "RESPONSES-RAW-TOOL-OUTPUT",
+            "status": "completed",
+        },
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": reply}],
+        },
+    ]
+    headers = {"Authorization": "Bearer test-key", "X-TokenPak-Session": f"resp-{reply[:3]}"}
+    for turn_input in (turn1_input, turn2_input):
+        body = {
+            "model": "gpt-4o",
+            "input": turn_input,
+            "history_tokens": 80_000,
+            "cache_state": "expired",
+        }
+        answer = recording_proxy.send("POST", ROUTE, body, headers)
+        assert answer.status == 200
+        data = json.loads(answer.body)
+        assert data["action"] == "reroute"
+        assert data["tip_handoff_pak"]["reroute_metadata"]["objective_status"] == "selected"
+        assert data["tip_handoff_pak"]["reroute_metadata"]["next_task"].startswith(task)
+        assert task in data["seed_prompt"]
+        assert "RESPONSES-RAW-TOOL-OUTPUT" not in data["seed_prompt"]
+        assert "RESPONSES-RAW-TOOL-OUTPUT" not in json.dumps(data["tip_handoff_pak"])
+        saved = json.loads(Path(data["handoff_pak_path"]).read_text(encoding="utf-8"))
+        assert task in saved["seed_prompt"]
+        assert "RESPONSES-RAW-TOOL-OUTPUT" not in json.dumps(saved)
+
+
 def test_a_question_replaces_only_what_no_live_request_of_its_session_wrote(recording_proxy, live):
     """In the names of earlier versions, these two sessions had the same file."""
     path = live(LONG, "a b")
     before = path.read_text(encoding="utf-8")
     for text in ("one", "two"):
-        messages = [{"role": "user", "content": f"Task {text}"}]
+        messages = [{"role": "user", "content": f"Complete Task {text} in docs/{text}.md"}]
         asked = {**LARGE, "session_id": "a_b", "messages": messages}
         answer = json.loads(recording_proxy.send("POST", ROUTE, asked).body)
         own = Path(answer["handoff_pak_path"])
@@ -287,6 +375,41 @@ def test_a_folder_that_cannot_be_read_does_not_stop_the_pause(recording_proxy, m
     assert answer.status == 402 and recording_proxy.received == []
     answer = recording_proxy.send("POST", ROUTE, {**LARGE, "session_id": "mine"})
     assert answer.status == 200 and json.loads(answer.body)["handoff_pak_path"] is None
+
+
+def test_r8_b1_http_reroute_endpoint_gates_four_followup_pak_and_skips_autosave(
+    recording_proxy, tmp_path, monkeypatch
+):
+    """Codex R8-B1(a)+(b): POST /v1/messages/reroute MUST omit raw tip_handoff_pak and
+    skip auto-persisting an ungated portable Pak when requires_authorization_export() is True."""
+    monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", "1")
+    body = {
+        "model": "claude-sonnet-4-6",
+        "messages": [
+            {"role": "user", "content": "Migrate billing/ledger.py carefully."},
+            {"role": "assistant", "content": "Starting migration."},
+            {"role": "user", "content": "Also check shard 1."},
+            {"role": "user", "content": "Also check shard 2."},
+            {"role": "user", "content": "Also check shard 3."},
+            {"role": "user", "content": "Also check shard 4."},
+        ],
+        "history_tokens": 85_000,
+        "cache_state": "expired",
+        "session_id": "r8-b1-http-4fu",
+    }
+    answer = recording_proxy.send("POST", ROUTE, body)
+    assert answer.status == 200
+    data = json.loads(answer.body)
+    assert data["action"] == "reroute"
+    assert data["authorization_required"] is True
+    assert data["pak_omitted_reason"] == "authorization_export_gate_required"
+    assert "tip_handoff_pak" not in data
+    # Auto-save writes only a non-portable omission/control record (zero portable Pak fields).
+    assert data["handoff_pak_path"] is not None
+    saved = json.loads(Path(data["handoff_pak_path"]).read_text(encoding="utf-8"))
+    assert saved["authorization_required"] is True
+    assert saved["pak_omitted_reason"] == "authorization_export_gate_required"
+    assert "pak_type" not in saved["pak"] and "authority" not in saved["pak"]
 
 
 @pytest.fixture

@@ -55,6 +55,20 @@ Environment variable overrides:
 
 ---
 
+## What a Handoff Pak holds
+
+The preview (`tokenpak reroute pack`, the local endpoint and the `402` answer) and the saved file use the same selection:
+
+- **The request.** The first request of the current task, and up to three later requests that add to it. A reply such as `yes`, `no` or `[TPK: allow=once]` never takes its place, also when the client puts the reply into the message of an earlier request. A short request such as `Run pytest` is kept.
+- **Progress.** The last statements of the assistant, marked as not verified, and the names of tool calls that have a recorded result.
+- **Limits, unfinished work and uncertain tool effects.** Limits that you wrote, open items of the last plan, and tool calls that have no result or returned an error. Check these calls before you repeat them.
+
+TokenPak omits the handoff when its credential check finds a credential and redacts personal contact details. It leaves out reasoning, tool output, tool arguments and earlier approvals. A tool call shows only its name with a file, a description or the names of the programs.
+
+If two requests have no clear relation, or if no request is visible, the handoff does not choose one. It says `Not selected` and lists the requests, and `reroute_metadata.objective_status` is `needs_selection`. To start a new task clearly, begin with words such as `New task:` or `Switch gears to`. A request without a visible task does not replace a saved handoff of the same session that already holds a task or candidate requests (an older file that stored only a control reply such as `yes` is replaced).
+
+---
+
 ## CLI Usage
 
 ```bash
@@ -117,7 +131,7 @@ Optional fields:
 | `session_id` | The session that the ledger looks up: at most 256 printable characters, another value gives HTTP 400. A header that names a session, such as `X-TokenPak-Session`, wins |
 | `horizon_turns`, `drift`, `history_tokens`, `system_tokens` | Numbers that replace the ones TokenPak finds |
 
-If you send both names of a field, the first one counts, unless it is `null`. A request from a web page, or from a program with the `User-Agent` of a browser, gets an answer, but TokenPak writes no file for it. A question about a session that has only one message does not replace the Handoff Pak that a live request of this session wrote. A live request always replaces it.
+If you send both names of a field, the first one counts, unless it is `null`. A request from a web page, or from a program with the `User-Agent` of a browser, gets an answer, but TokenPak writes no file for it. A question about a session that has only one message does not replace the Handoff Pak that a live request of this session wrote. A live request replaces it, unless that request shows no task and the saved handoff of this session already holds a task or candidate requests.
 
 ### Credentials in a handoff
 
