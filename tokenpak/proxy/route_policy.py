@@ -34,6 +34,7 @@ from tokenpak.core.route_plan import (
 from tokenpak.core.route_plan import (
     billing_mode_for_connection as _billing_mode_for_connection,
 )
+from tokenpak.proxy import _sdk_transforms
 from tokenpak.proxy.request import ROUTE_CLAUDE_CODE, ROUTE_OPENCLAW, ROUTE_SDK
 from tokenpak.proxy.url_credentials import (
     classify_connection_class as _classify_connection_class,
@@ -100,7 +101,13 @@ def get_policy(route: str) -> Dict[str, str]:
                ``ROUTE_DEFAULT``, ``ROUTE_SDK``, ``ROUTE_OPENCLAW``, or any
                string (falls back to the default policy).
     """
-    if route == ROUTE_SDK:
+    if route in (ROUTE_SDK, "tokenpak"):
+        # Standalone pipeline consumers use this compatibility view directly.
+        cache = _sdk_transforms.configured(route).cache_markers
+        if cache is False:
+            return {**_SDK_POLICY, "cache_control": "client_managed"}
+        if cache is True:
+            return {**_SDK_POLICY, "cache_control": "sdk_markers"}
         return dict(_SDK_POLICY)
     if route == ROUTE_OPENCLAW:
         return dict(_OPENCLAW_POLICY)
@@ -135,6 +142,8 @@ def is_byte_exact_request(
         return True
     if _is_anthropic_oauth_headers(headers, target_url):
         return True
+    if _classify_connection_class(headers, target_url) == "subscription":
+        return True
     return False
 
 
@@ -154,9 +163,15 @@ def build_route_plan(
     headers: Mapping[str, str],
     compilation_mode: str = "",
     should_intercept_host: bool = True,
+    _sdk: _sdk_transforms.SdkTransforms | None = None,
+    effective_connection_class: str | None = None,
 ) -> _RoutePlan:
     """Build the single authoritative, immutable :class:`RoutePlan` for a request."""
     conn_class = _classify_connection_class(headers, target_url)
+    if effective_connection_class == "subscription":
+        conn_class = "subscription"
+    elif effective_connection_class == "api" and conn_class == "unknown":
+        conn_class = "api"
     billing_mode = _billing_mode_for_connection(conn_class)
 
     # Telemetry-only client profile attribution (never alters body semantics).
@@ -172,12 +187,15 @@ def build_route_plan(
         reasons.append(f"route_policy:{route}")
     if _is_anthropic_oauth_headers(headers, target_url):
         reasons.append("anthropic_oauth_subscription")
+    elif conn_class == "subscription":
+        reasons.append("oauth_subscription")
 
     if reasons:
         allowed = _BYTE_EXACT_TRANSFORMS
         policy_reason = ",".join(reasons)
     else:
-        allowed = _NORMALIZED_ROUTE_TRANSFORMS
+        sdk = _sdk if _sdk is not None else _sdk_transforms.configured(route)
+        allowed = sdk.restrict(_NORMALIZED_ROUTE_TRANSFORMS)
         policy_reason = f"normalized_route:{route or ROUTE_DEFAULT}"
 
     # Names of configured providers can differ only in case, so they stay as they are.
