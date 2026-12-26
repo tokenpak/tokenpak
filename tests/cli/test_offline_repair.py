@@ -532,12 +532,79 @@ def test_unverified_route_without_backup_is_not_reported_as_reverted(home, clien
 
 
 @pytest.mark.parametrize("client", CALLS)
-def test_guided_custom_address_requires_manual_review(home, client, monkeypatch, capsys):
+def test_guided_custom_address_names_its_undo(home, client, monkeypatch, capsys):
     monkeypatch.setattr(integrate, "_tty_confirm", lambda *a, **kw: True)
     assert integrate._run_guided_form(integrate._find(client), "https://custom.invalid") == 0
     output = capsys.readouterr().out
-    assert "--revert" not in output and "cp " not in output
-    assert "manual" in output.lower()
+    assert f"tokenpak integrate {client} --revert" in output and "cp " not in output
+
+
+_CUSTOM = "https://custom.invalid/DEMO_SECRET"
+
+
+def _undo(client):
+    args = Namespace(client=client, apply=False, all=False, revert=True, proxy_url=URL)
+    return integrate.run_integrate(args)
+
+
+@pytest.mark.parametrize("client", CALLS)
+@pytest.mark.parametrize("earlier", ["file", "none", "local"])
+def test_a_custom_address_can_be_undone_and_is_not_stored_or_shown(home, client, earlier, capsys):
+    target, receipt = repair._paths(client)
+    if earlier == "none":
+        target.unlink()
+    elif earlier == "local":
+        assert CALLS[client](URL).ok
+    args = Namespace(client=client, apply=True, all=False, revert=False, proxy_url=_CUSTOM)
+    assert integrate.run_integrate(args) == 0
+    assert _CUSTOM.encode() in target.read_bytes()
+    assert (
+        b"DEMO_SECRET" not in receipt.read_bytes() and b"custom.invalid" not in receipt.read_bytes()
+    )
+    assert repair._inspect(client)["status"] == "unverified"
+    assert _undo(client) == 0
+    empty = b"" if client == "aider" else b"{}\n"
+    restored = target.read_bytes()
+    assert restored == (empty if earlier == "none" else FILES[client])
+    assert "DEMO_SECRET" not in capsys.readouterr().out
+    assert _undo(client) == 0 and target.read_bytes() == restored
+
+
+@pytest.mark.parametrize("client", CALLS)
+@pytest.mark.parametrize("damage", ["edit", "backup", "receipt", "other-gateway"])
+def test_an_undo_of_a_custom_address_overwrites_no_change(home, client, damage):
+    target, receipt = repair._paths(client)
+    assert CALLS[client](_CUSTOM).ok
+    record = json.loads(receipt.read_bytes())
+    if damage == "edit":
+        target.write_bytes(target.read_bytes() + b"\n")
+    elif damage == "backup":
+        target.with_name(record["backup"]).write_bytes(b"other")
+    elif damage == "receipt":
+        receipt.write_bytes(repair._json(dict(record, unrelated="mine")))
+    else:
+        target.write_bytes(target.read_bytes().replace(b"custom.invalid", b"mine.invalid"))
+    before = snapshot(home)
+    assert _undo(client) == 1
+    assert snapshot(home) == before
+
+
+@pytest.mark.parametrize("client", CALLS)
+def test_an_interrupted_undo_of_a_custom_address_can_finish(home, client, monkeypatch):
+    target, receipt = repair._paths(client)
+    assert CALLS[client](_CUSTOM).ok
+    original = repair._replace
+
+    def fail_receipt(path, *args):
+        if path == receipt:
+            raise OSError("interrupted")
+        original(path, *args)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(repair, "_replace", fail_receipt)
+        assert _undo(client) == 1
+    assert target.read_bytes() == FILES[client]
+    assert _undo(client) == 0 and target.read_bytes() == FILES[client]
 
 
 @pytest.mark.parametrize("client", CALLS)
