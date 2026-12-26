@@ -170,6 +170,19 @@ def test_expired_digest_recognizes_merged_replies_after_restart(store):
     assert orchestrator.evaluate(reply, MODEL, "s", HEADERS, config=cfg).kind == "block"
 
 
+def test_a_hold_that_lost_its_body_cannot_authorize_a_late_reply(store):
+    cfg = SpendGuardConfig(audit_db_path=str(store.path), rolling_caps_enabled=False)
+    cfg.default_context_window_percent = 1
+    entry = hold(store, ttl=-1)
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute("UPDATE pending_requests SET raw_request_blob=X''")
+    assert store.expire_old() == 1
+    reset_schema_cache_for_testing()
+    result = orchestrator.evaluate(question("yes"), MODEL, "s", HEADERS, config=cfg)
+    assert result.kind == "block"
+    assert store.get_by_id(entry.pending_id).status == "retired"
+
+
 @pytest.mark.parametrize("count", [None, False, -1, 0.25, {}, [], float("nan"), float("inf")])
 def test_invalid_expired_digest_cannot_authorize_a_reply(store, count):
     entry = hold(store, ttl=-1)
