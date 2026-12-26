@@ -21,6 +21,10 @@ from tokenpak.companion import _proxy_endpoint as _endpoint
 from tokenpak.companion import _titles
 from tokenpak.companion.codex import _mcp_env, _native_footer
 from tokenpak.companion.codex import hooks as _hooks
+from tokenpak.companion.codex.launcher import (
+    _existing_codex_gateway,
+    _parse_codex_cli_overrides,
+)
 from tokenpak.companion.codex.mcp_config import SERVER_NAME
 from tokenpak.companion.codex.session_home import canonical_codex_home
 from tokenpak.companion.statusline import launch as _statusline_launch
@@ -39,12 +43,7 @@ _OFF = ("0", "false", "no", "off")
 
 def _has_terminal_title_override(args: list[str]) -> bool:
     """Return True if *args* already sets ``tui.terminal_title``."""
-    values: list[str] = []
-    for index, arg in enumerate(args):
-        if arg in {"-c", "--config"} and index + 1 < len(args):
-            values.append(args[index + 1])
-        elif arg.startswith(("-c=", "--config=")):
-            values.append(arg.split("=", 1)[1])
+    values, _, _ = _parse_codex_cli_overrides(args)
     for value in values:
         key = value.partition("=")[0].strip().strip("\"'")
         if key == "tui.terminal_title":
@@ -66,7 +65,10 @@ def split_overrides(args: list[str]) -> tuple[list[str], list[str]]:
             overrides.extend([arg, args[index + 1]])
             index += 2
         else:
-            (overrides if arg.startswith(("-c=", "--config=")) else forwarded).append(arg)
+            is_override = arg.startswith(("-c=", "--config=")) or (
+                arg.startswith("-c") and len(arg) > 2
+            )
+            (overrides if is_override else forwarded).append(arg)
             index += 1
     return overrides, forwarded
 
@@ -179,40 +181,56 @@ def main(argv: list[str] | None = None) -> int:
             # Bounded in wall-clock time, not only per network operation.
             return bool(_endpoint.bounded_call(answered, timeout))
 
-        if not healthy():
-            executable, *start = python_module_command("tokenpak")
-            started = subprocess.call(
-                [executable, "-X", "utf8", *start, "start", "--port", str(port)],
-                env=env,
-                cwd=home,
-            )
-            if started or not healthy():
-                raise RuntimeError("TokenPak proxy did not become healthy")
+        overrides, forwarded = split_overrides(args)
+        codex_home = Path(env.get("CODEX_HOME") or canonical_codex_home())
+        existing_gateway = _existing_codex_gateway(
+            args,
+            env=env,
+            config_path=codex_home / "config.toml",
+            proxy_base_url=base_url,
+        )
+        if existing_gateway is None:
+            if not healthy():
+                executable, *start = python_module_command("tokenpak")
+                started = subprocess.call(
+                    [executable, "-X", "utf8", *start, "start", "--port", str(port)],
+                    env=env,
+                    cwd=home,
+                )
+                if started or not healthy():
+                    raise RuntimeError("TokenPak proxy did not become healthy")
         journal = env.get("TOKENPAK_COMPANION_JOURNAL_DIR", "").strip()
         directory = create_launch_dir((Path(journal) if journal else home / "companion") / "run")
         env[ENV] = str(directory)
         env["TOKENPAK_COMPANION_PYTHON"] = sys.executable
-        overrides, forwarded = split_overrides(args)
-        route = ["--no-daemon", "-c", f"model_provider={json.dumps(MODEL_PROVIDER)}"]
-        provider = f"model_providers.{MODEL_PROVIDER}"
-        settings = {
-            f"{provider}.name": "TokenPak local proxy",
-            f"{provider}.base_url": base_url + "/v1",
-            f"{provider}.wire_api": "responses",
-            f"{provider}.requires_openai_auth": True,
-            f"{provider}.supports_websockets": False,
-        }
-        for key, value in settings.items():
-            route.extend(["-c", f"{key}={json.dumps(value)}"])
-        env["TOKENPAK_FORECAST_ROUTING"] = "proxy"
+        if existing_gateway is not None:
+            route = ["--no-daemon"]
+            env["TOKENPAK_FORECAST_ROUTING"] = "unknown"
+            print(
+                f"tokenpak: existing Codex gateway in {existing_gateway} was kept; "
+                "TokenPak did not override the model route.",
+                file=sys.stderr,
+            )
+        else:
+            route = ["--no-daemon", "-c", f"model_provider={json.dumps(MODEL_PROVIDER)}"]
+            provider = f"model_providers.{MODEL_PROVIDER}"
+            settings = {
+                f"{provider}.name": "TokenPak local proxy",
+                f"{provider}.base_url": base_url + "/v1",
+                f"{provider}.wire_api": "responses",
+                f"{provider}.requires_openai_auth": True,
+                f"{provider}.supports_websockets": False,
+            }
+            for key, value in settings.items():
+                route.extend(["-c", f"{key}={json.dumps(value)}"])
+            env["TOKENPAK_FORECAST_ROUTING"] = "proxy"
         interactive = _statusline_launch.interactive(args, "codex")
         registered = _has_mcp_server(binary, overrides, env)
         if interactive and _codex_draws_footer(args, surface, binary, env, registered=registered):
             route += _native_footer.options()
             env[_native_footer.SWITCH] = "1"
             # The footer shows how Codex pays: with a ChatGPT sign-in or an API key.
-            if not env.get(_native_footer.CONNECTION, "").strip():
-                codex_home = Path(env.get("CODEX_HOME") or canonical_codex_home())
+            if existing_gateway is None and not env.get(_native_footer.CONNECTION, "").strip():
                 if way := _native_footer.sign_in(binary=binary, home=codex_home, environ=env):
                     env[_native_footer.CONNECTION] = way
         if registered:
