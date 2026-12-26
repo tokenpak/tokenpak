@@ -224,7 +224,7 @@ def _prior_install(
     """Require a complete, recognizable receipt before updating an owned route."""
     if raw is None or raw == _json({"state": "superseded", "client": client}):
         return None
-    if before is not None and _is_restored(client, raw):
+    if _is_restored(client, raw):
         return None
     custom = _custom_record(client, raw)
     if custom is not None:

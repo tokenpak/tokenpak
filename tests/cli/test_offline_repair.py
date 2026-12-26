@@ -663,6 +663,16 @@ def test_an_edit_after_an_undo_does_not_stop_the_next_installation(home3, client
 
 @pytest.mark.parametrize("client", _CALLS)
 @pytest.mark.parametrize("address", [URL, _CUSTOM])
+def test_settings_removed_after_an_undo_can_be_installed_again(home3, client, address):
+    target, _ = repair._paths(client)
+    assert _CALLS[client](address).ok and _undo(client) == 0
+    target.unlink()
+    assert _CALLS[client](address).ok and address.encode() in target.read_bytes()
+    assert _undo(client) == 0 and address.encode() not in target.read_bytes()
+
+
+@pytest.mark.parametrize("client", _CALLS)
+@pytest.mark.parametrize("address", [URL, _CUSTOM])
 def test_an_undo_gives_no_right_to_a_later_gateway_of_the_user(home3, client, address):
     target, _ = repair._paths(client)
     assert _CALLS[client](address).ok and _undo(client) == 0
