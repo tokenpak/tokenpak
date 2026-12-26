@@ -151,6 +151,20 @@ def stage_vault_injection(
     if inject_fn is None:
         inject_fn = _inject_vault_context_with_text
 
+    if adapter is None:
+        try:
+            from tokenpak.proxy.adapters.utils import _detect_adapter
+
+            adapter = _detect_adapter(request.url or "", request.headers or {}, request.body)
+        except Exception:
+            adapter = None
+
+    from tokenpak.proxy.adapters.anthropic_adapter import _VAULT_ALLOW_CACHE_MARKERS
+
+    allow_vault_markers = bool(
+        policy.get("vault_cache_markers", policy.get("cache_control") != "client_managed")
+    )
+    marker_tok = _VAULT_ALLOW_CACHE_MARKERS.set(allow_vault_markers)
     try:
         body, injected_tokens, injected_sources, injection_text = inject_fn(
             request.body,
@@ -166,6 +180,8 @@ def stage_vault_injection(
         result.skipped = True
         result.skip_reason = "retrieval_backlog"
         return request, result
+    finally:
+        _VAULT_ALLOW_CACHE_MARKERS.reset(marker_tok)
 
     if injection_mode == "byte_splice":
         # Don't apply the JSON-mutated body — save the text for byte splicing
@@ -276,6 +292,8 @@ def _build_builtin_full_pipeline_snapshots() -> tuple[frozenset[tuple[str, Any]]
         for builtin in (
             ROUTE_POLICIES[ROUTE_DEFAULT],
             _SDK_POLICY,
+            {**_SDK_POLICY, "cache_control": "client_managed"},
+            {**_SDK_POLICY, "cache_control": "sdk_markers"},
             _OPENCLAW_POLICY,
             _DEFAULT_POLICY,
         )
@@ -298,6 +316,8 @@ def _is_builtin_full_pipeline_policy(policy: Dict[str, Any]) -> bool:
 def stage_cache_control(
     request: ProxyRequest,
     policy: Dict[str, Any],
+    *,
+    exclude_last_system: bool = False,
 ) -> Tuple[ProxyRequest, StageResult]:
     """Apply stable cache control stamps to the request body.
 
@@ -311,8 +331,14 @@ def stage_cache_control(
         result.skip_reason = "client_managed"
         return request, result
 
+    if _is_subscription_request(request):
+        result.skipped = True
+        result.skip_reason = "oauth_subscription"
+        return request, result
+
     if policy.get("stable_cache_stamps") == "disabled" or (
         policy.get("stable_cache_stamps") != "enabled"
+        and policy.get("cache_control") != "sdk_markers"
         and not _is_builtin_full_pipeline_policy(policy)
     ):
         result.skipped = True
@@ -325,13 +351,30 @@ def stage_cache_control(
         return request, result
 
     try:
-        from tokenpak.proxy.prompt_builder import apply_stable_cache_control
+        from tokenpak.proxy.prompt_builder import (
+            apply_stable_cache_control,
+            is_anthropic_messages_url,
+        )
 
-        request.body = apply_stable_cache_control(request.body)
-        result.details["applied"] = True
+        if policy.get("cache_control") == "sdk_markers":
+            from ._sdk_transforms import mark_cache
+
+            original = request.body
+            if is_anthropic_messages_url(request.url):
+                request.body = mark_cache(original, exclude_last_system=exclude_last_system)
+            result.details["applied"] = request.body != original
+        else:
+            original = request.body
+            request.body = apply_stable_cache_control(
+                original, exclude_last_system=exclude_last_system
+            )
+            result.details["applied"] = request.body != original
     except ImportError:
         result.skipped = True
         result.skip_reason = "prompt_builder_unavailable"
+    except RecursionError:
+        result.skipped = True
+        result.skip_reason = "recursion_limit"
 
     return request, result
 
@@ -396,7 +439,8 @@ def stage_ttl_hotfix(
     result = StageResult(name="ttl_hotfix")
 
     if (
-        policy.get("cache_control") == "client_managed"
+        policy.get("platform_tag") == "sdk"
+        or policy.get("cache_control") in ("client_managed", "sdk_markers")
         or policy.get("cache_cap") == "disabled"
         or (policy.get("cache_cap") != "enabled" and not _is_builtin_full_pipeline_policy(policy))
     ):
@@ -537,6 +581,15 @@ def stage_byte_restore(
 # ---------------------------------------------------------------------------
 
 
+def _is_subscription_request(request: ProxyRequest) -> bool:
+    """True when *request* carries OAuth/subscription credentials subject to byte preservation."""
+    from tokenpak.proxy.headers import _merge_repeated_header_items
+    from tokenpak.proxy.url_credentials import _is_subscription_request as _is_subscription
+
+    merged_headers = dict(_merge_repeated_header_items(request.headers or {}))
+    return _is_subscription(merged_headers, request.url or "")
+
+
 def process_request(
     request: ProxyRequest,
     policy: Dict[str, Any],
@@ -563,10 +616,24 @@ def process_request(
     Returns:
         ``PipelineResult`` with the processed request and stage traces.
     """
-    if policy.get("body") == "byte_preserved":
+    is_sub = _is_subscription_request(request)
+    if policy.get("body") == "byte_preserved" or is_sub:
+        effective_policy = (
+            policy
+            if policy.get("body") == "byte_preserved" and not is_sub
+            else {
+                **policy,
+                "body": "byte_preserved",
+                "cache_control": "client_managed",
+                "compaction": "disabled",
+                "stable_cache_stamps": "disabled",
+                "vault_injection": "disabled",
+                "vault_cache_markers": False,
+            }
+        )
         return _passthrough_pipeline(
             request,
-            policy,
+            effective_policy,
             route=route,
             client_has_auth=client_has_auth,
             adapter=adapter,
@@ -668,12 +735,48 @@ def _full_pipeline(
     pipeline.stages.append(stage)
 
     # Stage 1: Vault injection (JSON-level)
-    request, stage = stage_vault_injection(request, policy, adapter=adapter)
+    # Defer Anthropic cache-marker placement to stage_cache_control below so
+    # Vault never inserts a hardcoded ephemeral marker ahead of sdk_markers /
+    # configured TOKENPAK_CACHE_TTL and tool breakpoints.
+    from tokenpak.proxy.prompt_builder import is_anthropic_messages_url
+
+    will_run_cache_stage = (
+        is_anthropic_messages_url(request.url)
+        and policy.get("body") != "byte_preserved"
+        and policy.get("cache_control") != "client_managed"
+        and (
+            policy.get("stable_cache_stamps") == "enabled"
+            or policy.get("cache_control") == "sdk_markers"
+            or _is_builtin_full_pipeline_policy(policy)
+        )
+    )
+    vault_policy = {**policy, "vault_cache_markers": False} if will_run_cache_stage else policy
+    body_before_vault = request.body
+    request, stage = stage_vault_injection(request, vault_policy, adapter=adapter)
     pipeline.stages.append(stage)
     pipeline.vault_injection_text = stage.details.get("injection_text", "")
 
+    vault_appended_system_block = False
+    if request.body != body_before_vault and is_anthropic_messages_url(request.url):
+        try:
+            _sys_before = json.loads(body_before_vault).get("system")
+            _sys_after = json.loads(request.body).get("system")
+            _len_before = (
+                len(_sys_before)
+                if isinstance(_sys_before, list)
+                else (1 if isinstance(_sys_before, str) and _sys_before else 0)
+            )
+            if (isinstance(_sys_after, list) and len(_sys_after) > _len_before) or (
+                _sys_before in (None, "", []) and _sys_after not in (None, "", [])
+            ):
+                vault_appended_system_block = True
+        except Exception:
+            pass
+
     # Stage: Stable cache control
-    request, stage = stage_cache_control(request, policy)
+    request, stage = stage_cache_control(
+        request, policy, exclude_last_system=vault_appended_system_block
+    )
     pipeline.stages.append(stage)
 
     # Stage 2: Compaction

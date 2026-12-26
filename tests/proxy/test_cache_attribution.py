@@ -89,7 +89,8 @@ def rows(proxy, tmp_path, *columns, count=1):
 
 CASES = {
     "TokenPak sets the only markers": (MESSAGES, claude(), {}, claude_answer(), "proxy"),
-    "markers of both": (MESSAGES, claude(marked=True), {}, claude_answer(), "unknown"),
+    # TokenPak adds no marker to a request that has one.
+    "marked by the client": (MESSAGES, claude(marked=True), {}, claude_answer(), "client"),
     "passed on, marked by the client": (
         MESSAGES,
         claude(marked=True),
@@ -142,7 +143,7 @@ def test_the_origin_of_the_cache_reads(recording_proxy, tmp_path, case):
         cache_markers(recording_proxy.received[0].content),
         cache_markers(json.dumps(body).encode()),
     )
-    assert (sent > client) == (case in ("TokenPak sets the only markers", "markers of both"))
+    assert (sent > client) == (case == "TokenPak sets the only markers")
 
     stats = recording_proxy.stats()
     detail = dict.fromkeys(ORIGINS, 0) | {origin: 8_000}
