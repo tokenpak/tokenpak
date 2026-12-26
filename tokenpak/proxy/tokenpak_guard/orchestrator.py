@@ -318,12 +318,21 @@ def _resolve_pending_step(
                 False,
             )
         reply_hash = directive_turn or approval_fingerprint(forward_body)
+        expired = existing_pending.expires_at <= time.time()
+        if tip_directive is not None and tip_directive.estimate_only:
+            # An estimate changes nothing: "no" or "cancel" with it does not end the hold.
+            # Admission answers with the estimate of the held request, as for "yes", and
+            # with the one of this request when the held bytes are gone.
+            if expired:
+                return None, forward_body, None, None, "", tip_directive, "", False
+            if intent == Intent.NEGATIVE or tip_directive.cancel:
+                held_body = existing_pending.raw_request_blob
+                return None, held_body, existing_pending, None, "", tip_directive, "", True
         approving = intent == Intent.POSITIVE or (
             tip_directive is not None
             and (tip_directive.allow_scope or tip_directive.bypass)
             and intent != Intent.NEGATIVE
         )
-        expired = existing_pending.expires_at <= time.time()
         if not _tip_acts(tip_directive) and (
             resent
             or existing_pending.request_hash == request_hash
@@ -743,7 +752,7 @@ def prepare_inbound(
     # continues to Phase 2, defer revocation to Phase 3 so a DLP/Reroute
     # refusal still mutates zero guard state.
     deferred_cancel = False
-    if tip_directive is not None and tip_directive.cancel:
+    if tip_directive is not None and tip_directive.cancel and not tip_directive.estimate_only:
         existing = existing_pending
         if not subagent and existing is None:
             existing = store.latest_hold(session_id, headers=headers)
@@ -779,7 +788,12 @@ def prepare_inbound(
         tip_directive = _without_approval(tip_directive)
         spent.append(True)
 
-    if not subagent and existing_pending is None and parse_intent(forward_body) == Intent.NEGATIVE:
+    if (
+        not subagent
+        and existing_pending is None
+        and not _estimate_only(tip_directive)
+        and parse_intent(forward_body) == Intent.NEGATIVE
+    ):
         existing_pending = store.latest_hold(session_id, model=model, headers={})
 
     # Read-only directive turn-dedup check in Phase 1 (commits strictly in
@@ -936,7 +950,11 @@ def resolve_cross_model_hold(
     session_scope_key = scope_key(session_id, "", headers)
 
     model_pending = store.latest_hold(session_id, model=final_model, headers=headers)
-    if model_pending is None and parse_intent(ctx.forward_body) == Intent.NEGATIVE:
+    if (
+        model_pending is None
+        and not _estimate_only(ctx.tip_directive)
+        and parse_intent(ctx.forward_body) == Intent.NEGATIVE
+    ):
         model_pending = store.latest_hold(session_id, model=final_model, headers={})
     if model_pending is None:
         return InboundGuardResult(context=ctx)
@@ -1409,7 +1427,7 @@ def _admit_final(
     _commit_cancel(ctx, approvals, final_model)
     if ctx.expired_to_discard:
         store.discard(ctx.expired_to_discard)
-    if not subagent:
+    if not subagent and not _estimate_only(tip_directive):
         keep_id = (
             scope_replay.pending_id
             if scope_replay is not None
@@ -2040,6 +2058,10 @@ def _subagent(headers: Optional[dict[str, str]]) -> str:
 def _without_approval(tip: TIPDirective) -> TIPDirective:
     """The directive for a request that it cannot approve. Its limits still count."""
     return replace(tip, allow_scope=None, bypass=False, limit_only=True)
+
+
+def _estimate_only(tip: Optional[TIPDirective]) -> bool:
+    return tip is not None and tip.estimate_only
 
 
 def _tip_acts(tip: Optional[TIPDirective]) -> bool:
