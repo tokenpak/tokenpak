@@ -17,7 +17,7 @@ from typing import Any, Mapping
 from tokenpak.core import shared_json
 
 from ._gemini import _get, guard_view
-from .intent import human_block, human_text
+from .intent import human_block
 
 __all__: list[str] = []
 
@@ -80,9 +80,7 @@ class _Prefix:
 _ANCHORS: OrderedDict[tuple[str, str], tuple[UsageAnchor, ...]] = OrderedDict()
 
 
-def _parts(
-    history: list[Any], *, skip_background: bool = False
-) -> Iterator[tuple[object, int, int]]:
+def _parts(history: list[Any]) -> Iterator[tuple[object, int, int]]:
     """The content of a history in order, with the position behind each part.
 
     Clients send one conversation in different shapes: text as a string or as a
@@ -115,10 +113,7 @@ def _parts(
                 if not block.keys() - {"type", "text", "cache_control"}:
                     text = block.get("text")
             if isinstance(text, str):
-                if role == "user":
-                    if skip_background:
-                        text = human_text(text)
-                    text = strip_tip_header(text)
+                text = strip_tip_header(text) if role == "user" else text
                 # Claude Code ends a text with a line break when it merges another.
                 text = text.removesuffix("\n")
                 if not text:
@@ -131,16 +126,12 @@ def _parts(
             yield [role, other], index + 1, 0
 
 
-def _prefixes(
-    history: list[Any], counts: set[int], *, skip_background: bool = False
-) -> dict[int, _Prefix]:
+def _prefixes(history: list[Any], counts: set[int]) -> dict[int, _Prefix]:
     """The first ``count`` parts of the history, for each count asked and for all."""
     digest = hashlib.sha256()
     found = {}
     count = item = block = 0
-    for count, (part, item, block) in enumerate(
-        _parts(history, skip_background=skip_background), 1
-    ):
+    for count, (part, item, block) in enumerate(_parts(history), 1):
         _add(digest, part)
         if count in counts:
             found[count] = _Prefix(digest.digest(), item, block)
@@ -165,7 +156,7 @@ def reply_start(body: bytes, held: bytes) -> int:
             (
                 i
                 for i, item in enumerate(h)
-                if isinstance(item, str) or (isinstance(item, dict) and item.get("role") == "user")
+                if isinstance(item, dict) and item.get("role") == "user"
             ),
             default=-1,
         )
@@ -173,18 +164,16 @@ def reply_start(body: bytes, held: bytes) -> int:
     ]
     if field != other:
         return 0
-    question = _prefixes(old[: ends[0] + 1], set(), skip_background=True)
+    question = _prefixes(old[: ends[0] + 1], set())
     count = max(question)
-    found = _prefixes(new[: ends[1] + 1], {count}, skip_background=True).get(count)
+    found = _prefixes(new[: ends[1] + 1], {count}).get(count)
     # The question must end inside the last message. A position in another one
     # says nothing about the last one.
     if not count or found is None or found.item != ends[1]:
         return 0
     if found.digest != question[count].digest:
         return 0
-    target = new[found.item]
-    content = target.get("content") if isinstance(target, dict) else None
-    return found.block if (isinstance(content, list) and human_block(content, found.block)) else 0
+    return found.block if human_block(new[found.item]["content"], found.block) else 0
 
 
 def _rest(history: list[Any], prefix: _Prefix) -> list[Any]:
@@ -260,7 +249,7 @@ def _shape(body: bytes) -> tuple[dict[str, Any], str, list[Any]]:
     field = "messages" if "messages" in parsed else "input"
     history = parsed.get(field)
     if isinstance(history, str):
-        history = [{"role": "user", "content": history}]
+        history = [history]
     if not isinstance(history, list):
         raise ValueError("request has no supported history")
     return parsed, field, history
