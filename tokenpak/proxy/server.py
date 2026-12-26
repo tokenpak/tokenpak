@@ -3436,24 +3436,43 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         or isinstance(_rr_payload.get("input"), (list, str))
                     ):
                         _rr_pre_bypass = False
+                        _rr_expired_start = (
+                            _sg_ctx.verified_reply_at
+                            if (
+                                _sg_ctx is not None
+                                and (_sg_ctx.expired_to_discard or _sg_ctx.late_pending is not None)
+                                and _sg_ctx.verified_reply_at > 0
+                            )
+                            else 0
+                        )
                         if _reroute_pre_sg_body and _reroute_pre_sg_body is not body:
                             try:
                                 _rr_pre_json = shared_json.read(_reroute_pre_sg_body, "replace")
                                 if isinstance(_rr_pre_json, dict):
-                                    _rr_pre_bypass = _rr_has_skip(_rr_pre_json)
+                                    _rr_pre_bypass = _rr_has_skip(
+                                        _rr_pre_json, start=_rr_expired_start
+                                    )
                                     if _rr_cfg.mode == "enforce" and _rr_approved_once(
-                                        _rr_pre_json
+                                        _rr_pre_json, start=_rr_expired_start
                                     ):
                                         _retry_policy.approved_once = True
                             except Exception:
                                 pass
-                        _rr_body_has_skip = _rr_has_skip(_rr_payload)
-                        if _rr_cfg.mode == "enforce" and _rr_approved_once(_rr_payload):
+                        _rr_body_has_skip = (
+                            False if _rr_expired_start > 0 else _rr_has_skip(_rr_payload)
+                        )
+                        _rr_raw_has_skip = _rr_body_has_skip
+                        if (
+                            _rr_expired_start == 0
+                            and _sg_custom_evaluate is None
+                            and _rr_cfg.mode == "enforce"
+                            and _rr_approved_once(_rr_payload)
+                        ):
                             _retry_policy.approved_once = True
                         # A fresh directive must be removed before a transform
                         # can move it away from the start of the message. Keep
                         # control replies intact for the final hold lookup.
-                        if _rr_body_has_skip and _sg_custom_evaluate is not None:
+                        if _rr_raw_has_skip and _sg_custom_evaluate is not None:
                             try:
                                 _before = _sg_mod._evaluator_bodies(
                                     body,
@@ -3473,7 +3492,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 return
                             _sg_wrapped_command = body
                             _sg_pre_lookup = _before
-                        if _rr_body_has_skip:
+                            if _before.inbound_hold_expired and _before.verified_reply_at > 0:
+                                _rr_expired_start = _before.verified_reply_at
+                                _rr_body_has_skip = _rr_has_skip(
+                                    _rr_payload, start=_rr_expired_start
+                                )
+                        if (
+                            _sg_custom_evaluate is not None
+                            and _rr_cfg.mode == "enforce"
+                            and _rr_approved_once(_rr_payload, start=_rr_expired_start)
+                        ):
+                            _retry_policy.approved_once = True
+                        if _rr_raw_has_skip:
                             # TokenPakGuard was disabled or did not strip the leading
                             # [TIP: reroute=skip] directive; strip it before upstream send.
                             try:
@@ -3520,9 +3550,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             config=_rr_cfg,
                             include_handoff=False,  # Built later, for a request that passes.
                             live_request=True,
+                            reply_start=_rr_expired_start,
                         )
-                        _rr_bypassed = bool(
-                            _rr_decision.bypassed or _rr_pre_bypass or _rr_body_has_skip
+                        _rr_bypassed = (
+                            bool(_rr_pre_bypass or _rr_body_has_skip)
+                            if _rr_expired_start > 0
+                            else bool(_rr_decision.bypassed or _rr_pre_bypass or _rr_body_has_skip)
                         )
                         _reroute_response_headers = _rr_decision.response_headers()
                         _reroute_response_headers["X-TokenPak-Reroute-Mode"] = _rr_cfg.mode
