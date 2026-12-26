@@ -584,14 +584,10 @@ def stage_byte_restore(
 def _is_subscription_request(request: ProxyRequest) -> bool:
     """True when *request* carries OAuth/subscription credentials subject to byte preservation."""
     from tokenpak.proxy.headers import _merge_repeated_header_items
-    from tokenpak.proxy.route_policy import _is_anthropic_oauth_headers
-    from tokenpak.proxy.url_credentials import classify_connection_class
+    from tokenpak.proxy.url_credentials import _is_subscription_request as _is_subscription
 
     merged_headers = dict(_merge_repeated_header_items(request.headers or {}))
-    url = request.url or ""
-    if _is_anthropic_oauth_headers(merged_headers, url):
-        return True
-    return classify_connection_class(merged_headers, url) == "subscription"
+    return _is_subscription(merged_headers, request.url or "")
 
 
 def process_request(

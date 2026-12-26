@@ -249,3 +249,30 @@ def test_anthropic_gets_the_content_type(recording_proxy, value):
     assert recording_proxy.send("POST", ANTHROPIC, MESSAGES[1], headers).status == 200
     (request,) = recording_proxy.received
     assert request.headers.get_list("content-type") == [value]
+
+
+@pytest.mark.parametrize("key", ["opaque-gateway-key", None], ids=["client", "configured"])
+def test_the_key_of_a_gateway_is_no_sign_in(gateway, monkeypatch, key):
+    """A secret is taken out of a Responses request to a gateway, as for any API key."""
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
+    proxy = gateway("openai-responses")
+    secret = "AKIA" + "IOSFODNN7" + "ABCDEFG"
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    body = {"model": "m", "input": f"key {secret}"}
+    response = proxy.send("POST", "https://gateway.test/v1/responses", body, headers)
+    assert response.status == 200, response.body
+    (request,) = proxy.received
+    assert secret.encode() not in request.content
+    assert request.headers["authorization"] == f"Bearer {key or 'configured'}"
+
+
+def test_a_sign_in_of_chatgpt_is_never_redacted(recording_proxy, monkeypatch):
+    """The request of a sign-in keeps its bytes, so a secret in it stops the request."""
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
+    recording_proxy._intercept_hosts = None
+    body = {"model": "m", "input": "key AKIA" + "IOSFODNN7" + "ABCDEFG"}
+    headers = {"Authorization": "Bearer opaque-sign-in"}
+    url = "https://chatgpt.com/backend-api/codex/responses"
+    response = recording_proxy.send("POST", url, body, headers)
+    assert (response.status, recording_proxy.received) == (403, [])
+    assert b"dlp_block_byte_exact" in response.body

@@ -4760,9 +4760,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         fwd_headers = {name: value.strip(" \t") for name, value in fwd_headers.items()}
         # Keep decoded JSON bytes in ``body`` for durable guard admission,
         # before_send observation, ledger hashing, and cache-marker counting,
-        # while sending exact raw encoded bytes in ``_wire_body`` on non-OpenAI
-        # byte-exact routes when no permitted body edit occurred (leaving OpenAI
-        # decoded JSON forwarding untouched).
+        # while sending exact raw encoded bytes in ``_wire_body`` when no
+        # permitted body edit occurred. A hold keeps the decoded JSON, so an
+        # approved request leaves without the encoding.
         _wire_body = body
         _restored_raw_encoding = False
         if (
@@ -4845,7 +4845,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     if self._guard_accounting.config.accounting_basis == "provider_tokens"
                     else {}
                 )
-                if _pre_router_resolved:
+                # A replay has the headers of the held request again, and they can
+                # name another credential than the approving request does.
+                if _pre_router_resolved and not _is_guard_replay:
                     if _pre_resolved_router_cred is not None:
                         _router_injected = _creds_injection_mod._apply_resolved(
                             fwd_headers,
@@ -4856,7 +4858,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _router_injected = _creds_router_inject(
                         fwd_headers,
                         target_url,
-                        _effective_plan_headers,
+                        {
+                            name: value
+                            for name, value in _merge_repeated_header_items(self.headers)
+                            if not (name.lower() == "authorization" and _is_proxy_credential(value))
+                        },
                         **_prov_kw,
                     )
             except Exception:
@@ -4925,7 +4931,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             try:
                 if _pre_codex_resolved:
                     _codex_token, _codex_account = _pre_resolved_codex_cred or ("", "")
-                elif _body_mutated_by_transform:
+                elif _body_mutated_by_transform and not _is_guard_replay:
                     # Never re-resolve into an OAuth subscription after mutating the body.
                     _codex_token, _codex_account = "", ""
                 else:

@@ -37,6 +37,9 @@ from tokenpak.core.route_plan import (
 from tokenpak.proxy import _sdk_transforms
 from tokenpak.proxy.request import ROUTE_CLAUDE_CODE, ROUTE_OPENCLAW, ROUTE_SDK
 from tokenpak.proxy.url_credentials import (
+    _is_subscription_request,
+)
+from tokenpak.proxy.url_credentials import (
     classify_connection_class as _classify_connection_class,
 )
 from tokenpak.proxy.url_credentials import (
@@ -140,9 +143,7 @@ def is_byte_exact_request(
         return True
     if is_byte_preserved(route):
         return True
-    if _is_anthropic_oauth_headers(headers, target_url):
-        return True
-    if _classify_connection_class(headers, target_url) == "subscription":
+    if _is_subscription_request(headers, target_url):
         return True
     return False
 
@@ -187,7 +188,9 @@ def build_route_plan(
         reasons.append(f"route_policy:{route}")
     if _is_anthropic_oauth_headers(headers, target_url):
         reasons.append("anthropic_oauth_subscription")
-    elif conn_class == "subscription":
+    elif effective_connection_class == "subscription" or _is_subscription_request(
+        headers, target_url
+    ):
         reasons.append("oauth_subscription")
 
     if reasons:

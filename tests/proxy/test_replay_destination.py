@@ -570,3 +570,28 @@ def test_an_approved_request_has_each_held_header_once(monkeypatch, proxy, guard
     assert [h for h in approved if h[0] not in varying] == [
         h for h in direct if h[0] not in varying
     ]
+
+
+@pytest.mark.parametrize("found_after_change", [False, True], ids=["at-once", "after-a-change"])
+def test_an_approved_request_keeps_the_credential_that_it_named(
+    proxy, monkeypatch, found_after_change
+):
+    """The approving request can name another entry of a key pool. That one is not used."""
+    keys = ["sk-" + name * 6 for name in ("first", "second")]
+    monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "1")
+    monkeypatch.setenv("OPENAI_KEY_POOL", ",".join(keys))
+    held, reply_model = _chat(_LONG), "gpt-4o"
+    _hold(proxy, _OPENAI, held, {"X-Tokenpak-Credential": "openai-env-pool-0"})
+    if found_after_change:
+        reply_model = "gpt-4o-mini"
+        proxy.request_hook = lambda body, model, trace: (
+            body.replace(b"gpt-4o-mini", b"gpt-4o"),
+            5,
+            5,
+            0,
+        )
+    other = {"X-Tokenpak-Credential": "openai-env-pool-1"}
+    assert _send(proxy, _OPENAI, _chat("yes", reply_model), other)[0] == 200
+    (sent,) = proxy.received
+    assert json.loads(sent.content) == held
+    assert _sent_credentials(sent) == {"authorization": f"Bearer {keys[0]}"}
