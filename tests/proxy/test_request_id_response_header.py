@@ -9,9 +9,9 @@ returns to clients:
   - proxy-generated error responses (e.g. upstream connection failure)
   - proxy-owned utility endpoints (e.g. /health)
 
-The forwarding path reuses its existing per-request id (the same value
-echoed as X-Request-ID), so both headers correlate; every other response
-path mints an opaque uuid4 hex. Response bodies are byte-preserved: the
+Forwarded responses keep the upstream X-Request-ID when supplied and
+fall back to the proxy id when absent. Other response paths mint an
+opaque uuid4 hex. Response bodies are byte-preserved: the
 header is additive and the forwarded body must be bit-for-bit identical
 to what the upstream returned.
 
@@ -119,6 +119,54 @@ def _post_via_proxy(
 
 
 class TestForwardedResponses:
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("code", [200, 400])
+    @pytest.mark.parametrize("duplicates", [False, True])
+    def test_provider_and_proxy_have_distinct_request_ids(
+        self, proxy_port, stub_upstream, monkeypatch, stream, code, duplicates
+    ):
+        supplied = uuid.uuid4().hex
+        handler = stub_upstream.RequestHandlerClass
+        send_response = handler.send_response
+        end_headers = handler.end_headers
+
+        def status_line(self, status):
+            send_response(self, code)
+
+        def provider_headers(self):
+            self.send_header("x-ReQuEsT-iD", "provider-id")
+            if duplicates:
+                self.send_header("X-Request-ID", "provider-id")
+            self.send_header("X-TokenPak-Request-ID", "other-hop")
+            self.send_header("Set-Cookie", "a=one")
+            self.send_header("Set-Cookie", "b=two")
+            end_headers(self)
+
+        monkeypatch.setattr(handler, "send_response", status_line)
+        monkeypatch.setattr(handler, "end_headers", provider_headers)
+        status, headers, body = _post_via_proxy(
+            proxy_port,
+            f"http://127.0.0.1:{stub_upstream.server_port}/v1/messages",
+            _message_payload(stream=stream),
+            extra_headers={"X-Request-ID": supplied},
+        )
+        assert status == code
+        assert headers.get_all("X-Request-ID") == ["provider-id"]
+        assert headers.get_all(HEADER) == [supplied]
+        assert headers.get_all("Set-Cookie") == ["a=one", "b=two"]
+        if code == 200:
+            assert body == (_SSE_BODY if stream else _JSON_BODY)
+
+    def test_local_count_identifies_estimate_and_preserves_response_shape(self, proxy_port):
+        status, headers, body = _post_via_proxy(
+            proxy_port, "/v1/messages/count_tokens", _message_payload()
+        )
+        assert status == 200
+        result = json.loads(body)
+        assert set(result) == {"input_tokens"} and result["input_tokens"] > 0
+        assert headers["X-TokenPak-Token-Counter"]
+        assert headers.get_all("X-TokenPak-Token-Count-Source") == ["local-estimate"]
+
     def test_non_streaming_response_carries_header_and_body_is_unchanged(
         self, proxy_port, stub_upstream
     ):
