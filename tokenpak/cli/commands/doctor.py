@@ -2088,6 +2088,101 @@ def run_doctor(
 
     # === Harness adapter diagnostics (read-only, no running proxy required) =====
     harness_reports: list[dict[str, Any]] = []
+    _bom_warned = False
+    if fix:
+        try:
+            from tokenpak.harnesses.codex import (
+                hooks_file_has_utf8_bom as _hooks_has_bom,
+            )
+            from tokenpak.harnesses.codex import (
+                repair_stale_codex_hooks as _repair_codex_hooks,
+            )
+
+            _repaired_n, _hooks_p, _repair_err = _repair_codex_hooks()
+            if _repair_err:
+                _record(
+                    "codex_hooks_repair",
+                    "warn",
+                    f"Codex hooks         could not repair {_hooks_p}",
+                    detail=_repair_err,
+                )
+            elif _repaired_n > 0:
+                if _hooks_has_bom(_hooks_p):
+                    _bom_warned = True
+                    _record(
+                        "codex_hooks_repair",
+                        "warn",
+                        f"Codex hooks         repaired {_repaired_n} broken TokenPak hook(s) in "
+                        f"{_hooks_p}, but file retains a UTF-8 BOM that Codex rejects",
+                        detail=(
+                            f"Preserved surrounding bytes including UTF-8 BOM in {_hooks_p}. "
+                            "Re-save the file as UTF-8 without BOM so Codex loads hooks.json, "
+                            "then approve once in Codex /hooks."
+                        ),
+                    )
+                else:
+                    _record(
+                        "codex_hooks_repair",
+                        "pass",
+                        f"Codex hooks         repaired {_repaired_n} broken TokenPak hook(s) in "
+                        f"{_hooks_p} (approve once in Codex /hooks)",
+                    )
+        except Exception as _hr_exc:  # pragma: no cover — repair must never crash doctor
+            _record(
+                "codex_hooks_repair",
+                "warn",
+                f"Codex hooks         hook repair failed ({type(_hr_exc).__name__})",
+                detail=str(_hr_exc),
+            )
+    if not _bom_warned:
+        try:
+            from tokenpak.harnesses.codex import (
+                _codex_home as _resolve_codex_home,
+            )
+            from tokenpak.harnesses.codex import (
+                hooks_file_has_utf8_bom as _hooks_has_bom,
+            )
+
+            _hooks_p_check = _resolve_codex_home() / "hooks.json"
+            if _hooks_has_bom(_hooks_p_check):
+                _record(
+                    "codex_hooks_bom",
+                    "warn",
+                    f"Codex hooks         {_hooks_p_check} starts with a UTF-8 BOM that Codex rejects",
+                    detail=(
+                        f"Codex CLI discards {_hooks_p_check} when a UTF-8 BOM is present. "
+                        "Re-save the file as UTF-8 without BOM so Codex loads hooks.json."
+                    ),
+                )
+        except Exception:  # pragma: no cover — diagnostic must never crash doctor
+            pass
+    _preserved_harness_entries: tuple[tuple[str, str], ...] = ()
+    _preserved_by_adapter: dict[str, list[str]] = {}
+    try:
+        from tokenpak.core.harness import list_preserved_harness_entries as _list_preserved_entries
+
+        _preserved_harness_entries = _list_preserved_entries()
+        for _p_adp, _p_tgt in _preserved_harness_entries:
+            _preserved_by_adapter.setdefault(_p_adp, []).append(_p_tgt)
+        if _preserved_harness_entries:
+            _p_list = ", ".join(f"{a}:{t}" for a, t in _preserved_harness_entries)
+            _record(
+                "harness_preserved_rollback",
+                "warn",
+                f"Harness rollback    incomplete: {len(_preserved_harness_entries)} preserved client file(s) need review",
+                detail=(
+                    f"Preserved files ({_p_list}) may still contain active TokenPak settings or "
+                    "guidance. Back up each file, review and remove only confirmed TokenPak "
+                    "entries, and verify routing and hooks before stopping the proxy."
+                ),
+            )
+    except Exception as _hp_exc:
+        _record(
+            "harness_preserved_state",
+            "fail",
+            f"Harness rollback    preserved recovery state unreadable or unsafe ({type(_hp_exc).__name__})",
+            detail=str(_hp_exc),
+        )
     try:
         from tokenpak.harnesses import get_default_registry as _get_harness_registry
 
@@ -2132,7 +2227,10 @@ def run_doctor(
                 )
                 continue
 
-            _rep_status = "warn" if (_rep.legacy_leftovers or _rep.warnings) else "pass"
+            _adapter_preserved = _preserved_by_adapter.get(_rep.adapter_name, [])
+            _rep_status = (
+                "warn" if (_rep.legacy_leftovers or _rep.warnings or _adapter_preserved) else "pass"
+            )
             _avail = ", ".join(_rep.companion_parts_available) or "none"
             _missing = ", ".join(_rep.companion_parts_missing) or "none"
             _detail_parts = [
@@ -2146,6 +2244,8 @@ def run_doctor(
                 _detail_parts.append("permissions=" + ", ".join(_rep.permission_changes))
             if _rep.legacy_leftovers:
                 _detail_parts.append("legacy_leftovers=" + ", ".join(_rep.legacy_leftovers))
+            if _adapter_preserved:
+                _detail_parts.append("preserved_rollback=" + ", ".join(_adapter_preserved))
             _record(
                 f"harness_{_rep.adapter_name}",
                 _rep_status,
@@ -2190,6 +2290,7 @@ def run_doctor(
                     "permission_changes": list(_rep.permission_changes),
                     "legacy_leftovers": list(_rep.legacy_leftovers),
                     "warnings": list(_rep.warnings),
+                    "preserved_targets": list(_adapter_preserved),
                     "checks": _check_dicts,
                 }
             )
@@ -2388,6 +2489,9 @@ def run_doctor(
             "summary": counts,
             "custom_providers": custom_provider_summary,
             "harnesses": harness_reports,
+            "preserved_harness_targets": [
+                {"adapter": a, "target": t} for a, t in _preserved_harness_entries
+            ],
             "checks": checks,
             "exit_code": exit_code,
         }

@@ -550,3 +550,67 @@ def test_gemini_refuses_clobbering_jsonc_settings_with_comments(
     rc = gemini_launcher.main([], client="gemini", install_only=True)
     assert rc != 0
     assert settings.read_bytes() == jsonc
+
+
+@pytest.mark.parametrize(
+    ("files", "args", "routed"),
+    [
+        ({"config.toml": 'model = "gpt-5"\n'}, [], True),
+        ({"config.toml": 'openai_base_url = "https://corp.invalid/v1"\n'}, [], False),
+        ({"config.toml": 'model_provider = "corp"\n'}, [], False),
+        ({"work.config.toml": 'model = "gpt-5"\n'}, ["-p", "work"], True),
+        ({"work.config.toml": 'model_provider = "corp"\n'}, ["-p", "work"], False),
+        (
+            {"config.toml": 'profile = "work"\n', "work.config.toml": 'model_provider = "corp"\n'},
+            [],
+            False,
+        ),
+        ({"work.config.toml": "not toml ["}, ["-p", "work"], False),
+        ({"config.toml": 'model = "gpt-5"\n'}, ["-p", "missing"], False),
+    ],
+)
+@pytest.mark.parametrize("windows", [False, True], ids=["shared", "windows"])
+def test_codex_per_launch_keeps_the_gateway_of_the_user(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, files, args, routed, windows
+) -> None:
+    """The per-launch route yields to a gateway in config.toml or a profile, and writes nothing."""
+    codex_home = isolated_env / ".codex"
+    codex_home.mkdir(parents=True)
+    for name, text in files.items():
+        (codex_home / name).write_text(text, encoding="utf-8")
+    before = {p.name: p.read_bytes() for p in codex_home.iterdir()}
+    launches: list[tuple[list[str], dict[str, str]]] = []
+    argv = [*args, "exec", "hi"]
+
+    if windows:
+        fake_codex = isolated_env / "codex.exe"
+        fake_codex.write_text("stub", encoding="utf-8")
+        monkeypatch.setenv("TOKENPAK_CODEX_BINARY", str(fake_codex))
+        monkeypatch.setattr(codex_win_launcher._paths, "home", lambda: isolated_env / ".tpk")
+        monkeypatch.setattr(codex_win_launcher, "_has_mcp_server", lambda *a, **kw: False)
+        monkeypatch.setattr(codex_win_launcher._endpoint, "bounded_call", lambda *a: True)
+        monkeypatch.setattr(
+            codex_win_launcher.subprocess,
+            "call",
+            lambda cmd, env=None, **kw: launches.append((list(cmd), dict(env))) or 0,
+        )
+        assert codex_win_launcher.main(argv) == 0
+    else:
+        from tokenpak.companion.codex import rates_snapshot
+
+        monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "shared")
+        monkeypatch.setattr(rates_snapshot, "refresh", lambda: isolated_env / "rates.json")
+        monkeypatch.setattr(codex_launcher, "_local_proxy_is_healthy", lambda *a, **kw: True)
+        monkeypatch.setattr(
+            codex_launcher,
+            "_run_codex_process",
+            lambda cmd, env, **kw: (
+                launches.append((list(cmd), dict(env))) or (0, codex_launcher.empty_usage())
+            ),
+        )
+        assert codex_launcher.main(["--status-surface=off", *argv]) == 0
+
+    [(command, child_env)] = launches
+    assert any(a.startswith("model_provider=") for a in command) is routed
+    assert child_env["TOKENPAK_FORECAST_ROUTING"] == ("proxy" if routed else "unknown")
+    assert {p.name: p.read_bytes() for p in codex_home.iterdir()} == before

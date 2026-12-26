@@ -78,6 +78,13 @@ _OUTCOME_DONE = "done"
 _OUTCOME_NOOP = "noop"
 _OUTCOME_FAIL = "fail"
 _OUTCOME_SKIP = "skip"
+# A preserved file needs manual recovery, while other safe operations can still proceed.
+_KEEP_RECOVERY = "Keep recovery metadata, backups and preserved client files intact."
+_KEEP_PACKAGE = (
+    "Rollback failed or preserved modified client files. Keep the package installed "
+    "so recovery commands remain available."
+)
+_OUTCOME_INCOMPLETE = "incomplete"
 
 
 @dataclass
@@ -3175,6 +3182,18 @@ def _norm_client_path(path: Path) -> str:
     return os.path.normcase(os.path.normpath(os.path.abspath(str(path.expanduser()))))
 
 
+def _protected_harness_path(path: Path | None, home: Path, state: dict[str, Any]) -> bool:
+    """The same protection applies at plan time and after further files are preserved."""
+    if not state["has_preserved"] or path is None:
+        return False
+    companion = home / "companion"
+    if path in {companion, companion / "harnesses", companion / "ownership"}:
+        return True
+    norm = _norm_client_path(path)
+    prefix = norm if norm.endswith(os.sep) else norm + os.sep
+    return any(p == norm or p.startswith(prefix) for p in state["protected_targets"])
+
+
 def _build_plan(
     *,
     hard: bool,
@@ -3199,6 +3218,7 @@ def _build_plan(
     _manifest_dir = home / "companion" / "harnesses" / "applied"
     try:
         from tokenpak.core.harness import (
+            _PRESERVED_RECOVERY,
             list_applied_harness_adapters,
             list_preserved_harness_entries,
             revert_adapter_state,
@@ -3214,16 +3234,15 @@ def _build_plan(
 
             def _report_prior_preserved(_msg: str = _preserved_summary) -> tuple[str, str]:
                 return (
-                    _OUTCOME_DONE,
-                    f"preserved client files require manual review ({_msg}); "
-                    "remove/review files then clear via `tokenpak integrate <client> --default off`",
+                    _OUTCOME_INCOMPLETE,
+                    f"Rollback incomplete for preserved client files ({_msg}). {_PRESERVED_RECOVERY}",
                 )
 
             ops.append(
                 Op(
                     describe="Check preserved harness --default on client files",
                     run=_report_prior_preserved,
-                    plan_detail=f"preserved: {_preserved_summary}",
+                    plan_detail=f"Preserved {_preserved_summary}. {_PRESERVED_RECOVERY}",
                     phase="soft",
                     harness_op=True,
                 )
@@ -3272,6 +3291,8 @@ def _build_plan(
                     summary += f" ({len(res.warnings)} warning(s))"
                 if any(o.status == "failed" for o in res.outcomes):
                     return (_OUTCOME_FAIL, summary)
+                if any(o.status == "preserved" for o in res.outcomes):
+                    return (_OUTCOME_INCOMPLETE, f"Rollback incomplete. {summary}")
                 return (_OUTCOME_DONE, summary)
 
             ops.append(
@@ -3336,6 +3357,16 @@ def _build_plan(
                 )
             )
             for target in to_delete:
+                if _protected_harness_path(target, home, harness_state):
+                    ops.append(
+                        Op(
+                            describe=f"Keep {target}",
+                            run=partial(_keep, _KEEP_RECOVERY),
+                            phase="keep",
+                            plan_detail=_KEEP_RECOVERY,
+                        )
+                    )
+                    continue
                 ops.append(
                     Op(
                         describe=f"Delete {target}",
@@ -3375,7 +3406,7 @@ def _keep(reason: str) -> "tuple[str, str]":
 
 
 def _confirm_hard(
-    ops: list[Op], retained: list[Path], package: _installation.PackageCommand
+    ops: list[Op], retained: list[Path], package: _installation.PackageCommand | None
 ) -> bool:
     """Show every path that will be deleted + the package step, require explicit y."""
     print(_c("⚠️  HARD uninstall — this will permanently delete:", _YELLOW))
@@ -3394,7 +3425,9 @@ def _confirm_hard(
         print(_c("  Not deleted:", _DIM))
         for op in kept:
             print(f"    {op.describe.removeprefix('Keep ')}: {op.plan_detail}")
-    if package.problem:
+    if package is None:
+        print(_c(f"  {_STAYS}. {_KEEP_PACKAGE}", _YELLOW))
+    elif package.problem:
         print(_c(f"  {_STAYS}: {_run_it_yourself(package)}", _YELLOW))
     else:
         print(_c(f"  Then: {package.text}", _YELLOW))
@@ -3489,7 +3522,13 @@ def _print_receipt(receipt: Receipt) -> None:
         print()
     if not receipt.hard:
         print(_c("Re-route Claude Code any time with: tokenpak setup", _GREEN))
-        print(_c("Re-route Codex any time with: tokenpak codex --install-only", _GREEN))
+        print(
+            _c(
+                "Re-route Codex any time with: tokenpak codex "
+                "(optional global guidance: tokenpak integrate codex --default on)",
+                _GREEN,
+            )
+        )
         print(_c("Re-route Gemini any time with: tokenpak gemini --install-only", _GREEN))
     if receipt.errors:
         print(
@@ -3628,13 +3667,26 @@ def run_uninstall(
 
     # ── Dry-run: describe the exact plan, touch nothing ─────────────────────
     if dry_run:
+        claude_plan_error = (harness_state.get("claude_evidence") or {}).get("plan_error")
         for op in ops:
-            # Detail is empty unless the plan knows more than the op line says:
-            # the line already carries the full description, so we avoid
-            # printing it twice in the receipt.
-            receipt.record(op, _OUTCOME_SKIP, op.plan_detail)
+            if (
+                harness_state["has_preserved"]
+                and op.phase == "soft"
+                and not op.harness_op
+                # A failed Claude recovery preflight stays visible in the preview.
+                and not (op.run is _unroute_settings and claude_plan_error)
+            ):
+                receipt.record(
+                    Op(f"Skip {op.describe}", op.run),
+                    _OUTCOME_SKIP,
+                    "Preserved client files may still depend on the current configuration and proxy.",
+                )
+            else:
+                receipt.record(op, _OUTCOME_SKIP, op.plan_detail)
         if package:
-            if package.problem:
+            if harness_state["has_preserved"]:
+                _record_package(receipt, _STAYS, _OUTCOME_SKIP, _KEEP_PACKAGE)
+            elif package.problem:
                 _record_package(receipt, _STAYS, _OUTCOME_SKIP, _run_it_yourself(package))
             else:
                 _record_package(receipt, package.text, _OUTCOME_SKIP, "would run last")
@@ -3643,7 +3695,9 @@ def run_uninstall(
     # ── Confirmation for destructive --hard ─────────────────────────────────
     if hard and not yes:
         # Interactive (already verified TTY above).
-        if package and not _confirm_hard(ops, retained_paths, package):
+        if package and not _confirm_hard(
+            ops, retained_paths, None if harness_state["has_preserved"] else package
+        ):
             _emit_error("aborted — nothing was changed", output_json)
             return 2
 
@@ -3657,24 +3711,6 @@ def run_uninstall(
     # If Claude recovery preflight already failed during planning,
     # skip ALL earlier harness teardowns and every downstream destructive op.
     claude_recovery_failed = bool((harness_state.get("claude_evidence") or {}).get("plan_error"))
-    _protected_recovery_paths = frozenset(
-        {
-            home / "companion",
-            home / "companion" / "harnesses",
-            home / "companion" / "ownership",
-        }
-    )
-
-    def _is_same_or_ancestor(candidate: Path | None, protected_norms: set[str]) -> bool:
-        if candidate is None or not protected_norms:
-            return False
-        cand_norm = _norm_client_path(candidate)
-        cand_prefix = cand_norm if cand_norm.endswith(os.sep) else (cand_norm + os.sep)
-        for prot in protected_norms:
-            if prot == cand_norm or prot.startswith(cand_prefix):
-                return True
-        return False
-
     for op in ops:
         if proxy_runs and op.phase in ("check", "hard"):
             outcome, detail = _OUTCOME_SKIP, proxy_skip_detail
@@ -3782,19 +3818,8 @@ def run_uninstall(
                 "not deleted: harness --default on manifest listing or revert failed; "
                 "refusing hard purge until recovery state is repaired"
             )
-        elif (
-            harness_state["has_preserved"]
-            and op.phase == "hard"
-            and (
-                op.target_path in _protected_recovery_paths
-                or _is_same_or_ancestor(op.target_path, harness_state["protected_targets"])
-            )
-        ):
-            outcome = _OUTCOME_SKIP
-            detail = (
-                "not deleted: harness --default on revert preserved modified client "
-                "files; keeping recovery metadata, backups, and protected target paths intact"
-            )
+        elif op.phase == "hard" and _protected_harness_path(op.target_path, home, harness_state):
+            outcome, detail = _OUTCOME_SKIP, _KEEP_RECOVERY
         elif op.run is _unroute_settings:
             token = _PLANNED_CLAUDE_EVIDENCE.set(harness_state.get("claude_evidence") or None)
             try:
@@ -3813,6 +3838,10 @@ def run_uninstall(
             harness_revert_failed = True
             if op.describe == "List applied harness --default on manifests":
                 harness_list_failed = True
+        elif outcome == _OUTCOME_INCOMPLETE:
+            # Preserve the existing receipt format and distinguish this from an I/O
+            # failure above so the existing protected-target checks still run.
+            outcome = _OUTCOME_FAIL
         receipt.record(op, outcome, detail)
 
     # ── Package removal LAST (after all home purging) ───────────────────────
@@ -3821,11 +3850,7 @@ def run_uninstall(
             detail = "Claude Code settings recovery failed. Keeping TokenPak installed for retry."
             _record_package(receipt, package.text or _STAYS, _OUTCOME_SKIP, detail)
         elif harness_revert_failed or harness_state["has_preserved"]:
-            detail = (
-                "harness --default on revert failed or preserved modified client files; "
-                "keeping the package installed so recovery commands remain available"
-            )
-            _record_package(receipt, package.text or _STAYS, _OUTCOME_SKIP, detail)
+            _record_package(receipt, package.text or _STAYS, _OUTCOME_SKIP, _KEEP_PACKAGE)
         elif proxy_runs:
             detail = "the proxy still runs; stop it, then run uninstall again"
             _record_package(receipt, package.text or _STAYS, _OUTCOME_SKIP, detail)

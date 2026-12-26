@@ -87,17 +87,29 @@ def clean_hooks_json(path: Path | None = None) -> "tuple[bool, str]":
     if not isinstance(hooks, dict):
         return False, "no dict-shaped hooks to clean"
 
-    changed = any(True for _ in _hooks._own_commands(data))
+    mixed = _hooks._mixed_ownership_handlers(data)
+    has_pure = _hooks._has_pure_tokenpak_hook(data)
+    mixed_note = ""
+    if mixed:
+        mixed_note = (
+            f" (preserved {len(mixed)} mixed-ownership hook(s) untouched because both "
+            "`command` and `commandWindows` are set; edit manually so hooks.json stays "
+            "valid for Codex)"
+        )
+
+    if not has_pure:
+        if mixed:
+            return False, f"manual cleanup required for {path}{mixed_note}"
+        return False, "no tokenpak entries to remove"
+
     merged = _hooks._merge_hooks(data, {"hooks": {}})
     cleaned = merged["hooks"]
     if not cleaned:
         path.unlink()
         return True, f"deleted {path} (no other hooks remained)"
 
-    if changed:
-        _files.write_text(path, json.dumps(merged, indent=2) + "\n", keep_mark=False)
-        return True, f"stripped tokenpak entries from {path}"
-    return False, "no tokenpak entries to remove"
+    _files.write_text(path, json.dumps(merged, indent=2) + "\n", keep_mark=False)
+    return True, f"stripped tokenpak entries from {path}{mixed_note}"
 
 
 def clean_agents_md(path: Path | None = None) -> "tuple[bool, str]":

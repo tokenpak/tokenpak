@@ -82,6 +82,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
 args = sys.argv[1:]
 if args[-3:-1] == ["mcp", "get"]:
     raise SystemExit(0)  # The launcher asks if the server is registered.
@@ -94,7 +99,7 @@ if args not in (["--help"], ["--version"]):
     for index, arg in enumerate(args[:-1]):
         if arg in ("-c", "--config"):
             key, value = args[index + 1].split("=", 1)
-            settings[key] = json.loads(value)
+            settings[key] = tomllib.loads("v = " + value)["v"]
     base = os.environ.get("ANTHROPIC_BASE_URL")
     if base:
         url = base + "/v1/messages"
@@ -107,7 +112,9 @@ if args not in (["--help"], ["--version"]):
     with urlopen(request, timeout=5) as response:
         assert json.load(response) == {"smoke": "ok"}
     record.update(url=url, overrides=settings,
+                  forecast_routing=os.environ.get("TOKENPAK_FORECAST_ROUTING"),
                   session=os.environ["TOKENPAK_COMPANION_SESSION_DIR"],
+                  session_alias=os.environ.get("TOKENPAK_SESSION_DIR"),
                   python=os.environ["TOKENPAK_COMPANION_PYTHON"])
     record_path.write_text(json.dumps(record), encoding="utf-8")
 print("local fake client executed")
@@ -248,7 +255,7 @@ class WindowsPackagedLaunchers(unittest.TestCase):
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 self.respond(
                     {"smoke": "ok"},
-                    self.path in ("/v1/messages", "/v1/responses", "/own/responses")
+                    self.path in ("/v1/messages", "/v1/responses", "/caller-v1/responses")
                     and json.loads(body) == {"smoke": True},
                 )
 
@@ -309,6 +316,8 @@ class WindowsPackagedLaunchers(unittest.TestCase):
             with self.subTest(client=client, address=address, exit_code=exit_code):
                 self.env["SMOKE_EXIT"] = str(exit_code)
                 args = ["-p", PROMPT] if client == "claude" else ["exec", PROMPT]
+                if client == "codex":
+                    args = ["-c", 'model_reasoning_effort="low"', *args]
                 self.launch(client, args, exit_code)
                 record = json.loads(self.record.read_text(encoding="utf-8"))
                 self.assertIn(PROMPT, record["args"])
@@ -327,13 +336,28 @@ class WindowsPackagedLaunchers(unittest.TestCase):
                     self.check_claude_overlay(record, session)
                 else:
                     overrides = record["overrides"]
+                    self.assertEqual(overrides["model_reasoning_effort"], "low")
                     self.assertEqual(overrides["model_provider"], "tokenpak_local")
                     prefix = "model_providers.tokenpak_local."
                     self.assertEqual(overrides[prefix + "wire_api"], "responses")
                     self.assertIs(overrides[prefix + "requires_openai_auth"], True)
                     self.assertIs(overrides[prefix + "supports_websockets"], False)
+                    self.assertIs(overrides["features.codex_hooks"], True)
+                    for event in (
+                        "SessionStart",
+                        "UserPromptSubmit",
+                        "PreToolUse",
+                        "PostToolUse",
+                        "Stop",
+                    ):
+                        self.assertIn("hooks." + event, overrides)
+                    self.assertEqual(record["session_alias"], str(session))
                     self.assertEqual(
                         overrides["mcp_servers.tokenpak-companion.env." + SESSION_ENV], str(session)
+                    )
+                    self.assertEqual(
+                        overrides["mcp_servers.tokenpak-companion.env.TOKENPAK_SESSION_DIR"],
+                        str(session),
                     )
                     self.assertIn("--no-daemon", record["args"])
                 print(f"PASS {client} {address} child exit={exit_code}", flush=True)
@@ -372,22 +396,87 @@ class WindowsPackagedLaunchers(unittest.TestCase):
     def test_codex_explicit_url(self):
         self.exercise("codex", "url")
 
-    def test_codex_keeps_the_provider_of_the_caller(self):
-        provider = "model_providers.caller_override.base_url"
-        route = ["-c", 'model_provider="caller_override"', "-c", f'{provider}="{self.base}/own"']
-        self.env["TOKENPAK_PROXY_URL"] = self.base
-        result = self.launch("codex", [*route, "exec", PROMPT])
-        record = json.loads(self.record.read_text(encoding="utf-8"))
-        self.assertEqual(record["url"], self.base + "/own/responses")
-        self.assertEqual(self.requests, [("POST", "/own/responses")])
-        self.assertEqual(record["overrides"]["model_provider"], "caller_override")
-        self.assertNotIn("model_providers.tokenpak_local.base_url", record["overrides"])
-        self.assertIn("existing Codex gateway in command-line arguments was kept", result.stderr)
-
     def test_codex_path_discovery_with_port_fallback(self):
         # The isolated PATH puts the synthetic codex.exe first.
         del self.env["TOKENPAK_CODEX_BINARY"]
         self.exercise("codex", "port")
+
+    def test_codex_explicit_provider_override_preserves_routing_and_session_isolation(self):
+        # Explicit caller `model_provider` override must win over TokenPak's local proxy
+        # route without injecting `model_providers.tokenpak_local.*`, while preserving
+        # per-launch session isolation, hooks, MCP env binding, and exit propagation.
+        self.env["TOKENPAK_PROXY_URL"] = self.base
+        caller_base = self.base + "/caller-v1"
+        sessions = []
+        for exit_code in (0, 29):
+            with self.subTest(exit_code=exit_code):
+                self.env["SMOKE_EXIT"] = str(exit_code)
+                args = [
+                    "-c",
+                    'model_provider="caller_custom"',
+                    "-c",
+                    f'model_providers.caller_custom.base_url="{caller_base}"',
+                    "exec",
+                    PROMPT,
+                ]
+                self.launch("codex", args, exit_code)
+                record = json.loads(self.record.read_text(encoding="utf-8"))
+                self.assertIn(PROMPT, record["args"])
+                self.assertIn(("GET", "/health"), self.requests)
+                self.assertIn(("POST", "/caller-v1/responses"), self.requests)
+                self.assertNotIn(("POST", "/v1/responses"), self.requests)
+                self.assertEqual(record["url"], caller_base + "/responses")
+                self.assertEqual(record["forecast_routing"], "unknown")
+                overrides = record["overrides"]
+                self.assertEqual(overrides["model_provider"], "caller_custom")
+                self.assertFalse(
+                    any(k.startswith("model_providers.tokenpak_local.") for k in overrides),
+                    overrides,
+                )
+                session = Path(record["session"])
+                self.assertTrue(session.is_dir())
+                self.assertTrue(session.is_relative_to(self.state / "companion" / "run"))
+                sessions.append(session)
+                self.assertEqual(record["session_alias"], str(session))
+                self.assertEqual(
+                    overrides["mcp_servers.tokenpak-companion.env." + SESSION_ENV], str(session)
+                )
+                self.assertEqual(
+                    overrides["mcp_servers.tokenpak-companion.env.TOKENPAK_SESSION_DIR"],
+                    str(session),
+                )
+                self.assertIs(overrides["features.codex_hooks"], True)
+                for event in (
+                    "SessionStart",
+                    "UserPromptSubmit",
+                    "PreToolUse",
+                    "PostToolUse",
+                    "Stop",
+                ):
+                    self.assertIn("hooks." + event, overrides)
+                self.assertIn("--no-daemon", record["args"])
+                self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", record["args"])
+                print(
+                    f"PASS codex explicit-provider-override child exit={exit_code}",
+                    flush=True,
+                )
+        self.assertEqual(len(set(sessions)), 2, "launches must have separate session directories")
+        # With spend guard required, explicit provider override refuses fail-closed before client:
+        self.env["TOKENPAK_CODEX_REQUIRE_GUARD"] = "1"
+        result = self.launch(
+            "codex",
+            [
+                "-c",
+                'model_provider="caller_custom"',
+                "-c",
+                f'model_providers.caller_custom.base_url="{caller_base}"',
+                "exec",
+                PROMPT,
+            ],
+            expected=1,
+        )
+        self.assertIn("no healthy TokenPak proxy route", result.stderr)
+        self.assertFalse(self.record.exists())
 
     def test_help_and_version_without_proxy(self):
         self.env["TOKENPAK_PROXY_URL"] = "http://127.0.0.1:invalid"
