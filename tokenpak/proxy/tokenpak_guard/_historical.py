@@ -300,7 +300,7 @@ def _ineligible_reason(row: sqlite3.Row, protected: set[str]) -> str | None:
         return "malformed_record"
     if session in protected:
         return "protected_unsettled_session"
-    if row["status"] not in ("consumed", "retired", "discarded", "expired"):
+    if row["status"] not in ("consumed", "retired", "discarded", "expired", "transferred"):
         return "invalid_status"
     if "expired_question" in row.keys() and row["expired_question"] is not None:
         return "already_processed"
@@ -371,7 +371,7 @@ def _records(
     protected = _unsettled(db)
     sql = (
         "SELECT rowid,* FROM pending_requests WHERE status IN "
-        "('consumed','discarded','retired','expired') "
+        "('consumed','discarded','retired','expired','transferred') "
         "AND typeof(raw_request_blob)='blob' AND length(raw_request_blob) BETWEEN 1 AND ?"
     )
     if selected is None:

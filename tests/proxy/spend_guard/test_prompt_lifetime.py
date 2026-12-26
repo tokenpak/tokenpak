@@ -248,7 +248,7 @@ def legacy(store, session="legacy", status="consumed"):
     return key
 
 
-@pytest.mark.parametrize("status", ["consumed", "discarded", "retired", "expired"])
+@pytest.mark.parametrize("status", ["consumed", "discarded", "retired", "expired", "transferred"])
 def test_confirmed_disposal_only_removes_selected_historical_bodies(store, status):
     key = legacy(store, status=status)
     other = legacy(store, "unselected")
