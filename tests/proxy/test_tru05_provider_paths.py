@@ -1320,6 +1320,72 @@ class TestTokenCountingModesAndFidelity:
         assert GOOGLE_KEY not in sent.path
         assert json.loads(sent.body) == payload
 
+    @pytest.mark.parametrize(
+        "path, answer",
+        [
+            (f"/{version}/projects/p/locations/us-central1/{resource}{colon}{op}", answer)
+            for version in ("v1", "v1beta1")
+            for resource, op, answer in (
+                ("endpoints/123", "countTokens", b'{"totalTokens":11}'),
+                ("publishers/google/models/gemini-2.5-flash", "countTokens", b'{"totalTokens":11}'),
+                ("publishers/anthropic/models/count-tokens", "rawPredict", b'{"input_tokens":11}'),
+            )
+            for colon in (":", "%3A")
+        ],
+    )
+    def test_vertex_token_counts_are_free_and_labelled_provider(
+        self, loopback_env: LoopbackEnv, monkeypatch, path: str, answer: bytes
+    ) -> None:
+        # Vertex has an address for each region, so a client names the host.
+        monkeypatch.setenv("TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS", "127.0.0.1")
+        url = loopback_env.google.base_url + path
+        loopback_env.reset_all()
+        loopback_env.google.behavior = FakeVendorBehavior(status=200, body=answer)
+        payload = {"contents": [{"role": "user", "parts": [{"text": "hello gemini"}]}]}
+        status, headers, raw = loopback_env.request(
+            "POST", url, body=payload, headers={"Authorization": "Bearer synthetic"}
+        )
+        assert (status, raw) == (200, answer)
+        assert headers.get_all(TOKEN_COUNT_SOURCE_HEADER) == ["provider"]
+        assert headers.get(TOKEN_COUNTER_HEADER) is None
+        (sent,) = loopback_env.google.recorded
+        assert (sent.path, json.loads(sent.body)) == (path, payload)
+        assert loopback_env.proxy.session["requests"] == 0
+
+    @pytest.mark.parametrize("delimiter", ["%3F", "%23", "%3B", "%20"])
+    @pytest.mark.parametrize(
+        "count, model_request",
+        [
+            ("/v1beta/models/g:countTokens", "/g2:generateContent"),
+            ("/v1/projects/p/locations/l/endpoints/123:countTokens", "/g2:streamGenerateContent"),
+        ],
+    )
+    def test_a_path_that_can_be_a_model_request_is_no_free_count(
+        self,
+        loopback_env: LoopbackEnv,
+        monkeypatch,
+        count: str,
+        model_request: str,
+        delimiter: str,
+    ) -> None:
+        monkeypatch.setenv("TOKENPAK_FORWARD_PROXY_ALLOW_HOSTS", "127.0.0.1")
+        path = count + delimiter + model_request
+        assert is_token_count_target(path) is False
+        assert is_model_inference_target("POST", path) is True
+        assert is_token_count_target(count + delimiter + "route=blue") is True
+        loopback_env.reset_all()
+        answer = b'{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}'
+        loopback_env.google.behavior = FakeVendorBehavior(status=200, body=answer)
+        status, headers, _ = loopback_env.request(
+            "POST",
+            loopback_env.google.base_url + path,
+            body={"contents": [{"role": "user", "parts": [{"text": "hello gemini"}]}]},
+            headers={"Authorization": "Bearer synthetic"},
+        )
+        assert status == 200
+        assert headers.get(TOKEN_COUNT_SOURCE_HEADER) is None
+        assert loopback_env.proxy.session["requests"] == 1
+
 
 # ---------------------------------------------------------------------------
 # 5. Vendor isolation, Codex OAuth refusal, upstream errors, & 404/405 policy
