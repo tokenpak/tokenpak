@@ -605,6 +605,27 @@ def test_main_reports_inherited_routing_when_it_selects_no_proxy(tmp_path, capsy
     assert "Proxy active" not in err
 
 
+@pytest.mark.parametrize("explicit", [False, True], ids=["inherited", "proxy-url"])
+def test_the_banner_does_not_show_the_credential_of_a_gateway(
+    tmp_path, capsys, monkeypatch, explicit
+):
+    """The client gets the whole address. The terminal gets the host only."""
+    address = "https://user:DEMO_USER@gateway.invalid/tenant/DEMO_PATH?key=DEMO_QUERY"
+    monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", str(tmp_path / "journal"))
+    monkeypatch.setenv("TOKENPAK_COMPANION_PROXY_URL", address if explicit else "")
+    monkeypatch.delenv("TOKENPAK_PROXY_URL", raising=False)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", address)
+    monkeypatch.setattr(CompanionConfig, "run_dir", property(lambda self: tmp_path / "run"))
+    monkeypatch.setattr(launcher, "_proxy_healthy", lambda *_args: True)
+    (tmp_path / "run").mkdir()
+    launched = {}
+    monkeypatch.setattr(launcher.os, "execvpe", lambda cmd, args, env: launched.update(env))
+    launcher.main([])
+    assert launched["ANTHROPIC_BASE_URL"] == address
+    err = capsys.readouterr().err
+    assert "gateway.invalid" in err and "DEMO_" not in err
+
+
 def test_main_does_not_report_inherited_routing_when_it_selects_the_proxy(tmp_path, capsys):
     """TokenPak's own selection keeps the plain banner, with no second line.
 

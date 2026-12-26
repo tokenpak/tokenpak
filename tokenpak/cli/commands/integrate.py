@@ -1616,7 +1616,7 @@ def _surgical_revert_claude_code(
                 raise _ModeRecoveryError(
                     f"Backup {d_bak.name} is unavailable; cannot verify {label}."
                 )
-            # R18-B4: Always re-read fresh bytes from disk (never trusting stale
+            # Always re-read fresh bytes from disk (never trusting stale
             # cached backup_bytes) so post-read mutations fail closed before commit.
             fresh_bytes = d_bak.read_bytes()
             if d_stamp == stamp and backup_bytes is not None and fresh_bytes != backup_bytes:
@@ -1638,7 +1638,7 @@ def _surgical_revert_claude_code(
                     f"Post-revert {bad_after} provenance marker is malformed or contradictory; "
                     "refusing automatic revert."
                 )
-            # R18-B4: Revalidate the active revert backup fresh from disk before
+            # Revalidate the active revert backup fresh from disk before
             # creating any pre-retirement backup or committing live settings.json.
             if bak is not None and backup_bytes is not None:
                 if bak.is_symlink() or not bak.is_file() or bak.read_bytes() != backup_bytes:
@@ -1650,9 +1650,9 @@ def _surgical_revert_claude_code(
                 _verify_backup_digest_on_disk(d_stamp, recorded_hash, "OpenAI provenance")
 
         def _ensure_surviving_openai_provenance(target_env: dict[str, Any]) -> None:
-            """Preserve, upgrade (R15-B1/R16-B3/R17-B3), verify (R17-B2), or backfill (R15-B2/R16-B1)."""
+            """Preserve, upgrade, verify, or backfill."""
             if _INSTALLED_OPENAI_ROUTE_KEY in target_env:
-                # R15-B1 / R16-B3 / R17-B3: Upgrade stamp-only pre-R14 OpenAI receipts
+                # Upgrade stamp-only pre-R14 OpenAI receipts
                 # (`route:<o_stamp>`) using ONLY previously recorded verified digest
                 # evidence. If none exists for a nonzero stamp, refuse automatic revert
                 # fail-closed instead of leaving an unverified receipt behind.
@@ -1702,7 +1702,7 @@ def _surgical_revert_claude_code(
                         _verify_backup_digest_on_disk(o_stamp, verified_hash, "OpenAI provenance")
                         target_env[_INSTALLED_OPENAI_ROUTE_KEY] = f"route:{o_stamp}:{verified_hash}"
                     else:
-                        # R17-B2: Verify EVERY surviving nonzero OpenAI digest (both latest
+                        # Verify EVERY surviving nonzero OpenAI digest (both latest
                         # and first in five-field OpenAI route markers) before commit.
                         for d_stamp, recorded_hash in o_ev[1].items():
                             _verify_backup_digest_on_disk(
@@ -1721,7 +1721,7 @@ def _surgical_revert_claude_code(
                 target_env[_INSTALLED_OPENAI_ROUTE_KEY] = "route:0"
                 return
 
-            # R15-B2 / R17-B4: Never bless a Claude-only backup that captured a temporary
+            # Never bless a Claude-only backup that captured a temporary
             # non-empty unrouted OpenAI gateway alongside an active OpenAI receipt. Trace
             # back to the earlier origin so uninstall catches the intermediate snapshot.
             cur_doc = original
@@ -1829,7 +1829,7 @@ def _surgical_revert_claude_code(
                 cur_env[_INSTALLED_MODE_KEY] = preserved_marker
             if isinstance(cur_env, dict):
                 _ensure_surviving_openai_provenance(cur_env)
-            # R16-B2 / R17-B2: Validate combined post-revert receipts and every
+            # Validate combined post-revert receipts and every
             # surviving nonzero digest BEFORE creating any pre-retirement backup
             # or committing live settings.json.
             _validate_post_revert_receipts(current)
@@ -1838,7 +1838,7 @@ def _surgical_revert_claude_code(
                 try:
                     if before_ev is not None and _mode_evidence(current) is None:
                         pre_bak = _backup_settings(target, expected_bytes=expected_bytes)
-                        # R20-B7: Verify pre_bak INSIDE cleanup try so immediate
+                        # Verify pre_bak INSIDE cleanup try so immediate
                         # corruption unlinks pre_bak instead of stranding a corrupt file.
                         _verified_backup_digest(pre_bak, expected_bytes)
 
@@ -1847,7 +1847,7 @@ def _surgical_revert_claude_code(
                         if pre_bak is not None:
                             _verified_backup_digest(pre_bak, expected_bytes)
 
-                    # R19-B4 / R20-B7: Revalidate active backup bytes, surviving OpenAI
+                    # Revalidate active backup bytes, surviving OpenAI
                     # digests, and pre_bak inside the final before_replace callback.
                     _atomic_write_settings(
                         current,
@@ -1905,7 +1905,7 @@ def _surgical_revert_claude_code(
         if not cur_env and "env" not in original:
             current.pop("env", None)
 
-        # R16-B2 / R17-B2 / R19-B4: Validate combined post-revert receipts before
+        # Validate combined post-revert receipts before
         # staging AND revalidate fresh from disk inside the final before_replace callback.
         _validate_post_revert_receipts(current)
 
