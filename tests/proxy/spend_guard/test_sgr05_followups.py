@@ -29,6 +29,7 @@ Covers:
 
 from __future__ import annotations
 
+import contextvars
 import gzip
 import json
 import time
@@ -133,13 +134,14 @@ def test_item1_forget_spent_skip_handles_unset_empty_none_and_populated(
     """``_forget_spent_skip`` guards unset/empty/None HELD_ROUTE and drops only a trailing skip."""
     from tokenpak.proxy.tokenpak_guard.pending import HELD_ROUTE
 
-    token = None if initial == "__unset__" else HELD_ROUTE.set(initial)
-    try:
+    def run() -> Any:
+        if initial != "__unset__":
+            HELD_ROUTE.set(initial)
         held_route._forget_spent_skip()
-        assert HELD_ROUTE.get() == expected
-    finally:
-        if token is not None:
-            HELD_ROUTE.reset(token)
+        return HELD_ROUTE.get()
+
+    # An earlier test can leave a route in the context of this thread.
+    assert contextvars.Context().run(run) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -4310,10 +4312,10 @@ def test_dr2_r15_p5_ambiguous_merged_reply_after_cancel_or_session_reprompts(
 
 
 @pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
-def test_dr2_r15_p6_cancel_estimate_on_cancels_switched_inbound_hold(
+def test_dr2_r15_p6_cancel_estimate_on_keeps_switched_inbound_hold(
     rig, monkeypatch: pytest.MonkeyPatch, reservations: str
 ):
-    """Explicit [TPK: cancel estimate=on] resolves cancel before carried estimate_only."""
+    """An estimate changes nothing, so [TPK: cancel estimate=on] cancels nothing."""
     _wrap_evaluate(monkeypatch)
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
     monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
@@ -4335,17 +4337,17 @@ def test_dr2_r15_p6_cancel_estimate_on_cancels_switched_inbound_hold(
     )
     resp = r.post(merged)
     assert resp.status_code == 200
-    assert resp.headers.get("X-TokenPak-Guard") != "estimate"
-    assert "cancel" in r.audits
+    assert resp.headers.get("X-TokenPak-Guard") == "estimate"
+    assert "cancel" not in r.audits
     assert r.sent == []
-    assert r.holds == ["discarded"]
+    assert r.holds == ["pending"]
 
-    # Subsequent 'yes' on gpt-4o-mini must not replay the canceled hold.
+    # The hold still takes its answer.
     active["on"] = False
     after = r.post(_request(messages=[{"role": "user", "content": "yes"}], model="gpt-4o-mini"))
     assert after.status_code == 200
-    assert all(b"Mini report." not in sent for sent in r.sent)
-    assert r.holds == ["discarded"]
+    assert [b"Mini report." in sent for sent in r.sent] == [True]
+    assert r.holds == ["consumed"]
 
 
 # ---------------------------------------------------------------------------

@@ -214,7 +214,7 @@ def test_a_proxy_that_stops_sends_nothing(proxy, monkeypatch, method, url):
 @pytest.mark.parametrize("method", ["GET", "PUT", "PATCH", "DELETE"])
 @pytest.mark.parametrize("headers", [{"x-api-key": "k"}, {"Authorization": "Bearer t"}, {}])
 def test_a_short_path_of_another_provider_is_not_forwarded(proxy, method, headers):
-    assert proxy.send(method, "/v1/files/a", None, headers).status == 404
+    assert proxy.send(method, "/v1/cachedContents/a", None, headers).status == 404
     assert proxy.send(method, "/other/v1beta/files/a", None, {"x-goog-api-key": KEY}).status == 404
     assert proxy.received == []
 

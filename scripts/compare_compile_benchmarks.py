@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Governed compile comparison with an exact same-host pair on every PR.
 
-Protocol compile-comparison-v1: one discarded warm-up invocation per subject,
-four measured invocations per subject in AB/BA/AB/BA order, arithmetic mean of
-the four per-invocation means. Each invocation runs all six existing benchmark
-cases with raw samples retained. A mean increase strictly above 5% fails.
+Protocol compile-comparison-v2: one discarded warm-up invocation per subject,
+four measured invocations per subject in AB/BA/AB/BA order, median of the
+four per-invocation medians. Each invocation runs all six existing benchmark
+cases with raw samples retained. A median increase strictly above 5% fails.
 The candidate's p95 bounds apply to every measured invocation independently.
 """
 
@@ -18,14 +18,13 @@ import math
 import os
 import platform
 import shutil
-import statistics
 import subprocess
 import sys
 import tempfile
 import zipfile
 from pathlib import Path
 
-VERSION = "compile-comparison-v1"
+VERSION = "compile-comparison-v2"
 MAX_JSON_DEPTH = 64
 HARNESS_FILES = ("test_compile_performance.py", "conftest.py")
 CASES = {
@@ -53,7 +52,7 @@ SETTINGS = {
     "warmups": 1,
     "repetitions": 4,
     "order": list(ORDER),
-    "aggregation": "arithmetic mean of invocation means",
+    "aggregation": "median of invocation medians",
     "options": list(OPTIONS),
     "hash_seed": "0",
     "threads": "1",
@@ -123,6 +122,16 @@ def full_sha(value: object) -> bool:
     )
 
 
+def _median(values: list[float]) -> float:
+    """Return the median of positive finite numbers without intermediate overflow."""
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return float(ordered[mid])
+    lo, hi = ordered[mid - 1], ordered[mid]
+    return lo + (hi - lo) / 2
+
+
 def measurements(document: object, *, absolute: bool = False) -> dict[str, float]:
     if not isinstance(document, dict) or not isinstance(document.get("benchmarks"), list):
         raise Invalid("benchmarks must be a list of all six compile cases")
@@ -136,17 +145,17 @@ def measurements(document: object, *, absolute: bool = False) -> dict[str, float
         stats = row.get("stats")
         if not isinstance(stats, dict):
             raise Invalid(f"{name}: stats must be an object")
-        mean, samples = stats.get("mean"), stats.get("data")
-        if not positive(mean) or not isinstance(samples, list) or len(samples) < 50:
-            raise Invalid(f"{name}: finite positive mean and at least 50 raw samples required")
+        median, samples = stats.get("median"), stats.get("data")
+        if not positive(median) or not isinstance(samples, list) or len(samples) < 50:
+            raise Invalid(f"{name}: finite positive median and at least 50 raw samples required")
         if not all(positive(sample) for sample in samples):
             raise Invalid(f"{name}: invalid raw sample")
-        actual = statistics.mean(samples)
-        if not math.isclose(mean, actual, rel_tol=1e-9, abs_tol=0):
-            raise Invalid(f"{name}: mean differs from raw samples")
+        actual = _median(samples)
+        if not math.isclose(median, actual, rel_tol=1e-9, abs_tol=0):
+            raise Invalid(f"{name}: median differs from raw samples")
         if absolute and sorted(samples)[int(len(samples) * 0.95)] >= CASES[name]:
             raise Invalid(f"{name}: candidate absolute p95 limit breached")
-        found[name] = mean
+        found[name] = median
     if found.keys() != CASES.keys():
         raise Invalid("incomplete compile measurements")
     return found
@@ -156,7 +165,7 @@ def aggregate(runs: object, *, absolute: bool = False) -> dict[str, float]:
     if not isinstance(runs, list) or len(runs) != SETTINGS["repetitions"]:
         raise Invalid("exactly four measured invocations required")
     values = [measurements(run, absolute=absolute) for run in runs]
-    return {case: statistics.mean(run[case] for run in values) for case in CASES}
+    return {case: _median([run[case] for run in values]) for case in CASES}
 
 
 def compare(base: object, candidate: object) -> dict:
@@ -557,7 +566,9 @@ def run_comparison(repo: Path, base: str, head: str, history: Path, output: Path
             if base:
                 report.update(compare(runs["base"], runs["candidate"]))
                 if report["regressions"]:
-                    raise Invalid("mean regression exceeds 5%: " + ", ".join(report["regressions"]))
+                    raise Invalid(
+                        "median regression exceeds 5%: " + ", ".join(report["regressions"])
+                    )
             write_json(
                 output / "reference.json",
                 {

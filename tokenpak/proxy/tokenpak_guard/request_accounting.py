@@ -59,7 +59,7 @@ def _request_config(intent=None):
 class RequestAccounting:
     _finished = False
 
-    def __init__(self, owner, headers):
+    def __init__(self, owner, headers, *, ledger_path: str | None = None):
         from tokenpak.proxy.request_pipeline import _resolve_agent_id, _resolve_session_id
 
         self.serving_basis = getattr(owner, "_guard_serving_basis", None)
@@ -92,11 +92,14 @@ class RequestAccounting:
             for name, value in headers.items()
         ):
             raise ValueError("contradictory session attribution")
-        if owner.monitor is None:
+        effective_ledger = (
+            ledger_path if ledger_path is not None else getattr(owner.monitor, "db_path", None)
+        )
+        if effective_ledger is None:
             raise ReservationUnavailable("native monitor unavailable")
         self.store = ReservationStore(
             self.config.audit_db_path,
-            owner.monitor.db_path,
+            effective_ledger,
             history_seconds=self.config.reservation_history_seconds,
             max_records=self.config.reservation_max_records,
             accounting_basis=self.config.accounting_basis,
@@ -128,6 +131,7 @@ class RequestAccounting:
         *,
         precomputed_estimate=None,
         precomputed_decision=None,
+        prior_count: int | None = None,
         preview: bool = False,
     ) -> GuardOutcome | None:
         """Apply the hard limits to the body that is sent and reserve its cost.
@@ -166,10 +170,12 @@ class RequestAccounting:
         if precomputed_estimate is not None:
             est = precomputed_estimate
         else:
+            prior_count = None
             try:
                 # The same projection as the question to the user, so an approved
                 # request is not refused here for an estimate that is out of date.
                 projection = project_or_none(body, model, self.session_id)
+                prior_count = projection.counted_tokens if projection else None
                 est = (
                     estimate(body, model, projection=projection)
                     if projection
@@ -191,7 +197,7 @@ class RequestAccounting:
         if decision.decision == "hard_block":
             return GuardOutcome(
                 kind="hard_block",
-                response_body=hard_block(decision),
+                response_body=hard_block(decision, prior_count=prior_count),
                 http_status=402,
                 decision=decision,
             )

@@ -67,7 +67,24 @@ def run_data(seconds=0.01):
         "benchmarks": [
             {
                 "fullname": "test_compile_performance.py::" + name,
-                "stats": {"mean": seconds, "data": [seconds] * 50},
+                "stats": {"mean": seconds, "median": seconds, "data": [seconds] * 50},
+            }
+            for name in gate.CASES
+        ]
+    }
+
+
+def run_data_from_samples(samples_by_case):
+    """Build a benchmark invocation document from explicit raw sample lists."""
+    return {
+        "benchmarks": [
+            {
+                "fullname": "test_compile_performance.py::" + name,
+                "stats": {
+                    "mean": sum(samples_by_case[name]) / len(samples_by_case[name]),
+                    "median": gate._median(samples_by_case[name]),
+                    "data": list(samples_by_case[name]),
+                },
             }
             for name in gate.CASES
         ]
@@ -912,7 +929,7 @@ def test_measurement_root_is_complete(value):
 
 @pytest.mark.parametrize("value", BAD)
 @pytest.mark.parametrize(
-    "field", ["benchmarks", "row", "fullname", "stats", "mean", "data", "sample"]
+    "field", ["benchmarks", "row", "fullname", "stats", "median", "data", "sample"]
 )
 def test_malformed_measurement_fields(value, field):
     doc = run_data()
@@ -937,10 +954,10 @@ def test_malformed_measurement_fields(value, field):
         "missing-case",
         "duplicate",
         "unknown",
-        "missing-mean",
+        "missing-median",
         "missing-data",
         "short-data",
-        "wrong-mean",
+        "wrong-median",
         "surrogate",
     ],
 )
@@ -961,7 +978,7 @@ def test_incomplete_or_inconsistent_measurements(change, absolute):
     elif change == "short-data":
         row["stats"]["data"].pop()
     else:
-        row["stats"]["mean"] *= 2
+        row["stats"]["median"] *= 2
     with pytest.raises(gate.Invalid):
         gate.measurements(doc, absolute=absolute)
 
@@ -1003,14 +1020,90 @@ def test_read_json_io_normalizes_errors(tmp_path, monkeypatch, failure):
 @pytest.mark.parametrize(
     "ratio,regression", [(1, False), (1.04, False), (1.05, False), (1.06, True)]
 )
-def test_mean_boundary(ratio, regression):
+def test_median_boundary(ratio, regression):
     result = gate.compare([run_data()] * 4, [run_data(0.01 * ratio)] * 4)
     assert bool(result["regressions"]) is regression
+
+
+def test_single_outlier_sample_does_not_trip_median_comparison():
+    """One slow sample (e.g. a 500us jitter spike on a ~7us benchmark) must not
+    falsely trip the 5% gate, while a true sustained regression still fails."""
+    baseline_s = 7e-6
+    first_case = next(iter(gate.CASES))
+    steady_samples = {case: [baseline_s] * 100 for case in gate.CASES}
+    base_runs = [run_data_from_samples(steady_samples) for _ in range(4)]
+
+    # Single outlier sample in one invocation (mean would jump ~70% for that
+    # invocation and ~17.6% across the four invocations, failing the old mean gate).
+    outlier_samples = {
+        case: ([baseline_s] * 99 + [500e-6] if case == first_case else [baseline_s] * 100)
+        for case in gate.CASES
+    }
+    candidate_single_outlier = [
+        run_data_from_samples(outlier_samples),
+        run_data_from_samples(steady_samples),
+        run_data_from_samples(steady_samples),
+        run_data_from_samples(steady_samples),
+    ]
+    result = gate.compare(base_runs, candidate_single_outlier)
+    assert result["regressions"] == []
+    assert result["ratios"][first_case] == pytest.approx(1.0)
+
+    # Even one slow sample in every invocation does not move the median.
+    candidate_repeated_outlier = [run_data_from_samples(outlier_samples) for _ in range(4)]
+    result_repeated = gate.compare(base_runs, candidate_repeated_outlier)
+    assert result_repeated["regressions"] == []
+    assert result_repeated["ratios"][first_case] == pytest.approx(1.0)
+
+    # One noisy invocation out of four also does not trip the cross-run median.
+    slow_invocation = {
+        case: ([baseline_s * 2.0] * 100 if case == first_case else [baseline_s] * 100)
+        for case in gate.CASES
+    }
+    candidate_noisy_run = [
+        run_data_from_samples(slow_invocation),
+        run_data_from_samples(steady_samples),
+        run_data_from_samples(steady_samples),
+        run_data_from_samples(steady_samples),
+    ]
+    result_noisy = gate.compare(base_runs, candidate_noisy_run)
+    assert result_noisy["regressions"] == []
+    assert result_noisy["ratios"][first_case] == pytest.approx(1.0)
+
+    # A true sustained >5% regression across samples still fails the gate.
+    regressed_samples = {
+        case: ([baseline_s * 1.06] * 100 if case == first_case else [baseline_s] * 100)
+        for case in gate.CASES
+    }
+    candidate_regressed = [run_data_from_samples(regressed_samples) for _ in range(4)]
+    result_regressed = gate.compare(base_runs, candidate_regressed)
+    assert result_regressed["regressions"] == [first_case]
+    assert result_regressed["ratios"][first_case] == pytest.approx(1.06)
 
 
 def test_absolute_p95_still_blocks_even_when_relative_comparison_passes():
     with pytest.raises(gate.Invalid, match="absolute p95"):
         gate.compare([run_data(0.03)] * 4, [run_data(0.03)] * 4)
+
+
+def test_absolute_p95_still_blocks_when_median_is_unchanged():
+    """Tail latency above the hard p95 limit fails even if the median stays flat."""
+    baseline_s = 7e-6
+    first_case = next(iter(gate.CASES))
+    steady_samples = {case: [baseline_s] * 100 for case in gate.CASES}
+    base_runs = [run_data_from_samples(steady_samples) for _ in range(4)]
+    tail_breach_samples = {
+        case: ([baseline_s] * 94 + [0.035] * 6 if case == first_case else [baseline_s] * 100)
+        for case in gate.CASES
+    }
+    candidate_runs = [
+        run_data_from_samples(tail_breach_samples),
+        run_data_from_samples(steady_samples),
+        run_data_from_samples(steady_samples),
+        run_data_from_samples(steady_samples),
+    ]
+    with pytest.raises(gate.Invalid, match="absolute p95"):
+        gate.compare(base_runs, candidate_runs)
 
 
 @pytest.mark.parametrize(
@@ -1472,9 +1565,9 @@ def test_measurement_rejections_detect_individually_removed_guards():
         ("found.keys() != CASES.keys()", "False", lambda d: d["benchmarks"].pop()),
         ("len(samples) < 50", "False", lambda d: d["benchmarks"][0]["stats"]["data"].pop()),
         (
-            "not math.isclose(mean, actual, rel_tol=1e-9, abs_tol=0)",
+            "not math.isclose(median, actual, rel_tol=1e-9, abs_tol=0)",
             "False",
-            lambda d: d["benchmarks"][0]["stats"].update(mean=0.02),
+            lambda d: d["benchmarks"][0]["stats"].update(median=0.02),
         ),
     ]
     for old, new, damage in probes:
@@ -1502,7 +1595,7 @@ def test_history_read_errors_use_pair(simulated_run, monkeypatch, target):
     assert gate.read_json(output / "comparison.json")["mode"] == "paired"
 
 
-@pytest.mark.parametrize("field", ["mean", "data"])
+@pytest.mark.parametrize("field", ["median", "data"])
 def test_missing_field_on_either_subject_is_not_a_default(field):
     for side in ("base", "candidate"):
         pair = {"base": [run_data() for _ in range(4)], "candidate": [run_data() for _ in range(4)]}
@@ -1526,7 +1619,7 @@ def test_finite_extreme_samples_and_nonfinite_ratio():
 
 
 @pytest.mark.parametrize("value", [0, -0.0, -1, True, False, float("inf"), float("nan"), 10**400])
-def test_measurements_reject_consistently_invalid_mean_and_samples(value):
+def test_measurements_reject_consistently_invalid_median_and_samples(value):
     with pytest.raises(gate.Invalid):
         gate.measurements(run_data(value))
 

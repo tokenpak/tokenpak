@@ -300,10 +300,10 @@ class TestNoFalsePositives:
 
 
 class TestModeConfiguration:
-    def test_default_mode_is_warn(self, monkeypatch):
+    def test_default_mode_is_block(self, monkeypatch):
         monkeypatch.delenv("TOKENPAK_DLP_MODE", raising=False)
         scanner = DLPScanner()
-        assert scanner.mode == "warn"
+        assert scanner.mode == "block"
 
     def test_mode_from_env_var(self, monkeypatch):
         monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
@@ -315,9 +315,20 @@ class TestModeConfiguration:
         scanner = DLPScanner(mode="warn")
         assert scanner.mode == "warn"
 
-    def test_invalid_mode_falls_back_to_warn(self):
-        scanner = DLPScanner(mode="invalid-mode")
-        assert scanner.mode == "warn"
+    def test_mode_case_and_whitespace_normalized(self, monkeypatch):
+        monkeypatch.setenv("TOKENPAK_DLP_MODE", "  ReDaCt  ")
+        assert DLPScanner().mode == "redact"
+        assert DLPScanner(mode="  WARN ").mode == "warn"
+        assert DLPScanner(mode=" BLOCK\t").mode == "block"
+
+    @pytest.mark.parametrize("bad_mode", ["invalid-mode", "off", "disabled", "", "   ", "allow"])
+    def test_invalid_mode_rejected_fail_closed(self, monkeypatch, bad_mode):
+        monkeypatch.delenv("TOKENPAK_DLP_MODE", raising=False)
+        with pytest.raises(ValueError, match="Unknown DLP mode"):
+            DLPScanner(mode=bad_mode)
+        monkeypatch.setenv("TOKENPAK_DLP_MODE", bad_mode)
+        with pytest.raises(ValueError, match="Unknown DLP mode"):
+            DLPScanner()
 
 
 # ---------------------------------------------------------------------------

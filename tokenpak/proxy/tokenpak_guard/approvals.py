@@ -13,7 +13,7 @@ from typing import Optional
 from . import _sqlite
 from ._transition import Turn, published_turns
 from .contracts import RiskEstimate, TIPDirective
-from .pending import HELD_QUESTION, QUESTION_VERSION
+from .pending import _asked, _close_hold, _forget
 
 __all__: list[str] = []
 
@@ -46,6 +46,95 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         "                scope_key TEXT NOT NULL, reply_hash TEXT NOT NULL,\n"
         "                used_at REAL NOT NULL, PRIMARY KEY(scope_key, reply_hash))"
     )
+
+
+_PRINCIPAL_HEADERS = frozenset({"x-tokenpak-fleet", "x-tokenpak-agent"})
+
+
+def _parse_strict_headers(raw_hdrs: object) -> dict[str, object] | None:
+    """Strictly parse persisted ``raw_request_headers`` JSON.
+
+    Returns ``None`` on empty/whitespace strings, malformed JSON, non-dict JSON,
+    non-string keys, or non-string principal-bearing headers (``x-tokenpak-fleet``
+    / ``x-tokenpak-agent``). Valid holds with no headers are stored as ``'{}'``.
+    """
+    if not isinstance(raw_hdrs, str) or not raw_hdrs.strip():
+        return None
+    try:
+        parsed = json.loads(raw_hdrs)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    for k, v in parsed.items():
+        if not isinstance(k, str):
+            return None
+        if k.lower() in _PRINCIPAL_HEADERS and not isinstance(v, str):
+            return None
+    return parsed
+
+
+def _revoke_session_in_tx(
+    conn: sqlite3.Connection,
+    session_scope_key: str,
+    key: str = "",
+    *,
+    session_id: str = "",
+    cancelled_pending_id: str = "",
+    seen_at: float | None = None,
+) -> int:
+    """Revoke persistent grants in ``session_scope_key`` (across all models) plus ``key``
+    inside an existing SQLite write transaction.
+
+    Returns the count of other ``pending_requests`` rows for ``session_id`` whose
+    ``raw_request_headers`` were corrupted/empty (and therefore could not have their
+    principal safely derived). When ``cancelled_pending_id`` is given and no rows had
+    corrupted headers, atomically records the ``revoked:v1`` completion marker.
+    A grant made after ``seen_at``, when the cancel arrived, stays.
+    """
+    keys_to_delete: set[str] = set()
+    newer: set[str] = set()
+    corrupted_rows = 0
+    if key:
+        keys_to_delete.add(key)
+    if session_scope_key:
+        for name, made_at in conn.execute(
+            "SELECT reply_hash, used_at FROM expired_approval_uses "
+            "WHERE scope_key = ? AND reply_hash LIKE 'grant:%'",
+            (session_scope_key,),
+        ).fetchall():
+            made_later = seen_at is not None and made_at > seen_at
+            (newer if made_later else keys_to_delete).add(name.removeprefix("grant:"))
+    if session_id and session_scope_key:
+        try:
+            pending_rows = conn.execute(
+                "SELECT DISTINCT model, raw_request_headers FROM pending_requests "
+                "WHERE session_id = ?",
+                (session_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            pending_rows = []
+        for prow in pending_rows:
+            pmodel = prow[0] if not isinstance(prow, sqlite3.Row) else prow["model"]
+            raw_hdrs = prow[1] if not isinstance(prow, sqlite3.Row) else prow["raw_request_headers"]
+            parsed_hdrs = _parse_strict_headers(raw_hdrs)
+            if parsed_hdrs is None:
+                corrupted_rows += 1
+                continue
+            if scope_key(session_id, "", parsed_hdrs) == session_scope_key:  # type: ignore[arg-type]
+                keys_to_delete.add(scope_key(session_id, str(pmodel or ""), parsed_hdrs))  # type: ignore[arg-type]
+    for grant_key in keys_to_delete - newer:
+        conn.execute("DELETE FROM context_approvals WHERE scope_key = ?", (grant_key,))
+        conn.execute(
+            "DELETE FROM expired_approval_uses WHERE scope_key = ? AND reply_hash = ?",
+            (session_scope_key, f"grant:{grant_key}"),
+        )
+    if cancelled_pending_id and corrupted_rows == 0:
+        conn.execute(
+            "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
+            (f"cancel:{cancelled_pending_id}", "revoked:v1", time.time()),
+        )
+    return corrupted_rows
 
 
 class ReplyClaimLost(Exception):
@@ -164,8 +253,10 @@ class ContextApprovals:
         key: str = "",
         *,
         session_id: str = "",
+        cancelled_pending_id: str = "",
+        conn: sqlite3.Connection | None = None,
         seen_at: float | None = None,
-    ) -> None:
+    ) -> int:
         """Revoke persistent grants in ``session_scope_key`` (across all models) plus ``key``.
 
         Uses both the schema-free ``grant:<scope_key>`` index in
@@ -174,73 +265,23 @@ class ContextApprovals:
         legacy grants created after a hold are also revoked across models.
         A grant made after ``seen_at``, when the cancel arrived, stays.
         """
-        with self._connect() as conn:
-            self._revoke_in_tx(conn, session_scope_key, key, session_id, seen_at)
-
-    def cancel_hold(
-        self,
-        pending_id: str,
-        session_scope_key: str,
-        key: str,
-        *,
-        session_id: str,
-        seen_at: float | None = None,
-    ) -> bool:
-        """Discard this hold and revoke the grants in one transaction.
-
-        False, with nothing changed, when the hold is not open any more.
-        """
-        with self._connect() as conn:
-            changed = conn.execute(
-                "UPDATE pending_requests SET status='discarded' "
-                "WHERE pending_id = ? AND status IN ('pending', 'expired')",
-                (pending_id,),
-            ).rowcount
-            if changed != 1:
-                return False
-            self._revoke_in_tx(conn, session_scope_key, key, session_id, seen_at)
-            return True
-
-    @staticmethod
-    def _revoke_in_tx(
-        conn: sqlite3.Connection,
-        session_scope_key: str,
-        key: str,
-        session_id: str,
-        seen_at: float | None,
-    ) -> None:
-        revoked = {key} if key else set()
-        newer: set[str] = set()
-        for name, made_at in conn.execute(
-            "SELECT reply_hash, used_at FROM expired_approval_uses "
-            "WHERE scope_key = ? AND reply_hash LIKE 'grant:%'",
-            (session_scope_key,),
-        ).fetchall():
-            grant = name.removeprefix("grant:")
-            (newer if seen_at is not None and made_at > seen_at else revoked).add(grant)
-        if session_id and session_scope_key:
-            try:
-                holds = conn.execute(
-                    "SELECT DISTINCT model, raw_request_headers FROM pending_requests "
-                    "WHERE session_id = ?",
-                    (session_id,),
-                ).fetchall()
-            except sqlite3.OperationalError:
-                holds = []
-            for model, raw_headers in holds:
-                try:
-                    headers = json.loads(raw_headers)
-                except (TypeError, ValueError):
-                    headers = {}
-                if not isinstance(headers, dict):
-                    headers = {}
-                if scope_key(session_id, "", headers) == session_scope_key:
-                    revoked.add(scope_key(session_id, str(model or ""), headers))
-        for grant in revoked - newer:
-            conn.execute("DELETE FROM context_approvals WHERE scope_key = ?", (grant,))
-            conn.execute(
-                "DELETE FROM expired_approval_uses WHERE scope_key = ? AND reply_hash = ?",
-                (session_scope_key, f"grant:{grant}"),
+        if conn is not None:
+            return _revoke_session_in_tx(
+                conn,
+                session_scope_key,
+                key,
+                session_id=session_id,
+                cancelled_pending_id=cancelled_pending_id,
+                seen_at=seen_at,
+            )
+        with self._connect() as tx_conn:
+            return _revoke_session_in_tx(
+                tx_conn,
+                session_scope_key,
+                key,
+                session_id=session_id,
+                cancelled_pending_id=cancelled_pending_id,
+                seen_at=seen_at,
             )
 
     def last_question(
@@ -261,8 +302,8 @@ class ContextApprovals:
                     raise UnreadableHistory(low)
         try:
             holds = self._rows(
-                "SELECT pending_id, model, raw_request_headers FROM pending_requests "
-                "WHERE session_id = ?",
+                "SELECT pending_id, model, raw_request_headers, expired_question "
+                "FROM pending_requests WHERE session_id = ?",
                 session_id,
             )
         except sqlite3.OperationalError:
@@ -270,16 +311,20 @@ class ContextApprovals:
         ends = {name: count for count, name in enumerate(turn.keys[:-1], 1)}
         found: dict[int, dict[str, bool]] = {}
         turns: Optional[list[str]] = None
-        for pending_id, model, raw_headers in holds:
-            headers = json.loads(raw_headers)
-            question = headers.get(HELD_QUESTION, "")
-            if scope_key(session_id, "", headers) != session_key:
+        for pending_id, model, raw_headers, record in holds:
+            headers = _parse_strict_headers(raw_headers)
+            if headers is None:
+                if ends:  # Its question can be one of these, and its owner is unknown.
+                    raise UnreadableHistory(pending_id)
                 continue
+            if scope_key(session_id, "", headers) != session_key:  # type: ignore[arg-type]
+                continue
+            try:
+                question = _asked(record)
+            except ValueError:
+                raise UnreadableHistory(pending_id) from None
             if question:
-                version, _, rest = question.partition(":")
-                if f"{version}:" != QUESTION_VERSION:
-                    raise UnreadableHistory(version)
-                name, _, before = rest.partition(":")
+                _, name, before = question.split(":")
                 if name in ends:
                     found.setdefault(ends[name], {})[pending_id] = before == turn.before
                 continue
@@ -290,7 +335,7 @@ class ContextApprovals:
                 turns = published_turns(body, turn)[:-1]
             rows = self._rows(
                 find + "reply_hash >= ? AND reply_hash < ?",
-                scope_key(session_id, model, headers),
+                scope_key(session_id, model, headers),  # type: ignore[arg-type]
                 f"{pending_id}:",
                 f"{pending_id};",
             )
@@ -443,16 +488,36 @@ class ContextApprovals:
         Raises :class:`ReplyClaimLost` (after rolling back) when another request
         already used ``reply_hash``.
         """
-        with self._connect() as conn:
+        from .pending import HoldDataError, _is_finite_ts, _row_to_pending, _transfer_recorded
+
+        with _sqlite._purge_after(self.path), self._connect() as conn:
+            if _transfer_recorded(conn, pending_id):
+                return False
+            row = conn.execute(
+                "SELECT * FROM pending_requests WHERE pending_id = ?",
+                (pending_id,),
+            ).fetchone()
+            if row is None or row["status"] != "pending" or not row["held_route"]:
+                return False
+            if not _is_finite_ts(row["expires_at"]) or float(row["expires_at"]) <= time.time():
+                return False
+            try:
+                _row_to_pending(row)
+            except HoldDataError:
+                return False
             now = time.time()
+            if float(row["expires_at"]) <= now:
+                return False
             changed = conn.execute(
                 "UPDATE pending_requests SET status='consumed' "
-                "WHERE pending_id = ? AND status = 'pending' AND expires_at > ? "
+                "WHERE pending_id = ? AND status = 'pending' "
+                "AND typeof(expires_at) IN ('integer', 'real') AND expires_at > ? "
                 "AND held_route != ''",
                 (pending_id, now),
             ).rowcount
             if changed != 1:
                 return False
+            _forget(conn, pending_id)
             if (
                 reply_hash
                 and conn.execute(
@@ -481,8 +546,11 @@ class ContextApprovals:
         answer: tuple[str, str] | None = None,
     ) -> bool:
         """Consume an expired hold, its approval(s), and optional persistent grant atomically."""
-        with self._connect() as conn:
-            now = time.time()
+        from .pending import HoldDataError, _is_finite_ts, _row_to_pending, _transfer_recorded
+
+        with _sqlite._purge_after(self.path), self._connect() as conn:
+            if _transfer_recorded(conn, pending_id):
+                return False
             if conn.execute(
                 "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? AND reply_hash = ?",
                 (key, reply_hash),
@@ -497,11 +565,22 @@ class ContextApprovals:
                 ).fetchone()
             ):
                 raise ReplyClaimLost(extra_reply_hash)
-            changed = conn.execute(
-                "UPDATE pending_requests SET status='consumed' WHERE pending_id = ? AND status IN ('pending', 'expired') AND expires_at <= ?",
-                (pending_id, now),
-            ).rowcount
-            if changed != 1:
+            row = conn.execute(
+                "SELECT * FROM pending_requests WHERE pending_id = ?",
+                (pending_id,),
+            ).fetchone()
+            if row is None or row["status"] not in ("pending", "expired"):
+                return False
+            if not _is_finite_ts(row["expires_at"]) or float(row["expires_at"]) > time.time():
+                return False
+            try:
+                decoded = _row_to_pending(row)
+            except HoldDataError:
+                return False
+            if decoded.status not in ("pending", "expired"):
+                return False  # A damaged question digest cannot authorize a reply.
+            now = time.time()
+            if not _close_hold(conn, pending_id, "consumed", expired_by=now):
                 return False
             conn.execute(
                 "INSERT INTO expired_approval_uses VALUES (?, ?, ?)", (key, reply_hash, now)
