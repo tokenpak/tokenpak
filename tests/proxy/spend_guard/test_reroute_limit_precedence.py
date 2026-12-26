@@ -81,11 +81,13 @@ class _Rig:
     def __init__(self, tmp_path: Path, hook: Callable[..., Any] | None = None) -> None:
         self.dir = tmp_path
         self.sent: list[bytes] = []
+        self.paths: list[str] = []
         self.status = 200
         rig = self
 
         class _Upstream(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
+                rig.paths.append(self.path)
                 rig.sent.append(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
                 raw = json.dumps(
                     {
@@ -111,11 +113,18 @@ class _Rig:
         )
         self.proxy.start(blocking=False)
 
-    def post(self, body: dict[str, Any], **headers: str) -> httpx.Response:
+    def post(
+        self, body: dict[str, Any], *, path: str | None = None, **headers: str
+    ) -> httpx.Response:
         proxy = f"http://127.0.0.1:{self.proxy.port}"
+        target = (
+            f"http://127.0.0.1:{self.upstream.server_address[1]}{path}"
+            if path is not None
+            else self.url
+        )
         with httpx.Client(proxy=proxy, timeout=30) as client:
             return client.post(
-                self.url,
+                target,
                 json=body,
                 headers={
                     "Authorization": "Bearer " + "sk-" + "test",
