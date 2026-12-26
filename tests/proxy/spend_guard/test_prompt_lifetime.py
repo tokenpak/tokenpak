@@ -198,6 +198,19 @@ def test_expiry_retires_a_hold_that_is_not_the_request_of_its_hash(store, damage
     assert orchestrator.evaluate(question("yes"), MODEL, "s", HEADERS, config=cfg).kind == "block"
 
 
+def test_a_hold_that_lost_its_body_cannot_authorize_a_late_reply(store):
+    cfg = SpendGuardConfig(audit_db_path=str(store.path), rolling_caps_enabled=False)
+    cfg.default_context_window_percent = 1
+    entry = hold(store, ttl=-1)
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute("UPDATE pending_requests SET raw_request_blob=X''")
+    assert store.expire_old() == 1
+    reset_schema_cache_for_testing()
+    result = orchestrator.evaluate(question("yes"), MODEL, "s", HEADERS, config=cfg)
+    assert result.kind == "block"
+    assert store.get_by_id(entry.pending_id).status == "retired"
+
+
 @pytest.mark.parametrize("count", [None, False, -1, 0.25, {}, [], float("nan"), float("inf")])
 def test_invalid_expired_digest_cannot_authorize_a_reply(store, count):
     entry = hold(store, ttl=-1)
@@ -3817,6 +3830,20 @@ def test_the_copy_of_a_preview_that_was_killed_is_wiped(tmp_path, monkeypatch):
     assert sorted(p.name for p in (tmp_path / "temp").iterdir()) == sorted(
         [other.name, running.name]
     )
+
+
+def test_the_start_finds_the_guard_database_below_the_home_folder(tmp_path, monkeypatch):
+    from tokenpak.proxy import server
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", "~/g/guard.db")
+    assert PendingStore("~/g/guard.db").get_by_session("s") is None
+    assert (tmp_path / "g" / "guard.db").is_file()
+    swept = []
+    monkeypatch.setattr(PendingStore, "expire_old", lambda self: swept.append(str(self.path)))
+    server._erase_expired_holds()
+    assert swept == [str(tmp_path / "g" / "guard.db")]
 
 
 def test_the_start_finds_the_guard_database_behind_a_link(tmp_path, monkeypatch):

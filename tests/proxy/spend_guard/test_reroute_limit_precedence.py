@@ -1992,8 +1992,9 @@ def test_replay_advice_uses_held_request(rig, monkeypatch, wrapped, reservations
 @pytest.mark.parametrize("evaluator", ["built-in", "wrapped", "passthrough"])
 @pytest.mark.parametrize("ended", [False, True], ids=["pending", "expired"])
 @pytest.mark.parametrize("mode", ["off", "enforce"])
+@pytest.mark.parametrize("history", [False, True], ids=["same-history", "new-history"])
 def test_an_estimate_that_only_the_final_model_shows_sends_and_saves_nothing(
-    rig, monkeypatch, evaluator, ended, mode
+    rig, monkeypatch, evaluator, ended, mode, history
 ):
     """The first look finds no hold on the inbound model and takes the text for a question."""
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
@@ -2002,6 +2003,8 @@ def test_an_estimate_that_only_the_final_model_shows_sends_and_saves_nothing(
     def change_model_only(body, _model, _trace):
         data = json.loads(body)
         data["model"] = "gpt-4o"
+        if history:
+            data["messages"].insert(0, {"role": "system", "content": "Answer concisely."})
         return json.dumps(data).encode(), 100, 100, 0
 
     r = rig()
@@ -2026,3 +2029,32 @@ def test_an_estimate_that_only_the_final_model_shows_sends_and_saves_nothing(
     response = r.post(_request([question, reply], model="gpt-4o-mini"))
     assert response.status_code == 200 and "Nothing was sent." in response.text
     assert (_guard_state(r), r.sent, r.handoffs) == (before, [], [])
+
+
+@pytest.mark.parametrize("evaluator", ["built-in", "wrapped"])
+@pytest.mark.parametrize("history", [False, True], ids=["same-history", "new-history"])
+@pytest.mark.parametrize("answer", ["yes", "no"])
+def test_an_answer_behind_the_question_survives_a_new_history(
+    rig, monkeypatch, evaluator, history, answer
+):
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    def change(body, _model, _trace):
+        data = json.loads(body)
+        data["model"] = "gpt-4o"
+        if history:
+            data["messages"].insert(0, {"role": "system", "content": "Answer concisely."})
+        return json.dumps(data).encode(), 100, 100, 0
+
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    if evaluator == "wrapped":
+        _wrap_evaluate(monkeypatch)
+    r.proxy.request_hook = change
+    question = {"type": "text", "text": "Now write a haiku about autumn leaves."}
+    reply = {"type": "text", "text": answer}
+    r.post(_request([question, reply], model="gpt-4o-mini"))
+    # The approval sends the held request itself, a refusal sends nothing.
+    assert [json.loads(sent) for sent in r.sent] == ([_request()] if answer == "yes" else [])
+    assert r.holds == (["consumed"] if answer == "yes" else ["discarded"])

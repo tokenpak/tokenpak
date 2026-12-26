@@ -1622,11 +1622,12 @@ def _erase_expired_holds() -> None:
     """Remove the content of holds that ended while the proxy was off. Creates no database."""
     _paths._remove_abandoned_copies()
     try:
+        from tokenpak.core._guard_path import _expand_guard_path
         from tokenpak.proxy.tokenpak_guard.pending import PendingStore
         from tokenpak.proxy.tokenpak_guard.policy import load_config
 
-        # The guard opens this spelling of the path. A link before ``..`` changes it.
-        path = os.path.abspath(load_config().audit_db_path)
+        # The guard opens this spelling of the path. ``~`` and a link before ``..`` change it.
+        path = str(_expand_guard_path(load_config().audit_db_path))
         if os.path.isfile(path):
             PendingStore(path).expire_old()
     except Exception as exc:
@@ -4650,6 +4651,24 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _sg_wrapped_hold = _sg_bodies.held is not None
                         if _sg_wrapped_command is not None:
                             _sg_bodies = _sg_bodies.after_strip(_sg_wrapped_command, body)
+                        elif (
+                            not _is_guard_replay
+                            and body != _original_body
+                            and not _sg_bodies.is_control
+                        ):
+                            # A transform can hide where the reply starts.
+                            _sg_sent = _sg_mod._evaluator_bodies(
+                                _original_body,
+                                _sg_guard_model,
+                                _sg_session,
+                                dict(self.headers),
+                                **_sg_config,
+                            )
+                            if isinstance(_sg_sent, _sg_mod.GuardOutcome):
+                                _sg_bodies = _sg_sent
+                            elif _sg_sent.is_control:
+                                _sg_wrapped_hold = _sg_sent.held is not None
+                                _sg_bodies = _sg_sent.after_strip(_original_body, body)
                 except Exception as _sg_lookup_error:
                     _sg_bodies = _sg_mod._fail_closed_outcome(_sg_lookup_error)
                 if isinstance(_sg_bodies, _sg_mod.GuardOutcome):
