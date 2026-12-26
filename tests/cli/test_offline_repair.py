@@ -12,6 +12,7 @@ from argparse import Namespace
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tokenpak import _offline_repair as repair
 from tokenpak.cli.commands import integrate
@@ -669,6 +670,44 @@ def test_settings_removed_after_an_undo_can_be_installed_again(home3, client, ad
     target.unlink()
     assert _CALLS[client](address).ok and address.encode() in target.read_bytes()
     assert _undo(client) == 0 and address.encode() not in target.read_bytes()
+
+
+_AIDER_LISTS = b"""---
+read: [CONVENTIONS.md, "a: b.md"]  # mine
+lint-cmd:
+- "python: ruff check"
+  # openai-api-base: a comment
+- 'js: eslint'
+alias:
+    - "fast:gpt-4o"
+file: [
+one.md,
+two.md
+]
+notes: |
+  openai-api-base: a text
+set-env: {A: "1"}
+"""
+
+
+@pytest.mark.parametrize("address", [URL, _CUSTOM])
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_lists_and_texts_of_aider_stay(home3, address, newline, when):
+    """``read: [CONVENTIONS.md]`` is a usual setting of a project."""
+    target, _ = repair._paths("aider")
+    lists = _AIDER_LISTS.replace(b"\n", newline)
+    start = lists if when == "before" else b"model: gpt-4o" + newline
+    target.write_bytes(start)
+    assert integrate._apply_aider(address).ok
+    if when == "after":
+        lists = lists.replace(b"---" + newline, b"")
+        target.write_bytes(target.read_bytes() + lists)
+    settings = yaml.safe_load(target.read_bytes())
+    assert settings["anthropic-api-base"] == address
+    assert settings["openai-api-base"] == f"{address}/v1"
+    assert _undo("aider") == 0
+    assert target.read_bytes() == (start if when == "before" else start + lists)
 
 
 @pytest.mark.parametrize("client", _CALLS)
