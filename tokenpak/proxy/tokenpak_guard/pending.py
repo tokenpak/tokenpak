@@ -465,11 +465,12 @@ class PendingStore:
     ) -> int:
         """Read-only lookup of a prior settled/discarded hold whose blob prefixes ``body``.
 
-        Precomputes incoming prefix digests ONCE and keyset-paginates all
-        non-active holds in this principal's session newest-first (no fixed
-        cutoff, no full-history materialization) returning the flat
-        trailing-user part offset (> 0) on the first match with zero durable
-        writes.
+        Precomputes incoming prefix digests ONCE, fetches lightweight metadata
+        via ``idx_pending_session`` (zero ``TEMP B-TREE`` sort, zero schema
+        change, strictly O(N) SQLite VM ops), filters principal scope before
+        loading any blobs, and reads ``raw_request_blob`` newest-first in
+        bounded rowid chunks, returning the flat trailing-user part offset (> 0)
+        on the first match with zero durable writes.
         """
         if not session_id or not body:
             return 0
@@ -480,45 +481,42 @@ class PendingStore:
         if prepared is None:
             return 0
         principal_key = scope_key(session_id, "", headers)
+        meta_rows = self._query(
+            "SELECT rowid, created_at, raw_request_headers "
+            "FROM pending_requests "
+            "WHERE session_id = ? AND status IN ('discarded', 'consumed', 'expired')",
+            (session_id,),
+        )
+        candidates: list[tuple[float, int]] = []
+        for row in meta_rows:
+            try:
+                row_headers = json.loads(row["raw_request_headers"] or "{}")
+            except Exception:
+                row_headers = {}
+            if scope_key(session_id, "", row_headers) != principal_key:
+                continue
+            candidates.append((float(row["created_at"]), int(row["rowid"])))
+        if not candidates:
+            return 0
+        candidates.sort(reverse=True)
         page_size = 32
-        cursor_created: Optional[float] = None
-        cursor_rowid: Optional[int] = None
-        while True:
-            if cursor_created is None:
-                rows = self._query(
-                    "SELECT rowid, created_at, raw_request_blob, raw_request_headers "
-                    "FROM pending_requests "
-                    "WHERE session_id = ? AND status IN ('discarded', 'consumed', 'expired') "
-                    "ORDER BY created_at DESC, rowid DESC LIMIT ?",
-                    (session_id, page_size),
-                )
-            else:
-                rows = self._query(
-                    "SELECT rowid, created_at, raw_request_blob, raw_request_headers "
-                    "FROM pending_requests "
-                    "WHERE session_id = ? AND status IN ('discarded', 'consumed', 'expired') "
-                    "AND (created_at < ? OR (created_at = ? AND rowid < ?)) "
-                    "ORDER BY created_at DESC, rowid DESC LIMIT ?",
-                    (session_id, cursor_created, cursor_created, cursor_rowid, page_size),
-                )
-            if not rows:
-                return 0
-            for row in rows:
-                try:
-                    row_headers = json.loads(row["raw_request_headers"] or "{}")
-                except Exception:
-                    row_headers = {}
-                if scope_key(session_id, "", row_headers) != principal_key:
+        for start in range(0, len(candidates), page_size):
+            batch_ids = [rid for _, rid in candidates[start : start + page_size]]
+            placeholders = ",".join("?" for _ in batch_ids)
+            blob_rows = self._query(
+                f"SELECT rowid, raw_request_blob FROM pending_requests WHERE rowid IN ({placeholders})",
+                tuple(batch_ids),
+            )
+            blobs_by_id = {int(r["rowid"]): r["raw_request_blob"] for r in blob_rows}
+            for rid in batch_ids:
+                raw_blob = blobs_by_id.get(rid)
+                if raw_blob is None:
                     continue
-                blob = gzip.decompress(row["raw_request_blob"])
+                blob = gzip.decompress(raw_blob)
                 pos = hold_prefix_flat_offset(body, blob, allow_mid_earlier=True, prepared=prepared)
                 if pos > 0:
                     return pos
-            if len(rows) < page_size:
-                return 0
-            last = rows[-1]
-            cursor_created = last["created_at"]
-            cursor_rowid = last["rowid"]
+        return 0
 
     def discard_expired(self, session_id: str, *, keep_id: str = "") -> None:
         """Supersede expired holds without touching another session or active hold.

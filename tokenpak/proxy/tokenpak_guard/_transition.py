@@ -243,44 +243,6 @@ def _streaming_prefix_digests(
     return out
 
 
-def _legacy_a893_prefix_digests(
-    earlier_meta: list[Any],
-    earlier_parts: list[object],
-    trailing_parts: list[tuple[int, Optional[int], object]],
-    wanted_counts: set[int],
-) -> dict[int, str]:
-    """Compute exact pre-streaming (``a893e533``) modality digests, serializing each part once."""
-    from .usage_anchor import _add
-
-    if not wanted_counts:
-        return {}
-    max_k = max(wanted_counts)
-    meta_buf = _BytesHashBuffer()
-    _add(meta_buf, earlier_meta)
-    meta_bytes = meta_buf.to_bytes()
-    earlier_buf = _BytesHashBuffer()
-    for part in earlier_parts:
-        _add(earlier_buf, part)
-    earlier_bytes = earlier_buf.to_bytes()
-    trailing_blobs: list[bytes] = []
-    for _, _, part in trailing_parts[:max_k]:
-        pbuf = _BytesHashBuffer()
-        _add(pbuf, part)
-        trailing_blobs.append(pbuf.to_bytes())
-    earlier_len = len(earlier_parts)
-    out: dict[int, str] = {}
-    for k in wanted_counts:
-        digest = hashlib.sha256()
-        digest.update(b"l2:")
-        digest.update(meta_bytes)
-        digest.update(f"l{earlier_len + k}:".encode())
-        digest.update(earlier_bytes)
-        for blob in trailing_blobs[:k]:
-            digest.update(blob)
-        out[k] = digest.hexdigest()
-    return out
-
-
 def legacy_a893_modality_identity(body: bytes, *, up_to_trailing_part: Optional[int] = None) -> str:
     """Exact ``a893e533`` modality-aware turn digest for upgrade compatibility."""
     from .usage_anchor import _add
@@ -382,18 +344,21 @@ def raw_reply_index(body: bytes, human_offset: int) -> int:
 
 
 def media_lead_turn(body: bytes) -> str:
-    """Digest ending at the first non-background block when it is non-text media."""
+    """Digest ending at the first non-background block when it is non-text media.
+
+    Inspects the first message of the contiguous trailing user run so equivalent
+    merged (``[image, reply]``) and split (``[image] -> [reply]``) requests
+    produce the exact same legacy ``media:<hex>`` identity.
+    """
     from .usage_anchor import _prefixes, _shape
 
     try:
         _, _, history = _shape(body)
-        last_u = max(
-            (i for i, m in enumerate(history) if isinstance(m, dict) and m.get("role") == "user"),
-            default=-1,
-        )
-        if last_u < 0:
+        trailing = trailing_user_indices(history)
+        if not trailing:
             return ""
-        content = history[last_u].get("content")
+        first_u = trailing[0]
+        content = history[first_u].get("content")
         if not isinstance(content, list):
             return ""
         first_idx = next(
@@ -406,8 +371,8 @@ def media_lead_turn(body: bytes) -> str:
         if first.get("type", "text") in ("text", "input_text"):
             return ""
         truncated = [
-            *history[:last_u],
-            {**history[last_u], "content": content[: first_idx + 1]},
+            *history[:first_u],
+            {**history[first_u], "content": content[: first_idx + 1]},
         ]
         prefs = _prefixes(truncated, set(), skip_background=True)
         count = max(prefs)
@@ -554,6 +519,7 @@ def hold_prefix_flat_offset(
     held_blob: bytes,
     *,
     allow_mid_earlier: bool = False,
+    allow_empty_tail: bool = False,
     prepared: Optional[_IncomingHoldPrefixes] = None,
 ) -> int:
     """Return the flat trailing-user part offset (> 0) where ``held_blob`` prefixes ``body``.
@@ -562,7 +528,10 @@ def hold_prefix_flat_offset(
     trailing-user split continuations (using ``usage_anchor._prefixes`` so
     background text and stripped directives match identically). When
     ``allow_mid_earlier`` is True (expired/historical holds), prefixes ending
-    mid-message inside an earlier trailing user message are also matched.
+    mid-message inside an earlier trailing user message are also matched. When
+    ``allow_empty_tail`` is True (post-Phase-1 cross-model stripping where a
+    directive-only tail was already emptied), prefixes ending right before an
+    emptied tail are also accepted.
     """
     from .usage_anchor import _prefixes, _shape
 
@@ -631,7 +600,11 @@ def hold_prefix_flat_offset(
     if found.item == end_new and found.block > 0:
         target = new[found.item]
         content = target.get("content") if isinstance(target, dict) else None
-        if not (isinstance(content, list) and human_block(content, found.block)):
+        if not isinstance(content, list):
+            return 0
+        if not human_block(content, found.block) and not (
+            allow_empty_tail and len(content) > found.block
+        ):
             return 0
         flat_offset = sum(
             1
@@ -650,6 +623,8 @@ def hold_prefix_flat_offset(
         )
     else:
         return 0
+    if allow_empty_tail:
+        return flat_offset if 0 < flat_offset <= len(trailing_parts) else 0
     return flat_offset if 0 < flat_offset < len(trailing_parts) else 0
 
 
@@ -705,9 +680,24 @@ def trailing_tail_directive(body: bytes) -> Optional[TIPDirective]:
     return None
 
 
-def superseded_lead_key(body: bytes, raw_reply_at: int) -> Optional[tuple[str, int]]:
-    """Return ``(modality_prefix_turn, prefix_part_count)`` for any merged or split reply."""
+def superseded_lead_key(
+    body: bytes, raw_reply_at: int, *, flat_offset: int = 0
+) -> Optional[tuple[str, int]]:
+    """Return ``(modality_prefix_turn, prefix_part_count)`` for any merged or split reply.
+
+    When ``flat_offset > 0`` is known (the exact historical question boundary
+    matched against the settled hold), it is used directly instead of reusing
+    a local tail-block parsing offset as the question length.
+    """
     decomp = _user_parts_decomposition(body)
+    if flat_offset > 0:
+        if decomp is None:
+            return None
+        _, _, trailing_parts, _ = decomp
+        if flat_offset >= len(trailing_parts):
+            return None
+        lead_turn = modality_turn_identity(body, up_to_trailing_part=flat_offset)
+        return (lead_turn, flat_offset) if lead_turn else None
     if raw_reply_at <= 0:
         if decomp is None:
             return None
@@ -786,48 +776,92 @@ def resolve_superseded_flat_offset(
     digests = _streaming_prefix_digests(
         earlier_meta, earlier_parts, trailing_parts, set(candidates)
     )
+    # 1) Largest match in current ``m2:`` or ``182bd345`` single-pass streaming format.
+    best_k = 0
     for k in candidates:
         leads = by_offset[k]
         h = digests.get(k)
         if h and (f"m2:{h}" in leads or h in leads):
-            return k
+            best_k = k
+            break
 
-    # Upgrade compatibility for pre-m2 persisted superseded_lead rows
-    # (media:<hex>, a893e533 modality hex, and d49e1636 text-only hex).
-    last_msg = trailing[-1]
-    earlier_count = sum(1 for msg_i, _, _ in trailing_parts if msg_i != last_msg)
-    media_candidates = [
-        k for k in candidates if any(lead.startswith("media:") for lead in by_offset[k])
-    ]
-    if media_candidates and earlier_count == 0:
+    # Only inspect legacy formats for offsets strictly larger than ``best_k`` so
+    # we always return the true maximum matching offset across all formats while
+    # avoiding unnecessary legacy work once a higher modern match is found.
+    higher = [k for k in candidates if k > best_k]
+    if not higher:
+        return best_k
+
+    # 2) Legacy ``media:<hex>`` rows (both merged and split image-only turns).
+    media_higher = [k for k in higher if any(lead.startswith("media:") for lead in by_offset[k])]
+    if media_higher:
         m_lead = media_lead_turn(identity_body)
         if m_lead:
-            for k in media_candidates:
-                if m_lead in by_offset[k] and raw_reply_index(identity_body, k) > 0:
-                    return k
+            for k in media_higher:
+                if m_lead in by_offset[k]:
+                    best_k = k
+                    break
+            higher = [k for k in higher if k > best_k]
+            if not higher:
+                return best_k
 
-    hex_candidates = [
-        k for k in candidates if any(_is_bare_sha256_hex(lead) for lead in by_offset[k])
-    ]
-    if hex_candidates:
-        a893_digests = _legacy_a893_prefix_digests(
-            earlier_meta, earlier_parts, trailing_parts, set(hex_candidates)
-        )
-        t_lead = approval_turn(identity_body, 0) if earlier_count == 0 else ""
-        for k in hex_candidates:
-            leads = by_offset[k]
-            if a893_digests.get(k) in leads:
-                return k
-            if _flat_prefix_text_turn(identity_body, k - 1) in leads:
-                return k
-            if (
-                earlier_count == 0
-                and t_lead
-                and t_lead in leads
-                and raw_reply_index(identity_body, k) > 0
-            ):
-                return k
-    return 0
+    # 3) Legacy ``d49e1636`` text-only rows (both merged and split, single- and
+    #    multi-block questions; hashes only text — zero attachment hashing).
+    hex_higher = [k for k in higher if any(_is_bare_sha256_hex(lead) for lead in by_offset[k])]
+    if not hex_higher:
+        return best_k
+    first_text_idx = next(
+        (
+            i
+            for i, (_, _, part) in enumerate(trailing_parts)
+            if isinstance(part, list) and part and part[0] == "text"
+        ),
+        -1,
+    )
+    first_text_lead = (
+        _flat_prefix_text_turn(identity_body, first_text_idx) if first_text_idx >= 0 else ""
+    )
+    for k in hex_higher:
+        leads = by_offset[k]
+        if _flat_prefix_text_turn(identity_body, k - 1) in leads or (
+            first_text_lead and first_text_lead in leads
+        ):
+            best_k = k
+            break
+    hex_higher = [k for k in hex_higher if k > best_k]
+    if not hex_higher:
+        return best_k
+
+    # 4) Legacy ``a893e533`` bare modality rows strictly above ``best_k``:
+    #    serialize each part via ``usage_anchor._add`` once and check offsets
+    #    lazily in descending order, stopping on the first (largest) match.
+    from .usage_anchor import _add
+
+    max_k = hex_higher[0]
+    meta_buf = _BytesHashBuffer()
+    _add(meta_buf, earlier_meta)
+    meta_bytes = meta_buf.to_bytes()
+    earlier_buf = _BytesHashBuffer()
+    for part in earlier_parts:
+        _add(earlier_buf, part)
+    earlier_bytes = earlier_buf.to_bytes()
+    trailing_blobs: list[bytes] = []
+    for _, _, part in trailing_parts[:max_k]:
+        pbuf = _BytesHashBuffer()
+        _add(pbuf, part)
+        trailing_blobs.append(pbuf.to_bytes())
+    earlier_len = len(earlier_parts)
+    for k in hex_higher:
+        digest = hashlib.sha256()
+        digest.update(b"l2:")
+        digest.update(meta_bytes)
+        digest.update(f"l{earlier_len + k}:".encode())
+        digest.update(earlier_bytes)
+        for blob in trailing_blobs[:k]:
+            digest.update(blob)
+        if digest.hexdigest() in by_offset[k]:
+            return k
+    return best_k
 
 
 def resolve_saved_superseded_offset(
@@ -876,6 +910,7 @@ def _strip_trailing_history_with_flat(
     flat_offset: int,
     *,
     tail_flat_idx: Optional[int] = None,
+    allow_empty_tail: bool = False,
 ) -> tuple[Optional[bytes], tuple[tuple[int, int, TIPDirective], ...]]:
     """Strip leading ``[TPK: ...]`` directives from all trailing user parts strictly before the tail.
 
@@ -893,10 +928,14 @@ def _strip_trailing_history_with_flat(
         if decomp is None:
             return None, ()
         _, _, trailing_parts, trailing = decomp
-        if flat_offset >= len(trailing_parts):
+        if flat_offset > len(trailing_parts) or (
+            not allow_empty_tail and flat_offset >= len(trailing_parts)
+        ):
             return None, ()
         if tail_flat_idx is not None:
             limit = min(tail_flat_idx, len(trailing_parts))
+        elif flat_offset == len(trailing_parts):
+            limit = flat_offset
         else:
             last_text = max(
                 (
@@ -960,10 +999,11 @@ def strip_trailing_history(
     flat_offset: int,
     *,
     tail_flat_idx: Optional[int] = None,
+    allow_empty_tail: bool = False,
 ) -> tuple[Optional[bytes], tuple[tuple[int, TIPDirective], ...]]:
     """Strip all historical ``[TPK: ...]`` directives before the tail across consecutive user turns."""
     cleaned, entries = _strip_trailing_history_with_flat(
-        body, flat_offset, tail_flat_idx=tail_flat_idx
+        body, flat_offset, tail_flat_idx=tail_flat_idx, allow_empty_tail=allow_empty_tail
     )
     return cleaned, tuple((slot_key, directive) for _, slot_key, directive in entries)
 
