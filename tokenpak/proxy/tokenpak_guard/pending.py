@@ -269,8 +269,11 @@ def _expire(conn: sqlite3.Connection) -> int:
         (time.time(),),
     ).fetchall()
     for (pending_id,) in rows:
+        # An open hold always has its body. The digest of a damaged one proves nothing.
         conn.execute(
-            "UPDATE pending_requests SET status='expired' WHERE pending_id=?", (pending_id,)
+            "UPDATE pending_requests SET status='expired', expired_question="
+            "CASE WHEN length(raw_request_blob)>0 THEN expired_question END WHERE pending_id=?",
+            (pending_id,),
         )
         _forget(conn, pending_id)
     return len(rows)
