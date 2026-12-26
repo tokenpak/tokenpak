@@ -30,8 +30,8 @@ tokenpak recipe test my-legal-cleanup.yaml --input-file contract.txt
 # Benchmark compression performance
 tokenpak recipe benchmark my-legal-cleanup.yaml --runs 10
 
-# Install to your active recipe set
-tokenpak recipe install my-legal-cleanup.yaml
+# List available recipes
+tokenpak recipe list
 ```
 
 ---
@@ -235,16 +235,13 @@ tokenpak recipe benchmark my-recipe.yaml --runs 10
 # Reports: mean reduction, p95 latency, worst-case output
 ```
 
-### A/B Test Two Recipes
+### Compare Two Recipes Offline
+
+Run the same sample input through each candidate recipe and compare token counts and latency:
 
 ```bash
-tokenpak ab create recipe-test \
-  --variant-a "recipe:my-recipe-v1" \
-  --variant-b "recipe:my-recipe-v2"
-
-tokenpak ab status recipe-test
-# After enough traffic:
-tokenpak ab apply recipe-test   # apply the winner
+tokenpak recipe benchmark my-recipe-v1.yaml --runs 10
+tokenpak recipe benchmark my-recipe-v2.yaml --runs 10
 ```
 
 ---
@@ -259,20 +256,20 @@ Use an existing category when possible — it helps TokenPak apply category-leve
 
 ---
 
-## Installing & Sharing Recipes
+## Storing & Sharing Recipes
+
+Store custom recipe YAML files in the `recipes/` directory inside your active
+TokenPak home (`~/.tpk/recipes/` on new installs; check `tokenpak config path`
+to see which home is active). You can version recipe files in your project's
+git repository, validate them, and list active recipes with the CLI:
 
 ```bash
-# Install a local recipe file
-tokenpak recipe install my-recipe.yaml
+# Validate a local recipe file
+tokenpak recipe validate my-recipe.yaml
 
-# List installed recipes
+# List available recipes
 tokenpak recipe list
-
-# Remove a recipe
-tokenpak recipe remove my-recipe-name
 ```
-
-Recipes are stored in `~/.tokenpak/recipes/`. You can version them in your project's git repo and install on deploy.
 
 ---
 
@@ -282,4 +279,4 @@ Recipes are stored in `~/.tokenpak/recipes/`. You can version them in your proje
 - **Never compress code that will be executed** — recipes are for context, not output
 - **Use `regex_replace` with `flags: MULTILINE`** for multiline patterns
 - **Test with real files** from your domain, not toy examples
-- **Check `tokenpak trace --last`** to see which recipe fired on a recent request
+- **Check `tokenpak last --verbose`** to inspect a recent local request receipt
