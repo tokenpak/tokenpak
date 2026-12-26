@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Allowlisted short provider resource paths, token-count mode resolution,
+"""Known short provider resource paths, token-count mode resolution,
 outbound DLP/inference classification, and actionable local refusal payloads (TRU-05).
 
-Short-path non-POST requests (and resource-specific subpaths) are admitted only
-through explicit, method-scoped rules so TokenPak never forwards arbitrary
-paths or unsupported HTTP methods around policy.
+Short non-POST requests for OpenAI and Anthropic (and resource-specific subpaths)
+are admitted only through explicit, method-scoped rules. A safe path of Google goes
+to Google, except with a method that a known path does not have.
 """
 
 from __future__ import annotations
@@ -541,7 +541,8 @@ def is_models_catalog_path(target: str) -> bool:
     if len(name) > 1024 or has_unsafe_short_path("/" + name):
         return False
     segments = name.split("/")
-    return all(segments) and segments[-1].rpartition(":")[2] not in _GEMINI_POST_OPERATIONS
+    _, colon, operation = segments[-1].rpartition(":")
+    return all(segments) and not (colon and operation in _GEMINI_POST_OPERATIONS)
 
 
 def _is_gemini_inference_segment(segment: str) -> bool:
