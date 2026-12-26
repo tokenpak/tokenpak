@@ -1091,7 +1091,10 @@ class PendingStore:
         """Mark all pending rows past their expires_at as expired. Returns count."""
         with self._write() as conn:
             expired = _expire(conn)
-        _sqlite._purge_if_needed(self.path, changed=expired > 0)
+        # A transfer or cancel in another process may have left its purge unfinished.
+        _sqlite._purge_if_needed(
+            self.path, changed=expired > 0 or _sqlite._wal_has_frames(self.path)
+        )
         return expired
 
 
@@ -1110,6 +1113,11 @@ def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
         row["status"] not in ("pending", "expired")
         or (row["status"] == "expired" and row["expired_question"] is not None)
     )
+    body = b"" if forgotten else _decompress_bounded(blob)
+    # Without a route the hold is of an earlier version, and nothing can approve it.
+    can_be_sent = not forgotten and row["held_route"]
+    if can_be_sent and row["request_hash"] != hash_request(body, row["model"]):
+        raise HoldDataError("hash_mismatch", "Persisted request does not match its hash")
     pending = PendingRequest(
         pending_id=row["pending_id"],
         session_id=row["session_id"],
@@ -1120,7 +1128,7 @@ def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
         model=row["model"],
         projected_tokens=row["projected_tokens"],
         projected_cost_usd=row["projected_cost_usd"],
-        raw_request_blob=b"" if forgotten else _decompress_bounded(blob),
+        raw_request_blob=body,
         raw_request_headers=headers,  # type: ignore[arg-type]
         target_url=row["target_url"],
         status=row["status"],

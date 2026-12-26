@@ -882,8 +882,11 @@ def test_forget_catches_broad_errors_and_oversized_gzip_without_stalling_expiry(
     check_removed(store, valid.pending_id)
 
 
-def test_expire_old_skips_wal_checkpoint_when_zero_rows_changed(store, monkeypatch):
-    """Startup open checks WAL once; subsequent 0-row expire_old skips wal_checkpoint(TRUNCATE)."""
+def test_expire_old_skips_wal_checkpoint_when_there_is_nothing_to_remove(store, monkeypatch):
+    """A 0-row sweep truncates a WAL with frames once, and skips an empty one.
+
+    The frames can be those of another process that settled a hold and is gone.
+    """
     from tokenpak.proxy.tokenpak_guard import _sqlite
 
     hold(store, session="live-future", ttl=600)
@@ -896,13 +899,15 @@ def test_expire_old_skips_wal_checkpoint_when_zero_rows_changed(store, monkeypat
 
     monkeypatch.setattr(_sqlite, "_truncate_wal", spy_truncate)
     assert store.expire_old() == 0
-    assert calls == []
-
-    hold(store, session="expired-now", ttl=-1)
-    assert store.expire_old() == 1
     assert len(calls) == 1
     assert store.expire_old() == 0
     assert len(calls) == 1
+
+    hold(store, session="expired-now", ttl=-1)
+    assert store.expire_old() == 1
+    assert len(calls) == 2
+    assert store.expire_old() == 0
+    assert len(calls) == 2
 
 
 def test_startup_deferred_wal_truncate_retries_on_subsequent_empty_sweep(tmp_path):
