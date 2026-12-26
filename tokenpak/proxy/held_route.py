@@ -23,29 +23,16 @@ from tokenpak.proxy.url_credentials import (
     without_credentials,
 )
 
-# These headers select a credential of the user, so they decide what may change the body.
-_CREDENTIAL_CHOICE = frozenset({"x-tokenpak-credential", "x-tokenpak-caller"})
 
-
-def describe(
-    sent_url: str, target_url: str, headers: Mapping[str, str], *, sign_in: bool = False
-) -> str:
+def describe(sent_url: str, target_url: str, headers: Mapping[str, str]) -> str:
     """What to store with a hold: the address, and the name and kind of each credential.
 
     The address is the one that the client sent and the one that the router made
     of it, without credentials. Only the provider knows whether another spelling
-    is the same place. With ``sign_in`` the credential, also one that the proxy adds,
-    forbids every change of the body, so an approval needs that kind, too.
+    is the same place.
     """
     addresses = [without_credentials(url) for url in (sent_url, target_url)]
-    chosen = {
-        name.lower(): value.strip()
-        for name, value in headers.items()
-        if name.lower() in _CREDENTIAL_CHOICE and value.strip()
-    }
-    if sign_in:
-        chosen["sign-in"] = "exact"
-    return json.dumps([*addresses, {**credential_kinds(headers, target_url), **chosen}])
+    return json.dumps([*addresses, credential_kinds(headers, target_url)])
 
 
 def keep_held_credentials(headers: MutableMapping[str, str], held: PendingRequest) -> None:
@@ -168,16 +155,6 @@ def _replay_pause(
     )
 
 
-def same_credentials(held: PendingRequest | None, route: str) -> bool:
-    """Whether the plan of this request also holds for the body that leaves now.
-
-    A replay gets the credentials of the held request back, so the plan of an
-    approval with other credentials does not say whether DLP may change it. A
-    hold of an earlier version did not record that the proxy signs it in.
-    """
-    return held is None or json.loads(held.held_route or "[]")[2:] == json.loads(route)[2:]
-
-
 def _place(destination: str) -> str:
     """The provider and host. A path can name a project or a private endpoint."""
     host = urlsplit(destination).hostname or "an unknown host"
@@ -192,12 +169,7 @@ def refuse_other_route(held: PendingRequest, route: str, audit_db_path: str) -> 
     so that the original request can get a new hold.
     """
     stored, current = json.loads(held.held_route or "[]"), json.loads(route)
-    if (
-        stored
-        and stored[:2] == current[:2]
-        and stored[2].items() <= current[2].items()
-        and all(stored[2].get(name) == current[2].get(name) for name in _CREDENTIAL_CHOICE)
-    ):
+    if stored and stored[:2] == current[:2] and stored[2].items() <= current[2].items():
         return None
     waits = "The held request still waits and no approval was used."
     if not stored:
