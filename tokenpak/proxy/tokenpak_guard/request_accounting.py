@@ -58,7 +58,7 @@ def _request_config(intent=None):
 class RequestAccounting:
     _finished = False
 
-    def __init__(self, owner, headers):
+    def __init__(self, owner, headers, *, ledger_path: str | None = None):
         from tokenpak.proxy.request_pipeline import _resolve_agent_id, _resolve_session_id
 
         self.serving_basis = getattr(owner, "_guard_serving_basis", None)
@@ -91,11 +91,14 @@ class RequestAccounting:
             for name, value in headers.items()
         ):
             raise ValueError("contradictory session attribution")
-        if owner.monitor is None:
+        effective_ledger = (
+            ledger_path if ledger_path is not None else getattr(owner.monitor, "db_path", None)
+        )
+        if effective_ledger is None:
             raise ReservationUnavailable("native monitor unavailable")
         self.store = ReservationStore(
             self.config.audit_db_path,
-            owner.monitor.db_path,
+            effective_ledger,
             history_seconds=self.config.reservation_history_seconds,
             max_records=self.config.reservation_max_records,
             accounting_basis=self.config.accounting_basis,

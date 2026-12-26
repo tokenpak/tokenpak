@@ -93,7 +93,7 @@ from .estimator import estimate as run_estimate
 from .intent import Intent, approval_fingerprint, approval_turn, has_human_text, parse_intent
 from .pending import PendingStore, hash_request
 from .policy import SpendGuardConfig, decide, load_config
-from .usage_anchor import project_or_none, reply_start
+from .usage_anchor import _Question, project_or_none, reply_start
 
 if TYPE_CHECKING:
     from .request_accounting import RequestAccounting
@@ -245,7 +245,7 @@ class InboundGuardContext:
     deferred_cancel: bool = False
     resent_hold: bool = False
     cross_merged_directive: Optional[TIPDirective] = None
-    cross_merged_held_blob: bytes = b""
+    cross_merged_held_blob: bytes | _Question = b""
 
 
 @dataclass(frozen=True)
@@ -328,7 +328,7 @@ def _resolve_pending_step(
         if not _tip_acts(tip_directive) and (
             resent
             or existing_pending.request_hash == request_hash
-            or approval_turn(existing_pending.raw_request_blob) == approval_turn(forward_body)
+            or _held_turn(existing_pending) == approval_turn(forward_body)
         ):
             # The held request itself, resent after the anti-loop window or
             # after a transform (e.g. DLP redact) altered the held blob, or a
@@ -505,7 +505,13 @@ def _inbound_hold(
             return None, False, *reply
     elif approvals.reply_used(scope_key(session_id, model, headers), _question(hold, body)):
         return hold, True, *_strip_inbound(body, hold, 0)
-    return hold, False, *_strip_inbound(body, hold, reply_start(body, hold.raw_request_blob))
+    return (
+        hold,
+        False,
+        *_strip_inbound(
+            body, hold, reply_start(body, hold._expired_question or hold.raw_request_blob)
+        ),
+    )
 
 
 def _approves(tip: Optional[TIPDirective], stripped: bytes, reply_at: int) -> bool:
@@ -936,7 +942,8 @@ def resolve_cross_model_hold(
     if model_pending is None:
         return InboundGuardResult(context=ctx)
 
-    reply_at = reply_start(ctx.raw_body, model_pending.raw_request_blob)
+    held_question = model_pending._expired_question or model_pending.raw_request_blob
+    reply_at = reply_start(ctx.raw_body, held_question)
     resent = approvals.reply_used(approval_key, _question(model_pending, ctx.raw_body))
     if resent:
         reply_at = 0
@@ -944,7 +951,7 @@ def resolve_cross_model_hold(
     inbound_fwd = ctx.forward_body
     tip_directive = ctx.tip_directive
     cross_merged_directive: Optional[TIPDirective] = None
-    cross_merged_held_blob = b""
+    cross_merged_held_blob: bytes | _Question = b""
     if reply_at:
         try:
             from .tip_header import parse_and_strip_tip_header
@@ -954,7 +961,7 @@ def resolve_cross_model_hold(
                 tip_directive = merged_dir
                 inbound_fwd = merged_fwd
                 cross_merged_directive = merged_dir
-                cross_merged_held_blob = model_pending.raw_request_blob
+                cross_merged_held_blob = held_question
             else:
                 tip_directive = None
                 inbound_fwd = ctx.forward_body
@@ -2026,10 +2033,16 @@ def evaluate(
     return outcome
 
 
+def _held_turn(pending: PendingRequest) -> str:
+    if pending._expired_question is not None:
+        return pending._expired_question.turn
+    return approval_turn(pending.raw_request_blob)
+
+
 def _reply_to(pending: PendingRequest, body: bytes, reply_at: int) -> tuple[str, str]:
     """The keys of a reply, and of that reply together with the question of a hold."""
     reply = f"reply:{approval_turn(body, reply_at)}"
-    return reply, f"{reply}:{approval_turn(pending.raw_request_blob)}"
+    return reply, f"{reply}:{_held_turn(pending)}"
 
 
 def _question(pending: PendingRequest, body: bytes) -> str:

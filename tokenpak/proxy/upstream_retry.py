@@ -49,7 +49,6 @@ from tokenpak import _paths
 from tokenpak.core import shared_json
 from tokenpak.proxy._failed_send import was_not_processed
 from tokenpak.proxy.handlers.rate_limit import RateLimitBackoff
-from tokenpak.proxy.url_credentials import without_credentials
 
 _logger = logging.getLogger(__name__)
 
@@ -72,20 +71,6 @@ _UNKNOWN_OUTCOME_STATUSES = frozenset({502, 504})
 # The provider refused the request. This stays true when the body breaks off.
 _REFUSED_STATUSES = frozenset({429, 503})
 NON_RETRYABLE_UPSTREAM_STATUSES = frozenset({400, 401, 403, 404})
-
-_SENSITIVE_HEADERS = frozenset(
-    {
-        "authorization",
-        "proxy-authorization",
-        "x-api-key",
-        "api-key",
-        "openai-api-key",
-        "anthropic-api-key",
-        "x-goog-api-key",
-        "cookie",
-        "set-cookie",
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -548,14 +533,11 @@ def build_terminal_recovery_payload(
     return {"error": error}
 
 
-def _redact_headers(headers: Mapping[str, object] | None) -> dict[str, str]:
-    if not headers:
-        return {}
-    return {
-        str(key): str(value)
-        for key, value in headers.items()
-        if str(key).lower() not in _SENSITIVE_HEADERS
-    }
+def _recovery_headers(headers: Mapping[str, object] | None) -> dict[str, str]:
+    # Even custom headers and content-type parameters can contain request text.
+    if _header_get(headers, "content-type") == "application/json":
+        return {"Content-Type": "application/json"}
+    return {}
 
 
 def _windows_recovery_sddl() -> str:
@@ -781,7 +763,14 @@ def _is_windows_recovery_record(path: Path) -> bool:
         and isinstance(payload.get("recovery_status"), str)
         and isinstance(payload.get("created_at"), (int, float))
         and isinstance(payload.get("body_sha256"), str)
-        and isinstance(payload.get("body_preview_utf8"), str)
+        and (
+            isinstance(payload.get("body_preview_utf8"), str)
+            or (
+                type(payload.get("body_bytes")) is int
+                and payload["body_bytes"] >= 0
+                and re.fullmatch("[a-f0-9]{64}", payload["body_sha256"]) is not None
+            )
+        )
     )
 
 
@@ -889,7 +878,12 @@ def persist_failed_request_metadata(
     error_type: str,
     error_message: str,
 ) -> Optional[Path]:
-    """Persist redacted metadata when the request ID can name a recovery record."""
+    """Persist only a fingerprint and recovery state.
+
+    Plan IDs, URLs, arbitrary headers and exception messages can repeat the
+    prompt. The former body recording setting no longer stores request text.
+    The execution ledger owns the plan and its outstanding reservation.
+    """
 
     if not _valid_recovery_request_id(request_id):
         _logger.warning("Could not validate recovery record name")
@@ -908,23 +902,17 @@ def persist_failed_request_metadata(
         body_bytes = body or b""
         payload = {
             "request_id": request_id,
-            "tip_plan_id": tip_plan_id,
-            "target_url": without_credentials(target_url),
-            "method": method,
-            "headers": _redact_headers(headers),
-            "body_sha256": hashlib.sha256(body_bytes).hexdigest() if body else "",
+            "headers": _recovery_headers(headers),
+            "body_sha256": hashlib.sha256(body_bytes).hexdigest(),
             "body_bytes": len(body_bytes),
-            "body_preview_utf8": body_bytes[:2048].decode("utf-8", errors="replace"),
             "stream_started": stream_started,
-            "recovery_status": recovery_status,
-            "error_type": error_type,
-            "error_message": error_message[:1000],
+            "recovery_status": "terminally_failed"
+            if recovery_status == "terminally_failed"
+            else "unknown",
             "created_at": time.time(),
             "supports_hidden_replay": False,
             "continue_requires_visible_turn": stream_started,
         }
-        if os.environ.get("TOKENPAK_RETRY_PERSIST_BODY", "0") == "1":
-            payload["body_utf8"] = body_bytes.decode("utf-8", errors="replace")
         text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
         if os.name == "nt":
             _write_windows_recovery_record(path, text)

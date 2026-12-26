@@ -13,14 +13,17 @@ All files are in the TokenPak home on your computer, and the index of your vault
 | File or folder | Content | Text of your requests? |
 |----------------|---------|------------------------|
 | `monitor.db` | For each request: time, provider, model, tokens, estimated cost, duration, HTTP status, session. If a client signs in with the proxy token: a hash of the token | No |
-| `spend_guard.db` | Decisions of TokenPakGuard, and each request that it held | **Yes**, the full held request without its sign-in headers. It stays after you release or cancel the request. The secret scan did not see it yet |
-| `recovery/upstream/` | One file for each request whose connection to the provider failed. Errors that a provider sends, such as 429 or 500, make no file | **Yes**, the first 2,048 bytes. With `TOKENPAK_RETRY_PERSIST_BODY=1`, all of it |
+| `spend_guard.db` | Decisions of TokenPakGuard and requests awaiting approval | **Yes**, while a request waits (and in legacy terminal rows until disposed). The Guard removes replay content on approval, cancellation, retirement or the next expiry sweep. It keeps decisions, estimated costs, scope and one-way hashes (deterministic digests of short inputs can be guessed). |
+| `recovery/upstream/` | Request ID, failure state, time, body hash and size for connection failures | **No** for new records. Earlier releases captured up to 2,048 bytes by default or the full body when full-body failure recording was enabled. That option no longer records the body. |
+| `telemetry.db` | Local telemetry rollup metrics and usage counters when enabled | No |
 | `companion/`, `capsules/`, `paks/`, `ctx_store.db` | Journal, summaries, handoffs and shared objects of your sessions, if you use these functions | **Yes**, parts of it |
 | Vault index: `registry.db`, and `~/vault/.tokenpak` | The text of the files that you index | Text of your files |
 | `logs/proxy-<date>.log` | One line for each request, with the network address of the client. TokenPak deletes these files after 30 days | No |
 | `credentials.toml` | Provider keys that you add with `tokenpak creds add`, as normal text | No, but your keys |
 
-TokenPak does not delete rows of `monitor.db`, held requests or failed requests by itself. The other files in the home have settings, totals and caches.
+Earlier releases kept terminal replay bodies on disk. Disposing those legacy records requires explicit selection and confirmation (`tokenpak cleanup --guard-record=<pending_id> --apply`, or `--guard-record=<pending_id>@<store>` / `--guard-store=<path>` when multiple stores exist) while the proxy is stopped; unsettled reservations stay protected. Expiry sweeps run during Guard admission, so an idle proxy can keep expired content until it resumes. An open SQLite reader can keep an older snapshot in the database or write-ahead log until a later checkpoint; if physical scrub is deferred while readers are active, cleanup reports a partial status and you can finish scrubbing after closing readers with `tokenpak cleanup --scrub-guard --apply`. Backups, external copies and storage-level remnants are outside this cleanup. Run `tokenpak cleanup --policy` to inspect the full retention and redaction policy, primary managed storage locations (including legacy `~/.tokenpak`), and external-copy disclosures.
+
+For older connection failures, `tokenpak cleanup` lists recognized recordings in the configured recovery directory. With the proxy stopped, `tokenpak cleanup --recovery-record=NAME.json --apply` asks before removing recorded text and transport details from the selected file. Repeat `--recovery-record` to select more files. This action includes earlier full-body recordings. Unselected records, unrecognized files, links and records over 1 MiB stay in place. The command does not settle outstanding charges or resend failed requests.
 
 ## What TokenPak sends
 
@@ -37,7 +40,7 @@ TokenPak does not delete rows of `monitor.db`, held requests or failed requests 
 | Who can use the proxy? | By default, only programs on the same computer. Other computers need [one shared token](../../configuration/proxy-auth.md). Clients of a reverse proxy on the same computer need none, so [the reverse proxy must check them](deployment.md#2-put-tls-in-front-of-it). There are no accounts and no roles |
 | Is the traffic encrypted? | To the provider: yes, HTTPS. From your client to the proxy: no. Put a reverse proxy with TLS in front of TokenPak if clients are on other computers |
 | Are the files encrypted? | No. Use the encryption of your disk |
-| Does it find secrets and personal data in requests? | It looks for keys, tokens, US social security numbers and some forms of US phone numbers, and for e-mail addresses in the mode `redact` or with `TOKENPAK_DLP_PII_EMAIL=1`. By default it only writes a warning. `TOKENPAK_DLP_MODE=redact` replaces them, and `block` refuses the request. It does not find everything |
+| Does it find secrets and personal data in requests? | It looks for keys, tokens, US social security numbers and some forms of US phone numbers, and for e-mail addresses in the mode `redact` or with `TOKENPAK_DLP_PII_EMAIL=1`. By default (`TOKENPAK_DLP_MODE=block`), detected secrets are blocked before transfer. `TOKENPAK_DLP_MODE=redact` replaces them where rewriting is allowed (and blocks on byte-exact routes), and `TOKENPAK_DLP_MODE=warn` logs warnings while permitting transfer. Unknown scanner modes are rejected fail-closed before transfer. It does not find everything |
 | Can I limit the cost? | Yes, with [TokenPakGuard](../../spend-guard.md), for requests that go through the proxy |
 | Can I export the records? | `tokenpak last --json` gives recent requests. The databases are normal SQLite files |
 | Can I delete the records of one person? | Not with a command. The records have a session and the hash of a token, and no name |

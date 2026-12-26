@@ -103,7 +103,11 @@ def assert_no_secret(tmp_path: Path, *texts: object) -> None:
 
 
 @pytest.fixture(autouse=True)
-def fresh_memory():
+def fresh_memory(monkeypatch):
+    # These tests verify Session Reroute handoff credential checks on requests
+    # that pass outbound DLP; default to explicit warn mode unless a test sets
+    # another DLP mode (or clears it to test the fail-closed block default).
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")
     server._log_omission.cache_clear()
 
 
@@ -112,7 +116,10 @@ def modes(monkeypatch):
     def set_modes(mode, dlp):
         if mode:
             monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
-        if dlp == "disabled":
+        if dlp == "default":
+            monkeypatch.delenv("TOKENPAK_DLP_MODE", raising=False)
+            monkeypatch.delenv("TOKENPAK_DLP_ENABLED", raising=False)
+        elif dlp == "disabled":
             monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "0")
         elif dlp:
             monkeypatch.setenv("TOKENPAK_DLP_MODE", dlp)
@@ -125,7 +132,7 @@ def assert_omitted(error: dict) -> None:
     assert error["topic_drift"]["new_files"] == error["topic_drift"]["history_files"] == []
 
 
-@pytest.mark.parametrize("dlp", [None, "warn", "redact", "block", "disabled"])
+@pytest.mark.parametrize("dlp", ["default", "warn", "redact", "block", "disabled"])
 @pytest.mark.parametrize("mode", [None, "advise", "enforce"])
 @pytest.mark.parametrize("request_body", [PIVOT, SAME, CLEAN], ids=["pivot", "same_topic", "clean"])
 def test_a_live_request_leaves_no_credential(
@@ -135,7 +142,7 @@ def test_a_live_request_leaves_no_credential(
     answer = recording_proxy.send("POST", "/v1/messages", request_body, SESSION)
     listed = recording_proxy.send("GET", "/v1/paks/handoffs")
     clean = request_body is CLEAN
-    refused = dlp in ("redact", "block") and not clean
+    refused = dlp in ("default", "redact", "block") and not clean
     assert answer.status == (403 if refused else 402 if mode == "enforce" else 200)
     assert len(recording_proxy.received) == (answer.status == 200)
     assert_no_secret(tmp_path, answer.body.decode(), answer.headers, listed.body.decode())

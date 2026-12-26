@@ -9,10 +9,14 @@ This is the Free-tier subset of the I4 Security/PII/DLP architecture
 component — gitleaks patterns only. Full ML-based PII detection stays
 Enterprise (I4).
 
-Modes (configured via TOKENPAK_DLP_MODE env var or DLPScanner constructor):
-  warn   (default) — logs findings, does not modify text
-  redact            — replaces matches with [REDACTED:rule_id]
-  block             — raises DLPBlockError if any finding detected
+Modes (configured via TOKENPAK_DLP_MODE env var, security.dlp_mode config,
+or DLPScanner constructor):
+  block  (default)  — refuses transfer / raises DLPBlockError on detected secrets
+  redact            — replaces matches with [REDACTED:rule_id] (blocks on byte-exact routes)
+  warn              — logs findings, permits transfer without modifying text
+
+Unknown scanner modes are rejected fail-closed and never silently fall back to
+``warn``. Valid mode names are normalized for surrounding whitespace and case.
 
 Email addresses are personal data, not secrets, and are common in prompts, so
 the ``email`` rule is opt-in in ``warn`` and ``block`` mode: pass
@@ -54,11 +58,17 @@ Public API:
   class DLPBlockError(Exception)
 
 Environment variables:
-  TOKENPAK_DLP_MODE      warn|redact|block  (default: warn)
+  TOKENPAK_DLP_MODE      block|redact|warn  (default: block; unknown values fail closed)
   TOKENPAK_DLP_PII_EMAIL 1|0                (default: on in redact mode only)
 """
 
 from __future__ import annotations
+
+__all__ = [
+    "DLPBlockError",
+    "DLPMatch",
+    "DLPScanner",
+]
 
 import base64
 import json
@@ -69,10 +79,106 @@ import re
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
+from tokenpak.core._dlp_mode import (
+    DEFAULT_DLP_MODE as DEFAULT_DLP_MODE,
+)
+from tokenpak.core._dlp_mode import (
+    VALID_DLP_MODES as VALID_DLP_MODES,
+)
+from tokenpak.core._dlp_mode import (
+    InvalidDLPModeError as InvalidDLPModeError,
+)
+from tokenpak.core._dlp_mode import (
+    normalize_dlp_mode as normalize_dlp_mode,
+)
+
 logger = logging.getLogger(__name__)
+
+HIGH_CONFIDENCE_SEVERITIES: frozenset[str] = frozenset({"critical", "high"})
+
+_FILE_MODE_CACHE_LOCK = threading.Lock()
+_FILE_MODE_CACHE: Tuple[str, int, int, object] | None = None
+
+
+def _extract_config_dlp_mode(config: Mapping[str, Any]) -> object:
+    """Read ``security.dlp_mode`` from a parsed config mapping (nested or flat)."""
+    security = config.get("security")
+    if isinstance(security, Mapping) and "dlp_mode" in security:
+        return security["dlp_mode"]
+    if "security.dlp_mode" in config:
+        return config["security.dlp_mode"]
+    return None
+
+
+def _configured_dlp_mode_from_file() -> object:
+    """Return ``security.dlp_mode`` from the active config file, cached by stat."""
+    global _FILE_MODE_CACHE
+    try:
+        from tokenpak.core.config_loader import config_read_path, read_file
+
+        path = config_read_path()
+    except Exception:
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    with _FILE_MODE_CACHE_LOCK:
+        if _FILE_MODE_CACHE is not None and _FILE_MODE_CACHE[:3] == key:
+            return _FILE_MODE_CACHE[3]
+    try:
+        data = read_file(path)
+    except Exception:
+        return None
+    value = _extract_config_dlp_mode(data) if isinstance(data, Mapping) else None
+    with _FILE_MODE_CACHE_LOCK:
+        _FILE_MODE_CACHE = (*key, value)
+    return value
+
+
+def resolve_dlp_mode(
+    mode: Optional[str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    read_config_file: bool = False,
+) -> str:
+    """Resolve and validate the effective DLP mode fail-closed.
+
+    Precedence:
+      1. Explicit *mode* argument (when not ``None``)
+      2. ``TOKENPAK_DLP_MODE`` environment variable (when present)
+      3. ``security.dlp_mode`` from *config* (or active config file when
+         ``read_config_file=True``)
+      4. :data:`DEFAULT_DLP_MODE` (``"block"``)
+
+    Raises :class:`InvalidDLPModeError` on any unknown or malformed value.
+    """
+    if mode is not None:
+        return normalize_dlp_mode(mode, source="DLPScanner(mode)")
+    source_env = os.environ if env is None else env
+    if "TOKENPAK_DLP_MODE" in source_env:
+        return normalize_dlp_mode(source_env["TOKENPAK_DLP_MODE"], source="TOKENPAK_DLP_MODE")
+    if config is not None:
+        cfg_val = _extract_config_dlp_mode(config)
+        if cfg_val is not None:
+            return normalize_dlp_mode(cfg_val, source="security.dlp_mode")
+    elif read_config_file:
+        file_val = _configured_dlp_mode_from_file()
+        if file_val is not None:
+            return normalize_dlp_mode(file_val, source="security.dlp_mode")
+    return DEFAULT_DLP_MODE
+
+
+def high_confidence_rule_ids() -> Tuple[str, ...]:
+    """Return sorted unique rule IDs for high-confidence secrets (critical/high)."""
+    return tuple(sorted({r.rule_id for r in _RULES if r.severity in HIGH_CONFIDENCE_SEVERITIES}))
+
 
 # ---------------------------------------------------------------------------
 # Public types
@@ -886,8 +992,10 @@ class DLPScanner:
     Parameters
     ----------
     mode : str, optional
-        ``warn`` (default), ``redact``, or ``block``.
-        Falls back to ``TOKENPAK_DLP_MODE`` env var, then ``warn``.
+        ``block`` (default), ``redact``, or ``warn``.
+        Falls back to ``TOKENPAK_DLP_MODE`` env var, then ``block``.
+        Unknown or empty mode values raise :class:`InvalidDLPModeError`
+        (subclass of :class:`ValueError`) fail-closed.
     pii_email : bool, optional
         Include the ``email`` rule. Falls back to ``TOKENPAK_DLP_PII_EMAIL``
         (``1``/``true``/``yes``/``on`` or ``0``/``false``/``no``/``off``),
@@ -895,13 +1003,7 @@ class DLPScanner:
     """
 
     def __init__(self, mode: Optional[str] = None, *, pii_email: Optional[bool] = None) -> None:
-        self.mode: str = mode or os.environ.get("TOKENPAK_DLP_MODE", "warn")
-        if self.mode not in ("warn", "redact", "block"):
-            logger.warning(
-                "tokenpak.dlp: unknown mode %r — falling back to 'warn'",
-                self.mode,
-            )
-            self.mode = "warn"
+        self.mode: str = resolve_dlp_mode(mode)
         if pii_email is None:
             raw = os.environ.get("TOKENPAK_DLP_PII_EMAIL", "").strip().lower()
             if raw in ("1", "true", "yes", "on"):
@@ -1107,6 +1209,10 @@ class DLPScanner:
             # cannot be written as UTF-8; keep it as its escape.
             out = json.dumps(parsed, ensure_ascii=True, allow_nan=False)
         return out
+
+    def high_confidence_findings(self, text: str) -> List[DLPMatch]:
+        """Return findings whose severity is in :data:`HIGH_CONFIDENCE_SEVERITIES`."""
+        return [f for f in self.scan(text) if f.severity in HIGH_CONFIDENCE_SEVERITIES]
 
     def block_check(self, text: str) -> bool:
         """Return ``True`` if *text* is clean (no secrets), ``False`` otherwise.

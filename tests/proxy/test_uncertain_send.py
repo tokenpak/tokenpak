@@ -192,7 +192,7 @@ def either(request, proxy, monkeypatch):
         return proxy.turn
     monkeypatch.setattr(server_async, "_proxy_server_ref", proxy)
 
-    def turn(steps, *, stream=False, complete=True):
+    def turn(steps, text=None, *, stream=False, complete=True):
         left, sends = list(steps), []
 
         def upstream(received):
@@ -200,6 +200,8 @@ def either(request, proxy, monkeypatch):
             return reply(left.pop(0) if left else 200, stream)
 
         payload = {"model": MODEL, "max_tokens": 9, "stream": stream, "messages": []}
+        if text is not None:
+            payload["messages"].append({"role": "user", "content": text})
 
         async def receive():
             return {"type": "http.request", "body": json.dumps(payload).encode()}
@@ -223,6 +225,21 @@ def either(request, proxy, monkeypatch):
         return status, len(sends), body
 
     return turn
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_failed_send_does_not_save_prompt_text(either, tmp_path, monkeypatch, stream):
+    monkeypatch.delenv("TOKENPAK_RETRY_PERSIST_BODY", raising=False)
+    marker = "synthetic-request-body"
+    status, sends, _ = either(
+        [cut(200) if stream else httpx.ReadError], marker, stream=stream, complete=False
+    )
+    assert status in (200, 502) and sends == 1
+    records = list((tmp_path / "recovery").glob("*.json"))
+    assert len(records) == 1
+    text = records[0].read_text()
+    assert marker not in text
+    assert "body_preview_utf8" not in json.loads(text)
 
 
 def query(path, statement):
