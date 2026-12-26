@@ -1553,6 +1553,7 @@ class _DLPResult(NamedTuple):
     findings: list[Any]
     redacted: bytes | None  # The new body, when redaction changed it.
     error: str  # The class of the exception that stopped the scan, or "".
+    invalid_mode: bool = False  # True when configured scanner mode is unknown/malformed.
 
 
 def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
@@ -1562,13 +1563,15 @@ def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
     that is being handled to the traceback of a failed write or log call, so
     nothing but the scan happens here and only the error class leaves.
     """
-    mode = os.environ.get("TOKENPAK_DLP_MODE", "warn").strip().lower()
+    mode = ""
     findings: list[Any] = []
     redacted: bytes | None = None
     error = ""
+    invalid_mode = False
     try:
-        from tokenpak.security.dlp import DLPScanner
+        from tokenpak.security.dlp import DLPScanner, resolve_dlp_mode
 
+        mode = resolve_dlp_mode(read_config_file=True)
         scanner = DLPScanner(mode)
         scanner._clean = clean
         mode = scanner.mode
@@ -1581,7 +1584,9 @@ def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
             findings = scanner.scan_request_text(text)
     except Exception as exc:
         error = type(exc).__name__
-    return _DLPResult(mode, findings, redacted, error)
+        if error == "InvalidDLPModeError":
+            invalid_mode = True
+    return _DLPResult(mode, findings, redacted, error, invalid_mode)
 
 
 class _ProxyHandler(BaseHTTPRequestHandler):
@@ -2078,7 +2083,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             from urllib.parse import urlparse as _up_ca
 
             from tokenpak.proxy.cache_audit import run_cache_audit as _run_ca
-            from tokenpak.proxy.config import MONITOR_DB as _CA_DB
 
             qs = _pqs_ca(_up_ca(path).query)
             hours_raw = qs.get("hours", ["24"])[0]
@@ -2092,7 +2096,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 hours_v = 24
             model_q = str(qs.get("model", [""])[0] or "").strip()
             sess_q = str(qs.get("session_id", [""])[0] or "").strip()
-            db_target = str(ps.monitor.db_path) if ps.monitor is not None else str(_CA_DB)
+            db_target = _handler_monitor_db_path(self)
             try:
                 audit_report = _run_ca(
                     db_target,
@@ -2128,7 +2132,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             from urllib.parse import parse_qs as _pqs_rr
             from urllib.parse import urlparse as _up_rr
 
-            from tokenpak.proxy.config import MONITOR_DB as _RR_DB
             from tokenpak.proxy.reroute import (
                 load_reroute_config as _rr_cfg_load2,
             )
@@ -2145,7 +2148,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             except (ValueError, TypeError):
                 hours_rr = 24
             cfg = _rr_cfg_load2()
-            db_target = str(ps.monitor.db_path) if ps.monitor is not None else str(_RR_DB)
+            db_target = _handler_monitor_db_path(self)
             try:
                 scan = _rr_scan(db_target, hours=hours_rr, config=cfg)
             except Exception as exc:
@@ -2582,25 +2585,28 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self._guard_accounting = None
         ps = self._ps
         ps._recheck_ledger()
+        ledger, ledger_fault_fn = ps._ledger_snapshot()
+        self._request_ledger_path = ledger
         try:
-            self._guard_accounting = RequestAccounting(ps, self.headers)
+            self._guard_accounting = RequestAccounting(ps, self.headers, ledger_path=ledger)
         except Exception as exc:
             from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome, _unmeasured_outcome
 
-            fault = ps._recording_fault()
+            fault = ledger_fault_fn()
             self._write_accounting_block(
                 _unmeasured_outcome("the limits that you set", fault)
                 if fault
                 else _fail_closed_outcome(exc)
             )
+            self._request_ledger_path = None
             return
         try:
             from tokenpak.proxy.tokenpak_guard.session_state import using_ledger
 
-            ledger = getattr(ps.monitor, "db_path", None)
-            with using_ledger(ledger, ps._recording_fault):
+            with using_ledger(ledger, ledger_fault_fn):
                 forward()
         finally:
+            self._request_ledger_path = None
             self._release_request_holds()
 
     def _release_request_holds(self) -> None:
@@ -2736,18 +2742,36 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         log = _dlp_log.getLogger(__name__)
         scan = _dlp_scan(body, set(), may_redact=False)
         if scan.error:
-            if scan.mode not in ("redact", "block"):
+            if not scan.invalid_mode and scan.mode == "warn":
                 return None
+            if scan.invalid_mode:
+                log_safely(
+                    log.warning,
+                    "tokenpak.dlp: invalid scanner mode at guard evaluation (fail-closed): %s",
+                    scan.error,
+                )
+                return _evaluator_refusal(
+                    "dlp_invalid_mode",
+                    "Request blocked: invalid DLP scanner mode configured "
+                    "(fail-closed). Valid modes: block, redact, warn. Nothing was sent.",
+                    status=403,
+                    evaluated=evaluated,
+                )
             log_safely(
                 log.warning,
                 "tokenpak.dlp: scan error at guard evaluation in %s mode (fail-closed): %s",
-                scan.mode,
+                scan.mode or "unknown",
                 scan.error,
+            )
+            mode_desc = (
+                f"while TOKENPAK_DLP_MODE={scan.mode} is active"
+                if scan.mode
+                else "before mode resolution"
             )
             return _evaluator_refusal(
                 "dlp_scan_error",
-                "Request blocked: final outbound DLP scanner failed while "
-                f"TOKENPAK_DLP_MODE={scan.mode} is active (fail-closed). Nothing was sent.",
+                f"Request blocked: final outbound DLP scanner failed {mode_desc} "
+                "(fail-closed). Nothing was sent.",
                 status=403,
                 evaluated=evaluated,
             )
@@ -3403,7 +3427,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             try:
                 from dataclasses import replace as _rr_replace
 
-                from tokenpak.proxy.config import MONITOR_DB as _RR_DB
                 from tokenpak.proxy.request_pipeline import (
                     _resolve_session_id as _rr_resolve_session,
                 )
@@ -3418,6 +3441,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 )
                 from tokenpak.proxy.reroute import (
                     load_reroute_config as _rr_load_cfg,
+                )
+
+                _RR_DB = getattr(self, "_request_ledger_path", None) or _handler_monitor_db_path(
+                    self
                 )
 
                 _rr_cfg = _rr_load_cfg()
@@ -3537,8 +3564,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         # ── DLP outbound secret scan ──────────────────────────────────────────
         # Scans the raw request body for secrets before compression/forwarding.
-        # Default: TOKENPAK_DLP_ENABLED=1, TOKENPAK_DLP_MODE=warn (log only).
-        # Opt-out: TOKENPAK_DLP_ENABLED=0
+        # Default: TOKENPAK_DLP_ENABLED=1, TOKENPAK_DLP_MODE=block (fail-closed).
+        # Opt-out: TOKENPAK_DLP_ENABLED=0 or explicit TOKENPAK_DLP_MODE=warn.
+        # Unknown scanner modes are rejected fail-closed before transfer.
         # Other requests (embeddings, files, other hosts) get the same scan when
         # the body is text, see _is_scanned_text.
         # Safety invariants:
@@ -3575,19 +3603,39 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if _reroute_handoff is not None and _dlp.mode != "redact":
                 _dlp_scanned = (body.decode("utf-8", errors="replace"), _dlp.findings)
             if _dlp.error:
-                if _dlp.mode in ("redact", "block"):
+                if _dlp.invalid_mode:
+                    log_safely(
+                        _dlp_log.getLogger(__name__).warning,
+                        "tokenpak.dlp: invalid scanner mode (fail-closed): %s",
+                        _dlp.error,
+                    )
+                    self._refuse_for_dlp(
+                        {
+                            "type": "dlp_invalid_mode",
+                            "message": (
+                                "Request blocked: invalid DLP scanner mode configured "
+                                "(fail-closed). Valid modes: block, redact, warn."
+                            ),
+                        }
+                    )
+                    return
+                if _dlp.mode != "warn":
                     log_safely(
                         _dlp_log.getLogger(__name__).warning,
                         "tokenpak.dlp: scan error in %s mode (fail-closed): %s",
-                        _dlp.mode,
+                        _dlp.mode or "unknown",
                         _dlp.error,
+                    )
+                    mode_desc = (
+                        f"while TOKENPAK_DLP_MODE={_dlp.mode} is active"
+                        if _dlp.mode
+                        else "before mode resolution"
                     )
                     self._refuse_for_dlp(
                         {
                             "type": "dlp_scan_error",
                             "message": (
-                                f"Request blocked: DLP scanner failed while "
-                                f"TOKENPAK_DLP_MODE={_dlp.mode} is active "
+                                f"Request blocked: DLP scanner failed {mode_desc} "
                                 "(fail-closed). Retry, inspect proxy logs, or switch "
                                 "to TOKENPAK_DLP_MODE=warn."
                             ),
@@ -3674,6 +3722,26 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 )
                 return
             del _dlp  # It holds the text of the findings.
+        elif os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0" and not _is_guard_replay:
+            # Validate DLP scanner mode fail-closed even for empty or binary bodies.
+            try:
+                from tokenpak.security.dlp import resolve_dlp_mode as _resolve_dlp_mode
+
+                _resolve_dlp_mode(read_config_file=True)
+            except Exception as _dlp_mode_exc:
+                _is_invalid = type(_dlp_mode_exc).__name__ == "InvalidDLPModeError"
+                self._refuse_for_dlp(
+                    {
+                        "type": "dlp_invalid_mode" if _is_invalid else "dlp_scan_error",
+                        "message": (
+                            "Request blocked: invalid DLP scanner mode configured "
+                            "(fail-closed). Valid modes: block, redact, warn."
+                            if _is_invalid
+                            else "Request blocked: DLP scanner unavailable (fail-closed)."
+                        ),
+                    }
+                )
+                return
 
         # A replayed request, one without its TIP directive or a redacted one is another body.
         self._declare_length(body, _sg_client_body)
@@ -3751,8 +3819,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _submit_cache_invalidator_events,
                         _tracking_key,
                     )
-                    from tokenpak.proxy.config import MONITOR_DB as _CI_DB
                     from tokenpak.proxy.request_pipeline import _resolve_session_id
+
+                    _CI_DB = getattr(
+                        self, "_request_ledger_path", None
+                    ) or _handler_monitor_db_path(self)
 
                     _ci_session_id = _resolve_session_id(self.headers, model)
                     _ci_cache = _get_session_cache()
@@ -4128,20 +4199,40 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     body, _clean, may_redact=_route_plan.permits(Transform.DLP_REDACT)
                 )
                 if _post_dlp.error:
-                    if _post_dlp.mode in ("redact", "block"):
+                    if _post_dlp.invalid_mode:
+                        log_safely(
+                            _post_dlp_log.getLogger(__name__).warning,
+                            "tokenpak.dlp: post-transform invalid scanner mode (fail-closed): %s",
+                            _post_dlp.error,
+                        )
+                        self._refuse_for_dlp(
+                            {
+                                "type": "dlp_invalid_mode",
+                                "message": (
+                                    "Request blocked: invalid DLP scanner mode configured "
+                                    "(fail-closed). Valid modes: block, redact, warn."
+                                ),
+                            }
+                        )
+                        return
+                    if _post_dlp.mode != "warn":
                         log_safely(
                             _post_dlp_log.getLogger(__name__).warning,
                             "tokenpak.dlp: post-transform scan error in %s mode (fail-closed): %s",
-                            _post_dlp.mode,
+                            _post_dlp.mode or "unknown",
                             _post_dlp.error,
+                        )
+                        mode_desc = (
+                            f"while TOKENPAK_DLP_MODE={_post_dlp.mode} is active"
+                            if _post_dlp.mode
+                            else "before mode resolution"
                         )
                         self._refuse_for_dlp(
                             {
                                 "type": "dlp_scan_error",
                                 "message": (
                                     f"Request blocked: final outbound DLP scanner failed "
-                                    f"while TOKENPAK_DLP_MODE={_post_dlp.mode} is active "
-                                    "(fail-closed)."
+                                    f"{mode_desc} (fail-closed)."
                                 ),
                             }
                         )
@@ -4213,6 +4304,26 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     )
                     return
                 del _post_dlp
+            elif _is_guard_replay and os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0":
+                # Empty replay body still validates the active DLP mode fail-closed.
+                try:
+                    from tokenpak.security.dlp import resolve_dlp_mode as _resolve_replay_dlp_mode
+
+                    _resolve_replay_dlp_mode(read_config_file=True)
+                except Exception as _replay_dlp_exc:
+                    _is_bad = type(_replay_dlp_exc).__name__ == "InvalidDLPModeError"
+                    self._refuse_for_dlp(
+                        {
+                            "type": "dlp_invalid_mode" if _is_bad else "dlp_scan_error",
+                            "message": (
+                                "Request blocked: invalid DLP scanner mode configured "
+                                "(fail-closed). Valid modes: block, redact, warn."
+                                if _is_bad
+                                else "Request blocked: final outbound DLP scanner unavailable (fail-closed)."
+                            ),
+                        }
+                    )
+                    return
 
             # A late replay replaces the request on which the forecast ran.
             # Check the held bytes below, never the approval message.
@@ -6413,7 +6524,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         ``forecast_endpoint``.
         """
         from tokenpak.proxy._request_text import has_request_content
-        from tokenpak.proxy.config import MONITOR_DB
         from tokenpak.proxy.forecast_endpoint import build_calibrated_request_forecast
         from tokenpak.proxy.request_pipeline import _resolve_session_id
         from tokenpak.proxy.token_cache import counter_name
@@ -6440,7 +6550,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         try:
             session_id = _resolve_session_id(self.headers, "").strip()
-            result = build_calibrated_request_forecast(payload, MONITOR_DB, session_id=session_id)
+            result = build_calibrated_request_forecast(
+                payload, _handler_monitor_db_path(self), session_id=session_id
+            )
         except Exception as exc:
             _send_err(f"forecast error: {exc}")
             return
@@ -6463,7 +6575,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         above win. No upstream calls or API key required.
         """
         from tokenpak.proxy._request_text import has_request_content
-        from tokenpak.proxy.config import MONITOR_DB
         from tokenpak.proxy.request_pipeline import _resolve_session_id
         from tokenpak.proxy.reroute import (
             checked_decision,
@@ -6471,6 +6582,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             load_reroute_config,
         )
         from tokenpak.proxy.token_cache import counter_name
+
+        MONITOR_DB = _handler_monitor_db_path(self)
 
         def _send_err(msg: str) -> None:
             body = json.dumps({"error": {"type": "invalid_request_error", "message": msg}}).encode()
@@ -6699,10 +6812,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     def _dashboard_summary(self) -> dict[str, object]:
         from tokenpak.proxy._dashboard_summary import window_hours, window_totals
-        from tokenpak.proxy.config import MONITOR_DB
 
         ps = self._ps
-        db_path = str(MONITOR_DB if ps.monitor is None else ps.monitor.db_path)
+        db_path = _handler_monitor_db_path(self)
         return window_totals(db_path, window_hours(self.path), ps.session["start_time"])
 
     def _handle_metrics_dashboard(self) -> None:
@@ -7375,6 +7487,19 @@ class _AsyncBackgroundTaskThread:
         self._loop = None
 
 
+def _handler_monitor_db_path(handler: object) -> str:
+    """Resolve the active monitor DB for a proxy handler or standalone direct-handler fixture."""
+    ps = getattr(handler, "_ps", None)
+    if ps is not None:
+        return ps._active_monitor_db_path()
+    monitor = getattr(handler, "monitor", None)
+    if monitor is not None and getattr(monitor, "db_path", None) is not None:
+        return str(monitor.db_path)
+    from tokenpak.proxy import config as _proxy_cfg
+
+    return str(_proxy_cfg.MONITOR_DB)
+
+
 class ProxyServer:
     """
     TokenPak HTTP proxy server.
@@ -7533,6 +7658,7 @@ class ProxyServer:
         self.monitor: _DbMonitor | None = None
         self._ledger_fault: Exception | None = None  # Why ``monitor`` is None.
         self._ledger_doubt: Path | None = None  # An unreadable file that can be the current one.
+        self._ledger_lock = threading.RLock()
         self._ledger_wait_ended = threading.Event()
         problem = self._open_ledger()
         if problem:
@@ -7992,24 +8118,41 @@ class ProxyServer:
             raise guard_error
         self._lifecycle_state = "stopped"
 
-    def _open_ledger(self) -> str:
+    def _open_ledger(self, *, preserve_on_error: bool = False) -> str:
         """Open the request ledger. Return the problem, or an empty text."""
-        try:
-            from tokenpak import _paths
-            from tokenpak.proxy.config import MONITOR_DB
+        with self._ledger_lock:
+            try:
+                from tokenpak import _paths
+                from tokenpak.proxy import config as _proxy_cfg
 
-            doubt = _paths._doubtful_monitor_db()  # Before a new file is made.
-            self.monitor = _DbMonitor(MONITOR_DB)
-        except Exception as exc:
-            self._ledger_fault = exc
-            return str(exc) or type(exc).__name__
-        self._ledger_doubt = doubt
+                if "MONITOR_DB" in _proxy_cfg.__dict__:
+                    # Explicit override patched directly on proxy.config (for example in tests).
+                    db_path = str(_proxy_cfg.__dict__["MONITOR_DB"])
+                    doubt = _paths._doubtful_monitor_db()
+                else:
+                    # Resolve write target and any earlier unreadable candidate atomically in ONE pass.
+                    target, doubt = _paths._resolve_monitor_db_for_write()
+                    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    db_path = str(target)
+                monitor = _DbMonitor(db_path)
+            except Exception as exc:
+                keep_fallback = preserve_on_error or (
+                    self.monitor is not None and self._ledger_doubt is not None
+                )
+                if not keep_fallback:
+                    self.monitor = None
+                    self._ledger_fault = exc
+                    self._ledger_doubt = None
+                return str(exc) or type(exc).__name__
+            self.monitor = monitor
+            self._ledger_fault = None
+            self._ledger_doubt = doubt
         if doubt is not None:
             logger.warning(
                 "The usage database %s cannot be read. TokenPak records in %s, and requests "
                 "with a session cap or rolling cap that you set are refused.",
                 doubt,
-                self.monitor.db_path,
+                monitor.db_path,
             )
         return ""
 
@@ -8017,26 +8160,56 @@ class ProxyServer:
         """Choose the ledger again when the unreadable file is repaired or gone."""
         from tokenpak import _paths
 
-        if self._ledger_doubt and not _paths._is_unreadable_monitor_db(self._ledger_doubt):
-            self._open_ledger()
+        with self._ledger_lock:
+            doubt = self._ledger_doubt
+        if doubt and not _paths._is_unreadable_monitor_db(doubt):
+            self._open_ledger(preserve_on_error=True)
+
+    def _ledger_snapshot(self) -> tuple[str | None, Callable[[], Exception | None]]:
+        """Capture an immutable (ledger_path, recording_fault_fn) snapshot for ONE request.
+
+        Binds the request's ledger path and any uncertainty/open fault at request start
+        so concurrent ledger recovery on another request cannot clear ``_ledger_doubt``
+        while this request still points at a fallback ledger.
+        """
+        with self._ledger_lock:
+            db_path = getattr(self.monitor, "db_path", None)
+            ledger_fault = self._ledger_fault
+            ledger_doubt = self._ledger_doubt
+
+        def _fault() -> Exception | None:
+            from tokenpak.proxy.monitor import recording_fault
+            from tokenpak.proxy.tokenpak_guard.session_state import doubt_error
+
+            if db_path is None:
+                return ledger_fault
+            if ledger_doubt is not None:
+                return doubt_error(ledger_doubt)
+            return recording_fault(db_path)
+
+        return db_path, _fault
+
+    def _active_monitor_db_path(self) -> str:
+        """Return the already-open ledger path without re-probing/staging on every request."""
+        with self._ledger_lock:
+            if self.monitor is not None:
+                return str(self.monitor.db_path)
+        from tokenpak.proxy import config as _proxy_cfg
+
+        return str(_proxy_cfg.MONITOR_DB)
 
     def _recording_fault(self) -> Exception | None:
         """Why the spend of requests is not recorded or not known, or None."""
-        from tokenpak.proxy.monitor import recording_fault
-        from tokenpak.proxy.tokenpak_guard.session_state import doubt_error
-
-        if self.monitor is None:
-            return self._ledger_fault
-        if self._ledger_doubt is not None:
-            return doubt_error(self._ledger_doubt)
-        return recording_fault(self.monitor.db_path)
+        _db_path, fault_fn = self._ledger_snapshot()
+        return fault_fn()
 
     def _wait_for_ledger(self) -> None:
         """``tokenpak cleanup`` can hold the ledger for some time while it rewrites it."""
         while not self._ledger_wait_ended.wait(_LEDGER_RETRY_S):
             if not self._open_ledger():
                 if self._ledger_wait_ended.is_set():
-                    self.monitor = None  # The proxy has stopped in the meantime.
+                    with self._ledger_lock:
+                        self.monitor = None  # The proxy has stopped in the meantime.
                     return
                 logger.warning("The request ledger is open. TokenPak records requests again.")
                 return

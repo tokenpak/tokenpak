@@ -82,6 +82,8 @@ _VALID_PROVIDERS = {"anthropic", "openai", "google", "gemini", "openrouter"}
 
 _VALID_RETRIEVAL_BACKENDS = {"json_blocks", "sqlite"}
 
+_VALID_DLP_MODES = {"block", "redact", "warn"}
+
 
 def _err(
     path: str,
@@ -312,6 +314,32 @@ def _validate_dict(config: object) -> list[ConfigError]:
                                     prov,
                                 )
                             )
+
+    # --- security ---
+    if "security" in config:
+        sec = config["security"]
+        if isinstance(sec, dict) and "dlp_mode" in sec:
+            raw_dlp = sec["dlp_mode"]
+            if not isinstance(raw_dlp, str):
+                errors.append(
+                    _err(
+                        "security.dlp_mode",
+                        f"security.dlp_mode must be one of: {', '.join(sorted(_VALID_DLP_MODES))} (got {raw_dlp!r})",
+                        f"Set security.dlp_mode to one of: {', '.join(sorted(_VALID_DLP_MODES))}",
+                        "type",
+                        raw_dlp,
+                    )
+                )
+            elif raw_dlp.strip().lower() not in _VALID_DLP_MODES:
+                errors.append(
+                    _err(
+                        "security.dlp_mode",
+                        f"security.dlp_mode must be one of: {', '.join(sorted(_VALID_DLP_MODES))} (got {raw_dlp!r})",
+                        f"Set security.dlp_mode to one of: {', '.join(sorted(_VALID_DLP_MODES))}",
+                        "enum",
+                        raw_dlp,
+                    )
+                )
 
     # --- unknown top-level keys ---
     for key in config:

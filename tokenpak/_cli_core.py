@@ -7029,6 +7029,11 @@ def cmd_cleanup(args: CommandArgs) -> int:
         yes=getattr(args, "yes", False),
         older_than=getattr(args, "older_than", None),
         output_json=getattr(args, "json", False),
+        recovery_records=getattr(args, "recovery_record", None),
+        guard_records=getattr(args, "guard_record", None),
+        guard_store=getattr(args, "guard_store", None),
+        scrub_guard=getattr(args, "scrub_guard", False),
+        show_policy=getattr(args, "policy", False),
     )
 
 
@@ -7409,6 +7414,47 @@ def _build_cleanup_parser(sub: Subparsers) -> None:
         ),
     )
     p.add_argument("--json", action="store_true", help="Emit a machine-readable receipt")
+    p.add_argument(
+        "--recovery-record",
+        action="append",
+        metavar="NAME.json",
+        help="Limit cleanup to this listed failed request record. Repeat to select more.",
+    )
+    p.add_argument(
+        "--guard-record",
+        action="append",
+        metavar="PENDING_ID[@STORE_PATH]",
+        help=(
+            "Limit cleanup to this listed legacy TokenPakGuard held request record "
+            "(optionally qualified with @STORE_PATH or --guard-store). Repeat to select more."
+        ),
+    )
+    p.add_argument(
+        "--guard-store",
+        dest="guard_store",
+        metavar="PATH",
+        help=(
+            "Limit Guard inventory, --guard-record, or --scrub-guard to this specific "
+            "TokenPakGuard database path."
+        ),
+    )
+    p.add_argument(
+        "--scrub-guard",
+        dest="scrub_guard",
+        action="store_true",
+        help=(
+            "Retry physical WAL truncation and freelist compaction on TokenPakGuard store(s) "
+            "after open readers close."
+        ),
+    )
+    p.add_argument(
+        "--policy",
+        action="store_true",
+        help=(
+            "Show the validated retention and redaction policy, storage locations "
+            "(including legacy homes), removal options, and external copy disclosures."
+        ),
+    )
     p.set_defaults(func=cmd_cleanup)
 
 

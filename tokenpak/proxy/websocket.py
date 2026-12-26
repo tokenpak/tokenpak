@@ -172,29 +172,41 @@ async def _ws_handler(websocket: Any, compact_request_body: CompactRequest) -> N
         )
 
         # Outbound DLP enforcement (mirrors HTTP proxy fail-closed policy).
-        if os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0" and raw_bytes:
-            dlp_mode = os.environ.get("TOKENPAK_DLP_MODE", "warn").strip().lower()
+        if os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0":
+            dlp_mode = ""
             dlp_findings: list[Any] = []
             dlp_failed = False
+            dlp_invalid_mode = False
             # Nothing of a scanner error is kept: its text can quote the request.
             # The log and the close come after this try, so that no traceback of
             # theirs shows the error.
             try:
-                from tokenpak.security.dlp import DLPScanner, _warn_findings
+                from tokenpak.security.dlp import (
+                    DLPScanner,
+                    _warn_findings,
+                    resolve_dlp_mode,
+                )
 
-                dlp = DLPScanner(dlp_mode)
-                dlp_mode = dlp.mode
-                dlp_text = raw_bytes.decode("utf-8", errors="replace")
-                if dlp_mode == "redact" and not ws_byte_exact:
-                    redacted = dlp._redact_request_text(dlp_text)
-                    if redacted != dlp_text:
-                        raw_bytes = redacted.encode("utf-8")
-                        req_data = json.loads(raw_bytes)
-                else:
-                    dlp_findings = dlp.scan_request_text(dlp_text)
-            except Exception:
+                dlp_mode = resolve_dlp_mode(read_config_file=True)
+                if raw_bytes:
+                    dlp = DLPScanner(dlp_mode)
+                    dlp_mode = dlp.mode
+                    dlp_text = raw_bytes.decode("utf-8", errors="replace")
+                    if dlp_mode == "redact" and not ws_byte_exact:
+                        redacted = dlp._redact_request_text(dlp_text)
+                        if redacted != dlp_text:
+                            raw_bytes = redacted.encode("utf-8")
+                            req_data = json.loads(raw_bytes)
+                    else:
+                        dlp_findings = dlp.scan_request_text(dlp_text)
+            except Exception as exc:
                 dlp_failed = True
-            if dlp_failed and dlp_mode in ("redact", "block"):
+                if type(exc).__name__ == "InvalidDLPModeError":
+                    dlp_invalid_mode = True
+            if dlp_invalid_mode:
+                await websocket.close(1008, "Invalid DLP mode (fail-closed)")
+                return
+            if dlp_failed and dlp_mode != "warn":
                 await websocket.close(1008, "DLP scanner error (fail-closed)")
                 return
             if dlp_findings and not dlp_failed:
