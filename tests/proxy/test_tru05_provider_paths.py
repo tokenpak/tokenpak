@@ -1398,7 +1398,6 @@ class TestPolicyIsolationAndErrorExplanations:
         [
             ("GET", "/v1/batches", ANTHROPIC_HEADERS),
             ("GET", "/v1/batches/batch_1", ANTHROPIC_HEADERS),
-            ("GET", "/v1/batches/batch_1", GOOGLE_HEADERS),
             ("GET", "/v1/messages/batches", OPENAI_HEADERS),
             ("GET", "/v1/messages/batches/mb_1/results", OPENAI_HEADERS),
             ("DELETE", "/v1/messages/batches/mb_1", GOOGLE_HEADERS),
@@ -2125,13 +2124,44 @@ class TestDR2Round2Regressions:
     @pytest.mark.parametrize(
         ("method", "path"),
         [
-            ("GET", "/v1beta/unknown/foo"),
-            ("DELETE", "/v1beta/secret/bar"),
-            ("GET", "/v1alpha/admin"),
-            ("PUT", "/v1beta/unlisted/x"),
+            ("GET", "/v1beta/openai/models"),
+            ("GET", "/v1beta/openai/models/gemini-2.5-flash"),
+            ("GET", "/v1beta/openai/batches/b_1"),
+            ("DELETE", "/v1beta/openai/files/f_1"),
+            ("GET", "/v1beta/models/veo-3.0/operations/op_1"),
+            ("GET", "/v1beta/tunedModels?pageSize=5"),
+            ("PATCH", "/v1beta/tunedModels/t_1"),
+            ("DELETE", "/v1beta/fileSearchStores/s_1"),
+            ("GET", "/v1beta/files/f_1:download?alt=media"),
+            ("POST", "/v1beta/operations/op_1:cancel"),
+            ("POST", "/v1beta/cachedContents/c_1:other"),
+            ("GET", "/v1alpha/auth_tokens"),
+            ("GET", "/v1/models/m:predictLongRunning"),
+            ("GET", "/v1/batches/b_1"),
         ],
     )
-    def test_unmatched_google_non_post_paths_return_404_unsupported_path(
+    def test_a_google_path_that_tokenpak_does_not_name_goes_to_google(
+        self, loopback_env: LoopbackEnv, method: str, path: str
+    ) -> None:
+        loopback_env.reset_all()
+        loopback_env.google.behavior = FakeVendorBehavior(status=200, body=b'{"ok":true}')
+        status, _, raw = loopback_env.request(
+            method, path, body={} if method in ("POST", "PATCH") else None, headers=GOOGLE_HEADERS
+        )
+        assert (status, json.loads(raw)) == (200, {"ok": True})
+        assert [(r.method, r.path) for r in loopback_env.google.recorded] == [(method, path)]
+        assert loopback_env.total_upstream_requests() == 1
+
+    @pytest.mark.parametrize(
+        ("method", "path"),
+        [
+            ("GET", "/v1beta/../admin"),
+            ("GET", "/v1beta/openai/%2e%2e/models"),
+            ("DELETE", "/v1beta/files/a%2f..%2fb"),
+            ("PUT", "/v1alpha/x%0d%0ay"),
+        ],
+    )
+    def test_an_unsafe_google_path_returns_404_unsupported_path(
         self, loopback_env: LoopbackEnv, method: str, path: str
     ) -> None:
         loopback_env.reset_all()
@@ -2140,6 +2170,31 @@ class TestDR2Round2Regressions:
         assert json.loads(raw)["error"]["type"] == "unsupported_path"
         assert headers.get(PROXY_ID_HEADER)
         assert loopback_env.total_upstream_requests() == 0
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "llama3.2:3b",
+            "llama3.2%3A3b",
+            "meta-llama/Llama-3.1-8B",
+            "meta-llama%2FLlama-3.1-8B",
+            "hf.co/org/model:Q4_K_M",
+            "org/model@2026-01-01",
+        ],
+    )
+    def test_model_names_of_compatible_servers_go_to_the_provider(
+        self, loopback_env: LoopbackEnv, name: str
+    ) -> None:
+        loopback_env.reset_all()
+        loopback_env.openai.behavior = FakeVendorBehavior(status=200, body=b'{"id":"m"}')
+        path = f"/v1/models/{name}"
+        status, _, raw = loopback_env.request("GET", path, headers=OPENAI_HEADERS)
+        assert status == 200, raw
+        assert [r.path for r in loopback_env.openai.recorded] == [path]
+        # The other methods stay refused for the same name.
+        status, headers, _ = loopback_env.request("DELETE", path, headers=OPENAI_HEADERS)
+        assert (status, headers.get("Allow")) == (405, "GET")
+        assert loopback_env.total_upstream_requests() == 1
 
     @pytest.mark.parametrize("op", ["batchGenerateContent", "predict"])
     def test_google_batch_generate_and_predict_reject_get_with_405(
@@ -2166,8 +2221,8 @@ class TestDR2Round2Regressions:
         assert status == 200
         assert json.loads(raw)["id"] == "gpt-4o"
 
-        # Multi-segment or invalid-character model paths return 404 unsupported_path.
-        for bad_path in ("/v1/models/a/b/c", "/v1/models/bad$id", "/v1/models/a..b"):
+        # A path that can leave /v1/models returns 404 unsupported_path.
+        for bad_path in ("/v1/models/a//b", "/v1/models/a%2f..%2fb", "/v1/models/a..b"):
             loopback_env.reset_all()
             status, headers, raw = loopback_env.request("GET", bad_path, headers=OPENAI_HEADERS)
             assert status == 404, bad_path
@@ -3123,27 +3178,6 @@ class TestDR2Round4Regressions:
             assert json.loads(raw)["id"] == oai_model_id
             assert len(loopback_env.openai.recorded) == 1
 
-        # Bare "ft:" (missing model suffix) is rejected with 404.
-        assert not is_models_catalog_path("/v1/models/ft:")
-        loopback_env.reset_all()
-        status, _, raw = loopback_env.request("GET", "/v1/models/ft:", headers=OPENAI_HEADERS)
-        assert status == 404
-        assert json.loads(raw)["error"]["type"] == "unsupported_path"
-        assert loopback_env.total_upstream_requests() == 0
-
-        # Google routes must strictly reject unrecognized colon ops & ft: IDs with 404.
-        for bad_google_path in (
-            "/v1/models/m:predictLongRunning",
-            "/v1/models/m:otherOp",
-            "/v1/models/ft:gpt-4o-mini-2024-07-18:example:demo:abc123",
-        ):
-            loopback_env.reset_all()
-            status, hdrs, raw = loopback_env.request("GET", bad_google_path, headers=GOOGLE_HEADERS)
-            assert status == 404, (bad_google_path, status, raw)
-            assert json.loads(raw)["error"]["type"] == "unsupported_path"
-            assert hdrs.get(PROXY_ID_HEADER)
-            assert loopback_env.total_upstream_requests() == 0
-
         # Google known POST RPC :predict returns 405 Allow: POST.
         loopback_env.reset_all()
         status, hdrs, raw = loopback_env.request(
@@ -3152,13 +3186,6 @@ class TestDR2Round4Regressions:
         assert status == 405
         assert hdrs.get("Allow") == "POST"
         assert json.loads(raw)["error"]["type"] == "method_not_allowed"
-        assert loopback_env.total_upstream_requests() == 0
-
-        # Non-ft: colon segment on OpenAI route also returns 404 unsupported_path.
-        loopback_env.reset_all()
-        status, _, raw = loopback_env.request("GET", "/v1/models/m:otherOp", headers=OPENAI_HEADERS)
-        assert status == 404
-        assert json.loads(raw)["error"]["type"] == "unsupported_path"
         assert loopback_env.total_upstream_requests() == 0
 
     def test_gzip_chunked_raw_download_over_http11_complete_and_interrupted(
@@ -3389,14 +3416,14 @@ class TestDR2Round5Regressions:
         secret_key = "AIzaSySecretTestKeyDoNotEcho12345"
         loopback_env.reset_all()
         status, hdrs, raw = loopback_env.request(
-            "GET", f"/v1/models/m:otherOp?key={secret_key}", headers={}
+            "GET", f"/v1/models/m..x?key={secret_key}", headers={}
         )
         assert status == 404
         assert secret_key.encode() not in raw
         assert all(secret_key not in str(v) for _, v in hdrs.items())
         err = json.loads(raw)["error"]
         assert err["type"] == "unsupported_path"
-        assert err["path"] == "/v1/models/m:otherOp"
+        assert err["path"] == "/v1/models/m..x"
         assert hdrs.get(PROXY_ID_HEADER)
         assert loopback_env.total_upstream_requests() == 0
 
@@ -3615,14 +3642,3 @@ class TestDR2Round6Regressions:
             status, _, raw = loopback_env.request("GET", encoded, headers=OPENAI_HEADERS)
             assert status == 200, (encoded, raw)
             assert [r.path for r in loopback_env.openai.recorded] == [encoded]
-
-        # Malformed ft: IDs (missing base or trailing colon) remain rejected with 404.
-        for bad_ft in ("ft:", "ft::x", "ft:x:"):
-            assert not is_models_catalog_path(f"/v1/models/{bad_ft}"), bad_ft
-            loopback_env.reset_all()
-            status, _, raw = loopback_env.request(
-                "GET", f"/v1/models/{bad_ft}", headers=OPENAI_HEADERS
-            )
-            assert status == 404, (bad_ft, raw)
-            assert json.loads(raw)["error"]["type"] == "unsupported_path"
-            assert loopback_env.total_upstream_requests() == 0

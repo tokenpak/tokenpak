@@ -308,11 +308,12 @@ downloads with length or chunked truncation framing, outbound DLP scanning,
 errors, and credential-to-vendor isolation):
 
 - **Non-POST short resource paths (`GET`, `DELETE`, `PUT`, `PATCH`)** are
-  strictly allowlisted across OpenAI, Anthropic, and Google to the table below.
-  Any other non-POST short path (including unmatched Google paths or invalid
-  `/v1/models/*` paths) returns `404 unsupported_path`, and any disallowed
-  method on a known path returns `405 method_not_allowed` with an `Allow`
-  header.
+  allowlisted for OpenAI and Anthropic to the table below. Any other such path
+  returns `404 unsupported_path`. A Google path that the table does not name
+  goes to Google, such as `/v1beta/openai/models` or
+  `/v1beta/models/{m}/operations/{id}`, and so does every `GET /v1/models/{name}`
+  to its provider, also for a name with `:` or `/`. A method that a known path
+  does not have returns `405 method_not_allowed` with an `Allow` header.
 - **Short `POST` paths** support the documented model, token-counting, and
   resource endpoints (including `/v1/messages`, `/v1/messages/count_tokens`,
   `/v1/messages/batches`, `/v1/messages/batches/{id}/cancel`,
@@ -361,7 +362,7 @@ spooled and HTTP/1.1 chunked forwarding treat the received bytes as complete.
 Requests refused locally return structured JSON errors with
 `X-TokenPak-Request-ID`:
 
-- **`404 unsupported_path`** — short path is not allowlisted (or contains path
+- **`404 unsupported_path`** — OpenAI or Anthropic short path is not allowlisted (or a path contains
   traversal, invalid ID characters, or fragments); send an absolute URL to an
   allowed provider host for other endpoints.
 - **`404 unsupported_provider_path`** — OpenAI Platform `/v1/responses/*`
