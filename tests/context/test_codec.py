@@ -484,7 +484,7 @@ def test_hybrid_pak_artifact_cycles_deep_nesting_dag_userstring_and_list_tuple_s
 
     # 3. Deeply nested container (> Python & C recursion limits) -> malformed_json (no RecursionError)
     deep: dict = {"leaf": 1}
-    for _ in range(max(sys.getrecursionlimit() + 50, 4000)):
+    for _ in range(100_000):  # The C limit is above 10,000 on some systems.
         deep = {"n": deep}
     with pytest.raises(HandoffCodecError) as exc_canon:
         canonical_json(deep)
