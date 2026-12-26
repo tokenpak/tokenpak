@@ -238,6 +238,7 @@ class ContextApprovals:
         revoke: bool = True,
         superseded_lead: tuple[str, int] | None = None,
         remember_turn: str = "",
+        answer: tuple[str, str] | None = None,
     ) -> None:
         """Atomically discard ``pending_id``, revoke session grants, and record supersession."""
         with self._connect() as conn:
@@ -261,6 +262,11 @@ class ContextApprovals:
                 conn.execute(
                     "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
                     (cancel_scope, f"cancelled_turn:{remember_turn}", now),
+                )
+            if session_scope_key and answer:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
+                    [(session_scope_key, name, now) for name in answer],
                 )
             self._insert_superseded_lead_in_tx(conn, session_scope_key, superseded_lead, now)
 
@@ -398,29 +404,33 @@ class ContextApprovals:
                 (session_scope_key, f"superseded_lead:{lead_turn}:{reply_at}", time.time()),
             )
 
-    def superseded_reply_at(self, session_scope_key: str, lead_turn: str) -> int:
-        """Return the recorded ``reply_at`` (> 0) if block 0 in ``lead_turn`` was superseded."""
+    def superseded_reply_offsets(self, session_scope_key: str, lead_turn: str) -> tuple[int, ...]:
+        """Return all recorded positive ``reply_at`` offsets for ``lead_turn``, largest first."""
         if not session_scope_key or not lead_turn:
-            return 0
+            return ()
         prefix = f"superseded_lead:{lead_turn}:"
-        row = _sqlite.query_one(
-            self.path,
-            "SELECT reply_hash FROM expired_approval_uses "
-            "WHERE scope_key = ? AND reply_hash LIKE ? "
-            "ORDER BY used_at DESC LIMIT 1",
-            (session_scope_key, f"{prefix}%"),
-            (_ensure_schema,),
-        )
-        if row is None:
-            return 0
-        raw = row[0] if not isinstance(row, sqlite3.Row) else row["reply_hash"]
-        if isinstance(raw, str) and raw.startswith(prefix):
-            try:
-                value = int(raw[len(prefix) :])
-                return value if value > 0 else 0
-            except ValueError:
-                return 0
-        return 0
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT reply_hash FROM expired_approval_uses "
+                "WHERE scope_key = ? AND reply_hash LIKE ?",
+                (session_scope_key, f"{prefix}%"),
+            ).fetchall()
+        offsets: set[int] = set()
+        for row in rows:
+            raw = row[0] if not isinstance(row, sqlite3.Row) else row["reply_hash"]
+            if isinstance(raw, str) and raw.startswith(prefix):
+                try:
+                    value = int(raw[len(prefix) :])
+                    if value > 0:
+                        offsets.add(value)
+                except ValueError:
+                    continue
+        return tuple(sorted(offsets, reverse=True))
+
+    def superseded_reply_at(self, session_scope_key: str, lead_turn: str) -> int:
+        """Return the largest recorded ``reply_at`` (> 0) if block 0 in ``lead_turn`` was superseded."""
+        offsets = self.superseded_reply_offsets(session_scope_key, lead_turn)
+        return offsets[0] if offsets else 0
 
     @staticmethod
     def _answered_another(conn: sqlite3.Connection, key: str, answer: tuple[str, str]) -> bool:
@@ -514,6 +524,8 @@ class ContextApprovals:
                 raise ReplyClaimLost(reply_hash)
             if answer:
                 self._record_answer(conn, key, answer)
+                if session_scope_key and session_scope_key != key:
+                    self._record_answer(conn, session_scope_key, answer)
             if tip is not None and risk is not None:
                 self._insert_grant_in_tx(conn, key, tip, risk, grant_turn, session_scope_key, now)
             self._insert_superseded_lead_in_tx(conn, session_scope_key, superseded_lead, now)
@@ -565,6 +577,8 @@ class ContextApprovals:
                 )
             if answer:
                 self._record_answer(conn, key, answer)
+                if session_scope_key and session_scope_key != key:
+                    self._record_answer(conn, session_scope_key, answer)
             if tip is not None and risk is not None:
                 self._insert_grant_in_tx(conn, key, tip, risk, "", session_scope_key, now)
             self._insert_superseded_lead_in_tx(conn, session_scope_key, superseded_lead, now)

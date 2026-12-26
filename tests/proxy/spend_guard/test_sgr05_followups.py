@@ -6388,3 +6388,301 @@ def test_dr2_r21_p5_responses_string_input_matches_block_estimate_with_reminder(
         grants = db.execute("SELECT count(*) FROM context_approvals").fetchone()[0]
     assert rows == [(pid, "pending")]
     assert grants == 0
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 22 regressions:
+#   P1-1: newer merged approval offset ([A, yes, Next, yes]) must not shadow
+#         earlier offset ([A, yes]) so retrying [A, yes] preserves unrelated C
+#   P1-2: model switching preserves approval ownership for image-only merged
+#         [image, yes] and equivalent two-message [A], [yes] representations
+#   P1-3: appending text after a merged cancellation preserves unspent
+#         max=1k_tokens ceilings from [TPK: cancel max=1k_tokens] do this and
+#         [TPK: allow=session max=1k_tokens] no (402 projected_exceeds_tip_ceiling)
+#   P2-1: retrying a negative merged reply [A, no] after opening unrelated B
+#         preserves B as pending (402, 0 sends)
+#   P2-2: appending text after [A, wait, [TPK: cancel]] or [A, [TPK: allow=session] no]
+#         strips all historical control directives before hold storage / upstream
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+def test_dr2_r22_p1_newer_merged_approval_does_not_shadow_earlier_offset(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, wrapped: bool
+):
+    """Approving [A, yes, Next, yes] must not let retrying [A, yes] release unrelated C."""
+    import sqlite3
+    from contextlib import closing
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    pad = "Context filler paragraph for multi-offset responses test. " * 900
+    a_text = f"{pad} Question A."
+
+    err_a = _error(r.post(_responses_input_request(a_text, model="gpt-4o"), path="/v1/responses"))
+    assert err_a["type"] == SOFT
+    pid_a = err_a["pending_id"]
+
+    approve_a = _responses_input_request(a_text, "yes", model="gpt-4o")
+    assert r.post(approve_a, path="/v1/responses").status_code == 200
+    assert len(r.sent) == 1
+    r.sent.clear()
+
+    req_next = _responses_input_request(a_text, "yes", "Next.", model="gpt-4o")
+    err_next = _error(r.post(req_next, path="/v1/responses"))
+    assert err_next["type"] == SOFT
+    pid_next = err_next["pending_id"]
+
+    approve_next = _responses_input_request(a_text, "yes", "Next.", "yes", model="gpt-4o")
+    assert r.post(approve_next, path="/v1/responses").status_code == 200
+    assert len(r.sent) == 1
+    r.sent.clear()
+
+    req_c = _responses_input_request(f"{pad} Unrelated Question C.", model="gpt-4o")
+    err_c = _error(r.post(req_c, path="/v1/responses"))
+    assert err_c["type"] == SOFT
+    pid_c = err_c["pending_id"]
+
+    retry_a = r.post(approve_a, path="/v1/responses")
+    assert retry_a.status_code == 402
+    assert r.sent == []
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        rows = db.execute(
+            "SELECT pending_id, status FROM pending_requests ORDER BY rowid"
+        ).fetchall()
+    assert rows == [(pid_a, "consumed"), (pid_next, "consumed"), (pid_c, "pending")]
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("shape", ["image_merged", "two_messages"])
+def test_dr2_r22_p2_model_switch_preserves_image_and_two_message_approval_ownership(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, wrapped: bool, shape: str
+):
+    """Model switch never releases unrelated B for [image, yes] or two-message [A], [yes]."""
+    import sqlite3
+    from contextlib import closing
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, target_model="gpt-4o"))
+
+    if shape == "image_merged":
+        img = {"type": "image", "source": {"type": "url", "url": "https://example.com/chart.png"}}
+        req_a = _request(model="gpt-4o-mini")
+        req_a["messages"][-1]["content"] = [img]
+        err_a = _error(r.post(req_a))
+        assert err_a["type"] == SOFT
+        pid_a = err_a["pending_id"]
+
+        approve_a = _request(model="gpt-4o-mini")
+        approve_a["messages"][-1]["content"] = [img, {"type": "text", "text": "yes"}]
+        assert r.post(approve_a).status_code == 200
+        assert len(r.sent) == 1
+        r.sent.clear()
+        retry_req = approve_a
+    else:
+        req_a = _request("Question A.", model="gpt-4o-mini")
+        err_a = _error(r.post(req_a))
+        assert err_a["type"] == SOFT
+        pid_a = err_a["pending_id"]
+
+        approve_a = _merged_blocks_request(
+            req_a["messages"][-1]["content"], "yes", model="gpt-4o-mini"
+        )
+        assert r.post(approve_a).status_code == 200
+        assert len(r.sent) == 1
+        r.sent.clear()
+
+        retry_req = json.loads(json.dumps(req_a))
+        retry_req["messages"].append({"role": "user", "content": "yes"})
+
+    req_b = _request("Unrelated Question B.", model="gpt-4o")
+    err_b = _error(r.post(req_b))
+    assert err_b["type"] == SOFT
+    pid_b = err_b["pending_id"]
+
+    active["on"] = True
+    retry = r.post(retry_req)
+    assert retry.status_code == 402
+    assert r.sent == []
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        rows = db.execute(
+            "SELECT pending_id, model, status FROM pending_requests ORDER BY rowid"
+        ).fetchall()
+    assert rows == [(pid_a, "gpt-4o-mini", "consumed"), (pid_b, "gpt-4o", "pending")]
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize(
+    "cancel_reply",
+    ["[TPK: cancel max=1k_tokens] do this", "[TPK: allow=session max=1k_tokens] no"],
+    ids=["cancel_ceiling", "session_no_ceiling"],
+)
+@pytest.mark.parametrize("with_appended", [False, True], ids=["exact_retry", "appended_retry"])
+def test_dr2_r22_p3_appended_text_after_cancel_preserves_unspent_ceiling(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    reservations: str,
+    wrapped: bool,
+    cancel_reply: str,
+    with_appended: bool,
+):
+    """Exact and appended retries after merged cancel preserve unspent max=1k_tokens ceilings."""
+    import sqlite3
+    from contextlib import closing
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    first_req = _request("Shared report.", model="gpt-4o")
+    assert _error(r.post(first_req))["type"] == SOFT
+
+    lead_text = first_req["messages"][-1]["content"]
+    cancel_req = _merged_blocks_request(lead_text, cancel_reply, model="gpt-4o")
+    cancel_resp = r.post(cancel_req)
+    assert cancel_resp.status_code == 200
+    assert cancel_resp.headers.get("X-TokenPak-Guard") == "cancel"
+    assert r.sent == []
+
+    # Raise threshold to 50% so only the unspent 1k-token ceiling can block.
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+
+    if with_appended:
+        follow_req = _request(model="gpt-4o")
+        follow_req["messages"][-1]["content"] = [
+            {"type": "text", "text": lead_text},
+            {"type": "text", "text": cancel_reply},
+            {"type": "text", "text": "Translate."},
+        ]
+    else:
+        follow_req = cancel_req
+
+    follow_resp = r.post(follow_req)
+    assert follow_resp.status_code == 402
+    assert _error(follow_resp)["reason"] == "projected_exceeds_tip_ceiling"
+    assert r.sent == []
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        grants = db.execute("SELECT count(*) FROM context_approvals").fetchone()[0]
+    assert grants == 0
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+def test_dr2_r22_p4_retrying_negative_merged_reply_preserves_unrelated_hold(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, wrapped: bool
+):
+    """Retrying a negative merged reply [A, no] after opening unrelated B keeps B pending."""
+    import sqlite3
+    from contextlib import closing
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    req_a = _request("Question A.", model="gpt-4o")
+    err_a = _error(r.post(req_a))
+    assert err_a["type"] == SOFT
+    pid_a = err_a["pending_id"]
+
+    cancel_a = _merged_blocks_request(req_a["messages"][-1]["content"], "no", model="gpt-4o")
+    cancel_resp = r.post(cancel_a)
+    assert cancel_resp.status_code == 200
+    assert cancel_resp.headers.get("X-TokenPak-Guard") == "cancel"
+    assert r.sent == []
+
+    req_b = _request("Unrelated Question B.", model="gpt-4o")
+    err_b = _error(r.post(req_b))
+    assert err_b["type"] == SOFT
+    pid_b = err_b["pending_id"]
+
+    retry_cancel = r.post(cancel_a)
+    assert retry_cancel.status_code == 402
+    assert r.sent == []
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        rows = db.execute(
+            "SELECT pending_id, status FROM pending_requests ORDER BY rowid"
+        ).fetchall()
+    assert rows == [(pid_a, "discarded"), (pid_b, "pending")]
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("case", ["later_cancel", "approval_negative"])
+def test_dr2_r22_p5_appended_text_strips_all_historical_control_directives(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, wrapped: bool, case: str
+):
+    """Appending 'Translate.' strips later [TPK: cancel] and [TPK: allow=session] no blocks."""
+    import sqlite3
+    from contextlib import closing
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    req_a = _request("Shared report.", model="gpt-4o")
+    assert _error(r.post(req_a))["type"] == SOFT
+    lead_text = req_a["messages"][-1]["content"]
+
+    if case == "later_cancel":
+        reprompt_req = _merged_blocks_request(lead_text, "wait", model="gpt-4o")
+        assert r.post(reprompt_req).status_code == 402
+        cancel_blocks = [lead_text, "wait", "[TPK: cancel]"]
+    else:
+        cancel_blocks = [lead_text, "[TPK: allow=session] no"]
+
+    cancel_req = _request(model="gpt-4o")
+    cancel_req["messages"][-1]["content"] = [{"type": "text", "text": b} for b in cancel_blocks]
+    cancel_resp = r.post(cancel_req)
+    assert cancel_resp.status_code == 200
+    assert cancel_resp.headers.get("X-TokenPak-Guard") == "cancel"
+    assert r.sent == []
+
+    appended = _request(model="gpt-4o")
+    appended["messages"][-1]["content"] = [
+        {"type": "text", "text": b} for b in (*cancel_blocks, "Translate.")
+    ]
+    held_resp = r.post(appended)
+    assert held_resp.status_code == 402
+    assert r.sent == []
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        grants = db.execute("SELECT count(*) FROM context_approvals").fetchone()[0]
+    assert grants == 0
+
+    approve_resp = r.post(_request("yes", model="gpt-4o"))
+    assert approve_resp.status_code == 200
+    assert len(r.sent) == 1
+    assert b"[TPK:" not in r.sent[0]
+    assert b"Translate." in r.sent[0]
