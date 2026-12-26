@@ -47,13 +47,142 @@ class ResolvedAuthority:
 
 def is_non_background_block(blk: object) -> bool:
     """True for any user content block that is not background-only text."""
+    if isinstance(blk, str):
+        from .intent import human_text
+
+        return bool(human_text(blk))
     if not isinstance(blk, dict):
         return False
-    if blk.get("type", "text") in ("text", "input_text"):
+    if blk.get("type", "text") in ("text", "input_text", "output_text") and not (
+        blk.keys() - {"type", "text", "cache_control"}
+    ):
         from .intent import _typed
 
         return bool(_typed(blk))
     return True
+
+
+def _canonical_user_part(block: object) -> object | None:
+    """Canonical representation of one user content block, preserving modality and order.
+
+    Reuses ``usage_anchor``'s normalization conventions (text vs non-text part,
+    background-text removal, volatile ``cache_control`` exclusion via
+    ``usage_anchor._add``) without decoding media bytes or adding inference.
+    """
+    from .intent import human_text
+
+    if isinstance(block, str):
+        text = human_text(block)
+        return ["text", text] if text else None
+    if not isinstance(block, dict):
+        return None
+    btype = block.get("type", "text")
+    if btype in ("text", "input_text", "output_text") and not (
+        block.keys() - {"type", "text", "cache_control"}
+    ):
+        text = human_text(str(block.get("text") or ""))
+        return ["text", text] if text else None
+    return ["part", block]
+
+
+def trailing_user_indices(history: list[Any]) -> list[int]:
+    """Return the contiguous trailing run of ``role == 'user'`` message indices.
+
+    Stops at any intervening non-user message (e.g. ``assistant``), while
+    ignoring trailing non-user messages behind the last user turn (such as
+    system metadata messages).
+    """
+    last_u = max(
+        (i for i, m in enumerate(history) if isinstance(m, dict) and m.get("role") == "user"),
+        default=-1,
+    )
+    if last_u < 0:
+        return []
+    first_u = last_u
+    while (
+        first_u > 0
+        and isinstance(history[first_u - 1], dict)
+        and history[first_u - 1].get("role") == "user"
+    ):
+        first_u -= 1
+    return list(range(first_u, last_u + 1))
+
+
+def has_consecutive_user_prefix(body: bytes) -> bool:
+    """True when the request ends with 2+ consecutive user messages (split reply)."""
+    try:
+        from .usage_anchor import _shape
+
+        _, _, history = _shape(body)
+        return len(trailing_user_indices(history)) >= 2
+    except Exception:
+        return False
+
+
+def _user_parts_decomposition(
+    body: bytes,
+) -> Optional[tuple[list[Any], list[object], list[tuple[int, Optional[int], object]], list[int]]]:
+    """Return ``(earlier_meta, earlier_parts, trailing_parts, trailing_indices)`` or None.
+
+    Each entry in ``trailing_parts`` is ``(msg_idx, blk_idx_or_none, canonical_part)``
+    in exact canonical order across all consecutive trailing user messages.
+    """
+    try:
+        from .usage_anchor import _shape
+
+        parsed, _, history = _shape(body)
+        trailing = trailing_user_indices(history)
+        if not trailing:
+            return None
+        earlier_meta = [parsed.get("previous_response_id"), parsed.get("conversation")]
+        earlier_parts: list[object] = []
+        for idx in range(trailing[0]):
+            item = history[idx]
+            if not (isinstance(item, dict) and item.get("role") == "user"):
+                continue
+            content = item.get("content")
+            blocks = content if isinstance(content, list) else [content]
+            for blk in blocks:
+                part = _canonical_user_part(blk)
+                if part is not None:
+                    earlier_parts.append(part)
+        trailing_parts: list[tuple[int, Optional[int], object]] = []
+        for msg_idx in trailing:
+            content = history[msg_idx].get("content")
+            if isinstance(content, list):
+                for blk_idx, blk in enumerate(content):
+                    part = _canonical_user_part(blk)
+                    if part is not None:
+                        trailing_parts.append((msg_idx, blk_idx, part))
+            else:
+                part = _canonical_user_part(content)
+                if part is not None:
+                    trailing_parts.append((msg_idx, None, part))
+        return earlier_meta, earlier_parts, trailing_parts, trailing
+    except Exception:
+        return None
+
+
+def modality_turn_identity(body: bytes, *, up_to_trailing_part: Optional[int] = None) -> str:
+    """Modality-, order-, and representation-aware user-turn digest via ``usage_anchor._add``.
+
+    Reuses ``usage_anchor``'s iterative canonical content-tree hasher (stripping
+    volatile ``cache_control`` keys while preserving exact non-text structures
+    and part ordering). Equivalent merged and split consecutive user messages
+    produce the exact same digest.
+    """
+    from .usage_anchor import _add
+
+    decomp = _user_parts_decomposition(body)
+    if decomp is None:
+        return hashlib.sha256(body).hexdigest()
+    earlier_meta, earlier_parts, trailing_parts, _ = decomp
+    selected = (
+        trailing_parts[:up_to_trailing_part] if up_to_trailing_part is not None else trailing_parts
+    )
+    digest = hashlib.sha256()
+    _add(digest, [earlier_meta, [*earlier_parts, *(part for _, _, part in selected)]])
+    return digest.hexdigest()
 
 
 def latest_user_blocks(body: bytes) -> Optional[list[Any]]:
@@ -77,6 +206,21 @@ def latest_user_blocks(body: bytes) -> Optional[list[Any]]:
     except Exception:
         pass
     return None
+
+
+def tail_block_index(body: bytes, start: int) -> Optional[int]:
+    """Return the index of ``human_block(content, start)`` in the original unstripped body."""
+    if start < 0:
+        return None
+    blocks = latest_user_blocks(body)
+    if not blocks:
+        return None
+    from .intent import human_block
+
+    last = human_block(blocks, start)
+    if last is None:
+        return None
+    return next((i for i, b in enumerate(blocks) if b is last), None)
 
 
 def non_bg_reply_offset(body: bytes, raw_reply_at: int) -> int:
@@ -172,15 +316,68 @@ def block_turn(body: bytes, block_idx: int) -> str:
     return approval_turn(body, 0)
 
 
+def _split_prefix_text_turn(body: bytes, up_to_msg_idx: int) -> str:
+    """Return text ``approval_turn`` of ``body`` truncated through user message ``up_to_msg_idx``."""
+    try:
+        from tokenpak.core import shared_json
+
+        from ._gemini import guard_view
+        from .intent import _typed
+
+        parsed = guard_view(shared_json.read(body))
+        if not isinstance(parsed, dict):
+            return approval_turn(body, 0)
+        for field_name in ("messages", "input"):
+            history = parsed.get(field_name)
+            if not isinstance(history, list):
+                continue
+            users = [
+                m
+                for i, m in enumerate(history)
+                if i <= up_to_msg_idx and isinstance(m, dict) and m.get("role") == "user"
+            ]
+            if not users:
+                continue
+            contents = [u.get("content") for u in users]
+            blocks = [b for c in contents for b in (c if isinstance(c, list) else [c])]
+            texts = [t for t in map(_typed, blocks) if t]
+            earlier = [parsed.get("previous_response_id"), parsed.get("conversation")]
+            return hashlib.sha256(json.dumps([earlier, texts]).encode()).hexdigest()
+    except Exception:
+        pass
+    return approval_turn(body, 0)
+
+
 def superseded_lead_key(body: bytes, raw_reply_at: int) -> Optional[tuple[str, int]]:
-    """Return ``(lead_turn, non_bg_offset)`` for any merged reply (``raw_reply_at > 0``)."""
+    """Return ``(modality_prefix_turn, prefix_part_count)`` for a merged or directed split reply."""
+    decomp = _user_parts_decomposition(body)
     if raw_reply_at <= 0:
-        return None
+        if decomp is None:
+            return None
+        _, _, trailing_parts, trailing = decomp
+        if len(trailing) < 2:
+            return None
+        split_n = len(trailing) - 1
+        if strip_split_superseded_history(body, split_n)[0] is None:
+            return None
+        last_msg = trailing[-1]
+        prefix_count = sum(1 for msg_i, _, _ in trailing_parts if msg_i != last_msg)
+        if prefix_count <= 0:
+            return None
+        lead_turn = modality_turn_identity(body, up_to_trailing_part=prefix_count)
+        return (lead_turn, prefix_count) if lead_turn else None
     offset = non_bg_reply_offset(body, raw_reply_at)
     if offset <= 0:
         return None
-    lead_turn = media_lead_turn(body) or approval_turn(body, 0)
-    return (lead_turn, offset) if lead_turn else None
+    if decomp is None:
+        lead_turn = media_lead_turn(body) or approval_turn(body, 0)
+        return (lead_turn, offset) if lead_turn else None
+    _, _, trailing_parts, trailing = decomp
+    last_msg = trailing[-1]
+    earlier_trailing_count = sum(1 for msg_i, _, _ in trailing_parts if msg_i != last_msg)
+    prefix_count = earlier_trailing_count + offset
+    lead_turn = modality_turn_identity(body, up_to_trailing_part=prefix_count)
+    return (lead_turn, prefix_count) if lead_turn else None
 
 
 def resolve_saved_superseded_offset(
@@ -190,23 +387,208 @@ def resolve_saved_superseded_offset(
     identity_body: bytes,
     subagent: str,
 ) -> int:
-    """Return the largest persisted non-background offset (> 0) that fits ``identity_body``."""
+    """Return the largest persisted intra-message non-background offset (> 0) that fits ``identity_body``."""
     if not session_id or subagent:
         return 0
-    blocks = latest_user_blocks(identity_body)
-    if not blocks or sum(1 for blk in blocks if is_non_background_block(blk)) <= 1:
+    decomp = _user_parts_decomposition(identity_body)
+    if decomp is None:
         return 0
-    media_lead = media_lead_turn(identity_body)
-    lead_turn = media_lead or approval_turn(identity_body, 0)
-    if not lead_turn:
+    _, _, trailing_parts, trailing = decomp
+    last_msg = trailing[-1]
+    earlier_trailing_count = sum(1 for msg_i, _, _ in trailing_parts if msg_i != last_msg)
+    last_count = len(trailing_parts) - earlier_trailing_count
+    if last_count <= 1:
         return 0
-    if not media_lead and approval_turn(identity_body) == lead_turn:
+    entries = approvals.superseded_lead_entries(scope_key(session_id, "", headers))
+    if not entries:
         return 0
-    offsets = approvals.superseded_reply_offsets(scope_key(session_id, "", headers), lead_turn)
-    for offset in offsets:
-        if raw_reply_index(identity_body, offset) > 0:
+    for offset in range(last_count - 1, 0, -1):
+        prefix_count = earlier_trailing_count + offset
+        prefix_turn = modality_turn_identity(identity_body, up_to_trailing_part=prefix_count)
+        if (
+            f"superseded_lead:{prefix_turn}:{prefix_count}" in entries
+            or f"superseded_lead:{prefix_turn}:{offset}" in entries
+        ) and raw_reply_index(identity_body, offset) > 0:
             return offset
     return 0
+
+
+def resolve_split_superseded(
+    approvals: ContextApprovals,
+    session_id: str,
+    headers: dict[str, str],
+    identity_body: bytes,
+    subagent: str,
+) -> int:
+    """Return the count of superseded earlier consecutive trailing user messages (> 0), else 0."""
+    if not session_id or subagent:
+        return 0
+    decomp = _user_parts_decomposition(identity_body)
+    if decomp is None:
+        return 0
+    _, _, trailing_parts, trailing = decomp
+    if len(trailing) < 2:
+        return 0
+    entries = approvals.superseded_lead_entries(scope_key(session_id, "", headers))
+    if not entries:
+        return 0
+    # Check any prefix ending at an earlier trailing user message boundary.
+    for msg_pos in range(len(trailing) - 1, 0, -1):
+        boundary_msg = trailing[msg_pos]
+        prefix_count = sum(1 for msg_i, _, _ in trailing_parts if msg_i < boundary_msg)
+        if prefix_count <= 0:
+            continue
+        prefix_turn = modality_turn_identity(identity_body, up_to_trailing_part=prefix_count)
+        if f"superseded_lead:{prefix_turn}:{prefix_count}" in entries:
+            return len(trailing) - 1
+    return 0
+
+
+def strip_split_superseded_history(
+    body: bytes, split_msg_count: int
+) -> tuple[Optional[bytes], tuple[tuple[int, TIPDirective], ...]]:
+    """Strip leading ``[TPK: ...]`` directives from earlier consecutive trailing user messages."""
+    if split_msg_count <= 0 or not body:
+        return None, ()
+    try:
+        from tokenpak.core import shared_json
+
+        from ._gemini import guard_view
+        from .directive import parse_directive
+
+        parsed = shared_json.read(body, "replace")
+        if not isinstance(parsed, dict):
+            return None, ()
+        view = guard_view(parsed)
+        found = False
+        for field_name in ("messages", "input"):
+            history = view.get(field_name)
+            if not isinstance(history, list):
+                continue
+            trailing = trailing_user_indices(history)
+            if len(trailing) <= split_msg_count:
+                continue
+            for msg_idx in trailing[:split_msg_count]:
+                content = history[msg_idx].get("content")
+                if isinstance(content, str):
+                    if parse_directive(content)[0] is not None:
+                        found = True
+                        break
+                elif isinstance(content, list):
+                    for blk in content:
+                        if isinstance(blk, dict) and blk.get("type", "text") in (
+                            "text",
+                            "input_text",
+                        ):
+                            if parse_directive(str(blk.get("text") or ""))[0] is not None:
+                                found = True
+                                break
+                    if found:
+                        break
+            if found:
+                break
+        if not found:
+            return None, ()
+
+        own = json.loads(body.decode("utf-8", errors="replace"))
+        own_view = guard_view(own)
+        for field_name in ("messages", "input"):
+            history = own_view.get(field_name)
+            if not isinstance(history, list):
+                continue
+            trailing = trailing_user_indices(history)
+            if len(trailing) <= split_msg_count:
+                continue
+            removed: list[tuple[int, TIPDirective]] = []
+            slot_seq = 0
+            for msg_idx in trailing[:split_msg_count]:
+                msg = history[msg_idx]
+                content = msg.get("content")
+                if isinstance(content, str):
+                    d, rest = parse_directive(content)
+                    if d is not None:
+                        msg["content"] = rest
+                        removed.append((-(10 + slot_seq), replace(d)))
+                        slot_seq += 1
+                elif isinstance(content, list):
+                    for blk in content:
+                        if isinstance(blk, dict) and blk.get("type", "text") in (
+                            "text",
+                            "input_text",
+                        ):
+                            d, rest = parse_directive(str(blk.get("text") or ""))
+                            if d is not None:
+                                blk["text"] = rest
+                                removed.append((-(10 + slot_seq), replace(d)))
+                                slot_seq += 1
+            if removed:
+                return json.dumps(own).encode("utf-8"), tuple(removed)
+    except Exception:
+        pass
+    return None, ()
+
+
+def extract_split_unspent_ceilings(
+    approvals: ContextApprovals,
+    approval_key: str,
+    session_id: str,
+    subagent: str,
+    id_body: bytes,
+    split_msg_count: int,
+) -> Optional[TIPDirective]:
+    """Preserve unspent spending ceilings from superseded earlier consecutive user messages."""
+    if split_msg_count <= 0 or not id_body:
+        return None
+    try:
+        from tokenpak.core import shared_json
+
+        from ._gemini import guard_view
+        from .directive import parse_directive
+
+        parsed = shared_json.read(id_body, "replace")
+        if not isinstance(parsed, dict):
+            return None
+        view = guard_view(parsed)
+        merged: Optional[TIPDirective] = None
+        for field_name in ("messages", "input"):
+            history = view.get(field_name)
+            if not isinstance(history, list):
+                continue
+            trailing = trailing_user_indices(history)
+            if len(trailing) <= split_msg_count:
+                continue
+            for msg_idx in trailing[:split_msg_count]:
+                content = history[msg_idx].get("content")
+                directives: list[TIPDirective] = []
+                if isinstance(content, str):
+                    d, _ = parse_directive(content)
+                    if d is not None:
+                        directives.append(d)
+                elif isinstance(content, list):
+                    for blk in content:
+                        if isinstance(blk, dict) and blk.get("type", "text") in (
+                            "text",
+                            "input_text",
+                        ):
+                            d, _ = parse_directive(str(blk.get("text") or ""))
+                            if d is not None:
+                                directives.append(d)
+                for d in directives:
+                    ceiling = non_approving_ceilings(d)
+                    if ceiling is None:
+                        continue
+                    mturn = (
+                        (subagent + _split_prefix_text_turn(id_body, msg_idx))
+                        if session_id
+                        else (subagent + approval_fingerprint(id_body))
+                    )
+                    if approvals.reply_used(approval_key, mturn):
+                        continue
+                    merged = merge_constraints(merged, ceiling)
+            break
+        return merged
+    except Exception:
+        return None
 
 
 def non_approving_constraints(tip: Optional[TIPDirective]) -> Optional[TIPDirective]:
@@ -377,15 +759,14 @@ def strip_superseded_history(
     raw_saved_at: int,
     *,
     start_idx: int = 0,
+    tail_idx: Optional[int] = None,
 ) -> tuple[Optional[bytes], tuple[tuple[int, TIPDirective], ...]]:
     """Strip all leading ``[TPK: ...]`` directives in historical blocks before the current tail.
 
-    Scans ``start_idx <= idx < last_idx`` where ``last_idx`` is the current tail
-    block at or after ``raw_saved_at`` (falling back to ``raw_saved_at`` when no
-    tail exists). Used both for recovered superseded turns (``start_idx=0``) and
-    for stripping interior acting controls behind a verified reply boundary
-    (``start_idx=raw_reply_at``) so neither expired-hold reparsing nor appended
-    replies can leak interior directives upstream.
+    Scans ``start_idx <= idx < last_idx`` where ``last_idx`` is ``tail_idx`` when
+    computed on the original unstripped body (preventing a directive-only tail
+    from collapsing onto an interior block), otherwise ``human_block(content, raw_saved_at)``
+    (falling back to ``raw_saved_at`` when no tail exists).
     """
     if raw_saved_at <= 0 or not body:
         return None, ()
@@ -395,6 +776,16 @@ def strip_superseded_history(
         from ._gemini import guard_view
         from .directive import parse_directive
         from .intent import human_block
+
+        def _limit(content: list[Any]) -> int:
+            if tail_idx is not None:
+                return min(tail_idx, len(content))
+            last = human_block(content, raw_saved_at)
+            return (
+                next((i for i, b in enumerate(content) if b is last), raw_saved_at)
+                if last is not None
+                else min(raw_saved_at, len(content))
+            )
 
         parsed = shared_json.read(body, "replace")
         if not isinstance(parsed, dict):
@@ -409,12 +800,7 @@ def strip_superseded_history(
                 if isinstance(item, dict) and item.get("role") == "user":
                     content = item.get("content")
                     if isinstance(content, list):
-                        last = human_block(content, raw_saved_at)
-                        limit = (
-                            next((i for i, b in enumerate(content) if b is last), raw_saved_at)
-                            if last is not None
-                            else min(raw_saved_at, len(content))
-                        )
+                        limit = _limit(content)
                         for idx in range(start_idx, limit):
                             blk = content[idx]
                             if isinstance(blk, dict) and blk.get("type", "text") in (
@@ -440,12 +826,7 @@ def strip_superseded_history(
                 if isinstance(item, dict) and item.get("role") == "user":
                     content = item.get("content")
                     if isinstance(content, list):
-                        last = human_block(content, raw_saved_at)
-                        limit = (
-                            next((i for i, b in enumerate(content) if b is last), raw_saved_at)
-                            if last is not None
-                            else min(raw_saved_at, len(content))
-                        )
+                        limit = _limit(content)
                         removed: list[tuple[int, TIPDirective]] = []
                         for idx in range(start_idx, limit):
                             blk = content[idx]

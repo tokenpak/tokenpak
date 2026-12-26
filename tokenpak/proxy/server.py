@@ -4148,12 +4148,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 is_streaming = _url_is_streaming or _body_requests_stream(body)
                             except Exception:
                                 is_streaming = _url_is_streaming
-                        elif _sg_ctx.cross_merged_directive is not None:
-                            # Cross-model merged reply recognized a specific [TPK:] directive:
-                            # strip that exact directive from the transformed body structure
-                            # (even if expired-hold fallback reset reply_at to 0 or transforms
-                            # shifted/collapsed earlier blocks). Fail closed if removal is
-                            # missing, ambiguous, incomplete, or yields invalid JSON / model.
+                        elif (
+                            _sg_ctx.cross_merged_removed
+                            or _sg_ctx.cross_merged_directive is not None
+                        ):
+                            # Cross-model merged reply recognized control directive(s)
+                            # via the shared _strip_inbound_detailed sweep (including
+                            # interior controls behind verified_reply_at): strip every
+                            # newly-recognized directive not already stripped in Phase 1.
+                            # Fail closed if any removal is missing, ambiguous,
+                            # incomplete, or yields invalid JSON / model.
+                            from tokenpak.proxy.tokenpak_guard.directive import (
+                                _directive_identity as _cross_dir_id,
+                            )
                             from tokenpak.proxy.tokenpak_guard.directive import (
                                 _strip_expected_merged_directive,
                             )
@@ -4161,56 +4168,85 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 reply_start as _cross_reply_start,
                             )
 
-                            _tx_at = (
-                                _cross_reply_start(body, _sg_ctx.cross_merged_held_blob)
-                                if _sg_ctx.cross_merged_held_blob
-                                else 0
-                            )
-                            _cross_stripped = _strip_expected_merged_directive(
-                                body,
-                                _sg_ctx.cross_merged_directive,
-                                reply_at=_tx_at,
-                            )
-                            if _cross_stripped is None:
-                                from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
-
-                                self._write_guard_outcome(
-                                    _fail_closed_outcome(
-                                        ValueError(
-                                            "could not safely strip merged control directive from transformed body"
-                                        )
-                                    ),
-                                    body,
-                                    target_url,
+                            _cross_entries = (
+                                _sg_ctx.cross_merged_removed
+                                if _sg_ctx.cross_merged_removed
+                                else (
+                                    ((_sg_ctx.reply_at, _sg_ctx.cross_merged_directive),)
+                                    if _sg_ctx.cross_merged_directive is not None
+                                    else ()
                                 )
-                                return
-                            body = _cross_stripped
-                            _sg_anchor_body = body
-                            _directive_stripped = True
-                            if (
-                                _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP)
-                                and Transform.TPK_DIRECTIVE_STRIP not in _applied_transforms
-                            ):
-                                _applied_transforms.append(Transform.TPK_DIRECTIVE_STRIP)
-                            _sg_guard_model, _sg_strip_bad = _canonical_guard_model(
-                                body, target_url, strict=True
                             )
-                            _logged_model = (
-                                _sg_guard_model or request_model(target_url, "") or "unknown"
-                            )
-                            if _sg_strip_bad:
-                                from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
-
-                                self._write_guard_outcome(
-                                    _fail_closed_outcome(
-                                        ValueError(
-                                            "body after cross-model directive strip is invalid JSON or has a malformed model field"
-                                        )
-                                    ),
-                                    body,
-                                    target_url,
+                            _inbound_stripped_set = set(_sg_ctx.inbound_stripped)
+                            _cross_pending = [
+                                (_slot, _dir)
+                                for _slot, _dir in _cross_entries
+                                if (_slot, _cross_dir_id(_dir)) not in _inbound_stripped_set
+                            ]
+                            if _cross_pending:
+                                _tx_at = (
+                                    _cross_reply_start(body, _sg_ctx.cross_merged_held_blob)
+                                    if _sg_ctx.cross_merged_held_blob
+                                    else 0
                                 )
-                                return
+                                _cross_next = body
+                                for _slot, _dir in _cross_pending:
+                                    _strip_at = (
+                                        _tx_at
+                                        if (
+                                            _sg_ctx.verified_reply_at > 0
+                                            and _slot >= _sg_ctx.verified_reply_at
+                                        )
+                                        else 0
+                                    )
+                                    _cross_stripped = _strip_expected_merged_directive(
+                                        _cross_next,
+                                        _dir,
+                                        reply_at=_strip_at,
+                                    )
+                                    if _cross_stripped is None:
+                                        from tokenpak.proxy.tokenpak_guard import (
+                                            _fail_closed_outcome,
+                                        )
+
+                                        self._write_guard_outcome(
+                                            _fail_closed_outcome(
+                                                ValueError(
+                                                    "could not safely strip merged control directive from transformed body"
+                                                )
+                                            ),
+                                            body,
+                                            target_url,
+                                        )
+                                        return
+                                    _cross_next = _cross_stripped
+                                body = _cross_next
+                                _sg_anchor_body = body
+                                _directive_stripped = True
+                                if (
+                                    _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP)
+                                    and Transform.TPK_DIRECTIVE_STRIP not in _applied_transforms
+                                ):
+                                    _applied_transforms.append(Transform.TPK_DIRECTIVE_STRIP)
+                                _sg_guard_model, _sg_strip_bad = _canonical_guard_model(
+                                    body, target_url, strict=True
+                                )
+                                _logged_model = (
+                                    _sg_guard_model or request_model(target_url, "") or "unknown"
+                                )
+                                if _sg_strip_bad:
+                                    from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
+
+                                    self._write_guard_outcome(
+                                        _fail_closed_outcome(
+                                            ValueError(
+                                                "body after cross-model directive strip is invalid JSON or has a malformed model field"
+                                            )
+                                        ),
+                                        body,
+                                        target_url,
+                                    )
+                                    return
                 except Exception as _sg_cross_exc:
                     from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
 
@@ -4396,6 +4432,61 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if isinstance(_sg_bodies, _sg_mod.GuardOutcome):
                     self._write_accounting_block(_sg_bodies)
                     return
+
+            # ── Reconcile expired-hold reroute bypass after final-model hold lookup ──
+            # When a model-switching hook or wrapped lookup matches an expired hold
+            # after the initial reroute check, historical leading directives before
+            # verified_reply_at must never retain reroute bypass authority.
+            _sg_late_expired_start = (
+                _sg_bodies.verified_reply_at
+                if (
+                    _sg_custom_evaluate is not None
+                    and _sg_bodies.inbound_hold_expired
+                    and _sg_bodies.verified_reply_at > 0
+                )
+                else (
+                    _sg_ctx.verified_reply_at
+                    if (
+                        _sg_custom_evaluate is None
+                        and _sg_ctx is not None
+                        and (_sg_ctx.expired_to_discard or _sg_ctx.late_pending is not None)
+                        and _sg_ctx.verified_reply_at > 0
+                    )
+                    else 0
+                )
+            )
+            if (
+                _sg_late_expired_start > 0
+                and not _is_guard_replay
+                and (
+                    _reroute_enforced is not None
+                    or "X-TokenPak-Reroute-Bypassed" in _reroute_response_headers
+                )
+            ):
+                try:
+                    from tokenpak.proxy.reroute import (
+                        _approved_once as _rr_recheck_once,
+                    )
+                    from tokenpak.proxy.reroute import (
+                        has_reroute_skip_directive as _rr_recheck_skip,
+                    )
+
+                    _sg_rr_raw = (
+                        _sg_orig
+                        if _sg_custom_evaluate is not None
+                        else (_reroute_pre_sg_body or _sg_received)
+                    )
+                    _sg_rr_json = shared_json.read(_sg_rr_raw, "replace")
+                    if isinstance(_sg_rr_json, dict):
+                        if not _rr_recheck_skip(_sg_rr_json, start=_sg_late_expired_start):
+                            _reroute_response_headers.pop("X-TokenPak-Reroute-Bypassed", None)
+                            if _reroute_enforced is not None:
+                                _reroute_pause = True
+                                _retry_policy.approved_once = bool(
+                                    _rr_recheck_once(_sg_rr_json, start=_sg_late_expired_start)
+                                )
+                except Exception:
+                    pass
 
             # ── Enforced reroute: a mandatory limit answers first, then the pause ──
             # A paused request goes no further, so it takes no approval or spend.
@@ -5285,6 +5376,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 }
             ).encode()
             err_body = _note_used_approval(err_body, _sg_approval_used)
+            self._release_request_holds()
             self.send_response(503)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(err_body)))

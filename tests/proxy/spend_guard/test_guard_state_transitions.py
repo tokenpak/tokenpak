@@ -741,3 +741,632 @@ def test_inv2_inv3_inv4_inv5_matrix_representation_and_surviving_ceilings(
     assert _error(appended_resp)["reason"] == "projected_exceeds_tip_ceiling"
     assert r.sent == []
     assert not r.rows("context_approvals", "remaining_cost")
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 23 + Modality-Aware Identity + Estimate-Only Immutability
+# ---------------------------------------------------------------------------
+
+
+def _table_snapshot(db_path: Path) -> dict[str, list[tuple[Any, ...]]]:
+    """Capture exact rows of all durable guard state tables (excluding audit log)."""
+    tables = ("pending_requests", "expired_approval_uses", "context_approvals")
+    snap: dict[str, list[tuple[Any, ...]]] = {}
+    with closing(sqlite3.connect(db_path)) as db:
+        existing = {
+            row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        for table in tables:
+            if table in existing:
+                snap[table] = db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+            else:
+                snap[table] = []
+    return snap
+
+
+def _png_block(tag: str, *, format: str = "chat") -> dict[str, Any]:
+    """Build a synthetic image content block distinct per ``tag``."""
+    import base64
+
+    from .media_fixtures import synthetic_image
+
+    raw = bytearray(base64.b64decode(synthetic_image("png", 1024, 1024, 4096)))
+    marker = tag.encode("utf-8")[:32]
+    raw[-len(marker) :] = marker
+    b64 = base64.b64encode(bytes(raw)).decode("ascii")
+    if format == "responses":
+        return {"type": "input_image", "image_url": f"data:image/png;base64,{b64}"}
+    return {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": b64},
+    }
+
+
+def _doc_block(filename: str, payload: str) -> dict[str, Any]:
+    import base64
+
+    return {
+        "type": "document",
+        "title": filename,
+        "source": {
+            "type": "base64",
+            "media_type": "application/pdf",
+            "data": base64.b64encode(
+                f"%PDF-1.4\n1 0 obj << /Type /Pages /Count 2 >> % {payload}\n%%EOF".encode()
+            ).decode("ascii"),
+        },
+    }
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize(
+    "reply_kind",
+    ["yes_split", "allow_once_split", "no_merged", "cancel_merged"],
+)
+def test_dr2_r23_p1_expired_hold_ownership_never_transfers_to_replacement(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, reply_kind: str
+):
+    """P1-1: Expired hold ownership must never transfer to a concurrent replacement B."""
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    _wrap_evaluate(monkeypatch)
+
+    model = "gpt-4o-mini"
+    ready: list[bool] = []
+    replaced: list[tuple[int, int, str]] = []
+
+    def hook(body: bytes, *args: Any):
+        if ready:
+            ready.clear()
+            c_resp = r.post(_reply_msg("no", model))
+            b_resp = r.post(_request("Replacement report B.", model=model))
+            replaced.append((c_resp.status_code, b_resp.status_code, _error(b_resp)["pending_id"]))
+        return body, 100, 100, 0
+
+    r = rig(hook)
+    held_a = _request("Expired report A.", model=model)
+    first = _error(r.post(held_a))["pending_id"]
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute(
+            "UPDATE pending_requests SET expires_at = ? WHERE pending_id = ?",
+            (time.time() - 60, first),
+        )
+        db.commit()
+
+    if reply_kind == "yes_split":
+        reply_req = _reply_msg("yes", model)
+    elif reply_kind == "allow_once_split":
+        reply_req = _reply_msg("[TPK: allow=once] go", model)
+    elif reply_kind == "no_merged":
+        reply_req = _merged_blocks_request(held_a["messages"][-1]["content"], "no", model=model)
+    else:
+        reply_req = _merged_blocks_request(
+            held_a["messages"][-1]["content"], "[TPK: cancel]", model=model
+        )
+
+    ready.append(True)
+    resp = r.post(reply_req)
+    assert len(replaced) == 1 and replaced[0][:2] == (200, 402)
+    second = replaced[0][2]
+    assert second != first
+    assert r.sent == []
+    rows = {item[0]: item[2] for item in _pending_rows(r, model)}
+    assert rows == {first: "discarded", second: "pending"}, (reply_kind, rows)
+    if reply_kind in ("yes_split", "allow_once_split"):
+        assert resp.status_code == 402
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize(
+    "case_kind",
+    [
+        "different_image_only",
+        "same_text_different_attachment",
+        "ordered_multimodal_parts",
+        "changed_artifact_revision",
+        "text_only_vs_text_plus_media",
+    ],
+)
+def test_dr2_r23_p2_modality_aware_identity_isolates_settled_approvals(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    wrapped: bool,
+    reservations: str,
+    case_kind: str,
+):
+    """P1-2 + Modality-aware identity: settled multimodal approval never releases distinct hold."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "1")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    r = rig()
+    model = "claude-opus-5-5"
+    img_a = _png_block("image-alpha")
+    img_b = _png_block("image-beta")
+    doc_v1 = _doc_block("quarterly.pdf", "rev-1-initial")
+    doc_v2 = _doc_block("quarterly.pdf", "rev-2-updated")
+    pad = "Background context text for modality hold test. " * 2600
+    prefix_msgs: list[dict[str, Any]] = [
+        {"role": "user", "content": pad},
+        {"role": "assistant", "content": "ok"},
+    ]
+
+    if case_kind == "different_image_only":
+        blocks_a: list[Any] = [img_a]
+        blocks_b: list[Any] = [img_b]
+    elif case_kind == "same_text_different_attachment":
+        blocks_a = [{"type": "text", "text": "Inspect this file."}, img_a]
+        blocks_b = [{"type": "text", "text": "Inspect this file."}, img_b]
+    elif case_kind == "ordered_multimodal_parts":
+        blocks_a = [img_a, img_b]
+        blocks_b = [img_b, img_a]
+    elif case_kind == "changed_artifact_revision":
+        blocks_a = [doc_v1]
+        blocks_b = [doc_v2]
+    else:
+        blocks_a = [{"type": "text", "text": "Summarize this."}]
+        blocks_b = [{"type": "text", "text": "Summarize this."}, img_a]
+
+    req_a = {
+        "model": model,
+        "max_tokens": 16,
+        "messages": [*prefix_msgs, {"role": "user", "content": blocks_a}],
+    }
+    err_a = _error(r.post(req_a))
+    assert err_a["type"] == SOFT
+    pid_a = err_a["pending_id"]
+
+    # Approve hold A using merged representation.
+    approve_a_merged = {
+        "model": model,
+        "max_tokens": 16,
+        "messages": [
+            *prefix_msgs,
+            {"role": "user", "content": [*blocks_a, {"type": "text", "text": "yes"}]},
+        ],
+    }
+    ok_a = r.post(approve_a_merged)
+    assert ok_a.status_code == 200
+    assert len(r.sent) == 1
+
+    # Hold distinct multimodal request B.
+    req_b = {
+        "model": model,
+        "max_tokens": 16,
+        "messages": [*prefix_msgs, {"role": "user", "content": blocks_b}],
+    }
+    err_b = _error(r.post(req_b))
+    assert err_b["type"] == SOFT
+    pid_b = err_b["pending_id"]
+    assert pid_b != pid_a
+
+    # Retry A's approval in split two-user-message representation -> MUST NOT release B!
+    r.sent.clear()
+    retry_a_split = {
+        "model": model,
+        "max_tokens": 16,
+        "messages": [
+            *prefix_msgs,
+            {"role": "user", "content": blocks_a},
+            {"role": "user", "content": "yes"},
+        ],
+    }
+    retry_resp = r.post(retry_a_split)
+    assert retry_resp.status_code == 402
+    assert r.sent == []
+    rows = {item[0]: item[2] for item in _pending_rows(r, model)}
+    assert rows == {pid_a: "consumed", pid_b: "pending"}
+
+
+def test_modality_turn_identity_unit_all_six_cases():
+    """Unit check for all six modality-aware identity requirements (a)-(f)."""
+    from tokenpak.proxy.tokenpak_guard._transition import modality_turn_identity
+
+    img_a = _png_block("unit-a")
+    img_b = _png_block("unit-b")
+    img_a_cached = {**img_a, "cache_control": {"type": "ephemeral"}}
+    doc_v1 = _doc_block("spec.pdf", "revision-1")
+    doc_v2 = _doc_block("spec.pdf", "revision-2")
+    audio_a = {"type": "input_audio", "input_audio": {"data": "QUFB", "format": "wav"}}
+    tool_a = {"type": "tool_use", "id": "t1", "name": "read", "input": {"path": "a.py"}}
+    reminder = {"type": "text", "text": "<system-reminder>bg</system-reminder>"}
+
+    def w(msgs: list[dict[str, Any]], field: str = "messages") -> bytes:
+        return json.dumps({"model": "gpt-4o", field: msgs}).encode()
+
+    # (a) Different image-only inputs
+    assert modality_turn_identity(w([{"role": "user", "content": [img_a]}])) != (
+        modality_turn_identity(w([{"role": "user", "content": [img_b]}]))
+    )
+    # (b) Identical text with different attachments
+    assert modality_turn_identity(
+        w([{"role": "user", "content": [{"type": "text", "text": "Inspect"}, img_a]}])
+    ) != modality_turn_identity(
+        w([{"role": "user", "content": [{"type": "text", "text": "Inspect"}, img_b]}])
+    )
+    # (c) Ordered multimodal content parts (order is material)
+    assert modality_turn_identity(w([{"role": "user", "content": [img_a, img_b]}])) != (
+        modality_turn_identity(w([{"role": "user", "content": [img_b, img_a]}]))
+    )
+    assert modality_turn_identity(
+        w([{"role": "user", "content": [{"type": "text", "text": "Q"}, img_a]}])
+    ) != modality_turn_identity(
+        w([{"role": "user", "content": [img_a, {"type": "text", "text": "Q"}]}])
+    )
+    # (d) Changed artifact revisions (same filename & media_type, changed content)
+    assert modality_turn_identity(w([{"role": "user", "content": [doc_v1]}])) != (
+        modality_turn_identity(w([{"role": "user", "content": [doc_v2]}]))
+    )
+    # (e) Equivalent representations (merged vs split, cache_control, reminder, input_text)
+    merged = w([{"role": "user", "content": [img_a, {"type": "text", "text": "yes"}]}])
+    split_str = w([{"role": "user", "content": [img_a]}, {"role": "user", "content": "yes"}])
+    split_blk = w(
+        [
+            {"role": "user", "content": [reminder, img_a_cached]},
+            {"role": "user", "content": [{"type": "input_text", "text": "yes\n"}]},
+        ],
+        field="input",
+    )
+    assert modality_turn_identity(merged) == modality_turn_identity(split_str)
+    assert modality_turn_identity(merged) == modality_turn_identity(split_blk)
+    # (f) Distinct requests with superficially identical text
+    text_only = modality_turn_identity(w([{"role": "user", "content": "Explain."}]))
+    for extra in (img_a, doc_v1, audio_a, tool_a):
+        with_part = modality_turn_identity(
+            w([{"role": "user", "content": [{"type": "text", "text": "Explain."}, extra]}])
+        )
+        assert with_part != text_only
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r23_p3_split_retry_preserves_unspent_ceiling_and_strips_lead_directive(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, reservations: str
+):
+    """P1-3: Splitting a settled merged reply into two user messages keeps the ceiling & strips [TPK:]."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    r = rig()
+    model = "gpt-4o"
+    lead_req = _request("[TPK: max=1k_tokens] Shared report.", model=model)
+    err = _error(r.post(lead_req))
+    assert err["type"] == SOFT
+    assert err["reason"] == "projected_exceeds_tip_ceiling"
+
+    lead_text = lead_req["messages"][-1]["content"]
+    merged_ok = _merged_blocks_request(lead_text, "[TPK: allow=once] go", model=model)
+    resp_ok = r.post(merged_ok)
+    assert resp_ok.status_code == 200
+    assert len(r.sent) == 1
+
+    # Retry using two consecutive user messages instead of merged blocks.
+    r.sent.clear()
+    split_retry = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *lead_req["messages"],
+            {"role": "user", "content": "[TPK: allow=once] go"},
+        ],
+    }
+    resp_split = r.post(split_retry)
+    assert resp_split.status_code == 402
+    assert _error(resp_split)["reason"] == "projected_exceeds_tip_ceiling"
+    assert r.sent == []
+    # Verify any stored hold blob contains zero [TPK: directives.
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+    store = PendingStore(str(r.dir / "guard.db"))
+    latest = store.latest_hold("sess-1", model=model, headers={})
+    if latest is not None:
+        assert b"[TPK:" not in latest.raw_request_blob
+
+    # Also verify split-approve -> split-retry symmetry on a fresh ceiling hold.
+    assert r.post(_reply_msg("no", model)).status_code == 200
+    r.sent.clear()
+    lead_req2 = _request("[TPK: max=1k_tokens] Second shared report.", model=model)
+    assert _error(r.post(lead_req2))["reason"] == "projected_exceeds_tip_ceiling"
+    split_approve = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *lead_req2["messages"],
+            {"role": "user", "content": "[TPK: allow=once] proceed"},
+        ],
+    }
+    assert r.post(split_approve).status_code == 200
+    assert len(r.sent) == 1
+    r.sent.clear()
+    split_retry2 = r.post(split_approve)
+    assert split_retry2.status_code == 402
+    assert _error(split_retry2)["reason"] == "projected_exceeds_tip_ceiling"
+    assert r.sent == []
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("switched", [False, True], ids=["same_model", "model_switch"])
+def test_dr2_r23_p4_expired_reroute_skip_cannot_bypass_enforce_same_or_switched(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, switched: bool
+):
+    """P1-4: Expired [TPK: reroute=skip] Q followed by 'next' must pause in all 4 cells."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MIN_HISTORY_TOKENS", "100")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MIN_SAVINGS_USD", "0")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MIN_SAVINGS_PCT", "1")
+
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, target_model="gpt-4o") if switched else None)
+
+    hold_model = "gpt-4o"
+    send_model = "gpt-4o-mini" if switched else "gpt-4o"
+
+    # Build a multi-turn request large enough to trigger both spend guard hold & reroute enforce.
+    first_req = _request("[TPK: reroute=skip] Original question Q.", model=hold_model)
+    first_err = _error(r.post(first_req))
+    assert first_err["type"] == SOFT
+    hold_pid = first_err["pending_id"]
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute(
+            "UPDATE pending_requests SET expires_at = ? WHERE pending_id = ?",
+            (time.time() - 60, hold_pid),
+        )
+        db.commit()
+
+    active["on"] = switched
+    follow = _merged_blocks_request(
+        first_req["messages"][-1]["content"],
+        "next",
+        model=send_model,
+    )
+    resp = r.post(follow)
+    assert resp.status_code == 402
+    assert _error(resp)["type"] == "tokenpak_reroute_recommended"
+    assert resp.headers.get("X-TokenPak-Reroute-Bypassed") != "true"
+    assert r.sent == []
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("answer", ["no", "[TPK: cancel]"], ids=["no", "cancel_directive"])
+def test_dr2_r23_p5_split_two_message_cancel_retry_preserves_replacement_hold(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    wrapped: bool,
+    reservations: str,
+    answer: str,
+):
+    """P2-1: Retrying a settled two-message cancellation [A], [no/cancel] never discards B."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    r = rig()
+    model = "gpt-4o"
+    req_a = _request("Hold A report.", model=model)
+    pid_a = _error(r.post(req_a))["pending_id"]
+
+    split_cancel_a = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [*req_a["messages"], {"role": "user", "content": answer}],
+    }
+    c_resp = r.post(split_cancel_a)
+    assert c_resp.status_code == 200
+    assert c_resp.headers.get("X-TokenPak-Guard") == "cancel"
+    assert r.sent == []
+
+    req_b = _request("Hold B report.", model=model)
+    pid_b = _error(r.post(req_b))["pending_id"]
+    assert pid_b != pid_a
+
+    # Retry settled split cancellation of A -> must NOT discard B!
+    retry = r.post(split_cancel_a)
+    assert retry.status_code == 402
+    assert r.sent == []
+    rows = {item[0]: item[2] for item in _pending_rows(r, model)}
+    assert rows == {pid_a: "discarded", pid_b: "pending"}
+
+    # Positive control: fresh standalone cancellation still cancels B cleanly.
+    fresh = r.post(_reply_msg(answer, model))
+    assert fresh.status_code == 200
+    assert fresh.headers.get("X-TokenPak-Guard") == "cancel"
+    rows_after = {item[0]: item[2] for item in _pending_rows(r, model)}
+    assert rows_after == {pid_a: "discarded", pid_b: "discarded"}
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("tail_directive", ["[TPK: max=$1.00]", "[TPK: reason=review]"])
+def test_dr2_r23_p6_directive_only_tail_strips_interior_control(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, tail_directive: str
+):
+    """P2-2: Directive-only tail must not prevent interior [TPK: allow=once] cleanup."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    r = rig()
+    model = "gpt-4o"
+    first_req = _request("Question Q.", model=model)
+    pid = _error(r.post(first_req))["pending_id"]
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute(
+            "UPDATE pending_requests SET expires_at = ? WHERE pending_id = ?",
+            (time.time() - 60, pid),
+        )
+        db.commit()
+
+    # Raise threshold for reason=review so we also observe forwarded bytes cleanly.
+    if tail_directive == "[TPK: reason=review]":
+        monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+
+    lead_text = first_req["messages"][-1]["content"]
+    req = _request(model=model)
+    req["messages"][-1]["content"] = [
+        {"type": "text", "text": lead_text},
+        {"type": "text", "text": "[TPK: allow=once] yes"},
+        {"type": "text", "text": tail_directive},
+    ]
+    resp = r.post(req)
+    assert resp.status_code == 200
+    assert len(r.sent) == 1
+    assert b"[TPK:" not in r.sent[0]
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r23_p7_default_cross_model_expired_hold_strips_interior_approval(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, reservations: str
+):
+    """P2-3: Cross-model resolution on an expired hold sweeps interior directives."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, target_model="gpt-4o"))
+
+    hold_req = _request("Cross-model Q.", model="gpt-4o")
+    pid = _error(r.post(hold_req))["pending_id"]
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute(
+            "UPDATE pending_requests SET expires_at = ? WHERE pending_id = ?",
+            (time.time() - 60, pid),
+        )
+        db.commit()
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+    active["on"] = True
+    lead_text = hold_req["messages"][-1]["content"]
+    switched_req = _request(model="gpt-4o-mini")
+    switched_req["messages"][-1]["content"] = [
+        {"type": "text", "text": lead_text},
+        {"type": "text", "text": "[TPK: allow=once] yes"},
+        {"type": "text", "text": "next"},
+    ]
+    resp = r.post(switched_req)
+    assert resp.status_code == 200
+    assert len(r.sent) == 1
+    assert b"[TPK:" not in r.sent[0]
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize(
+    "scenario",
+    ["active_hold", "expired_hold", "settled_superseded", "switched_expired_hold"],
+)
+def test_estimate_only_immutability_zero_durable_writes_and_post_estimate_enforcement(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    wrapped: bool,
+    reservations: str,
+    scenario: str,
+):
+    """Estimate-only calls must perform ZERO durable writes to guard state tables."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    active = {"on": False}
+    switched = scenario == "switched_expired_hold"
+    r = rig(_model_switch_hook(active, target_model="gpt-4o") if switched else None)
+    hold_model = "gpt-4o-mini" if switched else "gpt-4o"
+    base_req = _request("Estimate immutability report.", model=hold_model)
+    first_err = _error(r.post(base_req))
+    assert first_err["type"] == SOFT
+    pid = first_err["pending_id"]
+    plain_lead = base_req["messages"][-1]["content"]
+    directed_lead = f"[TPK: allow=session max=1k_tokens] {plain_lead}"
+
+    if switched:
+        # Also create an unrelated active hold on gpt-4o before expiring mini so
+        # mini remains expired (not discarded) when the switched estimate arrives.
+        other_err = _error(r.post(_request("Unrelated GPT-4o report.", model="gpt-4o")))
+        assert other_err["type"] == SOFT
+
+    if scenario in ("expired_hold", "switched_expired_hold"):
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+            db.execute(
+                "UPDATE pending_requests SET expires_at = ? WHERE pending_id = ?",
+                (time.time() - 60, pid),
+            )
+            db.commit()
+    elif scenario == "settled_superseded":
+        # Settle hold A with a merged cancel so supersession state exists before estimate.
+        c_resp = r.post(_merged_blocks_request(directed_lead, "no", model=hold_model))
+        assert c_resp.status_code == 200
+        assert c_resp.headers.get("X-TokenPak-Guard") == "cancel"
+
+    if switched:
+        active["on"] = True
+
+    db_path = r.dir / "guard.db"
+    before = _table_snapshot(db_path)
+
+    est_req = _merged_blocks_request(
+        directed_lead,
+        "[TPK: estimate=on max=900k_tokens]",
+        model=hold_model,
+    )
+    est_resp = r.post(est_req)
+    assert est_resp.status_code == 200
+    assert est_resp.headers.get("X-TokenPak-Guard") == "estimate"
+    assert r.sent == []
+    assert "estimate" in r.audits
+
+    after = _table_snapshot(db_path)
+    assert after == before, f"estimate-only mutated durable tables in scenario={scenario}"
+
+    # Verify post-estimate enforcement: a subsequent real request still enforces restrictions
+    # and never revives superseded permissions.
+    if scenario == "settled_superseded":
+        monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+        real_follow = _request(model=hold_model)
+        real_follow["messages"][-1]["content"] = [
+            {"type": "text", "text": directed_lead},
+            {"type": "text", "text": "no"},
+            {"type": "text", "text": "Translate next."},
+        ]
+        follow_resp = r.post(real_follow)
+        assert follow_resp.status_code == 402
+        assert _error(follow_resp)["reason"] == "projected_exceeds_tip_ceiling"
+        assert r.sent == []
+        assert not r.rows("context_approvals", "remaining_cost")

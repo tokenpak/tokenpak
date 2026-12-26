@@ -404,17 +404,37 @@ class ContextApprovals:
                 (session_scope_key, f"superseded_lead:{lead_turn}:{reply_at}", time.time()),
             )
 
+    def superseded_lead_entries(self, session_scope_key: str) -> frozenset[str]:
+        """Return all recorded ``superseded_lead:*`` keys for ``session_scope_key`` (read-only)."""
+        if not session_scope_key:
+            return frozenset()
+        rows = _sqlite.query(
+            self.path,
+            "SELECT reply_hash FROM expired_approval_uses "
+            "WHERE scope_key = ? AND reply_hash LIKE 'superseded_lead:%'",
+            (session_scope_key,),
+            (_ensure_schema,),
+        )
+        return frozenset(
+            val
+            for row in rows
+            if isinstance(
+                (val := row[0] if not isinstance(row, sqlite3.Row) else row["reply_hash"]), str
+            )
+        )
+
     def superseded_reply_offsets(self, session_scope_key: str, lead_turn: str) -> tuple[int, ...]:
         """Return all recorded positive ``reply_at`` offsets for ``lead_turn``, largest first."""
         if not session_scope_key or not lead_turn:
             return ()
         prefix = f"superseded_lead:{lead_turn}:"
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT reply_hash FROM expired_approval_uses "
-                "WHERE scope_key = ? AND reply_hash LIKE ?",
-                (session_scope_key, f"{prefix}%"),
-            ).fetchall()
+        rows = _sqlite.query(
+            self.path,
+            "SELECT reply_hash FROM expired_approval_uses "
+            "WHERE scope_key = ? AND reply_hash LIKE ?",
+            (session_scope_key, f"{prefix}%"),
+            (_ensure_schema,),
+        )
         offsets: set[int] = set()
         for row in rows:
             raw = row[0] if not isinstance(row, sqlite3.Row) else row["reply_hash"]
