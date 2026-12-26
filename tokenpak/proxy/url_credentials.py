@@ -335,6 +335,21 @@ def classify_connection_class(
     return "unknown"
 
 
+def _is_subscription_request(headers: Mapping[str, str], target_url: str = "") -> bool:
+    """True for a request with a sign-in of Anthropic, OpenAI or ChatGPT.
+
+    Any host can serve ``/v1/responses``. The unknown token of another host, such as
+    the key of a configured gateway, is an API key and no sign-in.
+    """
+    if is_anthropic_oauth_headers(headers, target_url):
+        return True
+    if classify_connection_class(headers, target_url) != "subscription":
+        return False
+    from tokenpak.proxy.circuit_breaker import provider_from_url
+
+    return "://" not in target_url or provider_from_url(target_url) == "openai"
+
+
 #: Query parameters that carry a credential, in lower case and with ``_``.
 CREDENTIAL_QUERY_KEYS = frozenset(
     {
