@@ -20,6 +20,7 @@ import uuid
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 
@@ -2516,9 +2517,13 @@ class TestDR2Round3Regressions:
             "/v1/chat/completions%3Froute=blue",
             "/v1/messages%23part",
             "/v1/responses%3Bv=1",
+            "/v1/messages%20",
             "/v1beta/models/m:generateContent%3Fa=b",
             "/v1/messages%3Fa=/v1/messages/count_tokens",
             "/gateway%3Fa/v1/chat/completions",
+            # A gateway can mount the Gemini models at any prefix.
+            "/team/gateway/gemini-2.5-flash:generateContent",
+            "/team/gateway/eu/gemini-2.5-flash:streamGenerateContent",
         ):
             assert is_model_inference_target("POST", "https://gw.example.com" + path), path
         assert not is_model_inference_target(
@@ -3538,6 +3543,12 @@ class TestDR2Round6Regressions:
             assert json.loads(raw)["id"] == ft_id
             assert len(loopback_env.openai.recorded) == 1
             assert loopback_env.openai.recorded[0].path == f"/v1/models/{ft_id}"
+            # A client that encodes the ID gets the same answer, and its spelling is kept.
+            encoded = "/v1/models/" + quote(ft_id, safe="")
+            loopback_env.openai.recorded.clear()
+            status, _, raw = loopback_env.request("GET", encoded, headers=OPENAI_HEADERS)
+            assert status == 200, (encoded, raw)
+            assert [r.path for r in loopback_env.openai.recorded] == [encoded]
 
         # Malformed ft: IDs (missing base or trailing colon) remain rejected with 404.
         for bad_ft in ("ft:", "ft::x", "ft:x:"):
