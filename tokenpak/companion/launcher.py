@@ -333,8 +333,10 @@ def _resolve_proxy(*, inherited_base_url: str | None) -> tuple[str, str | None]:
     interval = _env_seconds(_PROBE_INTERVAL_ENV, _DEFAULT_PROBE_INTERVAL_S)
     if _wait_for_proxy(url, wait_s=wait_s, probe_timeout_s=probe_timeout, interval_s=interval):
         return url, None
+    from .gemini._redact import redact_url
+
     return "", (
-        f"✗ tokenpak claude — TokenPak proxy not reachable at {url} after "
+        f"✗ tokenpak claude — TokenPak proxy not reachable at {redact_url(url)} after "
         f"{wait_s:g}s; run `tokenpak start`, or set {_DIRECT_START_ENV}=1 to start "
         "Claude without it."
     )
