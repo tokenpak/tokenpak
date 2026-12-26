@@ -15,9 +15,20 @@ record tells you what was actually billed.
 ## Estimating a request locally
 
 You can use the same Messages, Chat Completions or Responses JSON for all
-three local endpoints. They estimate text without sending the prompt to a
-provider. The `X-TokenPak-Token-Counter` response header identifies the
-estimator.
+three local endpoints. By default they estimate text without sending the prompt
+to a provider. The `X-TokenPak-Token-Counter` response header identifies the
+estimator, and `POST /v1/messages/count_tokens` adds
+`X-TokenPak-Token-Count-Source: local-estimate` so callers never mistake a
+local estimate for a provider count.
+
+To forward `POST /v1/messages/count_tokens` to Anthropic's native counter
+instead, set `TOKENPAK_NATIVE_COUNT_TOKENS=native` (always forward) or
+`TOKENPAK_NATIVE_COUNT_TOKENS=auto` (forward when Anthropic credentials are
+available, falling back to a labelled `local-estimate` only when none are
+supplied), or send `X-TokenPak-Count-Mode: local | native | auto` per request.
+Successful native counts (`POST /v1/messages/count_tokens` in native mode,
+`POST /v1/responses/input_tokens`, and Google `:countTokens`) return
+`X-TokenPak-Token-Count-Source: provider` without `X-TokenPak-Token-Counter`.
 
 | POST path | Where to find the estimate |
 | --- | --- |
