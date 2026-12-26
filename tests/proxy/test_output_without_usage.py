@@ -470,10 +470,11 @@ def test_a_token_count_is_not_recorded_as_a_model_request(world):
     url = RESPONSES + "/input_tokens"
     with closing(ask(world.port, url, False, instructions=TEXT, input=[HELLO])) as client:
         assert client.getresponse().read() == answer
-    with closing(sqlite3.connect(world.ledger)) as connection:
-        tables = {n for (n,) in connection.execute("SELECT name FROM sqlite_master")}
-        if "requests" in tables:
-            assert connection.execute("SELECT COUNT(*) FROM requests").fetchone() == (0,)
+    # A model request after it has a row. The row of a count would come first.
+    world.give([sse(response_delta("output_text"), FAILED)])
+    with closing(ask(world.port, RESPONSES, True, instructions=TEXT, input=[HELLO])) as client:
+        client.getresponse().read()
+    assert len(world.rows()) == 1
 
 
 def test_an_error_after_a_part_of_the_answer_has_all_input(world):

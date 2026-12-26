@@ -47,9 +47,6 @@ _SCOPE_ANCHORS = frozenset({"openai", "codex"})
 _NAMESPACE_ROOT_EXCLUSIONS = frozenset(
     {"messages", "completions", "threads", "responses", "batches", "files"}
 )
-_UNVERSIONED_NON_GATEWAY_PREFIXES = frozenset(
-    {"threads", "batches", "files", "responses", "messages", "chat"}
-)
 _AZURE_HOST_SUFFIXES = (
     ".openai.azure.com",
     ".openai.azure.us",
@@ -325,6 +322,12 @@ def _is_safe_id_segment(segment: str) -> bool:
     return True
 
 
+def _decoded_ids(raw_path: str) -> list[str]:
+    """Split a short path. Segments that can hold an ID are decoded once, as a provider does."""
+    parts = raw_path[1:].split("/")
+    return parts[:2] + [unquote(part) for part in parts[2:]]
+
+
 def _is_catalog_model_id(segment: str) -> bool:
     """Return True for a valid single-segment model ID (including OpenAI ``ft:...`` IDs),
     allowing empty optional ``{suffix}`` (``::``) while excluding bare ``ft:``, empty base
@@ -395,12 +398,12 @@ def _repeatedly_decoded_outbound_path(target_url: str) -> str:
 
 
 def _before_encoded_delimiter(decoded: str) -> str:
-    """Return *decoded* up to an encoded ``?``, ``#`` or ``;``.
+    """Return *decoded* up to an encoded ``?``, ``#``, ``;`` or space.
 
     Some gateways read an encoded delimiter as a real one: they serve
     ``/v1/chat/completions%3Froute=blue`` as ``/v1/chat/completions``.
     """
-    return re.split(r"[?#;]", decoded, maxsplit=1)[0]
+    return re.split(r"[?#;\s]", decoded, maxsplit=1)[0]
 
 
 def match_short_resource_path(target: str) -> ResourcePathSpec | None:
@@ -411,7 +414,7 @@ def match_short_resource_path(target: str) -> ResourcePathSpec | None:
     if has_unsafe_short_path(target):
         return None
     raw_path = target.partition("?")[0]
-    parts = raw_path[1:].split("/")
+    parts = _decoded_ids(raw_path)
     if not parts or any(not p for p in parts):
         return None
 
@@ -465,7 +468,7 @@ def match_google_short_path(target: str) -> ResourcePathSpec | None:
     if has_unsafe_short_path(target):
         return None
     raw_path = target.partition("?")[0]
-    parts = raw_path[1:].split("/")
+    parts = _decoded_ids(raw_path)
     if not parts or any(not p for p in parts):
         return None
 
@@ -537,7 +540,7 @@ def is_models_catalog_path(target: str) -> bool:
     if has_unsafe_short_path(target):
         return False
     clean = target.partition("?")[0]
-    parts = clean[1:].split("/")
+    parts = _decoded_ids(clean)
     if not parts or any(not p for p in parts):
         return False
     if parts == ["v1", "models"]:
@@ -689,13 +692,9 @@ def _is_inference_path(decoded: str) -> bool:
 
     # 1. Gemini / Vertex inference RPC operations (:generateContent / :streamGenerateContent)
     if _is_gemini_inference_segment(parts[-1]):
-        if len(parts) == 1:
-            return True
-        if parts[-2] in ("models", "tunedModels", "endpoints"):
-            return not _is_inside_non_inference_namespace(parts, 2)
-        if len(parts) == 2 and parts[0] not in _UNVERSIONED_NON_GATEWAY_PREFIXES:
-            return True
-        return False
+        # A gateway can mount the models at any prefix, such as /team/gateway/{model}:{op}.
+        tail = 2 if parts[-2:-1] and parts[-2] in ("models", "tunedModels", "endpoints") else 1
+        return not _is_inside_non_inference_namespace(parts, tail)
 
     # 2. Multi-segment terminal inference endpoints: chat/completions, fim/completions, responses/compact
     if len(parts) >= 2:
