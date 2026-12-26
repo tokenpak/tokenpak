@@ -119,6 +119,40 @@ def has_consecutive_user_prefix(body: bytes) -> bool:
         return False
 
 
+def _user_parts_from_parsed(
+    parsed: dict[str, Any], history: list[Any]
+) -> Optional[tuple[list[Any], list[object], list[tuple[int, Optional[int], object]], list[int]]]:
+    """Decompose already-parsed ``(parsed, history)`` into trailing-user canonical parts."""
+    trailing = trailing_user_indices(history)
+    if not trailing:
+        return None
+    earlier_meta = [parsed.get("previous_response_id"), parsed.get("conversation")]
+    earlier_parts: list[object] = []
+    for idx in range(trailing[0]):
+        item = history[idx]
+        if not (isinstance(item, dict) and item.get("role") == "user"):
+            continue
+        content = item.get("content")
+        blocks = content if isinstance(content, list) else [content]
+        for blk in blocks:
+            part = _canonical_user_part(blk)
+            if part is not None:
+                earlier_parts.append(part)
+    trailing_parts: list[tuple[int, Optional[int], object]] = []
+    for msg_idx in trailing:
+        content = history[msg_idx].get("content")
+        if isinstance(content, list):
+            for blk_idx, blk in enumerate(content):
+                part = _canonical_user_part(blk)
+                if part is not None:
+                    trailing_parts.append((msg_idx, blk_idx, part))
+        else:
+            part = _canonical_user_part(content)
+            if part is not None:
+                trailing_parts.append((msg_idx, None, part))
+    return earlier_meta, earlier_parts, trailing_parts, trailing
+
+
 def _user_parts_decomposition(
     body: bytes,
 ) -> Optional[tuple[list[Any], list[object], list[tuple[int, Optional[int], object]], list[int]]]:
@@ -131,34 +165,7 @@ def _user_parts_decomposition(
         from .usage_anchor import _shape
 
         parsed, _, history = _shape(body)
-        trailing = trailing_user_indices(history)
-        if not trailing:
-            return None
-        earlier_meta = [parsed.get("previous_response_id"), parsed.get("conversation")]
-        earlier_parts: list[object] = []
-        for idx in range(trailing[0]):
-            item = history[idx]
-            if not (isinstance(item, dict) and item.get("role") == "user"):
-                continue
-            content = item.get("content")
-            blocks = content if isinstance(content, list) else [content]
-            for blk in blocks:
-                part = _canonical_user_part(blk)
-                if part is not None:
-                    earlier_parts.append(part)
-        trailing_parts: list[tuple[int, Optional[int], object]] = []
-        for msg_idx in trailing:
-            content = history[msg_idx].get("content")
-            if isinstance(content, list):
-                for blk_idx, blk in enumerate(content):
-                    part = _canonical_user_part(blk)
-                    if part is not None:
-                        trailing_parts.append((msg_idx, blk_idx, part))
-            else:
-                part = _canonical_user_part(content)
-                if part is not None:
-                    trailing_parts.append((msg_idx, None, part))
-        return earlier_meta, earlier_parts, trailing_parts, trailing
+        return _user_parts_from_parsed(parsed, history)
     except Exception:
         return None
 
@@ -173,6 +180,26 @@ def has_non_text_user_parts(body: bytes) -> bool:
         not (isinstance(part, list) and part and part[0] == "text")
         for part in (*earlier_parts, *(p for _, _, p in trailing_parts))
     )
+
+
+def _is_bare_sha256_hex(value: str) -> bool:
+    """True for an untagged lowercase 64-character SHA-256 hex digest."""
+    return len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
+
+
+class _BytesHashBuffer:
+    """Minimal ``update(bytes)`` sink that captures exact ``usage_anchor._add`` bytes once."""
+
+    __slots__ = ("_chunks",)
+
+    def __init__(self) -> None:
+        self._chunks: list[bytes] = []
+
+    def update(self, data: bytes) -> None:
+        self._chunks.append(data)
+
+    def to_bytes(self) -> bytes:
+        return b"".join(self._chunks)
 
 
 def _part_digest(part: object) -> bytes:
@@ -207,13 +234,67 @@ def _streaming_prefix_digests(
         running.update(_part_digest(part))
     out: dict[int, str] = {}
     if 0 in wanted_counts:
-        out[0] = running.hexdigest()
+        out[0] = running.copy().hexdigest()
     for idx, (_, _, part) in enumerate(trailing_parts[:max_k], 1):
         running.update(b"P")
         running.update(_part_digest(part))
         if idx in wanted_counts:
-            out[idx] = running.hexdigest()
+            out[idx] = running.copy().hexdigest()
     return out
+
+
+def _legacy_a893_prefix_digests(
+    earlier_meta: list[Any],
+    earlier_parts: list[object],
+    trailing_parts: list[tuple[int, Optional[int], object]],
+    wanted_counts: set[int],
+) -> dict[int, str]:
+    """Compute exact pre-streaming (``a893e533``) modality digests, serializing each part once."""
+    from .usage_anchor import _add
+
+    if not wanted_counts:
+        return {}
+    max_k = max(wanted_counts)
+    meta_buf = _BytesHashBuffer()
+    _add(meta_buf, earlier_meta)
+    meta_bytes = meta_buf.to_bytes()
+    earlier_buf = _BytesHashBuffer()
+    for part in earlier_parts:
+        _add(earlier_buf, part)
+    earlier_bytes = earlier_buf.to_bytes()
+    trailing_blobs: list[bytes] = []
+    for _, _, part in trailing_parts[:max_k]:
+        pbuf = _BytesHashBuffer()
+        _add(pbuf, part)
+        trailing_blobs.append(pbuf.to_bytes())
+    earlier_len = len(earlier_parts)
+    out: dict[int, str] = {}
+    for k in wanted_counts:
+        digest = hashlib.sha256()
+        digest.update(b"l2:")
+        digest.update(meta_bytes)
+        digest.update(f"l{earlier_len + k}:".encode())
+        digest.update(earlier_bytes)
+        for blob in trailing_blobs[:k]:
+            digest.update(blob)
+        out[k] = digest.hexdigest()
+    return out
+
+
+def legacy_a893_modality_identity(body: bytes, *, up_to_trailing_part: Optional[int] = None) -> str:
+    """Exact ``a893e533`` modality-aware turn digest for upgrade compatibility."""
+    from .usage_anchor import _add
+
+    decomp = _user_parts_decomposition(body)
+    if decomp is None:
+        return hashlib.sha256(body).hexdigest()
+    earlier_meta, earlier_parts, trailing_parts, _ = decomp
+    selected = (
+        trailing_parts[:up_to_trailing_part] if up_to_trailing_part is not None else trailing_parts
+    )
+    digest = hashlib.sha256()
+    _add(digest, [earlier_meta, [*earlier_parts, *(part for _, _, part in selected)]])
+    return digest.hexdigest()
 
 
 def modality_turn_identity(body: bytes, *, up_to_trailing_part: Optional[int] = None) -> str:
@@ -222,18 +303,18 @@ def modality_turn_identity(body: bytes, *, up_to_trailing_part: Optional[int] = 
     Reuses ``usage_anchor``'s iterative canonical content-tree hasher (stripping
     volatile ``cache_control`` keys while preserving exact non-text structures
     and part ordering). Equivalent merged and split consecutive user messages
-    produce the exact same digest.
+    produce the exact same ``m2:<sha256>`` digest.
     """
     decomp = _user_parts_decomposition(body)
     if decomp is None:
-        return hashlib.sha256(body).hexdigest()
+        return f"m2:{hashlib.sha256(body).hexdigest()}"
     earlier_meta, earlier_parts, trailing_parts, _ = decomp
     target = (
         len(trailing_parts)
         if up_to_trailing_part is None
         else max(0, min(up_to_trailing_part, len(trailing_parts)))
     )
-    return _streaming_prefix_digests(earlier_meta, earlier_parts, trailing_parts, {target})[target]
+    return f"m2:{_streaming_prefix_digests(earlier_meta, earlier_parts, trailing_parts, {target})[target]}"
 
 
 def latest_user_blocks(body: bytes) -> Optional[list[Any]]:
@@ -413,56 +494,141 @@ def _flat_prefix_text_turn(body: bytes, up_to_flat_idx: int) -> str:
     return hashlib.sha256(json.dumps([earlier_meta, texts]).encode()).hexdigest()
 
 
-def hold_prefix_flat_offset(body: bytes, held_blob: bytes) -> int:
+@dataclass(frozen=True)
+class _IncomingHoldPrefixes:
+    """Precomputed single-pass prefix digests of an incoming request body."""
+
+    field: str
+    new: list[Any]
+    end_idx: int
+    trailing: list[int]
+    trailing_parts: list[tuple[int, Optional[int], object]]
+    prefixes: dict[int, Any]
+
+
+def prepare_incoming_hold_prefixes(body: bytes) -> Optional[_IncomingHoldPrefixes]:
+    """Parse ``body`` and compute all ``usage_anchor`` prefix digests in ONE pass."""
+    from .usage_anchor import _add, _parts, _Prefix, _shape
+
+    try:
+        parsed, field, new = _shape(body)
+    except ValueError:
+        return None
+    end_idx = max(
+        (
+            i
+            for i, item in enumerate(new)
+            if isinstance(item, str) or (isinstance(item, dict) and item.get("role") == "user")
+        ),
+        default=-1,
+    )
+    if end_idx < 0:
+        return None
+    decomp = _user_parts_from_parsed(parsed, new)
+    if decomp is None:
+        return None
+    _, _, trailing_parts, trailing = decomp
+    if not trailing or not trailing_parts:
+        return None
+    digest = hashlib.sha256()
+    prefixes: dict[int, Any] = {}
+    for count, (part, item, block) in enumerate(
+        _parts(new[: end_idx + 1], skip_background=True), 1
+    ):
+        _add(digest, part)
+        prefixes[count] = _Prefix(digest.digest(), item, block)
+    if not prefixes:
+        return None
+    return _IncomingHoldPrefixes(
+        field=field,
+        new=new,
+        end_idx=end_idx,
+        trailing=trailing,
+        trailing_parts=trailing_parts,
+        prefixes=prefixes,
+    )
+
+
+def hold_prefix_flat_offset(
+    body: bytes,
+    held_blob: bytes,
+    *,
+    allow_mid_earlier: bool = False,
+    prepared: Optional[_IncomingHoldPrefixes] = None,
+) -> int:
     """Return the flat trailing-user part offset (> 0) where ``held_blob`` prefixes ``body``.
 
     Unified across both intra-message merged continuations and consecutive
     trailing-user split continuations (using ``usage_anchor._prefixes`` so
-    background text and stripped directives match identically).
+    background text and stripped directives match identically). When
+    ``allow_mid_earlier`` is True (expired/historical holds), prefixes ending
+    mid-message inside an earlier trailing user message are also matched.
     """
     from .usage_anchor import _prefixes, _shape
 
     try:
-        (_, field, old), (_, other, new) = _shape(held_blob), _shape(body)
+        _, field, old = _shape(held_blob)
     except ValueError:
         return 0
-    if field != other:
+    end_old = max(
+        (
+            i
+            for i, item in enumerate(old)
+            if isinstance(item, str) or (isinstance(item, dict) and item.get("role") == "user")
+        ),
+        default=-1,
+    )
+    if end_old < 0:
         return 0
-    ends = [
-        max(
+    if prepared is not None:
+        if field != prepared.field:
+            return 0
+        new = prepared.new
+        end_new = prepared.end_idx
+        trailing = prepared.trailing
+        trailing_parts = prepared.trailing_parts
+        question = _prefixes(old[: end_old + 1], set(), skip_background=True)
+        count = max(question)
+        if not count:
+            return 0
+        found = prepared.prefixes.get(count)
+    else:
+        try:
+            parsed_new, other, new = _shape(body)
+        except ValueError:
+            return 0
+        if field != other:
+            return 0
+        end_new = max(
             (
                 i
-                for i, item in enumerate(h)
+                for i, item in enumerate(new)
                 if isinstance(item, str) or (isinstance(item, dict) and item.get("role") == "user")
             ),
             default=-1,
         )
-        for h in (old, new)
-    ]
-    if ends[0] < 0 or ends[1] < 0:
-        return 0
-    trailing = trailing_user_indices(new)
-    if not trailing:
-        return 0
-    question = _prefixes(old[: ends[0] + 1], set(), skip_background=True)
-    count = max(question)
-    if not count:
-        return 0
-    found = _prefixes(new[: ends[1] + 1], {count}, skip_background=True).get(count)
+        if end_new < 0:
+            return 0
+        decomp = _user_parts_from_parsed(parsed_new, new)
+        if decomp is None:
+            return 0
+        _, _, trailing_parts, trailing = decomp
+        if not trailing or not trailing_parts:
+            return 0
+        question = _prefixes(old[: end_old + 1], set(), skip_background=True)
+        count = max(question)
+        if not count:
+            return 0
+        found = _prefixes(new[: end_new + 1], {count}, skip_background=True).get(count)
     if found is None or found.digest != question[count].digest:
         return 0
-    decomp = _user_parts_decomposition(body)
-    if decomp is None:
-        return 0
-    _, _, trailing_parts, _ = decomp
-    if not trailing_parts:
-        return 0
     # Determine whether ``found`` stopped cleanly at a merged text reply boundary
-    # inside ``ends[1]`` (matching ``reply_start``) or cleanly at the end of an
-    # earlier consecutive trailing user message (``found.block == 0``).
+    # inside ``end_new`` (matching ``reply_start``), cleanly at the end of an
+    # earlier consecutive trailing user message (``found.block == 0``), or (for
+    # expired/historical holds) mid-message inside an earlier trailing message.
     from .intent import human_block
 
-    if found.item == ends[1] and found.block > 0:
+    if found.item == end_new and found.block > 0:
         target = new[found.item]
         content = target.get("content") if isinstance(target, dict) else None
         if not (isinstance(content, list) and human_block(content, found.block)):
@@ -475,6 +641,13 @@ def hold_prefix_flat_offset(body: bytes, held_blob: bytes) -> int:
         )
     elif found.item in trailing and found.item > trailing[0] and found.block == 0:
         flat_offset = sum(1 for msg_i, _, _ in trailing_parts if msg_i < found.item)
+    elif allow_mid_earlier and found.item in trailing[:-1] and found.block > 0:
+        flat_offset = sum(
+            1
+            for msg_i, blk_i, _ in trailing_parts
+            if msg_i < found.item
+            or (msg_i == found.item and (blk_i is None or blk_i < found.block))
+        )
     else:
         return 0
     return flat_offset if 0 < flat_offset < len(trailing_parts) else 0
@@ -613,23 +786,44 @@ def resolve_superseded_flat_offset(
     digests = _streaming_prefix_digests(
         earlier_meta, earlier_parts, trailing_parts, set(candidates)
     )
-    last_msg = trailing[-1]
-    earlier_count = sum(1 for msg_i, _, _ in trailing_parts if msg_i != last_msg)
-    legacy_checked = False
-    legacy_leads: tuple[str, ...] = ()
     for k in candidates:
         leads = by_offset[k]
-        if digests.get(k) in leads:
+        h = digests.get(k)
+        if h and (f"m2:{h}" in leads or h in leads):
             return k
-        # Upgrade compatibility for pre-R24 single-message superseded_lead rows.
-        if earlier_count == 0:
-            if not legacy_checked:
-                legacy_checked = True
-                m_lead = media_lead_turn(identity_body)
-                t_lead = approval_turn(identity_body, 0)
-                legacy_leads = tuple(v for v in (m_lead, t_lead) if v)
+
+    # Upgrade compatibility for pre-m2 persisted superseded_lead rows
+    # (media:<hex>, a893e533 modality hex, and d49e1636 text-only hex).
+    last_msg = trailing[-1]
+    earlier_count = sum(1 for msg_i, _, _ in trailing_parts if msg_i != last_msg)
+    media_candidates = [
+        k for k in candidates if any(lead.startswith("media:") for lead in by_offset[k])
+    ]
+    if media_candidates and earlier_count == 0:
+        m_lead = media_lead_turn(identity_body)
+        if m_lead:
+            for k in media_candidates:
+                if m_lead in by_offset[k] and raw_reply_index(identity_body, k) > 0:
+                    return k
+
+    hex_candidates = [
+        k for k in candidates if any(_is_bare_sha256_hex(lead) for lead in by_offset[k])
+    ]
+    if hex_candidates:
+        a893_digests = _legacy_a893_prefix_digests(
+            earlier_meta, earlier_parts, trailing_parts, set(hex_candidates)
+        )
+        t_lead = approval_turn(identity_body, 0) if earlier_count == 0 else ""
+        for k in hex_candidates:
+            leads = by_offset[k]
+            if a893_digests.get(k) in leads:
+                return k
+            if _flat_prefix_text_turn(identity_body, k - 1) in leads:
+                return k
             if (
-                any(lead in leads for lead in legacy_leads)
+                earlier_count == 0
+                and t_lead
+                and t_lead in leads
                 and raw_reply_index(identity_body, k) > 0
             ):
                 return k
@@ -1239,17 +1433,27 @@ def answered_other_hold(
     answer_pair: tuple[str, str],
     *,
     legacy_answer_pair: Optional[tuple[str, str]] = None,
+    legacy_pairs_fn: Any = None,
 ) -> bool:
-    """True if ``answer_pair`` (or pre-upgrade text-only ``legacy_answer_pair``) settled another hold."""
+    """True if ``answer_pair`` (or any pre-m2 legacy ownership pair) settled another hold."""
     if approvals.answered_another(approval_key, answer_pair) or (
         bool(session_scope_key) and approvals.answered_another(session_scope_key, answer_pair)
     ):
         return True
     if legacy_answer_pair is not None and legacy_answer_pair != answer_pair:
-        return approvals.answered_another(approval_key, legacy_answer_pair) or (
+        if approvals.answered_another(approval_key, legacy_answer_pair) or (
             bool(session_scope_key)
             and approvals.answered_another(session_scope_key, legacy_answer_pair)
-        )
+        ):
+            return True
+    if legacy_pairs_fn is not None and approvals.has_legacy_reply(approval_key, session_scope_key):
+        for pair in legacy_pairs_fn():
+            if pair == answer_pair:
+                continue
+            if approvals.answered_another(approval_key, pair) or (
+                bool(session_scope_key) and approvals.answered_another(session_scope_key, pair)
+            ):
+                return True
     return False
 
 
