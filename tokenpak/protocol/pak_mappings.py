@@ -19,11 +19,15 @@ extension fields losslessly.
 
 from __future__ import annotations
 
-import hashlib
-import json
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
 
+from tokenpak.context.codec import (
+    _normalize_str_field,
+    _validate_hybrid_dict,
+    _validate_hybrid_fields,
+    content_sha256,
+)
 from tokenpak.protocol.pak import (
     Pak,
     PakAnchor,
@@ -75,11 +79,6 @@ _CANONICAL_PAK_KEYS = frozenset(
         "relationships",
     }
 )
-
-
-def _canonical_sha256(obj: Any) -> str:
-    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -238,6 +237,24 @@ class HybridPakMapping:
     artifact_refs: tuple[dict[str, Any], ...] = ()
     format_version: str = HYBRID_FORMAT_VERSION
 
+    def __post_init__(self) -> None:
+        clean_type = _normalize_str_field(
+            self.handoff_type, code="invalid_handoff_type", label="type", require_non_empty=True
+        )
+        clean_header = _normalize_str_field(
+            self.packed_header, code="invalid_header", label="header", require_non_empty=False
+        )
+        spans, artifacts = _validate_hybrid_fields(
+            handoff_type=clean_type,
+            packed_header=clean_header,
+            salient_spans=self.salient_spans,
+            artifact_refs=self.artifact_refs,
+        )
+        object.__setattr__(self, "handoff_type", clean_type)
+        object.__setattr__(self, "packed_header", clean_header)
+        object.__setattr__(self, "salient_spans", spans)
+        object.__setattr__(self, "artifact_refs", artifacts)
+
 
 def pak_from_hybrid_dict(
     hybrid_data: Mapping[str, Any],
@@ -249,14 +266,9 @@ def pak_from_hybrid_dict(
     title: Optional[str] = None,
 ) -> HybridPakMapping:
     """Map a ``HybridPak.to_dict()`` mapping into a canonical handoff ``Pak`` + lossless wrapper."""
-    handoff_type = str(hybrid_data.get("type", "handoff"))
-    packed_header = str(hybrid_data.get("header", ""))
-    spans = tuple(str(s) for s in (hybrid_data.get("spans") or ()))
-    artifacts = tuple(
-        dict(a) for a in (hybrid_data.get("artifacts") or ()) if isinstance(a, Mapping)
-    )
+    handoff_type, packed_header, spans, artifacts = _validate_hybrid_dict(hybrid_data)
 
-    digest = _canonical_sha256(
+    digest = content_sha256(
         {
             "type": handoff_type,
             "header": packed_header,
