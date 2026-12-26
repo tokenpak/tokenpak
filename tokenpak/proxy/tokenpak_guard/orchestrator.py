@@ -753,6 +753,13 @@ class _EvaluatorBodies:
         tip = self.limits.tip_directive
         return tip is not None and tip.estimate_only
 
+    @property
+    def is_control(self) -> bool:
+        """Whether the request answers a hold or asks for an estimate."""
+        return self.is_estimate or (
+            self.held is not None and (self.expected is not None or self.local_reply)
+        )
+
     def after_strip(self, original: bytes, transformed: bytes) -> _EvaluatorBodies:
         """Keep a control reply private to the built-in evaluator for this hold.
 
@@ -760,14 +767,11 @@ class _EvaluatorBodies:
         Only the scanned, transformed body and an approved hold are candidates
         for forwarding. The original provides the directive and reply identity.
         """
-        use_control = self.is_estimate or (
-            self.held is not None and (self.expected is not None or self.local_reply)
-        )
         return replace(
             self,
             stripped=transformed,
             expected=self.expected if self.held is not None else None,
-            control=original if use_control else None,
+            control=original if self.is_control else None,
         )
 
     def run(
