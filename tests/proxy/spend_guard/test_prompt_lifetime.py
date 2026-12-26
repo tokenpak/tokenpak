@@ -861,7 +861,7 @@ def test_forget_catches_broad_errors_and_oversized_gzip_without_stalling_expiry(
     check_removed(store, first.pending_id)
     monkeypatch.setattr(pending_mod._Question, "from_body", original_from_body)
 
-    # 2. Oversized gzip (> 16 MiB decompressed) retires without stalling a valid sibling row.
+    # 2. Oversized gzip (> 64 MiB decompressed) retires without stalling a valid sibling row.
     oversized = hold(store, session="gzip-bomb", ttl=-1)
     valid = hold(store, session="valid-expired", ttl=-1)
     big_gz = gzip.compress(b"A" * (pending_mod._MAX_EXPIRED_BODY_BYTES + 65536))
@@ -3582,3 +3582,63 @@ def test_guard_target_change_to_missing_or_zero_inode_alias_refuses_vacuum(
         )
         assert journal_b.stat().st_size == size_b_before
         _ = real_companion
+
+
+def test_a_start_erases_expired_holds_before_any_request(store, monkeypatch, forwarding_proxy):
+    dead, live = hold(store), hold(store, session="other")
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute(
+            "UPDATE pending_requests SET expires_at=0 WHERE pending_id=?", (dead.pending_id,)
+        )
+    reset_schema_cache_for_testing()
+    monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", str(store.path))
+    proxy = forwarding_proxy()
+    proxy.start(blocking=False)
+    try:
+        with closing(sqlite3.connect(store.path)) as db:
+            rows = dict(db.execute("SELECT pending_id, status FROM pending_requests"))
+            (blob,) = db.execute(
+                "SELECT raw_request_blob FROM pending_requests WHERE pending_id=?",
+                (dead.pending_id,),
+            ).fetchone()
+    finally:
+        proxy.stop()
+    assert rows == {dead.pending_id: "expired", live.pending_id: "pending"}
+    assert gzip.decompress(blob or gzip.compress(b"")) == b""
+
+
+def test_a_start_creates_no_guard_database(tmp_path, monkeypatch, forwarding_proxy):
+    path = tmp_path / "new" / "guard.db"
+    monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", str(path))
+    proxy = forwarding_proxy()
+    proxy.start(blocking=False)
+    proxy.stop()
+    assert not path.exists()
+
+
+def test_a_large_expired_question_still_recognizes_its_merged_reply(store):
+    """Five large images make a request of 18 MB. The digest has to survive the expiry."""
+    images = [
+        {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "A" * 3_600_000},
+        }
+        for _ in range(5)
+    ]
+    body = json.dumps(
+        {
+            "model": MODEL,
+            "messages": [{"role": "user", "content": [*images, {"type": "text", "text": "Q"}]}],
+        }
+    ).encode()
+    assert len(body) > 16 * 1024 * 1024
+    entry = hold(store, ttl=-1)
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute(
+            "UPDATE pending_requests SET raw_request_blob=? WHERE pending_id=?",
+            (gzip.compress(body, 1), entry.pending_id),
+        )
+    assert store.expire_old() == 1
+    row = store.get_by_id(entry.pending_id)
+    assert row.status == "expired" and row._expired_question is not None
+    check_removed(store, entry.pending_id)
