@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A reply acts on the last question of its turn, and on nothing when that is not the hold.
 
-There is one record of an earlier question, ``asked:v1``. A record that this
+There is one record of an earlier question, ``expired_question``. A record that this
 version cannot read, a changed question or a question of another hold refuses the
 reply: nothing is sent, and no hold and no grant changes.
 """
@@ -130,12 +130,8 @@ def _refused(r: _Rig, body: dict[str, Any], hold: str, **post: Any) -> None:
     assert r.sent == []
 
 
-QUESTION = "'$.\"X-TokenPak-Held-Question\"'"
 #: Makes the holds of this version look like those of v1.37.1.
-FORGET = (
-    "UPDATE pending_requests SET raw_request_headers = "
-    f"json_remove(raw_request_headers, {QUESTION})"
-)
+FORGET = "UPDATE pending_requests SET expired_question = NULL"
 
 
 # ── Records that no release wrote ─────────────────────────────────────────────
@@ -368,12 +364,50 @@ def test_each_hold_has_its_versioned_question(cfg):
     assert (version, len(key), len(before)) == ("v1", 64, 64)
 
 
+def test_a_settled_hold_keeps_only_the_identity_of_its_question(cfg):
+    store = PendingStore(cfg.audit_db_path)
+
+    def record(pending_id: str) -> list[Any]:
+        with closing(sqlite3.connect(cfg.audit_db_path)) as db:
+            query = "SELECT expired_question FROM pending_requests WHERE pending_id = ?"
+            return json.loads(db.execute(query, (pending_id,)).fetchone()[0])
+
+    first = _run(cfg, _say("Question A.")).pending_id
+    question = store.get_by_id(first).question
+    assert record(first)[0] == question and len(record(first)) == 5
+    assert _run(cfg, _say("no")).kind == "cancel"
+    assert record(first) == [question]
+    assert store.get_by_id(first).question == question
+    second = _run(cfg, _say("Question B.")).pending_id
+    with closing(sqlite3.connect(cfg.audit_db_path)) as db:
+        db.execute("UPDATE pending_requests SET expires_at = 1 WHERE pending_id = ?", (second,))
+        db.commit()
+    assert store.expire_old() == 1
+    assert len(record(second)) == 5
+    # The record of the settled hold still tells that this reply is for another question.
+    third = _run(cfg, _say("Question C.")).pending_id
+    outcome = _run(cfg, _say("Question A."), _say("yes"))
+    assert b"reply_target_uncertain" in (outcome.response_body or b"")
+    assert store.get_by_id(third).status == "pending"
+
+
+def test_a_yes_beside_a_damaged_open_hold_is_not_sent(cfg):
+    _run(cfg, _say("Question A."))
+    with closing(sqlite3.connect(cfg.audit_db_path)) as db:
+        db.execute("UPDATE pending_requests SET raw_request_blob = X''")
+        db.commit()
+    body = json.dumps({"model": "claude-opus-5-5", "messages": [_say("yes")]}).encode()
+    outcome = orchestrator.evaluate(body, "claude-opus-5-5", "s", {}, config=cfg)
+    assert outcome.http_status == 402
+    assert b"reply_target_uncertain" in (outcome.response_body or b"")
+
+
 def test_a_client_cannot_choose_the_question_of_a_hold(tmp_path):
     store = PendingStore(tmp_path / "guard.db")
     row = store.store(
         session_id="s",
         body=b"{}",
-        headers={"x-tokenpak-held-QUESTION": "v2:x", "x-a": "1"},
+        headers={"x-tokenpak-held-QUESTION": "v2:x"},
         target_url="",
         provider="",
         model="m",
@@ -382,16 +416,18 @@ def test_a_client_cannot_choose_the_question_of_a_hold(tmp_path):
     )
     stored = store.get_by_id(row.pending_id)
     assert stored is not None
-    assert (stored.question, stored.raw_request_headers) == ("", {"x-a": "1"})
+    assert stored.question == ""
 
 
-@pytest.mark.parametrize("question", ["v2:a:b", "v10:a:b", "garbage", "1"])
+@pytest.mark.parametrize(
+    "record",
+    ["garbage", "1", "[]", "{}", '["v2:a:b"]', f'["v2:{_D}:{_D}"]', f'["v1:{_D}:{_D}", 1]'],
+)
 @pytest.mark.parametrize("answer", ["yes", "no", "[TPK: allow=once] go", "[TPK: cancel]"])
-def test_a_question_of_another_version_refuses_every_reply(cfg, question, answer):
+def test_a_question_of_another_version_refuses_every_reply(cfg, record, answer):
     hold = _run(cfg, _say("Question A.")).pending_id
     with closing(sqlite3.connect(cfg.audit_db_path)) as db:
-        sql = "UPDATE pending_requests SET raw_request_headers = json_set(raw_request_headers, "
-        db.execute(f"{sql}{QUESTION}, ?)", (question,))
+        db.execute("UPDATE pending_requests SET expired_question = ?", (record,))
         db.commit()
     for messages in ([_say(answer)], [_say("Question A."), _say(answer)]):
         outcome = _run(cfg, *messages)
@@ -408,33 +444,45 @@ def test_a_stale_cancel_changes_no_newer_hold_or_grant(cfg):
     hold = _run(cfg, _say("Question A.")).pending_id
     store = PendingStore(cfg.audit_db_path)
     guard = ContextApprovals(store.path)
+
+    def cancel(at: float) -> tuple[bool, str]:
+        return store._cancel_hold(
+            hold,
+            revoke_session_approvals=True,
+            require_open_transition=True,
+            reply_revoke_scope=(session_key, grant),
+            seen_at=at,
+        )[:2]
+
     seen_at = time.time()
     session_key = scope_key("s", "", {})
     time.sleep(0.02)
     grant = _grant(store.path, "claude-opus-5-5", "s")
     # The grant is newer than the cancel, and goes only with a later one.
-    assert guard.cancel_hold(hold, session_key, grant, session_id="s", seen_at=seen_at)
+    assert cancel(seen_at) == (True, "hold_cancelled")
     assert guard.active(grant)
     # The hold is settled, so this cancel changes nothing at all.
-    assert not guard.cancel_hold(hold, session_key, grant, session_id="s", seen_at=time.time() + 1)
+    assert cancel(time.time() + 1) == (False, "hold_already_cancelled")
     assert guard.active(grant)
     guard.revoke_session(session_key, grant, session_id="s", seen_at=time.time() + 1)
     assert not guard.active(grant)
 
 
-def test_a_cancel_that_loses_the_race_is_refused(cfg, monkeypatch):
+@pytest.mark.parametrize("answer", ["no", "[TPK: cancel]", "[TPK: cancel] and go on"])
+def test_a_cancel_that_loses_the_race_is_refused(cfg, monkeypatch, answer):
     hold = _run(cfg, _say("Question A.")).pending_id
     store = PendingStore(cfg.audit_db_path)
     grant = _grant(store.path, "claude-opus-5-5", "s")
-    original = ContextApprovals.cancel_hold
+    original = PendingStore._cancel_hold
 
     def slow(self, pending_id, *args, **kwargs):
         store.consume(pending_id)
         return original(self, pending_id, *args, **kwargs)
 
-    monkeypatch.setattr(ContextApprovals, "cancel_hold", slow)
-    outcome = _run(cfg, _say("no"))
+    monkeypatch.setattr(PendingStore, "_cancel_hold", slow)
+    outcome = _run(cfg, _say(answer))
     assert (outcome.kind, outcome.http_status) == ("block", 402)
+    assert b"tokenpak_guard_hold_already_settled" in (outcome.response_body or b"")
     row = store.get_by_id(hold)
     assert row is not None and row.status == "consumed"
     assert ContextApprovals(store.path).active(grant)

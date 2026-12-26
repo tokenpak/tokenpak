@@ -38,7 +38,9 @@ class Part:
 
     @property
     def withdraws(self) -> bool:
-        """Whether the user stopped something with this text."""
+        """Whether the user stopped something with this text. An estimate stops nothing."""
+        if self.tip and self.tip.estimate_only:
+            return False
         return bool(self.tip and self.tip.cancel) or _normalize(self.text or "") in _NEGATIVE
 
 

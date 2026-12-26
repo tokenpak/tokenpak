@@ -11,6 +11,7 @@ deployments, capturing exceptions with contextual metadata for post-mortem analy
 import gzip
 import json
 import logging
+import re
 import shutil
 import threading
 import traceback
@@ -290,6 +291,71 @@ def log_error(
     get_error_logger().log_error(request_id, error, context)
 
 
+_ERROR_TIMESTAMP_RE = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2})[Tt ]"
+    r"(?P<time>\d{2}:\d{2}(?::\d{2}(?:[.,](?P<time_frac>\d+))?)?)"
+    r"(?P<tz>Z|"
+    r"(?P<sign>[+-])(?P<tz_h>\d{2})"
+    r"(?:"
+    r":(?P<tz_m_ext>\d{2})(?::(?P<tz_s_ext>\d{2})(?:[.,](?P<tz_f_ext>\d+))?)?"
+    r"|(?P<tz_m_bas>\d{2})(?:(?P<tz_s_bas>\d{2})(?:[.,](?P<tz_f_bas>\d+))?)?"
+    r")?)?$",
+    re.ASCII,
+)
+
+
+def _parse_error_timestamp(value: str) -> datetime:
+    """Parse ISO-8601 error-log timestamps identically across Python 3.10+."""
+    if not isinstance(value, str):
+        raise TypeError("error timestamp must be a string")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("error timestamp is not valid UTF-8") from exc
+    match = _ERROR_TIMESTAMP_RE.fullmatch(value)
+    if match is None:
+        preview = value[:64] + "..." if len(value) > 64 else value
+        raise ValueError(f"unsupported error timestamp: {preview!r}")
+
+    date_part = match.group("date")
+    raw_time = match.group("time")
+    if int(raw_time[:2]) > 23:
+        raise ValueError("error timestamp hour out of range")
+    time_frac = match.group("time_frac")
+    if time_frac is not None:
+        time_part = f"{raw_time[:8]}.{time_frac[:6].ljust(6, '0')}"
+    else:
+        time_part = raw_time
+
+    naive = datetime.fromisoformat(f"{date_part}T{time_part}")
+    tz_raw = match.group("tz")
+    if tz_raw is None:
+        return naive
+    if tz_raw == "Z":
+        return naive.replace(tzinfo=timezone.utc)
+
+    sign = -1 if match.group("sign") == "-" else 1
+    hours = int(match.group("tz_h"))
+    tz_m = (
+        match.group("tz_m_ext") if match.group("tz_m_ext") is not None else match.group("tz_m_bas")
+    )
+    tz_s = (
+        match.group("tz_s_ext") if match.group("tz_s_ext") is not None else match.group("tz_s_bas")
+    )
+    tz_f = (
+        match.group("tz_f_ext") if match.group("tz_f_ext") is not None else match.group("tz_f_bas")
+    )
+    minutes = int(tz_m) if tz_m is not None else 0
+    seconds = int(tz_s) if tz_s is not None else 0
+    microseconds = int(tz_f[:6].ljust(6, "0")) if tz_f is not None else 0
+    if hours > 23 or minutes > 59 or seconds > 59:
+        raise ValueError("error timestamp has an out-of-range UTC offset")
+    delta = (
+        timedelta(hours=hours, minutes=minutes, seconds=seconds, microseconds=microseconds) * sign
+    )
+    return naive.replace(tzinfo=timezone(delta))
+
+
 def get_error_logs(
     days: int = 7,
     error_type: Optional[str] = None,
@@ -300,8 +366,6 @@ def get_error_logs(
     records: list = []
     if not log_file.exists():
         return records
-    from datetime import timezone
-
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     try:
         with open(log_file, "r", encoding="utf-8") as fh:
@@ -315,10 +379,8 @@ def get_error_logs(
                     continue
                 ts_str = entry.get("timestamp", "")
                 try:
-                    ts = datetime.fromisoformat(ts_str)
+                    ts = _parse_error_timestamp(ts_str)
                     if ts.tzinfo is None:
-                        from datetime import timezone
-
                         ts = ts.replace(tzinfo=timezone.utc)
                     if ts < cutoff:
                         continue

@@ -20,6 +20,7 @@ import json
 import threading
 import time
 import urllib.request
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
@@ -41,6 +42,19 @@ from tokenpak.proxy.server import ProxyServer
 # ---------------------------------------------------------------------------
 
 
+class _FakeClock:
+    """Deterministic monotonic clock for timing-independent circuit breaker tests."""
+
+    def __init__(self, initial: float = 1000.0) -> None:
+        self._now = initial
+
+    def __call__(self) -> float:
+        return self._now
+
+    def advance(self, seconds: float) -> None:
+        self._now += seconds
+
+
 def _fast_config(
     failure_threshold: int = 3,
     recovery_timeout: float = 0.1,
@@ -59,6 +73,7 @@ def _make_cb(
     failure_threshold: int = 3,
     recovery_timeout: float = 0.1,
     window_seconds: float = 60.0,
+    clock: Callable[[], float] | None = None,
 ) -> CircuitBreaker:
     return CircuitBreaker(
         "test_provider",
@@ -67,6 +82,7 @@ def _make_cb(
             recovery_timeout=recovery_timeout,
             window_seconds=window_seconds,
         ),
+        clock=clock,
     )
 
 
@@ -138,10 +154,11 @@ class TestClosedState:
 
     def test_closed_failure_counter_resets_outside_window(self):
         """Failures outside the rolling window shouldn't count toward threshold."""
-        cb = _make_cb(failure_threshold=3, window_seconds=0.05)
+        clock = _FakeClock()
+        cb = _make_cb(failure_threshold=3, window_seconds=0.05, clock=clock)
         cb.record_failure()
         cb.record_failure()
-        time.sleep(0.06)  # wait for window to expire
+        clock.advance(0.06)  # advance deterministically past window
         cb.record_failure()  # only 1 failure now in window
         assert cb.state == CircuitState.CLOSED
 
@@ -153,7 +170,7 @@ class TestClosedState:
 
 class TestOpenState:
     def _open_circuit(self, threshold: int = 3) -> CircuitBreaker:
-        cb = _make_cb(failure_threshold=threshold, recovery_timeout=0.1)
+        cb = _make_cb(failure_threshold=threshold, recovery_timeout=0.1, clock=_FakeClock())
         for _ in range(threshold):
             cb.record_failure()
         assert cb.state == CircuitState.OPEN
@@ -200,73 +217,87 @@ class TestOpenState:
 
 
 class TestHalfOpenState:
-    def _half_open_circuit(self) -> CircuitBreaker:
-        """Open then wait for recovery timeout."""
-        cb = _make_cb(failure_threshold=2, recovery_timeout=0.05)
+    def _half_open_circuit(self) -> tuple[CircuitBreaker, _FakeClock]:
+        """Open then advance the deterministic clock past recovery timeout."""
+        clock = _FakeClock()
+        cb = _make_cb(failure_threshold=2, recovery_timeout=0.05, clock=clock)
         cb.record_failure()
         cb.record_failure()
         assert cb.state == CircuitState.OPEN
-        time.sleep(0.06)
+        clock.advance(0.06)
         # Next allow_request should trigger HALF_OPEN
         assert cb.allow_request() is True
         assert cb.state == CircuitState.HALF_OPEN
-        return cb
+        return cb, clock
 
     def test_open_transitions_to_half_open_after_timeout(self):
-        cb = _make_cb(failure_threshold=2, recovery_timeout=0.05)
+        clock = _FakeClock()
+        cb = _make_cb(failure_threshold=2, recovery_timeout=0.05, clock=clock)
         cb.record_failure()
         cb.record_failure()
         assert cb.state == CircuitState.OPEN
-        time.sleep(0.06)
-        cb.allow_request()
+        clock.advance(0.04)
+        assert cb.allow_request() is False
+        assert cb.state == CircuitState.OPEN
+        clock.advance(0.02)
+        assert cb.allow_request() is True
         assert cb.state == CircuitState.HALF_OPEN
 
     def test_half_open_allows_single_probe(self):
         """First request in HALF_OPEN should be allowed."""
-        cb = _make_cb(failure_threshold=2, recovery_timeout=0.05)
+        clock = _FakeClock()
+        cb = _make_cb(failure_threshold=2, recovery_timeout=0.05, clock=clock)
         cb.record_failure()
         cb.record_failure()
-        time.sleep(0.06)
+        clock.advance(0.06)
         result = cb.allow_request()
         assert result is True
 
     def test_half_open_blocks_concurrent_requests(self):
         """While a probe is in flight, subsequent requests must be blocked."""
-        cb = _make_cb(failure_threshold=2, recovery_timeout=0.05)
+        clock = _FakeClock()
+        cb = _make_cb(failure_threshold=2, recovery_timeout=0.05, clock=clock)
         cb.record_failure()
         cb.record_failure()
-        time.sleep(0.06)
+        clock.advance(0.06)
         cb.allow_request()  # probe in flight
         assert cb.allow_request() is False  # second request blocked
 
     def test_half_open_success_closes_circuit(self):
-        cb = self._half_open_circuit()
+        cb, _ = self._half_open_circuit()
         cb.record_success()
         assert cb.state == CircuitState.CLOSED
 
     def test_half_open_success_clears_failure_history(self):
-        cb = self._half_open_circuit()
+        cb, _ = self._half_open_circuit()
         cb.record_success()
         # Should now accept many requests cleanly
         for _ in range(5):
             assert cb.allow_request() is True
 
     def test_half_open_failure_reopens_circuit(self):
-        cb = self._half_open_circuit()
+        cb, _ = self._half_open_circuit()
         cb.record_failure()
         assert cb.state == CircuitState.OPEN
 
     def test_half_open_failure_resets_timer(self):
         """After HALF_OPEN → OPEN, the recovery timer should restart."""
-        cb = _make_cb(failure_threshold=2, recovery_timeout=0.05)
+        clock = _FakeClock()
+        cb = _make_cb(failure_threshold=2, recovery_timeout=0.05, clock=clock)
         cb.record_failure()
         cb.record_failure()
-        time.sleep(0.06)
-        cb.allow_request()  # → HALF_OPEN
+        clock.advance(0.06)
+        assert cb.allow_request() is True  # → HALF_OPEN
         cb.record_failure()  # → OPEN again, timer reset
         assert cb.state == CircuitState.OPEN
-        # Immediately after, should still be blocked (timer just reset)
+        # Immediately after and before the fresh timeout, should still be blocked
         assert cb.allow_request() is False
+        clock.advance(0.04)
+        assert cb.allow_request() is False
+        # Once the new recovery window elapses, a new probe is allowed
+        clock.advance(0.02)
+        assert cb.allow_request() is True
+        assert cb.state == CircuitState.HALF_OPEN
 
 
 # ===========================================================================
@@ -276,7 +307,8 @@ class TestHalfOpenState:
 
 class TestStateMachineRoundTrip:
     def test_full_cycle(self):
-        cb = _make_cb(failure_threshold=2, recovery_timeout=0.05)
+        clock = _FakeClock()
+        cb = _make_cb(failure_threshold=2, recovery_timeout=0.05, clock=clock)
 
         # Phase 1: CLOSED — requests allowed
         assert cb.state == CircuitState.CLOSED
@@ -288,8 +320,8 @@ class TestStateMachineRoundTrip:
         assert cb.state == CircuitState.OPEN
         assert cb.allow_request() is False
 
-        # Phase 3: Wait for recovery → HALF_OPEN probe
-        time.sleep(0.06)
+        # Phase 3: Advance clock past recovery → HALF_OPEN probe
+        clock.advance(0.06)
         assert cb.allow_request() is True
         assert cb.state == CircuitState.HALF_OPEN
 
@@ -307,7 +339,7 @@ class TestStateMachineRoundTrip:
 class TestThreadSafety:
     def test_concurrent_failures_do_not_corrupt_state(self):
         """Many threads recording failures should consistently trip the circuit."""
-        cb = _make_cb(failure_threshold=5, recovery_timeout=60.0)
+        cb = _make_cb(failure_threshold=5, recovery_timeout=60.0, clock=_FakeClock())
         errors: list = []
 
         def fail_many():
@@ -329,10 +361,11 @@ class TestThreadSafety:
 
     def test_concurrent_allow_request_only_one_probe(self):
         """Only one thread should get the probe through in HALF_OPEN."""
-        cb = _make_cb(failure_threshold=2, recovery_timeout=0.05)
+        clock = _FakeClock()
+        cb = _make_cb(failure_threshold=2, recovery_timeout=0.05, clock=clock)
         cb.record_failure()
         cb.record_failure()
-        time.sleep(0.06)
+        clock.advance(0.06)
 
         results = []
         barrier = threading.Barrier(20)
@@ -414,6 +447,27 @@ class TestRegistry:
         # Even after a failure, disabled registry allows all
         assert reg.allow_request("anthropic") is True
 
+    def test_injectable_clock_propagates_to_breakers(self):
+        clock = _FakeClock()
+        reg = CircuitBreakerRegistry(
+            _fast_config(failure_threshold=1, recovery_timeout=0.05), clock=clock
+        )
+        reg.record_failure("anthropic")
+        assert reg.get_state("anthropic") == CircuitState.OPEN
+        assert reg.allow_request("anthropic") is False
+        clock.advance(0.06)
+        assert reg.allow_request("anthropic") is True
+        assert reg.get_state("anthropic") == CircuitState.HALF_OPEN
+
+    def test_default_clock_backward_compatible(self):
+        cb = CircuitBreaker("default_clock_provider", _fast_config(recovery_timeout=60.0))
+        assert cb.state == CircuitState.CLOSED
+        assert cb.allow_request() is True
+        for _ in range(3):
+            cb.record_failure()
+        assert cb.state == CircuitState.OPEN
+        assert cb.allow_request() is False
+
 
 # ===========================================================================
 # 8. /health endpoint includes circuit_breakers
@@ -427,7 +481,17 @@ def proxy_with_cb():
     _reset_registry_for_testing(_fast_config(failure_threshold=3, recovery_timeout=0.1))
     server = ProxyServer(host="127.0.0.1", port=free_port())
     server.start(blocking=False)
-    time.sleep(0.1)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            status, _ = _get(server.port, "/health")
+            if status == 200:
+                break
+        except OSError:
+            time.sleep(0.01)
+    else:
+        server.stop()
+        pytest.fail(f"Proxy on port {server.port} did not become ready within 5s")
     yield server
     server.stop()
 
@@ -528,7 +592,7 @@ class TestStatusDict:
         assert cb.status()["time_until_probe_seconds"] is None
 
     def test_status_open_has_positive_time_until_probe(self):
-        cb = _make_cb(failure_threshold=1, recovery_timeout=60.0)
+        cb = _make_cb(failure_threshold=1, recovery_timeout=60.0, clock=_FakeClock())
         cb.record_failure()
         status = cb.status()
         assert status["time_until_probe_seconds"] is not None

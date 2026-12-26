@@ -206,12 +206,11 @@ def require_recording() -> None:
 
 
 def _path() -> Path:
-    return (
-        _LEDGER.get()
-        or _paths.monitor_db()
-        or _paths._doubtful_monitor_db()
-        or _paths._monitor_db_target()
-    )
+    ledger = _LEDGER.get()
+    if ledger is not None:
+        return ledger
+    target, doubt = _paths._resolve_monitor_db_for_write()
+    return doubt or target
 
 
 def _is_new_ledger(conn: sqlite3.Connection) -> bool:

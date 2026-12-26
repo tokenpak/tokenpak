@@ -19,8 +19,8 @@ Include the TokenPak version (`tokenpak --version`), reproduction steps, and you
 
 | Version | Supported |
 | ------- | --------- |
-| 1.30.x (latest minor) | ✅ Security fixes |
-| < 1.30 | ❌ Unsupported — please upgrade |
+| 1.38.x (latest minor) | ✅ Security fixes |
+| < 1.38 | ❌ Unsupported — please upgrade |
 
 TokenPak is in alpha: security fixes target the **latest public minor release line** unless a security advisory explicitly extends support to an earlier line. This table is checked at each release.
 

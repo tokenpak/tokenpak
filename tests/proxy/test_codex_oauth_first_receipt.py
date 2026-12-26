@@ -167,7 +167,7 @@ def test_responses_capsule_preserves_every_conversation_turn_and_reports_zero_de
 
 
 def test_launcher_routes_healthy_proxy_without_credential_or_model_arguments(monkeypatch) -> None:
-    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda: True)
+    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda *a, **kw: True)
 
     args, routed = launcher._with_tokenpak_proxy_route(["exec", "summarize this repository"])
 
@@ -192,7 +192,7 @@ def test_launcher_routes_healthy_proxy_without_credential_or_model_arguments(mon
 
 
 def test_launcher_preserves_explicit_base_override(monkeypatch) -> None:
-    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda: True)
+    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda *a, **kw: True)
     explicit = ["-c", 'openai_base_url="http://example.invalid/v1"', "exec", "hello"]
 
     args, routed = launcher._with_tokenpak_proxy_route(explicit)
@@ -202,7 +202,7 @@ def test_launcher_preserves_explicit_base_override(monkeypatch) -> None:
 
 
 def test_launcher_preserves_explicit_model_provider(monkeypatch) -> None:
-    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda: True)
+    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda *a, **kw: True)
     explicit = ["-c", 'model_provider="company-proxy"', "exec", "hello"]
 
     args, routed = launcher._with_tokenpak_proxy_route(explicit)

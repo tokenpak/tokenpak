@@ -27,7 +27,7 @@ from tokenpak.proxy import tokenpak_guard as guard
 from tokenpak.proxy.monitor import Monitor
 from tokenpak.proxy.reroute import ERR_REROUTE_RECOMMENDED
 from tokenpak.proxy.server import ProxyServer
-from tokenpak.proxy.tokenpak_guard import _sqlite, orchestrator, rolling_caps, usage_anchor
+from tokenpak.proxy.tokenpak_guard import _sqlite, orchestrator, pending, rolling_caps, usage_anchor
 from tokenpak.proxy.tokenpak_guard.intent import approval_turn
 from tokenpak.proxy.tokenpak_guard.pending import reset_schema_cache_for_testing
 from tokenpak.proxy.tokenpak_guard.reservation import ReservationStore
@@ -542,7 +542,9 @@ def test_spent_skip_is_not_saved_when_the_hook_changes_the_model(rig, monkeypatc
     assert r.post(reply).status_code == 200
     second = _error(r.post(reply))
     assert second["type"] == SOFT and second["pending_id"] != first["pending_id"]
-    assert all(len(json.loads(route)) == 3 for route in r.rows("pending_requests", "held_route"))
+    # The consumed hold no longer keeps its route. Only the open one does.
+    [route] = filter(None, r.rows("pending_requests", "held_route"))
+    assert len(json.loads(route)) == 3
     pause = _error(r.post(_request("yes", model="gpt-4")))
     assert pause["type"] == ERR_REROUTE_RECOMMENDED
     assert pause["pending_id"] == second["pending_id"]
@@ -604,8 +606,9 @@ def test_spent_combined_reply_cannot_change_another_pending_hold(
     assert second["type"] == SOFT and second["pending_id"] != first["pending_id"]
     uses = sorted(r.rows("expired_approval_uses", "reply_hash"))
     assert (f"{second['pending_id']}:{turn}" in uses) is second_is_retry
-    routes = sorted(r.rows("pending_requests", "held_route"))
-    assert all(len(json.loads(route)) == 3 for route in routes)
+    # The consumed hold no longer keeps its route. Only the open one does.
+    [route] = filter(None, r.rows("pending_requests", "held_route"))
+    assert len(json.loads(route)) == 3
     monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
     retry = _error(r.post(reply))
     assert retry["pending_id"] == second["pending_id"]
@@ -613,7 +616,7 @@ def test_spent_combined_reply_cannot_change_another_pending_hold(
     pause = _error(r.post(yes))
     assert (pause["type"], pause["pending_id"]) == (ERR_REROUTE_RECOMMENDED, second["pending_id"])
     assert sorted(r.rows("expired_approval_uses", "reply_hash")) == uses
-    assert sorted(r.rows("pending_requests", "held_route")) == routes
+    assert list(filter(None, r.rows("pending_requests", "held_route"))) == [route]
     assert r.rows("context_approvals", "scope_key") == []
     assert (r.sent, sorted(r.holds), r.handoffs) == (
         [gzip.decompress(blob)],
@@ -820,6 +823,161 @@ def test_local_estimate_of_a_hold_never_pauses_for_reroute(rig, monkeypatch, wra
     reply = _request(messages=[{"role": "user", "content": "[TPK: estimate=on] yes"}])
     response = r.post(reply)
     assert (response.status_code, r.sent, r.holds, r.handoffs) == (200, [], ["pending"], [])
+
+
+def _guard_state(r):
+    """Each hold and approval, whole."""
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        tables = ("pending_requests", "expired_approval_uses", "context_approvals")
+        return [db.execute(f"SELECT * FROM {table}").fetchall() for table in tables]
+
+
+_ESTIMATED_NO = [
+    ["[TPK: estimate=on] no"],
+    ["[TIP: estimate] cancel"],
+    ["[TPK: estimate=on cancel]"],
+    ["[TPK: cancel estimate=on]"],
+    ["[TPK: cancel estimate=on] no"],
+    ["[TPK: estimate=on cancel] Go on."],
+]
+# A live hold asks again after other text. An expired one takes it as a new question.
+_ESTIMATES = [(texts, expired) for texts in _ESTIMATED_NO for expired in (False, True)]
+_ESTIMATES += [(["[TPK: estimate=on] yes"], True), (["[TPK: estimate=on] Go on."], True)]
+_ESTIMATES += [(["[TPK: estimate=on] yes", "no"], True)]
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_no_behind_an_estimate_is_the_answer_to_a_live_hold(rig, monkeypatch, wrapped):
+    """The newest text decides, and this one has no directive."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    blocks = [{"type": "text", "text": text} for text in ("[TPK: estimate=on] yes", "no")]
+    assert r.post(_request(messages=[{"role": "user", "content": blocks}])).status_code == 200
+    assert (r.holds, r.sent) == (["discarded"], [])
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("mode", ["off", "advise", "enforce"])
+@pytest.mark.parametrize("expired", [False, True])
+@pytest.mark.parametrize("held", [False, True])
+def test_an_estimate_with_a_reroute_skip_is_not_sent(
+    rig, monkeypatch, held, expired, mode, wrapped
+):
+    """The reroute step removes the whole directive, so the evaluator needs the original."""
+    if expired and not held:
+        pytest.skip("no hold to expire")
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    if held:
+        assert _error(r.post(_request()))["type"] == SOFT
+        if expired:
+            with closing(sqlite3.connect(r.dir / "guard.db")) as db, db:
+                db.execute("UPDATE pending_requests SET expires_at=0")
+            pending.PendingStore(str(r.dir / "guard.db")).expire_old()
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+    before = _guard_state(r) if held else None
+    for text in ("no", "Explain this function."):
+        content = f"[TPK: estimate=on reroute=skip] {text}"
+        response = r.post(_request(messages=[{"role": "user", "content": content}]))
+        assert "Nothing was sent." in response.text or response.status_code == 402
+        assert r.sent == []
+    assert before is None or _guard_state(r) == before
+
+
+def test_an_estimate_keeps_the_spend_of_a_session_with_its_agent(rig, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_CAPS_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_AGENT_COST_USD", "1.10")
+    r = rig()
+    session = "sess-limits"
+    rolling_caps.record_session_agent(session, "agent-a")
+    owner = dict(rolling_caps._SESSION_AGENT)
+    estimate = _request(messages=[{"role": "user", "content": "[TPK: estimate=on] Go on."}])
+    response = r.post(estimate, **{"X-TokenPak-Session": session, "X-TokenPak-Agent": "agent-b"})
+    assert "Nothing was sent." in response.text and r.sent == []
+    assert rolling_caps._SESSION_AGENT == owner
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("texts, expired", _ESTIMATES)
+def test_an_estimate_with_no_or_cancel_changes_nothing(rig, monkeypatch, texts, expired, wrapped):
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    def reply(*texts, **more):
+        blocks = [{"type": "text", "text": text} for text in texts]
+        history = _request()["messages"][:-1]
+        messages = [*history, {"role": "user", "content": blocks}]
+        return r.post(_request(messages=messages, **more))
+
+    # A hold, and a grant for another model of the session: "no" would end both.
+    assert reply("[TPK: allow=session] Go on.", model="gpt-4o-mini").status_code == 200
+    r.sent.clear()
+    assert _error(r.post(_request()))["type"] == SOFT
+    if expired:
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db, db:
+            db.execute("UPDATE pending_requests SET expires_at=0")
+        pending.PendingStore(str(r.dir / "guard.db")).expire_old()
+    before = _guard_state(r)
+    assert before[2] and r.holds == ["expired" if expired else "pending"]
+    response = reply(*texts)
+    assert response.status_code == 200
+    assert "estimate" in response.text.lower() and "Nothing was sent." in response.text
+    assert (_guard_state(r), r.sent) == (before, [])
+    # The hold still takes an answer.
+    assert reply("no").status_code == 200
+    assert (r.holds, r.sent, _guard_state(r)[2]) == (["discarded"], [], [])
+
+
+@pytest.mark.parametrize("text", ["[TPK: estimate=on] no", "[TPK: cancel estimate=on]"])
+def test_an_estimate_with_no_after_a_model_change_changes_nothing(rig, monkeypatch, text):
+    """The hold is of the model that the hook selects, so the proxy finds it later."""
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    def change_model(body, _model, _trace):
+        data = {**json.loads(body), "model": "gpt-4o-mini"}
+        return json.dumps(data).encode(), 100, 100, 0
+
+    r = rig(change_model)
+    assert _error(r.post(_request()))["type"] == SOFT
+    before = _guard_state(r)
+    assert r.post(_request(messages=[{"role": "user", "content": text}])).status_code == 200
+    assert (_guard_state(r), r.sent, r.holds) == (before, [], ["pending"])
+    assert r.post(_request(messages=[{"role": "user", "content": "no"}])).status_code == 200
+    assert (r.sent, r.holds) == ([], ["discarded"])
+
+
+@pytest.mark.parametrize("reply, kind", [("no", "discarded"), ("yes", "consumed")])
+def test_a_reply_to_an_expired_hold_above_the_decompression_limit(rig, monkeypatch, reply, kind):
+    """An uncompressed request can be larger than the body that the expiry may unpack."""
+    monkeypatch.setattr(pending, "_MAX_EXPIRED_BODY_BYTES", 1024)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db, db:
+        db.execute("UPDATE pending_requests SET expires_at=0")
+    assert pending.PendingStore(str(r.dir / "guard.db")).expire_old() == 1
+    assert (r.holds, r.rows("pending_requests", "length(raw_request_blob)")) == (["expired"], [0])
+    body = _request()
+    body["messages"].append({"role": "user", "content": reply})
+    assert r.post(body).status_code == 200
+    assert (len(r.sent), r.holds) == (reply == "yes", [kind])
+    # Only the identity of the question stays, for a later reply.
+    [record] = r.rows("pending_requests", "expired_question")
+    assert len(json.loads(record)) == 1
 
 
 @pytest.mark.parametrize("held", [False, True])

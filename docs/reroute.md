@@ -55,6 +55,20 @@ Environment variable overrides:
 
 ---
 
+## What a Handoff Pak holds
+
+The preview (`tokenpak reroute pack`, the local endpoint and the `402` answer) and the saved file use the same selection:
+
+- **The request.** The first request of the current task, and up to three later requests that add to it. A reply such as `yes`, `no` or `[TPK: allow=once]` never takes its place, also when the client puts the reply into the message of an earlier request. A short request such as `Run pytest` is kept.
+- **Progress.** The last statements of the assistant, marked as not verified, and the names of tool calls that have a recorded result.
+- **Limits, unfinished work and uncertain tool effects.** Limits that you wrote, open items of the last plan, and tool calls that have no result or returned an error. Check these calls before you repeat them.
+
+TokenPak omits the handoff when its credential check finds a credential and redacts personal contact details. It leaves out reasoning, tool output, tool arguments and earlier approvals. A tool call shows only its name with a file, a description or the names of the programs.
+
+If two requests have no clear relation, or if no request is visible, the handoff does not choose one. It says `Not selected` and lists the requests, and `reroute_metadata.objective_status` is `needs_selection`. To start a new task clearly, begin with words such as `New task:` or `Switch gears to`. A request without a visible task does not replace a saved handoff of the same session that already holds a task or candidate requests (an older file that stored only a control reply such as `yes` is replaced).
+
+---
+
 ## CLI Usage
 
 ```bash
@@ -117,7 +131,7 @@ Optional fields:
 | `session_id` | The session that the ledger looks up: at most 256 printable characters, another value gives HTTP 400. A header that names a session, such as `X-TokenPak-Session`, wins |
 | `horizon_turns`, `drift`, `history_tokens`, `system_tokens` | Numbers that replace the ones TokenPak finds |
 
-If you send both names of a field, the first one counts, unless it is `null`. A request from a web page, or from a program with the `User-Agent` of a browser, gets an answer, but TokenPak writes no file for it. A question about a session that has only one message does not replace the Handoff Pak that a live request of this session wrote. A live request always replaces it.
+If you send both names of a field, the first one counts, unless it is `null`. A request from a web page, or from a program with the `User-Agent` of a browser, gets an answer, but TokenPak writes no file for it. A question about a session that has only one message does not replace the Handoff Pak that a live request of this session wrote. A live request replaces it, unless that request shows no task and the saved handoff of this session already holds a task or candidate requests.
 
 ### Credentials in a handoff
 
@@ -129,7 +143,11 @@ The check reads each text alone. If a password or key is split over several mess
 
 The name of an automatic file has a digest of the session ID, not the ID, so each session has its own file. `latest` and the session ID find a handoff. The name of its file and the ID of its Pak do not. A file that cannot be read, or that is no regular file, is listed as not readable, and no older file takes its place. `count` in the listing has only the handoffs that are shown.
 
-TokenPak writes and reads checked files only in `<home>/paks/handoffs/checked/`, or in `checked` in the folder that you set. Version 1.37.0 does not find them there. Versions up to 1.37.0 did not check a handoff and wrote into the folder above it. TokenPak does not read, change or delete their files. `GET /v1/paks/handoffs` (in `older_files`) and the companion say only how many there are and in which folder, because they can hold credentials. So `latest` and a session ID do not find a handoff of an earlier version. To use one, open the file yourself. To remove them, delete the `reroute_*.pak.json` files in `<home>/paks/handoffs/`, but not the folder `checked` (`tokenpak reroute status` shows it), and replace each credential that was in one. `TOKENPAK_REROUTE_WRITE_HANDOFF=0` stops the automatic files: TokenPak builds and checks no handoff for a file. An answer that has a `seed_prompt` still has one, and TokenPak checks what is in the answer, once. `tokenpak reroute pack --out` still writes the file that you ask for, if the check finds nothing. That file has the access rights that you or the folder gave it.
+TokenPak writes and reads checked files only in `<home>/paks/handoffs/checked/`, or in `checked` in the folder that you set. Versions up to 1.37.1 did not check handoffs. They wrote files in the folder above `checked` and cannot find the new files.
+
+TokenPak leaves those older files untouched. Because they can contain credentials, `GET /v1/paks/handoffs` (in `older_files`) and the companion report only their count and location. Neither `latest` nor a session ID finds an older handoff. To use one, open the file yourself. To remove them, delete only the `reroute_*.pak.json` files in `<home>/paks/handoffs/` and replace any credentials they contained. Keep the `checked` folder. Run `tokenpak reroute status` to find it.
+
+`TOKENPAK_REROUTE_WRITE_HANDOFF=0` stops automatic files. TokenPak still checks a `seed_prompt` in the response. `tokenpak reroute pack --out` still writes the file you request if the check finds nothing. That file has the access rights you or the folder gave it.
 
 ### Response Headers (live proxy & endpoint)
 

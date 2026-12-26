@@ -1324,13 +1324,13 @@ TOOLS: list[ToolDef] = [
     ),
     ToolDef(
         name="journal_read",
-        description="Read TokenPak session-journal entries for this session or a past session. Omit session_id to list recent sessions.",
+        description="Read the named session journal. An omitted or empty session_id reads the current session, or lists recent sessions when no session is bound.",
         input_schema={
             "type": "object",
             "properties": {
                 "session_id": {
                     "type": "string",
-                    "description": "Session to query (default: current)",
+                    "description": "Session to query. Defaults to the current session, or recent sessions if unbound.",
                 },
                 "entry_type": {
                     "type": "string",

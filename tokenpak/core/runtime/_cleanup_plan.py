@@ -29,6 +29,7 @@ import subprocess
 import tempfile
 import time
 from contextlib import closing
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -270,36 +271,50 @@ def _open_to_read(path: Path, options: str = "") -> sqlite3.Connection:
 
 
 def _read(path: Path, question: Callable[[sqlite3.Connection], int]) -> int:
-    """Ask the database at *path* without a change to its files.
-
-    ``immutable`` does not see the newest rows in a ``-wal`` file. If the last program
-    ended while it moved them, the database alone is not readable. Only then SQLite
-    reads both files, and makes a ``-shm`` file.
-    """
-    try:
-        with closing(_open_to_read(path, "&immutable=1")) as connection:
-            return question(connection)
-    except sqlite3.DatabaseError:
-        if _size(path) == path.stat().st_size:
-            raise
-    with closing(_open_to_read(path)) as connection:
+    """Ask the database at *path* strictly read-only without mutating source or ``-shm`` files."""
+    with _paths._open_monitor_readonly(path, immutable=True) as connection:
         return question(connection)
 
 
 def _has_requests(path: Path) -> bool:
-    def question(connection: sqlite3.Connection) -> bool:
-        return "requests" in _aging_tables(connection)
+    return bool(_read(path, lambda connection: "requests" in _aging_tables(connection)))
 
-    if _read(path, question):
+
+def _same_path(left: Path, right: Path) -> bool:
+    """True when *left* and *right* identify the same database as opened by the OS.
+
+    All Guard-side paths (env, config, and default) are lexically normalized via
+    ``_guard_path._expand_guard_path`` (matching ``_sqlite._key``) before reaching
+    this check, whereas raw ledger/journal paths are opened directly by the OS.
+    Checking raw OS identity (``os.stat`` with non-zero inodes, then
+    ``Path.resolve(strict=False)``, reserving lexical ``abspath`` strictly for
+    resolution failures) handles both directions:
+    - Guard YAML ``/a/link/../guard.db`` -> normalized to ``/a/guard.db`` != ``/b/guard.db``
+    - Ledger ``/a/link/../monitor.db`` -> OS identity ``/b/monitor.db`` == Guard ``/b/monitor.db``
+    """
+    if os.path.normcase(str(left.absolute())) == os.path.normcase(str(right.absolute())):
         return True
-    if _size(path) == path.stat().st_size:
+    with contextlib.suppress(OSError):
+        st_left = os.stat(left)
+        st_right = os.stat(right)
+        # Only trust (st_dev, st_ino) identity when both inodes are non-zero (avoids 0-inode VFS collisions).
+        if st_left.st_ino != 0 and st_right.st_ino != 0:
+            return os.path.samestat(st_left, st_right)
+    try:
+        resolved_left = left.resolve(strict=False)
+        resolved_right = right.resolve(strict=False)
+    except (OSError, RuntimeError):
+        raw_left, raw_right = str(left), str(right)
+        if not raw_left.startswith("\\\\") and not raw_right.startswith("\\\\"):
+            return os.path.normcase(os.path.abspath(raw_left)) == os.path.normcase(
+                os.path.abspath(raw_right)
+            )
         return False
-    with closing(_open_to_read(path)) as connection:  # The table can be only in the ``-wal``.
-        return question(connection)
+    return os.path.normcase(str(resolved_left)) == os.path.normcase(str(resolved_right))
 
 
-def ledger_file() -> Optional[Path]:
-    """The request ledger. ``_paths.monitor_db`` finds it too, but opens it for writing."""
+def _probe_ledger_file() -> tuple[Optional[Path], Optional[str]]:
+    """Return ``(path, None)`` when positively identified as a ledger, or ``(path, problem)``."""
     for path in _paths._monitor_db_candidates():
         with contextlib.suppress(OSError):
             if not path.is_file() or not _pages(path):
@@ -307,21 +322,88 @@ def ledger_file() -> Optional[Path]:
             try:
                 if not _has_requests(path):
                     continue
-            except sqlite3.Error:
-                pass  # Locked or damaged. The other functions say so.
-            return path
-    return None
+            except (OSError, sqlite3.Error) as exc:
+                return path, f"cannot verify ledger schema ({exc})"
+            return path, None
+    return None, None
+
+
+def ledger_file() -> Optional[Path]:
+    """The request ledger, only when positively verified to contain a ``requests`` table."""
+    path, problem = _probe_ledger_file()
+    if problem is not None:
+        return None
+    return path
+
+
+@dataclass(frozen=True)
+class _PlannedDatabase:
+    """Discovered database target with all applicable roles preserved across look -> apply."""
+
+    path: Path
+    roles: frozenset[str]  # subset of {"ledger", "journal", "guard_default", "guard_configured"}
+    guard_source: str = ""
+
+
+_PLANNED_DB_CONTEXT: ContextVar[Optional[_PlannedDatabase]] = ContextVar(
+    "tokenpak_cleanup_planned_db", default=None
+)
+
+
+@contextlib.contextmanager
+def _with_planned_database(
+    path: Path, roles: frozenset[str], guard_source: str = ""
+) -> Iterator[None]:
+    """Bind a discovered database target's planned roles for the duration of tidy_database()."""
+    token = _PLANNED_DB_CONTEXT.set(
+        _PlannedDatabase(path=path, roles=roles, guard_source=guard_source)
+    )
+    try:
+        yield
+    finally:
+        _PLANNED_DB_CONTEXT.reset(token)
+
+
+def _planned_databases_for(ledger: Optional[Path]) -> list[_PlannedDatabase]:
+    from tokenpak.core._guard_path import resolve_configured_guard_db_path
+
+    guard_path, guard_source = resolve_configured_guard_db_path()
+    guard_role = "guard_configured" if guard_source in ("config", "env") else "guard_default"
+    candidates: list[tuple[Path, str, str]] = []
+    if ledger is not None:
+        candidates.append((ledger, "ledger", ""))
+    candidates.append((_paths.companion_write_dir() / JOURNAL, "journal", ""))
+    candidates.append((guard_path, guard_role, guard_source))
+    planned: list[_PlannedDatabase] = []
+    for cand_path, cand_role, cand_source in candidates:
+        if not cand_path.is_file():
+            continue
+        for idx, existing in enumerate(planned):
+            if _same_path(cand_path, existing.path):
+                planned[idx] = _PlannedDatabase(
+                    path=existing.path,
+                    roles=existing.roles | {cand_role},
+                    guard_source=cand_source or existing.guard_source,
+                )
+                break
+        else:
+            planned.append(
+                _PlannedDatabase(
+                    path=cand_path,
+                    roles=frozenset({cand_role}),
+                    guard_source=cand_source,
+                )
+            )
+    return planned
+
+
+def _database_files_for(ledger: Optional[Path]) -> list[Path]:
+    return [entry.path for entry in _planned_databases_for(ledger)]
 
 
 def database_files() -> list[Path]:
     """The request ledger, the journal and the store of held requests, if they exist."""
-    guard = os.environ.get("TOKENPAK_SPEND_GUARD_AUDIT_DB", "").strip()
-    files = (
-        ledger_file(),
-        _paths.companion_write_dir() / JOURNAL,
-        Path(guard).expanduser() if guard else _paths.write_home() / "spend_guard.db",
-    )
-    return list(dict.fromkeys(path for path in files if path and path.is_file()))
+    return _database_files_for(ledger_file())
 
 
 def look_at_database(path: Path, busy: Optional[str]) -> Target:
@@ -385,7 +467,9 @@ def _count_old_rows(connection: sqlite3.Connection, first_day: str) -> int:
 
 
 def _aging_tables(connection: sqlite3.Connection) -> list[str]:
-    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master")}
+    tables = {
+        row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
     return [name for name in _DELETE_OLD if name in tables]
 
 
@@ -445,6 +529,83 @@ def _check_without_a_change(path: Path) -> bool:
     return True
 
 
+def _schema_problem_without_a_change(
+    path: Path, *, is_ledger: bool, is_configured_guard: bool
+) -> str:
+    """Inspect schema read-only before acquiring an exclusive write lock."""
+    try:
+        with _paths._open_monitor_readonly(path, immutable=True) as connection:
+            return _schema_problem_for_tidy(
+                connection,
+                is_ledger=is_ledger,
+                is_configured_guard=is_configured_guard,
+            )
+    except (OSError, sqlite3.Error):
+        pass
+    try:
+        with closing(_open_to_read(path)) as connection:
+            return _schema_problem_for_tidy(
+                connection,
+                is_ledger=is_ledger,
+                is_configured_guard=is_configured_guard,
+            )
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc):
+            raise InUse("another program has it open") from exc
+        return ""
+    except sqlite3.Error:
+        return ""
+
+
+def _guard_schema_problem(connection: sqlite3.Connection, *, require_affirmative: bool) -> str:
+    """Return a refusal reason if Guard schema rules disallow compaction, else ``""``."""
+    from tokenpak.core._guard_schema import GUARD_TABLE_SPECS, verify_companion_guard_tables
+
+    tables = {
+        str(row[0]).lower()
+        for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        if not str(row[0]).startswith("sqlite_")
+    }
+    if not (tables & GUARD_TABLE_SPECS.keys()):
+        if require_affirmative:
+            return (
+                "is not a recognized TokenPakGuard database (no Guard tables found); "
+                "skipped compaction"
+            )
+        return ""
+    if not verify_companion_guard_tables(connection):
+        return (
+            "contains unrelated tables or unrecognized schema beside Guard tables; "
+            "skipped compaction"
+        )
+    has_trigger = (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' "
+            "AND tbl_name='pending_requests' COLLATE NOCASE"
+        ).fetchone()
+        is not None
+    )
+    if has_trigger:
+        return "contains triggers on pending_requests; skipped compaction"
+    return ""
+
+
+def _has_mixed_guard_tables(connection: sqlite3.Connection) -> bool:
+    """True when *connection* has any Guard table name alongside unrelated tables or bad schemas."""
+    return bool(_guard_schema_problem(connection, require_affirmative=False))
+
+
+def _schema_problem_for_tidy(
+    connection: sqlite3.Connection,
+    *,
+    is_ledger: bool,
+    is_configured_guard: bool,
+) -> str:
+    if is_ledger and "requests" not in _aging_tables(connection):
+        return "is not a TokenPak request ledger (missing requests table); skipped compaction"
+    return _guard_schema_problem(connection, require_affirmative=is_configured_guard)
+
+
 def tidy_database(
     path: Path, first_day: Optional[str] = None, stopped: Callable[[], bool] = lambda: False
 ) -> tuple[int, int, str]:
@@ -458,11 +619,102 @@ def tidy_database(
     """
     if is_link(path):
         raise OSError("it is a link")
+    from tokenpak.core._guard_path import resolve_configured_guard_db_path
+
+    planned = _PLANNED_DB_CONTEXT.get()
+    if planned is not None and not _same_path(planned.path, path):
+        planned = None
+
+    def _refuse_before_change(reason: str) -> tuple[int, int, str]:
+        if first_day is not None:
+            raise OSError(reason)
+        return 0, 0, reason
+
+    config_error: Optional[Exception] = None
+    current_guard_path: Optional[Path] = None
+    current_guard_source = ""
+    try:
+        current_guard_path, current_guard_source = resolve_configured_guard_db_path(strict=True)
+    except Exception as exc:
+        config_error = exc
+
+    is_configured_guard = False
+    is_ledger = first_day is not None
+    if planned is not None:
+        if "ledger" in planned.roles:
+            is_ledger = True
+        if "guard_configured" in planned.roles:
+            is_configured_guard = True
+            if config_error is not None or current_guard_path is None:
+                return _refuse_before_change(
+                    "configured Guard database configuration became unavailable since planning; "
+                    "skipped compaction"
+                )
+            if current_guard_source != planned.guard_source or not _same_path(
+                path, current_guard_path
+            ):
+                return _refuse_before_change(
+                    "configured Guard database target changed since planning; skipped compaction"
+                )
+        elif config_error is not None:
+            return _refuse_before_change(
+                "configured Guard database configuration became unavailable since planning; "
+                "skipped compaction"
+            )
+        elif (
+            current_guard_path is not None
+            and current_guard_source in ("config", "env")
+            and _same_path(path, current_guard_path)
+        ):
+            # Target became a configured Guard database between planning and application.
+            is_configured_guard = True
+    else:
+        default_guard = _paths.write_home().absolute() / "spend_guard.db"
+        default_journal = (_paths.companion_write_dir() / JOURNAL).absolute()
+        is_ledger = is_ledger or any(
+            _same_path(path, candidate) for candidate in _paths._monitor_db_candidates()
+        )
+        if config_error is not None:
+            return _refuse_before_change(
+                "configured Guard database configuration is unavailable; skipped compaction"
+            )
+        # Enforce configured Guard verification independently of ledger/journal classification.
+        if (
+            current_guard_path is not None
+            and current_guard_source in ("config", "env")
+            and _same_path(path, current_guard_path)
+        ):
+            is_configured_guard = True
+        elif (
+            not is_ledger
+            and not _same_path(path, default_guard)
+            and not _same_path(path, default_journal)
+        ):
+            is_configured_guard = True
     before, deleted, problem = _size(path), 0, ""
     checked = _check_without_a_change(path)
+    if stopped():
+        raise Stopped
+    schema_problem = _schema_problem_without_a_change(
+        path,
+        is_ledger=is_ledger,
+        is_configured_guard=is_configured_guard,
+    )
+    if schema_problem:
+        return _refuse_before_change(schema_problem)
+    if stopped():
+        raise Stopped
     with _maintenance_lock(path) as connection:
+        connection.execute("PRAGMA secure_delete=ON")
         if not checked:
             _check(connection)
+        schema_problem = _schema_problem_for_tidy(
+            connection,
+            is_ledger=is_ledger,
+            is_configured_guard=is_configured_guard,
+        )
+        if schema_problem:
+            return _refuse_before_change(schema_problem)
         if first_day is not None:
             problem = _lacks_room(path, before)  # SQLite first notes each change.
             if problem:
@@ -480,8 +732,12 @@ def tidy_database(
             elif _worth_a_rewrite(page * total, page * free):
                 problem = _lacks_room(path, _rewrite_needs(path, page * (total - free)))
                 if not problem:
+                    connection.execute("PRAGMA temp_store=MEMORY")
                     connection.execute("VACUUM")
-            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            if not problem:
+                ckpt = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if ckpt is not None and (ckpt[0] or ckpt[2] < ckpt[1]):
+                    problem = "WAL checkpoint incomplete; close readers and rerun"
         except (OSError, sqlite3.Error) as exc:
             problem = str(exc)
     return deleted, max(0, before - _size(path)), problem

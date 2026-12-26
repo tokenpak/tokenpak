@@ -659,10 +659,20 @@ def test_a_full_disk(home, capsys, monkeypatch, free, goes, one_disk):
 
 
 def test_the_places_that_the_user_chose(home, capsys, tmp_path, monkeypatch):
+    from tokenpak.proxy.tokenpak_guard import audit
+
     other = tmp_path / "other"
+    other.mkdir()
+    guard_db = other / "guard.db"
+    with closing(sqlite3.connect(guard_db, isolation_level=None)) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+        audit._ensure_schema(connection)
+        connection.execute("CREATE TABLE big(blob)")
+        connection.execute("INSERT INTO big VALUES (zeroblob(?))", (3 * MB,))
+        connection.execute("DROP TABLE big")
     places = {
         "TOKENPAK_DB": ledger(other / "requests.db", ["2001-01-01"], free=3 * MB),
-        "TOKENPAK_SPEND_GUARD_AUDIT_DB": database(other / "guard.db", free=3 * MB),
+        "TOKENPAK_SPEND_GUARD_AUDIT_DB": guard_db,
         "TOKENPAK_COMPANION_JOURNAL_DIR": database(other / "c" / "journal.db", free=3 * MB).parent,
     }
     for name in FILES:
