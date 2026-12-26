@@ -1231,6 +1231,32 @@ def test_main_receipt_mode_runs_child_and_writes_no_body_receipt(monkeypatch, tm
     assert receipt["attribution"]["tokenpak_mechanism_active"] is True
 
 
+@pytest.mark.parametrize("value", ["1", "typo"])
+@pytest.mark.parametrize(
+    ("mode", "args"),
+    [
+        ("shared", ["--receipt-only", "exec", "hi"]),
+        ("isolated", ["exec", "hi"]),
+        ("workspace", ["exec", "hi"]),
+    ],
+)
+def test_a_required_guard_refuses_launches_that_cannot_enforce_it(
+    monkeypatch, tmp_path, capsys, mode, args, value
+):
+    _stub_session_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", mode)
+    monkeypatch.setenv("TOKENPAK_CODEX_REQUIRE_GUARD", value)
+
+    def never(*_args, **_kwargs):
+        raise AssertionError("Codex must not start")
+
+    monkeypatch.setattr(launcher, "_run_codex_process", never)
+    receipt = tmp_path / "receipt.json"
+    assert launcher.main(args, receipt_out=str(receipt), run_id="run_guard") == 2
+    assert "TOKENPAK_CODEX_REQUIRE_GUARD" in capsys.readouterr().err
+    assert not receipt.exists()
+
+
 def test_receipt_only_mode_skips_companion_setup_and_writes_no_body_receipt(monkeypatch, tmp_path):
     from tokenpak.companion.codex import (
         agents_md,

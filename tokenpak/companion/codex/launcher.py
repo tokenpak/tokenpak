@@ -1469,6 +1469,21 @@ def main(
         return 2
     _print_session_paths(paths)
 
+    # Only the full shared launch can prove the guard, so no other launch may ignore it.
+    guard_required, guard_error = require_guard_env_state(os.environ)
+    if guard_required and (receipt_only or paths.mode != session_home.MODE_SHARED):
+        launch = "--receipt-only" if receipt_only else f"the {paths.mode} session mode"
+        print(
+            "tokenpak: Codex was not started. "
+            + (
+                guard_error
+                or f"TOKENPAK_CODEX_REQUIRE_GUARD is set, but {launch} cannot enforce the spend "
+                "guard. Use the shared session mode without --receipt-only, or unset the variable."
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
     # This sweep is deliberately before preflight, lease acquisition, and
     # selected-home creation.  It therefore remains reachable after switching
     # to shared/workspace mode and can recover receipt-proven quarantines even
