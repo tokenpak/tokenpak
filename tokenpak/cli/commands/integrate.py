@@ -1956,6 +1956,11 @@ def _revert_integration(integration: Integration) -> ApplyResult:
         )
     if integration.key in ("continue", "aider", "cursor"):
         from tokenpak._offline_repair import (
+            _custom_record,
+            _revert_owned,
+            _verified,
+        )
+        from tokenpak._offline_repair import (
             _json as _repair_json,
         )
         from tokenpak._offline_repair import (
@@ -1969,10 +1974,6 @@ def _revert_integration(integration: Integration) -> ApplyResult:
         )
         from tokenpak._offline_repair import (
             _read as _repair_read,
-        )
-        from tokenpak._offline_repair import (
-            _revert_owned,
-            _verified,
         )
 
         cursor_target: Optional[Path] = None
@@ -2024,6 +2025,9 @@ def _revert_integration(integration: Integration) -> ApplyResult:
                         state = rec.get("state")
                         if state == "installed":
                             _verified("cursor", rec, target=cursor_target)
+                        elif state == "custom":
+                            if _custom_record("cursor", rec_bytes) is None:
+                                raise ValueError("unverified custom receipt")
                         elif state == "restored":
                             current_hash = rec.get("current")
                             if (
