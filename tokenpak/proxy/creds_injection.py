@@ -180,7 +180,10 @@ def _resolve_for_request(
             decision.credential.id,
         )
         return None
-    if decision.credential.kind == KIND_OAUTH:
+    if decision.credential.kind == KIND_OAUTH and decision.credential.platform in (
+        "anthropic",
+        "openai",
+    ):
         conn_class = "subscription"
     else:
         probe: dict[str, str] = dict(client_headers)

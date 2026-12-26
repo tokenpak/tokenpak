@@ -283,6 +283,31 @@ def test_a_gateway_key_of_the_credential_router_is_no_sign_in(router, monkeypatc
     assert request.headers["authorization"] == "Bearer configured"
 
 
+@pytest.mark.parametrize("name", ["openai", "google"])
+def test_the_credential_that_is_sent_decides_about_redaction(router, monkeypatch, name):
+    """Not the unused token of the client, and no OAuth token of Google."""
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
+    router._intercept_hosts = None
+    secret = "AKIA" + "IOSFODNN7" + "ABCDEFG"
+    headers = {"X-Tokenpak-Credential": name}
+    if name == "openai":
+        key = Credential(name, name, KIND_API_KEY, "test", "user-config", REFRESH_NONE)
+        router.known_credentials.append(replace(key, secret_ref=name))
+        url = "https://api.openai.com/v1/chat/completions"
+        headers["Authorization"] = "Bearer unused"
+        body = {"model": "gpt-4o", "messages": [{"role": "user", "content": f"key {secret}"}]}
+    else:
+        router.known_credentials[:] = [
+            replace(c, kind=KIND_OAUTH) for c in router.known_credentials
+        ]
+        url, body = GOOGLE, {"contents": [{"role": "user", "parts": [{"text": f"key {secret}"}]}]}
+    response = router.send("POST", url, body, headers)
+    assert response.status == 200, response.body
+    (request,) = router.received
+    assert secret.encode() not in request.content
+    assert _credentials(request) == BEARER
+
+
 def test_a_sign_in_of_chatgpt_is_never_redacted(recording_proxy, monkeypatch):
     """The request of a sign-in keeps its bytes, so a secret in it stops the request."""
     monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")

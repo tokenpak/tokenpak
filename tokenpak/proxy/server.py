@@ -3334,7 +3334,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 from tokenpak.proxy.tokenpak_guard import pending as _sg_pending
 
                 # Stored with a hold, so that its approval cannot send it elsewhere.
-                _sg_route = held_route.describe(self.path, target_url, self.headers)
+                _sg_route = held_route.describe(
+                    self.path,
+                    target_url,
+                    self.headers,
+                    sign_in=_is_byte_preserved and _route_plan.credential_class == "subscription",
+                )
                 _sg_pending.HELD_ROUTE.set(_sg_route)
                 # Resolve canonical inbound model cheaply from the request body.
                 _sg_model, _sg_inbound_malformed = _canonical_guard_model(body, target_url)
