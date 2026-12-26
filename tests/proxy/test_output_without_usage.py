@@ -469,12 +469,17 @@ def test_a_token_count_is_not_recorded_as_a_model_request(world):
     world.give([answer], "application/json")
     url = RESPONSES + "/input_tokens"
     with closing(ask(world.port, url, False, instructions=TEXT, input=[HELLO])) as client:
+        # Read to the end of the connection, and not only of the answer. The proxy closes
+        # it when the request is complete, so a row of the count would be here before the
+        # row of the model request after it.
+        assert client.getresponse().fp.read() == answer
+    answer = json.dumps(RESPONSE_WHOLE).encode()
+    world.give([answer], "application/json")
+    with closing(ask(world.port, RESPONSES, False, instructions=TEXT, input=[HELLO])) as client:
         assert client.getresponse().read() == answer
-    # A model request after it has a row. The row of a count would come first.
-    world.give([sse(response_delta("output_text"), FAILED)])
-    with closing(ask(world.port, RESPONSES, True, instructions=TEXT, input=[HELLO])) as client:
-        client.getresponse().read()
-    assert len(world.rows()) == 1
+    assert world.rows() == [(1000, None, "local_usage_rate_estimate", 1)]
+    with closing(sqlite3.connect(world.ledger)) as connection:
+        assert connection.execute("SELECT endpoint FROM requests").fetchall() == [(RESPONSES,)]
 
 
 def test_an_error_after_a_part_of_the_answer_has_all_input(world):
