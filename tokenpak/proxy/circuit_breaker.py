@@ -20,7 +20,7 @@ import socket
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Optional, TypedDict
@@ -517,9 +517,15 @@ class CircuitBreaker:
         HALF_OPEN ─(failure)─▶  OPEN  (timer reset)
     """
 
-    def __init__(self, provider: str, config: CircuitBreakerConfig) -> None:
+    def __init__(
+        self,
+        provider: str,
+        config: CircuitBreakerConfig,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
         self.provider = provider
         self._config = config
+        self._clock: Optional[Callable[[], float]] = clock
         self._lock = threading.Lock()
         self._state: CircuitState = CircuitState.CLOSED
         self._failure_times: deque[float] = deque()
@@ -534,12 +540,15 @@ class CircuitBreaker:
         # host has answered since.
         self._ended: dict[str, tuple[float, bool]] = {}
 
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
+
     def allow_request(self, *, probe_owner: object | None = None) -> bool:
         """Return True if the request should proceed, False to fast-fail."""
         if not self._config.enabled:
             return True
         with self._lock:
-            now = time.monotonic()
+            now = self._now()
             if self._state == CircuitState.CLOSED:
                 return True
             if self._state == CircuitState.OPEN:
@@ -564,7 +573,7 @@ class CircuitBreaker:
             return False
         with self._lock:
             if self._state == CircuitState.OPEN:
-                return time.monotonic() - self._opened_at < self._config.recovery_timeout
+                return self._now() - self._opened_at < self._config.recovery_timeout
             return self._state == CircuitState.HALF_OPEN and self._probe_in_flight
 
     def release_probe(self, owner: object) -> bool:
@@ -588,7 +597,7 @@ class CircuitBreaker:
     def record_success(self, *, host: str | None = None) -> None:
         """Record a successful response, of *host* if given. Resets circuit if in HALF_OPEN."""
         with self._lock:
-            now = time.monotonic()
+            now = self._now()
             self._total_successes += 1
             self._success_times.append(now)
             self._host_answered(host)
@@ -616,7 +625,7 @@ class CircuitBreaker:
         always count.
         """
         with self._lock:
-            now = time.monotonic()
+            now = self._now()
             self._total_failures += 1
             self._host_answered(host)
             if self._state == CircuitState.HALF_OPEN:
@@ -656,7 +665,7 @@ class CircuitBreaker:
     def status(self) -> dict[str, object]:
         """Return a status dict for the /health endpoint."""
         with self._lock:
-            now = time.monotonic()
+            now = self._now()
             cutoff = now - self._config.window_seconds
             while self._success_times and self._success_times[0] < cutoff:
                 self._success_times.popleft()
@@ -796,15 +805,20 @@ def provider_from_url(url: str) -> str:
 class CircuitBreakerRegistry:
     """Thread-safe registry of per-provider circuit breakers."""
 
-    def __init__(self, config: Optional[CircuitBreakerConfig] = None) -> None:
+    def __init__(
+        self,
+        config: Optional[CircuitBreakerConfig] = None,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
         self._config = config or CircuitBreakerConfig.from_env()
+        self._clock: Optional[Callable[[], float]] = clock
         self._breakers: dict[str, CircuitBreaker] = {}
         self._lock = threading.Lock()
 
     def _get_or_create(self, provider: str) -> CircuitBreaker:
         with self._lock:
             if provider not in self._breakers:
-                self._breakers[provider] = CircuitBreaker(provider, self._config)
+                self._breakers[provider] = CircuitBreaker(provider, self._config, clock=self._clock)
             return self._breakers[provider]
 
     def allow_request(self, provider: str, *, probe_owner: object | None = None) -> bool:
@@ -873,11 +887,12 @@ def get_circuit_breaker_registry() -> CircuitBreakerRegistry:
 
 def _reset_registry_for_testing(
     config: Optional[CircuitBreakerConfig] = None,
+    clock: Optional[Callable[[], float]] = None,
 ) -> CircuitBreakerRegistry:
     """Replace the global registry with a fresh instance. ONLY for tests."""
     global _registry
     with _registry_lock:
-        _registry = CircuitBreakerRegistry(config=config)
+        _registry = CircuitBreakerRegistry(config=config, clock=clock)
     return _registry
 
 
@@ -999,10 +1014,12 @@ class RateLimitCircuitBreaker:
         window_sec: Optional[float] = None,
         threshold: Optional[int] = None,
         cooldown_sec: Optional[float] = None,
+        clock: Optional[Callable[[], float]] = None,
     ) -> None:
         self._window_sec: float = window_sec if window_sec is not None else _RL_WINDOW_SEC
         self._threshold: int = threshold if threshold is not None else _RL_THRESHOLD
         self._cooldown_sec: float = cooldown_sec if cooldown_sec is not None else _RL_COOLDOWN_SEC
+        self._clock: Optional[Callable[[], float]] = clock
         self._lock = threading.Lock()
         self._429_times: deque[float] = deque()
         self._opened_at: float = 0.0
@@ -1011,6 +1028,9 @@ class RateLimitCircuitBreaker:
         # Sessions whose startup check was exempted inside the current
         # window, as keyed digest -> time, oldest first.
         self._startup_exempt: OrderedDict[str, float] = OrderedDict()
+
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
 
     # ------------------------------------------------------------------
     # Write
@@ -1034,7 +1054,7 @@ class RateLimitCircuitBreaker:
         keyed digests, at most the configured number per window.
         """
         with self._lock:
-            now = time.monotonic()
+            now = self._now()
             if startup_check and self._grant_startup_exemption(session_id, now):
                 self._startup_checks_ignored += 1
                 return
@@ -1077,7 +1097,7 @@ class RateLimitCircuitBreaker:
             if not self._is_open:
                 return False
             # Auto-close after cooldown
-            if time.monotonic() - self._opened_at >= self._cooldown_sec:
+            if self._now() - self._opened_at >= self._cooldown_sec:
                 self._is_open = False
                 self._429_times.clear()
                 self._opened_at = 0.0
@@ -1100,7 +1120,7 @@ class RateLimitCircuitBreaker:
     def status(self) -> dict[str, object]:
         """Return a status dict suitable for health-check endpoints."""
         with self._lock:
-            now = time.monotonic()
+            now = self._now()
             self._expire_startup_exemptions(now)
             cooldown_remaining: Optional[float] = None
             if self._is_open:
@@ -1126,10 +1146,12 @@ class RateLimitCircuitBreakerRegistry:
         window_sec: Optional[float] = None,
         threshold: Optional[int] = None,
         cooldown_sec: Optional[float] = None,
+        clock: Optional[Callable[[], float]] = None,
     ) -> None:
         self._window_sec = window_sec
         self._threshold = threshold
         self._cooldown_sec = cooldown_sec
+        self._clock: Optional[Callable[[], float]] = clock
         self._breakers: dict[str, RateLimitCircuitBreaker] = {}
         self._lock = threading.Lock()
 
@@ -1140,6 +1162,7 @@ class RateLimitCircuitBreakerRegistry:
                     window_sec=self._window_sec,
                     threshold=self._threshold,
                     cooldown_sec=self._cooldown_sec,
+                    clock=self._clock,
                 )
             return self._breakers[provider]
 
@@ -1190,6 +1213,7 @@ def _reset_rl_registry_for_testing(
     window_sec: Optional[float] = None,
     threshold: Optional[int] = None,
     cooldown_sec: Optional[float] = None,
+    clock: Optional[Callable[[], float]] = None,
 ) -> RateLimitCircuitBreakerRegistry:
     """Replace the global rate-limit registry with a fresh instance.  ONLY for tests."""
     global _rl_registry
@@ -1198,5 +1222,6 @@ def _reset_rl_registry_for_testing(
             window_sec=window_sec,
             threshold=threshold,
             cooldown_sec=cooldown_sec,
+            clock=clock,
         )
     return _rl_registry

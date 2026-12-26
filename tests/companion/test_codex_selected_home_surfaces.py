@@ -28,10 +28,18 @@ from tokenpak.companion.codex.session_home import select_paths
 @pytest.fixture(autouse=True)
 def _isolated_user_home(monkeypatch, tmp_path: Path):
     home = tmp_path / "test-user-home"
-    home.mkdir(exist_ok=True)
+    home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("TOKENPAK_HOME", str(home / ".tokenpak"))
     monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.delenv("TOKENPAK_CODEX_SESSION_MODE", raising=False)
+
+    # Uninstall inspects managed peers and can remove skills from both roots.
+    assert Path.home() == home
+    assert session_home.codex_root() == home / ".tokenpak" / "companion" / "codex"
+    assert skills._default_skills_root() == home / ".agents" / "skills"
+    assert skills._legacy_skills_root() == home / ".codex" / "skills"
 
 
 def _fake_bundled(tmp_path: Path) -> Path:
@@ -329,6 +337,7 @@ def test_shared_uninstall_removes_global_skills_when_no_managed_home_references_
     monkeypatch.setattr(skills, "_BUNDLED_SKILLS", _fake_bundled(tmp_path))
     canonical = Path.home() / ".agents" / "skills"
     skills.install_skills(canonical)
+    assert skills.list_installed_skills(canonical) == ["alpha", "beta"]
     selected = Path.home() / ".codex"
     paths = select_paths("shared", selected_home=selected)
     monkeypatch.setattr(uninstall, "_remove_mcp", lambda codex_home=None: True)
