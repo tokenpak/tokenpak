@@ -55,6 +55,8 @@ def _aider(raw: bytes) -> tuple[list[str], dict[str, int]]:
         raise ValueError("Unsupported Aider settings")
     if any(line.startswith(("...", "%")) for line in lines):
         raise ValueError("Unsupported Aider document marker")
+    if any(name.tag == "tag:yaml.org,2002:merge" for name, _ in settings):
+        raise ValueError("Unsupported Aider merge key")  # It can bring an address in.
     for name, node in settings:
         if not isinstance(name, yaml.ScalarNode) or name.value not in (_OPENAI, _ANTHROPIC):
             continue

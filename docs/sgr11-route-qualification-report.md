@@ -14,7 +14,7 @@ qualification evidence (SGR-11), and unknown-document separation verification
 
 **Live admission status:** No live default admission decision, threshold,
 context window, or forwarded upstream provider wire byte was changed by the
-shadow calibration work. Separately, TRU-06 (rebased `7f0375df`, hardened in
+shadow calibration work. Separately, TRU-06 (hardened in
 this track) enriches client-facing 402/200 guard responses with
 `input_breakdown` and explanatory text when an uncertain allowance or matching
 prior provider count is present, without changing admission decisions or
@@ -289,7 +289,7 @@ with `socket.getaddrinfo` and `socket.socket.connect` blocked:
      framing, so the 10 `hard - 1` false hard blocks reflect the `+8` framing
      margin against unframed synthetic labels.
   4. Strict canonical byte-exact prefix matching and single-turn plain-text
-     gating in Branch A are intentionally conservative; multi-turn chat
+     gating are intentionally conservative; multi-turn chat
      continuations (`assistant + user`), non-compact client JSON, and
      Responses `input_text` blocks fall back to baseline until live traces
      qualify broader normalization.
