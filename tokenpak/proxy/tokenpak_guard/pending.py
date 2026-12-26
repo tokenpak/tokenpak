@@ -40,7 +40,7 @@ from . import _sqlite
 from .contracts import PendingRequest
 from .usage_anchor import _Question
 
-_MAX_RAW_REQUEST_BYTES = 32 * 1024 * 1024
+_MAX_RAW_REQUEST_BYTES = 64 * 1024 * 1024
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _NONCE_HEX_RE = re.compile(r"^[0-9a-f]{16,64}$")
 
@@ -423,7 +423,7 @@ class PendingStore:
         if not session_id:
             raise ValueError("pending requests require a non-empty session id")
         if len(body) > _MAX_RAW_REQUEST_BYTES:
-            raise HoldDataError("hold_body_too_large", "Held request body exceeds 32 MiB limit")
+            raise HoldDataError("hold_body_too_large", "Held request body exceeds the size limit")
         pending_id = "tpg_" + secrets.token_hex(8)
         now = time.time()
         expires_at = now + ttl_seconds
