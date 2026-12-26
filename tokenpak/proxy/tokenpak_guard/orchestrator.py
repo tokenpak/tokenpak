@@ -747,6 +747,12 @@ class _EvaluatorBodies:
     released: list[str] = field(default_factory=list)
     control: Optional[bytes] = field(default=None, repr=False)
 
+    @property
+    def is_estimate(self) -> bool:
+        """Whether the request only asks for an estimate, so nothing may be sent or saved."""
+        tip = self.limits.tip_directive
+        return tip is not None and tip.estimate_only
+
     def after_strip(self, original: bytes, transformed: bytes) -> _EvaluatorBodies:
         """Keep a control reply private to the built-in evaluator for this hold.
 
@@ -754,7 +760,9 @@ class _EvaluatorBodies:
         Only the scanned, transformed body and an approved hold are candidates
         for forwarding. The original provides the directive and reply identity.
         """
-        use_control = self.held is not None and (self.expected is not None or self.local_reply)
+        use_control = self.is_estimate or (
+            self.held is not None and (self.expected is not None or self.local_reply)
+        )
         return replace(
             self,
             stripped=transformed,
