@@ -17,12 +17,17 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import secrets
 import time
+from collections.abc import Mapping as _AbcMapping
+from collections.abc import Sequence as _AbcSequence
+from collections.abc import Set as _AbcSet
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, NoReturn, Optional, Sequence, Tuple
 from urllib.parse import quote, unquote
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
@@ -43,14 +48,25 @@ class HandoffCodecError(ValueError):
 
 
 def canonical_json(obj: Any) -> bytes:
-    """Serialize *obj* to deterministic compact UTF-8 JSON (rejects NaN/Infinity)."""
+    """Serialize *obj* to deterministic compact UTF-8 JSON (rejects NaN/Infinity and lone surrogates)."""
     try:
         text = json.dumps(
             obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
         )
-    except (TypeError, ValueError) as exc:
+        return text.encode("utf-8")
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
         raise HandoffCodecError("malformed_json", str(exc)) from exc
-    return text.encode("utf-8")
+
+
+@contextmanager
+def _reading(what: str, code: str = "malformed_json") -> Iterator[None]:
+    """Turn any failure of caller-supplied containers while they are read into a codec error."""
+    try:
+        yield
+    except HandoffCodecError:
+        raise
+    except Exception as exc:
+        raise HandoffCodecError(code, f"cannot read {what}: {exc}") from exc
 
 
 def content_sha256(obj: Any) -> str:
@@ -160,12 +176,14 @@ class Codebook:
             return base
         by_kind, _ = self._ref_maps()
         packed_refs: List[str] = []
-        for ref in refs:
-            rkind = str(ref.get("kind", ""))
-            rval = str(ref.get("value", ""))
-            if rkind not in by_kind:
-                raise HandoffCodecError("unknown_ref_kind", f"unsupported ref kind {rkind!r}")
-            packed_refs.append(by_kind[rkind] + quote(rval, safe="-_.~"))
+        with _reading("refs", code="invalid_ref"):
+            for ref in refs:
+                rkind = str(ref.get("kind", ""))
+                rval = str(ref.get("value", ""))
+                rkind.encode("utf-8")
+                if rkind not in by_kind:
+                    raise HandoffCodecError("unknown_ref_kind", f"unsupported ref kind {rkind!r}")
+                packed_refs.append(by_kind[rkind] + quote(rval, safe="-_.~"))
         return base + syn["segment"] + syn["ref"].join(packed_refs)
 
     def unpack(self, packed: str) -> Tuple[str, Dict[str, Any], List[Dict[str, str]]]:
@@ -301,6 +319,240 @@ class DecisionSchema:
         return normalized
 
 
+# HybridPak input contract (shared by HybridPak, HybridPakMapping and pak_from_hybrid_dict).
+#
+# The input is read once, into plain dict/list/tuple/str/int/float/bool/None. Everything
+# after that uses only the copy. The state an object has at the moment it is read counts:
+# mappings are read through their own ``.items()``, sequences through their own iterator, and
+# an object that sits at two places is read at each place, just as ``json.dumps`` would do.
+_DEFAULT_HYBRID_MAX_SPANS = 2
+_DEFAULT_HYBRID_MAX_SPAN_BYTES = 240
+
+# Limits on that copy. A Pak carries references and short summaries: a whole signed envelope
+# payload is capped at 24,036 bytes (EnvelopeGuard.max_payload_bytes). The limits only stop
+# endless or explosively nested input, so they are far above that.
+_MAX_ARTIFACT_DEPTH = 64  # containers nested inside one artifact
+_MAX_COPY_VALUES = 100_000  # containers and scalars in all artifacts, shared ones per place
+_MAX_COPY_BYTES = 16 * 1024 * 1024  # UTF-8 bytes of all keys and strings, plus digits of ints
+
+
+class _PlainCopier:
+    """Copies artifact values into plain JSON data within the limits above."""
+
+    def __init__(self, *open_containers: Any) -> None:
+        self._values_left = _MAX_COPY_VALUES
+        self._bytes_left = _MAX_COPY_BYTES
+        # ids of the containers being read right now; their readers keep them alive.
+        self._open = {id(container) for container in open_containers}
+        self.where = "artifacts"
+
+    def _reject(self, detail: str, code: str = "malformed_json") -> NoReturn:
+        raise HandoffCodecError(code, f"{self.where}: {detail}")
+
+    def _spend(self, *, values: int = 0, size: int = 0) -> None:
+        self._values_left -= values
+        self._bytes_left -= size
+        if self._values_left < 0:
+            self._reject(f"more than {_MAX_COPY_VALUES} values")
+        if self._bytes_left < 0:
+            self._reject(f"more than {_MAX_COPY_BYTES} bytes")
+
+    def _text(self, value: str) -> str:
+        text = str.__str__(value)
+        self._spend(size=len(text))  # before encoding, so an oversized string is not copied
+        self._spend(size=len(text.encode("utf-8")) - len(text))
+        return text
+
+    def copy(self, value: Any, depth: int = 0) -> Any:
+        self._spend(values=1)
+        if value is None or isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return self._text(value)
+        if isinstance(value, int):
+            self._spend(size=int.bit_length(value) // 3)
+            return int.__int__(value)
+        if isinstance(value, float):
+            number = float.__float__(value)
+            if not math.isfinite(number):
+                self._reject(f"{number!r} is not valid JSON")
+            return number
+        # Same order as json.dumps: a list that is also a mapping is an array.
+        is_array = isinstance(value, (list, tuple))
+        if not is_array and not isinstance(value, _AbcMapping):
+            self._reject(f"object of type {type(value).__name__} is not JSON serializable")
+        if id(value) in self._open:
+            self._reject("circular reference")
+        if depth > _MAX_ARTIFACT_DEPTH:
+            self._reject(f"nested deeper than {_MAX_ARTIFACT_DEPTH}")
+        self._open.add(id(value))
+        try:
+            if is_array:
+                items = [self.copy(item, depth + 1) for item in value]
+                return tuple(items) if type(value) is tuple else items
+            plain: Dict[str, Any] = {}
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    self._reject(
+                        f"keys must be strings, got {type(key).__name__}", "invalid_artifact"
+                    )
+                text = self._text(key)
+                if text in plain:
+                    self._reject(f"duplicate key {text!r}", "invalid_artifact")
+                plain[text] = self.copy(item, depth + 1)
+            return plain
+        finally:
+            self._open.discard(id(value))
+
+
+def _is_field_sequence(value: Any) -> bool:
+    """Return True for a real sequence: not text, bytes, a mapping or a set."""
+    return isinstance(value, _AbcSequence) and not isinstance(
+        value, (str, bytes, bytearray, memoryview, _AbcMapping, _AbcSet)
+    )
+
+
+def _copy_str_field(value: Any, *, code: str, label: str, non_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise HandoffCodecError(code, f"{label} must be a string, got {type(value).__name__}")
+    text = str.__str__(value)
+    if non_empty and not text.strip():
+        raise HandoffCodecError(code, f"{label} must not be empty")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise HandoffCodecError(code, f"{label} is not valid UTF-8: {exc}") from exc
+    return text
+
+
+def _copy_handoff_type(value: Any) -> str:
+    return _copy_str_field(value, code="invalid_handoff_type", label="type", non_empty=True)
+
+
+def _copy_spans(
+    spans: Any, max_spans: Any, max_span_bytes: Any, *, strip: bool = False
+) -> Tuple[str, ...]:
+    """Copy the spans, reading at most one more than allowed. Never shortens a span to fit.
+
+    ``strip`` is the cleanup ``HybridPak.build`` has always done: outer whitespace goes and
+    blank spans are dropped. The limits then apply to what will be serialized.
+    """
+    for label, bound in (("max_spans", max_spans), ("max_span_bytes", max_span_bytes)):
+        if isinstance(bound, bool) or not isinstance(bound, int) or bound < 0:
+            raise HandoffCodecError("invalid_bounds", f"{label} must be a non-negative integer")
+    if not _is_field_sequence(spans):
+        raise HandoffCodecError(
+            "invalid_spans", f"spans must be a sequence of strings, got {type(spans).__name__}"
+        )
+    # Callers may tighten the limits, never loosen them: every importer enforces the defaults.
+    max_spans = min(max_spans, _DEFAULT_HYBRID_MAX_SPANS)
+    max_span_bytes = min(max_span_bytes, _DEFAULT_HYBRID_MAX_SPAN_BYTES)
+    copied: List[str] = []
+    with _reading("spans"):
+        for idx, span in enumerate(spans):
+            text = _copy_str_field(span, code="invalid_span", label=f"spans[{idx}]")
+            if strip:
+                text = text.strip()
+                if not text:
+                    if idx >= _MAX_COPY_VALUES:
+                        raise HandoffCodecError("too_many_spans", "endless blank spans")
+                    continue
+            if len(copied) >= max_spans:
+                raise HandoffCodecError("too_many_spans", f"max {max_spans} salient spans allowed")
+            copied.append(text)
+    for idx, text in enumerate(copied):
+        size = len(text.encode("utf-8"))
+        if size > max_span_bytes:
+            raise HandoffCodecError(
+                "span_too_large", f"spans[{idx}] has {size} UTF-8 bytes, max {max_span_bytes}"
+            )
+    return tuple(copied)
+
+
+def _copy_artifacts(artifacts: Any, *open_containers: Any) -> Tuple[Dict[str, Any], ...]:
+    if not _is_field_sequence(artifacts):
+        raise HandoffCodecError(
+            "invalid_artifacts",
+            f"artifacts must be a sequence of mappings, got {type(artifacts).__name__}",
+        )
+    copier = _PlainCopier(artifacts, *open_containers)
+    copied: List[Dict[str, Any]] = []
+    with _reading("artifacts"):
+        for idx, artifact in enumerate(artifacts):
+            copier.where = f"artifacts[{idx}]"
+            if not isinstance(artifact, _AbcMapping) or isinstance(
+                artifact, (str, list, tuple, _AbcSet)
+            ):
+                raise HandoffCodecError(
+                    "invalid_artifact",
+                    f"{copier.where} must be a mapping, got {type(artifact).__name__}",
+                )
+            with _reading(copier.where):
+                copied.append(copier.copy(artifact))
+    return tuple(copied)
+
+
+def _validate_hybrid_fields(
+    handoff_type: Any,
+    packed_header: Any,
+    salient_spans: Any,
+    artifact_refs: Any,
+    *open_containers: Any,
+    max_spans: Any = _DEFAULT_HYBRID_MAX_SPANS,
+    max_span_bytes: Any = _DEFAULT_HYBRID_MAX_SPAN_BYTES,
+) -> Tuple[str, str, Tuple[str, ...], Tuple[Dict[str, Any], ...]]:
+    """Copy and check the four HybridPak fields, always in this order: type, header, spans, artifacts.
+
+    This is the one contract behind every way to make or import a HybridPak. It rejects
+    with a ``HandoffCodecError`` and never truncates.
+    """
+    clean_type = _copy_handoff_type(handoff_type)
+    clean_header = _copy_str_field(packed_header, code="invalid_header", label="header")
+    spans = _copy_spans(salient_spans, max_spans, max_span_bytes)
+    artifacts = _copy_artifacts(artifact_refs, *open_containers)
+    canonical_json(artifacts)  # e.g. an int with more digits than Python prints
+    return clean_type, clean_header, spans, artifacts
+
+
+def _validate_hybrid_dict(
+    hybrid_data: Any,
+) -> Tuple[str, str, Tuple[str, ...], Tuple[Dict[str, Any], ...]]:
+    """Copy and check a ``HybridPak.to_dict()`` mapping. ``artifacts`` may be absent.
+
+    The mapping is read first, so the order of its fields never changes the verdict.
+    """
+    if not isinstance(hybrid_data, _AbcMapping):
+        raise HandoffCodecError(
+            "invalid_hybrid_pak",
+            f"hybrid_data must be a mapping, got {type(hybrid_data).__name__}",
+        )
+    fields: Dict[str, Any] = {}
+    with _reading("hybrid_data"):
+        for key, value in hybrid_data.items():
+            if not isinstance(key, str):
+                raise HandoffCodecError(
+                    "invalid_hybrid_pak", f"field names must be strings, got {type(key).__name__}"
+                )
+            name = str.__str__(key)
+            if name in fields:
+                raise HandoffCodecError("invalid_hybrid_pak", f"duplicate field {name!r}")
+            if len(fields) >= _MAX_COPY_VALUES:
+                raise HandoffCodecError(
+                    "invalid_hybrid_pak", f"more than {_MAX_COPY_VALUES} fields"
+                )
+            fields[name] = value
+    for required in ("type", "header", "spans"):
+        if required not in fields:
+            raise HandoffCodecError("missing_field", f"missing required field {required!r}")
+    return _validate_hybrid_fields(
+        fields["type"],
+        fields["header"],
+        fields["spans"],
+        fields.get("artifacts", ()),
+        hybrid_data,
+    )
+
+
 @dataclass(frozen=True)
 class HybridPak:
     """Producer-emitted compact handoff combining typed header, bounded verbatim spans, and refs.
@@ -313,17 +565,22 @@ class HybridPak:
     packed_header: str
     salient_spans: Tuple[str, ...] = ()
     artifact_refs: Tuple[Dict[str, Any], ...] = ()
-    max_spans: int = 2
-    max_span_bytes: int = 240
+    max_spans: int = _DEFAULT_HYBRID_MAX_SPANS
+    max_span_bytes: int = _DEFAULT_HYBRID_MAX_SPAN_BYTES
 
     def __post_init__(self) -> None:
-        if len(self.salient_spans) > self.max_spans:
-            raise HandoffCodecError("too_many_spans", f"max {self.max_spans} salient spans allowed")
-        for span in self.salient_spans:
-            if len(span.encode("utf-8")) > self.max_span_bytes:
-                raise HandoffCodecError(
-                    "span_too_large", f"span exceeds {self.max_span_bytes} UTF-8 bytes"
-                )
+        clean_type, header, spans, artifacts = _validate_hybrid_fields(
+            self.handoff_type,
+            self.packed_header,
+            self.salient_spans,
+            self.artifact_refs,
+            max_spans=self.max_spans,
+            max_span_bytes=self.max_span_bytes,
+        )
+        object.__setattr__(self, "handoff_type", clean_type)
+        object.__setattr__(self, "packed_header", header)
+        object.__setattr__(self, "salient_spans", spans)
+        object.__setattr__(self, "artifact_refs", artifacts)
 
     @classmethod
     def build(
@@ -335,17 +592,17 @@ class HybridPak:
         refs: Sequence[Mapping[str, str]] = (),
         salient_spans: Sequence[str] = (),
         artifact_refs: Sequence[Mapping[str, Any]] = (),
-        max_spans: int = 2,
-        max_span_bytes: int = 240,
+        max_spans: int = _DEFAULT_HYBRID_MAX_SPANS,
+        max_span_bytes: int = _DEFAULT_HYBRID_MAX_SPAN_BYTES,
     ) -> "HybridPak":
-        header = codebook.pack(handoff_type, fields, refs)
-        cleaned_spans = tuple(s.strip() for s in salient_spans if s and s.strip())
-        cleaned_artifacts = tuple(dict(a) for a in artifact_refs)
+        """Pack the header and build a Pak from stripped, non-blank spans and the artifacts."""
+        clean_type = _copy_handoff_type(handoff_type)
+        header = codebook.pack(clean_type, fields, refs)
         return cls(
-            handoff_type=handoff_type,
+            handoff_type=clean_type,
             packed_header=header,
-            salient_spans=cleaned_spans,
-            artifact_refs=cleaned_artifacts,
+            salient_spans=_copy_spans(salient_spans, max_spans, max_span_bytes, strip=True),
+            artifact_refs=artifact_refs,  # type: ignore[arg-type]  # copied by __post_init__
             max_spans=max_spans,
             max_span_bytes=max_span_bytes,
         )
@@ -355,7 +612,7 @@ class HybridPak:
             "type": self.handoff_type,
             "header": self.packed_header,
             "spans": list(self.salient_spans),
-            "artifacts": list(self.artifact_refs),
+            "artifacts": [dict(a) for a in self.artifact_refs],
         }
 
     def render_prompt_block(self, codebook: Codebook) -> str:
