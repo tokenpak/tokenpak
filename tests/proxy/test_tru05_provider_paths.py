@@ -2153,6 +2153,27 @@ class TestDR2Round2Regressions:
         assert loopback_env.total_upstream_requests() == 1
 
     @pytest.mark.parametrize(
+        "headers",
+        [
+            GOOGLE_HEADERS,
+            {"Authorization": "Bearer ya29.test-token-that-is-not-real"},
+            {"Authorization": f"Bearer {GOOGLE_KEY}"},
+            {},
+        ],
+        ids=["header", "oauth", "bearer-key", "query"],
+    )
+    def test_batches_with_a_google_credential_go_to_google(
+        self, loopback_env: LoopbackEnv, headers: dict[str, str]
+    ) -> None:
+        loopback_env.reset_all()
+        loopback_env.google.behavior = FakeVendorBehavior(status=200, body=b'{"ok":true}')
+        path = "/v1/batches/b_1" + ("" if headers else f"?key={GOOGLE_KEY}")
+        status, _, raw = loopback_env.request("GET", path, headers=headers)
+        assert (status, json.loads(raw)) == (200, {"ok": True})
+        assert [r.path for r in loopback_env.google.recorded] == [path]
+        assert loopback_env.total_upstream_requests() == 1
+
+    @pytest.mark.parametrize(
         ("method", "path"),
         [
             ("GET", "/v1beta/../admin"),
