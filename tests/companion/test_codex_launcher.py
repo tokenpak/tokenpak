@@ -1257,6 +1257,55 @@ def test_a_required_guard_refuses_launches_that_cannot_enforce_it(
     assert not receipt.exists()
 
 
+@pytest.mark.parametrize("args", [["login"], ["--receipt-only", "login"]])
+@pytest.mark.parametrize("named", [False, True])
+def test_shared_launch_names_a_missing_codex_home_only_if_the_user_did(
+    monkeypatch, tmp_path, args, named
+):
+    """Codex creates its default home, and refuses a CODEX_HOME that does not exist."""
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "shared")
+    home = tmp_path / "user" / ".codex"
+    shutil.rmtree(home, ignore_errors=True)
+    if named:
+        monkeypatch.setenv("CODEX_HOME", str(home))
+    seen = {}
+
+    def run(argv, env, **_kwargs):
+        seen.update(env)
+        return 0, launcher.empty_usage()
+
+    monkeypatch.setattr(launcher, "_run_codex_process", run)
+    receipt = str(tmp_path / "receipt.json")
+    assert launcher.main(list(args), receipt_out=receipt, run_id="run_home") == 0
+    assert seen.get("CODEX_HOME") == (str(home) if named else None)
+    assert not home.exists()
+
+
+@pytest.mark.parametrize("mode", ["isolated", "workspace"])
+def test_selected_home_setup_installs_the_skills_its_doctor_requires(monkeypatch, tmp_path, mode):
+    from tokenpak.companion.codex import doctor, skills_installer
+
+    install, configure = skills_installer.install_skills, skills_installer._configure_skills
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(skills_installer, "install_skills", install)
+    monkeypatch.setattr(skills_installer, "_configure_skills", configure)
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", mode)
+    receipt = tmp_path / "receipt.json"
+    assert launcher.main(["--install-only"], receipt_out=str(receipt), run_id="run_skills") == 0
+    setup = json.loads(receipt.read_text(encoding="utf-8"))["tokenpak_setup"]
+    names = skills_installer.bundled_skill_names()
+    assert names and setup["skills_installed_count"] == len(names)
+    home = doctor._ACTIVE_CODEX_HOME.set(Path(setup["codex_home"]))
+    active_mode = doctor._ACTIVE_SESSION_MODE.set(mode)
+    try:
+        assert doctor.check_skills_installed()[0] is True
+        assert doctor._check_skills_config()[0] is True
+    finally:
+        doctor._ACTIVE_SESSION_MODE.reset(active_mode)
+        doctor._ACTIVE_CODEX_HOME.reset(home)
+
+
 def test_receipt_only_mode_skips_companion_setup_and_writes_no_body_receipt(monkeypatch, tmp_path):
     from tokenpak.companion.codex import (
         agents_md,

@@ -1015,6 +1015,12 @@ def _safe_launch_id(candidate: str | None, fallback: str) -> str:
     return "codex-launch"
 
 
+def _leave_missing_default_home_to_codex(env: dict[str, str]) -> None:
+    """Codex creates its default home itself, but refuses a named home that does not exist."""
+    if not os.environ.get("CODEX_HOME", "").strip() and not os.path.isdir(env["CODEX_HOME"]):
+        del env["CODEX_HOME"]
+
+
 def _launch_shared_per_launch(
     args: list[str],
     paths: "SessionPaths",
@@ -1047,6 +1053,7 @@ def _launch_shared_per_launch(
         receipt_setup.update({"session_mode": paths.mode, "codex_home": str(paths.home)})
         intended_proxy_base = _endpoint.proxy_base_url()
         env = paths.environment(_vanilla_receipt_env())
+        _leave_missing_default_home_to_codex(env)
         env["TOKENPAK_CODEX_RECEIPT_OUT"] = receipt_out
         env["TOKENPAK_CODEX_RUN_ID"] = run_id
         routed_args, proxy_routed = _with_tokenpak_proxy_route(
@@ -1276,6 +1283,7 @@ def _launch_shared_per_launch(
         env.pop("TOKENPAK_CODEX_RULES_VIA_HOOK", None)
     env[session_dir_env] = str(session_dir)
     env["TOKENPAK_SESSION_DIR"] = str(session_dir)
+    _leave_missing_default_home_to_codex(env)
 
     if native:
         env[_native_footer.SWITCH] = "1"
@@ -1726,10 +1734,20 @@ def main(
             file=sys.stderr,
         )
 
-        # Per-launch opt-in never writes into client-home ~/.agents/skills or removes
-        # legacy ~/.codex/skills on launch.
-        installed: list[Path] = []
-        configured: list[Path] = []
+        # Only the shared per-launch path leaves ~/.agents/skills alone. This selected
+        # home references the skills there, and its doctor requires them.
+        from .skills_installer import _configure_skills, install_skills
+
+        installed = install_skills(target_dir=paths.skills_root)
+        lease.assert_home_binding()
+        configured = _configure_skills(paths.config, skills_root=paths.skills_root)
+        lease.assert_home_binding()
+        if installed:
+            print(
+                f"tokenpak: {len(installed)} skills installed and "
+                f"{len(configured)} configured ({paths.skills_root})",
+                file=sys.stderr,
+            )
 
         setup: dict[str, object] = {
             "setup_completed": True,
