@@ -569,9 +569,12 @@ class ProviderRouter:
         if "/v1/messages" in route_path:
             return "anthropic"
         if route_path == "/v1/batches" or route_path.startswith("/v1/batches/"):
-            # Gemini has batches too. Its key says which provider is meant.
-            google = has_google_key(path) or any(
-                k.lower() == "x-goog-api-key" and v for k, v in headers.items()
+            # Gemini has batches too. Its credential says which provider is meant.
+            named = {k.lower(): v for k, v in headers.items()}
+            google = (
+                has_google_key(path)
+                or named.get("x-goog-api-key")
+                or credential_vendor_hint(named.get("authorization", "")) == "google"
             )
             return "google" if google else "openai"
         if "/codex/responses" in route_path or "/v1/codex/responses" in route_path:
