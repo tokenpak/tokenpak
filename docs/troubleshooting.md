@@ -263,6 +263,136 @@ curl -v --max-time 10 https://api.anthropic.com 2>&1 | head -20
 
 See also: [TP-E501: Provider Error](errors.md#tp-e501-provider-error)
 
+### Matching a forwarded response to a proxy log
+
+Use `X-TokenPak-Request-ID` to find the request in the local proxy log.
+The synchronous proxy strips any upstream `X-TokenPak-Request-ID` and stamps
+its own correlation ID once per hop across buffered, streaming SSE, compressed,
+error, and cancelled responses.
+
+The synchronous proxy preserves the provider's first nonempty `X-Request-ID`
+once (and preserves `Request-ID` separately with the same first-value rule)
+for upstream support requests. If the provider omits `X-Request-ID`, the proxy
+supplies its own correlation ID in that field.
+
+### Native vs local-estimate token counting
+
+Every successful token-count response labels its source with
+`X-TokenPak-Token-Count-Source` (any upstream copy of TokenPak count headers is
+suppressed):
+
+- `POST /v1/messages/count_tokens` defaults to local estimation without an
+  upstream round-trip (`X-TokenPak-Token-Count-Source: local-estimate` and
+  `X-TokenPak-Token-Counter: <counter>`). The `input_tokens` value is an
+  estimate computed on this machine — use provider usage data for billed counts.
+- To forward `POST /v1/messages/count_tokens` natively to Anthropic, set
+  `TOKENPAK_NATIVE_COUNT_TOKENS=native` (always forward) or
+  `TOKENPAK_NATIVE_COUNT_TOKENS=auto` (forward when Anthropic credentials or a
+  configured route are present, falling back to a labelled `local-estimate`
+  only when no upstream credential is supplied). You can also override per
+  request with the `X-TokenPak-Count-Mode: local | native | auto` header
+  (stripped before forwarding upstream). Native forwarding never silently
+  substitutes a local estimate on an upstream error or credential mismatch.
+- Successful native count responses (`POST /v1/messages/count_tokens` in native
+  mode or via an absolute Anthropic URL, `POST /v1/responses/input_tokens` on
+  the OpenAI API-key route, and Google `POST /v1/models/<model>:countTokens` /
+  `/v1beta/models/<model>:countTokens`) return
+  `X-TokenPak-Token-Count-Source: provider` without `X-TokenPak-Token-Counter`.
+  Error responses (`4xx`/`5xx`) omit both headers.
+
+### Supported short provider resource paths (404 / 405 / 400 explanations)
+
+TokenPak distinguishes strictly allowlisted non-POST resource forwarding from
+short `POST` routing (while preserving query strings, headers, streaming/binary
+downloads with length or chunked truncation framing, outbound DLP scanning,
+errors, and credential-to-vendor isolation):
+
+- **Non-POST short resource paths (`GET`, `DELETE`, `PUT`, `PATCH`)** are
+  strictly allowlisted across OpenAI, Anthropic, and Google to the table below.
+  Any other non-POST short path (including unmatched Google paths or invalid
+  `/v1/models/*` paths) returns `404 unsupported_path`, and any disallowed
+  method on a known path returns `405 method_not_allowed` with an `Allow`
+  header.
+- **Short `POST` paths** support the documented model, token-counting, and
+  resource endpoints (including `/v1/messages`, `/v1/messages/count_tokens`,
+  `/v1/messages/batches`, `/v1/messages/batches/{id}/cancel`,
+  `/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
+  `/v1/responses/compact`, `/v1/responses/input_tokens`,
+  `/v1/responses/{id}/cancel`, `/v1/embeddings`, `/v1/moderations`,
+  `/v1/images/*`, `/v1/audio/*`, `/v1/files`, `/v1/batches`,
+  `/v1/batches/{id}/cancel`, `/codex/*`, and Google `/{v1,v1beta,v1alpha}/*` /
+  `/upload/{v1,v1beta,v1alpha}/files` / `:generateContent` /
+  `:streamGenerateContent` / `:batchGenerateContent` / `:countTokens` /
+  `:embedContent` / `:batchEmbedContents` / `:predict`), while rejecting `POST`
+  on `GET`/`DELETE`-only resource subpaths with `405 method_not_allowed`,
+  rejecting path traversal/fragments on `/v1/*`, `/codex/*`, and Google short
+  paths with `404 unsupported_path`, and preserving forward-compatible
+  passthrough for unrecognized `/v1/*`, `/v1/messages/*`, and Google `POST`
+  subpaths.
+- **`HEAD`, `OPTIONS`, and unknown HTTP verbs (`TRACE`, etc.)** are never
+  forwarded (`405 method_not_allowed` with an `Allow` header and empty body on
+  `HEAD`, or `501 proxy_error` JSON via the proxy's JSON `send_error` override
+  for unknown verbs).
+
+| Resource family | Short paths | Allowed methods |
+|---|---|---|
+| Files (OpenAI / Anthropic / Google) | `/v1/files`, `/v1/files/{id}`, `/v1/files/{id}/content`, `/{v1beta,v1alpha}/files[/{id}[/content]]` | `GET`/`POST` (list/upload), `GET`/`DELETE` (metadata/delete), `GET` (framed raw stream) |
+| OpenAI Batches | `/v1/batches`, `/v1/batches/{id}`, `/v1/batches/{id}/cancel` | `GET`/`POST`, `GET`, `POST` |
+| Anthropic Message Batches | `/v1/messages/batches`, `/v1/messages/batches/{id}`, `/v1/messages/batches/{id}/results`, `/v1/messages/batches/{id}/cancel` | `GET`/`POST`, `GET`/`DELETE`, `GET` (framed JSONL stream), `POST` |
+| OpenAI Responses | `/v1/responses`, `/v1/responses/compact`, `/v1/responses/input_tokens`, `/v1/responses/{id}`, `/v1/responses/{id}/input_items`, `/v1/responses/{id}/cancel` | `POST`, `POST` (API key or Codex OAuth), `POST` (API key), `GET` (buffered or `?stream=true` SSE)/`DELETE` (API key), `GET` (API key), `POST` (API key) |
+| Models & Google resources | `/v1/models`, `/v1/models/{id}` (including OpenAI `ft:...` fine-tuned IDs; `DELETE /v1/models/{id}` returns `405` on short paths — use an absolute OpenAI URL to delete fine-tuned models), `/{v1,v1beta,v1alpha}/models/{m}:{op}`, `/{v1,v1beta,v1alpha}/cachedContents[/{id}]`, `/{v1,v1beta,v1alpha}/batches[/{id}[:cancel]]`, `/{v1,v1beta,v1alpha}/operations[/{id}]`, `/upload/{v1,v1beta,v1alpha}/files` | `GET` (catalog), `POST` (Gemini RPC ops), `GET`/`POST` & `GET`/`PATCH`/`DELETE` (cachedContents), `GET`/`POST`/`DELETE` (batches/operations), `POST`/`PUT` (upload) |
+
+Raw binary and JSONL downloads (`/v1/files/{id}/content`,
+`/v1/messages/batches/{id}/results`) stream exact wire bytes with
+`Content-Encoding` preserved unchanged and forward a single valid upstream
+`Content-Length` when present, or use HTTP/1.1 `Transfer-Encoding: chunked`
+(omitting the terminal chunk on upstream drop) so HTTP/1.1 clients raise an
+incomplete-read error when a framed upstream response is interrupted. For
+HTTP/1.0 clients receiving an unknown-length upstream raw download, TokenPak
+spools up to 16 MiB before committing `200 OK` headers (returning a `502` JSON
+error on mid-stream interruption of a chunked upstream response, or
+`raw_stream_requires_http11` if the spool limit is exceeded). Note that
+truncation detection requires the upstream response to use `Content-Length` or
+`Transfer-Encoding: chunked` framing; if an upstream sends a close-delimited
+response (neither `Content-Length` nor chunked encoding), HTTP transport cannot
+distinguish an unexpected connection close from normal EOF, so both HTTP/1.0
+spooled and HTTP/1.1 chunked forwarding treat the received bytes as complete.
+
+Requests refused locally return structured JSON errors with
+`X-TokenPak-Request-ID`:
+
+- **`404 unsupported_path`** — short path is not allowlisted (or contains path
+  traversal, invalid ID characters, or fragments); send an absolute URL to an
+  allowed provider host for other endpoints.
+- **`404 unsupported_provider_path`** — OpenAI Platform `/v1/responses/*`
+  subpaths (`/v1/responses/input_tokens`, `/v1/responses/{id}`,
+  `/v1/responses/{id}/input_items`, `/v1/responses/{id}/cancel`) were called
+  with a ChatGPT Codex OAuth bearer token; send an OpenAI API key
+  (`Authorization: Bearer sk-...`) instead. (`POST /v1/responses` and
+  `POST /v1/responses/compact` are supported on Codex OAuth.)
+- **`405 method_not_allowed`** (always includes an `Allow` header; zero body on
+  `HEAD`) — HTTP method is not permitted on that resource path (for example
+  `PUT /v1/files/{id}`, `DELETE /v1/batches/{id}`, `DELETE /v1/models/{id}`,
+  `GET` on Gemini `:countTokens`/`:batchGenerateContent`/`:predict`, `HEAD`, or
+  `OPTIONS`).
+- **`400 ambiguous_provider_path`** — shared `/v1/files*` path (`GET`, `POST`,
+  or `DELETE`) called without a provider-identifying header (`x-api-key` /
+  `anthropic-version` / `anthropic-beta`, `Authorization: Bearer`, or
+  `x-goog-api-key` / `?key=`), custom provider, or configured credential.
+- **`400 credential_vendor_mismatch`** — credential prefix belongs to a
+  different vendor than the resolved destination.
+- **`400 provider_path_mismatch`** — short path belongs to a different built-in
+  provider than the resolved route.
+- **`400 invalid_count_mode`** — unrecognized value in `X-TokenPak-Count-Mode`
+  or `TOKENPAK_NATIVE_COUNT_TOKENS` (valid values: `local`, `native`, `auto`).
+- **`400 invalid_request`** — malformed framing (such as `Content-Length`
+  mismatch) or invalid request parameters.
+- **`500 credential_resolution_error`** — unexpected credential-router failure
+  during `auto` token counting or shared-file credential lookup (fails closed
+  instead of guessing a provider or returning an unrequested local estimate).
+- **`501 proxy_error`** — unknown HTTP verb (such as `TRACE`); returned as JSON
+  with `X-TokenPak-Request-ID` and never forwarded.
+
 ### Missing upstream recovery record
 
 When the proxy saves metadata for an upstream failure, it uses the request ID

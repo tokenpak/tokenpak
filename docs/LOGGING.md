@@ -330,9 +330,11 @@ jq -s 'group_by(.endpoint) | map({endpoint: .[0].endpoint, count: length})' ~/.t
 
 ### Missing request ID
 
-- Request IDs are auto-generated (UUID v4) if not provided
-- All log lines for one request share the same request_id
-- Return X-Request-ID header to clients for correlation
+- Request IDs are auto-generated (UUID v4) if the client does not supply `X-Request-ID`
+- All log lines for one request share the same `request_id`
+- Match `X-TokenPak-Request-ID` to the local proxy request log (stamped once per proxy hop; any upstream `X-TokenPak-Request-ID` is stripped)
+- Provider correlation headers (`X-Request-ID` and `Request-ID`) are preserved once from the upstream response for provider support tickets; if the provider omits `X-Request-ID`, TokenPak supplies its own correlation ID in that field
+- Upstream failure recovery records are written under `<request_id>.json` using the incoming or generated correlation ID (never the provider's separate response ID)
 
 ### Large log files
 
@@ -345,8 +347,9 @@ jq -s 'group_by(.endpoint) | map({endpoint: .[0].endpoint, count: length})' ~/.t
 1. **Privacy**: Never log request/response bodies (set to false)
 2. **Retention**: Keep 30 days of logs for incident investigation
 3. **Aggregation**: Use JSON format for cloud logging integration
-4. **Request IDs**: Always propagate X-Request-ID for correlation
-5. **Performance**: Use async logging to avoid blocking requests
+4. **Request IDs**: Use `X-TokenPak-Request-ID` for local proxy log correlation and keep the provider `X-Request-ID` / `Request-ID` separately for upstream support
+5. **Token-count attribution**: Check `X-TokenPak-Token-Count-Source` (`provider` for native upstream counts vs `local-estimate` with `X-TokenPak-Token-Counter` for local estimates) before treating a count as billed usage
+6. **Performance**: Use async logging to avoid blocking requests
 
 ## Future Enhancements
 
