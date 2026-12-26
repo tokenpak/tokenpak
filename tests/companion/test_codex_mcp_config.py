@@ -119,6 +119,7 @@ def test_every_launch_passes_the_settings_of_today() -> None:
     """Also the ones with the usual value: an older value can be stored for the server."""
     assert passed() == {
         "TOKENPAK_COMPANION_SESSION_DIR": os.path.abspath("/run/launch-1"),
+        "TOKENPAK_SESSION_DIR": os.path.abspath("/run/launch-1"),
         "TOKENPAK_COMPANION_JOURNAL_DIR": os.path.abspath("/journal"),
         "TOKENPAK_COMPANION_PROFILE": "balanced",
         "TOKENPAK_COMPANION_BUDGET": "0",
@@ -149,6 +150,7 @@ def test_paths_do_not_depend_on_the_working_folder(monkeypatch, tmp_path) -> Non
     found = passed(environ={"TOKENPAK_HOME": "state"}, journal_dir="~/journal", session_dir=run)
     assert found["TOKENPAK_HOME"] == str(tmp_path / "state")
     assert found["TOKENPAK_COMPANION_SESSION_DIR"] == str(tmp_path / run)
+    assert found["TOKENPAK_SESSION_DIR"] == str(tmp_path / run)
     assert found["TOKENPAK_COMPANION_JOURNAL_DIR"] == str(tmp_path / "me" / "journal")
 
 
@@ -234,6 +236,7 @@ def test_every_text_arrives_as_it_is(text) -> None:
 def test_a_path_that_is_not_utf8_does_not_stop_codex() -> None:
     usual = passed()
     del usual["TOKENPAK_COMPANION_SESSION_DIR"]
+    del usual["TOKENPAK_SESSION_DIR"]
     assert passed(session_dir="/run/\udcff") == usual
 
 
@@ -262,9 +265,11 @@ def test_a_setting_of_the_user_stays(args) -> None:
 def test_a_whole_table_of_the_user_stays(table) -> None:
     """Only the session folder comes to it: it is new for each launch."""
     found = passed(["-c", f'{table}={{A="1"}}'])
-    assert list(found) == ["TOKENPAK_COMPANION_SESSION_DIR"]
+    assert list(found) == ["TOKENPAK_COMPANION_SESSION_DIR", "TOKENPAK_SESSION_DIR"]
     mine = f'{TABLE}.TOKENPAK_COMPANION_SESSION_DIR="/x"'
     assert "TOKENPAK_COMPANION_SESSION_DIR" not in passed(["-c", mine])
+    mine_alias = f'{TABLE}.TOKENPAK_SESSION_DIR="/x"'
+    assert "TOKENPAK_SESSION_DIR" not in passed(["-c", mine_alias])
 
 
 def test_a_launch_without_the_settings_file_gets_no_options() -> None:

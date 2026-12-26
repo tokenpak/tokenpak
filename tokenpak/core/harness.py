@@ -690,7 +690,7 @@ class LaunchRequest:
     launch_id: str
     cwd: Path | None = None
     user_argv: tuple[str, ...] = ()
-    user_env: Mapping[str, str] = field(default_factory=dict)
+    user_env: Mapping[str, str] | None = None
     headless: bool = False
     require_guard: bool = False
     tokenpak_home: Path | None = None
@@ -843,6 +843,8 @@ class ApplyResult:
     outcomes: tuple[AppliedOpOutcome, ...]
     warnings: tuple[str, ...] = ()
     manifest_path: Path | None = None
+    # Earlier rollback obligations are independent of this plan's success.
+    unresolved_targets: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1486,6 +1488,16 @@ def _load_applied_manifest(
             raise HarnessError(
                 f"Corrupt harness manifest {path}: targets[{idx}].exact_restore_allowed must be a boolean"
             )
+        restore_latest = entry.get("restore_latest_while_preserved")
+        if restore_latest is not None and type(restore_latest) is not bool:
+            raise HarnessError(
+                f"Corrupt harness manifest {path}: targets[{idx}].restore_latest_while_preserved must be a boolean"
+            )
+        if exact_allowed is True and restore_latest is True:
+            raise HarnessError(
+                f"Corrupt harness manifest {path}: targets[{idx}] cannot set both "
+                "exact_restore_allowed and restore_latest_while_preserved"
+            )
         file_mode = entry.get("file_mode")
         if file_mode is not None and (type(file_mode) is not int or not (0 <= file_mode <= 0o7777)):
             raise HarnessError(
@@ -2036,7 +2048,28 @@ def apply_edit_plan(
     warnings: list[str] = list(plan.warnings)
     outcomes: list[AppliedOpOutcome] = []
 
+    def _prior_unresolved() -> tuple[Path, ...]:
+        paths = tuple(
+            Path(raw)
+            for name, raw in list_preserved_harness_entries(manifest_dir=manifest_dir)
+            if name == plan.adapter_name
+        )
+        if paths:
+            planned = {_target_identity_key(op.target.expanduser()) for op in plan.operations}
+            for path in paths:
+                warning = (
+                    f"{path} still needs review after an earlier rollback. {_PRESERVED_RECOVERY}"
+                )
+                if _target_identity_key(path) in planned:
+                    warning += (
+                        " Use this version to undo the latest changes before downgrading. "
+                        "Older versions keep the preservation warning but leave the latest edits in place."
+                    )
+                warnings.append(warning)
+        return paths
+
     if dry_run:
+        unresolved = _prior_unresolved()
         for op in plan.operations:
             outcomes.append(
                 AppliedOpOutcome(
@@ -2052,6 +2085,7 @@ def apply_edit_plan(
             outcomes=tuple(outcomes),
             warnings=tuple(warnings),
             manifest_path=None,
+            unresolved_targets=unresolved,
         )
 
     manifest_root, backup_root = _checked_manifest_dirs(manifest_dir=manifest_dir)
@@ -2059,6 +2093,8 @@ def apply_edit_plan(
     manifest_lock_dir = external_state_dir_for(manifest_path)
 
     with locked(manifest_path, state_dir=manifest_lock_dir, symlink_policy=SymlinkPolicy.REFUSE):
+        unresolved = _prior_unresolved()
+        unresolved_keys = {_target_identity_key(p) for p in unresolved}
         existing_manifest = _load_applied_manifest(
             manifest_path,
             expected_adapter_name=plan.adapter_name,
@@ -2124,8 +2160,20 @@ def apply_edit_plan(
                 # whole-file restoration / deletion MUST be disabled permanently for
                 # this target so later `--default off` / `uninstall` cannot clobber
                 # the user's edits with a stale backup.
-                exact_restore_allowed = (
-                    (prior_entry.get("exact_restore_allowed") is True)
+                #
+                # If this target already has an unresolved earlier preservation
+                # marker, keep `exact_restore_allowed` False in the persisted
+                # manifest so downgraded readers (such as 227deda0) treat the
+                # target as `preserved` instead of restoring the newer backup and
+                # erasing the earlier marker from preserved.json. Current readers
+                # use `restore_latest_while_preserved` to restore the latest
+                # cycle's backup while keeping `preserved` status and marker intact.
+                has_prior_unresolved = target_key in unresolved_keys
+                latest_restore_allowed = (
+                    (
+                        prior_entry.get("exact_restore_allowed") is True
+                        or prior_entry.get("restore_latest_while_preserved") is True
+                    )
                     if prior_entry is not None
                     else True
                 )
@@ -2138,11 +2186,11 @@ def apply_edit_plan(
                     matches_prior = (
                         isinstance(prior_post, str) and current_pre_sha256 == prior_post
                     ) or (isinstance(prior_pending, str) and current_pre_sha256 == prior_pending)
-                    if not exact_restore_allowed or not matches_prior:
-                        exact_restore_allowed = False
+                    if not latest_restore_allowed or not matches_prior:
+                        latest_restore_allowed = False
                         diverged_from_prior = True
 
-                if exact_restore_allowed:
+                if latest_restore_allowed:
                     pre_sha256: str | None = (
                         str(prior_entry["pre_sha256"])
                         if prior_entry is not None and prior_entry.get("pre_sha256") is not None
@@ -2212,7 +2260,7 @@ def apply_edit_plan(
                 def _ensure_backup() -> Path | None:
                     nonlocal backup_path, pre_sha256
                     if (
-                        exact_restore_allowed
+                        latest_restore_allowed
                         and backup_path is None
                         and existed_before
                         and resolved.is_file()
@@ -2276,7 +2324,9 @@ def apply_edit_plan(
                         "target": str(target_path),
                         "symlink_policy": policy.value,
                         "existed_before": existed_before,
-                        "exact_restore_allowed": exact_restore_allowed,
+                        "exact_restore_allowed": (
+                            False if has_prior_unresolved else latest_restore_allowed
+                        ),
                         "backup_path": str(backup_path) if backup_path is not None else None,
                         "pre_sha256": pre_sha256 if backup_path is not None else None,
                         "post_sha256": post_sha,
@@ -2284,6 +2334,8 @@ def apply_edit_plan(
                             ops_override if ops_override is not None else recorded_ops
                         ),
                     }
+                    if has_prior_unresolved and latest_restore_allowed:
+                        entry["restore_latest_while_preserved"] = True
                     if pending_post_sha is not None:
                         entry["pending_post_sha256"] = pending_post_sha
                     if pending_ops is not None:
@@ -2298,7 +2350,7 @@ def apply_edit_plan(
                     # Roll back client bytes, ownership record, and manifest entry safely.
                     # Never overwrite/delete a concurrently modified client file, and never
                     # discard the recovery checkpoint if rollback itself cannot complete.
-                    nonlocal exact_restore_allowed, backup_path, pre_sha256
+                    nonlocal latest_restore_allowed, backup_path, pre_sha256
                     if client_write_completed:
 
                         def _assert_written_unchanged(_t: Path | None = None) -> None:
@@ -2317,7 +2369,7 @@ def apply_edit_plan(
                                 f"retained recovery checkpoint: {rb_exc}"
                             ) from original_exc
                         if written_bytes is not None and live_bytes != written_bytes:
-                            exact_restore_allowed = False
+                            latest_restore_allowed = False
                             backup_path = None
                             pre_sha256 = None
                             updated_entries[target_key] = _build_entry(post_sha=None)
@@ -2340,7 +2392,7 @@ def apply_edit_plan(
                                 _assert_written_unchanged()
                                 resolved.unlink()
                         except HarnessError:
-                            exact_restore_allowed = False
+                            latest_restore_allowed = False
                             backup_path = None
                             pre_sha256 = None
                             updated_entries[target_key] = _build_entry(post_sha=None)
@@ -2947,12 +2999,12 @@ def apply_edit_plan(
                         _sha256_bytes(resolved.read_bytes()) if resolved.is_file() else None
                     )
                     if expected_sha is not None and observed_sha != expected_sha:
-                        exact_restore_allowed = False
+                        latest_restore_allowed = False
                         backup_path = None
                         pre_sha256 = None
                         post_sha256: str | None = None
                     else:
-                        post_sha256 = expected_sha if exact_restore_allowed else None
+                        post_sha256 = expected_sha if latest_restore_allowed else None
                     updated_entries[target_key] = _build_entry(
                         post_sha=post_sha256,
                         pending_post_sha=None,
@@ -2970,7 +3022,7 @@ def apply_edit_plan(
                 elif recorded_ops and target_key not in updated_entries:
                     post_sha256 = (
                         _sha256_bytes(resolved.read_bytes())
-                        if exact_restore_allowed and resolved.is_file()
+                        if latest_restore_allowed and resolved.is_file()
                         else None
                     )
                     updated_entries[target_key] = _build_entry(post_sha=post_sha256)
@@ -2982,7 +3034,61 @@ def apply_edit_plan(
             outcomes=tuple(outcomes),
             warnings=tuple(warnings),
             manifest_path=manifest_path if updated_entries else None,
+            unresolved_targets=unresolved,
         )
+
+
+_PRESERVED_RECOVERY = (
+    "TokenPak settings or guidance may still be active. Back up the file and review it "
+    "in the client. Remove only confirmed TokenPak entries and verify routing and hooks "
+    "before stopping the proxy. TokenPak cannot verify manual edits."
+)
+
+
+def _preserved_outcome(target: Path, *, latest_restored: bool = False) -> RevertedTargetOutcome:
+    reason = (
+        "The latest backup was restored. An earlier rollback of this file remains unresolved."
+        if latest_restored
+        else "File modified after --default on was left untouched."
+    )
+    return RevertedTargetOutcome(
+        target=target,
+        status="preserved",
+        detail=f"{reason} {_PRESERVED_RECOVERY}",
+    )
+
+
+def _prior_revert_outcomes(
+    adapter_name: str,
+    entries: tuple[tuple[str, str], ...],
+    targets: list[dict[str, Any]],
+) -> list[RevertedTargetOutcome]:
+    """Report unresolved files without claiming ownership or superseding a current manifest."""
+    active = {_target_identity_key(Path(entry["target"])) for entry in targets}
+    prior = []
+    for name, raw in entries:
+        if name != adapter_name:
+            continue
+        path = Path(raw)
+        if _target_identity_key(path) in active:
+            continue
+        try:
+            _assert_no_symlink_in_path(path)
+            path.lstat()
+        except FileNotFoundError:
+            prior.append(
+                RevertedTargetOutcome(
+                    target=path,
+                    status="already_absent",
+                    detail="preserved client file no longer exists; cleared preservation marker",
+                )
+            )
+            continue
+        except (OSError, SymlinkRefusedError):
+            # Keep protection when path safety or removal cannot be verified.
+            pass
+        prior.append(_preserved_outcome(path))
+    return prior
 
 
 def revert_adapter_state(
@@ -3018,27 +3124,27 @@ def revert_adapter_state(
             backup_root=backup_root,
         )
         targets = manifest.get("targets", [])
-        if not isinstance(targets, list) or not targets:
-            return RevertResult(
-                adapter_name=adapter_name,
-                dry_run=True,
-                outcomes=(),
-                warnings=(),
-            )
+        # A newer exact backup can already contain a prior unresolved setting.
+        # Report that obligation even when the same path is in the active manifest.
+        prior = _prior_revert_outcomes(
+            adapter_name, list_preserved_harness_entries(manifest_dir=manifest_dir), []
+        )
+        pending = tuple(o for o in prior if o.status == "preserved")
+        pending_keys = {_target_identity_key(o.target) for o in pending}
         preview_outcomes = tuple(
             RevertedTargetOutcome(
                 target=Path(entry["target"]),
                 status="preview",
-                detail="would revert TokenPak-owned edits",
+                detail="would verify ownership and attempt to revert the latest TokenPak edits",
             )
             for entry in reversed(targets)
-            if isinstance(entry, dict) and isinstance(entry.get("target"), str)
+            if _target_identity_key(Path(entry["target"])) not in pending_keys
         )
         return RevertResult(
             adapter_name=adapter_name,
             dry_run=True,
-            outcomes=preview_outcomes,
-            warnings=(),
+            outcomes=preview_outcomes + pending,
+            warnings=tuple(f"{o.target}: {o.detail}" for o in pending),
         )
 
     manifest_lock_dir = external_state_dir_for(manifest_path)
@@ -3053,24 +3159,10 @@ def revert_adapter_state(
             backup_root=backup_root,
         )
         targets = manifest.get("targets", [])
-        if not isinstance(targets, list) or not targets:
-            # Prune any stale preserved.json entries for this adapter whose files were
-            # manually deleted by the user so future uninstalls are not blocked forever.
-            stale_absent: list[Path] = []
-            stale_outcomes: list[RevertedTargetOutcome] = []
-            for p_adp, p_tgt in prior_preserved_entries:
-                if p_adp != adapter_name:
-                    continue
-                p_path = Path(p_tgt)
-                if not p_path.exists() and not _is_symlink_or_junction(p_path):
-                    stale_absent.append(p_path)
-                    stale_outcomes.append(
-                        RevertedTargetOutcome(
-                            target=p_path,
-                            status="already_absent",
-                            detail="preserved client file no longer exists; cleared preservation marker",
-                        )
-                    )
+        prior = _prior_revert_outcomes(adapter_name, prior_preserved_entries, targets)
+        warnings = [f"{o.target}: {o.detail}" for o in prior if o.status == "preserved"]
+        stale_absent = [o.target for o in prior if o.status == "already_absent"]
+        if not targets:
             if stale_absent:
                 _update_preserved_targets(
                     adapter_name=adapter_name,
@@ -3080,21 +3172,16 @@ def revert_adapter_state(
             return RevertResult(
                 adapter_name=adapter_name,
                 dry_run=False,
-                outcomes=tuple(stale_outcomes),
-                warnings=(),
+                outcomes=tuple(prior),
+                warnings=tuple(warnings),
             )
 
         outcomes: list[RevertedTargetOutcome] = []
-        warnings: list[str] = []
         incomplete_entries: list[dict[str, Any]] = []
         preserved_targets: list[Path] = []
         preserved_records_to_clear: list[OwnershipRecord] = []
-        resolved_targets: list[Path] = []
-        manifest_target_keys: set[str] = {
-            _target_identity_key(Path(e["target"]))
-            for e in targets
-            if isinstance(e, dict) and isinstance(e.get("target"), str)
-        }
+        resolved_targets = stale_absent
+        restore_while_preserved_keys: set[str] = set()
 
         for entry in reversed(targets):
             if not isinstance(entry, dict) or not isinstance(entry.get("target"), str):
@@ -3117,6 +3204,10 @@ def revert_adapter_state(
             policy = SymlinkPolicy.REFUSE
             existed_before = entry["existed_before"] is True
             exact_restore_allowed = entry.get("exact_restore_allowed") is True
+            restore_latest_while_preserved = entry.get("restore_latest_while_preserved") is True
+            if restore_latest_while_preserved:
+                restore_while_preserved_keys.add(_target_identity_key(target_path))
+            can_restore_latest = exact_restore_allowed or restore_latest_while_preserved
             backup_raw = entry.get("backup_path")
             backup_path = Path(backup_raw) if isinstance(backup_raw, str) and backup_raw else None
             pre_sha256 = entry.get("pre_sha256")
@@ -3257,7 +3348,7 @@ def revert_adapter_state(
                 # pending_post_sha256, or first-apply pre_sha256 before client write) matches.
                 matched_via: str | None = None
                 active_ops: list[Any] = ops if isinstance(ops, list) else []
-                if exact_restore_allowed:
+                if can_restore_latest:
                     if isinstance(post_sha256, str) and current_sha256 == post_sha256:
                         matched_via = "post"
                         active_ops = ops if isinstance(ops, list) else []
@@ -3293,21 +3384,12 @@ def revert_adapter_state(
                 # Narrow fail-closed contract: if the file changed after `--default on`,
                 # never merge with or modify later user edits — leave untouched and report.
                 if matched_via is None:
-                    warn = (
-                        f"{target_path}: file was modified after --default on; "
-                        "left untouched for manual review (no automatic merge)"
-                    )
-                    warnings.append(warn)
+                    preserved = _preserved_outcome(target_path)
+                    warnings.append(f"{target_path}: {preserved.detail}")
                     if record_existed_on_disk and record is not None:
                         preserved_records_to_clear.append(record)
                     preserved_targets.append(target_path)
-                    outcomes.append(
-                        RevertedTargetOutcome(
-                            target=target_path,
-                            status="preserved",
-                            detail=warn,
-                        )
-                    )
+                    outcomes.append(preserved)
                     continue
 
                 is_json_target, is_text_target, is_managed_target = _classify_ops(active_ops)
@@ -3720,23 +3802,23 @@ def revert_adapter_state(
                     )
                 )
 
-        # Prune any manually-deleted preserved entries for this adapter that are no longer
-        # in the active manifest even when other targets remain retained in incomplete_entries.
-        for p_adp, p_tgt in prior_preserved_entries:
-            if p_adp != adapter_name:
-                continue
-            p_path = Path(p_tgt)
-            if _target_identity_key(p_path) in manifest_target_keys:
-                continue
-            if not p_path.exists() and not _is_symlink_or_junction(p_path):
-                resolved_targets.append(p_path)
-                outcomes.append(
-                    RevertedTargetOutcome(
-                        target=p_path,
-                        status="already_absent",
-                        detail="preserved client file no longer exists; cleared preservation marker",
-                    )
-                )
+        # An exact restoration only covers the most recent opt-in. Its backup
+        # may still contain an unresolved setting from an earlier cycle.
+        prior_keys = {
+            _target_identity_key(Path(raw))
+            for name, raw in prior_preserved_entries
+            if name == adapter_name
+        }
+        preserved_restore_keys = prior_keys | restore_while_preserved_keys
+        for index, outcome in enumerate(outcomes):
+            target_id = _target_identity_key(outcome.target)
+            if outcome.status == "restored_exact" and target_id in preserved_restore_keys:
+                retained = _preserved_outcome(outcome.target, latest_restored=True)
+                outcomes[index] = retained
+                warnings.append(f"{retained.target}: {retained.detail}")
+                if target_id not in prior_keys:
+                    preserved_targets.append(outcome.target)
+        outcomes.extend(prior)
 
         # Crash-safe ordering:
         # 1. Persist newly preserved targets BEFORE removing/modifying the manifest or
@@ -3798,12 +3880,13 @@ def revert_adapter_state(
             with contextlib.suppress(FileNotFoundError):
                 manifest_path.unlink()
 
-        # 3. Clear resolved/absent entries from preserved.json AFTER the manifest update succeeds.
-        if resolved_targets:
+        # 3. Clear only absent targets AFTER the manifest update succeeds.
+        absent = [o.target for o in outcomes if o.status in {"already_absent", "deleted"}]
+        if absent:
             _update_preserved_targets(
                 adapter_name=adapter_name,
                 manifest_dir=manifest_dir,
-                remove=resolved_targets,
+                remove=absent,
             )
 
         return RevertResult(

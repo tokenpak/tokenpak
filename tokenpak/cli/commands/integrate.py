@@ -2753,6 +2753,46 @@ def _emit_json_or_text(payload: dict[str, Any], text: str, *, as_json: bool) -> 
         print(text)
 
 
+def _run_default_off(client: str, *, as_json: bool) -> int:
+    """Report every unresolved target, even after its adapter has been removed."""
+    from tokenpak.core.harness import revert_adapter_state
+
+    try:
+        result = revert_adapter_state(client)
+        complete = all(
+            o.status in {"restored_exact", "deleted", "already_absent"} for o in result.outcomes
+        )
+        payload = {
+            "ok": complete,
+            "adapter_name": result.adapter_name,
+            "mode": "off",
+            "outcomes": [
+                {"target": str(o.target), "status": o.status, "detail": o.detail}
+                for o in result.outcomes
+            ],
+            "warnings": list(result.warnings),
+        }
+        lines = [
+            f"  Disabled --default on for {client}."
+            if complete
+            else f"  Rollback incomplete for {client}."
+        ]
+        if not result.outcomes:
+            lines.append("    • No recorded --default on edits to revert.")
+        lines.extend(f"    • {o.target}: {o.status} ({o.detail})" for o in result.outcomes)
+        reported = {f"{o.target}: {o.detail}" for o in result.outcomes}
+        lines.extend(f"    ! {w}" for w in result.warnings if w not in reported)
+        _emit_json_or_text(payload, "\n".join(lines), as_json=as_json)
+        return 0 if complete else 1
+    except Exception as exc:
+        _emit_json_or_text(
+            {"ok": False, "adapter_name": client, "mode": "off", "error": str(exc)},
+            f"integrate: {exc}",
+            as_json=as_json,
+        )
+        return 2
+
+
 def _run_default_mode(
     *,
     client: Optional[str],
@@ -2772,7 +2812,6 @@ def _run_default_mode(
         _manifest_path_for,
         apply_edit_plan,
         list_preserved_harness_entries,
-        revert_adapter_state,
         validate_harness_name,
     )
 
@@ -2813,37 +2852,7 @@ def _run_default_mode(
                 )
                 return 2
         if manifest_exists or has_preserved_entries:
-            try:
-                res = revert_adapter_state(client)
-                has_failure = any(o.status == "failed" for o in res.outcomes)
-                payload = {
-                    "ok": not has_failure,
-                    "adapter_name": res.adapter_name,
-                    "mode": "off",
-                    "outcomes": [
-                        {"target": str(o.target), "status": o.status, "detail": o.detail}
-                        for o in res.outcomes
-                    ],
-                    "warnings": list(res.warnings),
-                }
-                lines = [f"  Disabled --default on for {client}:"]
-                if not res.outcomes:
-                    lines.append("    • No recorded --default on edits to revert.")
-                for o in res.outcomes:
-                    lines.append(f"    • {o.target}: {o.status} ({o.detail})")
-                for w in res.warnings:
-                    lines.append(f"    ! {w}")
-                if as_json:
-                    json.dumps(payload, allow_nan=False)
-                _emit_json_or_text(payload, "\n".join(lines), as_json=as_json)
-                return 1 if has_failure else 0
-            except Exception as exc:
-                _emit_json_or_text(
-                    {"ok": False, "adapter_name": client, "mode": "off", "error": str(exc)},
-                    f"integrate: {exc}",
-                    as_json=as_json,
-                )
-                return 2
+            return _run_default_off(client, as_json=as_json)
 
     try:
         registry = _harness_registry()
@@ -2857,37 +2866,7 @@ def _run_default_mode(
         return 2
 
     if mode == "off" and client in entries:
-        try:
-            res = revert_adapter_state(client)
-            has_failure = any(o.status == "failed" for o in res.outcomes)
-            payload = {
-                "ok": not has_failure,
-                "adapter_name": res.adapter_name,
-                "mode": "off",
-                "outcomes": [
-                    {"target": str(o.target), "status": o.status, "detail": o.detail}
-                    for o in res.outcomes
-                ],
-                "warnings": list(res.warnings),
-            }
-            lines = [f"  Disabled --default on for {client}:"]
-            if not res.outcomes:
-                lines.append("    • No recorded --default on edits to revert.")
-            for o in res.outcomes:
-                lines.append(f"    • {o.target}: {o.status} ({o.detail})")
-            for w in res.warnings:
-                lines.append(f"    ! {w}")
-            if as_json:
-                json.dumps(payload, allow_nan=False)
-            _emit_json_or_text(payload, "\n".join(lines), as_json=as_json)
-            return 1 if has_failure else 0
-        except Exception as exc:
-            _emit_json_or_text(
-                {"ok": False, "adapter_name": client, "mode": "off", "error": str(exc)},
-                f"integrate: {exc}",
-                as_json=as_json,
-            )
-            return 2
+        return _run_default_off(client, as_json=as_json)
 
     if client in entries:
         # Always go through registry.load() so trust revocation is enforced
@@ -2907,12 +2886,26 @@ def _run_default_mode(
                     raise HarnessError(
                         f"Adapter {client!r} returned {type(report).__name__} instead of InspectReport"
                     )
+                preserved_for_client = [
+                    target for adp, target in list_preserved_harness_entries() if adp == client
+                ]
+                inspect_dict = _inspect_report_to_dict(report)
+                rendered_text = _format_inspect_report(report)
+                if preserved_for_client:
+                    inspect_dict["preserved_targets"] = preserved_for_client
+                    preserved_warn = (
+                        f"Earlier rollback incomplete for {client}; preserved file(s) "
+                        f"require manual review: {', '.join(preserved_for_client)}"
+                    )
+                    inspect_dict["warnings"] = [*inspect_dict["warnings"], preserved_warn]
+                    rendered_text = (
+                        rendered_text.rstrip("\n") + f"\n  Warning           {preserved_warn}\n"
+                    )
                 payload = {
                     "ok": True,
                     "mode": "status",
-                    "inspect": _inspect_report_to_dict(report),
+                    "inspect": inspect_dict,
                 }
-                rendered_text = _format_inspect_report(report)
                 if as_json:
                     json.dumps(payload, allow_nan=False)
                 _emit_json_or_text(payload, rendered_text, as_json=as_json)
@@ -2960,7 +2953,13 @@ def _run_default_mode(
                     "warnings": list(res.warnings),
                     "manifest_path": str(res.manifest_path) if res.manifest_path else None,
                 }
-                lines = [f"  Enabled --default on for {client}: {plan.summary}"]
+                if res.unresolved_targets:
+                    payload["unresolved_targets"] = [str(path) for path in res.unresolved_targets]
+                    lines = [
+                        f"  Processed --default on for {client}. An earlier rollback remains incomplete."
+                    ]
+                else:
+                    lines = [f"  Enabled --default on for {client}: {plan.summary}"]
                 for o in res.outcomes:
                     lines.append(f"    • {o.target}: {o.status} ({o.detail})")
                 for w in res.warnings:
