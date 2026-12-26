@@ -32,6 +32,8 @@ import threading
 import time
 from typing import Any
 
+from tokenpak.core import shared_json
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -123,6 +125,10 @@ class ToolSchemaRegistry:
             return obj
 
         try:
+            # Most requests end here, without a parse of their own.
+            shared = shared_json.read(body_bytes)
+            if not isinstance(shared, dict) or not shared.get("tools"):
+                return body_bytes, False
             data = json.loads(body_bytes, object_pairs_hook=_reject_dup_keys)
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
             return body_bytes, False
