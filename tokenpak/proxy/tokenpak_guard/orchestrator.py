@@ -573,8 +573,11 @@ def _resolve_pending_step(
                 # case Reroute or DLP refuses it before Phase 3.
                 expired_to_discard = existing_pending.pending_id
             elif not (tip_directive is not None and tip_directive.estimate_only):
+                effective_flat = superseded_flat_offset or _hold_prefix_flat_offset(
+                    raw_body, existing_pending.raw_request_blob, allow_mid_earlier=True
+                )
                 sup_lead = (
-                    _superseded_lead_key(raw_body, reply_at, flat_offset=superseded_flat_offset)
+                    _superseded_lead_key(raw_body, reply_at, flat_offset=effective_flat)
                     if session_id
                     else None
                 )
@@ -591,8 +594,11 @@ def _resolve_pending_step(
             forward_body = existing_pending.raw_request_blob
             outcome = None
         elif intent == Intent.NEGATIVE:
+            effective_flat = superseded_flat_offset or _hold_prefix_flat_offset(
+                raw_body, existing_pending.raw_request_blob, allow_mid_earlier=True
+            )
             sup_lead = (
-                _superseded_lead_key(raw_body, reply_at, flat_offset=superseded_flat_offset)
+                _superseded_lead_key(raw_body, reply_at, flat_offset=effective_flat)
                 if session_id
                 else None
             )
@@ -803,19 +809,14 @@ def _inbound_hold(
             local_reply_at, spans_earlier = _flat_offset_to_local_reply_at(body, flat_offset)
             hist_stripped, hist_removed = _strip_trailing_history(body, flat_offset)
             parse_body = hist_stripped if hist_stripped is not None else body
-            had_lead_directive = bool(hist_removed)
             tip, stripped, reply_at, removed = _strip_inbound_detailed(
                 parse_body, None, local_reply_at
             )
             if tip is not None and not tip.cancel:
-                if (
-                    not had_lead_directive
-                    or parse_intent(stripped, local_reply_at) == Intent.NEGATIVE
-                ):
-                    # A recovered merged/split turn whose lead had no directive (or
-                    # whose reply slice was negative, e.g. "[TPK: allow=session] no")
-                    # must never revive approval or grant authority on retry.
-                    tip = _non_approving_constraints(tip)
+                # A recovered superseded turn (regardless of whether any
+                # historical directive was stripped from the lead or interior)
+                # must never retain approval or session-grant authority.
+                tip = _non_approving_constraints(tip)
             lead_ceiling = _extract_trailing_unspent_ceilings(
                 approvals, approval_key, session_id, subagent, id_body, flat_offset
             )
@@ -2628,6 +2629,12 @@ def _admit_final(
     reply_at = ctx.reply_at
 
     _effective_flat_offset = ctx.superseded_flat_offset or _superseded_flat_offset
+    if _effective_flat_offset == 0:
+        _settled_hold = scope_replay or late_pending
+        if _settled_hold is not None:
+            _effective_flat_offset = _hold_prefix_flat_offset(
+                ctx.raw_body, _settled_hold.raw_request_blob, allow_mid_earlier=True
+            )
     _settled_prior = bool(
         scope_replay is not None
         or late_pending is not None
