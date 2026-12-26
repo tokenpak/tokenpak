@@ -533,7 +533,9 @@ def test_spent_skip_is_not_saved_when_the_hook_changes_the_model(rig, monkeypatc
     assert r.post(reply).status_code == 200
     second = _error(r.post(reply))
     assert second["type"] == SOFT and second["pending_id"] != first["pending_id"]
-    assert all(len(json.loads(route)) == 3 for route in r.rows("pending_requests", "held_route"))
+    # The consumed hold no longer keeps its route. Only the open one does.
+    [route] = filter(None, r.rows("pending_requests", "held_route"))
+    assert len(json.loads(route)) == 3
     pause = _error(r.post(_request("yes", model="gpt-4")))
     assert pause["type"] == ERR_REROUTE_RECOMMENDED
     assert pause["pending_id"] == second["pending_id"]
@@ -595,8 +597,9 @@ def test_spent_combined_reply_cannot_change_another_pending_hold(
     assert second["type"] == SOFT and second["pending_id"] != first["pending_id"]
     uses = sorted(r.rows("expired_approval_uses", "reply_hash"))
     assert (f"{second['pending_id']}:{turn}" in uses) is second_is_retry
-    routes = sorted(r.rows("pending_requests", "held_route"))
-    assert all(len(json.loads(route)) == 3 for route in routes)
+    # The consumed hold no longer keeps its route. Only the open one does.
+    [route] = filter(None, r.rows("pending_requests", "held_route"))
+    assert len(json.loads(route)) == 3
     monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
     retry = _error(r.post(reply))
     assert retry["pending_id"] == second["pending_id"]
@@ -604,7 +607,7 @@ def test_spent_combined_reply_cannot_change_another_pending_hold(
     pause = _error(r.post(yes))
     assert (pause["type"], pause["pending_id"]) == (ERR_REROUTE_RECOMMENDED, second["pending_id"])
     assert sorted(r.rows("expired_approval_uses", "reply_hash")) == uses
-    assert sorted(r.rows("pending_requests", "held_route")) == routes
+    assert list(filter(None, r.rows("pending_requests", "held_route"))) == [route]
     assert r.rows("context_approvals", "scope_key") == []
     assert (r.sent, sorted(r.holds), r.handoffs) == (
         [gzip.decompress(blob)],
