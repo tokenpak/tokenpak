@@ -37,6 +37,7 @@ __all__ = (
 )
 
 
+import hashlib
 import json
 import logging
 import threading
@@ -402,6 +403,25 @@ def _resolve_pending_step(
                     False,
                 )
             intent = Intent.AMBIGUOUS
+        answer_pair = _reply_to(existing_pending, raw_body, reply_at)
+        answered_other = approvals.answered_another(approval_key, answer_pair) or (
+            bool(session_scope_key) and approvals.answered_another(session_scope_key, answer_pair)
+        )
+        if intent == Intent.NEGATIVE and (recovered_superseded or answered_other):
+            # A settled negative merged reply targeting an earlier hold must
+            # never cancel or discard a distinct active hold.
+            if not expired:
+                return (
+                    _held_response(existing_pending),
+                    forward_body,
+                    None,
+                    None,
+                    "",
+                    tip_directive,
+                    "",
+                    False,
+                )
+            intent = Intent.AMBIGUOUS
         if not _tip_acts(tip_directive) and (
             resent
             or existing_pending.request_hash == request_hash
@@ -425,11 +445,7 @@ def _resolve_pending_step(
             approving = False
         # The text behind a used directive ("go") is used too.
         if approving and (
-            spent
-            or approvals.reply_used(approval_key, reply_hash)
-            or approvals.answered_another(
-                approval_key, _reply_to(existing_pending, raw_body, reply_at)
-            )
+            spent or approvals.reply_used(approval_key, reply_hash) or answered_other
         ):
             if not expired:
                 return (
@@ -476,6 +492,11 @@ def _resolve_pending_step(
             outcome = None
         elif intent == Intent.NEGATIVE:
             sup_lead = _superseded_lead_key(raw_body, reply_at) if session_id else None
+            cancel_answer = (
+                _reply_to(existing_pending, raw_body, reply_at)
+                if (session_id and reply_at > 0)
+                else None
+            )
             approvals.cancel_hold(
                 session_scope_key,
                 approval_key,
@@ -484,6 +505,7 @@ def _resolve_pending_step(
                 revoke=True,
                 superseded_lead=sup_lead,
                 remember_turn=directive_turn,
+                answer=cancel_answer,
             )
             outcome = GuardOutcome(
                 kind="cancel",
@@ -598,34 +620,108 @@ def _latest_user_blocks(body: bytes) -> Optional[list[Any]]:
     return None
 
 
+def _is_non_background_block(blk: object) -> bool:
+    """True for any user content block that is not background-only text."""
+    if not isinstance(blk, dict):
+        return False
+    if blk.get("type", "text") in ("text", "input_text"):
+        from .intent import _typed
+
+        return bool(_typed(blk))
+    return True
+
+
 def _human_reply_offset(body: bytes, raw_reply_at: int) -> int:
-    """Count non-background human text blocks strictly before ``raw_reply_at``."""
+    """Count non-background user content blocks strictly before ``raw_reply_at``."""
     if raw_reply_at <= 0:
         return 0
-    from .intent import _typed
-
     blocks = _latest_user_blocks(body)
     if not blocks:
         return 0
-    return sum(1 for blk in blocks[:raw_reply_at] if isinstance(blk, dict) and bool(_typed(blk)))
+    return sum(1 for blk in blocks[:raw_reply_at] if _is_non_background_block(blk))
 
 
 def _raw_reply_index(body: bytes, human_offset: int) -> int:
-    """Map a non-background human-block offset back to the raw block index in ``body``."""
+    """Map a non-background block offset back to the raw block index in ``body``."""
     if human_offset <= 0:
         return 0
-    from .intent import _typed
-
     blocks = _latest_user_blocks(body)
     if not blocks:
         return 0
     seen = 0
     for idx, blk in enumerate(blocks):
-        if isinstance(blk, dict) and bool(_typed(blk)):
+        if _is_non_background_block(blk):
             if seen == human_offset:
                 return idx
             seen += 1
     return 0
+
+
+def _media_lead_turn(body: bytes) -> str:
+    """Digest ending at the first non-background block when it is non-text media."""
+    from .usage_anchor import _prefixes, _shape
+
+    try:
+        _, _, history = _shape(body)
+        last_u = max(
+            (i for i, m in enumerate(history) if isinstance(m, dict) and m.get("role") == "user"),
+            default=-1,
+        )
+        if last_u < 0:
+            return ""
+        content = history[last_u].get("content")
+        if not isinstance(content, list):
+            return ""
+        first_idx = next(
+            (i for i, b in enumerate(content) if _is_non_background_block(b)),
+            -1,
+        )
+        if first_idx < 0:
+            return ""
+        first = content[first_idx]
+        if first.get("type", "text") in ("text", "input_text"):
+            return ""
+        truncated = [
+            *history[:last_u],
+            {**history[last_u], "content": content[: first_idx + 1]},
+        ]
+        prefs = _prefixes(truncated, set(), skip_background=True)
+        count = max(prefs)
+        return f"media:{prefs[count].digest.hex()}" if count else ""
+    except Exception:
+        return ""
+
+
+def _block_turn(body: bytes, block_idx: int) -> str:
+    """Return ``approval_turn`` of ``body`` truncated at ``content[:block_idx + 1]``."""
+    try:
+        from tokenpak.core import shared_json
+
+        from ._gemini import guard_view
+        from .intent import _typed
+
+        parsed = guard_view(shared_json.read(body))
+        if not isinstance(parsed, dict):
+            return approval_turn(body, 0)
+        for field_name in ("messages", "input"):
+            history = parsed.get(field_name)
+            if not isinstance(history, list):
+                continue
+            users = [m for m in history if isinstance(m, dict) and m.get("role") == "user"]
+            if not users:
+                continue
+            content = users[-1].get("content")
+            if isinstance(content, list):
+                users[-1] = {**users[-1], "content": content[: block_idx + 1]}
+            contents = [u.get("content") for u in users]
+            blocks = [b for c in contents for b in (c if isinstance(c, list) else [c])]
+            texts = [t for t in map(_typed, blocks) if t]
+            earlier = [parsed.get("previous_response_id"), parsed.get("conversation")]
+            turn = json.dumps([earlier, texts])
+            return hashlib.sha256(turn.encode()).hexdigest()
+    except Exception:
+        pass
+    return approval_turn(body, 0)
 
 
 def _strip_superseded_lead(
@@ -697,10 +793,18 @@ def _strip_superseded_lead(
     return None, ()
 
 
-def _strip_superseded_cancel(
+def _strip_superseded_history(
     body: bytes, raw_saved_at: int
 ) -> tuple[Optional[bytes], tuple[tuple[int, TIPDirective], ...]]:
-    """Strip an earlier superseded ``[TPK: cancel]`` at ``raw_saved_at`` when later blocks follow."""
+    """Strip all leading ``[TPK: ...]`` directives in historical blocks before the current tail.
+
+    When a settled/cancelled merged prefix is extended with later blocks, every
+    block strictly before the current tail (``0 <= idx < last_idx``) belongs to
+    the superseded prefix (or to ``0 <= idx < raw_saved_at`` when no tail
+    exists). Removing all leading directives in those slots prevents historical
+    ``[TPK: cancel]`` or ``[TPK: allow=...]`` tokens from leaking upstream while
+    exposing their parsed directives so unspent spending ceilings are preserved.
+    """
     if raw_saved_at <= 0 or not body:
         return None, ()
     try:
@@ -722,18 +826,23 @@ def _strip_superseded_cancel(
             for item in reversed(history):
                 if isinstance(item, dict) and item.get("role") == "user":
                     content = item.get("content")
-                    if isinstance(content, list) and raw_saved_at < len(content):
+                    if isinstance(content, list):
                         last = human_block(content, raw_saved_at)
-                        target = content[raw_saved_at]
-                        if (
-                            last is not None
-                            and target is not last
-                            and isinstance(target, dict)
-                            and target.get("type", "text") in ("text", "input_text")
-                        ):
-                            c_dir, _ = parse_directive(str(target.get("text") or ""))
-                            if c_dir is not None and c_dir.cancel:
-                                found = True
+                        limit = (
+                            next((i for i, b in enumerate(content) if b is last), raw_saved_at)
+                            if last is not None
+                            else min(raw_saved_at, len(content))
+                        )
+                        for idx in range(limit):
+                            blk = content[idx]
+                            if isinstance(blk, dict) and blk.get("type", "text") in (
+                                "text",
+                                "input_text",
+                            ):
+                                d, _ = parse_directive(str(blk.get("text") or ""))
+                                if d is not None:
+                                    found = True
+                                    break
                     break
             if found:
                 break
@@ -748,22 +857,26 @@ def _strip_superseded_cancel(
             for item in reversed(history):
                 if isinstance(item, dict) and item.get("role") == "user":
                     content = item.get("content")
-                    if isinstance(content, list) and raw_saved_at < len(content):
+                    if isinstance(content, list):
                         last = human_block(content, raw_saved_at)
-                        target = content[raw_saved_at]
-                        if (
-                            last is not None
-                            and target is not last
-                            and isinstance(target, dict)
-                            and target.get("type", "text") in ("text", "input_text")
-                        ):
-                            c_dir, rest = parse_directive(str(target.get("text") or ""))
-                            if c_dir is not None and c_dir.cancel:
-                                target["text"] = rest
-                                return (
-                                    json.dumps(own).encode("utf-8"),
-                                    ((raw_saved_at, replace(c_dir)),),
-                                )
+                        limit = (
+                            next((i for i, b in enumerate(content) if b is last), raw_saved_at)
+                            if last is not None
+                            else min(raw_saved_at, len(content))
+                        )
+                        removed: list[tuple[int, TIPDirective]] = []
+                        for idx in range(limit):
+                            blk = content[idx]
+                            if isinstance(blk, dict) and blk.get("type", "text") in (
+                                "text",
+                                "input_text",
+                            ):
+                                d, rest = parse_directive(str(blk.get("text") or ""))
+                                if d is not None:
+                                    blk["text"] = rest
+                                    removed.append((idx, replace(d)))
+                        if removed:
+                            return json.dumps(own).encode("utf-8"), tuple(removed)
                     break
     except Exception:
         pass
@@ -771,13 +884,13 @@ def _strip_superseded_cancel(
 
 
 def _superseded_lead_key(body: bytes, raw_reply_at: int) -> Optional[tuple[str, int]]:
-    """Return ``(lead_turn, human_offset)`` for any merged reply (``raw_reply_at > 0``)."""
+    """Return ``(lead_turn, non_bg_offset)`` for any merged reply (``raw_reply_at > 0``)."""
     if raw_reply_at <= 0:
         return None
     human_offset = _human_reply_offset(body, raw_reply_at)
     if human_offset <= 0:
         return None
-    lead_turn = approval_turn(body, 0)
+    lead_turn = _media_lead_turn(body) or approval_turn(body, 0)
     return (lead_turn, human_offset) if lead_turn else None
 
 
@@ -796,7 +909,7 @@ def _non_approving_ceilings(tip: Optional[TIPDirective]) -> Optional[TIPDirectiv
     )
 
 
-def _superseded_lead_ceilings(
+def _superseded_history_ceilings(
     approvals: ContextApprovals,
     approval_key: str,
     session_id: str,
@@ -804,22 +917,25 @@ def _superseded_lead_ceilings(
     id_body: bytes,
     id_raw_saved_at: int,
 ) -> Optional[TIPDirective]:
-    """Preserve unspent non-approving spending ceilings from a superseded block-0 directive."""
-    _, lead_removed = _strip_superseded_lead(id_body, id_raw_saved_at)
-    if not lead_removed:
-        return None
-    ceiling = _non_approving_ceilings(lead_removed[0][1])
-    if ceiling is None:
+    """Preserve all unspent spending ceilings from superseded historical blocks."""
+    _, hist_removed = _strip_superseded_history(id_body, id_raw_saved_at)
+    if not hist_removed:
         return None
     subagent = _subagent(headers)
-    lead_turn = (
-        (subagent + approval_turn(id_body, 0))
-        if session_id
-        else (subagent + approval_fingerprint(id_body))
-    )
-    if approvals.reply_used(approval_key, lead_turn):
-        return None
-    return ceiling
+    merged: Optional[TIPDirective] = None
+    for idx, directive in hist_removed:
+        ceiling = _non_approving_ceilings(directive)
+        if ceiling is None:
+            continue
+        bturn = (
+            (subagent + _block_turn(id_body, idx))
+            if session_id
+            else (subagent + approval_fingerprint(id_body))
+        )
+        if approvals.reply_used(approval_key, bturn):
+            continue
+        merged = _merge_constraints(merged, ceiling)
+    return merged
 
 
 def _saved_superseded_offset(
@@ -828,13 +944,23 @@ def _saved_superseded_offset(
     headers: dict[str, str],
     identity_body: bytes,
 ) -> int:
-    """Return persisted human-block offset (> 0) when block 0 of ``identity_body`` was superseded."""
+    """Return the largest persisted non-background offset (> 0) that fits ``identity_body``."""
     if not session_id or _subagent(headers):
         return 0
-    lead_turn = approval_turn(identity_body, 0)
-    if approval_turn(identity_body) == lead_turn:
+    blocks = _latest_user_blocks(identity_body)
+    if not blocks or sum(1 for blk in blocks if _is_non_background_block(blk)) <= 1:
         return 0
-    return approvals.superseded_reply_at(scope_key(session_id, "", headers), lead_turn)
+    media_lead = _media_lead_turn(identity_body)
+    lead_turn = media_lead or approval_turn(identity_body, 0)
+    if not lead_turn:
+        return 0
+    if not media_lead and approval_turn(identity_body) == lead_turn:
+        return 0
+    offsets = approvals.superseded_reply_offsets(scope_key(session_id, "", headers), lead_turn)
+    for offset in offsets:
+        if _raw_reply_index(identity_body, offset) > 0:
+            return offset
+    return 0
 
 
 def _recover_superseded_on_hold(
@@ -850,13 +976,9 @@ def _recover_superseded_on_hold(
     *,
     lead_ceiling_out: Optional[list[TIPDirective]] = None,
 ) -> tuple[Optional[TIPDirective], bytes, int, tuple[tuple[int, TIPDirective], ...]]:
-    """Strip a recovered superseded lead and reply directive while preserving constraints."""
-    lead_stripped, lead_removed = _strip_superseded_lead(body, raw_saved_at)
-    parse_body = lead_stripped if lead_stripped is not None else body
-    cancel_stripped, cancel_removed = _strip_superseded_cancel(parse_body, raw_saved_at)
-    if cancel_stripped is not None:
-        parse_body = cancel_stripped
-        lead_removed = lead_removed + cancel_removed
+    """Strip a recovered superseded prefix and reply directive while preserving constraints."""
+    hist_stripped, hist_removed = _strip_superseded_history(body, raw_saved_at)
+    parse_body = hist_stripped if hist_stripped is not None else body
     tip, stripped, _, removed = _strip_inbound_detailed(parse_body, hold, 0)
     extra_tip, extra_stripped, _, extra_removed = _strip_inbound_detailed(
         stripped, None, raw_saved_at
@@ -871,14 +993,14 @@ def _recover_superseded_on_hold(
             tip = _non_approving_constraints(extra_tip)
     elif tip is not None and extra_tip is not None:
         tip = _merge_constraints(tip, _non_approving_constraints(extra_tip))
-    lead_ceiling = _superseded_lead_ceilings(
+    lead_ceiling = _superseded_history_ceilings(
         approvals, approval_key, session_id, headers, id_body, id_raw_saved_at
     )
     if lead_ceiling is not None:
         tip = _merge_constraints(tip, lead_ceiling)
         if lead_ceiling_out is not None:
             lead_ceiling_out.append(lead_ceiling)
-    return tip, stripped, raw_saved_at, lead_removed + removed
+    return tip, stripped, raw_saved_at, hist_removed + removed
 
 
 def _inbound_hold(
@@ -909,22 +1031,22 @@ def _inbound_hold(
         raw_saved_at = _raw_reply_index(body, saved_offset) if saved_offset > 0 else 0
         id_raw_saved_at = _raw_reply_index(id_body, saved_offset) if saved_offset > 0 else 0
         if raw_saved_at > 0:
-            lead_stripped, lead_removed = _strip_superseded_lead(body, raw_saved_at)
-            parse_body = lead_stripped if lead_stripped is not None else body
-            cancel_stripped, cancel_removed = _strip_superseded_cancel(parse_body, raw_saved_at)
-            if cancel_stripped is not None:
-                parse_body = cancel_stripped
-                lead_removed = lead_removed + cancel_removed
+            hist_stripped, hist_removed = _strip_superseded_history(body, raw_saved_at)
+            parse_body = hist_stripped if hist_stripped is not None else body
+            had_lead_directive = any(slot < raw_saved_at for slot, _ in hist_removed)
             tip, stripped, reply_at, removed = _strip_inbound_detailed(
                 parse_body, None, raw_saved_at
             )
             if tip is not None and not tip.cancel:
-                if lead_stripped is None or parse_intent(stripped, raw_saved_at) == Intent.NEGATIVE:
+                if (
+                    not had_lead_directive
+                    or parse_intent(stripped, raw_saved_at) == Intent.NEGATIVE
+                ):
                     # A recovered merged turn whose lead had no directive (or
                     # whose reply slice was negative, e.g. "[TPK: allow=session] no")
                     # must never revive approval authority on retry.
                     tip = _non_approving_constraints(tip)
-            lead_ceiling = _superseded_lead_ceilings(
+            lead_ceiling = _superseded_history_ceilings(
                 approvals, approval_key, session_id, headers, id_body, id_raw_saved_at
             )
             if lead_ceiling is not None:
@@ -935,7 +1057,7 @@ def _inbound_hold(
                 superseded_reply_at_out.append(raw_saved_at)
             if recovered_superseded_out is not None:
                 recovered_superseded_out.append(True)
-            removed = lead_removed + removed
+            removed = hist_removed + removed
         else:
             tip, stripped, reply_at, removed = _strip_inbound_detailed(body, None, 0)
         if not subagent and raw_saved_at == 0 and _approves(tip, stripped, reply_at):
@@ -1558,8 +1680,16 @@ def _evaluator_bodies(
     recovered_superseded = bool(recovered_list)
     lead_ceiling = lead_ceiling_list[0] if lead_ceiling_list else None
     removed = tuple(removed_list)
+    raw_hold = hold
     reply_hold_blob = hold.raw_request_blob if hold is not None else b""
     matched_hold_id = hold.pending_id if hold is not None else ""
+    stale_reply = recovered_superseded
+    if raw_hold is not None:
+        _ans = _reply_to(raw_hold, body, reply_at)
+        stale_reply = stale_reply or bool(
+            approvals.answered_another(scope_key(session_id, model, headers), _ans)
+            or (session_id and approvals.answered_another(scope_key(session_id, "", headers), _ans))
+        )
     expired_hold = hold is not None and (hold.status != "pending" or hold.expires_at <= time.time())
     if expired_hold:
         hold = None
@@ -1573,7 +1703,9 @@ def _evaluator_bodies(
                 if cross_cancel_hold is None:
                     cross_cancel_hold = store.latest_hold(session_id, model=model, headers={})
             local_reply = bool(expired_hold or tip.bare or cross_cancel_hold is not None)
-        elif expired_hold and parse_intent(stripped, reply_at) == Intent.NEGATIVE:
+        elif (
+            expired_hold and not stale_reply and parse_intent(stripped, reply_at) == Intent.NEGATIVE
+        ):
             local_reply = True
         elif (
             not _subagent(headers)
@@ -1620,16 +1752,19 @@ def _evaluator_bodies(
                 tip = _without_approval(tip)
     else:
         # Match _resolve_pending_step. A final negative text block withdraws
-        # an earlier affirmative in the same merged turn.
-        local_reply = (
-            bool(tip and (tip.cancel or tip.estimate_only))
-            or parse_intent(stripped, reply_at) == Intent.NEGATIVE
-            or parse_intent(stripped, 1) == Intent.NEGATIVE
+        # an earlier affirmative in the same merged turn, unless this reply
+        # already settled a different hold.
+        local_reply = bool(tip and (tip.cancel or tip.estimate_only)) or (
+            not stale_reply
+            and (
+                parse_intent(stripped, reply_at) == Intent.NEGATIVE
+                or parse_intent(stripped, 1) == Intent.NEGATIVE
+            )
         )
         if (
             not local_reply
             and not resent
-            and not recovered_superseded
+            and not stale_reply
             and _approves(tip, stripped, reply_at)
         ):
             expected = hold.raw_request_blob
@@ -1680,7 +1815,7 @@ def _evaluator_bodies(
             inbound_hold_action = "estimate"
         elif local_reply:
             inbound_hold_action = "cancel"
-        elif not resent and not recovered_superseded and _approves(tip, stripped, reply_at):
+        elif not resent and not stale_reply and _approves(tip, stripped, reply_at):
             inbound_hold_action = "late_approve"
         elif reply_at > 0:
             inbound_hold_action = "expired_merged"
@@ -1805,6 +1940,11 @@ def prepare_inbound(
                 sup_lead = (
                     _superseded_lead_key(identity_body, cancel_reply_at) if session_id else None
                 )
+                cancel_answer = (
+                    _reply_to(existing, identity_body, cancel_reply_at)
+                    if (session_id and existing is not None and cancel_reply_at > 0)
+                    else None
+                )
                 approvals.cancel_hold(
                     session_scope_key,
                     approval_key,
@@ -1813,6 +1953,7 @@ def prepare_inbound(
                     discard_expired=True,
                     revoke=True,
                     superseded_lead=sup_lead,
+                    answer=cancel_answer,
                 )
             _audit(
                 cfg,
@@ -3277,6 +3418,11 @@ def evaluate(
                         revoke=True,
                         superseded_lead=sup_lead,
                         remember_turn=cancel_turn,
+                        answer=(
+                            _reply_to(inbound_hold, body, cancel_reply_at)
+                            if (session_id and cancel_reply_at > 0)
+                            else None
+                        ),
                     )
                 _audit(
                     cancel_cfg,
@@ -3449,6 +3595,11 @@ def evaluate(
                 revoke=True,
                 superseded_lead=sup_lead,
                 remember_turn=cancel_turn,
+                answer=(
+                    _reply_to(discarded, body, cancel_reply_at)
+                    if (ctx.session_id and discarded is not None and cancel_reply_at > 0)
+                    else None
+                ),
             )
         cancel_pid = (
             discarded.pending_id if discarded is not None else replaced.recognized_cancel_hold_id
