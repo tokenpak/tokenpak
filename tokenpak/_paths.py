@@ -44,15 +44,20 @@ Callsites that need a directory must call ``ensure_home()`` (creates
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
-from contextlib import closing
+import tempfile
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Optional
+from typing import IO, Any, Optional
 
 CANONICAL_DIRNAME = ".tpk"
 LEGACY_DIRNAME = ".tokenpak"
@@ -443,9 +448,12 @@ def _holds_state(path: Path) -> bool:
     try:
         if not path.is_dir():
             return False
-        for entry in path.iterdir():
-            if entry.name in _STATE_FILES or entry.name in _known_subdirs():
+        for name in (*_STATE_FILES, *_known_subdirs()):
+            try:
+                (path / name).lstat()
                 return True
+            except FileNotFoundError:
+                continue
         return False
     except OSError:
         # Unreadable is not empty. Treating it as state keeps a home whose
@@ -956,42 +964,269 @@ def is_legacy() -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _is_valid_monitor_db(p: Path) -> bool:
-    """Check whether *p* is a usable monitor DB (exists, SQLite, has schema)."""
+_MAX_STAGED_PROBE_BYTES = 128 * 1024 * 1024  # Bounded staged copy limit for WAL/journal probes
+_STAGED_DIRS_LOCK = threading.Lock()
+_ACTIVE_STAGED_DIRS: set[Path] = set()
+
+
+def _wipe_open_handle(handle: IO[bytes], *, min_size: int = 0) -> None:
+    """Zero-overwrite an open binary file handle across its full byte length and fsync."""
     try:
+        current = os.fstat(handle.fileno()).st_size
+        total = max(min_size, current)
+        if total > 0:
+            zeros = b"\x00" * min(total, 65_536)
+            handle.seek(0)
+            remaining = total
+            while remaining > 0:
+                chunk = zeros if remaining >= len(zeros) else b"\x00" * remaining
+                handle.write(chunk)
+                remaining -= len(chunk)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _wipe_staged_dir_files(tmp_dir: Path, *, remove_dir: bool = False) -> None:
+    """Zero-overwrite and unlink any remaining regular files inside *tmp_dir*."""
+    try:
+        if tmp_dir.is_dir():
+            for entry in list(tmp_dir.iterdir()):
+                if entry.is_file() and not entry.is_symlink():
+                    try:
+                        with open(entry, "r+b") as handle:
+                            _wipe_open_handle(handle)
+                    except OSError:
+                        pass
+                    try:
+                        entry.unlink()
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    if remove_dir:
+        with _STAGED_DIRS_LOCK:
+            _ACTIVE_STAGED_DIRS.discard(tmp_dir)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _cleanup_all_staged_dirs() -> None:
+    with _STAGED_DIRS_LOCK:
+        pending_dirs = list(_ACTIVE_STAGED_DIRS)
+    for tmp_dir in pending_dirs:
+        _wipe_staged_dir_files(tmp_dir, remove_dir=True)
+
+
+atexit.register(_cleanup_all_staged_dirs)
+
+
+@contextmanager
+def _staged_sqlite_readonly(
+    resolved: Path,
+    sidecar: Path,
+    sidecar_suffix: str,
+    *,
+    prefix: str = "tpk-ro-",
+    after_copy: Optional[Callable[[], None]] = None,
+) -> Iterator[sqlite3.Connection]:
+    """Stage *resolved* + ``-wal`` in a 0o700 temp dir and zero-wipe all staged files on close.
+
+    Only supports ``-wal`` staging: hot rollback ``-journal`` files can be recovered and
+    unlinked by SQLite during the first ``SELECT`` before cleanup runs, so callers must
+    fail closed on hot rollback journals rather than staging them.
+
+    Overwrites the staged ``-wal`` sidecar with zero bytes + ``fsync`` BEFORE
+    ``conn.close()`` so SQLite cannot unlink an unwiped WAL on close (and avoids Windows
+    ``DeleteFileW`` sharing-violation stalls), then overwrites the staged ``.db`` and any
+    remaining files after ``conn.close()`` before removing the directory.
+    """
+    if sidecar_suffix != "-wal":
+        raise OSError(f"refusing to stage unsupported SQLite sidecar {sidecar_suffix!r}")
+    with tempfile.TemporaryDirectory(prefix=prefix) as raw_dir:
+        tmp_dir = Path(raw_dir)
+        try:
+            os.chmod(tmp_dir, 0o700)
+        except OSError:
+            pass
+        with _STAGED_DIRS_LOCK:
+            _ACTIVE_STAGED_DIRS.add(tmp_dir)
+        staged = tmp_dir / "probe.db"
+        staged_sidecar = tmp_dir / f"probe.db{sidecar_suffix}"
+        sidecar_size = 0
+        try:
+            shutil.copyfile(resolved, staged)
+            shutil.copyfile(sidecar, staged_sidecar)
+            sidecar_size = staged_sidecar.stat().st_size
+            for part in (staged, staged_sidecar):
+                try:
+                    os.chmod(part, 0o600)
+                except OSError:
+                    pass
+            if after_copy is not None:
+                after_copy()
+            conn = sqlite3.connect(str(staged), timeout=2)
+            try:
+                yield conn
+            finally:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                # Wipe staged -wal BEFORE conn.close() while SQLite still keeps it
+                # on disk; closing the wipe handle before conn.close() lets SQLite unlink the
+                # already-zeroed sidecar immediately on both POSIX and Windows.
+                if staged_sidecar.exists() and not staged_sidecar.is_symlink():
+                    try:
+                        with open(staged_sidecar, "r+b") as handle:
+                            _wipe_open_handle(handle, min_size=sidecar_size)
+                    except OSError:
+                        pass
+                conn.close()
+        finally:
+            _wipe_staged_dir_files(tmp_dir, remove_dir=False)
+            with _STAGED_DIRS_LOCK:
+                _ACTIVE_STAGED_DIRS.discard(tmp_dir)
+
+
+_ROLLBACK_JOURNAL_HEADER_LEN = 28
+
+
+def _is_cold_persist_journal(journal: Path) -> bool:
+    """True when *journal* is a cleanly committed SQLite PERSIST journal (28-byte zero header).
+
+    SQLite's documented ``PERSIST`` journal mode zeroes the first 28 header bytes on
+    commit/rollback instead of unlinking the journal file. Any shorter file or any
+    non-zero byte in the 28-byte header (including the 8-byte hot-journal magic) is
+    treated as hot/unverifiable and rejected fail-closed.
+    """
+    with open(journal, "rb") as handle:
+        head = handle.read(_ROLLBACK_JOURNAL_HEADER_LEN)
+    return len(head) == _ROLLBACK_JOURNAL_HEADER_LEN and head == (
+        b"\x00" * _ROLLBACK_JOURNAL_HEADER_LEN
+    )
+
+
+def _is_rollback_mode_header(db_path: Path) -> bool:
+    """True when *db_path*'s SQLite header indicates rollback-journal format (bytes 18-19 == 1, 1)."""
+    with open(db_path, "rb") as handle:
+        head = handle.read(20)
+    return len(head) == 20 and head[:16] == b"SQLite format 3\0" and head[18:20] == b"\x01\x01"
+
+
+@contextmanager
+def _open_monitor_readonly(
+    resolved: Path, *, immutable: bool = False
+) -> Iterator[sqlite3.Connection]:
+    """Open *resolved* through real SQLite for schema and integrity inspection.
+
+    - Without a non-empty ``-wal`` or hot ``-journal``, opens ``?mode=ro&immutable=1`` directly
+      with zero temporary disk copies.
+    - When a non-empty ``-journal`` is a demonstrably cold SQLite ``PERSIST`` journal
+      (28-byte all-zero header), opens directly read-only (``?mode=ro&immutable=1`` when
+      ``immutable=True``, or ``?mode=ro`` when ``immutable=False`` and no ``-wal`` exists on
+      a rollback-mode DB header) with zero staging.
+    - When a hot or corrupt rollback ``-journal`` (non-zero header or < 28 bytes) exists,
+      fails closed with ``OSError`` without staging or mutating source files.
+    - When a non-empty ``-wal`` exists within ``_MAX_STAGED_PROBE_BYTES``, stages a 0o700
+      private copy with pre-close zero-overwrite cleanup so real SQLite replays committed
+      frames without creating or mutating ``-shm`` next to *resolved*.
+    - When a WAL DB exceeds ``_MAX_STAGED_PROBE_BYTES``:
+      - Under ``immutable=True`` (policy / read-only preview inspection), fails
+        closed with ``OSError`` so source ``.db``/``-wal``/``-shm`` stay untouched.
+      - Under ``immutable=False`` (operational proxy read/write selection) when an
+        existing non-symlink ``-shm`` file is already present, validates via direct
+        SQLite ``?mode=ro`` so healthy large ledgers are not redirected to fallback.
+    """
+    wal = resolved.with_name(resolved.name + "-wal")
+    shm = resolved.with_name(resolved.name + "-shm")
+    journal = resolved.with_name(resolved.name + "-journal")
+    wal_present = wal.exists() or wal.is_symlink()
+    if wal_present and (wal.is_symlink() or not wal.is_file()):
+        raise OSError("unverifiable WAL sidecar")
+    wal_size = wal.stat().st_size if wal_present else 0
+    has_wal = wal_size > 0
+    journal_present = journal.exists() or journal.is_symlink()
+    if journal_present and (journal.is_symlink() or not journal.is_file()):
+        raise OSError("unverifiable rollback journal sidecar")
+    journal_size = journal.stat().st_size if journal_present else 0
+    has_cold_persist_journal = False
+    if journal_size > 0:
+        if not _is_cold_persist_journal(journal):
+            raise OSError("cannot safely verify SQLite DB with hot rollback journal")
+        has_cold_persist_journal = True
+    if not has_wal:
+        use_plain_ro = (
+            not immutable
+            and has_cold_persist_journal
+            and not wal_present
+            and _is_rollback_mode_header(resolved)
+        )
+        suffix = "?mode=ro" if use_plain_ro else "?mode=ro&immutable=1"
+        uri = f"{resolved.absolute().as_uri()}{suffix}"
+        with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+            yield conn
+        return
+    total_bytes = resolved.stat().st_size + wal_size
+    if total_bytes > _MAX_STAGED_PROBE_BYTES:
+        if not immutable and shm.exists() and not shm.is_symlink() and shm.is_file():
+            uri = f"{resolved.absolute().as_uri()}?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+                yield conn
+            return
+        raise OSError("WAL-mode monitor DB exceeds safe staged-probe size limit")
+    with _staged_sqlite_readonly(resolved, wal, "-wal", prefix="tpk-ro-") as conn:
+        yield conn
+
+
+def _probe_monitor_candidate(p: Path, *, immutable: bool = False) -> str:
+    """Classify *p* in ONE probe as ``valid``, ``absent``, ``empty``, or ``unreadable``.
+
+    Missing-file handling applies strictly to the original database lookup; any
+    staging or integrity failure is classified ``unreadable``.
+    """
+    try:
+        info = p.stat()
+        if info.st_size < 100 and stat.S_ISREG(info.st_mode):
+            return "empty"
         resolved = p.resolve() if p.is_symlink() else p
         if not resolved.is_file():
-            return False
-        if resolved.stat().st_size < 100:
-            return False
-        with closing(sqlite3.connect(str(resolved), timeout=2)) as conn:
+            return "unreadable"
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent"
+    except OSError:
+        return "unreadable"
+    try:
+        with _open_monitor_readonly(resolved, immutable=immutable) as conn:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            check = conn.execute("PRAGMA quick_check(1)").fetchone()
+            if check is None or check[0] != "ok":
+                return "unreadable"
             cur = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
                 (_MONITOR_TABLE,),
             )
-            return cur.fetchone() is not None
+            return "valid" if cur.fetchone() is not None else "empty"
     except sqlite3.OperationalError as exc:
         # It is a database that another program uses. Another file must not take its place.
-        return "locked" in str(exc)
-    except Exception:
-        return False
-
-
-def _is_unreadable_monitor_db(p: Path) -> bool:
-    """Whether *p* has content that SQLite cannot read, or that nobody may look at.
-
-    A file below the size of the SQLite header never held a request.
-    """
-    try:
-        if p.stat().st_size < 100 and p.is_file():
-            return False
-        with closing(sqlite3.connect(str(p), timeout=2)) as conn:
-            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-        return False
-    except (FileNotFoundError, NotADirectoryError):
-        return False
+        if "locked" in str(exc):
+            return "valid"
+        return "unreadable"
     except (OSError, sqlite3.Error):
-        return True
+        return "unreadable"
+
+
+def _is_valid_monitor_db(p: Path, *, immutable: bool = False) -> bool:
+    """Check whether *p* is a usable, intact monitor DB strictly read-only."""
+    return _probe_monitor_candidate(p, immutable=immutable) == "valid"
+
+
+def _is_unreadable_monitor_db(p: Path, *, immutable: bool = False) -> bool:
+    """Whether *p* has content that SQLite cannot read, or that nobody may look at."""
+    return _probe_monitor_candidate(p, immutable=immutable) == "unreadable"
 
 
 def _monitor_db_candidates() -> list[Path]:
@@ -1023,7 +1258,27 @@ def _monitor_db_candidates() -> list[Path]:
     return candidates
 
 
-def monitor_db(mode: str = "read") -> Optional[Path]:
+def _resolve_monitor_db_for_write(*, immutable: bool = False) -> tuple[Path, Optional[Path]]:
+    """Resolve the write target and any earlier unreadable candidate in ONE single pass.
+
+    Probes each candidate at most once so a transient staging error cannot select
+    a fallback database while independently reporting no ledger uncertainty.
+    """
+    first_doubt: Optional[Path] = None
+    for candidate in _monitor_db_candidates():
+        state = _probe_monitor_candidate(candidate, immutable=immutable)
+        if state == "valid":
+            return candidate, first_doubt
+        if state == "unreadable" and first_doubt is None:
+            first_doubt = candidate
+    if os.environ.get(ENV_VAR, "").strip():
+        target = home() / "monitor.db"
+    else:
+        target = Path.home() / CANONICAL_DIRNAME / "monitor.db"
+    return target, first_doubt
+
+
+def monitor_db(mode: str = "read", *, immutable: bool = False) -> Optional[Path]:
     """Resolve the monitor DB path.
 
     mode="read":  Return the first valid active DB, or None if no
@@ -1035,39 +1290,34 @@ def monitor_db(mode: str = "read") -> Optional[Path]:
                   the legacy dir is the resolved home). Creates the
                   parent directory if needed, but does NOT create the DB
                   file itself. See :func:`_doubtful_monitor_db`.
+
+    When ``immutable=True`` (for read-only policy inspection / previews), source
+    ``.db``/``-wal``/``-shm`` files are never opened directly when a WAL exists.
     """
     if mode == "write":
-        target = _monitor_db_target()
+        target = _monitor_db_target(immutable=immutable)
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         return target
     for candidate in _monitor_db_candidates():
-        if _is_valid_monitor_db(candidate):
+        if _is_valid_monitor_db(candidate, immutable=immutable):
             return candidate
     return None
 
 
-def _monitor_db_target() -> Path:
+def _monitor_db_target(*, immutable: bool = False) -> Path:
     """The DB that a proxy writes, without creating anything."""
-    for candidate in _monitor_db_candidates():
-        if _is_valid_monitor_db(candidate):
-            return candidate
-    if os.environ.get(ENV_VAR, "").strip():
-        return home() / "monitor.db"
-    return Path.home() / CANONICAL_DIRNAME / "monitor.db"
+    target, _doubt = _resolve_monitor_db_for_write(immutable=immutable)
+    return target
 
 
-def _doubtful_monitor_db() -> Optional[Path]:
+def _doubtful_monitor_db(*, immutable: bool = False) -> Optional[Path]:
     """A DB that nobody can read and that comes before the first valid one.
 
     It can hold the current spend, so a limit of the user is not measured in
     another file while it is there.
     """
-    for candidate in _monitor_db_candidates():
-        if _is_valid_monitor_db(candidate):
-            return None
-        if _is_unreadable_monitor_db(candidate):
-            return candidate
-    return None
+    _target, doubt = _resolve_monitor_db_for_write(immutable=immutable)
+    return doubt
 
 
 def monitor_db_candidates() -> list[dict[str, Any]]:
