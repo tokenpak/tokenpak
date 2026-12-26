@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import stat
 import subprocess
 from argparse import Namespace
 from pathlib import Path
@@ -571,7 +572,8 @@ def test_evidence_rechecked_after_settings_flush(home, client, monkeypatch, oper
     def edit(fd):
         nonlocal count
         fsync(fd)
-        count += 1
+        # Only POSIX also flushes the folder after each replacement.
+        count += not stat.S_ISDIR(os.fstat(fd).st_mode)
         if count == 2:
             to_edit.write_bytes(b"unrelated edit")
 
