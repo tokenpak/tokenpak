@@ -697,12 +697,82 @@ def _strip_superseded_lead(
     return None, ()
 
 
+def _strip_superseded_cancel(
+    body: bytes, raw_saved_at: int
+) -> tuple[Optional[bytes], tuple[tuple[int, TIPDirective], ...]]:
+    """Strip an earlier superseded ``[TPK: cancel]`` at ``raw_saved_at`` when later blocks follow."""
+    if raw_saved_at <= 0 or not body:
+        return None, ()
+    try:
+        from tokenpak.core import shared_json
+
+        from ._gemini import guard_view
+        from .directive import parse_directive
+        from .intent import human_block
+
+        parsed = shared_json.read(body, "replace")
+        if not isinstance(parsed, dict):
+            return None, ()
+        view = guard_view(parsed)
+        found = False
+        for field_name in ("messages", "input"):
+            history = view.get(field_name)
+            if not isinstance(history, list):
+                continue
+            for item in reversed(history):
+                if isinstance(item, dict) and item.get("role") == "user":
+                    content = item.get("content")
+                    if isinstance(content, list) and raw_saved_at < len(content):
+                        last = human_block(content, raw_saved_at)
+                        target = content[raw_saved_at]
+                        if (
+                            last is not None
+                            and target is not last
+                            and isinstance(target, dict)
+                            and target.get("type", "text") in ("text", "input_text")
+                        ):
+                            c_dir, _ = parse_directive(str(target.get("text") or ""))
+                            if c_dir is not None and c_dir.cancel:
+                                found = True
+                    break
+            if found:
+                break
+        if not found:
+            return None, ()
+        own = json.loads(body.decode("utf-8", errors="replace"))
+        own_view = guard_view(own)
+        for field_name in ("messages", "input"):
+            history = own_view.get(field_name)
+            if not isinstance(history, list):
+                continue
+            for item in reversed(history):
+                if isinstance(item, dict) and item.get("role") == "user":
+                    content = item.get("content")
+                    if isinstance(content, list) and raw_saved_at < len(content):
+                        last = human_block(content, raw_saved_at)
+                        target = content[raw_saved_at]
+                        if (
+                            last is not None
+                            and target is not last
+                            and isinstance(target, dict)
+                            and target.get("type", "text") in ("text", "input_text")
+                        ):
+                            c_dir, rest = parse_directive(str(target.get("text") or ""))
+                            if c_dir is not None and c_dir.cancel:
+                                target["text"] = rest
+                                return (
+                                    json.dumps(own).encode("utf-8"),
+                                    ((raw_saved_at, replace(c_dir)),),
+                                )
+                    break
+    except Exception:
+        pass
+    return None, ()
+
+
 def _superseded_lead_key(body: bytes, raw_reply_at: int) -> Optional[tuple[str, int]]:
-    """Return ``(lead_turn, human_offset)`` when ``body`` carries a superseded lead directive."""
+    """Return ``(lead_turn, human_offset)`` for any merged reply (``raw_reply_at > 0``)."""
     if raw_reply_at <= 0:
-        return None
-    lead_stripped, _ = _strip_superseded_lead(body, raw_reply_at)
-    if lead_stripped is None:
         return None
     human_offset = _human_reply_offset(body, raw_reply_at)
     if human_offset <= 0:
@@ -783,6 +853,10 @@ def _recover_superseded_on_hold(
     """Strip a recovered superseded lead and reply directive while preserving constraints."""
     lead_stripped, lead_removed = _strip_superseded_lead(body, raw_saved_at)
     parse_body = lead_stripped if lead_stripped is not None else body
+    cancel_stripped, cancel_removed = _strip_superseded_cancel(parse_body, raw_saved_at)
+    if cancel_stripped is not None:
+        parse_body = cancel_stripped
+        lead_removed = lead_removed + cancel_removed
     tip, stripped, _, removed = _strip_inbound_detailed(parse_body, hold, 0)
     extra_tip, extra_stripped, _, extra_removed = _strip_inbound_detailed(
         stripped, None, raw_saved_at
@@ -837,17 +911,19 @@ def _inbound_hold(
         if raw_saved_at > 0:
             lead_stripped, lead_removed = _strip_superseded_lead(body, raw_saved_at)
             parse_body = lead_stripped if lead_stripped is not None else body
+            cancel_stripped, cancel_removed = _strip_superseded_cancel(parse_body, raw_saved_at)
+            if cancel_stripped is not None:
+                parse_body = cancel_stripped
+                lead_removed = lead_removed + cancel_removed
             tip, stripped, reply_at, removed = _strip_inbound_detailed(
                 parse_body, None, raw_saved_at
             )
-            if (
-                tip is not None
-                and not tip.cancel
-                and parse_intent(stripped, raw_saved_at) == Intent.NEGATIVE
-            ):
-                # A negative reply slice (e.g. "[TPK: allow=session] no") cancelled
-                # the prior hold; never revive its approval authority on retry.
-                tip = _non_approving_constraints(tip)
+            if tip is not None and not tip.cancel:
+                if lead_stripped is None or parse_intent(stripped, raw_saved_at) == Intent.NEGATIVE:
+                    # A recovered merged turn whose lead had no directive (or
+                    # whose reply slice was negative, e.g. "[TPK: allow=session] no")
+                    # must never revive approval authority on retry.
+                    tip = _non_approving_constraints(tip)
             lead_ceiling = _superseded_lead_ceilings(
                 approvals, approval_key, session_id, headers, id_body, id_raw_saved_at
             )
@@ -1234,7 +1310,7 @@ class _EvaluatorBodies:
                 superseded_lead_body=pre.superseded_lead_body or self.superseded_lead_body,
                 superseded_reply_at=(
                     pre.superseded_reply_at
-                    if pre.superseded_lead_body is not None
+                    if pre.superseded_reply_at > 0
                     else self.superseded_reply_at
                 ),
                 recognized_cancel=pre.recognized_cancel,
@@ -1264,11 +1340,12 @@ class _EvaluatorBodies:
         constraints_changed = next_carried != self.carried_constraints
         superseded_lead = pre.superseded_lead_body or self.superseded_lead_body
         superseded_at = (
-            pre.superseded_reply_at
-            if pre.superseded_lead_body is not None
-            else self.superseded_reply_at
+            pre.superseded_reply_at if pre.superseded_reply_at > 0 else self.superseded_reply_at
         )
-        superseded_carried = superseded_lead != self.superseded_lead_body
+        superseded_carried = (
+            superseded_lead != self.superseded_lead_body
+            or superseded_at != self.superseded_reply_at
+        )
         self_keys = set(_removed_keys(self.stripped_directives))
         pre_only = tuple(
             entry
@@ -1488,19 +1565,14 @@ def _evaluator_bodies(
         hold = None
     expected = None
     local_reply = False
+    cross_cancel_hold: Optional[PendingRequest] = None
     if hold is None:
         if not resent and tip and tip.cancel:
-            local_reply = bool(
-                expired_hold
-                or tip.bare
-                or (
-                    not _subagent(headers)
-                    and (
-                        store.latest_hold(session_id, headers=headers) is not None
-                        or store.latest_hold(session_id, model=model, headers={}) is not None
-                    )
-                )
-            )
+            if not _subagent(headers):
+                cross_cancel_hold = store.latest_hold(session_id, headers=headers)
+                if cross_cancel_hold is None:
+                    cross_cancel_hold = store.latest_hold(session_id, model=model, headers={})
+            local_reply = bool(expired_hold or tip.bare or cross_cancel_hold is not None)
         elif expired_hold and parse_intent(stripped, reply_at) == Intent.NEGATIVE:
             local_reply = True
         elif (
@@ -1511,6 +1583,27 @@ def _evaluator_bodies(
             local_reply = True
         if stripped != body and not (tip and (tip.cancel or tip.estimate_only)):
             expected = stripped
+        if (
+            not expired_hold
+            and tip is not None
+            and not tip.cancel
+            and (tip.allow_scope in ("15m", "session") or _one_request_tip(tip))
+        ):
+            _turn, _, _ = _directive_usage(
+                approvals,
+                session_id,
+                _subagent(headers),
+                scope_key(session_id, model, headers),
+                scope_key(session_id, "", headers),
+                body,
+                reply_at,
+            )
+            if approvals.turn_cancelled(
+                scope_key(session_id, "", headers),
+                scope_key(session_id, model, headers),
+                _turn,
+            ):
+                tip = _merge_constraints(_non_approving_constraints(tip), lead_ceiling)
         # A wrapped evaluator sees the stripped fresh request. Do not copy
         # an already spent reply's explicit skip into a new hold of that turn.
         if tip and tip.reroute_skip and _one_request_tip(tip):
@@ -1600,11 +1693,15 @@ def _evaluator_bodies(
         expired_hold
         and inbound_hold_action in ("cancel", "estimate", "late_approve", "expired_merged")
     )
+    if not matched_hold_id and cross_cancel_hold is not None:
+        matched_hold_id = cross_cancel_hold.pending_id
     effective_superseded_at = (
         reply_at if reply_at > 0 else (superseded_at_list[0] if superseded_at_list else 0)
     )
+    if effective_superseded_at == 0 and cross_cancel_hold is not None:
+        effective_superseded_at = reply_start(body, cross_cancel_hold.raw_request_blob)
     superseded_lead_body, _ = _strip_superseded_lead(body, effective_superseded_at)
-    superseded_reply_at = effective_superseded_at if superseded_lead_body is not None else 0
+    superseded_reply_at = effective_superseded_at
     return _EvaluatorBodies(
         stripped,
         hold,
@@ -1702,7 +1799,12 @@ def prepare_inbound(
                 existing = store.latest_hold(session_id, model=model, headers={})
         if not resent and (existing or tip_directive.bare):
             if not subagent:
-                sup_lead = _superseded_lead_key(identity_body, reply_at) if session_id else None
+                cancel_reply_at = reply_at
+                if existing is not None and cancel_reply_at == 0:
+                    cancel_reply_at = reply_start(identity_body, existing.raw_request_blob)
+                sup_lead = (
+                    _superseded_lead_key(identity_body, cancel_reply_at) if session_id else None
+                )
                 approvals.cancel_hold(
                     session_scope_key,
                     approval_key,
@@ -1755,6 +1857,7 @@ def prepare_inbound(
             identity_body,
             reply_at,
         )
+        cancelled = approvals.turn_cancelled(session_scope_key, approval_key, directive_turn)
         if added or (not persistent and used):
             if used:
                 kept = (
@@ -1770,6 +1873,12 @@ def prepare_inbound(
                 tip_directive = _merge_constraints(kept, lead_ceiling)
             else:
                 tip_directive = _without_approval(tip_directive)
+            directive_turn = ""
+            spent.append(True)
+        elif cancelled:
+            tip_directive = _merge_constraints(
+                _non_approving_constraints(tip_directive), lead_ceiling
+            )
             directive_turn = ""
             spent.append(True)
         elif not persistent:
@@ -1989,8 +2098,18 @@ def resolve_cross_model_hold(
                 cross_directive_turn = ctx.subagent + approval_fingerprint(ctx.raw_body)
                 added_cross = False
             used_cross = approvals.reply_used(approval_key, cross_directive_turn)
+            cancelled_cross = approvals.turn_cancelled(
+                session_scope_key, approval_key, cross_directive_turn
+            )
             if added_cross or (not persistent_cross and used_cross):
                 tip_directive = None if used_cross else _without_approval(tip_directive)
+                cross_directive_turn = ""
+                cross_tip_turn = ""
+                spent_list.append(True)
+            elif cancelled_cross:
+                tip_directive = _merge_constraints(
+                    _non_approving_constraints(tip_directive), ctx.lead_ceiling
+                )
                 cross_directive_turn = ""
                 cross_tip_turn = ""
                 spent_list.append(True)
@@ -2445,6 +2564,7 @@ def _admit_final(
             directive_turn = directive_turn or (subagent + approval_fingerprint(ctx.raw_body))
             added = False
         used = approvals.reply_used(approval_key, directive_turn)
+        cancelled = approvals.turn_cancelled(session_scope_key, approval_key, directive_turn)
         if added or used and not (persistent and approvals.active(approval_key)):
             if used:
                 kept = (
@@ -2468,6 +2588,17 @@ def _admit_final(
             # If Phase 1/2b authorized replay strictly from this now-spent
             # directive (not from an explicit human POSITIVE reply), refuse to
             # consume the hold without a valid claim.
+            if scope_replay is not None and ctx.replay_from_directive:
+                return _held_response(scope_replay)
+        elif cancelled:
+            tip_directive = _merge_constraints(
+                _non_approving_constraints(tip_directive), ctx.lead_ceiling
+            )
+            if _carried_constraints is not None:
+                tip_directive = _merge_constraints(tip_directive, _carried_constraints)
+            directive_turn = ""
+            tip_turn = ""
+            _spent.append(True)
             if scope_replay is not None and ctx.replay_from_directive:
                 return _held_response(scope_replay)
         elif not persistent:
@@ -3121,11 +3252,22 @@ def evaluate(
             inbound_hold = cancel_store.get_by_id(replaced.recognized_cancel_hold_id)
             if inbound_hold is not None and inbound_hold.model != model:
                 if not _subagent(headers):
+                    cancel_reply_at = replaced.superseded_reply_at
+                    if cancel_reply_at == 0:
+                        cancel_reply_at = reply_start(body, inbound_hold.raw_request_blob)
                     sup_lead = (
-                        _superseded_lead_key(body, replaced.superseded_reply_at)
-                        if (session_id and replaced.superseded_lead_body is not None)
+                        _superseded_lead_key(body, cancel_reply_at)
+                        if (session_id and cancel_reply_at > 0)
                         else None
                     )
+                    cancel_turn = ""
+                    if replaced.verified_stripped:
+                        subagent_id = _subagent(headers)
+                        cancel_turn = (
+                            (subagent_id + approval_turn(body, cancel_reply_at))
+                            if session_id
+                            else (subagent_id + approval_fingerprint(body))
+                        )
                     ContextApprovals(cancel_store.path).cancel_hold(
                         scope_key(session_id, "", headers),
                         scope_key(session_id, model, headers),
@@ -3134,6 +3276,7 @@ def evaluate(
                         discard_expired=True,
                         revoke=True,
                         superseded_lead=sup_lead,
+                        remember_turn=cancel_turn,
                     )
                 _audit(
                     cancel_cfg,
@@ -3198,7 +3341,7 @@ def evaluate(
                 _spent=[],
                 _carried_constraints=replaced.recognized_constraints,
                 _superseded_reply_at=(
-                    replaced.superseded_reply_at if replaced.superseded_lead_body is not None else 0
+                    replaced.superseded_reply_at if replaced.superseded_reply_at > 0 else 0
                 ),
             )
     spent: list[bool] = []
@@ -3220,7 +3363,6 @@ def evaluate(
         if (
             prep.outcome.kind != "cancel"
             and replaced is not None
-            and replaced.superseded_lead_body is not None
             and replaced.superseded_reply_at > 0
             and session_id
             and not _subagent(headers)
@@ -3283,11 +3425,21 @@ def evaluate(
             approvals = ContextApprovals(store.path)
             if replaced.recognized_cancel_hold_id:
                 discarded = store.get_by_id(replaced.recognized_cancel_hold_id)
+            cancel_reply_at = replaced.superseded_reply_at
+            if cancel_reply_at == 0 and discarded is not None:
+                cancel_reply_at = reply_start(body, discarded.raw_request_blob)
             sup_lead = (
-                _superseded_lead_key(body, replaced.superseded_reply_at)
-                if (ctx.session_id and replaced.superseded_lead_body is not None)
+                _superseded_lead_key(body, cancel_reply_at)
+                if (ctx.session_id and cancel_reply_at > 0)
                 else None
             )
+            cancel_turn = ""
+            if replaced.verified_stripped or ctx.directive_turn:
+                cancel_turn = ctx.directive_turn or (
+                    (ctx.subagent + approval_turn(body, cancel_reply_at))
+                    if ctx.session_id
+                    else (ctx.subagent + approval_fingerprint(body))
+                )
             approvals.cancel_hold(
                 scope_key(ctx.session_id, "", ctx.headers),
                 scope_key(ctx.session_id, model, ctx.headers),
@@ -3296,6 +3448,7 @@ def evaluate(
                 discard_expired=True,
                 revoke=True,
                 superseded_lead=sup_lead,
+                remember_turn=cancel_turn,
             )
         cancel_pid = (
             discarded.pending_id if discarded is not None else replaced.recognized_cancel_hold_id
@@ -3399,7 +3552,7 @@ def evaluate(
         _carried_constraints=carried_constraints,
         _superseded_reply_at=(
             replaced.superseded_reply_at
-            if (replaced is not None and replaced.superseded_lead_body is not None)
+            if (replaced is not None and replaced.superseded_reply_at > 0)
             else 0
         ),
     )

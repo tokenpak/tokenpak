@@ -165,7 +165,7 @@ def reply_start(body: bytes, held: bytes) -> int:
             (
                 i
                 for i, item in enumerate(h)
-                if isinstance(item, dict) and item.get("role") == "user"
+                if isinstance(item, str) or (isinstance(item, dict) and item.get("role") == "user")
             ),
             default=-1,
         )
@@ -182,7 +182,9 @@ def reply_start(body: bytes, held: bytes) -> int:
         return 0
     if found.digest != question[count].digest:
         return 0
-    return found.block if human_block(new[found.item]["content"], found.block) else 0
+    target = new[found.item]
+    content = target.get("content") if isinstance(target, dict) else None
+    return found.block if (isinstance(content, list) and human_block(content, found.block)) else 0
 
 
 def _rest(history: list[Any], prefix: _Prefix) -> list[Any]:
@@ -258,7 +260,7 @@ def _shape(body: bytes) -> tuple[dict[str, Any], str, list[Any]]:
     field = "messages" if "messages" in parsed else "input"
     history = parsed.get(field)
     if isinstance(history, str):
-        history = [history]
+        history = [{"role": "user", "content": history}]
     if not isinstance(history, list):
         raise ValueError("request has no supported history")
     return parsed, field, history
