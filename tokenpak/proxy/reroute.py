@@ -890,6 +890,7 @@ def _handoff_parts(
     savings_usd: float,
     max_summary_chars: int = 2400,
 ) -> tuple[dict[str, Any], str]:
+    from tokenpak.proxy._handoff_seed import _render_seed_with_stats, select_handoff_seed
     from tokenpak.tip.pak import (
         Pak,
         PakAuthority,
@@ -905,54 +906,43 @@ def _handoff_parts(
         PakSubtype,
     )
 
-    msgs = request_messages(body)
-    last_user = ""
-    recent_assistant: list[str] = []
-    files_seen: set[str] = set()
-
-    for idx, msg in enumerate(msgs):
-        txt = _message_text(msg).strip()
-        if not txt:
-            continue
-        files_seen.update(_iter_file_paths(txt))
-        role = msg.get("role") if isinstance(msg, Mapping) else ""
-        if role == "user":
-            last_user = txt
-        elif role == "assistant" and idx >= max(0, len(msgs) - 6):
-            first_lines = [ln.strip() for ln in txt.splitlines() if ln.strip()][:3]
-            if first_lines:
-                recent_assistant.append(" ".join(first_lines)[:320])
-
-    # Strip any leading [TPK: ...] or legacy directive header from the carryover task prompt
-    clean_task = re.sub(
-        r"^\s*\[(?:TPK|TIP):[^\]]*\]\s*", "", last_user, flags=re.IGNORECASE
-    ).strip()
-
-    seed_lines: list[str] = []
-    if topic_drift.label == "topic_pivot":
-        seed_lines.append("# Fresh Session Seed (TIP Handoff — Topic Pivot)")
-        seed_lines.append(
-            f"Prior session history ({tokens_shed:,} stale tokens) was dropped on topic pivot."
-        )
-        if topic_drift.new_files:
-            seed_lines.append("Active files: " + ", ".join(topic_drift.new_files[:8]))
-        if clean_task:
-            seed_lines.append(f"\nTask:\n{clean_task[:1200]}")
+    seed = select_handoff_seed(body)
+    if seed.reported_state:
+        # Joining lines can assemble a credential that was split across lines;
+        # check the assembled state even when budget truncation omits it from seed_prompt.
+        check_json(json.dumps(list(seed.reported_state), ensure_ascii=False))
+    # A name from the raw conversation goes in only if the redacted seed has it too.
+    safe_files = {name.lower() for name in seed.files}
+    drift = topic_drift.to_dict()
+    for names in ("new_files", "history_files"):
+        drift[names] = [name for name in drift[names] if name in safe_files]
+    pivot = topic_drift.label == "topic_pivot"
+    if pivot:
+        header = [
+            "# Fresh Session Seed (TIP Handoff — Topic Pivot)",
+            f"Prior session history ({tokens_shed:,} stale tokens) was dropped on topic pivot.",
+        ]
     else:
-        seed_lines.append("# TIP Session Handoff Pak")
-        seed_lines.append(
-            f"Carried over from session `{session_id or 'local'}` (shed {tokens_shed:,} raw history tokens, est. savings ${savings_usd:.4f})."
-        )
-        if files_seen:
-            seed_lines.append("Referenced files: " + ", ".join(sorted(files_seen)[:12]))
-        if recent_assistant:
-            seed_lines.append("\nRecent established state:")
-            for snip in recent_assistant[-3:]:
-                seed_lines.append(f"- {snip}")
-        if clean_task:
-            seed_lines.append(f"\nNext request:\n{clean_task[:1000]}")
+        header = [
+            "# TIP Session Handoff Pak",
+            f"Carried over from session `{session_id or 'local'}` (shed {tokens_shed:,} raw history tokens, est. savings ${savings_usd:.4f}).",
+        ]
+    listed = ""
+    for name in (drift["new_files"] if pivot else sorted(seed.files))[:12]:
+        if len(listed) + len(name) <= 300:
+            listed += f", {name}" if listed else name
+    if listed:
+        header.append(("Active files: " if pivot else "Referenced files: ") + listed)
 
-    seed_prompt = "\n".join(seed_lines)[:max_summary_chars]
+    seed_prompt, rendered_constraints_omitted, rendered_follow_ups_omitted, request_truncated = (
+        _render_seed_with_stats(
+            seed,
+            header,
+            established=not pivot,
+            limit=max_summary_chars,
+            request_heading="Task:" if pivot else "Next request:",
+        )
+    )
     now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     source_hash = hashlib.sha256(seed_prompt.encode("utf-8")).hexdigest()
 
@@ -980,20 +970,118 @@ def _handoff_parts(
         privacy=PakPrivacy(class_=PakPrivacyClass.LOCAL_ONLY),
     )
     pak_dict = pak.to_dict()
+    seed_meta = seed.metadata()
+    if rendered_constraints_omitted:
+        seed_meta["constraints_omitted"] = (
+            int(seed_meta["constraints_omitted"]) + rendered_constraints_omitted
+        )
+    if rendered_follow_ups_omitted:
+        seed_meta["follow_ups_omitted"] = (
+            int(seed_meta["follow_ups_omitted"]) + rendered_follow_ups_omitted
+        )
+    seed_meta["request_truncated"] = bool(request_truncated)
+    if seed.status == "selected" and seed.objective and seed.objective not in seed_prompt:
+        seed_meta["objective_shortened"] = True
+    if seed.candidates and any(cand not in seed_prompt for cand in seed.candidates):
+        seed_meta["candidates_shortened"] = True
     pak_dict["reroute_metadata"] = {
         "source_session_id": session_id,
         "model": model,
-        "topic_drift": topic_drift.to_dict(),
-        "referenced_files": sorted(files_seen)[:20],
-        "next_task": clean_task[:1200],
+        "topic_drift": drift,
+        "referenced_files": sorted(seed.files),
+        "next_task": seed.next_task,
         "tokens_shed": tokens_shed,
         "estimated_savings_usd": round(savings_usd, 6),
+        **seed_meta,
     }
     return pak_dict, seed_prompt
 
 
 def _handoff_text(pak_dict: dict[str, Any], seed_prompt: str) -> str:
     return json.dumps({"pak": pak_dict, "seed_prompt": seed_prompt}, indent=2)
+
+
+def _saved_metadata(path: Path, session_id: str) -> dict[str, Any]:
+    """The metadata of the handoff of this session in *path*, empty if there is none."""
+    try:
+        raw = saved_bytes(path)
+        if not raw:
+            return {}
+        pak = json.loads(raw)["pak"]
+        if not isinstance(pak, Mapping) or "omitted" in pak:
+            return {}
+        metadata = pak["reroute_metadata"]
+        if isinstance(metadata, dict) and metadata.get("source_session_id") == session_id:
+            return metadata
+    except (OSError, ValueError, LookupError, TypeError, RecursionError):
+        pass
+    return {}
+
+
+def _prepare_checked_persist_payload(
+    pak_dict: Mapping[str, Any], seed_prompt: str
+) -> tuple[str, Optional[Mapping[str, Any]]]:
+    """Serialize, DLP-check, and return immutable text to write plus checked metadata.
+
+    Always scans the full handoff JSON first so no secret anywhere in ``pak_dict``
+    or ``seed_prompt`` can slip through. When :func:`requires_authorization_export`
+    holds on the checked Pak, constructs the non-portable local seed record
+    exclusively from the parsed immutable snapshot (never re-reading mutable
+    caller dicts) and scans the exact serialized bytes that will be written.
+    """
+    from tokenpak.protocol._handoff_limits import requires_authorization_export
+
+    full_text = _handoff_text(pak_dict, seed_prompt)
+    check_json(full_text)
+    checked_obj = json.loads(full_text)
+    checked_pak = checked_obj.get("pak") if isinstance(checked_obj, dict) else None
+    checked_seed = checked_obj.get("seed_prompt", "") if isinstance(checked_obj, dict) else ""
+    checked_meta = (
+        checked_pak.get("reroute_metadata")
+        if isinstance(checked_pak, Mapping)
+        and isinstance(checked_pak.get("reroute_metadata"), Mapping)
+        else None
+    )
+    if isinstance(checked_pak, Mapping) and requires_authorization_export(checked_pak):
+        source = checked_pak.get("source")
+        created_at = source.get("created_at", "") if isinstance(source, Mapping) else ""
+        pak_id = (
+            checked_pak.get("pak_id")
+            if isinstance(checked_pak.get("pak_id"), str)
+            else "local_seed"
+        )
+        gated_record = {
+            "pak": {
+                "title": "Handoff requires authorization export",
+                "pak_id": pak_id,
+                "source": {"created_at": created_at},
+                "reroute_metadata": dict(checked_meta) if isinstance(checked_meta, Mapping) else {},
+                "authorization_required": True,
+                "local_seed_only": True,
+            },
+            "seed_prompt": checked_seed if isinstance(checked_seed, str) else "",
+            "authorization_required": True,
+            "local_seed_only": True,
+            "pak_omitted_reason": "authorization_export_gate_required",
+        }
+        gated_text = json.dumps(gated_record, indent=2)
+        check_json(gated_text)
+        return gated_text, checked_meta
+    return full_text, checked_meta
+
+
+def _persist_checked_handoff(
+    text: str,
+    cfg: RerouteConfig,
+    session_id: str,
+    keep_live: bool,
+    *,
+    new_metadata: Optional[Mapping[str, Any]] = None,
+) -> Optional[str]:
+    """Write already-checked immutable handoff text best-effort."""
+    with contextlib.suppress(Exception):
+        return _write_text(text, cfg, session_id, keep_live, new_metadata=new_metadata)
+    return None
 
 
 def persist_handoff_pak(
@@ -1009,28 +1097,42 @@ def persist_handoff_pak(
     On POSIX only the owner can read the file. On Windows the folder decides. If the
     check refuses the Pak, the call raises, and the file gets the record of an omission.
 
-    With *keep_live*, a file that a real request of this session wrote stays.
+    With *keep_live*, a file that a real request of this session wrote stays. A handoff
+    without any task never replaces one of this session that has a task.
     """
     if not cfg.write_handoff_pak:
         return None
+    live = is_live(pak_dict)
     try:
-        text = _handoff_text(pak_dict, seed_prompt)
-        check_json(text)
+        persist_text, checked_meta = _prepare_checked_persist_payload(pak_dict, seed_prompt)
     except Exception:
-        if not _write_omission(cfg, session_id, is_live(pak_dict), keep_live):
+        if not _write_omission(cfg, session_id, live, keep_live):
             raise HandoffOmitted(NOT_REPLACED_REASON) from None
         raise
-    with contextlib.suppress(Exception):
-        return _write_text(text, cfg, session_id, keep_live)
-    return None
+    return _persist_checked_handoff(
+        persist_text, cfg, session_id, keep_live, new_metadata=checked_meta
+    )
 
 
-def _write_text(text: str, cfg: RerouteConfig, session_id: str, keep_live: bool) -> Optional[str]:
+def _write_text(
+    text: str,
+    cfg: RerouteConfig,
+    session_id: str,
+    keep_live: bool,
+    *,
+    new_metadata: Optional[Mapping[str, Any]] = None,
+) -> Optional[str]:
     """Write the text that the check has read, or a record. ``None`` if the old file stays."""
+    from tokenpak.proxy._handoff_seed import replaces_seed
+
     out_path = cfg.resolved_handoff_dir() / handoff_name(session_id)
     out_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if keep_live and session_id and is_from_live_request(out_path):
         return None
+    if session_id and isinstance(new_metadata, Mapping):
+        saved = _saved_metadata(out_path, session_id)
+        if saved and not replaces_seed(saved, new_metadata):
+            return None
     remove_stale_files(out_path.parent)
     write_private_text(out_path, text)
     return str(out_path)
@@ -1362,16 +1464,24 @@ def checked_decision(
         )
         if live_request:
             pak_dict["reroute_metadata"]["live_request"] = True
-        text = _handoff_text(pak_dict, seed_prompt)
-        check_json(text)
+        if save_to:
+            persist_text, checked_meta = _prepare_checked_persist_payload(pak_dict, seed_prompt)
+        else:
+            persist_text, checked_meta = "", None
+            check_json(_handoff_text(pak_dict, seed_prompt))
     except Exception:
         if save_to and not _write_omission(save_to, decision.session_id, live_request, keep_live):
             return replace(omitted, reasons=(*omitted.reasons, NOT_REPLACED_REASON))
         return omitted
     path = None
     if save_to:
-        with contextlib.suppress(Exception):
-            path = _write_text(text, save_to, decision.session_id, keep_live)
+        path = _persist_checked_handoff(
+            persist_text,
+            save_to,
+            decision.session_id,
+            keep_live,
+            new_metadata=checked_meta,
+        )
     return replace(
         decision, handoff_pak_path=path, seed_prompt=seed_prompt, tip_handoff_pak=pak_dict
     )

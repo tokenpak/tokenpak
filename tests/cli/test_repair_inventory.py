@@ -74,6 +74,7 @@ def _guard(path, *, wal=False):
                     ("retired", 1),
                     ("discarded", 1),
                     ("expired", 1),
+                    ("transferred", 1),
                     ("pending", 1),
                     ("pending", 9999999999),
                 ]
@@ -145,10 +146,10 @@ def test_counts_compressed_bodies_without_decompression_or_connecting_to_source(
     (row,) = _report(home)["storage"]
     assert row["status"] == "observed"
     assert row["counts"] == {
-        "holds": 7,
+        "holds": 8,
         "live_holds": 1,
-        "hold_bodies": 6,
-        "terminal_bodies": 5,
+        "hold_bodies": 7,
+        "terminal_bodies": 6,
         "unknown_holds": 0,
         "approvals": 1,
         "approval_uses": 1,

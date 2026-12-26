@@ -96,7 +96,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, cast
-from urllib.parse import parse_qsl, unquote, urlparse, urlsplit
+from urllib.parse import parse_qsl, urlparse
 
 import httpx
 
@@ -143,6 +143,10 @@ from .circuit_breaker import (
     provider_from_url,
 )
 from .connection_pool import ConnectionPool, PoolConfig
+from .creds_injection import (
+    _client_has_credentials as _creds_client_has_credentials,
+)
+from .creds_injection import enabled as _creds_router_enabled
 from .creds_injection import maybe_inject as _creds_router_inject
 from .degradation import DegradationEventType, get_degradation_tracker
 from .error_response import normalize_upstream_error, replacement_for_error
@@ -179,6 +183,26 @@ from .passthrough import (
     validate_auth,
 )
 from .prompt_builder import apply_stable_cache_control, is_anthropic_messages_url
+from .provider_paths import (
+    TOKEN_COUNT_SOURCE_HEADER,
+    TOKEN_COUNTER_HEADER,
+    ambiguous_provider_path_error,
+    has_explicit_vendor_signal,
+    has_unsafe_short_path,
+    is_azure_api_key_target,
+    is_dlp_scanned_target,
+    is_model_inference_target,
+    is_models_catalog_path,
+    is_token_count_target,
+    match_google_short_path,
+    match_short_resource_path,
+    method_not_allowed_error,
+    provider_path_mismatch_error,
+    resolve_count_tokens_mode,
+    resource_stream_mode,
+    unsupported_codex_path_error,
+    unsupported_path_error,
+)
 from .proxy_auth import (
     _is_proxy_credential,
 )
@@ -242,8 +266,10 @@ from .url_credentials import (
     drop_google_key,
     error_text,
     has_duplicate_auth_headers,
+    has_google_key,
     is_placeholder_credential,
     take_google_key,
+    usable_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -256,6 +282,9 @@ def _log_omission(session: int, reason: str) -> None:
 
 
 _LEDGER_RETRY_S = 5
+# Maximum bytes spooled before committing headers for HTTP/1.0 raw downloads whose
+# upstream omits Content-Length (prevents silent EOF truncation on HTTP/1.0 clients).
+_RAW_HTTP10_SPOOL_LIMIT = 16 * 1024 * 1024
 
 if TYPE_CHECKING:
     from tokenpak.proxy.admission import AgentConcurrencyGate
@@ -1553,6 +1582,7 @@ class _DLPResult(NamedTuple):
     findings: list[Any]
     redacted: bytes | None  # The new body, when redaction changed it.
     error: str  # The class of the exception that stopped the scan, or "".
+    invalid_mode: bool = False  # True when configured scanner mode is unknown/malformed.
 
 
 def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
@@ -1562,13 +1592,15 @@ def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
     that is being handled to the traceback of a failed write or log call, so
     nothing but the scan happens here and only the error class leaves.
     """
-    mode = os.environ.get("TOKENPAK_DLP_MODE", "warn").strip().lower()
+    mode = ""
     findings: list[Any] = []
     redacted: bytes | None = None
     error = ""
+    invalid_mode = False
     try:
-        from tokenpak.security.dlp import DLPScanner
+        from tokenpak.security.dlp import DLPScanner, resolve_dlp_mode
 
+        mode = resolve_dlp_mode(read_config_file=True)
         scanner = DLPScanner(mode)
         scanner._clean = clean
         mode = scanner.mode
@@ -1581,7 +1613,30 @@ def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
             findings = scanner.scan_request_text(text)
     except Exception as exc:
         error = type(exc).__name__
-    return _DLPResult(mode, findings, redacted, error)
+        if error == "InvalidDLPModeError":
+            invalid_mode = True
+    return _DLPResult(mode, findings, redacted, error, invalid_mode)
+
+
+def _erase_expired_holds() -> None:
+    """Remove the content of holds that ended while the proxy was off. Creates no database."""
+    _paths._remove_abandoned_copies()
+    try:
+        from tokenpak.core._guard_path import _expand_guard_path
+        from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+        from tokenpak.proxy.tokenpak_guard.policy import load_config
+
+        # The guard opens this spelling of the path. ``~`` and a link before ``..`` change it.
+        path = str(_expand_guard_path(load_config().audit_db_path))
+        if os.path.isfile(path):
+            PendingStore(path).expire_old()
+    except Exception as exc:
+        # The sweep of the first request tries again.
+        log_safely(
+            logger.warning,
+            "tokenpak.proxy: expired holds were not erased at start (%s)",
+            type(exc).__name__,
+        )
 
 
 class _ProxyHandler(BaseHTTPRequestHandler):
@@ -1611,11 +1666,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.rfile = io.BufferedReader(self._client)
 
     def handle_one_request(self) -> None:
-        # Reset the correlation id at request ingress so every request on a
-        # keep-alive connection gets its own value (the handler instance is
-        # reused across requests on the same connection).
+        # Reset the correlation id and wire protocol version at request ingress
+        # so every request on a connection starts from a clean baseline.
         self._tokenpak_request_id: str | None = None
         self._answered = False
+        self.protocol_version = type(self).protocol_version
         super().handle_one_request()
         # The call above ends quietly after a timeout. A client that sent nothing needs no
         # answer. With this status, the usual clients send their request again.
@@ -2078,7 +2133,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             from urllib.parse import urlparse as _up_ca
 
             from tokenpak.proxy.cache_audit import run_cache_audit as _run_ca
-            from tokenpak.proxy.config import MONITOR_DB as _CA_DB
 
             qs = _pqs_ca(_up_ca(path).query)
             hours_raw = qs.get("hours", ["24"])[0]
@@ -2092,7 +2146,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 hours_v = 24
             model_q = str(qs.get("model", [""])[0] or "").strip()
             sess_q = str(qs.get("session_id", [""])[0] or "").strip()
-            db_target = str(ps.monitor.db_path) if ps.monitor is not None else str(_CA_DB)
+            db_target = _handler_monitor_db_path(self)
             try:
                 audit_report = _run_ca(
                     db_target,
@@ -2128,7 +2182,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             from urllib.parse import parse_qs as _pqs_rr
             from urllib.parse import urlparse as _up_rr
 
-            from tokenpak.proxy.config import MONITOR_DB as _RR_DB
             from tokenpak.proxy.reroute import (
                 load_reroute_config as _rr_cfg_load2,
             )
@@ -2145,7 +2198,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             except (ValueError, TypeError):
                 hours_rr = 24
             cfg = _rr_cfg_load2()
-            db_target = str(ps.monitor.db_path) if ps.monitor is not None else str(_RR_DB)
+            db_target = _handler_monitor_db_path(self)
             try:
                 scan = _rr_scan(db_target, hours=hours_rr, config=cfg)
             except Exception as exc:
@@ -2368,12 +2421,21 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             session_result["models"] = models
             self._send_json(session_result)
             return
-        if path.startswith("/v1/models"):
+        if is_models_catalog_path(path):
             try:
                 route = ps.router.route(path, dict(self.headers))
             except ValueError as exc:
-                self._send_policy_refusal(400, "invalid_request", str(exc))
+                self._send_route_error(exc)
                 return
+            if route.provider == "google":
+                if ps.shutdown.is_shutting_down:
+                    self._send_503_shutdown()
+                    return
+                g_spec = match_google_short_path(path)
+                if g_spec is not None and "GET" not in g_spec.allowed_methods:
+                    body, allow_header = method_not_allowed_error("GET", path, g_spec)
+                    self._send_json_error(405, body, extra_headers={"Allow": allow_header})
+                    return
             if route.auth_type == "oauth" and route.provider != "openai-codex":
                 # A subscription OAuth bearer cannot list API-platform
                 # models, and this request matched no subscription catalog
@@ -2391,7 +2453,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # current without the proxy maintaining its own copy.
             self._proxy_to(route.full_url, "GET")
             return
-        self._forward_full_url_or_google_path("GET")
+        self._forward_resource_path("GET")
 
     def do_POST(self) -> None:
         if not self._admit_request():
@@ -2460,32 +2522,23 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         elif self.path.split("?")[0] == "/v1/messages/reroute":
             self._handle_session_reroute()
         elif self.path.startswith("/v1/messages/"):
-            # Default passthrough for unrecognised /v1/messages/* subpaths.
-            # Forwards body + headers to upstream untouched (guards future Anthropic API additions).
-            ps = self._ps
-            try:
-                route = ps.router.route(self.path, dict(self.headers))
-            except ValueError as exc:
-                self._send_policy_refusal(400, "invalid_request", str(exc))
-                return
-            self._proxy_to(route.full_url, "POST")
+            # Allowlisted /v1/messages/* subpaths and default passthrough for
+            # future Anthropic POST additions (rejecting GET/DELETE-only shapes).
+            self._forward_short_post()
         elif self.path.startswith(("/v1/", *GOOGLE_PATHS)):
-            ps = self._ps
-            try:
-                route = ps.router.route(self.path, dict(self.headers))
-            except ValueError as exc:
-                self._send_policy_refusal(400, "invalid_request", str(exc))
-                return
-            self._proxy_to(route.full_url, "POST")
+            self._forward_short_post()
         elif self.path.startswith("/codex/"):
             # ChatGPT Codex subscription backend. OpenClaw's
             # tokenpak-openai-codex provider posts to /codex/responses
             # with a placeholder bearer; _proxy_to_inner injects the real
             # JWT from ~/.codex/auth.json (see lines 1142-1160) and
             # rewrites the upstream to chatgpt.com/backend-api.
+            if has_unsafe_short_path(self.path):
+                self._send_json_error(404, unsupported_path_error("POST", self.path))
+                return
             self._proxy_to(f"https://chatgpt.com/backend-api{self.path}", "POST")
         else:
-            self.send_error(404)
+            self._send_json_error(404, unsupported_path_error("POST", self.path))
 
     def do_PUT(self) -> None:
         self._forward_resource_request("PUT")
@@ -2496,34 +2549,218 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         self._forward_resource_request("DELETE")
 
+    def do_HEAD(self) -> None:
+        self._refuse_unsupported_verb("HEAD")
+
+    def do_OPTIONS(self) -> None:
+        self._refuse_unsupported_verb("OPTIONS")
+
+    def _send_route_error(self, exc: ValueError) -> None:
+        msg = str(exc)
+        err_type = (
+            "credential_vendor_mismatch"
+            if msg.startswith("Credential vendor mismatch:")
+            else "invalid_request"
+        )
+        self._send_policy_refusal(400, err_type, msg)
+
+    def _send_json_error(
+        self,
+        status: int,
+        body: bytes,
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> None:
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            if extra_headers:
+                for key, value in extra_headers.items():
+                    if value is not None:
+                        self.send_header(key, value)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if getattr(self, "command", None) != "HEAD" and status not in (204, 304):
+                self.wfile.write(body)
+        except Exception as exc:
+            log_safely(
+                logger.debug,
+                "tokenpak.proxy: failed writing JSON error response (%s)",
+                type(exc).__name__,
+            )
+        self.close_connection = True
+
+    def _check_shared_provider_signal(
+        self, ps: Any, method: str, target_url: str, spec: Any, route: Any
+    ) -> bool:
+        """Verify shared /v1/files* requests carry a vendor signal or configured credential."""
+        if not spec.shared_provider or has_explicit_vendor_signal(
+            target_url, dict(self.headers), route.provider
+        ):
+            return True
+        try:
+            has_configured = self._has_configured_upstream_credential(ps, route)
+        except Exception as exc:
+            log_safely(
+                logger.warning,
+                "tokenpak.proxy: credential resolution failed on shared %s %s (%s)",
+                method,
+                spec.template,
+                type(exc).__name__,
+            )
+            self._send_policy_refusal(
+                500,
+                "credential_resolution_error",
+                "Failed to inspect configured credentials for this resource path.",
+            )
+            return False
+        if not has_configured:
+            self._send_json_error(400, ambiguous_provider_path_error(method, target_url, spec))
+            return False
+        return True
+
+    def _refuse_unsupported_verb(self, method: str) -> None:
+        if not self._admit_request():
+            return
+        spec = None
+        if not self.path.startswith("http"):
+            _use_google_spec = False
+            try:
+                _route = self._ps.router.route(self.path, dict(self.headers))
+                _use_google_spec = _route.provider == "google"
+            except Exception as exc:
+                log_safely(
+                    logger.debug,
+                    "tokenpak.proxy: route lookup during %s 405 fell back to heuristic (%s)",
+                    method,
+                    type(exc).__name__,
+                )
+                _use_google_spec = (
+                    self.path.startswith(("/v1beta/", "/v1alpha/", "/upload/"))
+                    or bool(self.headers.get("x-goog-api-key"))
+                    or has_google_key(self.path)
+                )
+            spec = (
+                match_google_short_path(self.path) or match_short_resource_path(self.path)
+                if _use_google_spec
+                else match_short_resource_path(self.path) or match_google_short_path(self.path)
+            )
+        body, allow_header = method_not_allowed_error(method, self.path, spec)
+        self._send_json_error(405, body, extra_headers={"Allow": allow_header})
+
+    def _forward_short_post(self) -> None:
+        """Validate and forward a short-path POST under /v1/* or Google prefixes."""
+        ps = self._ps
+        if has_unsafe_short_path(self.path):
+            self._send_json_error(404, unsupported_path_error("POST", self.path))
+            return
+        try:
+            route = ps.router.route(self.path, dict(self.headers))
+        except ValueError as exc:
+            self._send_route_error(exc)
+            return
+        if route.provider == "google":
+            g_spec = match_google_short_path(self.path)
+            if g_spec is not None and "POST" not in g_spec.allowed_methods:
+                body, allow_header = method_not_allowed_error("POST", self.path, g_spec)
+                self._send_json_error(405, body, extra_headers={"Allow": allow_header})
+                return
+        else:
+            spec = match_short_resource_path(self.path)
+            if spec is not None:
+                if "POST" not in spec.allowed_methods:
+                    body, allow_header = method_not_allowed_error("POST", self.path, spec)
+                    self._send_json_error(405, body, extra_headers={"Allow": allow_header})
+                    return
+                if not self._check_shared_provider_signal(ps, "POST", self.path, spec, route):
+                    return
+                if route.provider == "openai-codex" and spec.reject_codex_oauth:
+                    self._send_json_error(
+                        404, unsupported_codex_path_error("POST", self.path, spec)
+                    )
+                    return
+                if (
+                    spec.providers is not None
+                    and not route.provider.startswith("custom-")
+                    and route.provider not in spec.providers
+                ):
+                    self._send_json_error(
+                        400,
+                        provider_path_mismatch_error("POST", self.path, spec, route.provider),
+                    )
+                    return
+        self._proxy_to(route.full_url, "POST")
+
     def _forward_resource_request(self, method: str) -> None:
         if self._admit_request():
-            self._forward_full_url_or_google_path(method)
+            self._forward_resource_path(method)
 
-    def _forward_full_url_or_google_path(self, method: str) -> None:
-        """Forward a full URL, or a path that is for the Gemini API.
+    def _forward_resource_path(self, method: str) -> None:
+        """Forward an absolute provider URL, an allowlisted short OpenAI or Anthropic
+        resource path, or a safe short Google path.
 
-        Google's clients read, change and delete files and cached contents with
-        a short path, such as ``/v1/files/<name>``. Another short path gets 404.
+        Unsupported non-POST short paths return actionable 404 JSON; unsupported
+        methods on known resource paths return actionable 405 JSON with an
+        ``Allow`` header.
         """
         ps = self._ps
         target_url = self.path
         if not target_url.startswith("http"):
-            route = None
-            if target_url.startswith(("/v1/", *GOOGLE_PATHS)):
-                try:
-                    route = ps.router.route(target_url, dict(self.headers))
-                except ValueError as exc:
-                    self._send_policy_refusal(400, "invalid_request", str(exc))
-                    return
-            if route is None or route.provider != "google":
-                self.send_error(404)
+            # A model name can have an encoded slash, which another path cannot.
+            if not is_models_catalog_path(target_url) and (
+                not target_url.startswith(("/v1/", *GOOGLE_PATHS))
+                or has_unsafe_short_path(target_url)
+            ):
+                self._send_json_error(404, unsupported_path_error(method, target_url))
                 return
+            try:
+                route = ps.router.route(target_url, dict(self.headers))
+            except ValueError as exc:
+                self._send_route_error(exc)
+                return
+            if ps.shutdown.is_shutting_down:
+                self._send_503_shutdown()
+                return
+            if route.provider == "google":
+                g_spec = match_google_short_path(target_url)
+                if g_spec is not None and method not in g_spec.allowed_methods:
+                    body, allow_header = method_not_allowed_error(method, target_url, g_spec)
+                    self._send_json_error(405, body, extra_headers={"Allow": allow_header})
+                    return
+            else:
+                spec = match_short_resource_path(target_url)
+                if spec is None:
+                    self._send_json_error(404, unsupported_path_error(method, target_url))
+                    return
+                if method not in spec.allowed_methods:
+                    body, allow_header = method_not_allowed_error(method, target_url, spec)
+                    self._send_json_error(405, body, extra_headers={"Allow": allow_header})
+                    return
+                if not self._check_shared_provider_signal(ps, method, target_url, spec, route):
+                    return
+                if route.provider == "openai-codex" and spec.reject_codex_oauth:
+                    self._send_json_error(
+                        404, unsupported_codex_path_error(method, target_url, spec)
+                    )
+                    return
+                if (
+                    spec.providers is not None
+                    and not route.provider.startswith("custom-")
+                    and route.provider not in spec.providers
+                ):
+                    self._send_json_error(
+                        400,
+                        provider_path_mismatch_error(method, target_url, spec, route.provider),
+                    )
+                    return
             target_url = route.full_url
-        if ps.shutdown.is_shutting_down:
+        elif ps.shutdown.is_shutting_down:
             self._send_503_shutdown()
             return
         self._proxy_to(target_url, method)
+
+    _forward_full_url_or_google_path = _forward_resource_path
 
     def _send_503_shutdown(self) -> None:
         """Return 503 Service Unavailable during graceful shutdown drain."""
@@ -2543,14 +2780,56 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Retry-After", "5")
         self.end_headers()
-        self.wfile.write(body)
+        if getattr(self, "command", None) != "HEAD":
+            self.wfile.write(body)
 
     # ------------------------------------------------------------------
     # Core forwarding
     # ------------------------------------------------------------------
 
+    def _provider_response_headers(
+        self, headers: httpx.Headers, *, decoded: bool = True
+    ) -> list[tuple[str, str]]:
+        """Keep provider IDs separate from this proxy's correlation header."""
+        sent = []
+        ids = set()
+        for name, value in client_headers(headers, decoded=decoded):
+            if name in {
+                "x-tokenpak-request-id",
+                "x-tokenpak-token-count-source",
+                "x-tokenpak-token-counter",
+            }:
+                continue  # TokenPak stamps its own hop ID and count-source headers.
+            if name in {"x-request-id", "request-id"}:
+                if name in ids or not value.strip():
+                    continue
+                ids.add(name)
+            sent.append((name, value))
+        if "x-request-id" not in ids:
+            sent.append(("X-Request-ID", self._response_request_id()))
+        return sent
+
+    def _send_token_count_source_headers(self, upstream_headers: httpx.Headers) -> None:
+        """Stamp count-source attribution without upgrading a chained local-estimate."""
+        upstream_sources = [
+            v.strip().lower()
+            for v in upstream_headers.get_list(TOKEN_COUNT_SOURCE_HEADER, split_commas=True)
+            if v.strip()
+        ]
+        if "local-estimate" in upstream_sources:
+            self.send_header(TOKEN_COUNT_SOURCE_HEADER, "local-estimate")
+            upstream_counters = [
+                v.strip()
+                for v in upstream_headers.get_list(TOKEN_COUNTER_HEADER, split_commas=True)
+                if v.strip() and not any(ch in v for ch in ("\r", "\n", "\0"))
+            ]
+            if upstream_counters:
+                self.send_header(TOKEN_COUNTER_HEADER, upstream_counters[0])
+        else:
+            self.send_header(TOKEN_COUNT_SOURCE_HEADER, "provider")
+
     def _send_provider_headers(self, headers: httpx.Headers, *, new_body: bool) -> None:
-        for name, value in client_headers(headers):
+        for name, value in self._provider_response_headers(headers):
             if not (new_body and (name.startswith("content-") or name in _HEADERS_OF_A_BODY)):
                 self.send_header(name, value)
         if new_body:
@@ -2582,25 +2861,28 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self._guard_accounting = None
         ps = self._ps
         ps._recheck_ledger()
+        ledger, ledger_fault_fn = ps._ledger_snapshot()
+        self._request_ledger_path = ledger
         try:
-            self._guard_accounting = RequestAccounting(ps, self.headers)
+            self._guard_accounting = RequestAccounting(ps, self.headers, ledger_path=ledger)
         except Exception as exc:
             from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome, _unmeasured_outcome
 
-            fault = ps._recording_fault()
+            fault = ledger_fault_fn()
             self._write_accounting_block(
                 _unmeasured_outcome("the limits that you set", fault)
                 if fault
                 else _fail_closed_outcome(exc)
             )
+            self._request_ledger_path = None
             return
         try:
             from tokenpak.proxy.tokenpak_guard.session_state import using_ledger
 
-            ledger = getattr(ps.monitor, "db_path", None)
-            with using_ledger(ledger, ps._recording_fault):
+            with using_ledger(ledger, ledger_fault_fn):
                 forward()
         finally:
+            self._request_ledger_path = None
             self._release_request_holds()
 
     def _release_request_holds(self) -> None:
@@ -2736,18 +3018,36 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         log = _dlp_log.getLogger(__name__)
         scan = _dlp_scan(body, set(), may_redact=False)
         if scan.error:
-            if scan.mode not in ("redact", "block"):
+            if not scan.invalid_mode and scan.mode == "warn":
                 return None
+            if scan.invalid_mode:
+                log_safely(
+                    log.warning,
+                    "tokenpak.dlp: invalid scanner mode at guard evaluation (fail-closed): %s",
+                    scan.error,
+                )
+                return _evaluator_refusal(
+                    "dlp_invalid_mode",
+                    "Request blocked: invalid DLP scanner mode configured "
+                    "(fail-closed). Valid modes: block, redact, warn. Nothing was sent.",
+                    status=403,
+                    evaluated=evaluated,
+                )
             log_safely(
                 log.warning,
                 "tokenpak.dlp: scan error at guard evaluation in %s mode (fail-closed): %s",
-                scan.mode,
+                scan.mode or "unknown",
                 scan.error,
+            )
+            mode_desc = (
+                f"while TOKENPAK_DLP_MODE={scan.mode} is active"
+                if scan.mode
+                else "before mode resolution"
             )
             return _evaluator_refusal(
                 "dlp_scan_error",
-                "Request blocked: final outbound DLP scanner failed while "
-                f"TOKENPAK_DLP_MODE={scan.mode} is active (fail-closed). Nothing was sent.",
+                f"Request blocked: final outbound DLP scanner failed {mode_desc} "
+                "(fail-closed). Nothing was sent.",
                 status=403,
                 evaluated=evaluated,
             )
@@ -2921,9 +3221,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.headers["x-goog-api-key"] = _google_key
         # Request ID: honour X-Request-ID from client, else generate UUID
         _req_id = _new_request_id(dict(self.headers))
-        # Adopt the forwarding request id as this request's response
-        # correlation id so X-TokenPak-Request-ID carries the same value
-        # as the X-Request-ID echoed on forwarded responses.
+        # The proxy correlation ID is independent of an upstream X-Request-ID.
         self._tokenpak_request_id = _req_id
         parsed = urlparse(target_url)
 
@@ -2935,18 +3233,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         should_log = should_intercept(
             target_url, ps._intercept_hosts if ps._intercept_hosts is not None else INTERCEPT_HOSTS
         )
-        # Only the path is decoded: an encoded address in the query is a value.
-        _endpoint_text = f"{unquote(urlsplit(target_url).path)}?{parsed.query}"
-        is_model_request = any(
-            endpoint in _endpoint_text
-            for endpoint in (
-                "/messages",
-                "/chat/completions",
-                "/responses",
-                ":generateContent",
-                ":streamGenerateContent",
-            )
-        )
+        _is_token_count_path = method == "POST" and is_token_count_target(target_url)
+        is_model_request = is_model_inference_target(method, target_url)
 
         content_length = int(self.headers.get("Content-Length", 0))
         body: bytes | None = self.rfile.read(content_length) if content_length > 0 else None
@@ -3172,7 +3460,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # What the handoff needs. It is built when nothing can refuse the request any more.
         _reroute_handoff: Any = None
         _dlp_scanned: tuple[str, Any] = ("", None)
-        _url_is_streaming = "streamGenerateContent" in target_url or "alt=sse" in target_url
+        _resource_stream, _resource_is_sse = resource_stream_mode(method, target_url)
+        _url_is_streaming = (
+            "streamGenerateContent" in target_url
+            or "alt=sse" in target_url
+            or (_resource_stream and _resource_is_sse)
+        )
+        if _url_is_streaming or _resource_stream:
+            is_streaming = True
+        _stream_is_sse = not (_resource_stream and not _resource_is_sse)
 
         _sg_inbound_malformed = False
 
@@ -3283,9 +3579,31 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # MUST agree on the session key for header-less traffic.
                 _sg_session = _resolve_session_id(self.headers, "")
                 _sg_durable_guard = self._guard_accounting.store is not None
-                if getattr(_sg_mod, "evaluate", None) is not getattr(
+                _sg_wrapped = getattr(_sg_mod, "evaluate", None) is not getattr(
                     _sg_mod, "_DEFAULT_EVALUATE", None
-                ):
+                )
+                if _sg_wrapped:
+                    # An estimate sends nothing, so the built-in guard answers it. A
+                    # replaced one sees the body after a transform can move the directive.
+                    try:
+                        _sg_first = _sg_mod._evaluator_bodies(
+                            body,
+                            _sg_inbound_model,
+                            _sg_session,
+                            dict(self.headers),
+                            config=(
+                                self._guard_accounting.preflight_config
+                                if _sg_durable_guard
+                                else None
+                            ),
+                        )
+                    except Exception as _lookup:
+                        _sg_first = _sg_mod._fail_closed_outcome(_lookup)
+                    if isinstance(_sg_first, _sg_mod.GuardOutcome):
+                        self._write_accounting_block(_sg_first)
+                        return
+                    _sg_wrapped = not _sg_first.is_estimate
+                if _sg_wrapped:
                     # Preserve compatibility for callers/tests that explicitly wrap or
                     # stub tokenpak_guard.evaluate / spend_guard.evaluate: invoke their
                     # patched evaluate once in Phase 3 after transforms and DLP.
@@ -3323,9 +3641,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     else:
                         _sg_ctx = _sg_prep.context
                         if _sg_ctx is not None and _sg_ctx.scope_replay is not None:
-                            _sg_other_route = held_route.refuse_other_route(
-                                _sg_ctx.scope_replay, _sg_route, _sg_ctx.cfg.audit_db_path
-                            )
+                            _sg_other_route = held_route._refuse_replay_route(_sg_ctx, _sg_route)
                             if _sg_other_route is not None:
                                 self._write_guard_outcome(_sg_other_route, body, target_url)
                                 return
@@ -3403,7 +3719,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             try:
                 from dataclasses import replace as _rr_replace
 
-                from tokenpak.proxy.config import MONITOR_DB as _RR_DB
                 from tokenpak.proxy.request_pipeline import (
                     _resolve_session_id as _rr_resolve_session,
                 )
@@ -3418,6 +3733,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 )
                 from tokenpak.proxy.reroute import (
                     load_reroute_config as _rr_load_cfg,
+                )
+
+                _RR_DB = getattr(self, "_request_ledger_path", None) or _handler_monitor_db_path(
+                    self
                 )
 
                 _rr_cfg = _rr_load_cfg()
@@ -3537,8 +3856,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         # ── DLP outbound secret scan ──────────────────────────────────────────
         # Scans the raw request body for secrets before compression/forwarding.
-        # Default: TOKENPAK_DLP_ENABLED=1, TOKENPAK_DLP_MODE=warn (log only).
-        # Opt-out: TOKENPAK_DLP_ENABLED=0
+        # Default: TOKENPAK_DLP_ENABLED=1, TOKENPAK_DLP_MODE=block (fail-closed).
+        # Opt-out: TOKENPAK_DLP_ENABLED=0 or explicit TOKENPAK_DLP_MODE=warn.
+        # Unknown scanner modes are rejected fail-closed before transfer.
         # Other requests (embeddings, files, other hosts) get the same scan when
         # the body is text, see _is_scanned_text.
         # Safety invariants:
@@ -3550,12 +3870,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # - In redact/block modes, scanner exceptions fail CLOSED (HTTP 403,
         #   0 upstream dispatches); warn mode continues to fail open.
         _clean: set[str] = set()  # texts without a finding, for the final scan
-        _is_scanned_model = should_log and is_model_request
+        _is_unbounded_dlp_target = should_log and (
+            is_model_request or _is_token_count_path or is_dlp_scanned_target(method, target_url)
+        )
         if (
             os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0"
             and not _is_guard_replay
             and body
-            and (_is_scanned_model or _is_scanned_text(body))
+            and (_is_unbounded_dlp_target or _is_scanned_text(body))
         ):
             import logging as _dlp_log
 
@@ -3564,7 +3886,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _dlp = _dlp_scan(body, _clean, may_redact=_may_redact)
             if (
                 _dlp.redacted is not None
-                and not _is_scanned_model
+                and not _is_unbounded_dlp_target
                 and _canonical_guard_model(_dlp.redacted, target_url, strict=True)[1]
             ):
                 # JSONL, a form or a text file: the guard refuses such a body after a
@@ -3575,19 +3897,39 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if _reroute_handoff is not None and _dlp.mode != "redact":
                 _dlp_scanned = (body.decode("utf-8", errors="replace"), _dlp.findings)
             if _dlp.error:
-                if _dlp.mode in ("redact", "block"):
+                if _dlp.invalid_mode:
+                    log_safely(
+                        _dlp_log.getLogger(__name__).warning,
+                        "tokenpak.dlp: invalid scanner mode (fail-closed): %s",
+                        _dlp.error,
+                    )
+                    self._refuse_for_dlp(
+                        {
+                            "type": "dlp_invalid_mode",
+                            "message": (
+                                "Request blocked: invalid DLP scanner mode configured "
+                                "(fail-closed). Valid modes: block, redact, warn."
+                            ),
+                        }
+                    )
+                    return
+                if _dlp.mode != "warn":
                     log_safely(
                         _dlp_log.getLogger(__name__).warning,
                         "tokenpak.dlp: scan error in %s mode (fail-closed): %s",
-                        _dlp.mode,
+                        _dlp.mode or "unknown",
                         _dlp.error,
+                    )
+                    mode_desc = (
+                        f"while TOKENPAK_DLP_MODE={_dlp.mode} is active"
+                        if _dlp.mode
+                        else "before mode resolution"
                     )
                     self._refuse_for_dlp(
                         {
                             "type": "dlp_scan_error",
                             "message": (
-                                f"Request blocked: DLP scanner failed while "
-                                f"TOKENPAK_DLP_MODE={_dlp.mode} is active "
+                                f"Request blocked: DLP scanner failed {mode_desc} "
                                 "(fail-closed). Retry, inspect proxy logs, or switch "
                                 "to TOKENPAK_DLP_MODE=warn."
                             ),
@@ -3674,6 +4016,26 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 )
                 return
             del _dlp  # It holds the text of the findings.
+        elif os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0" and not _is_guard_replay:
+            # Validate DLP scanner mode fail-closed even for empty or binary bodies.
+            try:
+                from tokenpak.security.dlp import resolve_dlp_mode as _resolve_dlp_mode
+
+                _resolve_dlp_mode(read_config_file=True)
+            except Exception as _dlp_mode_exc:
+                _is_invalid = type(_dlp_mode_exc).__name__ == "InvalidDLPModeError"
+                self._refuse_for_dlp(
+                    {
+                        "type": "dlp_invalid_mode" if _is_invalid else "dlp_scan_error",
+                        "message": (
+                            "Request blocked: invalid DLP scanner mode configured "
+                            "(fail-closed). Valid modes: block, redact, warn."
+                            if _is_invalid
+                            else "Request blocked: DLP scanner unavailable (fail-closed)."
+                        ),
+                    }
+                )
+                return
 
         # A replayed request, one without its TIP directive or a redacted one is another body.
         self._declare_length(body, _sg_client_body)
@@ -3751,8 +4113,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _submit_cache_invalidator_events,
                         _tracking_key,
                     )
-                    from tokenpak.proxy.config import MONITOR_DB as _CI_DB
                     from tokenpak.proxy.request_pipeline import _resolve_session_id
+
+                    _CI_DB = getattr(
+                        self, "_request_ledger_path", None
+                    ) or _handler_monitor_db_path(self)
 
                     _ci_session_id = _resolve_session_id(self.headers, model)
                     _ci_cache = _get_session_cache()
@@ -4019,9 +4384,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     if _sg_cross.context is not None:
                         _sg_ctx = _sg_cross.context
                         if _sg_ctx.scope_replay is not None:
-                            _sg_other_route = held_route.refuse_other_route(
-                                _sg_ctx.scope_replay, _sg_route, _sg_ctx.cfg.audit_db_path
-                            )
+                            _sg_other_route = held_route._refuse_replay_route(_sg_ctx, _sg_route)
                             if _sg_other_route is not None:
                                 self._write_guard_outcome(_sg_other_route, body, target_url)
                                 return
@@ -4128,20 +4491,40 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     body, _clean, may_redact=_route_plan.permits(Transform.DLP_REDACT)
                 )
                 if _post_dlp.error:
-                    if _post_dlp.mode in ("redact", "block"):
+                    if _post_dlp.invalid_mode:
+                        log_safely(
+                            _post_dlp_log.getLogger(__name__).warning,
+                            "tokenpak.dlp: post-transform invalid scanner mode (fail-closed): %s",
+                            _post_dlp.error,
+                        )
+                        self._refuse_for_dlp(
+                            {
+                                "type": "dlp_invalid_mode",
+                                "message": (
+                                    "Request blocked: invalid DLP scanner mode configured "
+                                    "(fail-closed). Valid modes: block, redact, warn."
+                                ),
+                            }
+                        )
+                        return
+                    if _post_dlp.mode != "warn":
                         log_safely(
                             _post_dlp_log.getLogger(__name__).warning,
                             "tokenpak.dlp: post-transform scan error in %s mode (fail-closed): %s",
-                            _post_dlp.mode,
+                            _post_dlp.mode or "unknown",
                             _post_dlp.error,
+                        )
+                        mode_desc = (
+                            f"while TOKENPAK_DLP_MODE={_post_dlp.mode} is active"
+                            if _post_dlp.mode
+                            else "before mode resolution"
                         )
                         self._refuse_for_dlp(
                             {
                                 "type": "dlp_scan_error",
                                 "message": (
                                     f"Request blocked: final outbound DLP scanner failed "
-                                    f"while TOKENPAK_DLP_MODE={_post_dlp.mode} is active "
-                                    "(fail-closed)."
+                                    f"{mode_desc} (fail-closed)."
                                 ),
                             }
                         )
@@ -4213,10 +4596,35 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     )
                     return
                 del _post_dlp
+            elif _is_guard_replay and os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0":
+                # Empty replay body still validates the active DLP mode fail-closed.
+                try:
+                    from tokenpak.security.dlp import resolve_dlp_mode as _resolve_replay_dlp_mode
+
+                    _resolve_replay_dlp_mode(read_config_file=True)
+                except Exception as _replay_dlp_exc:
+                    _is_bad = type(_replay_dlp_exc).__name__ == "InvalidDLPModeError"
+                    self._refuse_for_dlp(
+                        {
+                            "type": "dlp_invalid_mode" if _is_bad else "dlp_scan_error",
+                            "message": (
+                                "Request blocked: invalid DLP scanner mode configured "
+                                "(fail-closed). Valid modes: block, redact, warn."
+                                if _is_bad
+                                else "Request blocked: final outbound DLP scanner unavailable (fail-closed)."
+                            ),
+                        }
+                    )
+                    return
 
             # A late replay replaces the request on which the forecast ran.
             # Check the held bytes below, never the approval message.
-            if _is_guard_replay:
+            # An estimate gets no pause, which saves a handoff.
+            if _is_guard_replay or (
+                _sg_ctx is not None
+                and _sg_ctx.tip_directive is not None
+                and _sg_ctx.tip_directive.estimate_only
+            ):
                 _reroute_enforced = _reroute_handoff = None
                 _reroute_response_headers = {}
 
@@ -4243,11 +4651,34 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _sg_wrapped_hold = _sg_bodies.held is not None
                         if _sg_wrapped_command is not None:
                             _sg_bodies = _sg_bodies.after_strip(_sg_wrapped_command, body)
+                        elif (
+                            not _is_guard_replay
+                            and body != _original_body
+                            and not _sg_bodies.is_control
+                        ):
+                            # A transform can hide where the reply starts.
+                            _sg_sent = _sg_mod._evaluator_bodies(
+                                _original_body,
+                                _sg_guard_model,
+                                _sg_session,
+                                dict(self.headers),
+                                **_sg_config,
+                            )
+                            if isinstance(_sg_sent, _sg_mod.GuardOutcome):
+                                _sg_bodies = _sg_sent
+                            elif _sg_sent.is_control:
+                                _sg_wrapped_hold = _sg_sent.held is not None
+                                _sg_bodies = _sg_sent.after_strip(_original_body, body)
                 except Exception as _sg_lookup_error:
                     _sg_bodies = _sg_mod._fail_closed_outcome(_sg_lookup_error)
                 if isinstance(_sg_bodies, _sg_mod.GuardOutcome):
                     self._write_accounting_block(_sg_bodies)
                     return
+                if _sg_bodies.is_estimate:
+                    # Only the final model showed it: the same rules as above.
+                    _sg_custom_evaluate = _sg_mod._DEFAULT_EVALUATE
+                    _reroute_enforced = _reroute_handoff = None
+                    _reroute_response_headers = {}
 
             # ── Enforced reroute: a mandatory limit answers first, then the pause ──
             # A paused request goes no further, so it takes no approval or spend.
@@ -4747,11 +5178,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     and _custom_provider.format == "google-generative-ai"
                 )
             )
+            _azure_key_fits = is_azure_api_key_target(target_url, custom_provider=_custom_provider)
             auth_err = validate_auth(
                 {
                     name: value
                     for name, value in self.headers.items()
-                    if _google_key_fits or name.lower() != "x-goog-api-key"
+                    if (_google_key_fits or name.lower() != "x-goog-api-key")
+                    and (_azure_key_fits or name.lower() != "api-key")
                 }
             )[1]
         if auth_err:
@@ -5008,6 +5441,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 sse_observation_buffer = b""
                 sse_content_encoding = ""
                 _stream_wrote_to_client = False
+                _raw_spool_started = False
                 for _ustream_attempt in range(_retry_policy.max_attempts):
                     _stream_retry = False
                     _stream_request_started = False
@@ -5099,76 +5533,167 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 )
                                 _err_body = _raw_err if _new_err_body is None else _new_err_body
                                 self.send_header("Content-Length", str(len(_err_body)))
-                                self.send_header("X-Request-ID", _req_id)
                                 self.end_headers()
                                 self.wfile.write(_err_body)
                             else:
+                                _raw_content_length: str | None = None
+                                _raw_chunked = False
+                                _spooled_raw_body: bytearray | None = None
+                                if not _stream_is_sse and resp.status_code not in (204, 304):
+                                    _cl_vals = [
+                                        v.strip()
+                                        for v in resp.headers.get_list("content-length")
+                                        if v.strip()
+                                    ]
+                                    # _provider_response_headers(..., decoded=False) preserves
+                                    # Content-Encoding unchanged and the loop forwards exact wire
+                                    # bytes via resp.iter_raw(), so a single ASCII numeric
+                                    # Content-Length (without Transfer-Encoding) matches the wire
+                                    # byte count for both uncompressed and compressed downloads.
+                                    if (
+                                        not resp.headers.get("transfer-encoding")
+                                        and len(_cl_vals) == 1
+                                        and _cl_vals[0].isascii()
+                                        and _cl_vals[0].isdigit()
+                                    ):
+                                        _raw_content_length = _cl_vals[0]
+                                    elif getattr(self, "request_version", "") == "HTTP/1.1":
+                                        _raw_chunked = True
+                                        self.protocol_version = "HTTP/1.1"
+                                        self.close_connection = True
+                                    elif not is_model_request:
+                                        # HTTP/1.0 cannot use Transfer-Encoding: chunked, and an
+                                        # EOF-delimited 200 response silently masks mid-stream
+                                        # truncation of chunked upstream downloads. Spool raw
+                                        # non-model downloads before committing headers so
+                                        # chunked interruption yields 502 (without hidden retries)
+                                        # and clean completion sends an exact Content-Length.
+                                        _raw_spool_started = True
+                                        _spooled_raw_body = bytearray()
+                                        for _sp_chunk in resp.iter_raw():
+                                            if not _sp_chunk:
+                                                continue
+                                            if (
+                                                len(_spooled_raw_body) + len(_sp_chunk)
+                                                > _RAW_HTTP10_SPOOL_LIMIT
+                                            ):
+                                                _stream_wrote_to_client = True
+                                                _client_headers_sent = True
+                                                self._send_policy_refusal(
+                                                    502,
+                                                    "raw_stream_requires_http11",
+                                                    "Upstream raw download has no Content-Length "
+                                                    "and exceeds the HTTP/1.0 spool limit. "
+                                                    "Retry with HTTP/1.1 for chunked streaming.",
+                                                )
+                                                return
+                                            _spooled_raw_body.extend(_sp_chunk)
+                                        _raw_content_length = str(len(_spooled_raw_body))
                                 _stream_wrote_to_client = True
                                 _client_headers_sent = True
                                 self.send_response(resp.status_code)
                                 has_content_type = False
                                 has_cache_control = False
-                                for h_key, h_val in client_headers(resp.headers, decoded=False):
+                                for h_key, h_val in self._provider_response_headers(
+                                    resp.headers, decoded=False
+                                ):
                                     if h_key == "content-type":
                                         has_content_type = True
                                     if h_key == "cache-control":
                                         has_cache_control = True
                                     self.send_header(h_key, h_val)
-                                # SSE-required headers: enforce even if upstream omits them
-                                if not has_content_type:
-                                    self.send_header("Content-Type", "text/event-stream")
-                                if not has_cache_control:
-                                    self.send_header("Cache-Control", "no-cache")
+                                # SSE-required headers: enforce only for SSE streams (never
+                                # fabricate text/event-stream on raw file/JSONL downloads).
+                                if _stream_is_sse:
+                                    if not has_content_type:
+                                        self.send_header("Content-Type", "text/event-stream")
+                                    if not has_cache_control:
+                                        self.send_header("Cache-Control", "no-cache")
+                                else:
+                                    if _raw_content_length is not None:
+                                        self.send_header("Content-Length", _raw_content_length)
+                                    elif _raw_chunked:
+                                        self.send_header("Transfer-Encoding", "chunked")
+                                        self.send_header("Connection", "close")
+                                if _is_token_count_path and 200 <= resp.status_code < 300:
+                                    self._send_token_count_source_headers(resp.headers)
                                 # Always disable nginx buffering for streaming
                                 self.send_header("X-Accel-Buffering", "no")
-                                # Propagate request ID to client for correlation
-                                self.send_header("X-Request-ID", _req_id)
                                 for _rk, _rv in _reroute_response_headers.items():
                                     self.send_header(_rk, _rv)
                                 self.end_headers()
 
                                 sse_content_encoding = resp.headers.get("content-encoding", "")
                                 _stream_first_byte_time: float | None = None
-                                if should_log and is_model_request and not sse_content_encoding:
-                                    from .streaming import IncrementalUsageTracker
-
-                                    # Incremental (mid-stream) parsing only covers
-                                    # cleartext SSE — see IncrementalUsageTracker's
-                                    # docstring for why a gzip-encoded stream can't
-                                    # be tracked chunk-by-chunk. The persisted,
-                                    # end-of-stream count below is unaffected.
-                                    _inflight_tracker = IncrementalUsageTracker()
-                                for chunk in resp.iter_raw():
-                                    if not chunk:
-                                        continue
-                                    if _stream_first_byte_time is None:
-                                        _stream_first_byte_time = time.time()
-                                        _ttfb_ms = int((_stream_first_byte_time - t0) * 1000)
-                                        if should_log and is_model_request:
-                                            from .inflight_registry import (
-                                                mark_ttfb as _inflight_ttfb,
-                                            )
-
-                                            _inflight_ttfb(_req_id)
-                                    # The provider made this part, also when the
-                                    # client is gone and does not read it.
-                                    if should_log and is_model_request:
-                                        sse_buffer += chunk
+                                if _spooled_raw_body is not None:
+                                    _stream_first_byte_time = time.time()
+                                    _ttfb_ms = int((_stream_first_byte_time - t0) * 1000)
                                     try:
-                                        self.wfile.write(chunk)
-                                        self.wfile.flush()
+                                        if _spooled_raw_body:
+                                            self.wfile.write(memoryview(_spooled_raw_body))
+                                            self.wfile.flush()
+                                        _guard_response_complete = True
                                     except _CLIENT_GONE:
-                                        break
-                                    if should_log and is_model_request:
-                                        if _inflight_tracker is not None:
-                                            _live_output_tokens = _inflight_tracker.feed(chunk)
-                                            from .inflight_registry import (
-                                                update_output_tokens as _inflight_update,
-                                            )
-
-                                            _inflight_update(_req_id, _live_output_tokens)
+                                        pass
                                 else:
-                                    _guard_response_complete = True
+                                    if should_log and is_model_request and not sse_content_encoding:
+                                        from .streaming import IncrementalUsageTracker
+
+                                        # Incremental (mid-stream) parsing only covers
+                                        # cleartext SSE — see IncrementalUsageTracker's
+                                        # docstring for why a gzip-encoded stream can't
+                                        # be tracked chunk-by-chunk. The persisted,
+                                        # end-of-stream count below is unaffected.
+                                        _inflight_tracker = IncrementalUsageTracker()
+                                    for chunk in resp.iter_raw():
+                                        if not chunk:
+                                            continue
+                                        if _stream_first_byte_time is None:
+                                            _stream_first_byte_time = time.time()
+                                            _ttfb_ms = int((_stream_first_byte_time - t0) * 1000)
+                                            if should_log and is_model_request:
+                                                from .inflight_registry import (
+                                                    mark_ttfb as _inflight_ttfb,
+                                                )
+
+                                                _inflight_ttfb(_req_id)
+                                        # The provider made this part, also when the
+                                        # client is gone and does not read it.
+                                        if should_log and is_model_request:
+                                            sse_buffer += chunk
+                                        try:
+                                            if _raw_chunked:
+                                                # Defensive guard: never emit a premature
+                                                # 0-length terminator frame mid-stream.
+                                                if not chunk:
+                                                    continue
+                                                self.wfile.write(
+                                                    f"{len(chunk):x}\r\n".encode("ascii")
+                                                    + chunk
+                                                    + b"\r\n"
+                                                )
+                                            else:
+                                                self.wfile.write(chunk)
+                                            self.wfile.flush()
+                                        except _CLIENT_GONE:
+                                            break
+                                        if should_log and is_model_request:
+                                            if _inflight_tracker is not None:
+                                                _live_output_tokens = _inflight_tracker.feed(chunk)
+                                                from .inflight_registry import (
+                                                    update_output_tokens as _inflight_update,
+                                                )
+
+                                                _inflight_update(_req_id, _live_output_tokens)
+                                    else:
+                                        _chunk_done = True
+                                        if _raw_chunked:
+                                            try:
+                                                self.wfile.write(b"0\r\n\r\n")
+                                                self.wfile.flush()
+                                            except _CLIENT_GONE:
+                                                _chunk_done = False
+                                        _guard_response_complete = _chunk_done
                                 if _stream_first_byte_time is not None:
                                     _stream_duration_ms = int(
                                         (time.time() - _stream_first_byte_time) * 1000
@@ -5213,7 +5738,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             _retry_decision = _retry_policy.retry_for_exception(
                                 _stream_exc,
                                 _ustream_attempt,
-                                stream_started=_stream_wrote_to_client,
+                                stream_started=_stream_wrote_to_client or _raw_spool_started,
                                 answer=_send.answer,
                             )
                             _stream_retry = _retry_decision.should_retry
@@ -5381,8 +5906,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _ph = _compute_stable_prefix_hash(body)
                     if _ph:
                         self.send_header("X-Tokenpak-Cache-Prefix-Hash", _ph)
-                # Propagate request ID to client for correlation
-                self.send_header("X-Request-ID", _req_id)
+                if _is_token_count_path and 200 <= resp.status_code < 300:
+                    self._send_token_count_source_headers(resp.headers)
                 for _rk, _rv in _reroute_response_headers.items():
                     self.send_header(_rk, _rv)
                 self.end_headers()
@@ -6041,6 +6566,40 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         cost_saved=round(cost_saved, 6),
                     )
                     print(render_footer_oneline(req_stats), file=sys.stderr)
+            elif should_log:
+                # Read-only per-session route receipt for forwarded non-model
+                # requests (zero billing, zero monitor.db rows, zero session
+                # token/cost increments).
+                try:
+                    from tokenpak.proxy.request_pipeline import (
+                        _resolve_session_id as _rsi_non_model,
+                    )
+
+                    _nm_session_id = _rsi_non_model(self.headers, "")
+                    if _nm_session_id:
+                        _nm_resp_ok = (
+                            isinstance(_final_upstream_status, int)
+                            and 200 <= _final_upstream_status < 300
+                            and _guard_response_complete
+                        )
+                        ps._record_execution_receipt(
+                            RouteExecutionReceipt(
+                                route_plan=_route_plan,
+                                outcome="forwarded" if _nm_resp_ok else "error",
+                                applied_transforms=tuple(_applied_transforms),
+                                skipped_transforms=tuple(_skipped_transforms),
+                                decision_reason=_route_plan.policy_reason,
+                                session_id=_nm_session_id,
+                                connection_class=_final_connection_class,
+                                directive_stripped=_directive_stripped,
+                            )
+                        )
+                except Exception as exc:
+                    log_safely(
+                        logger.debug,
+                        "tokenpak.proxy: non-model receipt recording failed (%s)",
+                        type(exc).__name__,
+                    )
 
             # ── Circuit breaker: record outcome ───────────────────────────
             if _cb_registry is not None and _cb_provider is not None:
@@ -6215,7 +6774,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     # canonical mid-stream error signal) so the CLI's SSE reader
                     # sees a well-formed frame instead of raw HTTP bytes.
                     # A compressed stream only ends: plain text would damage it.
-                    if is_streaming and sse_content_encoding in ("", "identity"):
+                    if is_streaming and _stream_is_sse and sse_content_encoding in ("", "identity"):
                         try:
                             # Prepend `\n\n` to terminate any partial SSE frame
                             # that was in flight when upstream disconnected. Without
@@ -6347,14 +6906,105 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         # swallow to keep the handler fail-safe.
                         pass
 
-    def _handle_count_tokens(self) -> None:
-        """Handle POST /v1/messages/count_tokens — compute token count locally.
+    def _has_configured_upstream_credential(self, ps: Any, route: Any) -> bool:
+        """Return True when a configured custom-provider or creds-router credential applies.
 
-        Accepts Messages, Chat Completions and Responses JSON. Estimates text tokens
-        via the local count_tokens() helper, and returns {"input_tokens": N}.
-        No upstream round-trip. Honors anthropic-version and anthropic-beta headers
-        (they do not affect local computation).
+        Raises unexpected credential-router errors rather than misclassifying
+        them as "credential absent"; only ``NoRoute`` and ``AmbiguousRoute``
+        indicate absence.
         """
+        if _is_from_web_page(self.headers):
+            return False
+        custom = ps._custom_provider_credentials.get(route.provider)
+        if custom is not None:
+            return bool(custom.has_api_key or custom.api_key_env == "")
+        if _creds_router_enabled() and urlparse(route.full_url).scheme.lower() == "https":
+            from tokenpak.creds.providers import resolve_secret
+            from tokenpak.creds.router import AmbiguousRoute, NoRoute, RouteContext, select
+
+            raw_headers = dict(self.headers)
+            lower_headers = {str(k).lower(): str(v) for k, v in raw_headers.items()}
+            dest_host = urlparse(route.full_url).netloc or ""
+            if not dest_host:
+                return False
+            ctx = RouteContext(
+                destination_host=dest_host,
+                caller_identity=lower_headers.get("x-tokenpak-caller"),
+                explicit_tag=lower_headers.get("x-tokenpak-credential"),
+            )
+            try:
+                decision = select(ctx)
+            except (NoRoute, AmbiguousRoute):
+                return False
+            return bool(usable_key(resolve_secret(decision.credential)))
+        return False
+
+    def _has_native_count_credential(self, ps: Any, route: Any) -> bool:
+        """Return True when a request can authenticate to an upstream count endpoint."""
+        raw_headers = dict(self.headers)
+        filtered = {
+            k: v
+            for k, v in raw_headers.items()
+            if not (str(k).lower() == "authorization" and _is_proxy_credential(str(v)))
+        }
+        if _creds_client_has_credentials(filtered):
+            return True
+        return self._has_configured_upstream_credential(ps, route)
+
+    def _handle_count_tokens(self) -> None:
+        """Handle POST /v1/messages/count_tokens — local estimate or native forwarding.
+
+        Mode is controlled by ``X-TokenPak-Count-Mode`` header or
+        ``TOKENPAK_NATIVE_COUNT_TOKENS`` env var (default ``local``):
+        - ``local``: compute locally without upstream I/O; label response with
+          ``X-TokenPak-Token-Count-Source: local-estimate`` and ``X-TokenPak-Token-Counter``.
+        - ``native``: always forward to upstream Anthropic (preserving query string,
+          headers, errors, and vendor isolation); label 2xx responses with
+          ``X-TokenPak-Token-Count-Source: provider``.
+        - ``auto``: forward natively when upstream Anthropic credentials or a custom
+          provider route are present; otherwise fall back to clearly labelled
+          ``local-estimate``. Wrong-vendor credentials always fail closed with 400;
+          unexpected credential-router failures fail closed with 500 rather than
+          silently substituting a local estimate.
+        """
+        ps = getattr(self, "_ps", None)
+        raw_path = getattr(self, "path", "")
+        if ps is not None and raw_path:
+            try:
+                count_mode = resolve_count_tokens_mode(self.headers)
+            except ValueError as exc:
+                self._send_policy_refusal(400, "invalid_count_mode", str(exc))
+                return
+            if count_mode in ("native", "auto"):
+                try:
+                    route = ps.router.route(raw_path, dict(self.headers))
+                except ValueError as exc:
+                    self._send_route_error(exc)
+                    return
+                if count_mode == "native":
+                    should_forward = True
+                else:
+                    try:
+                        should_forward = self._has_native_count_credential(ps, route)
+                    except Exception as exc:
+                        log_safely(
+                            logger.warning,
+                            "tokenpak.proxy: credential resolution failed during auto count_tokens (%s)",
+                            type(exc).__name__,
+                        )
+                        self._send_policy_refusal(
+                            500,
+                            "credential_resolution_error",
+                            "Failed to inspect configured credentials for native token counting.",
+                        )
+                        return
+                if should_forward:
+                    if ps.shutdown.is_shutting_down:
+                        self._send_503_shutdown()
+                        return
+                    self._proxy_to(route.full_url, "POST")
+                    return
+
         from tokenpak.proxy._request_text import has_request_content
         from tokenpak.proxy.forecast_endpoint import count_request_tokens
         from tokenpak.proxy.token_cache import counter_name
@@ -6400,7 +7050,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp)))
-        self.send_header("X-TokenPak-Token-Counter", counter_name())
+        self.send_header(TOKEN_COUNTER_HEADER, counter_name())
+        self.send_header(TOKEN_COUNT_SOURCE_HEADER, "local-estimate")
         self.end_headers()
         self.wfile.write(resp)
 
@@ -6413,7 +7064,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         ``forecast_endpoint``.
         """
         from tokenpak.proxy._request_text import has_request_content
-        from tokenpak.proxy.config import MONITOR_DB
         from tokenpak.proxy.forecast_endpoint import build_calibrated_request_forecast
         from tokenpak.proxy.request_pipeline import _resolve_session_id
         from tokenpak.proxy.token_cache import counter_name
@@ -6440,7 +7090,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         try:
             session_id = _resolve_session_id(self.headers, "").strip()
-            result = build_calibrated_request_forecast(payload, MONITOR_DB, session_id=session_id)
+            result = build_calibrated_request_forecast(
+                payload, _handler_monitor_db_path(self), session_id=session_id
+            )
         except Exception as exc:
             _send_err(f"forecast error: {exc}")
             return
@@ -6463,7 +7115,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         above win. No upstream calls or API key required.
         """
         from tokenpak.proxy._request_text import has_request_content
-        from tokenpak.proxy.config import MONITOR_DB
         from tokenpak.proxy.request_pipeline import _resolve_session_id
         from tokenpak.proxy.reroute import (
             checked_decision,
@@ -6471,6 +7122,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             load_reroute_config,
         )
         from tokenpak.proxy.token_cache import counter_name
+
+        MONITOR_DB = _handler_monitor_db_path(self)
 
         def _send_err(msg: str) -> None:
             body = json.dumps({"error": {"type": "invalid_request_error", "message": msg}}).encode()
@@ -6550,6 +7203,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     decision, payload, build=False, request_text=request_text
                 )
             result = decision.to_dict()
+            pak_dict = result.get("tip_handoff_pak")
+            if isinstance(pak_dict, dict):
+                from tokenpak.protocol._handoff_limits import requires_authorization_export
+
+                if requires_authorization_export(pak_dict):
+                    result.pop("tip_handoff_pak", None)
+                    result["authorization_required"] = True
+                    result["pak_omitted_reason"] = "authorization_export_gate_required"
+                    result["reroute_metadata"] = pak_dict.get("reroute_metadata")
+                else:
+                    result["authorization_required"] = False
         except Exception as exc:
             _send_err(f"reroute evaluation error: {type(exc).__name__}")
             return
@@ -6699,10 +7363,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     def _dashboard_summary(self) -> dict[str, object]:
         from tokenpak.proxy._dashboard_summary import window_hours, window_totals
-        from tokenpak.proxy.config import MONITOR_DB
 
         ps = self._ps
-        db_path = str(MONITOR_DB if ps.monitor is None else ps.monitor.db_path)
+        db_path = _handler_monitor_db_path(self)
         return window_totals(db_path, window_hours(self.path), ps.session["start_time"])
 
     def _handle_metrics_dashboard(self) -> None:
@@ -7375,6 +8038,19 @@ class _AsyncBackgroundTaskThread:
         self._loop = None
 
 
+def _handler_monitor_db_path(handler: object) -> str:
+    """Resolve the active monitor DB for a proxy handler or standalone direct-handler fixture."""
+    ps = getattr(handler, "_ps", None)
+    if ps is not None:
+        return ps._active_monitor_db_path()
+    monitor = getattr(handler, "monitor", None)
+    if monitor is not None and getattr(monitor, "db_path", None) is not None:
+        return str(monitor.db_path)
+    from tokenpak.proxy import config as _proxy_cfg
+
+    return str(_proxy_cfg.MONITOR_DB)
+
+
 class ProxyServer:
     """
     TokenPak HTTP proxy server.
@@ -7533,6 +8209,7 @@ class ProxyServer:
         self.monitor: _DbMonitor | None = None
         self._ledger_fault: Exception | None = None  # Why ``monitor`` is None.
         self._ledger_doubt: Path | None = None  # An unreadable file that can be the current one.
+        self._ledger_lock = threading.RLock()
         self._ledger_wait_ended = threading.Event()
         problem = self._open_ledger()
         if problem:
@@ -7641,6 +8318,7 @@ class ProxyServer:
                         "in-flight execution plan(s) interrupted by a "
                         "previous proxy restart."
                     )
+                _erase_expired_holds()
                 server = _ThreadedHTTPServer((self.host, self.port), _ProxyHandler)
             except Exception:
                 self._lifecycle_state = "start_failed"
@@ -7992,24 +8670,41 @@ class ProxyServer:
             raise guard_error
         self._lifecycle_state = "stopped"
 
-    def _open_ledger(self) -> str:
+    def _open_ledger(self, *, preserve_on_error: bool = False) -> str:
         """Open the request ledger. Return the problem, or an empty text."""
-        try:
-            from tokenpak import _paths
-            from tokenpak.proxy.config import MONITOR_DB
+        with self._ledger_lock:
+            try:
+                from tokenpak import _paths
+                from tokenpak.proxy import config as _proxy_cfg
 
-            doubt = _paths._doubtful_monitor_db()  # Before a new file is made.
-            self.monitor = _DbMonitor(MONITOR_DB)
-        except Exception as exc:
-            self._ledger_fault = exc
-            return str(exc) or type(exc).__name__
-        self._ledger_doubt = doubt
+                if "MONITOR_DB" in _proxy_cfg.__dict__:
+                    # Explicit override patched directly on proxy.config (for example in tests).
+                    db_path = str(_proxy_cfg.__dict__["MONITOR_DB"])
+                    doubt = _paths._doubtful_monitor_db()
+                else:
+                    # Resolve write target and any earlier unreadable candidate atomically in ONE pass.
+                    target, doubt = _paths._resolve_monitor_db_for_write()
+                    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    db_path = str(target)
+                monitor = _DbMonitor(db_path)
+            except Exception as exc:
+                keep_fallback = preserve_on_error or (
+                    self.monitor is not None and self._ledger_doubt is not None
+                )
+                if not keep_fallback:
+                    self.monitor = None
+                    self._ledger_fault = exc
+                    self._ledger_doubt = None
+                return str(exc) or type(exc).__name__
+            self.monitor = monitor
+            self._ledger_fault = None
+            self._ledger_doubt = doubt
         if doubt is not None:
             logger.warning(
                 "The usage database %s cannot be read. TokenPak records in %s, and requests "
                 "with a session cap or rolling cap that you set are refused.",
                 doubt,
-                self.monitor.db_path,
+                monitor.db_path,
             )
         return ""
 
@@ -8017,26 +8712,56 @@ class ProxyServer:
         """Choose the ledger again when the unreadable file is repaired or gone."""
         from tokenpak import _paths
 
-        if self._ledger_doubt and not _paths._is_unreadable_monitor_db(self._ledger_doubt):
-            self._open_ledger()
+        with self._ledger_lock:
+            doubt = self._ledger_doubt
+        if doubt and not _paths._is_unreadable_monitor_db(doubt):
+            self._open_ledger(preserve_on_error=True)
+
+    def _ledger_snapshot(self) -> tuple[str | None, Callable[[], Exception | None]]:
+        """Capture an immutable (ledger_path, recording_fault_fn) snapshot for ONE request.
+
+        Binds the request's ledger path and any uncertainty/open fault at request start
+        so concurrent ledger recovery on another request cannot clear ``_ledger_doubt``
+        while this request still points at a fallback ledger.
+        """
+        with self._ledger_lock:
+            db_path = getattr(self.monitor, "db_path", None)
+            ledger_fault = self._ledger_fault
+            ledger_doubt = self._ledger_doubt
+
+        def _fault() -> Exception | None:
+            from tokenpak.proxy.monitor import recording_fault
+            from tokenpak.proxy.tokenpak_guard.session_state import doubt_error
+
+            if db_path is None:
+                return ledger_fault
+            if ledger_doubt is not None:
+                return doubt_error(ledger_doubt)
+            return recording_fault(db_path)
+
+        return db_path, _fault
+
+    def _active_monitor_db_path(self) -> str:
+        """Return the already-open ledger path without re-probing/staging on every request."""
+        with self._ledger_lock:
+            if self.monitor is not None:
+                return str(self.monitor.db_path)
+        from tokenpak.proxy import config as _proxy_cfg
+
+        return str(_proxy_cfg.MONITOR_DB)
 
     def _recording_fault(self) -> Exception | None:
         """Why the spend of requests is not recorded or not known, or None."""
-        from tokenpak.proxy.monitor import recording_fault
-        from tokenpak.proxy.tokenpak_guard.session_state import doubt_error
-
-        if self.monitor is None:
-            return self._ledger_fault
-        if self._ledger_doubt is not None:
-            return doubt_error(self._ledger_doubt)
-        return recording_fault(self.monitor.db_path)
+        _db_path, fault_fn = self._ledger_snapshot()
+        return fault_fn()
 
     def _wait_for_ledger(self) -> None:
         """``tokenpak cleanup`` can hold the ledger for some time while it rewrites it."""
         while not self._ledger_wait_ended.wait(_LEDGER_RETRY_S):
             if not self._open_ledger():
                 if self._ledger_wait_ended.is_set():
-                    self.monitor = None  # The proxy has stopped in the meantime.
+                    with self._ledger_lock:
+                        self.monitor = None  # The proxy has stopped in the meantime.
                     return
                 logger.warning("The request ledger is open. TokenPak records requests again.")
                 return

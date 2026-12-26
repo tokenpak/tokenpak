@@ -103,7 +103,11 @@ def assert_no_secret(tmp_path: Path, *texts: object) -> None:
 
 
 @pytest.fixture(autouse=True)
-def fresh_memory():
+def fresh_memory(monkeypatch):
+    # These tests verify Session Reroute handoff credential checks on requests
+    # that pass outbound DLP; default to explicit warn mode unless a test sets
+    # another DLP mode (or clears it to test the fail-closed block default).
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")
     server._log_omission.cache_clear()
 
 
@@ -112,7 +116,10 @@ def modes(monkeypatch):
     def set_modes(mode, dlp):
         if mode:
             monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
-        if dlp == "disabled":
+        if dlp == "default":
+            monkeypatch.delenv("TOKENPAK_DLP_MODE", raising=False)
+            monkeypatch.delenv("TOKENPAK_DLP_ENABLED", raising=False)
+        elif dlp == "disabled":
             monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "0")
         elif dlp:
             monkeypatch.setenv("TOKENPAK_DLP_MODE", dlp)
@@ -125,7 +132,7 @@ def assert_omitted(error: dict) -> None:
     assert error["topic_drift"]["new_files"] == error["topic_drift"]["history_files"] == []
 
 
-@pytest.mark.parametrize("dlp", [None, "warn", "redact", "block", "disabled"])
+@pytest.mark.parametrize("dlp", ["default", "warn", "redact", "block", "disabled"])
 @pytest.mark.parametrize("mode", [None, "advise", "enforce"])
 @pytest.mark.parametrize("request_body", [PIVOT, SAME, CLEAN], ids=["pivot", "same_topic", "clean"])
 def test_a_live_request_leaves_no_credential(
@@ -135,7 +142,7 @@ def test_a_live_request_leaves_no_credential(
     answer = recording_proxy.send("POST", "/v1/messages", request_body, SESSION)
     listed = recording_proxy.send("GET", "/v1/paks/handoffs")
     clean = request_body is CLEAN
-    refused = dlp in ("redact", "block") and not clean
+    refused = dlp in ("default", "redact", "block") and not clean
     assert answer.status == (403 if refused else 402 if mode == "enforce" else 200)
     assert len(recording_proxy.received) == (answer.status == 200)
     assert_no_secret(tmp_path, answer.body.decode(), answer.headers, listed.body.decode())
@@ -900,10 +907,6 @@ def assert_no_handoff(request_body, **options) -> None:
         "Use api_key=k8s1client.token, api_key=process.env.OAUTH2CLIENT1 and api_key=get_key2024x()",
         "Rename api_key=stripe_test_key_v2, bearer base64url-encoded and bearer oauth2-proxy-config",
         "if api_key:\n    connect2(api_key=settings.api_key_v2)",
-        "Send the report to jane.doe" + "@example.com and call 555-010-4477",
-        "Write to sk-architecture2026workshop" + "@example.org",
-        "Contact: sk-architecture2026workshop"
-        + "@example.org or <sk-team2026architecture@example.org>",
     ],
 )
 def test_ordinary_text_is_kept(text):
@@ -911,6 +914,27 @@ def test_ordinary_text_is_kept(text):
     assert text in decision.seed_prompt
     names = decision.tip_handoff_pak["reroute_metadata"]["topic_drift"]["new_files"]
     assert all(name in names for name in ("task-instructions.md",) if name in text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Send the report to jane.doe" + "@example.com and call 555-010-4477",
+        "Write to sk-architecture2026workshop" + "@example.org",
+        "Contact: sk-architecture2026workshop"
+        + "@example.org or <sk-team2026architecture@example.org>",
+    ],
+)
+def test_contact_pii_does_not_omit_handoff_but_redacts_and_confirms(text):
+    """Email/phone alone do not trigger credential omission (including sk- addresses),
+    while the seed redacts personal contact details and asks to confirm the recipient."""
+    decision = decide(body("Switch gears: " + text))
+    assert OMITTED not in decision.reasons
+    assert decision.seed_prompt is not None
+    assert "example.com" not in decision.seed_prompt and "example.org" not in decision.seed_prompt
+    assert "555-010-4477" not in decision.seed_prompt
+    assert "[REDACTED:" in decision.seed_prompt
+    assert "confirm the recipient" in decision.seed_prompt.lower()
 
 
 @pytest.fixture
@@ -1081,8 +1105,20 @@ def test_an_error_about_a_number_names_the_field_only(recording_proxy, field):
 def test_a_directive_is_not_part_of_the_task():
     decision = decide(body('[TPK: reason="rotate it later" note=x] Switch gears: edit app.py'))
     assert decision.tip_handoff_pak["reroute_metadata"]["next_task"] == "Switch gears: edit app.py"
-    only = decide(body("[TPK: note=x]"))
-    assert only.tip_handoff_pak["reroute_metadata"]["next_task"] == ""
+    # A trailing directive alone does not erase the substantive task of earlier turns.
+    only_trailing = decide(body("[TPK: note=x]"))
+    assert "[TPK:" not in only_trailing.seed_prompt
+    assert only_trailing.tip_handoff_pak["reroute_metadata"]["next_task"].startswith(WORK.strip())
+    # When the conversation contains only a directive and no visible task, next_task is empty.
+    bare = decide(
+        {
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 50,
+            "messages": [{"role": "user", "content": "[TPK: note=x]"}],
+        },
+        history_tokens_override=80_000,
+    )
+    assert bare.tip_handoff_pak["reroute_metadata"]["next_task"] == ""
 
 
 def test_short_values_cost_no_scan_of_their_own(monkeypatch):

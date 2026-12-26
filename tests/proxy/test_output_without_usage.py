@@ -439,7 +439,6 @@ NO_ANSWER = {
     "responses error": (RESPONSES, True, sse({"type": "response.created"}, FAILED)),
     "chat error": (CHAT, True, sse({"error": {"message": "overloaded"}})),
     "whole error": (CHAT, False, b'{"error": {"message": "no such model"}}'),
-    "count": (RESPONSES + "/input_tokens", False, b'{"input_tokens": 1000}'),
 }
 
 
@@ -463,6 +462,24 @@ def test_an_error_in_place_of_an_answer_has_no_input_estimate(name, world):
         )
     assert counted < 10, "the simple count of the proxy"
     assert cached == 0
+
+
+def test_a_token_count_is_not_recorded_as_a_model_request(world):
+    answer = b'{"input_tokens": 1000}'
+    world.give([answer], "application/json")
+    url = RESPONSES + "/input_tokens"
+    with closing(ask(world.port, url, False, instructions=TEXT, input=[HELLO])) as client:
+        # Read to the end of the connection, and not only of the answer. The proxy closes
+        # it when the request is complete, so a row of the count would be here before the
+        # row of the model request after it.
+        assert client.getresponse().fp.read() == answer
+    answer = json.dumps(RESPONSE_WHOLE).encode()
+    world.give([answer], "application/json")
+    with closing(ask(world.port, RESPONSES, False, instructions=TEXT, input=[HELLO])) as client:
+        assert client.getresponse().read() == answer
+    assert world.rows() == [(1000, None, "local_usage_rate_estimate", 1)]
+    with closing(sqlite3.connect(world.ledger)) as connection:
+        assert connection.execute("SELECT endpoint FROM requests").fetchall() == [(RESPONSES,)]
 
 
 def test_an_error_after_a_part_of_the_answer_has_all_input(world):

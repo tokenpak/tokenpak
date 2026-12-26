@@ -9,7 +9,11 @@ contexts that don't import the full proxy stack (e.g. unit tests, the
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Literal, Optional
+
+if _TYPE_CHECKING:
+    from .usage_anchor import _Question
 
 # ---------------------------------------------------------------------------
 # Estimator output
@@ -75,13 +79,16 @@ class PendingRequest:
     model: str
     projected_tokens: int
     projected_cost_usd: float
-    raw_request_blob: bytes  # gzipped original body — replay verbatim
+    raw_request_blob: bytes  # decompressed original body (gzipped in SQLite) — replay verbatim
     raw_request_headers: dict[str, str]  # forwarded as-is on replay (auth etc.)
     target_url: str  # provider URL to replay to
-    status: Literal["pending", "consumed", "discarded", "expired", "retired"] = "pending"
+    status: Literal["pending", "consumed", "discarded", "expired", "retired", "transferred"] = (
+        "pending"
+    )
     projected_input_tokens: Optional[int] = None
     block_response: Optional[bytes] = None
     held_route: str = ""  # empty if an earlier version stored it
+    _expired_question: Optional[_Question] = field(default=None, init=False, repr=False)
 
 
 # ---------------------------------------------------------------------------

@@ -91,9 +91,9 @@ from .contracts import (
 )
 from .estimator import estimate as run_estimate
 from .intent import Intent, approval_fingerprint, approval_turn, has_human_text, parse_intent
-from .pending import PendingStore, hash_request
+from .pending import HoldDataError, PendingStore, hash_request
 from .policy import SpendGuardConfig, decide, load_config
-from .usage_anchor import project_or_none, reply_start
+from .usage_anchor import _Question, project_or_none, reply_start
 
 if TYPE_CHECKING:
     from .request_accounting import RequestAccounting
@@ -245,7 +245,7 @@ class InboundGuardContext:
     deferred_cancel: bool = False
     resent_hold: bool = False
     cross_merged_directive: Optional[TIPDirective] = None
-    cross_merged_held_blob: bytes = b""
+    cross_merged_held_blob: bytes | _Question = b""
 
 
 @dataclass(frozen=True)
@@ -258,6 +258,54 @@ class InboundGuardResult:
 
     outcome: Optional[GuardOutcome] = None
     context: Optional[InboundGuardContext] = None
+
+
+def _cancel_incomplete_outcome(reason: str, *, pending_id: Optional[str] = None) -> GuardOutcome:
+    """Fail-closed HTTP 402 outcome when session cancellation or revocation is incomplete."""
+    return GuardOutcome(
+        kind="block",
+        response_body=json.dumps(
+            {
+                "error": {
+                    "type": "tokenpak_guard_cancel_incomplete",
+                    "reason": reason,
+                    "pending_id": pending_id,
+                    "message": (
+                        "Cannot cleanly cancel: revocation was incomplete or an "
+                        "unreadable open hold remains in this session."
+                    ),
+                }
+            }
+        ).encode("utf-8"),
+        http_status=402,
+        pending_id=pending_id,
+        audit_event="cancel_incomplete",
+    )
+
+
+def _already_settled_outcome(reason: str, pending_id: str) -> GuardOutcome:
+    """Local answer to a cancellation after another transition settled the hold.
+
+    HTTP 402 (not 409, which SDKs auto-retry into a false cancel).
+    """
+    return GuardOutcome(
+        kind="block",
+        response_body=json.dumps(
+            {
+                "error": {
+                    "type": "tokenpak_guard_hold_already_settled",
+                    "reason": reason,
+                    "pending_id": pending_id,
+                    "message": (
+                        "Held request was already transferred or settled and cannot be cancelled."
+                    ),
+                }
+            }
+        ).encode("utf-8"),
+        http_status=402,
+        pending_id=pending_id,
+        audit_event="cancel_race",
+    )
 
 
 def _resolve_pending_step(
@@ -319,16 +367,25 @@ def _resolve_pending_step(
                 False,
             )
         reply_hash = directive_turn or approval_fingerprint(forward_body)
+        expired = existing_pending.expires_at <= time.time()
+        if tip_directive is not None and tip_directive.estimate_only:
+            # An estimate changes nothing: "no" or "cancel" with it does not end the hold.
+            # Admission answers with the estimate of the held request, as for "yes", and
+            # with the one of this request when the held bytes are gone.
+            if expired:
+                return None, forward_body, None, None, "", tip_directive, "", False
+            if intent == Intent.NEGATIVE or tip_directive.cancel:
+                held_body = existing_pending.raw_request_blob
+                return None, held_body, existing_pending, None, "", tip_directive, "", True
         approving = intent == Intent.POSITIVE or (
             tip_directive is not None
             and (tip_directive.allow_scope or tip_directive.bypass)
             and intent != Intent.NEGATIVE
         )
-        expired = existing_pending.expires_at <= time.time()
         if not _tip_acts(tip_directive) and (
             resent
             or existing_pending.request_hash == request_hash
-            or approval_turn(existing_pending.raw_request_blob) == approval_turn(forward_body)
+            or _held_turn(existing_pending) == approval_turn(forward_body)
         ):
             # The held request itself, resent after the anti-loop window or
             # after a transform (e.g. DLP redact) altered the held blob, or a
@@ -374,8 +431,61 @@ def _resolve_pending_step(
             late_reply_hash = reply_hash
         elif expired:
             if intent == Intent.NEGATIVE:
-                store.discard(existing_pending.pending_id)
-                approvals.revoke_session(session_scope_key, approval_key, session_id=session_id)
+                c_ok, c_reason, _ = store._cancel_hold(
+                    existing_pending.pending_id,
+                    revoke_session_approvals=True,
+                    require_open_transition=True,
+                    reply_revoke_scope=(session_scope_key, approval_key),
+                )
+                if not c_ok and c_reason not in (
+                    "corrupted_hold_headers",
+                    "corrupted_session_hold_headers",
+                    "corrupt_expires_at",
+                ):
+                    _audit(
+                        cfg,
+                        "cancel_race",
+                        session_id,
+                        decision_str="cancel_race",
+                        reason=f"pending_intent_cancel_race:{c_reason}",
+                        pending_id=existing_pending.pending_id,
+                        projected_tokens=existing_pending.projected_tokens,
+                        tip=tip_directive,
+                    )
+                    return (
+                        _already_settled_outcome(c_reason, existing_pending.pending_id),
+                        forward_body,
+                        None,
+                        None,
+                        "",
+                        tip_directive,
+                        "",
+                        False,
+                    )
+                if not c_ok or store._has_corrupt_open_hold(session_id):
+                    inc_reason = c_reason if not c_ok else "corrupt_open_hold_in_session"
+                    _audit(
+                        cfg,
+                        "revocation_incomplete",
+                        session_id,
+                        decision_str="block",
+                        reason=inc_reason,
+                        pending_id=existing_pending.pending_id,
+                        projected_tokens=existing_pending.projected_tokens,
+                        tip=tip_directive,
+                    )
+                    return (
+                        _cancel_incomplete_outcome(
+                            inc_reason, pending_id=existing_pending.pending_id
+                        ),
+                        forward_body,
+                        None,
+                        None,
+                        "",
+                        tip_directive,
+                        "",
+                        False,
+                    )
                 return (
                     GuardOutcome(
                         kind="cancel",
@@ -408,6 +518,67 @@ def _resolve_pending_step(
             outcome = None
         elif expired:
             outcome = None  # Expired bytes are never replayed.
+        elif intent == Intent.NEGATIVE:
+            c_ok, c_reason, _ = store._cancel_hold(
+                existing_pending.pending_id,
+                revoke_session_approvals=True,
+                require_open_transition=True,
+                reply_revoke_scope=(session_scope_key, approval_key),
+            )
+            if not c_ok and c_reason not in (
+                "corrupted_hold_headers",
+                "corrupted_session_hold_headers",
+                "corrupt_expires_at",
+            ):
+                _audit(
+                    cfg,
+                    "cancel_race",
+                    session_id,
+                    decision_str="cancel_race",
+                    reason=f"pending_intent_cancel_race:{c_reason}",
+                    pending_id=existing_pending.pending_id,
+                    projected_tokens=existing_pending.projected_tokens,
+                    tip=tip_directive,
+                )
+                return (
+                    _already_settled_outcome(c_reason, existing_pending.pending_id),
+                    forward_body,
+                    None,
+                    None,
+                    "",
+                    tip_directive,
+                    "",
+                    False,
+                )
+            if not c_ok or store._has_corrupt_open_hold(session_id):
+                inc_reason = c_reason if not c_ok else "corrupt_open_hold_in_session"
+                _audit(
+                    cfg,
+                    "revocation_incomplete",
+                    session_id,
+                    decision_str="block",
+                    reason=inc_reason,
+                    pending_id=existing_pending.pending_id,
+                    projected_tokens=existing_pending.projected_tokens,
+                    tip=tip_directive,
+                )
+                return (
+                    _cancel_incomplete_outcome(inc_reason, pending_id=existing_pending.pending_id),
+                    forward_body,
+                    None,
+                    None,
+                    "",
+                    tip_directive,
+                    "",
+                    False,
+                )
+            outcome = GuardOutcome(
+                kind="cancel",
+                response_body=build_cancelled(existing_pending),
+                http_status=200,
+                pending_id=existing_pending.pending_id,
+                audit_event="cancel",
+            )
         else:
             outcome = resolve_pending(
                 store=store,
@@ -422,8 +593,6 @@ def _resolve_pending_step(
                 },
             )
         if outcome is not None:
-            if outcome.kind == "cancel":
-                approvals.revoke_session(session_scope_key, approval_key, session_id=session_id)
             write = partial(
                 _audit,
                 cfg,
@@ -505,7 +674,13 @@ def _inbound_hold(
             return None, False, *reply
     elif approvals.reply_used(scope_key(session_id, model, headers), _question(hold, body)):
         return hold, True, *_strip_inbound(body, hold, 0)
-    return hold, False, *_strip_inbound(body, hold, reply_start(body, hold.raw_request_blob))
+    return (
+        hold,
+        False,
+        *_strip_inbound(
+            body, hold, reply_start(body, hold._expired_question or hold.raw_request_blob)
+        ),
+    )
 
 
 def _approves(tip: Optional[TIPDirective], stripped: bytes, reply_at: int) -> bool:
@@ -545,7 +720,7 @@ def _strip_inbound(
     except Exception as e:
         failure = type(e).__name__
     _log_failure("TIP header parse", failure)
-    return tip_directive, forward_body, reply_at
+    return _estimate_alone(tip_directive), forward_body, reply_at
 
 
 @dataclass(frozen=True)
@@ -572,6 +747,19 @@ class _EvaluatorBodies:
     released: list[str] = field(default_factory=list)
     control: Optional[bytes] = field(default=None, repr=False)
 
+    @property
+    def is_estimate(self) -> bool:
+        """Whether the request only asks for an estimate, so nothing may be sent or saved."""
+        tip = self.limits.tip_directive
+        return tip is not None and tip.estimate_only
+
+    @property
+    def is_control(self) -> bool:
+        """Whether the request answers a hold or asks for an estimate."""
+        return self.is_estimate or (
+            self.held is not None and (self.expected is not None or self.local_reply)
+        )
+
     def after_strip(self, original: bytes, transformed: bytes) -> _EvaluatorBodies:
         """Keep a control reply private to the built-in evaluator for this hold.
 
@@ -579,12 +767,11 @@ class _EvaluatorBodies:
         Only the scanned, transformed body and an approved hold are candidates
         for forwarding. The original provides the directive and reply identity.
         """
-        use_control = self.held is not None and (self.expected is not None or self.local_reply)
         return replace(
             self,
             stripped=transformed,
             expected=self.expected if self.held is not None else None,
-            control=original if use_control else None,
+            control=original if self.is_control else None,
         )
 
     def run(
@@ -738,44 +925,136 @@ def prepare_inbound(
     # continues to Phase 2, defer revocation to Phase 3 so a DLP/Reroute
     # refusal still mutates zero guard state.
     deferred_cancel = False
-    if tip_directive is not None and tip_directive.cancel:
+    if tip_directive is not None and tip_directive.cancel and not tip_directive.estimate_only:
         existing = existing_pending
         if not subagent and existing is None:
             existing = store.latest_hold(session_id, headers=headers)
             if existing is None:
                 existing = store.latest_hold(session_id, model=model, headers={})
         if not resent and (existing or tip_directive.bare):
+            cancel_lost_race = False
+            cancel_race_reason = ""
+            cancel_incomplete = False
+            cancel_incomplete_reason = ""
             if not subagent:
-                approvals.revoke_session(session_scope_key, approval_key, session_id=session_id)
-                if existing:
-                    store.discard(existing.pending_id)
-                store.discard_expired(session_id, keep_id=existing.pending_id if existing else "")
-            _audit(
-                cfg,
-                "cancel",
-                session_id,
-                decision_str="cancel",
-                reason="tip_directive_cancel",
-                pending_id=existing.pending_id if existing else "",
-                projected_tokens=existing.projected_tokens if existing else 0,
-                tip=tip_directive,
-            )
-            return InboundGuardResult(
-                outcome=GuardOutcome(
-                    kind="cancel",
-                    response_body=build_cancelled(existing),
-                    http_status=200,
-                    pending_id=existing.pending_id if existing else None,
-                    audit_event="cancel",
+                if existing is not None:
+                    c_ok, c_reason, _ = store._cancel_hold(
+                        existing.pending_id,
+                        revoke_session_approvals=True,
+                        require_open_transition=True,
+                        reply_revoke_scope=(session_scope_key, approval_key),
+                    )
+                    if not c_ok and c_reason not in (
+                        "corrupted_hold_headers",
+                        "corrupted_session_hold_headers",
+                        "corrupt_expires_at",
+                    ):
+                        cancel_lost_race = True
+                        cancel_race_reason = c_reason
+                    else:
+                        if not c_ok:
+                            cancel_incomplete = True
+                            cancel_incomplete_reason = c_reason
+                        elif store._has_corrupt_open_hold(session_id):
+                            cancel_incomplete = True
+                            cancel_incomplete_reason = "corrupt_open_hold_in_session"
+                        if not cancel_incomplete:
+                            store.discard_expired(session_id, keep_id=existing.pending_id)
+                else:
+                    corrupted = approvals.revoke_session(
+                        session_scope_key, approval_key, session_id=session_id
+                    )
+                    if store._has_corrupt_open_hold(session_id):
+                        cancel_incomplete = True
+                        cancel_incomplete_reason = "corrupt_open_hold_in_session"
+                    elif corrupted > 0:
+                        cancel_incomplete = True
+                        cancel_incomplete_reason = "corrupted_session_hold_headers"
+                    if not cancel_incomplete:
+                        store.discard_expired(session_id, keep_id="")
+            if cancel_lost_race:
+                _audit(
+                    cfg,
+                    "cancel_race",
+                    session_id,
+                    decision_str="cancel_race",
+                    reason=f"tip_directive_cancel:{cancel_race_reason}",
+                    pending_id=existing.pending_id if existing else "",
+                    projected_tokens=existing.projected_tokens if existing else 0,
+                    tip=tip_directive,
                 )
-            )
+                if tip_directive.bare and existing is not None:
+                    return InboundGuardResult(
+                        outcome=_already_settled_outcome(cancel_race_reason, existing.pending_id)
+                    )
+                if not subagent:
+                    deferred_cancel = True
+                tip_directive = _without_approval(tip_directive)
+                spent.append(True)
+            elif cancel_incomplete:
+                _audit(
+                    cfg,
+                    "revocation_incomplete",
+                    session_id,
+                    decision_str="block",
+                    reason=cancel_incomplete_reason,
+                    pending_id=existing.pending_id if existing else "",
+                    projected_tokens=existing.projected_tokens if existing else 0,
+                    tip=tip_directive,
+                )
+                return InboundGuardResult(
+                    outcome=_cancel_incomplete_outcome(
+                        cancel_incomplete_reason,
+                        pending_id=existing.pending_id if existing else None,
+                    )
+                )
+            else:
+                _audit(
+                    cfg,
+                    "cancel",
+                    session_id,
+                    decision_str="cancel",
+                    reason="tip_directive_cancel",
+                    pending_id=existing.pending_id if existing else "",
+                    projected_tokens=existing.projected_tokens if existing else 0,
+                    tip=tip_directive,
+                )
+                return InboundGuardResult(
+                    outcome=GuardOutcome(
+                        kind="cancel",
+                        response_body=build_cancelled(existing),
+                        http_status=200,
+                        pending_id=existing.pending_id if existing else None,
+                        audit_event="cancel",
+                    )
+                )
         if not subagent:
             deferred_cancel = True
         tip_directive = _without_approval(tip_directive)
         spent.append(True)
 
-    if not subagent and existing_pending is None and parse_intent(forward_body) == Intent.NEGATIVE:
+    if (
+        not subagent
+        and existing_pending is None
+        and not _estimate_only(tip_directive)
+        and parse_intent(forward_body) == Intent.NEGATIVE
+    ):
         existing_pending = store.latest_hold(session_id, model=model, headers={})
+        if existing_pending is None and store._has_corrupt_open_hold(session_id):
+            approvals.revoke_session(session_scope_key, approval_key, session_id=session_id)
+            _audit(
+                cfg,
+                "revocation_incomplete",
+                session_id,
+                decision_str="block",
+                reason="corrupt_open_hold_in_session",
+                pending_id="",
+                projected_tokens=0,
+                tip=tip_directive,
+            )
+            return InboundGuardResult(
+                outcome=_cancel_incomplete_outcome("corrupt_open_hold_in_session", pending_id=None)
+            )
 
     # Read-only directive turn-dedup check in Phase 1 (commits strictly in
     # Phase 3). For persistent grants (`15m`/`session`), defer the `used &&
@@ -931,12 +1210,17 @@ def resolve_cross_model_hold(
     session_scope_key = scope_key(session_id, "", headers)
 
     model_pending = store.latest_hold(session_id, model=final_model, headers=headers)
-    if model_pending is None and parse_intent(ctx.forward_body) == Intent.NEGATIVE:
+    if (
+        model_pending is None
+        and not _estimate_only(ctx.tip_directive)
+        and parse_intent(ctx.forward_body) == Intent.NEGATIVE
+    ):
         model_pending = store.latest_hold(session_id, model=final_model, headers={})
     if model_pending is None:
         return InboundGuardResult(context=ctx)
 
-    reply_at = reply_start(ctx.raw_body, model_pending.raw_request_blob)
+    held_question = model_pending._expired_question or model_pending.raw_request_blob
+    reply_at = reply_start(ctx.raw_body, held_question)
     resent = approvals.reply_used(approval_key, _question(model_pending, ctx.raw_body))
     if resent:
         reply_at = 0
@@ -944,7 +1228,7 @@ def resolve_cross_model_hold(
     inbound_fwd = ctx.forward_body
     tip_directive = ctx.tip_directive
     cross_merged_directive: Optional[TIPDirective] = None
-    cross_merged_held_blob = b""
+    cross_merged_held_blob: bytes | _Question = b""
     if reply_at:
         try:
             from .tip_header import parse_and_strip_tip_header
@@ -954,7 +1238,8 @@ def resolve_cross_model_hold(
                 tip_directive = merged_dir
                 inbound_fwd = merged_fwd
                 cross_merged_directive = merged_dir
-                cross_merged_held_blob = model_pending.raw_request_blob
+                cross_merged_held_blob = held_question
+                tip_directive = _estimate_alone(merged_dir)
             else:
                 tip_directive = None
                 inbound_fwd = ctx.forward_body
@@ -970,7 +1255,7 @@ def resolve_cross_model_hold(
                     first, _ = parse_and_strip_tip_header(ctx.raw_body)
                     stripped = ctx.forward_body
                 if first is not None and not first.cancel:
-                    reply_at, tip_directive, inbound_fwd = 0, first, stripped
+                    reply_at, tip_directive, inbound_fwd = 0, _estimate_alone(first), stripped
         except Exception:
             pass
 
@@ -1422,7 +1707,7 @@ def _admit_final(
     _commit_cancel(ctx, approvals, final_model)
     if ctx.expired_to_discard:
         store.discard(ctx.expired_to_discard)
-    if not subagent:
+    if not subagent and not _estimate_only(tip_directive):
         keep_id = (
             scope_replay.pending_id
             if scope_replay is not None
@@ -1580,10 +1865,20 @@ def _admit_final(
             admission_ticket = None
 
     try:
-        from .rolling_caps import check_rolling_caps_and_admit, record_session_agent
+        from .rolling_caps import (
+            _preview_rolling_caps,
+            check_rolling_caps_and_admit,
+            record_session_agent,
+        )
 
         cap_check = _rolling_cap_check(cfg, headers, est)
-        if cap_check is None:
+        if tip_directive is not None and tip_directive.estimate_only:
+            # The spend of the session stays with the agent that it counts for.
+            if cap_check is not None:
+                breach = _preview_rolling_caps(session_id, **cap_check)
+                if breach is not None:
+                    return _refuse_rolling_cap(cfg, session_id, breach, est, tip_directive)
+        elif cap_check is None:
             record_session_agent(session_id, _agent(headers))
         else:
             breach, admission_ticket = check_rolling_caps_and_admit(
@@ -1765,7 +2060,10 @@ def _admit_final(
                 grant_created_in_tx = bool(claimed and has_persistent_grant)
                 if consumed is None:
                     _cancel_admission()
-                    latest_row = store.get_by_id(scope_replay.pending_id)
+                    try:
+                        latest_row = store.get_by_id(scope_replay.pending_id)
+                    except HoldDataError:
+                        latest_row = None
                     if (
                         latest_row is not None
                         and (latest_row.status == "expired" or latest_row.expires_at <= time.time())
@@ -2026,10 +2324,16 @@ def evaluate(
     return outcome
 
 
+def _held_turn(pending: PendingRequest) -> str:
+    if pending._expired_question is not None:
+        return pending._expired_question.turn
+    return approval_turn(pending.raw_request_blob)
+
+
 def _reply_to(pending: PendingRequest, body: bytes, reply_at: int) -> tuple[str, str]:
     """The keys of a reply, and of that reply together with the question of a hold."""
     reply = f"reply:{approval_turn(body, reply_at)}"
-    return reply, f"{reply}:{approval_turn(pending.raw_request_blob)}"
+    return reply, f"{reply}:{_held_turn(pending)}"
 
 
 def _question(pending: PendingRequest, body: bytes) -> str:
@@ -2048,6 +2352,15 @@ def _subagent(headers: Optional[dict[str, str]]) -> str:
 def _without_approval(tip: TIPDirective) -> TIPDirective:
     """The directive for a request that it cannot approve. Its limits still count."""
     return replace(tip, allow_scope=None, bypass=False, limit_only=True)
+
+
+def _estimate_alone(tip: Optional[TIPDirective]) -> Optional[TIPDirective]:
+    """An estimate changes nothing, so its directive approves nothing. Its limits still count."""
+    return _without_approval(tip) if tip is not None and tip.estimate_only else tip
+
+
+def _estimate_only(tip: Optional[TIPDirective]) -> bool:
+    return tip is not None and tip.estimate_only
 
 
 def _tip_acts(tip: Optional[TIPDirective]) -> bool:
@@ -2074,9 +2387,9 @@ def _one_request_tip(tip: Optional[TIPDirective]) -> bool:
 
     ``allow=15m`` and ``allow=session`` grant persistent approvals and keep
     their own expiry. ``allow=once``, ``bypass`` and a bare ``max=`` ceiling
-    authorize one send.
+    authorize one send. An estimate sends nothing.
     """
-    if tip is None or tip.allow_scope in ("15m", "session"):
+    if tip is None or tip.estimate_only or tip.allow_scope in ("15m", "session"):
         return False
     return bool(
         tip.allow_scope == "once"
