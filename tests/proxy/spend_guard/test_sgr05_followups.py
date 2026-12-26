@@ -790,10 +790,8 @@ def test_item9_mandatory_limit_on_held_replay_emits_no_reroute_headers(
 _SYNTHETIC_SECRET = "AKIA" + "IOSFODNN7EXAMPLE"
 
 
-def test_dr2_passthrough_clean_yes_not_blocked_by_unreleased_held_secret(
-    rig, monkeypatch: pytest.MonkeyPatch
-):
-    """A passthrough replacement forwarding a clean short 'yes' is not blocked by a held secret."""
+def test_dr2_passthrough_yes_to_a_held_secret_is_refused(rig, monkeypatch: pytest.MonkeyPatch):
+    """An approval of a hold with a secret is refused before any evaluator runs."""
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
     monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
     monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
@@ -809,9 +807,9 @@ def test_dr2_passthrough_clean_yes_not_blocked_by_unreleased_held_secret(
     )
     short_yes = _request(messages=[{"role": "user", "content": "yes"}])
     resp = r.post(short_yes)
-    assert resp.status_code == 200
-    assert r.holds == ["pending"]
-    assert [json.loads(raw) for raw in r.sent] == [short_yes]
+    assert resp.status_code == 403
+    assert resp.json()["error"]["type"] == "dlp_block"
+    assert (r.holds, r.sent) == (["pending"], [])
 
 
 def test_dr2_wrapped_matching_route_replay_blocked_by_held_dlp(
@@ -1183,13 +1181,19 @@ def test_dr2_r3_disabled_guard_with_wrapped_evaluate_and_mutating_hook_forwards_
 @pytest.mark.parametrize(
     ("reply_text", "mode", "hold_prompt", "expected_audit", "expected_holds"),
     [
-        ("[TPK: cancel reroute=skip] continue", "advise", "Hold me.", "cancel", ["discarded"]),
+        (
+            "[TPK: cancel reroute=skip] continue",
+            "advise",
+            "Hold me.",
+            "reply_target_uncertain",
+            ["pending"],
+        ),
         (
             "[TPK: cancel reroute=skip] continue",
             "enforce",
             "[TPK: reroute=skip] Hold me.",
-            "cancel",
-            ["discarded"],
+            "reply_target_uncertain",
+            ["pending"],
         ),
         ("[TPK: estimate=on reroute=skip] continue", "off", "Hold me.", "estimate", ["pending"]),
         (
@@ -1215,7 +1219,7 @@ def test_dr2_r3_disabled_guard_with_wrapped_evaluate_and_mutating_hook_forwards_
         "estimate-enforce",
     ],
 )
-def test_dr2_r4_concurrent_hold_honors_cancel_and_estimate_with_reroute_skip(
+def test_dr2_r4_directives_change_no_newer_hold_or_grant(
     rig,
     monkeypatch: pytest.MonkeyPatch,
     reply_text: str,
@@ -1224,7 +1228,7 @@ def test_dr2_r4_concurrent_hold_honors_cancel_and_estimate_with_reroute_skip(
     expected_audit: str,
     expected_holds: list[str],
 ):
-    """Concurrent holds honor original cancel/estimate directives even with reroute=skip."""
+    """A directive changes no hold and no grant that are newer than its request."""
     import threading
 
     from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
@@ -1292,13 +1296,10 @@ def test_dr2_r4_concurrent_hold_honors_cancel_and_estimate_with_reroute_skip(
     )
     resp = r.post(reply)
     assert len(created_hold) == 1
-    assert resp.status_code == 200
+    assert resp.status_code == (200 if expected_audit == "estimate" else 402)
     assert (r.holds, r.sent, r.handoffs) == (expected_holds, [], [])
     assert r.audits[-1] == expected_audit
-    if expected_audit == "cancel":
-        assert not approvals.active(key)
-    else:
-        assert approvals.active(key)
+    assert approvals.active(key)
 
 
 @pytest.mark.parametrize(
@@ -1310,10 +1311,10 @@ def test_dr2_r4_concurrent_hold_honors_cancel_and_estimate_with_reroute_skip(
     ],
     ids=["off", "advise", "enforce-with-stored-skip"],
 )
-def test_dr2_r4_genuine_concurrent_yes_with_prefix_hook_replays_cleanly(
+def test_dr2_r4_yes_never_approves_a_hold_opened_after_it(
     rig, monkeypatch: pytest.MonkeyPatch, mode: str, hold_prompt: str
 ):
-    """Genuine 'yes' + transform hook dispatches a concurrently created hold instead of 402."""
+    """A 'yes' never approves a hold that another request opened after it."""
     import threading
 
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
@@ -1352,15 +1353,14 @@ def test_dr2_r4_genuine_concurrent_yes_with_prefix_hook_replays_cleanly(
     race_state["armed"] = True
     resp = r.post(_request(messages=[{"role": "user", "content": "yes"}]))
     assert len(created_hold) == 1
-    stored = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[0])
-    assert resp.status_code == 200
-    assert (r.holds, r.sent, r.handoffs) == (["consumed"], [stored], [])
+    assert _error(resp)["reason"] == "reply_target_uncertain"
+    assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
 
 
-def test_dr2_r4_genuine_concurrent_yes_in_enforce_without_skip_pauses_cleanly(
+def test_dr2_r4_yes_in_enforce_never_approves_a_hold_opened_after_it(
     rig, monkeypatch: pytest.MonkeyPatch
 ):
-    """Genuine 'yes' + prefix hook pauses cleanly on a concurrent hold without stored skip."""
+    """With an enforced reroute too, a 'yes' leaves a hold that was opened after it."""
     import threading
 
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
@@ -1402,10 +1402,8 @@ def test_dr2_r4_genuine_concurrent_yes_in_enforce_without_skip_pauses_cleanly(
     resp = r.post(_request(messages=[{"role": "user", "content": "yes"}]))
     assert len(created_hold) == 1
     error = _error(resp)
-    assert error["type"] == REROUTE
+    assert error["reason"] == "reply_target_uncertain"
     assert error["pending_id"] == created_hold[0]["pending_id"]
-    assert resp.headers["X-TokenPak-Reroute"] == "reroute"
-    assert resp.headers["X-TokenPak-Reroute-Mode"] == "enforce"
     assert (r.holds, r.sent, r.handoffs) == (["pending"], [], [])
 
 
@@ -2080,14 +2078,14 @@ def test_dr2_r8_cross_model_merged_ceiling_hold_and_replay_strip_directive(
     ],
     ids=["off-ceiling-allow-once", "advise-plain-allow-once", "off-ceiling-max-tokens"],
 )
-def test_dr2_r8_cross_model_merged_buried_directive_fails_closed(
+def test_dr2_r8_cross_model_merged_directive_is_never_buried(
     rig,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
     first_prefix: str,
     second_block: str,
 ):
-    """When a hook buries a final-model merged directive mid-text, admission fails closed."""
+    """A hook cannot bury a merged directive, because the guard removes it before the hook."""
     import sqlite3
     from contextlib import closing
 
@@ -2115,11 +2113,15 @@ def test_dr2_r8_cross_model_merged_buried_directive_fails_closed(
         model="gpt-4o-mini",
     )
     resp = r.post(merged)
-    assert resp.status_code == 402
-    assert r.sent == []
-    # Only the original expired hold row may exist — never a tainted new hold or consumption.
-    assert r.holds == ["pending"]
-    assert "consumed" not in r.holds
+    if "allow=once" in second_block:
+        # An explicit approval behind the expired question sends this request once.
+        assert resp.status_code == 200
+        [sent] = r.sent
+    else:
+        assert _error(resp)["reason"] == "projected_exceeds_tip_ceiling"
+        assert (r.sent, sorted(r.holds)) == ([], ["discarded", "pending"])
+        sent = gzip.decompress(r.rows("pending_requests", "raw_request_blob")[-1])
+    assert b"[TPK:" not in sent and b"[VAULT_CTX] " in sent
 
 
 # ---------------------------------------------------------------------------
@@ -2192,8 +2194,9 @@ def test_dr2_r9_p1_concurrent_cancel_still_rejects_unverified_directive(
     assert race["cancel_status"] == 200
     assert resp.status_code == 402
     assert r.sent == []
-    # Original hold was discarded by 'no'; NO contaminated new pending hold may exist.
-    assert r.holds == ["discarded"]
+    # Original hold was discarded by 'no'. The new one has no directive in it.
+    assert sorted(r.holds) == ["discarded", "pending"]
+    assert b"[TPK:" not in gzip.decompress(r.rows("pending_requests", "raw_request_blob")[-1])
 
 
 @pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
@@ -2319,7 +2322,7 @@ def test_dr2_r9_p2_expiring_hold_dlp_error_preserves_hold_unconsumed(
         model="gpt-4o-mini",
     )
     resp = r.post(merged)
-    assert race["fired"] is True
+    assert race["fired"] is False  # The scan comes before the evaluator.
     assert resp.status_code == 403
     assert resp.json()["error"]["type"] == "dlp_scan_error"
     assert r.sent == []
@@ -2334,10 +2337,10 @@ def test_dr2_r9_p2_expiring_hold_dlp_error_preserves_hold_unconsumed(
     ["[TPK: allow=once] go", "[TPK: max=2k_tokens] Translate the new report."],
     ids=["allow-once", "max-tokens"],
 )
-def test_dr2_r9_p3_passthrough_evaluator_refuses_buried_merged_directive(
+def test_dr2_r9_p3_passthrough_evaluator_sends_no_merged_directive_behind_a_hook(
     rig, monkeypatch: pytest.MonkeyPatch, reservations: str, second_block: str
 ):
-    """A passthrough replacement fails closed when verified_stripped is None (buried directive)."""
+    """A passthrough replacement sends a request without its directives, also with a hook."""
     import sqlite3
     from contextlib import closing
 
@@ -2370,8 +2373,9 @@ def test_dr2_r9_p3_passthrough_evaluator_refuses_buried_merged_directive(
         model="gpt-4o-mini",
     )
     resp = r.post(merged)
-    assert resp.status_code == 402
-    assert r.sent == []
+    assert resp.status_code == 200
+    [sent] = r.sent
+    assert b"[TPK:" not in sent and b"[VAULT_CTX] " in sent
     assert r.holds == ["pending"]
 
 
@@ -4036,14 +4040,12 @@ def test_dr2_r15_p1_model_switch_preserves_final_model_estimate_and_verification
         assert resp.headers.get("X-TokenPak-Guard") == "estimate"
         assert r.sent == []
         assert sorted(r.holds) == ["pending", "pending"]
-    elif evaluator == "passthrough":
+    else:
         assert resp.status_code == 200
         assert len(r.sent) == 1
         assert b"[TPK:" not in r.sent[0]
         assert b"[TIP:" not in r.sent[0]
-    else:
-        assert resp.status_code == 402
-        assert r.sent == []
+        assert (b"[VAULT_CTX] " in r.sent[0]) == (evaluator == "passthrough-prefix")
 
 
 @pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
@@ -5439,7 +5441,11 @@ def test_dr2_r18_p3_expired_merged_reply_preserves_target_hold_without_duplicate
         resp = r.post(merged)
         err = _error(resp)
         assert resp.status_code == 402
-        assert err["type"] == REPROMPT
+        if reply_kind == "plain":
+            assert err["type"] == REPROMPT
+        else:
+            # A ceiling can approve, and the question before it is not the held one.
+            assert err["type"] == REPROMPT or err["reason"] == "reply_target_uncertain"
         assert err["pending_id"] == target_pid
         assert r.sent == []
         with closing(sqlite3.connect(r.dir / "guard.db")) as db:
@@ -6347,8 +6353,6 @@ def test_dr2_r21_p5_responses_string_input_matches_block_estimate_with_reminder(
     import sqlite3
     from contextlib import closing
 
-    from tokenpak.proxy.tokenpak_guard.usage_anchor import reply_start
-
     if wrapped:
         _wrap_evaluate(monkeypatch)
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
@@ -6371,7 +6375,6 @@ def test_dr2_r21_p5_responses_string_input_matches_block_estimate_with_reminder(
         estimate_block,
         model="gpt-4o",
     )
-    assert reply_start(json.dumps(resubmitted).encode(), json.dumps(first_req).encode()) == 2
     resp = r.post(resubmitted, path="/v1/responses")
     if estimate_block.endswith("yes"):
         assert resp.status_code == 200

@@ -450,7 +450,7 @@ def test_a_refused_limit_counts_after_its_hold_has_expired(cfg, monkeypatch, tip
 @pytest.mark.parametrize(
     "reply, kind",
     [
-        ("yes", "forward_modified"),
+        ("yes", "forward"),
         ("no", "cancel"),
         ("[TIP: cancel]", "cancel"),
         ("[TIP: cancel] do this", "cancel"),
@@ -465,7 +465,7 @@ def test_an_answer_to_an_expired_hold_still_counts(cfg, monkeypatch, reply, kind
     later(monkeypatch, 700)
     outcome = run(wire(BIG, ANSWER, user(question, reply)), cfg)
     assert outcome.kind == kind
-    if kind == "forward_modified":
+    if kind != "cancel":
         assert outcome.body is not None and b"[TIP:" not in outcome.body
 
 
