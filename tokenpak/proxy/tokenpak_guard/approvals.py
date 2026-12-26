@@ -114,6 +114,73 @@ class ContextApprovals:
                 (session_scope_key, f"grant:{key}", now),
             )
 
+    def _revoke_session_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        session_scope_key: str,
+        key: str = "",
+        *,
+        session_id: str = "",
+    ) -> None:
+        keys_to_delete: set[str] = set()
+        if key:
+            keys_to_delete.add(key)
+        if session_scope_key:
+            rows = conn.execute(
+                "SELECT reply_hash FROM expired_approval_uses "
+                "WHERE scope_key = ? AND reply_hash LIKE 'grant:%'",
+                (session_scope_key,),
+            ).fetchall()
+            for row in rows:
+                rhash = row[0] if not isinstance(row, sqlite3.Row) else row["reply_hash"]
+                if isinstance(rhash, str) and rhash.startswith("grant:"):
+                    keys_to_delete.add(rhash[len("grant:") :])
+            conn.execute(
+                "DELETE FROM expired_approval_uses "
+                "WHERE scope_key = ? AND reply_hash LIKE 'grant:%'",
+                (session_scope_key,),
+            )
+        if session_id and session_scope_key:
+            try:
+                pending_rows = conn.execute(
+                    "SELECT DISTINCT model, raw_request_headers FROM pending_requests "
+                    "WHERE session_id = ?",
+                    (session_id,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                pending_rows = []
+            for prow in pending_rows:
+                pmodel = prow[0] if not isinstance(prow, sqlite3.Row) else prow["model"]
+                raw_hdrs = (
+                    prow[1] if not isinstance(prow, sqlite3.Row) else prow["raw_request_headers"]
+                )
+                try:
+                    parsed_hdrs = json.loads(raw_hdrs) if isinstance(raw_hdrs, str) else {}
+                except Exception:
+                    parsed_hdrs = {}
+                if not isinstance(parsed_hdrs, dict):
+                    parsed_hdrs = {}
+                if scope_key(session_id, "", parsed_hdrs) == session_scope_key:
+                    keys_to_delete.add(scope_key(session_id, str(pmodel or ""), parsed_hdrs))
+        for grant_key in keys_to_delete:
+            conn.execute("DELETE FROM context_approvals WHERE scope_key = ?", (grant_key,))
+
+    @staticmethod
+    def _insert_superseded_lead_in_tx(
+        conn: sqlite3.Connection,
+        session_scope_key: str,
+        superseded_lead: tuple[str, int] | None,
+        now: float,
+    ) -> None:
+        if not session_scope_key or not superseded_lead:
+            return
+        lead_turn, human_offset = superseded_lead
+        if lead_turn and human_offset > 0:
+            conn.execute(
+                "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
+                (session_scope_key, f"superseded_lead:{lead_turn}:{human_offset}", now),
+            )
+
     def create(
         self,
         key: str,
@@ -122,6 +189,7 @@ class ContextApprovals:
         turn: str = "",
         *,
         session_scope_key: str = "",
+        superseded_lead: tuple[str, int] | None = None,
     ) -> None:
         """Save the grant of a directive, once for the ``turn`` that has it.
 
@@ -134,7 +202,9 @@ class ContextApprovals:
         if tip.allow_scope not in ("15m", "session"):
             return
         with self._connect() as conn:
-            self._insert_grant_in_tx(conn, key, tip, risk, turn, session_scope_key, time.time())
+            now = time.time()
+            self._insert_grant_in_tx(conn, key, tip, risk, turn, session_scope_key, now)
+            self._insert_superseded_lead_in_tx(conn, session_scope_key, superseded_lead, now)
 
     def revoke(self, key: str) -> None:
         with self._connect() as conn:
@@ -155,50 +225,73 @@ class ContextApprovals:
         legacy grants created after a hold are also revoked across models.
         """
         with self._connect() as conn:
-            keys_to_delete: set[str] = set()
-            if key:
-                keys_to_delete.add(key)
-            if session_scope_key:
-                rows = conn.execute(
-                    "SELECT reply_hash FROM expired_approval_uses "
-                    "WHERE scope_key = ? AND reply_hash LIKE 'grant:%'",
-                    (session_scope_key,),
-                ).fetchall()
-                for row in rows:
-                    rhash = row[0] if not isinstance(row, sqlite3.Row) else row["reply_hash"]
-                    if isinstance(rhash, str) and rhash.startswith("grant:"):
-                        keys_to_delete.add(rhash[len("grant:") :])
+            self._revoke_session_in_tx(conn, session_scope_key, key, session_id=session_id)
+
+    def cancel_hold(
+        self,
+        session_scope_key: str,
+        key: str = "",
+        *,
+        session_id: str = "",
+        pending_id: str = "",
+        discard_expired: bool = False,
+        revoke: bool = True,
+        superseded_lead: tuple[str, int] | None = None,
+    ) -> None:
+        """Atomically discard ``pending_id``, revoke session grants, and record supersession."""
+        with self._connect() as conn:
+            now = time.time()
+            if pending_id:
                 conn.execute(
-                    "DELETE FROM expired_approval_uses "
-                    "WHERE scope_key = ? AND reply_hash LIKE 'grant:%'",
-                    (session_scope_key,),
+                    "UPDATE pending_requests SET status='discarded' "
+                    "WHERE pending_id = ? AND status IN ('pending', 'expired')",
+                    (pending_id,),
                 )
-            if session_id and session_scope_key:
-                try:
-                    pending_rows = conn.execute(
-                        "SELECT DISTINCT model, raw_request_headers FROM pending_requests "
-                        "WHERE session_id = ?",
-                        (session_id,),
-                    ).fetchall()
-                except sqlite3.OperationalError:
-                    pending_rows = []
-                for prow in pending_rows:
-                    pmodel = prow[0] if not isinstance(prow, sqlite3.Row) else prow["model"]
-                    raw_hdrs = (
-                        prow[1]
-                        if not isinstance(prow, sqlite3.Row)
-                        else prow["raw_request_headers"]
+            if discard_expired and session_id:
+                conn.execute(
+                    "UPDATE pending_requests SET status='discarded' WHERE session_id = ? "
+                    "AND status IN ('pending', 'expired') AND expires_at <= ? AND pending_id != ?",
+                    (session_id, now, pending_id),
+                )
+            if revoke:
+                self._revoke_session_in_tx(conn, session_scope_key, key, session_id=session_id)
+            self._insert_superseded_lead_in_tx(conn, session_scope_key, superseded_lead, now)
+
+    def discard_and_record(
+        self,
+        pending_id: str = "",
+        *,
+        session_id: str = "",
+        discard_expired: bool = False,
+        keep_id: str = "",
+        remember_keys: tuple[tuple[str, str], ...] = (),
+        session_scope_key: str = "",
+        superseded_lead: tuple[str, int] | None = None,
+    ) -> None:
+        """Atomically discard ``pending_id``/expired holds, remember replies, and record supersession."""
+        if not pending_id and not discard_expired and not remember_keys and not superseded_lead:
+            return
+        with self._connect() as conn:
+            now = time.time()
+            if pending_id:
+                conn.execute(
+                    "UPDATE pending_requests SET status='discarded' "
+                    "WHERE pending_id = ? AND status IN ('pending', 'expired')",
+                    (pending_id,),
+                )
+            if discard_expired and session_id:
+                conn.execute(
+                    "UPDATE pending_requests SET status='discarded' WHERE session_id = ? "
+                    "AND status IN ('pending', 'expired') AND expires_at <= ? AND pending_id != ?",
+                    (session_id, now, keep_id),
+                )
+            for rkey, rhash in remember_keys:
+                if rkey and rhash:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
+                        (rkey, rhash, now),
                     )
-                    try:
-                        parsed_hdrs = json.loads(raw_hdrs) if isinstance(raw_hdrs, str) else {}
-                    except Exception:
-                        parsed_hdrs = {}
-                    if not isinstance(parsed_hdrs, dict):
-                        parsed_hdrs = {}
-                    if scope_key(session_id, "", parsed_hdrs) == session_scope_key:
-                        keys_to_delete.add(scope_key(session_id, str(pmodel or ""), parsed_hdrs))
-            for grant_key in keys_to_delete:
-                conn.execute("DELETE FROM context_approvals WHERE scope_key = ?", (grant_key,))
+            self._insert_superseded_lead_in_tx(conn, session_scope_key, superseded_lead, now)
 
     def redeem(self, key: str, risk: RiskEstimate, keep: bool = False) -> bool:
         """Use the grant for a request. One above its ``max`` ends it, except with ``keep``."""
@@ -340,16 +433,27 @@ class ContextApprovals:
             [(key, name, time.time()) for name in answer],
         )
 
-    def claim_reply(self, key: str, reply_hash: str) -> bool:
+    def claim_reply(
+        self,
+        key: str,
+        reply_hash: str,
+        *,
+        session_scope_key: str = "",
+        superseded_lead: tuple[str, int] | None = None,
+    ) -> bool:
         """Record ``reply_hash`` as used. False when another request already did."""
         with self._connect() as conn:
-            return (
+            now = time.time()
+            claimed = (
                 conn.execute(
                     "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
-                    (key, reply_hash, time.time()),
+                    (key, reply_hash, now),
                 ).rowcount
                 == 1
             )
+            if claimed:
+                self._insert_superseded_lead_in_tx(conn, session_scope_key, superseded_lead, now)
+            return claimed
 
     def consume_held(
         self,
@@ -362,6 +466,7 @@ class ContextApprovals:
         grant_turn: str = "",
         session_scope_key: str = "",
         answer: tuple[str, str] | None = None,
+        superseded_lead: tuple[str, int] | None = None,
     ) -> bool:
         """Consume a live (unexpired) hold, claim ``reply_hash``, and optionally save a grant atomically.
 
@@ -395,6 +500,7 @@ class ContextApprovals:
                 self._record_answer(conn, key, answer)
             if tip is not None and risk is not None:
                 self._insert_grant_in_tx(conn, key, tip, risk, grant_turn, session_scope_key, now)
+            self._insert_superseded_lead_in_tx(conn, session_scope_key, superseded_lead, now)
         return True
 
     def consume_expired(
@@ -408,6 +514,7 @@ class ContextApprovals:
         risk: RiskEstimate | None = None,
         session_scope_key: str = "",
         answer: tuple[str, str] | None = None,
+        superseded_lead: tuple[str, int] | None = None,
     ) -> bool:
         """Consume an expired hold, its approval(s), and optional persistent grant atomically."""
         with self._connect() as conn:
@@ -444,6 +551,7 @@ class ContextApprovals:
                 self._record_answer(conn, key, answer)
             if tip is not None and risk is not None:
                 self._insert_grant_in_tx(conn, key, tip, risk, "", session_scope_key, now)
+            self._insert_superseded_lead_in_tx(conn, session_scope_key, superseded_lead, now)
             return True
 
 

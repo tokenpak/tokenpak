@@ -234,6 +234,9 @@ class PendingStore:
         block_response_builder: Optional[Any] = None,
         question_scope_key: str = "",
         question_hash_builder: Optional[Any] = None,
+        preserve_active_out: Optional[list[PendingRequest]] = None,
+        superseded_scope_key: str = "",
+        superseded_lead: Optional[tuple[str, int]] = None,
     ) -> PendingRequest:
         """Insert a new pending request and return it.
 
@@ -241,7 +244,10 @@ class PendingStore:
         the pending row (with ``block_response``) and its anti-self-approval
         record in ``expired_approval_uses`` commit in ONE ``BEGIN IMMEDIATE``
         transaction so transient lock retries cannot leave partial state or
-        duplicate holds.
+        duplicate holds. When ``preserve_active_out`` is supplied, an existing
+        active unexpired hold in the exact scope is detected and returned
+        inside that same ``BEGIN IMMEDIATE`` transaction instead of inserting a
+        duplicate pending row.
         """
         if not session_id:
             raise ValueError("pending requests require a non-empty session id")
@@ -281,12 +287,51 @@ class PendingStore:
             if question_scope_key and question_hash_builder is not None
             else None
         )
-        if q_hash is not None:
+        need_approvals_schema = q_hash is not None or bool(superseded_lead and superseded_scope_key)
+        if need_approvals_schema:
             from .approvals import _ensure_schema as _ensure_approvals_schema
 
             _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))
 
+        target_scope = ""
+        if preserve_active_out is not None:
+            from .approvals import scope_key
+
+            target_scope = scope_key(session_id, model, safe_headers)
+
         with self._write() as conn:
+            tx_now = time.time()
+            if preserve_active_out is not None:
+                from .approvals import scope_key
+
+                existing_rows = conn.execute(
+                    "SELECT * FROM pending_requests WHERE session_id = ? "
+                    "ORDER BY created_at DESC, rowid DESC",
+                    (session_id,),
+                ).fetchall()
+                for row in existing_rows:
+                    row_headers = json.loads(row["raw_request_headers"])
+                    if scope_key(session_id, row["model"], row_headers) != target_scope:
+                        continue
+                    if row["status"] not in ("pending", "expired"):
+                        break
+                    if row["status"] == "pending" and row["expires_at"] > tx_now:
+                        if superseded_lead and superseded_scope_key:
+                            lead_turn, human_offset = superseded_lead
+                            if lead_turn and human_offset > 0:
+                                conn.execute(
+                                    "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
+                                    (
+                                        superseded_scope_key,
+                                        f"superseded_lead:{lead_turn}:{human_offset}",
+                                        tx_now,
+                                    ),
+                                )
+                        existing = _row_to_pending(row)
+                        preserve_active_out.append(existing)
+                        return existing
+                    break
+
             # NB: expired rows are filtered out at SELECT time
             # (``expires_at > now`` predicate). Explicit cleanup is via
             # :meth:`expire_old` — keep store() free of side effects so
@@ -322,6 +367,17 @@ class PendingStore:
                     "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
                     (question_scope_key, q_hash, now),
                 )
+            if superseded_lead and superseded_scope_key:
+                lead_turn, human_offset = superseded_lead
+                if lead_turn and human_offset > 0:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
+                        (
+                            superseded_scope_key,
+                            f"superseded_lead:{lead_turn}:{human_offset}",
+                            now,
+                        ),
+                    )
 
         return pending
 
