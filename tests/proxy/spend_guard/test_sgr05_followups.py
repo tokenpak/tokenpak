@@ -6104,3 +6104,287 @@ def test_dr2_r20_p5_leading_reminder_preserves_reply_start_for_estimate(
         grants = db.execute("SELECT count(*) FROM context_approvals").fetchone()[0]
     assert rows == [(pid, "pending")]
     assert grants == 0
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 21 regressions:
+#   P1-1: plain merged /v1/responses approval (no block-0 directive) persists
+#         merged-reply ownership so retrying never releases unrelated hold B
+#         (same-model and model-switched)
+#   P1-2: cancelled reply ([TPK: max=1k_tokens] no / [TPK: allow=session
+#         max=1k_tokens] no) strips approval authority without erasing its
+#         spending ceiling on retry (402 projected_exceeds_tip_ceiling)
+#   P1-3: cross-model explicit [TPK: cancel] resolves reply_at against the
+#         actual target hold so supersession persists for appended blocks and
+#         neither allow=session nor [TPK: cancel] leaks upstream
+#   P1-4: cancelled standalone [TPK: allow=session] no stays non-approving
+#         when retried through a model-switching hook (0 sends, 0 grants)
+#   P1-5: string-valued /v1/responses input normalizes for reply_start so a
+#         canonical input_text block resubmission with leading reminder and
+#         [TPK: estimate=on] preserves the hold (0 sends, 0 grants)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("switched", [False, True], ids=["same_model", "model_switch"])
+def test_dr2_r21_p1_plain_merged_responses_approval_never_releases_unrelated_hold(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, wrapped: bool, switched: bool
+):
+    """Retrying a plain merged /v1/responses approval (no block-0 directive) never releases B."""
+    import sqlite3
+    from contextlib import closing
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, target_model="gpt-4o")) if switched else rig()
+    model_a = "gpt-4o-mini" if switched else "gpt-4o"
+
+    pad = "Context filler paragraph for plain merged responses test. " * 900
+    req_a = _responses_input_request(f"{pad} Question A.", model=model_a)
+    err_a = _error(r.post(req_a, path="/v1/responses"))
+    assert err_a["type"] == SOFT
+    pid_a = err_a["pending_id"]
+
+    approval_a = _responses_input_request(
+        f"{pad} Question A.",
+        "yes",
+        model=model_a,
+    )
+    ok_a = r.post(approval_a, path="/v1/responses")
+    assert ok_a.status_code == 200
+    assert r.paths == ["/v1/responses"]
+    assert len(r.sent) == 1
+    assert b"Question A." in r.sent[0]
+    r.sent.clear()
+    r.paths.clear()
+
+    req_b = _responses_input_request(f"{pad} Unrelated Question B.", model="gpt-4o")
+    err_b = _error(r.post(req_b, path="/v1/responses"))
+    assert err_b["type"] == SOFT
+    pid_b = err_b["pending_id"]
+    assert pid_b != pid_a
+
+    if switched:
+        active["on"] = True
+    retry = r.post(approval_a, path="/v1/responses")
+    assert retry.status_code == 402
+    assert r.sent == []
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        rows = db.execute(
+            "SELECT pending_id, model, status FROM pending_requests ORDER BY rowid"
+        ).fetchall()
+    assert rows == [(pid_a, model_a, "consumed"), (pid_b, "gpt-4o", "pending")]
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize(
+    "cancel_prefix",
+    ["[TPK: max=1k_tokens]", "[TPK: allow=session max=1k_tokens]"],
+    ids=["ceiling_only", "session_and_ceiling"],
+)
+def test_dr2_r21_p2_cancelled_reply_preserves_spending_ceiling(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    reservations: str,
+    wrapped: bool,
+    cancel_prefix: str,
+):
+    """Retrying a cancelled reply preserves its own max=1k_tokens ceiling without granting."""
+    import sqlite3
+    from contextlib import closing
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    first_req = _request("[TPK: max=1k_tokens] A.", model="gpt-4o")
+    first_err = _error(r.post(first_req))
+    assert first_err["type"] == SOFT
+    assert first_err["reason"] == "projected_exceeds_tip_ceiling"
+
+    cancel_req = _request(f"{cancel_prefix} no", model="gpt-4o")
+    cancel_resp = r.post(cancel_req)
+    assert cancel_resp.status_code == 200
+    assert cancel_resp.headers.get("X-TokenPak-Guard") == "cancel"
+    assert r.sent == []
+
+    retry = r.post(cancel_req)
+    retry_err = _error(retry)
+    assert retry.status_code == 402
+    assert retry_err["reason"] == "projected_exceeds_tip_ceiling"
+    assert r.sent == []
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        grants = db.execute("SELECT count(*) FROM context_approvals").fetchone()[0]
+    assert grants == 0
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+def test_dr2_r21_p3_cross_model_explicit_cancel_persists_supersession(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, wrapped: bool
+):
+    """Cross-model explicit [TPK: cancel] records supersession so appended blocks cannot revive it."""
+    import sqlite3
+    from contextlib import closing
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    first_req = _request("Shared report.", model="gpt-4o")
+    first_err = _error(r.post(first_req))
+    assert first_err["type"] == SOFT
+    pid_4o = first_err["pending_id"]
+
+    lead_text = "[TPK: allow=session] " + first_req["messages"][-1]["content"]
+    cancel_req = _merged_blocks_request(lead_text, "[TPK: cancel]", model="gpt-4o-mini")
+    cancel_resp = r.post(cancel_req)
+    assert cancel_resp.status_code == 200
+    assert cancel_resp.headers.get("X-TokenPak-Guard") == "cancel"
+    assert r.sent == []
+
+    appended = _request(model="gpt-4o-mini")
+    appended["messages"][-1]["content"] = [
+        {"type": "text", "text": lead_text},
+        {"type": "text", "text": "[TPK: cancel]"},
+        {"type": "text", "text": "Translate the new report."},
+    ]
+    next_resp = r.post(appended)
+    next_err = _error(next_resp)
+    assert next_resp.status_code == 402
+    assert next_err["type"] == SOFT
+    assert r.sent == []
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        grants = db.execute("SELECT count(*) FROM context_approvals").fetchone()[0]
+        rows = db.execute(
+            "SELECT pending_id, model, status FROM pending_requests ORDER BY rowid"
+        ).fetchall()
+    assert grants == 0
+    assert rows == [
+        (pid_4o, "gpt-4o", "discarded"),
+        (next_err["pending_id"], "gpt-4o-mini", "pending"),
+    ]
+
+    approve = r.post(_request("yes", model="gpt-4o-mini"))
+    assert approve.status_code == 200
+    assert len(r.sent) == 1
+    assert b"[TPK:" not in r.sent[0]
+    assert b"Translate the new report." in r.sent[0]
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+def test_dr2_r21_p4_switched_retry_never_revives_cancelled_standalone_approval(
+    rig, monkeypatch: pytest.MonkeyPatch, reservations: str, wrapped: bool
+):
+    """Retrying a cancelled standalone [TPK: allow=session] no via model switch never sends/grants."""
+    import sqlite3
+    from contextlib import closing
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, target_model="gpt-4o"))
+
+    mini_req = _request("Mini report.", model="gpt-4o-mini")
+    assert _error(r.post(mini_req))["type"] == SOFT
+
+    cancel_req = _request("[TPK: allow=session] no", model="gpt-4o-mini")
+    cancel_resp = r.post(cancel_req)
+    assert cancel_resp.status_code == 200
+    assert cancel_resp.headers.get("X-TokenPak-Guard") == "cancel"
+    assert r.sent == []
+
+    active["on"] = True
+    retry = r.post(cancel_req)
+    assert retry.status_code == 402
+    assert r.sent == []
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        grants = db.execute("SELECT count(*) FROM context_approvals").fetchone()[0]
+    assert grants == 0
+
+
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize(
+    "estimate_block",
+    ["[TPK: estimate=on]", "[TPK: estimate=on] yes"],
+    ids=["bare_estimate", "estimate_yes"],
+)
+def test_dr2_r21_p5_responses_string_input_matches_block_estimate_with_reminder(
+    rig,
+    monkeypatch: pytest.MonkeyPatch,
+    reservations: str,
+    wrapped: bool,
+    estimate_block: str,
+):
+    """String-valued /v1/responses hold matches block resubmission with reminder + estimate=on."""
+    import sqlite3
+    from contextlib import closing
+
+    from tokenpak.proxy.tokenpak_guard.usage_anchor import reply_start
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+
+    pad = "Context filler paragraph for string-to-block responses test. " * 900
+    question = f"{pad} Shared report."
+    first_req = {"model": "gpt-4o", "max_output_tokens": 1000, "input": question}
+    first_err = _error(r.post(first_req, path="/v1/responses"))
+    assert first_err["type"] == SOFT
+    pid = first_err["pending_id"]
+
+    resubmitted = _responses_input_request(
+        "<system-reminder>date</system-reminder>",
+        f"[TPK: allow=session] {question}",
+        estimate_block,
+        model="gpt-4o",
+    )
+    assert reply_start(json.dumps(resubmitted).encode(), json.dumps(first_req).encode()) == 2
+    resp = r.post(resubmitted, path="/v1/responses")
+    if estimate_block.endswith("yes"):
+        assert resp.status_code == 200
+        assert resp.headers.get("X-TokenPak-Guard") == "estimate"
+    else:
+        assert resp.status_code in (200, 402)
+        if resp.status_code == 200:
+            assert resp.headers.get("X-TokenPak-Guard") == "estimate"
+    assert r.sent == []
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        rows = db.execute(
+            "SELECT pending_id, status FROM pending_requests ORDER BY rowid"
+        ).fetchall()
+        grants = db.execute("SELECT count(*) FROM context_approvals").fetchone()[0]
+    assert rows == [(pid, "pending")]
+    assert grants == 0

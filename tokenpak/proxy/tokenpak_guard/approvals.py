@@ -256,10 +256,11 @@ class ContextApprovals:
                 )
             if revoke:
                 self._revoke_session_in_tx(conn, session_scope_key, key, session_id=session_id)
-            if key and remember_turn:
+            cancel_scope = session_scope_key or key
+            if cancel_scope and remember_turn:
                 conn.execute(
                     "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
-                    (key, remember_turn, now),
+                    (cancel_scope, f"cancelled_turn:{remember_turn}", now),
                 )
             self._insert_superseded_lead_in_tx(conn, session_scope_key, superseded_lead, now)
 
@@ -337,6 +338,15 @@ class ContextApprovals:
             )
             is not None
         )
+
+    def turn_cancelled(self, session_scope_key: str, key: str, turn: str) -> bool:
+        """Whether ``turn`` cancelled a hold (approval authority void; spending ceilings remain)."""
+        if not turn:
+            return False
+        cancel_scope = session_scope_key or key
+        if not cancel_scope:
+            return False
+        return self.reply_used(cancel_scope, f"cancelled_turn:{turn}")
 
     def text_added_readonly(self, key: str, turn: str, whole: str) -> bool:
         """Read-only check: True iff ``turn`` was already recorded with different full text.
