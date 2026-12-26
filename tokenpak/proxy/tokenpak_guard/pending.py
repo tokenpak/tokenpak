@@ -462,29 +462,27 @@ class PendingStore:
         session_id: str,
         headers: dict[str, str],
         body: bytes,
-        *,
-        limit: int = 32,
     ) -> int:
         """Read-only lookup of a prior settled/discarded hold whose blob prefixes ``body``.
 
-        Returns the largest positive ``reply_start`` offset when a recent
-        non-active hold in this principal's session matches a leading prefix of
-        ``body`` so estimate-only retries and post-expiry merged cleanup can
-        recover historical reply boundaries with zero durable writes.
+        Scans all non-active holds in this principal's session newest-first
+        (no fixed cutoff) and returns the flat trailing-user part offset (> 0)
+        on the first match so estimate-only retries can recover historical
+        reply boundaries across merged and split representations with zero
+        durable writes.
         """
         if not session_id or not body:
             return 0
+        from ._transition import hold_prefix_flat_offset
         from .approvals import scope_key
-        from .usage_anchor import reply_start
 
         principal_key = scope_key(session_id, "", headers)
         rows = self._query(
             "SELECT raw_request_blob, raw_request_headers FROM pending_requests "
             "WHERE session_id = ? AND status IN ('discarded', 'consumed', 'expired') "
-            "ORDER BY created_at DESC, rowid DESC LIMIT ?",
-            (session_id, limit),
+            "ORDER BY created_at DESC, rowid DESC",
+            (session_id,),
         )
-        best = 0
         for row in rows:
             try:
                 row_headers = json.loads(row["raw_request_headers"] or "{}")
@@ -493,10 +491,10 @@ class PendingStore:
             if scope_key(session_id, "", row_headers) != principal_key:
                 continue
             blob = gzip.decompress(row["raw_request_blob"])
-            pos = reply_start(body, blob)
-            if pos > best:
-                best = pos
-        return best
+            pos = hold_prefix_flat_offset(body, blob)
+            if pos > 0:
+                return pos
+        return 0
 
     def discard_expired(self, session_id: str, *, keep_id: str = "") -> None:
         """Supersede expired holds without touching another session or active hold.

@@ -163,6 +163,59 @@ def _user_parts_decomposition(
         return None
 
 
+def has_non_text_user_parts(body: bytes) -> bool:
+    """True when ``body`` contains any non-text / structured multimodal user content part."""
+    decomp = _user_parts_decomposition(body)
+    if decomp is None:
+        return False
+    _, earlier_parts, trailing_parts, _ = decomp
+    return any(
+        not (isinstance(part, list) and part and part[0] == "text")
+        for part in (*earlier_parts, *(p for _, _, p in trailing_parts))
+    )
+
+
+def _part_digest(part: object) -> bytes:
+    """32-byte canonical digest of one user content part via ``usage_anchor._add``."""
+    from .usage_anchor import _add
+
+    digest = hashlib.sha256()
+    _add(digest, part)
+    return digest.digest()
+
+
+def _streaming_prefix_digests(
+    earlier_meta: list[Any],
+    earlier_parts: list[object],
+    trailing_parts: list[tuple[int, Optional[int], object]],
+    wanted_counts: set[int],
+) -> dict[int, str]:
+    """Compute modality- and order-aware digests for all ``wanted_counts`` in ONE pass.
+
+    Hashes each earlier attachment and trailing part at most once (O(total bytes)),
+    avoiding O(N) re-hashing of large attachments across candidate offsets.
+    """
+    from .usage_anchor import _add
+
+    if not wanted_counts:
+        return {}
+    max_k = max(wanted_counts)
+    running = hashlib.sha256()
+    _add(running, earlier_meta)
+    for part in earlier_parts:
+        running.update(b"P")
+        running.update(_part_digest(part))
+    out: dict[int, str] = {}
+    if 0 in wanted_counts:
+        out[0] = running.hexdigest()
+    for idx, (_, _, part) in enumerate(trailing_parts[:max_k], 1):
+        running.update(b"P")
+        running.update(_part_digest(part))
+        if idx in wanted_counts:
+            out[idx] = running.hexdigest()
+    return out
+
+
 def modality_turn_identity(body: bytes, *, up_to_trailing_part: Optional[int] = None) -> str:
     """Modality-, order-, and representation-aware user-turn digest via ``usage_anchor._add``.
 
@@ -171,18 +224,16 @@ def modality_turn_identity(body: bytes, *, up_to_trailing_part: Optional[int] = 
     and part ordering). Equivalent merged and split consecutive user messages
     produce the exact same digest.
     """
-    from .usage_anchor import _add
-
     decomp = _user_parts_decomposition(body)
     if decomp is None:
         return hashlib.sha256(body).hexdigest()
     earlier_meta, earlier_parts, trailing_parts, _ = decomp
-    selected = (
-        trailing_parts[:up_to_trailing_part] if up_to_trailing_part is not None else trailing_parts
+    target = (
+        len(trailing_parts)
+        if up_to_trailing_part is None
+        else max(0, min(up_to_trailing_part, len(trailing_parts)))
     )
-    digest = hashlib.sha256()
-    _add(digest, [earlier_meta, [*earlier_parts, *(part for _, _, part in selected)]])
-    return digest.hexdigest()
+    return _streaming_prefix_digests(earlier_meta, earlier_parts, trailing_parts, {target})[target]
 
 
 def latest_user_blocks(body: bytes) -> Optional[list[Any]]:
@@ -348,17 +399,147 @@ def _split_prefix_text_turn(body: bytes, up_to_msg_idx: int) -> str:
     return approval_turn(body, 0)
 
 
+def _flat_prefix_text_turn(body: bytes, up_to_flat_idx: int) -> str:
+    """Return text ``approval_turn`` of ``body`` truncated through ``trailing_parts[up_to_flat_idx]``."""
+    decomp = _user_parts_decomposition(body)
+    if decomp is None:
+        return approval_turn(body, 0)
+    earlier_meta, earlier_parts, trailing_parts, _ = decomp
+    texts = [
+        part[1]
+        for part in (*earlier_parts, *(p for _, _, p in trailing_parts[: up_to_flat_idx + 1]))
+        if isinstance(part, list) and len(part) == 2 and part[0] == "text" and part[1]
+    ]
+    return hashlib.sha256(json.dumps([earlier_meta, texts]).encode()).hexdigest()
+
+
+def hold_prefix_flat_offset(body: bytes, held_blob: bytes) -> int:
+    """Return the flat trailing-user part offset (> 0) where ``held_blob`` prefixes ``body``.
+
+    Unified across both intra-message merged continuations and consecutive
+    trailing-user split continuations (using ``usage_anchor._prefixes`` so
+    background text and stripped directives match identically).
+    """
+    from .usage_anchor import _prefixes, _shape
+
+    try:
+        (_, field, old), (_, other, new) = _shape(held_blob), _shape(body)
+    except ValueError:
+        return 0
+    if field != other:
+        return 0
+    ends = [
+        max(
+            (
+                i
+                for i, item in enumerate(h)
+                if isinstance(item, str) or (isinstance(item, dict) and item.get("role") == "user")
+            ),
+            default=-1,
+        )
+        for h in (old, new)
+    ]
+    if ends[0] < 0 or ends[1] < 0:
+        return 0
+    trailing = trailing_user_indices(new)
+    if not trailing:
+        return 0
+    question = _prefixes(old[: ends[0] + 1], set(), skip_background=True)
+    count = max(question)
+    if not count:
+        return 0
+    found = _prefixes(new[: ends[1] + 1], {count}, skip_background=True).get(count)
+    if found is None or found.digest != question[count].digest:
+        return 0
+    decomp = _user_parts_decomposition(body)
+    if decomp is None:
+        return 0
+    _, _, trailing_parts, _ = decomp
+    if not trailing_parts:
+        return 0
+    # Determine whether ``found`` stopped cleanly at a merged text reply boundary
+    # inside ``ends[1]`` (matching ``reply_start``) or cleanly at the end of an
+    # earlier consecutive trailing user message (``found.block == 0``).
+    from .intent import human_block
+
+    if found.item == ends[1] and found.block > 0:
+        target = new[found.item]
+        content = target.get("content") if isinstance(target, dict) else None
+        if not (isinstance(content, list) and human_block(content, found.block)):
+            return 0
+        flat_offset = sum(
+            1
+            for msg_i, blk_i, _ in trailing_parts
+            if msg_i < found.item
+            or (msg_i == found.item and (blk_i is None or blk_i < found.block))
+        )
+    elif found.item in trailing and found.item > trailing[0] and found.block == 0:
+        flat_offset = sum(1 for msg_i, _, _ in trailing_parts if msg_i < found.item)
+    else:
+        return 0
+    return flat_offset if 0 < flat_offset < len(trailing_parts) else 0
+
+
+def flat_offset_to_local_reply_at(body: bytes, flat_offset: int) -> tuple[int, bool]:
+    """Map a flat trailing-user offset (> 0) to ``(local_reply_at, spans_earlier)``.
+
+    - When ``flat_offset`` lands inside the last user message, ``local_reply_at``
+      is the exact raw block index in ``trailing[-1]``.
+    - When ``flat_offset`` ends strictly before ``trailing[-1]`` (split messages),
+      all blocks in ``trailing[-1]`` lie behind the superseded prefix; if
+      ``trailing[-1]`` is a multi-block list with 2+ text blocks (e.g.
+      ``[detail, [TPK: allow=once] go]`` or ``[yes, [TPK: estimate=on]]``),
+      ``local_reply_at`` points at its trailing text block index so directive
+      parsing and intent extraction read the actual tail rather than block 0.
+    """
+    if flat_offset <= 0:
+        return 0, False
+    decomp = _user_parts_decomposition(body)
+    if decomp is None:
+        return raw_reply_index(body, flat_offset), False
+    _, _, trailing_parts, trailing = decomp
+    last_msg = trailing[-1]
+    earlier_count = sum(1 for msg_i, _, _ in trailing_parts if msg_i != last_msg)
+    spans_earlier = earlier_count > 0
+    if flat_offset > earlier_count:
+        return raw_reply_index(body, flat_offset - earlier_count), spans_earlier
+    last_text_blks = [
+        blk_i
+        for msg_i, blk_i, part in trailing_parts
+        if msg_i == last_msg
+        and blk_i is not None
+        and isinstance(part, list)
+        and part
+        and part[0] == "text"
+    ]
+    if len(last_text_blks) >= 2:
+        return last_text_blks[-1], spans_earlier
+    return 0, spans_earlier
+
+
+def trailing_tail_directive(body: bytes) -> Optional[TIPDirective]:
+    """Parse any leading ``[TPK: ...]`` directive on the very last trailing user text part."""
+    from .directive import parse_directive
+
+    decomp = _user_parts_decomposition(body)
+    if decomp is None:
+        return None
+    _, _, trailing_parts, _ = decomp
+    for _, _, part in reversed(trailing_parts):
+        if isinstance(part, list) and len(part) == 2 and part[0] == "text":
+            d, _ = parse_directive(str(part[1]))
+            return d
+    return None
+
+
 def superseded_lead_key(body: bytes, raw_reply_at: int) -> Optional[tuple[str, int]]:
-    """Return ``(modality_prefix_turn, prefix_part_count)`` for a merged or directed split reply."""
+    """Return ``(modality_prefix_turn, prefix_part_count)`` for any merged or split reply."""
     decomp = _user_parts_decomposition(body)
     if raw_reply_at <= 0:
         if decomp is None:
             return None
         _, _, trailing_parts, trailing = decomp
         if len(trailing) < 2:
-            return None
-        split_n = len(trailing) - 1
-        if strip_split_superseded_history(body, split_n)[0] is None:
             return None
         last_msg = trailing[-1]
         prefix_count = sum(1 for msg_i, _, _ in trailing_parts if msg_i != last_msg)
@@ -380,6 +561,81 @@ def superseded_lead_key(body: bytes, raw_reply_at: int) -> Optional[tuple[str, i
     return (lead_turn, prefix_count) if lead_turn else None
 
 
+def _parse_superseded_entries(entries: frozenset[str]) -> dict[int, set[str]]:
+    """Index ``superseded_lead:<lead_turn>:<offset>`` rows by integer offset."""
+    by_offset: dict[int, set[str]] = {}
+    prefix = "superseded_lead:"
+    for raw in entries:
+        if not raw.startswith(prefix):
+            continue
+        rest = raw[len(prefix) :]
+        sep = rest.rfind(":")
+        if sep <= 0:
+            continue
+        lead_turn = rest[:sep]
+        try:
+            offset = int(rest[sep + 1 :])
+        except ValueError:
+            continue
+        if offset > 0 and lead_turn:
+            by_offset.setdefault(offset, set()).add(lead_turn)
+    return by_offset
+
+
+def resolve_superseded_flat_offset(
+    approvals: ContextApprovals,
+    session_id: str,
+    headers: dict[str, str],
+    identity_body: bytes,
+    subagent: str,
+) -> int:
+    """Return the largest persisted flat trailing-user offset (> 0) matching ``identity_body``.
+
+    Filters candidate offsets against persisted rows BEFORE computing any hash,
+    then evaluates all matching candidate prefix digests in one streaming pass.
+    """
+    if not session_id or subagent:
+        return 0
+    entries = approvals.superseded_lead_entries(scope_key(session_id, "", headers))
+    if not entries:
+        return 0
+    decomp = _user_parts_decomposition(identity_body)
+    if decomp is None:
+        return 0
+    earlier_meta, earlier_parts, trailing_parts, trailing = decomp
+    total = len(trailing_parts)
+    if total <= 1:
+        return 0
+    by_offset = _parse_superseded_entries(entries)
+    candidates = sorted((k for k in by_offset if 0 < k < total), reverse=True)
+    if not candidates:
+        return 0
+    digests = _streaming_prefix_digests(
+        earlier_meta, earlier_parts, trailing_parts, set(candidates)
+    )
+    last_msg = trailing[-1]
+    earlier_count = sum(1 for msg_i, _, _ in trailing_parts if msg_i != last_msg)
+    legacy_checked = False
+    legacy_leads: tuple[str, ...] = ()
+    for k in candidates:
+        leads = by_offset[k]
+        if digests.get(k) in leads:
+            return k
+        # Upgrade compatibility for pre-R24 single-message superseded_lead rows.
+        if earlier_count == 0:
+            if not legacy_checked:
+                legacy_checked = True
+                m_lead = media_lead_turn(identity_body)
+                t_lead = approval_turn(identity_body, 0)
+                legacy_leads = tuple(v for v in (m_lead, t_lead) if v)
+            if (
+                any(lead in leads for lead in legacy_leads)
+                and raw_reply_index(identity_body, k) > 0
+            ):
+                return k
+    return 0
+
+
 def resolve_saved_superseded_offset(
     approvals: ContextApprovals,
     session_id: str,
@@ -388,28 +644,18 @@ def resolve_saved_superseded_offset(
     subagent: str,
 ) -> int:
     """Return the largest persisted intra-message non-background offset (> 0) that fits ``identity_body``."""
-    if not session_id or subagent:
+    flat = resolve_superseded_flat_offset(approvals, session_id, headers, identity_body, subagent)
+    if flat <= 0:
         return 0
     decomp = _user_parts_decomposition(identity_body)
     if decomp is None:
         return 0
     _, _, trailing_parts, trailing = decomp
     last_msg = trailing[-1]
-    earlier_trailing_count = sum(1 for msg_i, _, _ in trailing_parts if msg_i != last_msg)
-    last_count = len(trailing_parts) - earlier_trailing_count
-    if last_count <= 1:
-        return 0
-    entries = approvals.superseded_lead_entries(scope_key(session_id, "", headers))
-    if not entries:
-        return 0
-    for offset in range(last_count - 1, 0, -1):
-        prefix_count = earlier_trailing_count + offset
-        prefix_turn = modality_turn_identity(identity_body, up_to_trailing_part=prefix_count)
-        if (
-            f"superseded_lead:{prefix_turn}:{prefix_count}" in entries
-            or f"superseded_lead:{prefix_turn}:{offset}" in entries
-        ) and raw_reply_index(identity_body, offset) > 0:
-            return offset
+    earlier_count = sum(1 for msg_i, _, _ in trailing_parts if msg_i != last_msg)
+    if flat > earlier_count:
+        offset = flat - earlier_count
+        return offset if raw_reply_index(identity_body, offset) > 0 else 0
     return 0
 
 
@@ -421,27 +667,139 @@ def resolve_split_superseded(
     subagent: str,
 ) -> int:
     """Return the count of superseded earlier consecutive trailing user messages (> 0), else 0."""
-    if not session_id or subagent:
+    flat = resolve_superseded_flat_offset(approvals, session_id, headers, identity_body, subagent)
+    if flat <= 0:
         return 0
     decomp = _user_parts_decomposition(identity_body)
     if decomp is None:
         return 0
-    _, _, trailing_parts, trailing = decomp
-    if len(trailing) < 2:
-        return 0
-    entries = approvals.superseded_lead_entries(scope_key(session_id, "", headers))
+    _, _, _, trailing = decomp
+    return len(trailing) - 1 if len(trailing) >= 2 else 0
+
+
+def _strip_trailing_history_with_flat(
+    body: bytes,
+    flat_offset: int,
+    *,
+    tail_flat_idx: Optional[int] = None,
+) -> tuple[Optional[bytes], tuple[tuple[int, int, TIPDirective], ...]]:
+    """Strip leading ``[TPK: ...]`` directives from all trailing user parts strictly before the tail.
+
+    Returns ``(modified_body_or_none, tuple_of_(flat_idx, slot_key, directive))``.
+    Operates uniformly across all consecutive trailing user messages (both earlier
+    user messages and earlier blocks of the final user message).
+    """
+    if flat_offset <= 0 or not body:
+        return None, ()
+    try:
+        from ._gemini import guard_view
+        from .directive import parse_directive
+
+        decomp = _user_parts_decomposition(body)
+        if decomp is None:
+            return None, ()
+        _, _, trailing_parts, trailing = decomp
+        if flat_offset >= len(trailing_parts):
+            return None, ()
+        if tail_flat_idx is not None:
+            limit = min(tail_flat_idx, len(trailing_parts))
+        else:
+            last_text = max(
+                (
+                    i
+                    for i in range(flat_offset, len(trailing_parts))
+                    if isinstance(trailing_parts[i][2], list)
+                    and trailing_parts[i][2]
+                    and trailing_parts[i][2][0] == "text"
+                ),
+                default=-1,
+            )
+            limit = last_text if last_text >= flat_offset else flat_offset
+        if limit <= 0:
+            return None, ()
+        last_msg = trailing[-1]
+        targets: list[tuple[int, int, Optional[int]]] = []
+        for flat_idx in range(limit):
+            msg_i, blk_i, part = trailing_parts[flat_idx]
+            if isinstance(part, list) and len(part) == 2 and part[0] == "text":
+                d, _ = parse_directive(str(part[1]))
+                if d is not None:
+                    targets.append((flat_idx, msg_i, blk_i))
+        if not targets:
+            return None, ()
+
+        own = json.loads(body.decode("utf-8", errors="replace"))
+        own_view = guard_view(own)
+        history: Optional[list[Any]] = None
+        for field_name in ("messages", "input"):
+            cand = own_view.get(field_name)
+            if isinstance(cand, list):
+                history = cand
+                break
+        if history is None:
+            return None, ()
+        removed: list[tuple[int, int, TIPDirective]] = []
+        for flat_idx, msg_i, blk_i in targets:
+            msg = history[msg_i]
+            if blk_i is None:
+                d, rest = parse_directive(str(msg.get("content") or ""))
+                if d is not None:
+                    msg["content"] = rest
+                    slot_key = 0 if msg_i == last_msg else -(10 + flat_idx)
+                    removed.append((flat_idx, slot_key, replace(d)))
+            else:
+                blk = msg["content"][blk_i]
+                d, rest = parse_directive(str(blk.get("text") or ""))
+                if d is not None:
+                    blk["text"] = rest
+                    slot_key = blk_i if msg_i == last_msg else -(10 + flat_idx)
+                    removed.append((flat_idx, slot_key, replace(d)))
+        if removed:
+            return json.dumps(own).encode("utf-8"), tuple(removed)
+    except Exception:
+        pass
+    return None, ()
+
+
+def strip_trailing_history(
+    body: bytes,
+    flat_offset: int,
+    *,
+    tail_flat_idx: Optional[int] = None,
+) -> tuple[Optional[bytes], tuple[tuple[int, TIPDirective], ...]]:
+    """Strip all historical ``[TPK: ...]`` directives before the tail across consecutive user turns."""
+    cleaned, entries = _strip_trailing_history_with_flat(
+        body, flat_offset, tail_flat_idx=tail_flat_idx
+    )
+    return cleaned, tuple((slot_key, directive) for _, slot_key, directive in entries)
+
+
+def extract_trailing_unspent_ceilings(
+    approvals: ContextApprovals,
+    approval_key: str,
+    session_id: str,
+    subagent: str,
+    id_body: bytes,
+    flat_offset: int,
+) -> Optional[TIPDirective]:
+    """Preserve all unspent spending ceilings from historical trailing user parts."""
+    _, entries = _strip_trailing_history_with_flat(id_body, flat_offset)
     if not entries:
-        return 0
-    # Check any prefix ending at an earlier trailing user message boundary.
-    for msg_pos in range(len(trailing) - 1, 0, -1):
-        boundary_msg = trailing[msg_pos]
-        prefix_count = sum(1 for msg_i, _, _ in trailing_parts if msg_i < boundary_msg)
-        if prefix_count <= 0:
+        return None
+    merged: Optional[TIPDirective] = None
+    for flat_idx, _, directive in entries:
+        ceiling = non_approving_ceilings(directive)
+        if ceiling is None:
             continue
-        prefix_turn = modality_turn_identity(identity_body, up_to_trailing_part=prefix_count)
-        if f"superseded_lead:{prefix_turn}:{prefix_count}" in entries:
-            return len(trailing) - 1
-    return 0
+        bturn = (
+            (subagent + _flat_prefix_text_turn(id_body, flat_idx))
+            if session_id
+            else (subagent + approval_fingerprint(id_body))
+        )
+        if approvals.reply_used(approval_key, bturn):
+            continue
+        merged = merge_constraints(merged, ceiling)
+    return merged
 
 
 def strip_split_superseded_history(
@@ -879,11 +1237,20 @@ def answered_other_hold(
     approval_key: str,
     session_scope_key: str,
     answer_pair: tuple[str, str],
+    *,
+    legacy_answer_pair: Optional[tuple[str, str]] = None,
 ) -> bool:
-    """True if ``answer_pair`` already settled a different hold in model or session scope."""
-    return approvals.answered_another(approval_key, answer_pair) or (
+    """True if ``answer_pair`` (or pre-upgrade text-only ``legacy_answer_pair``) settled another hold."""
+    if approvals.answered_another(approval_key, answer_pair) or (
         bool(session_scope_key) and approvals.answered_another(session_scope_key, answer_pair)
-    )
+    ):
+        return True
+    if legacy_answer_pair is not None and legacy_answer_pair != answer_pair:
+        return approvals.answered_another(approval_key, legacy_answer_pair) or (
+            bool(session_scope_key)
+            and approvals.answered_another(session_scope_key, legacy_answer_pair)
+        )
+    return False
 
 
 def hold_ownership_transferred(

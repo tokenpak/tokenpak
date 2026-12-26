@@ -1064,16 +1064,16 @@ def test_dr2_r23_p3_split_retry_preserves_unspent_ceiling_and_strips_lead_direct
         ],
     }
     resp_split = r.post(split_retry)
+    err_split = _error(resp_split)
     assert resp_split.status_code == 402
-    assert _error(resp_split)["reason"] == "projected_exceeds_tip_ceiling"
+    assert err_split["reason"] == "projected_exceeds_tip_ceiling"
     assert r.sent == []
-    # Verify any stored hold blob contains zero [TPK: directives.
+    # Verify stored hold blob contains zero [TPK: directives.
     from tokenpak.proxy.tokenpak_guard.pending import PendingStore
 
     store = PendingStore(str(r.dir / "guard.db"))
-    latest = store.latest_hold("sess-1", model=model, headers={})
-    if latest is not None:
-        assert b"[TPK:" not in latest.raw_request_blob
+    latest = store.get_by_id(err_split["pending_id"])
+    assert latest is not None and b"[TPK:" not in latest.raw_request_blob
 
     # Also verify split-approve -> split-retry symmetry on a fresh ceiling hold.
     assert r.post(_reply_msg("no", model)).status_code == 200
@@ -1370,3 +1370,462 @@ def test_estimate_only_immutability_zero_durable_writes_and_post_estimate_enforc
         assert _error(follow_resp)["reason"] == "projected_exceeds_tip_ceiling"
         assert r.sent == []
         assert not r.rows("context_approvals", "remaining_cost")
+
+
+# ---------------------------------------------------------------------------
+# DR-2 Round 24 regressions:
+#   P1-1: legacy text-based _reply_to ownership records preserved after upgrade
+#   P1-2: [TPK: estimate=on] no stays read-only estimate (no implicit cancel)
+#   P1-3: historical estimate recovery has no 32-hold cutoff (35+ newer holds)
+#   P1-4: mixed split/merged retry enforces ceiling & strips earlier directives
+#   P1-5: split cancellation carrying a ceiling enforces it on appended turn
+#   P1-6: expired hold's first split continuation after estimate keeps ceiling
+#   P1-7: trailing [TPK: estimate=on] inside split retry stays local estimate
+#   P2-1: prefix lookup filters by persisted offsets & avoids O(N) media hashing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r24_p1_upgrade_compat_legacy_reply_to_blocks_replacement(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, reservations: str
+):
+    """P1-1: Pre-upgrade text-only _reply_to ownership rows still isolate replacement hold B."""
+    from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
+    from tokenpak.proxy.tokenpak_guard.intent import approval_turn
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    r = rig()
+    model = "gpt-4o"
+    req_a = _request("Legacy upgraded hold A.", model=model)
+    pid_a = _error(r.post(req_a))["pending_id"]
+
+    split_yes_a = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [*req_a["messages"], {"role": "user", "content": "yes"}],
+    }
+    # Simulate a pre-upgrade settlement that wrote ONLY legacy text-based _reply_to keys.
+    store = PendingStore(str(r.dir / "guard.db"))
+    hold_a = store.get_by_id(pid_a)
+    assert hold_a is not None
+    raw_reply = json.dumps(split_yes_a).encode()
+    legacy_reply = f"reply:{approval_turn(raw_reply, 0)}"
+    legacy_pair = (legacy_reply, f"{legacy_reply}:{approval_turn(hold_a.raw_request_blob)}")
+    approvals = ContextApprovals(store.path)
+    assert approvals.consume_held(
+        scope_key(hold_a.session_id, model, {}),
+        "",
+        pid_a,
+        session_scope_key=scope_key(hold_a.session_id, "", {}),
+        answer=legacy_pair,
+    )
+
+    # Create unrelated replacement hold B post-upgrade.
+    req_b = _request("Unrelated replacement hold B.", model=model)
+    pid_b = _error(r.post(req_b))["pending_id"]
+    assert pid_b != pid_a
+
+    # Retrying A's split approval must NOT consume or send B!
+    retry = r.post(split_yes_a)
+    assert retry.status_code == 402
+    assert r.sent == []
+    rows = {item[0]: item[2] for item in _pending_rows(r, model)}
+    assert rows == {pid_a: "consumed", pid_b: "pending"}
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("expired", [False, True], ids=["active_hold", "expired_hold"])
+def test_dr2_r24_p2_estimate_only_with_implicit_no_preserves_all_tables(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, reservations: str, expired: bool
+):
+    """P1-2: [TPK: estimate=on] no must return local estimate and mutate ZERO durable tables."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    r = rig()
+    model = "gpt-4o"
+    # Establish an active persistent session grant first.
+    grant_req = _request("[TPK: allow=session max=$5] Grant seed.", model=model)
+    assert r.post(grant_req).status_code == 200
+    assert r.rows("context_approvals", "remaining_cost")
+    r.sent.clear()
+
+    # Create a pending ceiling hold.
+    hold_req = _request("[TPK: max=1k_tokens] Ceiling hold report.", model=model)
+    pid = _error(r.post(hold_req))["pending_id"]
+    if expired:
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+            db.execute(
+                "UPDATE pending_requests SET expires_at = ? WHERE pending_id = ?",
+                (time.time() - 60, pid),
+            )
+            db.commit()
+
+    db_path = r.dir / "guard.db"
+    before = _table_snapshot(db_path)
+
+    merged_est_no = _merged_blocks_request(
+        hold_req["messages"][-1]["content"],
+        "[TPK: estimate=on] no",
+        model=model,
+    )
+    resp = r.post(merged_est_no)
+    assert resp.status_code == 200
+    assert resp.headers.get("X-TokenPak-Guard") == "estimate"
+    assert r.sent == []
+    assert "estimate" in r.audits
+
+    after = _table_snapshot(db_path)
+    assert after == before, "estimate=on with implicit 'no' mutated durable guard tables"
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+def test_dr2_r24_p3_historical_estimate_recovery_survives_past_32_settled_holds(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool
+):
+    """P1-3: Merged estimate retry still resolves locally after 35 newer settled holds."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    r = rig()
+    model = "gpt-4o"
+    first_req = _request("[TPK: max=1k_tokens] Historical report zero.", model=model)
+    pid0 = _error(r.post(first_req))["pending_id"]
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute(
+            "UPDATE pending_requests SET created_at = ?, expires_at = ?, status = 'discarded' "
+            "WHERE pending_id = ?",
+            (time.time() - 240, time.time() - 120, pid0),
+        )
+        # Seed 35 newer settled holds in the same session to cross the old LIMIT 32 cutoff.
+        row = db.execute(
+            "SELECT session_id, provider, model, projected_tokens, projected_cost_usd, "
+            "raw_request_blob, raw_request_headers, target_url, projected_input_tokens, "
+            "block_response, held_route FROM pending_requests WHERE pending_id = ?",
+            (pid0,),
+        ).fetchone()
+        assert row is not None
+        import gzip
+
+        base_t = time.time() - 60
+        for i in range(35):
+            other_body = json.dumps(
+                _request(f"[TPK: max=1k_tokens] Newer unrelated report #{i}.", model=model)
+            ).encode()
+            db.execute(
+                """INSERT INTO pending_requests
+                   (pending_id, session_id, created_at, expires_at, request_hash,
+                    provider, model, projected_tokens, projected_cost_usd,
+                    raw_request_blob, raw_request_headers, target_url,
+                    projected_input_tokens, status, block_response, held_route)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'discarded', ?, ?)""",
+                (
+                    f"tpg_newer_{i:03d}",
+                    row[0],
+                    base_t + i,
+                    base_t + i + 10,
+                    f"hash_{i:03d}",
+                    row[1],
+                    row[2],
+                    row[3],
+                    row[4],
+                    gzip.compress(other_body),
+                    row[6],
+                    row[7],
+                    row[8],
+                    row[9],
+                    row[10],
+                ),
+            )
+        db.commit()
+
+    db_path = r.dir / "guard.db"
+    before = _table_snapshot(db_path)
+
+    merged_est = _merged_blocks_request(
+        first_req["messages"][-1]["content"],
+        "[TPK: estimate=on]",
+        model=model,
+    )
+    resp = r.post(merged_est)
+    assert resp.status_code == 200
+    assert resp.headers.get("X-TokenPak-Guard") == "estimate"
+    assert r.sent == []
+    assert _table_snapshot(db_path) == before
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r24_p4_mixed_split_merged_retry_enforces_ceiling_and_strips_directives(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, reservations: str
+):
+    """P1-4: Settling [max=1k Q, detail, allow=once go] then retrying [max=1k Q] -> [detail, allow=once go]."""
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    r = rig()
+    model = "gpt-4o"
+    lead_req = _request("[TPK: max=1k_tokens] Mixed parity Q.", model=model)
+    assert _error(r.post(lead_req))["reason"] == "projected_exceeds_tip_ceiling"
+    lead_text = lead_req["messages"][-1]["content"]
+
+    merged_approve = _request(model=model)
+    merged_approve["messages"][-1]["content"] = [
+        {"type": "text", "text": lead_text},
+        {"type": "text", "text": "Extra detail."},
+        {"type": "text", "text": "[TPK: allow=once] go"},
+    ]
+    assert r.post(merged_approve).status_code == 200
+    assert len(r.sent) == 1
+    r.sent.clear()
+
+    # Retry using mixed split/merged shape: [max=1k Q] -> [detail, allow=once go].
+    mixed_retry = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *lead_req["messages"],
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Extra detail."},
+                    {"type": "text", "text": "[TPK: allow=once] go"},
+                ],
+            },
+        ],
+    }
+    resp = r.post(mixed_retry)
+    err = _error(resp)
+    assert resp.status_code == 402
+    assert err["reason"] == "projected_exceeds_tip_ceiling"
+    assert r.sent == []
+    store = PendingStore(str(r.dir / "guard.db"))
+    latest = store.get_by_id(err["pending_id"])
+    assert latest is not None and b"[TPK:" not in latest.raw_request_blob
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r24_p5_split_cancel_with_ceiling_enforces_ceiling_on_appended_request(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, reservations: str
+):
+    """P1-5: Cancelling [Q] -> [cancel max=1k] then appending [Translate] enforces 1k ceiling."""
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    r = rig()
+    model = "gpt-4o"
+    hold_req = _request("Split cancel ceiling Q.", model=model)
+    assert _error(r.post(hold_req))["type"] == SOFT
+
+    split_cancel = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *hold_req["messages"],
+            {"role": "user", "content": "[TPK: cancel max=1k_tokens]"},
+        ],
+    }
+    c_resp = r.post(split_cancel)
+    assert c_resp.status_code == 200
+    assert c_resp.headers.get("X-TokenPak-Guard") == "cancel"
+    assert r.sent == []
+
+    # Raise context threshold to 50% so ONLY the surviving 1k ceiling blocks.
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+    appended = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *split_cancel["messages"],
+            {"role": "user", "content": "Translate."},
+        ],
+    }
+    resp = r.post(appended)
+    err = _error(resp)
+    assert resp.status_code == 402
+    assert err["reason"] == "projected_exceeds_tip_ceiling"
+    assert r.sent == []
+    store = PendingStore(str(r.dir / "guard.db"))
+    latest = store.get_by_id(err["pending_id"])
+    assert latest is not None and b"[TPK:" not in latest.raw_request_blob
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r24_p6_expired_hold_first_split_continuation_after_estimate_keeps_ceiling(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, reservations: str
+):
+    """P1-6: Expiring [max=1k Q], running estimate, then [max=1k Q] -> [Translate] enforces ceiling."""
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    r = rig()
+    model = "gpt-4o"
+    hold_req = _request("[TPK: max=1k_tokens] Expired split continuation Q.", model=model)
+    err = _error(r.post(hold_req))
+    assert err["reason"] == "projected_exceeds_tip_ceiling"
+    pid = err["pending_id"]
+
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute(
+            "UPDATE pending_requests SET expires_at = ? WHERE pending_id = ?",
+            (time.time() - 60, pid),
+        )
+        db.commit()
+
+    db_path = r.dir / "guard.db"
+    before = _table_snapshot(db_path)
+    est_resp = r.post(
+        _merged_blocks_request(
+            hold_req["messages"][-1]["content"], "[TPK: estimate=on]", model=model
+        )
+    )
+    assert est_resp.status_code == 200
+    assert est_resp.headers.get("X-TokenPak-Guard") == "estimate"
+    assert _table_snapshot(db_path) == before
+
+    # First real split continuation after the read-only estimate must enforce 1k ceiling.
+    split_cont = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *hold_req["messages"],
+            {"role": "user", "content": "Translate."},
+        ],
+    }
+    resp = r.post(split_cont)
+    err = _error(resp)
+    assert resp.status_code == 402
+    assert err["reason"] == "projected_exceeds_tip_ceiling"
+    assert r.sent == []
+    store = PendingStore(str(r.dir / "guard.db"))
+    latest = store.get_by_id(err["pending_id"])
+    assert latest is not None and b"[TPK:" not in latest.raw_request_blob
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r24_p7_split_trailing_estimate_after_settled_turn_stays_local(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, reservations: str
+):
+    """P1-7: Settling [Q, yes], then [Q] -> [yes, estimate=on] returns local estimate (0 sends)."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    r = rig()
+    model = "gpt-4o"
+    # Hold Q under 5% threshold, settle via merged [Q, yes], then raise threshold to 50%.
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    hold_req = _request("Settled split estimate Q.", model=model)
+    assert _error(r.post(hold_req))["type"] == SOFT
+
+    merged_yes = _merged_blocks_request(hold_req["messages"][-1]["content"], "yes", model=model)
+    assert r.post(merged_yes).status_code == 200
+    assert len(r.sent) == 1
+    r.sent.clear()
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+    db_path = r.dir / "guard.db"
+    before = _table_snapshot(db_path)
+
+    split_est = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *hold_req["messages"],
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "yes"},
+                    {"type": "text", "text": "[TPK: estimate=on]"},
+                ],
+            },
+        ],
+    }
+    resp = r.post(split_est)
+    assert resp.status_code == 200
+    assert resp.headers.get("X-TokenPak-Guard") == "estimate"
+    assert r.sent == []
+    assert _table_snapshot(db_path) == before
+
+
+def test_dr2_r24_p8_prefix_lookup_avoids_repeated_large_attachment_hashing(tmp_path: Path):
+    """P2-1: Lookup with 512 KiB earlier attachment + 256 trailing blocks avoids O(N) re-hashing."""
+    from tokenpak.proxy.tokenpak_guard._transition import resolve_saved_superseded_offset
+    from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
+
+    approvals = ContextApprovals(tmp_path / "guard.db")
+    sess_key = scope_key("perf-sess", "", {})
+    # One unrelated persisted entry at offset 1 (and another at offset 200).
+    approvals.mark_superseded_lead(sess_key, "unrelated_lead_hash_a", 1)
+    approvals.mark_superseded_lead(sess_key, "unrelated_lead_hash_b", 200)
+
+    big_attachment = {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": "A" * (512 * 1024)},
+    }
+    blocks = [{"type": "text", "text": f"block-{i}"} for i in range(256)]
+    body = json.dumps(
+        {
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "user", "content": [big_attachment]},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": blocks},
+            ],
+        }
+    ).encode()
+
+    # Warm once for module imports, then measure steady-state lookup time.
+    assert resolve_saved_superseded_offset(approvals, "perf-sess", {}, body, "") == 0
+    t0 = time.perf_counter()
+    assert resolve_saved_superseded_offset(approvals, "perf-sess", {}, body, "") == 0
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 50.0, f"prefix lookup took {elapsed_ms:.1f}ms (expected < 50ms)"
