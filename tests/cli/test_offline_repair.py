@@ -542,19 +542,34 @@ def test_guided_custom_address_names_its_undo(home, client, monkeypatch, capsys)
 _CUSTOM = "https://custom.invalid/DEMO_SECRET"
 
 
+# The custom address cases run for all three clients.
+_FILES = FILES | {"cursor": b'{"editor.fontSize": 14}\n'}
+_CALLS = CALLS | {"cursor": integrate._apply_cursor}
+
+
+@pytest.fixture
+def home3(home, monkeypatch):
+    path = home / "Cursor" / "User" / "settings.json"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(_FILES["cursor"])
+    monkeypatch.setattr(integrate, "_cursor_settings_path", lambda: path)
+    monkeypatch.setattr(repair, "_cursor_settings_path", lambda: path)
+    return home
+
+
 def _undo(client):
     args = Namespace(client=client, apply=False, all=False, revert=True, proxy_url=URL)
     return integrate.run_integrate(args)
 
 
-@pytest.mark.parametrize("client", CALLS)
+@pytest.mark.parametrize("client", _CALLS)
 @pytest.mark.parametrize("earlier", ["file", "none", "local"])
-def test_a_custom_address_can_be_undone_and_is_not_stored_or_shown(home, client, earlier, capsys):
+def test_a_custom_address_can_be_undone_and_is_not_stored_or_shown(home3, client, earlier, capsys):
     target, receipt = repair._paths(client)
     if earlier == "none":
         target.unlink()
     elif earlier == "local":
-        assert CALLS[client](URL).ok
+        assert _CALLS[client](URL).ok
     args = Namespace(client=client, apply=True, all=False, revert=False, proxy_url=_CUSTOM)
     assert integrate.run_integrate(args) == 0
     assert _CUSTOM.encode() in target.read_bytes()
@@ -565,16 +580,16 @@ def test_a_custom_address_can_be_undone_and_is_not_stored_or_shown(home, client,
     assert _undo(client) == 0
     empty = b"" if client == "aider" else b"{}\n"
     restored = target.read_bytes()
-    assert restored == (empty if earlier == "none" else FILES[client])
+    assert restored == (empty if earlier == "none" else _FILES[client])
     assert "DEMO_SECRET" not in capsys.readouterr().out
     assert _undo(client) == 0 and target.read_bytes() == restored
 
 
-@pytest.mark.parametrize("client", CALLS)
+@pytest.mark.parametrize("client", _CALLS)
 @pytest.mark.parametrize("damage", ["backup", "receipt", "other-gateway", "one-address"])
-def test_an_undo_of_a_custom_address_overwrites_no_change(home, client, damage):
+def test_an_undo_of_a_custom_address_overwrites_no_change(home3, client, damage):
     target, receipt = repair._paths(client)
-    assert CALLS[client](_CUSTOM).ok
+    assert _CALLS[client](_CUSTOM).ok
     record = json.loads(receipt.read_bytes())
     if damage == "backup":
         target.with_name(record["backup"]).write_bytes(b"other")
@@ -583,9 +598,9 @@ def test_an_undo_of_a_custom_address_overwrites_no_change(home, client, damage):
     else:
         changed = -1 if damage == "other-gateway" else 1
         target.write_bytes(target.read_bytes().replace(b"custom.invalid", b"mine.invalid", changed))
-    before = snapshot(home)
+    before = snapshot(home3)
     assert _undo(client) == 1
-    assert snapshot(home) == before
+    assert snapshot(home3) == before
 
 
 def _edit(client, raw):
@@ -595,14 +610,14 @@ def _edit(client, raw):
     return (json.dumps({**json.loads(raw), "later": 1}, indent=4) + "\n").encode()
 
 
-@pytest.mark.parametrize("client", CALLS)
+@pytest.mark.parametrize("client", _CALLS)
 @pytest.mark.parametrize("address", [_CUSTOM, "https://custom.invalid/", "http://10.0.0.5:8766"])
-def test_an_undo_of_a_custom_address_keeps_later_changes(home, client, address):
+def test_an_undo_of_a_custom_address_keeps_later_changes(home3, client, address):
     target, receipt = repair._paths(client)
-    assert CALLS[client](address).ok
+    assert _CALLS[client](address).ok
     target.write_bytes(_edit(client, target.read_bytes()))
     assert _undo(client) == 0
-    after, original = target.read_bytes(), FILES[client]
+    after, original = target.read_bytes(), _FILES[client]
     if client == "aider":
         assert after == _edit(client, original)
     else:
@@ -610,11 +625,59 @@ def test_an_undo_of_a_custom_address_keeps_later_changes(home, client, address):
     assert _undo(client) == 0 and target.read_bytes() == after
 
 
-@pytest.mark.parametrize("client", CALLS)
+@pytest.mark.parametrize("client", _CALLS)
 @pytest.mark.parametrize("edited", [False, True])
-def test_an_interrupted_undo_of_a_custom_address_can_finish(home, client, monkeypatch, edited):
+def test_a_custom_address_can_be_applied_again(home3, client, edited):
+    target, _ = repair._paths(client)
+    assert _CALLS[client](_CUSTOM).ok
+    if edited:
+        target.write_bytes(_edit(client, target.read_bytes()))
+    before = snapshot(home3)
+    again = _CALLS[client](_CUSTOM)
+    assert again.ok and not again.changes
+    assert snapshot(home3) == before
+    other = _CALLS[client]("https://other.invalid")
+    if edited:  # One undo keeps the edit, then the other address goes in.
+        assert not other.ok and "--revert" in other.error + other.summary
+        assert target.read_bytes() == before[target]
+        assert _undo(client) == 0 and _CALLS[client]("https://other.invalid").ok
+    else:
+        assert other.ok
+    assert _undo(client) == 0
+    after = target.read_bytes()
+    assert b"other.invalid" not in after and b"custom.invalid" not in after
+    assert edited or target.read_bytes() == _FILES[client]
+
+
+@pytest.mark.parametrize("client", _CALLS)
+@pytest.mark.parametrize("address", [URL, _CUSTOM])
+def test_an_edit_after_an_undo_does_not_stop_the_next_installation(home3, client, address):
+    target, _ = repair._paths(client)
+    assert _CALLS[client](address).ok and _undo(client) == 0
+    edited = _edit(client, target.read_bytes())
+    target.write_bytes(edited)
+    assert _undo(client) == 0 and target.read_bytes() == edited
+    assert _CALLS[client](address).ok and _undo(client) == 0
+    assert target.read_bytes() == edited
+
+
+@pytest.mark.parametrize("client", _CALLS)
+@pytest.mark.parametrize("address", [URL, _CUSTOM])
+def test_an_undo_gives_no_right_to_a_later_gateway_of_the_user(home3, client, address):
+    target, _ = repair._paths(client)
+    assert _CALLS[client](address).ok and _undo(client) == 0
+    target.write_bytes(repair.installed(client, target.read_bytes(), "https://mine.invalid"))
+    before = snapshot(home3)
+    assert not _CALLS[client](address).ok
+    assert _undo(client) == 1
+    assert snapshot(home3) == before
+
+
+@pytest.mark.parametrize("client", _CALLS)
+@pytest.mark.parametrize("edited", [False, True])
+def test_an_interrupted_undo_of_a_custom_address_can_finish(home3, client, monkeypatch, edited):
     target, receipt = repair._paths(client)
-    assert CALLS[client](_CUSTOM).ok
+    assert _CALLS[client](_CUSTOM).ok
     if edited:
         target.write_bytes(_edit(client, target.read_bytes()))
     original = repair._replace
@@ -628,7 +691,7 @@ def test_an_interrupted_undo_of_a_custom_address_can_finish(home, client, monkey
         patched.setattr(repair, "_replace", fail_receipt)
         assert _undo(client) == 1
     after = target.read_bytes()
-    assert b"custom.invalid" not in after and (edited or after == FILES[client])
+    assert b"custom.invalid" not in after and (edited or after == _FILES[client])
     assert _undo(client) == 0 and target.read_bytes() == after
 
 
