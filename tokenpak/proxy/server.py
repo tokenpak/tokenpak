@@ -4239,7 +4239,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 import logging as _post_dlp_log
 
                 _post_dlp = _dlp_scan(
-                    body, _clean, may_redact=_route_plan.permits(Transform.DLP_REDACT)
+                    body,
+                    _clean,
+                    may_redact=_route_plan.permits(Transform.DLP_REDACT)
+                    and (
+                        not _is_guard_replay
+                        or held_route.same_credentials(_sg_ctx.scope_replay, _sg_route)
+                    ),
                 )
                 if _post_dlp.error:
                     if _post_dlp.mode in ("redact", "block"):
@@ -4415,7 +4421,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             if _sg_refusal is None:
                                 _sg_refusal = self._scan_evaluator_body(
                                     _sg_expected,
-                                    may_redact=_route_plan.permits(Transform.DLP_REDACT),
+                                    may_redact=_route_plan.permits(Transform.DLP_REDACT)
+                                    and held_route.same_credentials(_sg_bodies.held, _sg_route),
                                     evaluated=False,
                                 )
                         if _sg_refusal is None:
@@ -4531,7 +4538,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             elif _sg_next != _sg_expected:
                                 _sg_refusal = self._scan_evaluator_body(
                                     _sg_next,
-                                    may_redact=_route_plan.permits(Transform.DLP_REDACT),
+                                    may_redact=_route_plan.permits(Transform.DLP_REDACT)
+                                    and held_route.same_credentials(_sg_held, _sg_route),
                                     evaluated=True,
                                 )
                             if _sg_refusal is None:

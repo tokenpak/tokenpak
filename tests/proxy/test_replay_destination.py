@@ -601,10 +601,27 @@ def test_an_approved_request_keeps_the_credential_that_it_named(
     assert _sent_credentials(sent) == {"authorization": f"Bearer {keys[0]}"}
 
 
+def _without_sign_in(tmp_path) -> None:
+    """Store the hold as 1.38.0 did."""
+    with sqlite3.connect(tmp_path / "guard.db") as connection:
+        ((route,),) = connection.execute("SELECT held_route FROM pending_requests")
+        *addresses, credentials = json.loads(route)
+        assert credentials.pop("sign-in") == "exact"
+        connection.execute(
+            "UPDATE pending_requests SET held_route = ?", (json.dumps([*addresses, credentials]),)
+        )
+    connection.close()
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("earlier_version", [False, True])
 def test_an_api_key_does_not_approve_a_request_that_the_proxy_signs_in(
-    proxy, monkeypatch, tmp_path
+    proxy, monkeypatch, tmp_path, earlier_version, wrapped
 ):
     """The key would let DLP change the body that then leaves with the sign-in."""
+    if wrapped:
+        evaluate = tokenpak_guard.evaluate
+        monkeypatch.setattr(tokenpak_guard, "evaluate", lambda *a, **k: evaluate(*a, **k))
     url = "https://api.openai.com/v1/responses"
     login = Credential(
         "codex", "openai", KIND_OAUTH, "test", "codex_cli", scope_hosts=("api.openai.com",)
@@ -618,8 +635,12 @@ def test_an_api_key_does_not_approve_a_request_that_the_proxy_signs_in(
     _hold(proxy, url, held, {})
     monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
     reply = {"model": "gpt-4o", "input": "yes"}
-    status, error = _send(proxy, url, reply, _OPENAI_KEY)
-    assert (status, error["type"], proxy.received) == (402, _MISMATCH, [])
+    if earlier_version:
+        _without_sign_in(tmp_path)
+        assert _send(proxy, url, reply, _OPENAI_KEY)[0] == 403
+    else:
+        status, error = _send(proxy, url, reply, _OPENAI_KEY)
+        assert (status, error["type"], proxy.received) == (402, _MISMATCH, [])
     assert _send(proxy, url, reply, {})[0] == 403
     assert (proxy.received, _holds(tmp_path)) == ([], ["pending"])
     monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")

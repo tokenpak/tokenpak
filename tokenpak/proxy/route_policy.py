@@ -188,7 +188,9 @@ def build_route_plan(
         reasons.append("transparent_mode")
     if is_byte_preserved(route):
         reasons.append(f"route_policy:{route}")
-    if _is_anthropic_oauth_headers(headers, target_url):
+    if effective_connection_class in (None, "subscription") and _is_anthropic_oauth_headers(
+        headers, target_url
+    ):
         reasons.append("anthropic_oauth_subscription")
     elif is_sign_in:
         reasons.append("oauth_subscription")
