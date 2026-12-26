@@ -3008,3 +3008,442 @@ def test_dr2_r26_p7_historical_pagination_uses_index_without_temp_btree(tmp_path
     assert ops_1024 < ops_512 * 2.6, (
         f"expected linear VM scaling: 512={ops_512}, 1024={ops_1024} (ratio={ops_1024 / ops_512:.2f})"
     )
+
+
+# ---------------------------------------------------------------------------
+# Codex DR-2 Round 27 regressions (4 P1 + 1 P2 + latest_hold perf)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r27_p1_mixed_split_cancel_records_held_question_boundary(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, reservations: str
+):
+    """R27 P1-1: Cancelling hold A with [A, detail] -> [no] records offset 1 so [A] -> [yes] preserves B."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    r = rig()
+    model = "gpt-4o"
+    req_a = _request("Mixed split cancel hold A.", model=model)
+    pid_a = _error(r.post(req_a))["pending_id"]
+
+    mixed_cancel = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *req_a["messages"][:-1],
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": req_a["messages"][-1]["content"]},
+                    {"type": "text", "text": "detail"},
+                ],
+            },
+            {"role": "user", "content": "no"},
+        ],
+    }
+    assert r.post(mixed_cancel).status_code == 200
+    assert r.sent == []
+
+    req_b = _request("Unrelated replacement hold B after mixed split cancel.", model=model)
+    pid_b = _error(r.post(req_b))["pending_id"]
+    assert pid_b != pid_a
+
+    split_yes = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [*req_a["messages"], {"role": "user", "content": "yes"}],
+    }
+    resp = r.post(split_yes)
+    assert resp.status_code == 402
+    assert r.sent == []
+    rows = {item[0]: item[2] for item in _pending_rows(r, model)}
+    assert rows == {pid_a: "discarded", pid_b: "pending"}
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("variant", ["lead_reason", "interior_reason"])
+def test_dr2_r27_p2_recovered_directive_never_creates_session_grant_despite_hist_removed(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, reservations: str, variant: str
+):
+    """R27 P1-2: Historical directives in lead or interior never unlock allow=session grant creation."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    r = rig()
+    model = "gpt-4o"
+    if variant == "lead_reason":
+        req_a = _request("[TPK: reason=original] Lead reason hold A.", model=model)
+    else:
+        req_a = _request("Plain hold A for interior reason test.", model=model)
+    _error(r.post(req_a))["pending_id"]
+    cancel_a = _merged_blocks_request(req_a["messages"][-1]["content"], "no", model=model)
+    assert r.post(cancel_a).status_code == 200
+    assert r.sent == []
+
+    if variant == "lead_reason":
+        retry = {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [
+                *req_a["messages"],
+                {"role": "user", "content": "[TPK: allow=session] Please draft report A."},
+            ],
+        }
+    else:
+        retry = {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [
+                *req_a["messages"][:-1],
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": req_a["messages"][-1]["content"]},
+                        {"type": "text", "text": "[TPK: reason=original] detail"},
+                        {"type": "text", "text": "[TPK: allow=session] Please draft report A."},
+                    ],
+                },
+            ],
+        }
+    resp = r.post(retry)
+    assert resp.status_code == 402
+    assert r.sent == []
+    assert r.rows("context_approvals", "scope_key") == []
+
+    # Cancel the newly created hold and verify a fresh unrelated request is still held (no grant).
+    assert r.post(_reply_msg("no", model)).status_code == 200
+    unrelated = _request("Unrelated follow-up confirming zero persistent grant.", model=model)
+    assert r.post(unrelated).status_code == 402
+    assert r.sent == []
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("kind", ["media_image", "text"])
+def test_dr2_r27_p3_legacy_d49e1636_consecutive_user_prefix_supersession(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, kind: str
+):
+    """R27 P1-3: d49e1636 [Preface] -> [A, no] rows block split [Preface] -> [A] -> [yes] against B."""
+    from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
+    from tokenpak.proxy.tokenpak_guard.intent import approval_turn
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+    from tokenpak.proxy.tokenpak_guard.usage_anchor import _prefixes, _shape
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    r = rig()
+    model = "gpt-4o"
+    preface = {"role": "user", "content": "x" * 40_000}
+    if kind == "media_image":
+        img_a = {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "QUJDRA=="},
+        }
+        img_b = {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "WFlZWg=="},
+        }
+        req_a = {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [preface, {"role": "user", "content": [img_a]}],
+        }
+        req_b = {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [preface, {"role": "user", "content": [img_b]}],
+        }
+        merged_cancel_a = {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [
+                preface,
+                {"role": "user", "content": [img_a, {"type": "text", "text": "no"}]},
+            ],
+        }
+    else:
+        req_a = {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [preface, {"role": "user", "content": "Consecutive question A."}],
+        }
+        req_b = _request("Unrelated hold B after consecutive text cancel.", model=model)
+        merged_cancel_a = {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [
+                preface,
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Consecutive question A."},
+                        {"type": "text", "text": "no"},
+                    ],
+                },
+            ],
+        }
+
+    pid_a = _error(r.post(req_a))["pending_id"]
+    store = PendingStore(str(r.dir / "guard.db"))
+    hold_a = store.get_by_id(pid_a)
+    assert hold_a is not None
+    raw_cancel = json.dumps(merged_cancel_a).encode()
+
+    # Exact d49e1636 key format: media_lead_turn on last_u (msg 1) or approval_turn(raw, 0), local offset 1.
+    if kind == "media_image":
+        _, _, hist = _shape(raw_cancel)
+        truncated = [hist[0], {**hist[1], "content": hist[1]["content"][:1]}]
+        prefs = _prefixes(truncated, set(), skip_background=True)
+        legacy_lead = f"media:{prefs[max(prefs)].digest.hex()}"
+    else:
+        legacy_lead = approval_turn(raw_cancel, 0)
+    legacy_reply = f"reply:{approval_turn(raw_cancel, 1)}"
+    legacy_answer = (legacy_reply, f"{legacy_reply}:{approval_turn(hold_a.raw_request_blob)}")
+    approvals = ContextApprovals(store.path)
+    approvals.cancel_hold(
+        scope_key(hold_a.session_id, "", {}),
+        scope_key(hold_a.session_id, model, {}),
+        session_id=hold_a.session_id,
+        pending_id=pid_a,
+        revoke=True,
+        superseded_lead=(legacy_lead, 1),
+        answer=legacy_answer,
+    )
+
+    pid_b = _error(r.post(req_b))["pending_id"]
+    assert pid_b != pid_a
+
+    split_yes = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [*req_a["messages"], {"role": "user", "content": "yes"}],
+    }
+    resp = r.post(split_yes)
+    assert resp.status_code == 402
+    assert r.sent == []
+    rows = {item[0]: item[2] for item in _pending_rows(r, model)}
+    assert rows == {pid_a: "discarded", pid_b: "pending"}
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r27_p4_removing_historical_directive_preserves_supersession_match(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, reservations: str
+):
+    """R27 P1-4: Cancel [[TPK: max=1k] A] -> [detail, no], create B, retry [A] -> [yes] (no directive) -> 402."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    r = rig()
+    model = "gpt-4o"
+    plain_a_text = "Directive-normalized hold A report."
+    req_a = _request(f"[TPK: max=1k_tokens] {plain_a_text}", model=model)
+    pid_a = _error(r.post(req_a))["pending_id"]
+
+    cancel_a = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *req_a["messages"],
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "detail"},
+                    {"type": "text", "text": "no"},
+                ],
+            },
+        ],
+    }
+    assert r.post(cancel_a).status_code == 200
+    assert r.sent == []
+
+    req_b = _request("Unrelated replacement hold B for directive normalization.", model=model)
+    pid_b = _error(r.post(req_b))["pending_id"]
+    assert pid_b != pid_a
+
+    # Retry with the leading [TPK: max=1k_tokens] directive removed from historical lead A.
+    retry_no_dir = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *req_a["messages"][:-1],
+            {"role": "user", "content": plain_a_text},
+            {"role": "user", "content": "yes"},
+        ],
+    }
+    resp = r.post(retry_no_dir)
+    assert resp.status_code == 402
+    assert r.sent == []
+    rows = {item[0]: item[2] for item in _pending_rows(r, model)}
+    assert rows == {pid_a: "discarded", pid_b: "pending"}
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("expired", [False, True], ids=["active_hold", "expired_hold"])
+def test_dr2_r27_p5_cross_model_bare_estimate_after_interior_controls(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, expired: bool
+):
+    """R27 P2-1: Switched mini->4o [max=1k Q] -> [allow=once go] -> [estimate=on] returns 200 estimate."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, target_model="gpt-4o"))
+    hold_req = _request("[TPK: max=1k_tokens] Cross-model interior bare estimate.", model="gpt-4o")
+    pid = _error(r.post(hold_req))["pending_id"]
+    if expired:
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+            db.execute(
+                "UPDATE pending_requests SET expires_at = ? WHERE pending_id = ?",
+                (time.time() - 60, pid),
+            )
+            db.commit()
+
+    db_path = r.dir / "guard.db"
+    before = _table_snapshot(db_path)
+
+    active["on"] = True
+    req = {
+        "model": "gpt-4o-mini",
+        "max_tokens": 64,
+        "messages": [
+            *hold_req["messages"],
+            {"role": "user", "content": "[TPK: allow=once] go"},
+            {"role": "user", "content": "[TPK: estimate=on]"},
+        ],
+    }
+    resp = r.post(req)
+    assert resp.status_code == 200, resp.text[:300]
+    assert resp.headers.get("X-TokenPak-Guard") == "estimate"
+    assert r.sent == []
+    assert _table_snapshot(db_path) == before
+
+
+def test_dr2_r27_p6_latest_hold_avoids_temp_btree_and_blob_materialization(tmp_path: Path):
+    """R27 perf: PendingStore.latest_hold() avoids TEMP B-TREE FOR ORDER BY and fetches only the winning blob."""
+    import gzip
+
+    from tokenpak.proxy.tokenpak_guard import _sqlite as guard_sqlite
+    from tokenpak.proxy.tokenpak_guard import pending as pending_mod
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+    db_path = tmp_path / "latest_perf.db"
+    store = PendingStore(str(db_path))
+    store.get_by_id("init")
+
+    # Seed 100 settled rows + 1 active pending row at the newest timestamp.
+    big_blob = gzip.compress(
+        json.dumps(
+            {"model": "gpt-4o", "messages": [{"role": "user", "content": "x" * 2048}]}
+        ).encode()
+    )
+    now = time.time()
+    with closing(sqlite3.connect(db_path)) as db:
+        q_meta = (
+            "EXPLAIN QUERY PLAN "
+            "SELECT rowid, created_at, model, status, raw_request_headers "
+            "FROM pending_requests WHERE session_id = ?"
+        )
+        q_row = "EXPLAIN QUERY PLAN SELECT * FROM pending_requests WHERE rowid = ?"
+        plan_meta = " | ".join(str(r[3]) for r in db.execute(q_meta, ("s",)).fetchall())
+        plan_row = " | ".join(str(r[3]) for r in db.execute(q_row, (1,)).fetchall())
+        assert "TEMP B-TREE" not in plan_meta.upper(), plan_meta
+        assert "TEMP B-TREE" not in plan_row.upper(), plan_row
+        assert "idx_pending_session" in plan_meta, plan_meta
+
+        rows = [
+            (
+                f"settled-{i}",
+                "perf-latest",
+                now - (200 - i),
+                now + 60,
+                f"h-{i}",
+                "openai",
+                "gpt-4o",
+                1000,
+                0.01,
+                big_blob,
+                "{}",
+                "https://api.openai.com/v1/chat/completions",
+                "consumed",
+                "",
+            )
+            for i in range(100)
+        ]
+        rows.append(
+            (
+                "active-top",
+                "perf-latest",
+                now,
+                now + 600,
+                "h-top",
+                "openai",
+                "gpt-4o",
+                1000,
+                0.01,
+                big_blob,
+                "{}",
+                "https://api.openai.com/v1/chat/completions",
+                "pending",
+                "",
+            )
+        )
+        db.executemany(
+            "INSERT INTO pending_requests ("
+            "pending_id, session_id, created_at, expires_at, request_hash, "
+            "provider, model, projected_tokens, projected_cost_usd, "
+            "raw_request_blob, raw_request_headers, target_url, status, held_route"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        db.commit()
+
+    # Verify latest_hold executes zero TEMP B-TREE queries (intercept via EXPLAIN on actual SQL).
+    seen_sql: list[str] = []
+    orig_query = store._query
+
+    def _recording_query(sql: str, params: tuple[Any, ...] = ()):
+        seen_sql.append(sql)
+        return orig_query(sql, params)
+
+    store._query = _recording_query  # type: ignore[method-assign]
+    found = store.latest_hold("perf-latest", model="gpt-4o", headers={})
+    assert found is not None and found.pending_id == "active-top"
+    assert seen_sql
+    reader = guard_sqlite._reader(guard_sqlite._key(db_path), (pending_mod._ensure_schema,))
+    for sql in seen_sql:
+        assert "ORDER BY" not in sql.upper(), sql
+        plan = " | ".join(
+            str(r[3])
+            for r in reader.execute(f"EXPLAIN QUERY PLAN {sql}", ("perf-latest",)).fetchall()
+        )
+        assert "TEMP B-TREE" not in plan.upper(), (sql, plan)

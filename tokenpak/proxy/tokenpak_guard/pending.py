@@ -412,13 +412,21 @@ class PendingStore:
         principal_key = (
             scope_key(session_id, "", headers) if model is None and headers is not None else None
         )
-        rows = self._query(
-            "SELECT * FROM pending_requests WHERE session_id = ? "
-            "ORDER BY created_at DESC, rowid DESC",
+        meta_rows = self._query(
+            "SELECT rowid, created_at, model, status, raw_request_headers "
+            "FROM pending_requests WHERE session_id = ?",
             (session_id,),
         )
+        if not meta_rows:
+            return None
+        ordered = sorted(
+            meta_rows,
+            key=lambda r: (float(r["created_at"]), int(r["rowid"])),
+            reverse=True,
+        )
         fenced_models: set[str] = set()
-        for row in rows:
+        winning_rowid: Optional[int] = None
+        for row in ordered:
             row_headers = json.loads(row["raw_request_headers"])
             if key is not None:
                 if scope_key(session_id, row["model"], row_headers) != key:
@@ -426,7 +434,8 @@ class PendingStore:
                 # A settled row fences older holds in this exact scope.
                 if row["status"] not in ("pending", "expired"):
                     return None
-                return _row_to_pending(row)
+                winning_rowid = int(row["rowid"])
+                break
             if principal_key is not None:
                 if scope_key(session_id, "", row_headers) != principal_key:
                     continue
@@ -436,11 +445,19 @@ class PendingStore:
                 if row["status"] not in ("pending", "expired"):
                     fenced_models.add(row_model)
                     continue
-                return _row_to_pending(row)
+                winning_rowid = int(row["rowid"])
+                break
             if row["status"] not in ("pending", "expired"):
                 return None
-            return _row_to_pending(row)
-        return None
+            winning_rowid = int(row["rowid"])
+            break
+        if winning_rowid is None:
+            return None
+        full_rows = self._query(
+            "SELECT * FROM pending_requests WHERE rowid = ?",
+            (winning_rowid,),
+        )
+        return _row_to_pending(full_rows[0]) if full_rows else None
 
     def earlier_hold(self, session_id: str, headers: dict[str, str]) -> Optional[PendingRequest]:
         """The latest open hold of an earlier version for this principal, whatever its model."""
