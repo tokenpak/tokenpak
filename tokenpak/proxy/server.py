@@ -1625,9 +1625,10 @@ def _erase_expired_holds() -> None:
         from tokenpak.proxy.tokenpak_guard.pending import PendingStore
         from tokenpak.proxy.tokenpak_guard.policy import load_config
 
-        store = PendingStore(load_config().audit_db_path)
-        if store.path.is_file():
-            store.expire_old()
+        # The guard opens this spelling of the path. A link before ``..`` changes it.
+        path = os.path.abspath(load_config().audit_db_path)
+        if os.path.isfile(path):
+            PendingStore(path).expire_old()
     except Exception as exc:
         # The sweep of the first request tries again.
         log_safely(
@@ -3600,8 +3601,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     if isinstance(_sg_first, _sg_mod.GuardOutcome):
                         self._write_accounting_block(_sg_first)
                         return
-                    _sg_first_tip = _sg_first.limits.tip_directive
-                    _sg_wrapped = not (_sg_first_tip and _sg_first_tip.estimate_only)
+                    _sg_wrapped = not _sg_first.is_estimate
                 if _sg_wrapped:
                     # Preserve compatibility for callers/tests that explicitly wrap or
                     # stub tokenpak_guard.evaluate / spend_guard.evaluate: invoke their
@@ -4655,6 +4655,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if isinstance(_sg_bodies, _sg_mod.GuardOutcome):
                     self._write_accounting_block(_sg_bodies)
                     return
+                if _sg_bodies.is_estimate:
+                    # Only the final model showed it: the same rules as above.
+                    _sg_custom_evaluate = _sg_mod._DEFAULT_EVALUATE
+                    _reroute_enforced = _reroute_handoff = None
+                    _reroute_response_headers = {}
 
             # ── Enforced reroute: a mandatory limit answers first, then the pause ──
             # A paused request goes no further, so it takes no approval or spend.
