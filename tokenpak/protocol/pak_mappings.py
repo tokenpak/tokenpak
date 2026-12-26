@@ -23,7 +23,6 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
 
 from tokenpak.context.codec import (
-    _normalize_str_field,
     _validate_hybrid_dict,
     _validate_hybrid_fields,
     content_sha256,
@@ -238,20 +237,11 @@ class HybridPakMapping:
     format_version: str = HYBRID_FORMAT_VERSION
 
     def __post_init__(self) -> None:
-        clean_type = _normalize_str_field(
-            self.handoff_type, code="invalid_handoff_type", label="type", require_non_empty=True
-        )
-        clean_header = _normalize_str_field(
-            self.packed_header, code="invalid_header", label="header", require_non_empty=False
-        )
-        spans, artifacts = _validate_hybrid_fields(
-            handoff_type=clean_type,
-            packed_header=clean_header,
-            salient_spans=self.salient_spans,
-            artifact_refs=self.artifact_refs,
+        clean_type, header, spans, artifacts = _validate_hybrid_fields(
+            self.handoff_type, self.packed_header, self.salient_spans, self.artifact_refs
         )
         object.__setattr__(self, "handoff_type", clean_type)
-        object.__setattr__(self, "packed_header", clean_header)
+        object.__setattr__(self, "packed_header", header)
         object.__setattr__(self, "salient_spans", spans)
         object.__setattr__(self, "artifact_refs", artifacts)
 

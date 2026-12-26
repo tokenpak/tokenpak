@@ -16,21 +16,18 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import inspect
 import json
 import math
 import secrets
 import time
-from collections import ChainMap, Counter, OrderedDict, UserDict, UserList, defaultdict, deque
 from collections.abc import Mapping as _AbcMapping
 from collections.abc import Sequence as _AbcSequence
 from collections.abc import Set as _AbcSet
-from contextvars import ContextVar
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from types import MappingProxyType
-from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, NoReturn, Optional, Sequence, Tuple
 from urllib.parse import quote, unquote
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
@@ -39,404 +36,6 @@ DEFAULT_STATE_SCHEMA_PATH = _PACKAGE_DIR / "schemas" / "state-0.1.json"
 DEFAULT_DECISION_SCHEMA_PATH = _PACKAGE_DIR / "schemas" / "decisions-0.1.json"
 
 _ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-
-
-@dataclass
-class _PureRefCopy:
-    """Non-destructive pair-list snapshot of pure stdlib container layers of a yielded ref mapping.
-
-    Stores ``(key, value)`` pairs in plain lists rather than dicts so keys are never
-    rehashed and custom ``__getitem__`` overrides are never invoked during snapshotting.
-    """
-
-    pairs: List[Tuple[Any, Any]]
-    is_dict: bool
-    type_name: str
-    invoked_factory: bool = False
-
-
-@dataclass
-class _PackRecording:
-    """Write-only per-build recording state for single-pass shared container validation."""
-
-    active: bool = True
-    artifact_refs_obj: Any = ()
-    _reachability_computed: bool = False
-    artifact_reachable_ids: set[int] = field(default_factory=set)
-    artifact_has_opaque: bool = False
-    iters: Dict[int, Tuple[Any, List[Any]]] = field(default_factory=dict)
-    ref_snapshots: Dict[int, Tuple[Any, _PureRefCopy]] = field(default_factory=dict)
-    refs_snapshot_ids: Dict[int, List[int]] = field(default_factory=dict)
-    completed: Dict[int, Tuple[Any, Any, int]] = field(default_factory=dict)
-
-    def ensure_reachability(self) -> None:
-        if not self._reachability_computed:
-            self.artifact_reachable_ids, self.artifact_has_opaque = _artifact_reachability(
-                self.artifact_refs_obj
-            )
-            self._reachability_computed = True
-
-    def invalidate_refs(self, refs_id: int) -> None:
-        self.iters.pop(refs_id, None)
-        for snap_id in self.refs_snapshot_ids.pop(refs_id, ()):
-            self.ref_snapshots.pop(snap_id, None)
-
-
-_PACK_RECORDING: ContextVar[Optional[_PackRecording]] = ContextVar("_PACK_RECORDING", default=None)
-
-
-def _is_pure_dict_type(cls: type) -> bool:
-    return cls in (dict, OrderedDict, defaultdict, Counter) or (
-        issubclass(cls, dict)
-        and not issubclass(cls, (list, tuple, _AbcSet))
-        and cls.items in (dict.items, OrderedDict.items)
-        and inspect.getattr_static(cls, "multi_items", None) is None
-        and inspect.getattr_static(cls, "lists", None) is None
-    )
-
-
-def _is_pure_userdict(obj: Any) -> bool:
-    cls = type(obj)
-    return (
-        (
-            cls is UserDict
-            or (
-                issubclass(cls, UserDict)
-                and not issubclass(cls, (list, tuple, _AbcSet))
-                and cls.items is _AbcMapping.items
-                and cls.__iter__ is UserDict.__iter__
-                and cls.__getitem__ is UserDict.__getitem__
-                and inspect.getattr_static(cls, "multi_items", None) is None
-                and inspect.getattr_static(cls, "lists", None) is None
-            )
-        )
-        and isinstance(getattr(obj, "data", None), dict)
-        and _is_pure_dict_type(type(obj.data))
-    )
-
-
-def _is_pure_chainmap(obj: Any) -> bool:
-    cls = type(obj)
-    return (
-        cls is ChainMap
-        or (
-            issubclass(cls, ChainMap)
-            and not issubclass(cls, (list, tuple, _AbcSet))
-            and cls.items is _AbcMapping.items
-            and cls.__iter__ is ChainMap.__iter__
-            and cls.__getitem__ is ChainMap.__getitem__
-            and inspect.getattr_static(cls, "multi_items", None) is None
-            and inspect.getattr_static(cls, "lists", None) is None
-        )
-    ) and type(getattr(obj, "maps", None)) is list
-
-
-def _is_pure_userlist(obj: Any) -> bool:
-    cls = type(obj)
-    return (
-        cls is UserList
-        or (
-            issubclass(cls, UserList)
-            and not issubclass(cls, (_AbcMapping, _AbcSet))
-            and cls.__iter__ is _AbcSequence.__iter__
-            and cls.__getitem__ is UserList.__getitem__
-            and cls.__len__ is UserList.__len__
-        )
-    ) and type(getattr(obj, "data", None)) is list
-
-
-def _is_non_mutating_seq(obj: Any) -> bool:
-    cls = type(obj)
-    if cls in (list, tuple, deque):
-        return True
-    if issubclass(cls, list) and not issubclass(cls, (_AbcMapping, _AbcSet)):
-        return cls.__iter__ is list.__iter__
-    if issubclass(cls, tuple) and not issubclass(cls, (_AbcMapping, _AbcSet)):
-        return cls.__iter__ is tuple.__iter__
-    if issubclass(cls, deque) and not issubclass(cls, (_AbcMapping, _AbcSet)):
-        return cls.__iter__ is deque.__iter__
-    return _is_pure_userlist(obj)
-
-
-def _artifact_reachability(artifact_refs: Any) -> Tuple[set[int], bool]:
-    """Return ``(reachable_ids, has_opaque)`` inspecting ONLY pure non-mutating stdlib hops."""
-    reachable: set[int] = set()
-    visited: set[int] = set()
-    has_opaque = False
-    work: List[Any] = [artifact_refs]
-    while work:
-        cur = work.pop()
-        cid = id(cur)
-        reachable.add(cid)
-        if cid in visited:
-            continue
-        visited.add(cid)
-        t = type(cur)
-        if t is list or (
-            issubclass(t, list)
-            and not issubclass(t, (_AbcMapping, _AbcSet))
-            and t.__iter__ is list.__iter__
-        ):
-            for item in list.__iter__(cur):
-                reachable.add(id(item))
-                if not isinstance(item, (type(None), bool, int, float, str, bytes)):
-                    work.append(item)
-        elif t is tuple or (
-            issubclass(t, tuple)
-            and not issubclass(t, (_AbcMapping, _AbcSet))
-            and t.__iter__ is tuple.__iter__
-        ):
-            for item in tuple.__iter__(cur):
-                reachable.add(id(item))
-                if not isinstance(item, (type(None), bool, int, float, str, bytes)):
-                    work.append(item)
-        elif t is deque or (
-            issubclass(t, deque)
-            and not issubclass(t, (_AbcMapping, _AbcSet))
-            and t.__iter__ is deque.__iter__
-        ):
-            for item in deque.__iter__(cur):
-                reachable.add(id(item))
-                if not isinstance(item, (type(None), bool, int, float, str, bytes)):
-                    work.append(item)
-        elif _is_pure_userlist(cur):
-            work.append(cur.data)
-        elif _is_pure_dict_type(t):
-            for val in dict.values(cur):
-                reachable.add(id(val))
-                if not isinstance(val, (type(None), bool, int, float, str, bytes)):
-                    work.append(val)
-        elif _is_pure_userdict(cur):
-            work.append(cur.data)
-        elif _is_pure_chainmap(cur):
-            work.append(cur.maps)
-        elif not isinstance(cur, (type(None), bool, int, float, str, bytes)):
-            has_opaque = True
-    return reachable, has_opaque
-
-
-def _flatten_pure_chainmap(
-    cm: ChainMap[Any, Any],
-) -> Optional[Tuple[List[Tuple[Any, Any]], bool]]:
-    """Return ``(pairs, invoked_factory)`` for an acyclic ``ChainMap`` in O(keys + leaves) time.
-
-    Preserves ``defaultdict`` (including ``KeyError`` fallthrough) and ``Counter`` ``__missing__``
-    semantics without mutating source maps, memoizes shared ``ChainMap`` subgraphs to prevent
-    exponential DAG expansion, and avoids quadratic per-key leaf probes.
-    """
-    active_cm: set[int] = set()
-    memo_leaves: Dict[int, List[Dict[Any, Any]]] = {}
-    stack: List[Tuple[bool, Any]] = [(True, cm)]
-    while stack:
-        entering, cur = stack.pop()
-        if not entering:
-            cid = id(cur)
-            active_cm.discard(cid)
-            combined: List[Dict[Any, Any]] = []
-            seen_leaf: set[int] = set()
-            for sub in cur.maps:
-                sub_leaves = memo_leaves.get(id(sub))
-                if sub_leaves is None:
-                    return None
-                for leaf in sub_leaves:
-                    lid = id(leaf)
-                    if lid not in seen_leaf:
-                        seen_leaf.add(lid)
-                        combined.append(leaf)
-            memo_leaves[cid] = combined
-            continue
-
-        cid = id(cur)
-        if cid in memo_leaves:
-            continue
-        if _is_pure_chainmap(cur):
-            if cid in active_cm or len(active_cm) >= _MAX_ARTIFACT_DEPTH:
-                return None
-            active_cm.add(cid)
-            stack.append((False, cur))
-            for sub in reversed(cur.maps):
-                stack.append((True, sub))
-        elif _is_pure_dict_type(type(cur)):
-            cur_t = type(cur)
-            if cur_t not in (dict, OrderedDict, defaultdict, Counter) and (
-                cur_t.__getitem__ not in (dict.__getitem__, OrderedDict.__getitem__)
-                or inspect.getattr_static(cur_t, "__missing__", None) is not None
-            ):
-                return None
-            memo_leaves[cid] = [cur]
-        elif _is_pure_userdict(cur):
-            if (
-                inspect.getattr_static(type(cur), "__missing__", None) is not None
-                or inspect.getattr_static(type(cur.data), "__missing__", None) is not None
-            ):
-                return None
-            memo_leaves[cid] = [cur.data]
-        else:
-            return None
-
-    ordered_leaves = memo_leaves.get(id(cm))
-    if ordered_leaves is None:
-        return None
-    if len(ordered_leaves) == 0:
-        return [], False
-    if len(ordered_leaves) == 1:
-        return list(dict.items(ordered_leaves[0])), False
-
-    resolved: Dict[Any, Any] = {}
-    missing_maps: List[Dict[Any, Any]] = []
-    invoked_factory = False
-    for m in ordered_leaves:
-        if not missing_maps:
-            for k, v in dict.items(m):
-                if k not in resolved:
-                    resolved[k] = v
-        else:
-            for k, v in dict.items(m):
-                if k in resolved:
-                    continue
-                val: Any = v
-                for mm in missing_maps:
-                    mmt = type(mm)
-                    if mmt is defaultdict:
-                        invoked_factory = True
-                        try:
-                            val = mm.default_factory()
-                            break
-                        except KeyError:
-                            continue
-                    else:
-                        val = 0
-                        break
-                resolved[k] = val
-        mt = type(m)
-        if (mt is defaultdict and m.default_factory is not None) or mt is Counter:
-            missing_maps.append(m)
-    return list(dict.items(resolved)), invoked_factory
-
-
-def _pure_copy_ref(
-    ref: Any, *, stop_ids: Optional[set[int]] = None, max_depth: int = 66
-) -> Optional[_PureRefCopy]:
-    """Iteratively copy pure builtin/stdlib layers of *ref* without rehashing keys or touching custom containers."""
-    cls = type(ref)
-    invoked_factory = False
-    if _is_pure_dict_type(cls):
-        root_pairs: List[Tuple[Any, Any]] = list(dict.items(ref))
-        root_ids = [id(ref)]
-        is_dict = True
-    elif _is_pure_userdict(ref):
-        root_pairs = list(dict.items(ref.data))
-        root_ids = [id(ref), id(ref.data)]
-        is_dict = False
-    elif _is_pure_chainmap(ref):
-        flat_res = _flatten_pure_chainmap(ref)
-        if flat_res is None:
-            return None
-        root_pairs, invoked_factory = flat_res
-        root_ids = [id(ref)]
-        is_dict = False
-    else:
-        return None
-
-    def _is_nested_copyable(v: Any) -> bool:
-        vt = type(v)
-        if vt in (dict, OrderedDict, list, tuple):
-            return True
-        if _is_pure_dict_type(vt):
-            return True
-        if issubclass(vt, list) and not issubclass(vt, (_AbcMapping, _AbcSet)):
-            return vt.__iter__ is list.__iter__
-        if issubclass(vt, tuple) and not issubclass(vt, (_AbcMapping, _AbcSet)):
-            return vt.__iter__ is tuple.__iter__
-        return False
-
-    root_copy = _PureRefCopy(
-        pairs=root_pairs,
-        is_dict=is_dict,
-        type_name=cls.__name__,
-        invoked_factory=invoked_factory,
-    )
-    memo: Dict[int, Any] = {rid: root_copy for rid in root_ids}
-    # Stack frames:
-    #   (0, value, depth, parent_list, idx, pair_key_or_sentinel)
-    #   (1, buf_list, orig_id, parent_list, idx, pair_key_or_sentinel)  # finalize exact tuple
-    _NO_KEY = object()
-    stack: List[Tuple[Any, ...]] = []
-    for idx in range(len(root_pairs) - 1, -1, -1):
-        k, v = root_pairs[idx]
-        if _is_nested_copyable(v):
-            stack.append((0, v, 1, root_pairs, idx, k))
-
-    def _assign(parent_list: List[Any], idx: int, pair_key: Any, value: Any) -> None:
-        if pair_key is _NO_KEY:
-            parent_list[idx] = value
-        else:
-            parent_list[idx] = (pair_key, value)
-
-    while stack:
-        frame = stack.pop()
-        if frame[0] == 1:
-            _, buf_list, orig_id, parent_list, idx, pair_key = frame
-            tup = tuple(buf_list)
-            memo[orig_id] = tup
-            _assign(parent_list, idx, pair_key, tup)
-            continue
-        _, val, depth, parent_list, idx, pair_key = frame
-        vid = id(val)
-        if stop_ids is not None and vid in stop_ids:
-            _assign(parent_list, idx, pair_key, val)
-            continue
-        if vid in memo:
-            _assign(parent_list, idx, pair_key, memo[vid])
-            continue
-        if depth > max_depth:
-            _assign(parent_list, idx, pair_key, val)
-            continue
-        vt = type(val)
-        if _is_pure_dict_type(vt):
-            child_pairs: List[Tuple[Any, Any]] = list(dict.items(val))
-            child_copy = _PureRefCopy(pairs=child_pairs, is_dict=True, type_name=vt.__name__)
-            memo[vid] = child_copy
-            _assign(parent_list, idx, pair_key, child_copy)
-            for c_idx in range(len(child_pairs) - 1, -1, -1):
-                ck, cv = child_pairs[c_idx]
-                if _is_nested_copyable(cv):
-                    stack.append((0, cv, depth + 1, child_pairs, c_idx, ck))
-        elif vt is list or (
-            issubclass(vt, list)
-            and not issubclass(vt, (_AbcMapping, _AbcSet))
-            and vt.__iter__ is list.__iter__
-        ):
-            src_items = list(list.__iter__(val))
-            dst_l: List[Any] = list(src_items)
-            memo[vid] = dst_l
-            _assign(parent_list, idx, pair_key, dst_l)
-            for c_idx in range(len(src_items) - 1, -1, -1):
-                if _is_nested_copyable(src_items[c_idx]):
-                    stack.append((0, src_items[c_idx], depth + 1, dst_l, c_idx, _NO_KEY))
-        elif vt is tuple:
-            src_items = list(tuple.__iter__(val))
-            buf_t: List[Any] = list(src_items)
-            stack.append((1, buf_t, vid, parent_list, idx, pair_key))
-            for c_idx in range(len(src_items) - 1, -1, -1):
-                if _is_nested_copyable(src_items[c_idx]):
-                    stack.append((0, src_items[c_idx], depth + 1, buf_t, c_idx, _NO_KEY))
-        elif (
-            issubclass(vt, tuple)
-            and not issubclass(vt, (_AbcMapping, _AbcSet))
-            and vt.__iter__ is tuple.__iter__
-        ):
-            src_items = list(tuple.__iter__(val))
-            dst_nt: List[Any] = list(src_items)
-            memo[vid] = dst_nt
-            _assign(parent_list, idx, pair_key, dst_nt)
-            for c_idx in range(len(src_items) - 1, -1, -1):
-                if _is_nested_copyable(src_items[c_idx]):
-                    stack.append((0, src_items[c_idx], depth + 1, dst_nt, c_idx, _NO_KEY))
-        else:
-            _assign(parent_list, idx, pair_key, val)
-
-    return root_copy
 
 
 class HandoffCodecError(ValueError):
@@ -455,8 +54,19 @@ def canonical_json(obj: Any) -> bytes:
             obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
         )
         return text.encode("utf-8")
-    except (TypeError, ValueError, UnicodeEncodeError, RecursionError, OverflowError) as exc:
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
         raise HandoffCodecError("malformed_json", str(exc)) from exc
+
+
+@contextmanager
+def _reading(what: str, code: str = "malformed_json") -> Iterator[None]:
+    """Turn any failure of caller-supplied containers while they are read into a codec error."""
+    try:
+        yield
+    except HandoffCodecError:
+        raise
+    except Exception as exc:
+        raise HandoffCodecError(code, f"cannot read {what}: {exc}") from exc
 
 
 def content_sha256(obj: Any) -> str:
@@ -530,7 +140,6 @@ class Codebook:
         syn = self._syntax()
         unknown = self.unknown_category
         slots: List[str] = []
-        pack_call_flags: Dict[int, List[Any]] = {}
         for fspec in type_spec["fields"]:
             fname = fspec["name"]
             kind = fspec["kind"]
@@ -548,33 +157,12 @@ class Codebook:
                 elif isinstance(val, (list, tuple, set)):
                     mask = 0
                     flag_cats = [c for c in cats if c != unknown]
-                    rec = _PACK_RECORDING.get()
-                    recording_active = rec is not None and rec.active
-                    capture_flags = not _is_non_mutating_seq(val)
-                    recorded_flags: Optional[List[Any]] = [] if capture_flags else None
-                    try:
-                        for flag in val:
-                            if recorded_flags is not None:
-                                recorded_flags.append(flag)
-                            if not isinstance(flag, str) or flag not in flag_cats:
-                                raise HandoffCodecError(
-                                    "invalid_flag_value", f"{handoff_type}.{fname} flag {flag!r}"
-                                )
-                            mask |= 1 << flag_cats.index(flag)
-                    except HandoffCodecError:
-                        raise
-                    except (
-                        RecursionError,
-                        TypeError,
-                        ValueError,
-                        OverflowError,
-                        LookupError,
-                    ) as exc:
-                        raise HandoffCodecError("malformed_json", str(exc)) from exc
-                    if capture_flags and recorded_flags is not None:
-                        pack_call_flags[id(val)] = recorded_flags
-                        if recording_active and rec is not None:
-                            rec.iters[id(val)] = (val, recorded_flags)
+                    for flag in val:
+                        if not isinstance(flag, str) or flag not in flag_cats:
+                            raise HandoffCodecError(
+                                "invalid_flag_value", f"{handoff_type}.{fname} flag {flag!r}"
+                            )
+                        mask |= 1 << flag_cats.index(flag)
                     slots.append(str(1 + mask))
                 else:
                     raise HandoffCodecError(
@@ -584,82 +172,18 @@ class Codebook:
                 raise HandoffCodecError("unsupported_field_kind", f"{fname}: {kind}")
 
         base = f"{self.tag}{syn['segment']}{handoff_type}{syn['type']}{syn['slot'].join(slots)}"
-        refs_from_flags = pack_call_flags.get(id(refs))
-        if refs_from_flags is not None:
-            has_refs = bool(refs_from_flags)
-        else:
-            try:
-                has_refs = bool(refs)
-            except (RecursionError, TypeError, ValueError, OverflowError, LookupError) as exc:
-                raise HandoffCodecError("invalid_ref", f"invalid refs: {exc}") from exc
-        rec = _PACK_RECORDING.get()
-        recording_active = rec is not None and rec.active
-        if not has_refs:
-            if recording_active and rec is not None and refs_from_flags is None:
-                rec.invalidate_refs(id(refs))
+        if not refs:
             return base
         by_kind, _ = self._ref_maps()
         packed_refs: List[str] = []
-        record_refs = (
-            recording_active and refs_from_flags is None and not _is_non_mutating_seq(refs)
-        )
-        if record_refs and rec is not None:
-            rec.invalidate_refs(id(refs))
-            rec.ensure_reachability()
-        recorded_refs: Optional[List[Any]] = [] if record_refs else None
-        recorded_snap_ids: List[int] = []
-        refs_in_artifacts = (
-            record_refs and rec is not None and id(refs) in rec.artifact_reachable_ids
-        )
-        stop_ids = {id(refs)} if record_refs else None
-        refs_source: Any = refs_from_flags if refs_from_flags is not None else refs
-        try:
-            for ref in refs_source:
-                if not isinstance(ref, Mapping):
-                    raise HandoffCodecError(
-                        "invalid_ref", f"ref must be a mapping, got {type(ref).__name__}"
-                    )
+        with _reading("refs", code="invalid_ref"):
+            for ref in refs:
                 rkind = str(ref.get("kind", ""))
                 rval = str(ref.get("value", ""))
                 rkind.encode("utf-8")
-                rval.encode("utf-8")
                 if rkind not in by_kind:
                     raise HandoffCodecError("unknown_ref_kind", f"unsupported ref kind {rkind!r}")
-                encoded_val = quote(rval, safe="-_.~")
-                packed_refs.append(by_kind[rkind] + encoded_val)
-                if record_refs and rec is not None and recorded_refs is not None:
-                    ref_id = id(ref)
-                    should_copy = (
-                        refs_in_artifacts
-                        or ref_id in rec.artifact_reachable_ids
-                        or rec.artifact_has_opaque
-                    )
-                    pure_copy = (
-                        _pure_copy_ref(ref, stop_ids=stop_ids, max_depth=_MAX_ARTIFACT_DEPTH + 2)
-                        if should_copy
-                        else None
-                    )
-                    if pure_copy is not None:
-                        recorded_refs.append(pure_copy)
-                        rec.ref_snapshots[ref_id] = (ref, pure_copy)
-                        recorded_snap_ids.append(ref_id)
-                    else:
-                        recorded_refs.append(ref)
-        except HandoffCodecError:
-            raise
-        except (
-            RecursionError,
-            TypeError,
-            ValueError,
-            UnicodeEncodeError,
-            OverflowError,
-            LookupError,
-        ) as exc:
-            raise HandoffCodecError("invalid_ref", f"invalid ref: {exc}") from exc
-        if record_refs and rec is not None and recorded_refs is not None:
-            rec.iters[id(refs)] = (refs, recorded_refs)
-            if recorded_snap_ids:
-                rec.refs_snapshot_ids[id(refs)] = recorded_snap_ids
+                packed_refs.append(by_kind[rkind] + quote(rval, safe="-_.~"))
         return base + syn["segment"] + syn["ref"].join(packed_refs)
 
     def unpack(self, packed: str) -> Tuple[str, Dict[str, Any], List[Dict[str, str]]]:
@@ -795,899 +319,235 @@ class DecisionSchema:
         return normalized
 
 
+# HybridPak input contract (shared by HybridPak, HybridPakMapping and pak_from_hybrid_dict).
+#
+# The input is read once, into plain dict/list/tuple/str/int/float/bool/None. Everything
+# after that uses only the copy. The state an object has at the moment it is read counts:
+# mappings are read through their own ``.items()``, sequences through their own iterator, and
+# an object that sits at two places is read at each place, just as ``json.dumps`` would do.
 _DEFAULT_HYBRID_MAX_SPANS = 2
 _DEFAULT_HYBRID_MAX_SPAN_BYTES = 240
-_MAX_ARTIFACT_DEPTH = 64
+
+# Limits on that copy. A Pak carries references and short summaries: a whole signed envelope
+# payload is capped at 24,036 bytes (EnvelopeGuard.max_payload_bytes). The limits only stop
+# endless or explosively nested input, so they are far above that.
+_MAX_ARTIFACT_DEPTH = 64  # containers nested inside one artifact
+_MAX_COPY_VALUES = 100_000  # containers and scalars in all artifacts, shared ones per place
+_MAX_COPY_BYTES = 16 * 1024 * 1024  # UTF-8 bytes of all keys and strings, plus digits of ints
 
 
-def _is_non_string_sequence(value: Any) -> bool:
-    """Return True for non-text/non-binary sequences (list, tuple, UserList, Sequence)."""
+class _PlainCopier:
+    """Copies artifact values into plain JSON data within the limits above."""
+
+    def __init__(self, *open_containers: Any) -> None:
+        self._values_left = _MAX_COPY_VALUES
+        self._bytes_left = _MAX_COPY_BYTES
+        # ids of the containers being read right now; their readers keep them alive.
+        self._open = {id(container) for container in open_containers}
+        self.where = "artifacts"
+
+    def _reject(self, detail: str, code: str = "malformed_json") -> NoReturn:
+        raise HandoffCodecError(code, f"{self.where}: {detail}")
+
+    def _spend(self, *, values: int = 0, size: int = 0) -> None:
+        self._values_left -= values
+        self._bytes_left -= size
+        if self._values_left < 0:
+            self._reject(f"more than {_MAX_COPY_VALUES} values")
+        if self._bytes_left < 0:
+            self._reject(f"more than {_MAX_COPY_BYTES} bytes")
+
+    def _text(self, value: str) -> str:
+        text = str.__str__(value)
+        self._spend(size=len(text))  # before encoding, so an oversized string is not copied
+        self._spend(size=len(text.encode("utf-8")) - len(text))
+        return text
+
+    def copy(self, value: Any, depth: int = 0) -> Any:
+        self._spend(values=1)
+        if value is None or isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return self._text(value)
+        if isinstance(value, int):
+            self._spend(size=int.bit_length(value) // 3)
+            return int.__int__(value)
+        if isinstance(value, float):
+            number = float.__float__(value)
+            if not math.isfinite(number):
+                self._reject(f"{number!r} is not valid JSON")
+            return number
+        # Same order as json.dumps: a list that is also a mapping is an array.
+        is_array = isinstance(value, (list, tuple))
+        if not is_array and not isinstance(value, _AbcMapping):
+            self._reject(f"object of type {type(value).__name__} is not JSON serializable")
+        if id(value) in self._open:
+            self._reject("circular reference")
+        if depth > _MAX_ARTIFACT_DEPTH:
+            self._reject(f"nested deeper than {_MAX_ARTIFACT_DEPTH}")
+        self._open.add(id(value))
+        try:
+            if is_array:
+                items = [self.copy(item, depth + 1) for item in value]
+                return tuple(items) if type(value) is tuple else items
+            plain: Dict[str, Any] = {}
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    self._reject(
+                        f"keys must be strings, got {type(key).__name__}", "invalid_artifact"
+                    )
+                text = self._text(key)
+                if text in plain:
+                    self._reject(f"duplicate key {text!r}", "invalid_artifact")
+                plain[text] = self.copy(item, depth + 1)
+            return plain
+        finally:
+            self._open.discard(id(value))
+
+
+def _is_field_sequence(value: Any) -> bool:
+    """Return True for a real sequence: not text, bytes, a mapping or a set."""
     return isinstance(value, _AbcSequence) and not isinstance(
         value, (str, bytes, bytearray, memoryview, _AbcMapping, _AbcSet)
     )
 
 
-def _copy_normalized_json(value: Any) -> Any:
-    """Iteratively deep-copy an already-normalized acyclic plain JSON container."""
-    if not isinstance(value, (dict, list, tuple)):
-        return value
-    holder: List[Any] = [None]
-    # Stack frames:
-    #   enter: (True, src, parent, slot)
-    #   exit:  (False, buf, parent, slot)  # tuple conversion
-    stack: List[Tuple[Any, ...]] = [(True, value, holder, 0)]
-    while stack:
-        frame = stack.pop()
-        if not frame[0]:
-            _, buf, parent, slot = frame
-            parent[slot] = tuple(buf)
-            continue
-        _, src, parent, slot = frame
-        if isinstance(src, dict):
-            dst_dict: Dict[str, Any] = {}
-            parent[slot] = dst_dict
-            items = list(src.items())
-            for k, v in items:
-                dst_dict[k] = None if isinstance(v, (dict, list, tuple)) else v
-            for k, v in reversed(items):
-                if isinstance(v, (dict, list, tuple)):
-                    stack.append((True, v, dst_dict, k))
-        elif isinstance(src, (list, tuple)):
-            buf_list: List[Any] = [None] * len(src)
-            if type(src) is tuple:
-                stack.append((False, buf_list, parent, slot))
-            else:
-                parent[slot] = buf_list
-            for idx in range(len(src) - 1, -1, -1):
-                item = src[idx]
-                if isinstance(item, (dict, list, tuple)):
-                    stack.append((True, item, buf_list, idx))
-                else:
-                    buf_list[idx] = item
-        else:
-            parent[slot] = src
-    return holder[0]
-
-
-def _iter_mapping_items(
-    mapping: Mapping[Any, Any], *, error_code: str = "invalid_artifact"
-) -> Iterator[Any]:
-    """Lazily yield mapping key-value pairs without invoking instance ``__getattr__``.
-
-    Streaming one pair at a time ensures clearing mapping iterators cannot wipe
-    yielded mutable values before validation inspects them. Supports Starlette
-    ``MultiDict``/``ImmutableMultiDict`` (``multi_items()``), Werkzeug
-    ``MultiDict``/``ImmutableMultiDict`` (``lists()`` — rejecting zero-value
-    keys like ``setlist(k, [])`` while preserving legitimate single ``[]`` values —
-    and ``items(multi=True)``), and standard ``items()`` mappings.
-    """
-    cls = type(mapping)
-    if cls is dict:
-        return iter(dict.items(mapping))
-    if isinstance(mapping, _PureRefCopy):
-        return iter(mapping.pairs)
-    if _is_pure_chainmap(mapping):
-        flat_res = _flatten_pure_chainmap(mapping)
-        if flat_res is not None:
-            return iter(flat_res[0])
-    multi_attr = inspect.getattr_static(cls, "multi_items", None)
-    if multi_attr is not None and callable(multi_attr):
-        return iter(mapping.multi_items())
-    lists_attr = inspect.getattr_static(cls, "lists", None)
-    if lists_attr is not None and callable(lists_attr):
-
-        def _gen_lists() -> Iterator[Any]:
-            for k, vals in mapping.lists():
-                if not isinstance(vals, (list, tuple)):
-                    raise HandoffCodecError(
-                        "malformed_json", f"invalid lists() entry for key {k!r}"
-                    )
-                if len(vals) == 0:
-                    raise HandoffCodecError(error_code, f"key {k!r} has no value")
-                for v in vals:
-                    yield (k, v)
-
-        return _gen_lists()
-    items_attr = inspect.getattr_static(cls, "items", None)
-    if items_attr is not None:
-        try:
-            sig = inspect.signature(mapping.items)
-        except (TypeError, ValueError):
-            sig = None
-        if sig is not None:
-            multi_param = sig.parameters.get("multi")
-            if multi_param is not None and multi_param.kind in (
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                inspect.Parameter.KEYWORD_ONLY,
-            ):
-                return iter(mapping.items(multi=True))
-    return iter(mapping.items())
-
-
-_FRAME_ENTER = 0
-_FRAME_SEQ_NEXT = 1
-_FRAME_MAP_NEXT = 2
-
-
-def _normalize_str_field(
-    value: Any,
-    *,
-    code: str,
-    label: str,
-    require_non_empty: bool = False,
-) -> str:
-    """Normalize a string (or str subclass) to plain UTF-8 ``str`` without subclass overrides."""
+def _copy_str_field(value: Any, *, code: str, label: str, non_empty: bool = False) -> str:
     if not isinstance(value, str):
-        req = "non-empty string" if require_non_empty else "string"
-        raise HandoffCodecError(code, f"{label} must be a {req}")
-    clean = str.__str__(value) if type(value) is not str else value
-    if require_non_empty and not clean.strip():
-        raise HandoffCodecError(code, f"{label} must be a non-empty string")
+        raise HandoffCodecError(code, f"{label} must be a string, got {type(value).__name__}")
+    text = str.__str__(value)
+    if non_empty and not text.strip():
+        raise HandoffCodecError(code, f"{label} must not be empty")
     try:
-        clean.encode("utf-8")
+        text.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise HandoffCodecError(code, f"{label} is not valid UTF-8: {exc}") from exc
-    return clean
+    return text
 
 
-def _is_non_mutating_map(obj: Any) -> bool:
-    return (
-        isinstance(obj, _PureRefCopy)
-        or _is_pure_dict_type(type(obj))
-        or _is_pure_userdict(obj)
-        or _is_pure_chainmap(obj)
-    )
+def _copy_handoff_type(value: Any) -> str:
+    return _copy_str_field(value, code="invalid_handoff_type", label="type", non_empty=True)
 
 
-def _normalize_artifact_entry(
-    entry: Any,
-    root_path: str,
-    *,
-    max_depth: int = _MAX_ARTIFACT_DEPTH,
-    completed: Optional[Dict[int, Tuple[Any, Any, int]]] = None,
-    outer_active: Optional[Dict[int, Any]] = None,
-    recorded_iters: Optional[Dict[int, Tuple[Any, List[Any]]]] = None,
-    ref_snapshots: Optional[Dict[int, Tuple[Any, _PureRefCopy]]] = None,
-) -> Dict[str, Any]:
-    """Iteratively validate and normalize one artifact entry to plain JSON-safe copies.
+def _copy_spans(
+    spans: Any, max_spans: Any, max_span_bytes: Any, *, strip: bool = False
+) -> Tuple[str, ...]:
+    """Copy the spans, reading at most one more than allowed. Never shortens a span to fit.
 
-    Uses exact CPython ``json.encoder`` container dispatch order (``list``/``tuple``
-    before ``dict``), consumes every iterator in a single pass with streaming stack
-    frames so clearing/reused-buffer iterators cannot lose or conceal contents,
-    memoizes custom one-shot containers only across pure non-mutating traversals
-    (clearing ``completed`` whenever a custom iterator/mapping advances so reused or
-    later-mutated buffers never return stale data, without calling ``bool()`` on
-    arbitrary mappings), enforces string/unique mapping keys and finite UTF-8
-    primitives, detects cycles, and caps nesting deterministically at ``max_depth``.
+    ``strip`` is the cleanup ``HybridPak.build`` has always done: outer whitespace goes and
+    blank spans are dropped. The limits then apply to what will be serialized.
     """
-    if completed is None:
-        completed = {}
-    if not isinstance(entry, _PureRefCopy) and (
-        not isinstance(entry, _AbcMapping)
-        or isinstance(entry, (list, tuple, str, bytes, bytearray, memoryview, _AbcSet))
-    ):
+    for label, bound in (("max_spans", max_spans), ("max_span_bytes", max_span_bytes)):
+        if isinstance(bound, bool) or not isinstance(bound, int) or bound < 0:
+            raise HandoffCodecError("invalid_bounds", f"{label} must be a non-negative integer")
+    if not _is_field_sequence(spans):
         raise HandoffCodecError(
-            "invalid_artifact",
-            f"{root_path} must be a mapping, got {type(entry).__name__}",
+            "invalid_spans", f"spans must be a sequence of strings, got {type(spans).__name__}"
         )
-    entry_id = id(entry)
-    if outer_active and entry_id in outer_active:
-        raise HandoffCodecError("malformed_json", f"{root_path}: circular reference detected")
-    if ref_snapshots is not None and entry_id in ref_snapshots:
-        _, snap_copy = ref_snapshots[entry_id]
-        try:
-            entry_cleared = (len(entry) == 0) or (
-                isinstance(entry, ChainMap) and bool(entry.maps) and len(entry.maps[0]) == 0
-            )
-        except Exception:
-            entry_cleared = False
-        if (entry_cleared and bool(snap_copy.pairs)) or snap_copy.invoked_factory:
-            entry = snap_copy
-            entry_id = id(entry)
-    if entry_id in completed:
-        _, cached_norm, cached_height = completed[entry_id]
-        if cached_height > max_depth:
+    copied: List[str] = []
+    with _reading("spans"):
+        for idx, span in enumerate(spans):
+            text = _copy_str_field(span, code="invalid_span", label=f"spans[{idx}]")
+            if strip:
+                text = text.strip()
+                if not text:
+                    if idx >= _MAX_COPY_VALUES:
+                        raise HandoffCodecError("too_many_spans", "endless blank spans")
+                    continue
+            if len(copied) >= max_spans:
+                raise HandoffCodecError("too_many_spans", f"max {max_spans} salient spans allowed")
+            copied.append(text)
+    for idx, text in enumerate(copied):
+        size = len(text.encode("utf-8"))
+        if size > max_span_bytes:
             raise HandoffCodecError(
-                "malformed_json",
-                f"{root_path}: artifact nesting exceeds max depth {max_depth}",
+                "span_too_large", f"spans[{idx}] has {size} UTF-8 bytes, max {max_span_bytes}"
             )
-        return _copy_normalized_json(cached_norm)
-    try:
-        root_it = _iter_mapping_items(entry, error_code="invalid_artifact")
-    except HandoffCodecError:
-        raise
-    except (RecursionError, TypeError, ValueError, OverflowError, LookupError) as exc:
-        raise HandoffCodecError("malformed_json", f"{root_path}: {exc}") from exc
+    return tuple(copied)
 
-    root_out: Dict[str, Any] = {}
-    active: Dict[int, Any] = dict(outer_active) if outer_active else {}
-    active[entry_id] = entry
-    root_height_box: List[int] = [0]
-    root_is_custom = not _is_non_mutating_map(entry)
-    # Explicit streaming stack frames:
-    #   _FRAME_ENTER:    (0, value, depth, parent, slot, parent_height_box)
-    #   _FRAME_SEQ_NEXT: (1, node_id, orig_val, as_tuple, is_custom_iter, buf, it, parent, slot, depth, my_height_box, parent_height_box)
-    #   _FRAME_MAP_NEXT: (2, node_id, orig_val, is_custom_iter, target_dict, it, seen_keys, parent, slot, depth, my_height_box, parent_height_box)
-    stack: List[Tuple[Any, ...]] = [
-        (
-            _FRAME_MAP_NEXT,
-            entry_id,
-            entry,
-            root_is_custom,
-            root_out,
-            root_it,
-            set(),
-            None,
-            None,
-            0,
-            root_height_box,
-            None,
+
+def _copy_artifacts(artifacts: Any, *open_containers: Any) -> Tuple[Dict[str, Any], ...]:
+    if not _is_field_sequence(artifacts):
+        raise HandoffCodecError(
+            "invalid_artifacts",
+            f"artifacts must be a sequence of mappings, got {type(artifacts).__name__}",
         )
-    ]
-
-    try:
-        while stack:
-            frame = stack.pop()
-            kind = frame[0]
-            if kind == _FRAME_MAP_NEXT:
-                (
-                    _,
-                    node_id,
-                    orig_val,
-                    is_custom_iter,
-                    target_dict,
-                    it,
-                    seen_keys,
-                    parent,
-                    slot,
-                    depth,
-                    my_height_box,
-                    parent_height_box,
-                ) = frame
-                try:
-                    pair = next(it)
-                except StopIteration:
-                    active.pop(node_id, None)
-                    my_height = my_height_box[0]
-                    if is_custom_iter:
-                        if type(orig_val) is not MappingProxyType:
-                            completed.clear()
-                        completed[node_id] = (orig_val, target_dict, my_height)
-                    if parent_height_box is not None and my_height + 1 > parent_height_box[0]:
-                        parent_height_box[0] = my_height + 1
-                    continue
-                except HandoffCodecError:
-                    raise
-                except (RecursionError, TypeError, ValueError, OverflowError, LookupError) as exc:
-                    raise HandoffCodecError("malformed_json", f"{root_path}: {exc}") from exc
-
-                if is_custom_iter and type(orig_val) is not MappingProxyType:
-                    completed.clear()
-                if not isinstance(pair, tuple) or len(pair) != 2:
-                    raise HandoffCodecError("malformed_json", f"{root_path}: invalid mapping item")
-                key, item_val = pair
-                if not isinstance(key, str):
-                    raise HandoffCodecError(
-                        "invalid_artifact",
-                        f"{root_path} keys must be strings, got {type(key).__name__}",
-                    )
-                clean_key = str.__str__(key) if type(key) is not str else key
-                try:
-                    clean_key.encode("utf-8")
-                except UnicodeEncodeError as exc:
-                    raise HandoffCodecError("malformed_json", f"{root_path}: {exc}") from exc
-                if clean_key in seen_keys:
-                    raise HandoffCodecError(
-                        "invalid_artifact", f"{root_path}: duplicate key {clean_key!r}"
-                    )
-                seen_keys.add(clean_key)
-                stack.append(frame)
-                stack.append(
-                    (_FRAME_ENTER, item_val, depth + 1, target_dict, clean_key, my_height_box)
-                )
-                continue
-
-            if kind == _FRAME_SEQ_NEXT:
-                (
-                    _,
-                    node_id,
-                    orig_val,
-                    as_tuple,
-                    is_custom_iter,
-                    buf,
-                    it,
-                    parent,
-                    slot,
-                    depth,
-                    my_height_box,
-                    parent_height_box,
-                ) = frame
-                try:
-                    item_val = next(it)
-                except StopIteration:
-                    active.pop(node_id, None)
-                    final_val: Any = tuple(buf) if as_tuple else buf
-                    if as_tuple and parent is not None:
-                        parent[slot] = final_val
-                    my_height = my_height_box[0]
-                    if is_custom_iter:
-                        completed.clear()
-                        completed[node_id] = (orig_val, final_val, my_height)
-                    if parent_height_box is not None and my_height + 1 > parent_height_box[0]:
-                        parent_height_box[0] = my_height + 1
-                    continue
-                except HandoffCodecError:
-                    raise
-                except (RecursionError, TypeError, ValueError, OverflowError, LookupError) as exc:
-                    raise HandoffCodecError("malformed_json", f"{root_path}: {exc}") from exc
-
-                if is_custom_iter:
-                    completed.clear()
-                idx = len(buf)
-                buf.append(item_val)
-                stack.append(frame)
-                stack.append((_FRAME_ENTER, item_val, depth + 1, buf, idx, my_height_box))
-                continue
-
-            _, val, depth, parent, slot, parent_height_box = frame
-            if val is None or isinstance(val, bool):
-                parent[slot] = val
-            elif isinstance(val, str):
-                clean_val = str.__str__(val) if type(val) is not str else val
-                try:
-                    clean_val.encode("utf-8")
-                except UnicodeEncodeError as exc:
-                    raise HandoffCodecError("malformed_json", f"{root_path}: {exc}") from exc
-                parent[slot] = clean_val
-            elif isinstance(val, int):
-                parent[slot] = int.__int__(val) if type(val) is not int else val
-            elif isinstance(val, float):
-                fval = float.__float__(val) if type(val) is not float else val
-                if not math.isfinite(fval):
-                    raise HandoffCodecError(
-                        "malformed_json",
-                        f"{root_path}: Out of range float values are not JSON compliant: {fval!r}",
-                    )
-                parent[slot] = fval
-            elif isinstance(val, (list, tuple)):
-                node_id = id(val)
-                if node_id in active:
-                    raise HandoffCodecError(
-                        "malformed_json", f"{root_path}: circular reference detected"
-                    )
-                if node_id in completed:
-                    _, norm_val, cached_height = completed[node_id]
-                    if depth + cached_height > max_depth:
-                        raise HandoffCodecError(
-                            "malformed_json",
-                            f"{root_path}: artifact nesting exceeds max depth {max_depth}",
-                        )
-                    parent[slot] = _copy_normalized_json(norm_val)
-                    if parent_height_box is not None and cached_height + 1 > parent_height_box[0]:
-                        parent_height_box[0] = cached_height + 1
-                    continue
-                if depth > max_depth:
-                    raise HandoffCodecError(
-                        "malformed_json",
-                        f"{root_path}: artifact nesting exceeds max depth {max_depth}",
-                    )
-                if recorded_iters is not None and node_id in recorded_iters:
-                    seq_it: Iterator[Any] = iter(recorded_iters[node_id][1])
-                    seq_custom = False
-                else:
-                    try:
-                        seq_it = iter(val)
-                    except (
-                        RecursionError,
-                        TypeError,
-                        ValueError,
-                        OverflowError,
-                        LookupError,
-                    ) as exc:
-                        raise HandoffCodecError("malformed_json", f"{root_path}: {exc}") from exc
-                    seq_custom = not _is_non_mutating_seq(val)
-                buf = []
-                as_tuple = type(val) is tuple
-                if not as_tuple:
-                    parent[slot] = buf
-                my_height_box = [0]
-                active[node_id] = val
-                stack.append(
-                    (
-                        _FRAME_SEQ_NEXT,
-                        node_id,
-                        val,
-                        as_tuple,
-                        seq_custom,
-                        buf,
-                        seq_it,
-                        parent,
-                        slot,
-                        depth,
-                        my_height_box,
-                        parent_height_box,
-                    )
-                )
-            elif isinstance(val, _PureRefCopy):
-                if not val.is_dict:
-                    raise HandoffCodecError(
-                        "malformed_json",
-                        f"{root_path}: Object of type {val.type_name} is not JSON serializable",
-                    )
-                node_id = id(val)
-                if node_id in active:
-                    raise HandoffCodecError(
-                        "malformed_json", f"{root_path}: circular reference detected"
-                    )
-                if depth > max_depth:
-                    raise HandoffCodecError(
-                        "malformed_json",
-                        f"{root_path}: artifact nesting exceeds max depth {max_depth}",
-                    )
-                child_out: Dict[str, Any] = {}
-                parent[slot] = child_out
-                my_height_box = [0]
-                active[node_id] = val
-                stack.append(
-                    (
-                        _FRAME_MAP_NEXT,
-                        node_id,
-                        val,
-                        False,
-                        child_out,
-                        iter(val.pairs),
-                        set(),
-                        parent,
-                        slot,
-                        depth,
-                        my_height_box,
-                        parent_height_box,
-                    )
-                )
-            elif isinstance(val, dict):
-                node_id = id(val)
-                if node_id in active:
-                    raise HandoffCodecError(
-                        "malformed_json", f"{root_path}: circular reference detected"
-                    )
-                if ref_snapshots is not None and node_id in ref_snapshots:
-                    _, snap_copy = ref_snapshots[node_id]
-                    try:
-                        val_cleared = len(val) == 0
-                    except Exception:
-                        val_cleared = False
-                    if (val_cleared and bool(snap_copy.pairs)) or snap_copy.invoked_factory:
-                        if not snap_copy.is_dict:
-                            raise HandoffCodecError(
-                                "malformed_json",
-                                f"{root_path}: Object of type {snap_copy.type_name} is not JSON serializable",
-                            )
-                        stack.append(
-                            (_FRAME_ENTER, snap_copy, depth, parent, slot, parent_height_box)
-                        )
-                        continue
-                if node_id in completed:
-                    _, norm_val, cached_height = completed[node_id]
-                    if depth + cached_height > max_depth:
-                        raise HandoffCodecError(
-                            "malformed_json",
-                            f"{root_path}: artifact nesting exceeds max depth {max_depth}",
-                        )
-                    parent[slot] = _copy_normalized_json(norm_val)
-                    if parent_height_box is not None and cached_height + 1 > parent_height_box[0]:
-                        parent_height_box[0] = cached_height + 1
-                    continue
-                if depth > max_depth:
-                    raise HandoffCodecError(
-                        "malformed_json",
-                        f"{root_path}: artifact nesting exceeds max depth {max_depth}",
-                    )
-                try:
-                    map_it = _iter_mapping_items(val, error_code="invalid_artifact")
-                except HandoffCodecError:
-                    raise
-                except (RecursionError, TypeError, ValueError, OverflowError, LookupError) as exc:
-                    raise HandoffCodecError("malformed_json", f"{root_path}: {exc}") from exc
-                child_out = {}
-                parent[slot] = child_out
-                my_height_box = [0]
-                active[node_id] = val
-                map_custom = not _is_non_mutating_map(val)
-                stack.append(
-                    (
-                        _FRAME_MAP_NEXT,
-                        node_id,
-                        val,
-                        map_custom,
-                        child_out,
-                        map_it,
-                        set(),
-                        parent,
-                        slot,
-                        depth,
-                        my_height_box,
-                        parent_height_box,
-                    )
-                )
-            else:
+    copier = _PlainCopier(artifacts, *open_containers)
+    copied: List[Dict[str, Any]] = []
+    with _reading("artifacts"):
+        for idx, artifact in enumerate(artifacts):
+            copier.where = f"artifacts[{idx}]"
+            if not isinstance(artifact, _AbcMapping) or isinstance(
+                artifact, (str, list, tuple, _AbcSet)
+            ):
                 raise HandoffCodecError(
-                    "malformed_json",
-                    f"{root_path}: Object of type {type(val).__name__} is not JSON serializable",
+                    "invalid_artifact",
+                    f"{copier.where} must be a mapping, got {type(artifact).__name__}",
                 )
-    except HandoffCodecError:
-        if recorded_iters is not None:
-            for rem in stack:
-                if rem[0] == _FRAME_SEQ_NEXT:
-                    _, r_id, r_orig, _, r_custom, r_buf, *_ = rem
-                    if r_custom and r_buf and r_id not in recorded_iters:
-                        recorded_iters[r_id] = (r_orig, list(r_buf))
-        raise
-
-    return root_out
+            with _reading(copier.where):
+                copied.append(copier.copy(artifact))
+    return tuple(copied)
 
 
 def _validate_hybrid_fields(
-    *,
     handoff_type: Any,
     packed_header: Any,
-    salient_spans: Any = (),
-    artifact_refs: Any = (),
-    max_spans: int = _DEFAULT_HYBRID_MAX_SPANS,
-    max_span_bytes: int = _DEFAULT_HYBRID_MAX_SPAN_BYTES,
-    _outer_active: Optional[Dict[int, Any]] = None,
-    _pack_recording: Optional[_PackRecording] = None,
-) -> Tuple[Tuple[str, ...], Tuple[Dict[str, Any], ...]]:
-    """Validate canonical HybridPak fields and return normalized verbatim tuples.
+    salient_spans: Any,
+    artifact_refs: Any,
+    *open_containers: Any,
+    max_spans: Any = _DEFAULT_HYBRID_MAX_SPANS,
+    max_span_bytes: Any = _DEFAULT_HYBRID_MAX_SPAN_BYTES,
+) -> Tuple[str, str, Tuple[str, ...], Tuple[Dict[str, Any], ...]]:
+    """Copy and check the four HybridPak fields, always in this order: type, header, spans, artifacts.
 
-    Shared single source of truth used by ``HybridPak``, ``HybridPakMapping``,
-    and ``pak_from_hybrid_dict``. Never truncates or coerces invalid inputs.
+    This is the one contract behind every way to make or import a HybridPak. It rejects
+    with a ``HandoffCodecError`` and never truncates.
     """
-    if isinstance(max_spans, bool) or not isinstance(max_spans, int) or max_spans < 0:
-        raise HandoffCodecError("invalid_bounds", "max_spans must be a non-negative integer")
-    if (
-        isinstance(max_span_bytes, bool)
-        or not isinstance(max_span_bytes, int)
-        or max_span_bytes < 0
-    ):
-        raise HandoffCodecError("invalid_bounds", "max_span_bytes must be a non-negative integer")
-    clean_type = _normalize_str_field(
-        handoff_type, code="invalid_handoff_type", label="type", require_non_empty=True
-    )
-    clean_header = _normalize_str_field(
-        packed_header, code="invalid_header", label="header", require_non_empty=False
-    )
-
-    if not _is_non_string_sequence(salient_spans):
-        raise HandoffCodecError(
-            "invalid_spans",
-            f"spans must be a sequence of strings, got {type(salient_spans).__name__}",
-        )
-    recorded_iters = _pack_recording.iters if _pack_recording is not None else None
-    ref_snapshots = _pack_recording.ref_snapshots if _pack_recording is not None else None
-    pack_completed = _pack_recording.completed if _pack_recording is not None else None
-    encoded_spans: List[Tuple[str, int]] = []
-    if recorded_iters is not None and id(salient_spans) in recorded_iters:
-        span_iter: Any = recorded_iters[id(salient_spans)][1]
-    elif pack_completed is not None and id(salient_spans) in pack_completed:
-        span_iter = pack_completed[id(salient_spans)][1]
-    else:
-        span_iter = salient_spans
-    try:
-        for idx, span in enumerate(span_iter):
-            if not isinstance(span, str):
-                raise HandoffCodecError(
-                    "invalid_span",
-                    f"spans[{idx}] must be a string, got {type(span).__name__}",
-                )
-            clean_span = str.__str__(span) if type(span) is not str else span
-            try:
-                byte_len = len(clean_span.encode("utf-8"))
-            except UnicodeEncodeError as exc:
-                raise HandoffCodecError(
-                    "invalid_span", f"spans[{idx}] is not valid UTF-8: {exc}"
-                ) from exc
-            if len(encoded_spans) >= max_spans:
-                raise HandoffCodecError("too_many_spans", f"max {max_spans} salient spans allowed")
-            encoded_spans.append((clean_span, byte_len))
-    except HandoffCodecError:
-        raise
-    except (RecursionError, TypeError, ValueError, OverflowError, LookupError) as exc:
-        raise HandoffCodecError("malformed_json", str(exc)) from exc
-
-    for idx, (_span, byte_len) in enumerate(encoded_spans):
-        if byte_len > max_span_bytes:
-            raise HandoffCodecError(
-                "span_too_large",
-                f"spans[{idx}] exceeds {max_span_bytes} UTF-8 bytes ({byte_len} bytes)",
-            )
-
-    if not _is_non_string_sequence(artifact_refs):
-        raise HandoffCodecError(
-            "invalid_artifacts",
-            f"artifacts must be a sequence of mappings, got {type(artifact_refs).__name__}",
-        )
-    spans_list = [s for s, _ in encoded_spans]
-    validated_artifacts: List[Dict[str, Any]] = []
-    shared_completed: Dict[int, Tuple[Any, Any, int]] = (
-        dict(_pack_recording.completed) if _pack_recording is not None else {}
-    )
-    local_recorded_iters: Dict[int, Tuple[Any, List[Any]]] = (
-        dict(recorded_iters) if recorded_iters is not None else {}
-    )
-    if isinstance(salient_spans, (list, tuple)) and not _is_non_mutating_seq(salient_spans):
-        local_recorded_iters.setdefault(id(salient_spans), (salient_spans, list(spans_list)))
-    outer_active: Dict[int, Any] = dict(_outer_active) if _outer_active else {}
-    if isinstance(artifact_refs, (list, tuple)) and artifact_refs is not salient_spans:
-        outer_active[id(artifact_refs)] = artifact_refs
-    if artifact_refs is salient_spans:
-        artifact_iter: Any = spans_list
-    elif id(artifact_refs) in local_recorded_iters:
-        artifact_iter = local_recorded_iters[id(artifact_refs)][1]
-    else:
-        artifact_iter = artifact_refs
-    art_is_custom = not _is_non_mutating_seq(artifact_iter)
-    try:
-        for idx, artifact in enumerate(artifact_iter):
-            if art_is_custom and idx > 0:
-                shared_completed.clear()
-            validated_artifacts.append(
-                _normalize_artifact_entry(
-                    artifact,
-                    f"artifacts[{idx}]",
-                    completed=shared_completed,
-                    outer_active=outer_active,
-                    recorded_iters=local_recorded_iters,
-                    ref_snapshots=ref_snapshots,
-                )
-            )
-    except HandoffCodecError:
-        raise
-    except (RecursionError, TypeError, ValueError, OverflowError, LookupError) as exc:
-        raise HandoffCodecError("malformed_json", str(exc)) from exc
-
-    canonical_json(
-        {
-            "type": clean_type,
-            "header": clean_header,
-            "spans": spans_list,
-            "artifacts": validated_artifacts,
-        }
-    )
-    return tuple(spans_list), tuple(validated_artifacts)
+    clean_type = _copy_handoff_type(handoff_type)
+    clean_header = _copy_str_field(packed_header, code="invalid_header", label="header")
+    spans = _copy_spans(salient_spans, max_spans, max_span_bytes)
+    artifacts = _copy_artifacts(artifact_refs, *open_containers)
+    canonical_json(artifacts)  # e.g. an int with more digits than Python prints
+    return clean_type, clean_header, spans, artifacts
 
 
 def _validate_hybrid_dict(
     hybrid_data: Any,
-    *,
-    max_spans: int = _DEFAULT_HYBRID_MAX_SPANS,
-    max_span_bytes: int = _DEFAULT_HYBRID_MAX_SPAN_BYTES,
 ) -> Tuple[str, str, Tuple[str, ...], Tuple[Dict[str, Any], ...]]:
-    """Validate a serialized ``HybridPak.to_dict()`` mapping against canonical bounds.
+    """Copy and check a ``HybridPak.to_dict()`` mapping. ``artifacts`` may be absent.
 
-    Requires ``type``, ``header``, and ``spans`` keys; ``artifacts`` is optional
-    (defaults to empty when omitted, rejected if present and malformed).
+    The mapping is read first, so the order of its fields never changes the verdict.
     """
-    if not isinstance(hybrid_data, Mapping):
+    if not isinstance(hybrid_data, _AbcMapping):
         raise HandoffCodecError(
             "invalid_hybrid_pak",
             f"hybrid_data must be a mapping, got {type(hybrid_data).__name__}",
         )
-    fields: Dict[Any, Any] = {}
-    is_custom_map = type(hybrid_data) is not dict
-    outer_map_mutating = (
-        not _is_non_mutating_map(hybrid_data) and type(hybrid_data) is not MappingProxyType
-    )
-    span_cap = (
-        max_spans + 1
-        if (not isinstance(max_spans, bool) and isinstance(max_spans, int) and max_spans >= 0)
-        else 1
-    )
-    valid_span_bytes = (
-        max_span_bytes
-        if (
-            not isinstance(max_span_bytes, bool)
-            and isinstance(max_span_bytes, int)
-            and max_span_bytes >= 0
-        )
-        else None
-    )
-    dict_recording = _PackRecording(active=False) if is_custom_map else None
-    pre_spans_err: Optional[HandoffCodecError] = None
-    pre_spans_invalid = False
-    pre_spans_val: Optional[List[Any]] = None
-    pre_artifacts_err: Optional[HandoffCodecError] = None
-    pre_artifacts_val: Optional[List[Dict[str, Any]]] = None
-    try:
-        outer_it = _iter_mapping_items(hybrid_data, error_code="invalid_hybrid_pak")
-        while True:
-            try:
-                pair = next(outer_it)
-            except StopIteration:
-                break
-            if not isinstance(pair, tuple) or len(pair) != 2:
-                raise HandoffCodecError("malformed_json", "hybrid_data: invalid mapping item")
-            raw_key, raw_val = pair
-            key = str.__str__(raw_key) if isinstance(raw_key, str) else raw_key
-            if key in fields:
-                raise HandoffCodecError("invalid_hybrid_pak", f"duplicate field {key!r}")
-            if is_custom_map and dict_recording is not None:
-                if key in ("type", "header") and isinstance(raw_val, str):
-                    raw_val = str.__str__(raw_val) if type(raw_val) is not str else raw_val
-                elif key == "spans":
-                    if not _is_non_string_sequence(raw_val):
-                        pre_spans_invalid = True
-                        fields[key] = raw_val
-                        continue
-                    raw_is_custom = not _is_non_mutating_seq(raw_val)
-                    if (
-                        not outer_map_mutating
-                        and raw_is_custom
-                        and (
-                            id(raw_val) in dict_recording.iters
-                            or id(raw_val) in dict_recording.completed
-                        )
-                    ):
-                        fields[key] = raw_val
-                        continue
-                    captured_spans: List[Any] = []
-                    try:
-                        for span in raw_val:
-                            if not isinstance(span, str):
-                                captured_spans.append(span)
-                                pre_spans_invalid = True
-                                break
-                            clean_s = str.__str__(span) if type(span) is not str else span
-                            try:
-                                encoded_s = clean_s.encode("utf-8")
-                            except UnicodeEncodeError:
-                                captured_spans.append(clean_s)
-                                pre_spans_invalid = True
-                                break
-                            captured_spans.append(clean_s)
-                            if len(captured_spans) >= span_cap:
-                                pre_spans_invalid = True
-                                break
-                            if valid_span_bytes is not None and len(encoded_s) > valid_span_bytes:
-                                pre_spans_invalid = True
-                    except HandoffCodecError as exc:
-                        pre_spans_err = exc
-                        pre_spans_invalid = True
-                    except (
-                        RecursionError,
-                        TypeError,
-                        ValueError,
-                        OverflowError,
-                        LookupError,
-                    ) as exc:
-                        pre_spans_err = HandoffCodecError("malformed_json", str(exc))
-                        pre_spans_invalid = True
-                    pre_spans_val = captured_spans
-                    if not outer_map_mutating and raw_is_custom:
-                        dict_recording.iters[id(raw_val)] = (raw_val, captured_spans)
-                elif key == "artifacts" and _is_non_string_sequence(raw_val):
-                    if pre_spans_invalid or pre_spans_err is not None:
-                        fields[key] = raw_val
-                        continue
-                    raw_is_custom = not _is_non_mutating_seq(raw_val)
-                    if (
-                        not outer_map_mutating
-                        and raw_is_custom
-                        and "spans" in fields
-                        and raw_val is fields["spans"]
-                    ):
-                        fields[key] = raw_val
-                        continue
-                    outer_act: Dict[int, Any] = {id(hybrid_data): hybrid_data}
-                    if isinstance(raw_val, (list, tuple)):
-                        outer_act[id(raw_val)] = raw_val
-                    arts_out: List[Dict[str, Any]] = []
-                    raw_art_items: List[Any] = []
-                    try:
-                        raw_it = iter(raw_val)
-                        a_idx = 0
-                        while True:
-                            try:
-                                art = next(raw_it)
-                            except StopIteration:
-                                break
-                            if raw_is_custom and a_idx > 0:
-                                dict_recording.completed.clear()
-                            raw_art_items.append(art)
-                            try:
-                                arts_out.append(
-                                    _normalize_artifact_entry(
-                                        art,
-                                        f"artifacts[{a_idx}]",
-                                        completed=dict_recording.completed,
-                                        outer_active=outer_act,
-                                        recorded_iters=dict_recording.iters,
-                                    )
-                                )
-                            except HandoffCodecError as art_exc:
-                                if (
-                                    not outer_map_mutating
-                                    and "spans" not in fields
-                                    and raw_is_custom
-                                    and isinstance(art, str)
-                                ):
-                                    while len(raw_art_items) < span_cap:
-                                        try:
-                                            nxt = next(raw_it)
-                                        except Exception:
-                                            break
-                                        raw_art_items.append(nxt)
-                                        if not isinstance(nxt, str):
-                                            break
-                                raise art_exc
-                            a_idx += 1
-                        pre_artifacts_val = arts_out
-                    except HandoffCodecError as exc:
-                        pre_artifacts_err = exc
-                    except (
-                        RecursionError,
-                        TypeError,
-                        ValueError,
-                        OverflowError,
-                        LookupError,
-                    ) as exc:
-                        pre_artifacts_err = HandoffCodecError("malformed_json", str(exc))
-                    if not outer_map_mutating and raw_is_custom:
-                        dict_recording.iters[id(raw_val)] = (raw_val, raw_art_items)
-            fields[key] = raw_val
-    except HandoffCodecError:
-        raise
-    except (RecursionError, TypeError, ValueError, OverflowError, LookupError) as exc:
-        raise HandoffCodecError("malformed_json", str(exc)) from exc
-
+    fields: Dict[str, Any] = {}
+    with _reading("hybrid_data"):
+        for key, value in hybrid_data.items():
+            if not isinstance(key, str):
+                raise HandoffCodecError(
+                    "invalid_hybrid_pak", f"field names must be strings, got {type(key).__name__}"
+                )
+            name = str.__str__(key)
+            if name in fields:
+                raise HandoffCodecError("invalid_hybrid_pak", f"duplicate field {name!r}")
+            if len(fields) >= _MAX_COPY_VALUES:
+                raise HandoffCodecError(
+                    "invalid_hybrid_pak", f"more than {_MAX_COPY_VALUES} fields"
+                )
+            fields[name] = value
     for required in ("type", "header", "spans"):
         if required not in fields:
             raise HandoffCodecError("missing_field", f"missing required field {required!r}")
-    handoff_type = _normalize_str_field(
-        fields["type"], code="invalid_handoff_type", label="type", require_non_empty=True
+    return _validate_hybrid_fields(
+        fields["type"],
+        fields["header"],
+        fields["spans"],
+        fields.get("artifacts", ()),
+        hybrid_data,
     )
-    packed_header = _normalize_str_field(
-        fields["header"], code="invalid_header", label="header", require_non_empty=False
-    )
-    raw_spans = pre_spans_val if pre_spans_val is not None else fields["spans"]
-    raw_artifacts = fields["artifacts"] if "artifacts" in fields else ()
-    if pre_spans_err is not None:
-        if isinstance(max_spans, bool) or not isinstance(max_spans, int) or max_spans < 0:
-            raise HandoffCodecError("invalid_bounds", "max_spans must be a non-negative integer")
-        if (
-            isinstance(max_span_bytes, bool)
-            or not isinstance(max_span_bytes, int)
-            or max_span_bytes < 0
-        ):
-            raise HandoffCodecError(
-                "invalid_bounds", "max_span_bytes must be a non-negative integer"
-            )
-        raise pre_spans_err
-    if pre_artifacts_val is not None:
-        raw_artifacts = pre_artifacts_val
-    elif pre_artifacts_err is not None:
-        # Validate spans/bounds first so span errors keep precedence over artifact errors.
-        _validate_hybrid_fields(
-            handoff_type=handoff_type,
-            packed_header=packed_header,
-            salient_spans=raw_spans,
-            artifact_refs=(),
-            max_spans=max_spans,
-            max_span_bytes=max_span_bytes,
-            _outer_active={id(hybrid_data): hybrid_data},
-            _pack_recording=dict_recording,
-        )
-        raise pre_artifacts_err
-    spans, artifacts = _validate_hybrid_fields(
-        handoff_type=handoff_type,
-        packed_header=packed_header,
-        salient_spans=raw_spans,
-        artifact_refs=raw_artifacts,
-        max_spans=max_spans,
-        max_span_bytes=max_span_bytes,
-        _outer_active={id(hybrid_data): hybrid_data},
-        _pack_recording=dict_recording,
-    )
-    return handoff_type, packed_header, spans, artifacts
 
 
 @dataclass(frozen=True)
@@ -1706,22 +566,16 @@ class HybridPak:
     max_span_bytes: int = _DEFAULT_HYBRID_MAX_SPAN_BYTES
 
     def __post_init__(self) -> None:
-        clean_type = _normalize_str_field(
-            self.handoff_type, code="invalid_handoff_type", label="type", require_non_empty=True
-        )
-        clean_header = _normalize_str_field(
-            self.packed_header, code="invalid_header", label="header", require_non_empty=False
-        )
-        spans, artifacts = _validate_hybrid_fields(
-            handoff_type=clean_type,
-            packed_header=clean_header,
-            salient_spans=self.salient_spans,
-            artifact_refs=self.artifact_refs,
+        clean_type, header, spans, artifacts = _validate_hybrid_fields(
+            self.handoff_type,
+            self.packed_header,
+            self.salient_spans,
+            self.artifact_refs,
             max_spans=self.max_spans,
             max_span_bytes=self.max_span_bytes,
         )
         object.__setattr__(self, "handoff_type", clean_type)
-        object.__setattr__(self, "packed_header", clean_header)
+        object.__setattr__(self, "packed_header", header)
         object.__setattr__(self, "salient_spans", spans)
         object.__setattr__(self, "artifact_refs", artifacts)
 
@@ -1738,30 +592,14 @@ class HybridPak:
         max_spans: int = _DEFAULT_HYBRID_MAX_SPANS,
         max_span_bytes: int = _DEFAULT_HYBRID_MAX_SPAN_BYTES,
     ) -> "HybridPak":
-        clean_type = _normalize_str_field(
-            handoff_type, code="invalid_handoff_type", label="type", require_non_empty=True
-        )
-        recording = _PackRecording(active=True, artifact_refs_obj=artifact_refs)
-        token = _PACK_RECORDING.set(recording)
-        try:
-            header = codebook.pack(clean_type, fields, refs)
-        finally:
-            recording.active = False
-            _PACK_RECORDING.reset(token)
-        spans, artifacts = _validate_hybrid_fields(
-            handoff_type=clean_type,
-            packed_header=header,
-            salient_spans=salient_spans,
-            artifact_refs=artifact_refs,
-            max_spans=max_spans,
-            max_span_bytes=max_span_bytes,
-            _pack_recording=recording,
-        )
+        """Pack the header and build a Pak from stripped, non-blank spans and the artifacts."""
+        clean_type = _copy_handoff_type(handoff_type)
+        header = codebook.pack(clean_type, fields, refs)
         return cls(
             handoff_type=clean_type,
             packed_header=header,
-            salient_spans=spans,
-            artifact_refs=artifacts,
+            salient_spans=_copy_spans(salient_spans, max_spans, max_span_bytes, strip=True),
+            artifact_refs=artifact_refs,  # type: ignore[arg-type]  # copied by __post_init__
             max_spans=max_spans,
             max_span_bytes=max_span_bytes,
         )
