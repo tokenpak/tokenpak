@@ -133,6 +133,7 @@ def test_continue_leaves_updated_model_and_existing_matching_entry_untouched():
         ("aider", b"openai-api-base: &name value\nmodel: *name\n"),
         ("aider", b"openai-api-base: [one]\n"),
         ("aider", b"{model: flow}\n"),
+        ("aider", b"<<:\n  openai-api-base: https://gateway.invalid\nmodel: x\n"),
         ("aider", b"model: ended\n...\n"),
         ("aider", b"model: one\n---\nmodel: two\n"),
         ("aider", b"setting: 'unterminated\n"),
