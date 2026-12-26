@@ -426,7 +426,11 @@ def _redact_url(url: object) -> str:
 
 def _shown(url: object) -> str:
     """How a line of output shows a stored URL, which can hold a credential."""
-    return "(unset)" if url in (None, "", "(unset)") else _redact_url(url)
+    if url in (None, "", "(unset)"):
+        return "(unset)"
+    if isinstance(url, str) and url.endswith("/v1"):  # TokenPak adds this path itself.
+        return _redact_url(url.removesuffix("/v1")) + "/v1"
+    return _redact_url(url)
 
 
 def _url_or_placeholder(url: object) -> str:
@@ -1002,7 +1006,7 @@ def _apply_cursor(proxy_url: str) -> ApplyResult:
             prev = config.get(k)
             if prev != v:
                 config[k] = v
-                changes.append(f"{k}: {prev or '(unset)'} → {v}")
+                changes.append(f"{k}: {_shown(prev)} → {_shown(v)}")
 
         if not changes:
             existing_bak = _latest_file_backup(settings_path)
@@ -1093,14 +1097,14 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
                     desired = f"{key}: {val}"
                     if line != desired:
                         lines[i] = desired
-                        changes.append(f"set {key}: {val}")
+                        changes.append(f"set {key}: {_shown(val)}")
                     seen[key] = i
                     break
 
         for key, val in managed_keys.items():
             if key not in seen:
                 lines.append(f"{key}: {val}")
-                changes.append(f"added {key}: {val}")
+                changes.append(f"added {key}: {_shown(val)}")
 
         if not changes:
             existing_bak = _latest_file_backup(conf)
@@ -2005,7 +2009,7 @@ def _revert_integration(integration: Integration) -> ApplyResult:
                     if (
                         isinstance(rec_obj, dict)
                         and _repair_json(rec_obj) == rec_bytes
-                        and rec_obj.get("state") in ("installed", "partial", "repairing")
+                        and rec_obj.get("state") in ("installed", "partial", "repairing", "custom")
                     ):
                         cursor_receipt_bak, _ = _repair_original_backup(cursor_target, rec_obj)
                 except (OSError, ValueError, RecursionError):

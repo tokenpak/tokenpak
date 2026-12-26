@@ -171,6 +171,23 @@ def _entry(
     }
 
 
+def _custom_record(client: str, raw: bytes | None) -> dict | None:
+    """The record of a custom address: digests only, never the address."""
+    record = json.loads(raw) if raw is not None else None
+    if not isinstance(record, dict) or record.get("state") != "custom" or _json(record) != raw:
+        return None
+    digests = (record.get("before"), record.get("after"))
+    if (
+        set(record) != {"client", "version", "state", "backup", "before", "after"}
+        or record["client"] != client
+        or type(record["version"]) is not int
+        or record["version"] != 1
+        or not all(isinstance(d, str) and re.fullmatch(r"[a-f0-9]{64}", d) for d in digests)
+    ):
+        raise ValueError("unrecognized recovery record")
+    return record
+
+
 def _prior_install(
     client: str,
     before: bytes | None,
@@ -183,6 +200,8 @@ def _prior_install(
     if before is not None and raw == _json(
         {"state": "restored", "client": client, "current": _hash(before)}
     ):
+        return None
+    if _custom_record(client, raw) is not None:
         return None
     old = json.loads(raw)
     if not isinstance(old, dict) or old.get("state") != "installed" or _json(old) != raw:
@@ -221,7 +240,7 @@ def _check_proof(
 def _rollback_hint(client: str, proxy_url: str) -> str:
     if _LOCAL.fullmatch(proxy_url):
         return f"tokenpak-repair --client {client}"
-    return "Review custom routing manually. Preserve any later changes."
+    return f"tokenpak integrate {client} --revert, before any other change of these settings"
 
 
 def _write_route(
@@ -251,34 +270,36 @@ def _write_route(
         if local:
             record = _entry(client, backup, proxy_url, result, target=explicit_target)
         else:
-            # Custom addresses are not eligible for automatic repair. Never store
-            # the address in the receipt, even while updating an old install.
+            # Never store a custom address, also not while updating an old
+            # install. The digests allow only the undo of an unedited file.
             if installed(client, before or b"", proxy_url) != result:
                 raise ValueError("unrecognized installation")
-            if prior_record is None:
-                _replace(target, result, before, lambda: _check_proof(target, receipt, None, None))
-                return
-            record = {"state": "superseded", "client": client}
+            record = {
+                "client": client,
+                "version": 1,
+                "state": "custom",
+                "backup": backup.name if backup else None,
+                "before": _hash(before or b""),
+                "after": _hash(result),
+            }
         if previous is not None:
             old, first = previous
             if installed(client, first, proxy_url) != result:
                 raise ValueError("settings changed since installation; review offline repair first")
-            if local:
-                record["backup"], record["before"] = old["backup"], old["before"]
+            record["backup"], record["before"] = old["backup"], old["before"]
         # A crash on either side of the settings replacement is not evidence
         # of a completed install. Leave it for explicit manual reconciliation.
         serialized = _json(dict(record, state="preparing"))
         _replace(receipt, serialized, prior_record)
-        proof = record if local else (previous[0] if previous else None)
         try:
             _replace(
-                target, result, before, lambda: _check_proof(target, receipt, serialized, proof)
+                target, result, before, lambda: _check_proof(target, receipt, serialized, record)
             )
             _replace(
                 receipt,
                 _json(record),
                 serialized,
-                lambda: _check_proof(target, receipt, serialized, proof, result),
+                lambda: _check_proof(target, receipt, serialized, record, result),
             )
         except BaseException:
             if (
@@ -434,6 +455,8 @@ def _inspect(client: str, confirmation: str | None = None, target: Path | None =
         {"client": client, "state": "restored", "current": _hash(_read(resolved))}
     ):
         return {"client": client, "status": "restored"}
+    if _custom_record(client, previous) is not None:
+        return {"client": client, "status": "unverified", "reason": "custom address"}
     parsed = json.loads(previous)
     if isinstance(parsed, dict) and parsed.get("state") == "partial" and _json(parsed) == previous:
         _, prior, applied = _verified(client, parsed, target=resolved)
@@ -547,6 +570,26 @@ def _inspect(client: str, confirmation: str | None = None, target: Path | None =
     }
 
 
+def _revert_custom(client: str, target: Path, receipt: Path) -> bool:
+    """Undo an installation with a custom address, if nothing changed since then."""
+    with _lock(client, target if client == "cursor" else None):
+        raw = _read(receipt)
+        record = _custom_record(client, raw)
+        if record is None:
+            raise ValueError("recovery record changed")
+        _, prior = _original_backup(target, record)
+        if record["backup"] is None and client in ("continue", "cursor"):
+            prior = b"{}\n"
+        current = _read(target)
+        if current != prior:
+            if _hash(current) != record["after"]:
+                return False
+            _replace(target, prior, current, lambda: _check_proof(target, receipt, raw, record))
+        done = _json({"client": client, "state": "restored", "current": _hash(prior)})
+        _replace(receipt, done, raw, lambda: _check_proof(target, receipt, raw, record, prior))
+    return True
+
+
 def _revert_owned(client: str, target: Path | None = None) -> bool | None:
     """Use verified evidence for an explicit, single-client integrate --revert."""
     try:
@@ -557,6 +600,8 @@ def _revert_owned(client: str, target: Path | None = None) -> bool | None:
         if _plain(resolved) and has_managed_route(client, _read(resolved)):
             return False
         return None
+    if _plain(resolved) and _custom_record(client, _read(receipt)) is not None:
+        return _revert_custom(client, resolved, receipt)
     report = _inspect(client, target=resolved)
     if report["status"] == "preview":
         report = _inspect(client, report["confirmation"], target=resolved)
