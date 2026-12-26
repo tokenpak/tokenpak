@@ -838,6 +838,52 @@ _ESTIMATES += [(["[TPK: estimate=on] yes"], True), (["[TPK: estimate=on] Go on."
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("mode", ["off", "advise", "enforce"])
+@pytest.mark.parametrize("expired", [False, True])
+@pytest.mark.parametrize("held", [False, True])
+def test_an_estimate_with_a_reroute_skip_is_not_sent(
+    rig, monkeypatch, held, expired, mode, wrapped
+):
+    """The reroute step removes the whole directive, so the evaluator needs the original."""
+    if expired and not held:
+        pytest.skip("no hold to expire")
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    if held:
+        assert _error(r.post(_request()))["type"] == SOFT
+        if expired:
+            with closing(sqlite3.connect(r.dir / "guard.db")) as db, db:
+                db.execute("UPDATE pending_requests SET expires_at=0")
+            pending.PendingStore(str(r.dir / "guard.db")).expire_old()
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+    before = _guard_state(r) if held else None
+    for text in ("no", "Explain this function."):
+        content = f"[TPK: estimate=on reroute=skip] {text}"
+        response = r.post(_request(messages=[{"role": "user", "content": content}]))
+        assert "Nothing was sent." in response.text or response.status_code == 402
+        assert r.sent == []
+    assert before is None or _guard_state(r) == before
+
+
+def test_an_estimate_keeps_the_spend_of_a_session_with_its_agent(rig, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_CAPS_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_AGENT_COST_USD", "1.10")
+    r = rig()
+    session = "sess-limits"
+    rolling_caps.record_session_agent(session, "agent-a")
+    owner = dict(rolling_caps._SESSION_AGENT)
+    estimate = _request(messages=[{"role": "user", "content": "[TPK: estimate=on] Go on."}])
+    response = r.post(estimate, **{"X-TokenPak-Session": session, "X-TokenPak-Agent": "agent-b"})
+    assert "Nothing was sent." in response.text and r.sent == []
+    assert rolling_caps._SESSION_AGENT == owner
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("texts, expired", _ESTIMATES)
 def test_an_estimate_with_no_or_cancel_changes_nothing(rig, monkeypatch, texts, expired, wrapped):
     if wrapped:

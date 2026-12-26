@@ -1620,6 +1620,7 @@ def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
 
 def _erase_expired_holds() -> None:
     """Remove the content of holds that ended while the proxy was off. Creates no database."""
+    _paths._remove_abandoned_copies()
     try:
         from tokenpak.proxy.tokenpak_guard.pending import PendingStore
         from tokenpak.proxy.tokenpak_guard.policy import load_config
@@ -3616,9 +3617,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     else:
                         _sg_ctx = _sg_prep.context
                         if _sg_ctx is not None and _sg_ctx.scope_replay is not None:
-                            _sg_other_route = held_route.refuse_other_route(
-                                _sg_ctx.scope_replay, _sg_route, _sg_ctx.cfg.audit_db_path
-                            )
+                            _sg_other_route = held_route._refuse_replay_route(_sg_ctx, _sg_route)
                             if _sg_other_route is not None:
                                 self._write_guard_outcome(_sg_other_route, body, target_url)
                                 return
@@ -4361,9 +4360,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     if _sg_cross.context is not None:
                         _sg_ctx = _sg_cross.context
                         if _sg_ctx.scope_replay is not None:
-                            _sg_other_route = held_route.refuse_other_route(
-                                _sg_ctx.scope_replay, _sg_route, _sg_ctx.cfg.audit_db_path
-                            )
+                            _sg_other_route = held_route._refuse_replay_route(_sg_ctx, _sg_route)
                             if _sg_other_route is not None:
                                 self._write_guard_outcome(_sg_other_route, body, target_url)
                                 return
