@@ -336,26 +336,33 @@ def test_pak_from_hybrid_dict_rejects_invalid_inputs(raw_payload: Any, expected_
     assert exc.value.code == expected_code
 
 
-def test_pak_from_hybrid_dict_enforces_canonical_limits_against_relaxed_producer() -> None:
-    relaxed_count = HybridPak(
-        "H2",
-        "c0.1/H2:0.0.0.0.0",
-        salient_spans=("a", "b", "c"),
-        max_spans=5,
-    )
-    with pytest.raises(HandoffCodecError) as exc_count:
-        pak_from_hybrid_dict(relaxed_count.to_dict())
-    assert exc_count.value.code == "too_many_spans"
+@pytest.mark.parametrize(
+    "spans, bounds, code",
+    [
+        (["a", "b", "c"], {"max_spans": 5}, "too_many_spans"),
+        (["x" * 241], {"max_span_bytes": 512}, "span_too_large"),
+        (["\u00e9" * 121], {"max_span_bytes": 512}, "span_too_large"),
+    ],
+)
+def test_no_path_exceeds_the_canonical_span_limits(
+    spans: list[str], bounds: dict[str, int], code: str
+) -> None:
+    raw = {"type": "H2", "header": HEADER, "spans": spans, "artifacts": []}
+    for path in (
+        lambda: HybridPak("H2", HEADER, salient_spans=spans, **bounds),
+        lambda: HybridPak.build(Codebook.load(), "H2", {}, salient_spans=spans, **bounds),
+        lambda: pak_from_hybrid_dict(raw),
+    ):
+        assert _code(path) == code
 
-    relaxed_size = HybridPak(
-        "H2",
-        "c0.1/H2:0.0.0.0.0",
-        salient_spans=("x" * 241,),
-        max_span_bytes=512,
+
+def test_stricter_caller_limits_still_apply() -> None:
+    assert _code(lambda: HybridPak("H2", HEADER, salient_spans=["a", "b"], max_spans=1)) == (
+        "too_many_spans"
     )
-    with pytest.raises(HandoffCodecError) as exc_size:
-        pak_from_hybrid_dict(relaxed_size.to_dict())
-    assert exc_size.value.code == "span_too_large"
+    assert _code(lambda: HybridPak("H2", HEADER, salient_spans=["abc"], max_span_bytes=2)) == (
+        "span_too_large"
+    )
 
 
 def test_pak_from_hybrid_dict_accepts_omitted_artifacts_key() -> None:

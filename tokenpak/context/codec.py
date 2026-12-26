@@ -444,6 +444,9 @@ def _copy_spans(
         raise HandoffCodecError(
             "invalid_spans", f"spans must be a sequence of strings, got {type(spans).__name__}"
         )
+    # Callers may tighten the limits, never loosen them: every importer enforces the defaults.
+    max_spans = min(max_spans, _DEFAULT_HYBRID_MAX_SPANS)
+    max_span_bytes = min(max_span_bytes, _DEFAULT_HYBRID_MAX_SPAN_BYTES)
     copied: List[str] = []
     with _reading("spans"):
         for idx, span in enumerate(spans):
