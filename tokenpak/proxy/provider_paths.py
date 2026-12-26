@@ -406,6 +406,12 @@ def _before_encoded_delimiter(decoded: str) -> str:
     return re.split(r"[?#;\s]", decoded, maxsplit=1)[0]
 
 
+def _path_readings(target_url: str) -> tuple[str, str]:
+    """The decoded path in full, and up to an encoded delimiter."""
+    decoded = _normalized_outbound_path(target_url)
+    return decoded, _before_encoded_delimiter(decoded)
+
+
 def match_short_resource_path(target: str) -> ResourcePathSpec | None:
     """Match an allowlisted short provider path (ignoring query string).
 
@@ -529,11 +535,6 @@ def match_google_short_path(target: str) -> ResourcePathSpec | None:
     return None
 
 
-def _gemini_operation_name(path: str) -> str:
-    segment = path.rsplit("/", 1)[-1]
-    return segment.rsplit(":", 1)[1] if ":" in segment else ""
-
-
 def is_models_catalog_path(target: str) -> bool:
     """Return True only for exact ``/v1/models`` or single-ID ``/v1/models/{id}``
     (allowing OpenAI ``ft:...`` fine-tuned IDs while excluding Gemini RPC ``:op`` suffixes)."""
@@ -559,11 +560,22 @@ def _is_gemini_inference_segment(segment: str) -> bool:
 
 
 def is_token_count_target(target_url: str) -> bool:
-    """Return True if *target_url* targets a native provider token-count endpoint."""
-    decoded = _before_encoded_delimiter(_normalized_outbound_path(target_url))
-    if decoded.endswith("/messages/count_tokens") or decoded.endswith("/responses/input_tokens"):
+    """Return True if *target_url* targets a native provider token-count endpoint.
+
+    A token count is free and has no spending limits. So a path is no token count
+    when one of its readings is a model request.
+    """
+    readings = _path_readings(target_url)
+    if any(_is_inference_path(reading) for reading in readings):
+        return False
+    decoded = readings[-1]
+    if decoded.endswith(("/messages/count_tokens", "/responses/input_tokens")):
         return True
-    return "/models/" in decoded and _gemini_operation_name(decoded) == "countTokens"
+    # Vertex AI counts for a model, a deployed endpoint and, with rawPredict, Claude.
+    model, _, operation = decoded.rsplit("/", 1)[-1].rpartition(":")
+    return bool(model) and (
+        operation == "countTokens" or (model, operation) == ("count-tokens", "rawPredict")
+    )
 
 
 def _is_azure_host(host: str) -> bool:
@@ -680,9 +692,7 @@ def is_model_inference_target(method: str, target_url: str) -> bool:
     if method != "POST" or is_token_count_target(target_url):
         return False
     # The spending limits depend on this answer, so either reading of the path is enough.
-    decoded = _normalized_outbound_path(target_url)
-    readings = dict.fromkeys((decoded, _before_encoded_delimiter(decoded)))
-    return any(_is_inference_path(reading) for reading in readings)
+    return any(_is_inference_path(reading) for reading in _path_readings(target_url))
 
 
 def _is_inference_path(decoded: str) -> bool:
