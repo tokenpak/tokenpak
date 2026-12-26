@@ -198,6 +198,34 @@ def _antigravity_uses_gemini_api(
     return _antigravity_model_provider(forwarded, environ) == "gemini"
 
 
+def _existing_gemini_gateway(
+    environ: Mapping[str, str],
+    settings_path: Path,
+) -> tuple[str | None, str | None]:
+    """Return ``(inherited_env_url, source)`` if a Gemini gateway is already configured."""
+    for env_key in ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_BASE"):
+        value = (environ.get(env_key) or "").strip()
+        if value:
+            return value, env_key
+    if not settings_path.is_file():
+        return None, None
+    try:
+        data = json.loads(settings_path.read_bytes())
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None, "Gemini settings.json"
+    if not isinstance(data, dict):
+        return None, "Gemini settings.json"
+    for key in ("apiBaseUrl", "baseUrl", "proxy"):
+        if data.get(key) not in (None, ""):
+            return None, "Gemini settings.json"
+    settings_env = data.get("env")
+    if isinstance(settings_env, dict):
+        for key in ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_BASE"):
+            if settings_env.get(key) not in (None, ""):
+                return None, "Gemini settings.json"
+    return None, None
+
+
 def _print_banner(
     *,
     client: str,
@@ -206,6 +234,7 @@ def _print_banner(
     proxy_healthy: bool,
     inherited_base_url: str | None,
     uses_gemini_base_url: bool | None = None,
+    existing_gateway_source: str | None = None,
 ) -> None:
     """Print a concise, legacy-encoding-safe startup banner to stderr."""
     label = CLIENT_LABELS.get(client, client)
@@ -221,9 +250,18 @@ def _print_banner(
     safe_stderr_line(f"  Ready | Mode: {mode} | Budget: {budget}")
     if routes_gemini_api:
         if inherited_base_url:
+            env_label = (
+                existing_gateway_source
+                if existing_gateway_source in ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_BASE")
+                else "GOOGLE_GEMINI_BASE_URL"
+            )
             safe_stderr_line(
-                f"  Routed by inherited GOOGLE_GEMINI_BASE_URL -> {redact_url(inherited_base_url)} "
+                f"  Routed by inherited {env_label} -> {redact_url(inherited_base_url)} "
                 "(not overridden by TokenPak)"
+            )
+        elif existing_gateway_source:
+            safe_stderr_line(
+                f"  Existing gateway in {existing_gateway_source} kept (not overridden by TokenPak)"
             )
         elif proxy_healthy:
             safe_stderr_line(f"  Proxy active -> {shown_proxy} (GOOGLE_GEMINI_BASE_URL)")
@@ -437,7 +475,11 @@ def main(
         return _EXIT_USAGE
 
     proxy_healthy = _local_proxy_is_healthy()
-    inherited_base_url = os.environ.get("GOOGLE_GEMINI_BASE_URL")
+    gemini_paths = resolve_paths(os.environ)
+    inherited_base_url, existing_gateway_source = _existing_gemini_gateway(
+        os.environ,
+        gemini_paths.gemini_settings,
+    )
 
     config.journal_dir.mkdir(parents=True, exist_ok=True)
     session_dir = create_launch_dir(config.run_dir)
@@ -481,7 +523,7 @@ def main(
     uses_gemini_base_url = (resolved_client == CLIENT_GEMINI) or (
         resolved_client == CLIENT_ANTIGRAVITY and _antigravity_uses_gemini_api(forwarded, env)
     )
-    if uses_gemini_base_url and proxy_healthy and not inherited_base_url:
+    if uses_gemini_base_url and proxy_healthy and not existing_gateway_source:
         env["GOOGLE_GEMINI_BASE_URL"] = proxy_url
     if not proxy_healthy:
         env["TOKENPAK_PROXY_OFFLINE"] = "1"
@@ -495,6 +537,7 @@ def main(
         proxy_healthy=proxy_healthy,
         inherited_base_url=inherited_base_url,
         uses_gemini_base_url=uses_gemini_base_url,
+        existing_gateway_source=existing_gateway_source,
     )
 
     launch_args = list(forwarded)

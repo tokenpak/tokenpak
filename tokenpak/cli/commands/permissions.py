@@ -441,7 +441,7 @@ def read_claude_tier() -> tuple[str, str]:
         if last is not None:
             # We applied a tier; the key has since been removed externally.
             return "custom", f"(last set: {last}, modified externally)"
-        return DEFAULT_TIER, "(default; not yet applied)"
+        return DEFAULT_TIER, "(suggested only, permissions.defaultMode is unset)"
     if mode in CLAUDE_MODE_TO_TIER:
         return CLAUDE_MODE_TO_TIER[mode], ""
     if last is not None:
@@ -451,6 +451,12 @@ def read_claude_tier() -> tuple[str, str]:
 
 def apply_claude_tier(tier: str, backup: bool = True) -> TierApplyResult:
     """Write the tier's defaultMode into ~/.claude/settings.json (additive)."""
+    return _apply_claude_tier(tier, backup=backup, integration_stamp=None)
+
+
+def _apply_claude_tier(
+    tier: str, *, backup: bool, integration_stamp: Optional[str]
+) -> TierApplyResult:
     if tier not in PERSISTENT_TIERS:
         return TierApplyResult(
             ok=False,
@@ -459,10 +465,16 @@ def apply_claude_tier(tier: str, backup: bool = True) -> TierApplyResult:
         )
     try:
         from tokenpak.cli.commands.install import (
+            _INSTALLED_MODE_KEY,
             _atomic_write_settings,
             _backup_settings,
-            _load_settings_for_update,
+            _claude_settings_lock,
+            _format_retired_route_marker,
+            _load_settings_snapshot,
+            _mode_evidence,
+            _record_integrated_mode,
             _settings_path,
+            _verified_backup_digest,
         )
     except Exception as exc:  # pragma: no cover — import failure
         return TierApplyResult(
@@ -472,24 +484,51 @@ def apply_claude_tier(tier: str, backup: bool = True) -> TierApplyResult:
     bak: Optional[Path] = None
     try:
         settings_p = _settings_path()
-        settings = _load_settings_for_update(settings_p)
-        perms = settings.setdefault("permissions", {})
-        if not isinstance(perms, dict):
-            return TierApplyResult(
-                ok=False,
-                summary="settings.json 'permissions' is not an object — refusing to touch.",
-                error="permissions_not_dict",
-            )
-        if backup:
-            bak = _backup_settings(settings_p)
-        prev = perms.get("defaultMode")
-        new = CLAUDE_TIER_TO_MODE[tier]
-        changes: list[str] = []
-        if prev != new:
-            perms["defaultMode"] = new
-            _atomic_write_settings(settings, settings_p)
-            changes.append(f"permissions.defaultMode: {prev or '(unset)'} → {new} (tier: {tier})")
-        _record_last_set_tier("claude-code", tier)
+        with _claude_settings_lock(settings_p):
+            settings, expected_bytes = _load_settings_snapshot(settings_p)
+            perms = settings.setdefault("permissions", {})
+            if not isinstance(perms, dict):
+                return TierApplyResult(
+                    ok=False,
+                    summary="settings.json 'permissions' is not an object — refusing to touch.",
+                    error="permissions_not_dict",
+                )
+            if "defaultMode" in perms:
+                existing_mode = perms["defaultMode"]
+                if not isinstance(existing_mode, str) or not existing_mode.strip():
+                    return TierApplyResult(
+                        ok=False,
+                        summary="settings.json 'permissions.defaultMode' is not a valid string — refusing to touch.",
+                        error="invalid_default_mode",
+                    )
+            prev = perms.get("defaultMode")
+            new = CLAUDE_TIER_TO_MODE[tier]
+            changes: list[str] = []
+            ev = _mode_evidence(settings)
+            if integration_stamp is None and ev:
+                # A later explicit 'permissions set' owns the value, even on a same-tier set.
+                # Retain backup digests directly in the retired route marker (required when
+                # backup=False writes no pre-retirement snapshot).
+                settings["env"][_INSTALLED_MODE_KEY] = _format_retired_route_marker(ev)
+                changes.append("cleared the integration's permission record")
+            if prev != new:
+                if integration_stamp is not None:
+                    _record_integrated_mode(
+                        settings, new, integration_stamp, settings_path=settings_p
+                    )
+                perms["defaultMode"] = new
+                changes.append(
+                    f"permissions.defaultMode: {prev or '(unset)'} → {new} (tier: {tier})"
+                )
+            if changes:
+                if backup:
+                    bak = _backup_settings(settings_p, expected_bytes=expected_bytes)
+                    _verified_backup_digest(bak, expected_bytes)
+                _atomic_write_settings(settings, settings_p, expected_bytes=expected_bytes)
+        # Integration owns its mode in settings.json. Do not leave a second
+        # preference behind after the integration is reverted or removed.
+        if integration_stamp is None:
+            _record_last_set_tier("claude-code", tier)
         rollback = f"cp {bak} {settings_p}" if bak else None
         summary = (
             f"Claude Code persistent tier set to {tier}."
@@ -513,17 +552,18 @@ def apply_claude_tier(tier: str, backup: bool = True) -> TierApplyResult:
 
 
 def reset_claude_tier() -> TierApplyResult:
-    """Scoped reset: remove ONLY permissions.defaultMode from settings.json.
-
-    Never touches allow/deny/ask arrays, env, mcpServers, hooks or any
-    other key, and never restores from a full-file backup.
-    """
+    """Remove only permissions.defaultMode and its TokenPak ownership marker."""
     try:
         from tokenpak.cli.commands.install import (
+            _INSTALLED_MODE_KEY,
             _atomic_write_settings,
             _backup_settings,
-            _read_settings,
+            _claude_settings_lock,
+            _format_retired_route_marker,
+            _load_settings_snapshot,
+            _mode_evidence,
             _settings_path,
+            _verified_backup_digest,
         )
     except Exception as exc:  # pragma: no cover
         return TierApplyResult(
@@ -538,14 +578,21 @@ def reset_claude_tier() -> TierApplyResult:
             return TierApplyResult(
                 ok=True, summary="Claude Code settings.json absent — nothing to reset."
             )
-        bak = _backup_settings()
-        settings = _read_settings()
-        perms = settings.get("permissions")
-        changes: list[str] = []
-        if isinstance(perms, dict) and "defaultMode" in perms:
-            prev = perms.pop("defaultMode", None)
-            _atomic_write_settings(settings)
-            changes.append(f"removed permissions.defaultMode (was: {prev})")
+        with _claude_settings_lock(settings_p):
+            settings, expected_bytes = _load_settings_snapshot(settings_p)
+            perms = settings.get("permissions")
+            changes: list[str] = []
+            if isinstance(perms, dict) and "defaultMode" in perms:
+                prev = perms.pop("defaultMode", None)
+                changes.append(f"removed permissions.defaultMode (was: {prev})")
+            ev = _mode_evidence(settings)
+            if ev:
+                settings["env"][_INSTALLED_MODE_KEY] = _format_retired_route_marker(ev)
+                changes.append("cleared the integration's permission record")
+            if changes:
+                bak = _backup_settings(settings_p, expected_bytes=expected_bytes)
+                _verified_backup_digest(bak, expected_bytes)
+                _atomic_write_settings(settings, settings_p, expected_bytes=expected_bytes)
         _clear_last_set_tier("claude-code")
         return TierApplyResult(
             ok=True,
@@ -891,7 +938,7 @@ def doctor_rows() -> tuple[list[str], bool]:
         _row(
             "Claude Code persistent tier",
             claude_tier,
-            claude_note if claude_tier == "custom" else "",
+            claude_note,
         ),
         _row(
             "Codex persistent tier",
@@ -1008,6 +1055,12 @@ def _print_result(client: str, result: TierApplyResult) -> None:
 _PERMISSIONS_JSON_SCHEMA = "tokenpak.permissions.v1"
 
 
+def _display_settings(client: str, tier: str, note: str) -> str:
+    if client == "claude-code" and tier == DEFAULT_TIER and note:
+        return "permissions.defaultMode is unset"
+    return resolved_settings_line(client, tier)
+
+
 def _permission_snapshot() -> PermissionSnapshot:
     """Build a stable machine-readable view of tiers and launcher defaults."""
     persistent: dict[str, dict[str, object]] = {}
@@ -1022,7 +1075,7 @@ def _permission_snapshot() -> PermissionSnapshot:
         persistent[client] = {
             "tier": tier,
             "note": note or None,
-            "resolved": resolved_settings_line(client, tier),
+            "resolved": _display_settings(client, tier, note),
         }
         mode, mode_note = _get_launcher_mode_status(client)
         mode_warnings = _launcher_warning_messages(client, mode)
@@ -1075,9 +1128,9 @@ def _cmd_show(args: argparse.Namespace) -> int:
         print(f"  {row}")
     print()
     print("  Resolved client settings:")
-    claude_tier, _ = read_claude_tier()
+    claude_tier, claude_note = read_claude_tier()
     codex_tier, _ = read_codex_tier()
-    print(f"    claude-code  {resolved_settings_line('claude-code', claude_tier)}")
+    print(f"    claude-code  {_display_settings('claude-code', claude_tier, claude_note)}")
     print(f"    codex        {resolved_settings_line('codex', codex_tier)}")
     print()
     print("  Resolved launcher defaults (TokenPak launchers only):")

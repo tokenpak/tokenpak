@@ -5,13 +5,34 @@ import json
 import os
 import subprocess
 import sys
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
 
-from tokenpak.cli.commands import doctor, install, integrate, setup, uninstall
+from tokenpak.cli.commands import doctor, install, integrate, permissions, setup, uninstall
 
 DEFAULT_PROXY = "http://127.0.0.1:8766"
+
+
+def seed_legacy_claude_route(router, url):
+    """Create the before/after data that older installs left over a user gateway.
+
+    New installers refuse this transition. The old snapshots still need to
+    uninstall correctly, including when their recorded route was malformed.
+    """
+    data = install._load_settings_for_update()
+    install._backup_settings(record_missing=True)
+    env = data.setdefault("env", {})
+    env["ANTHROPIC_BASE_URL"] = url
+    if router != "setup":
+        env["TOKENPAK_PROFILE"] = "balanced" if router == "install" else "aggressive"
+        env["TOKENPAK_INSTALLED_BASE_URL"] = url
+    elif url in {DEFAULT_PROXY, "http://localhost:8766"} or not setup._is_http_url(url):
+        env.pop("TOKENPAK_INSTALLED_BASE_URL", None)
+    else:
+        env["TOKENPAK_INSTALLED_BASE_URL"] = url
+    install._atomic_write_settings(data)
 
 
 @pytest.fixture
@@ -29,6 +50,124 @@ def settings_path(tmp_path, monkeypatch):
     return path
 
 
+def _apply_tier(tier):
+    args = Namespace(
+        proxy_url=DEFAULT_PROXY,
+        apply=True,
+        revert=False,
+        client="claude-code",
+        all=False,
+        tier=tier,
+        yes=True,
+    )
+    assert integrate.run_integrate(args) == 0
+
+
+@pytest.mark.parametrize("tier", ["strict", "standard", "auto"])
+@pytest.mark.parametrize("prior", [None, "plan"])
+def test_soft_uninstall_restores_only_installed_mode(settings_path, prior, tier):
+    original = {"env": {"KEEP": "yes"}}
+    if prior:
+        original["permissions"] = {"defaultMode": prior}
+    install._atomic_write_settings(original)
+    _apply_tier(tier)
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert install._load_settings_for_update() == original
+
+
+def test_soft_uninstall_preserves_new_rules_and_removes_only_mode(settings_path):
+    _apply_tier("standard")
+    live = install._load_settings_for_update()
+    live["permissions"]["deny"] = ["WebFetch"]
+    install._atomic_write_settings(live)
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert install._load_settings_for_update()["permissions"] == {"deny": ["WebFetch"]}
+
+
+@pytest.mark.parametrize("newer", ["default", "plan", None])
+def test_soft_uninstall_preserves_user_mode_change(settings_path, newer):
+    install._atomic_write_settings({"permissions": {"defaultMode": "custom"}})
+    _apply_tier("standard")
+    live = install._load_settings_for_update()
+    live["permissions"] = {"defaultMode": newer} if newer else {}
+    install._atomic_write_settings(live)
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert install._load_settings_for_update()["permissions"] == live["permissions"]
+
+
+def test_repeated_apply_restores_pre_install_mode(settings_path):
+    install._atomic_write_settings({"permissions": {"defaultMode": "plan"}})
+    _apply_tier("strict")
+    _apply_tier("standard")
+    _apply_tier("standard")
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert install._load_settings_for_update()["permissions"] == {"defaultMode": "plan"}
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert install._load_settings_for_update()["permissions"] == {"defaultMode": "plan"}
+
+
+def test_new_explicit_choice_after_apply_belongs_to_user(settings_path):
+    _apply_tier("strict")
+    assert permissions.apply_claude_tier("strict").ok
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert install._load_settings_for_update()["permissions"] == {"defaultMode": "default"}
+
+
+def test_later_tier_starts_over_after_user_change(settings_path):
+    _apply_tier("standard")
+    current = install._load_settings_for_update()
+    current["permissions"]["defaultMode"] = "plan"
+    install._atomic_write_settings(current)
+    _apply_tier("strict")
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert install._load_settings_for_update()["permissions"] == {"defaultMode": "plan"}
+
+
+@pytest.mark.parametrize("damage", ["unreadable", "unavailable"])
+def test_unreadable_mode_backup_does_not_guess(settings_path, damage):
+    install._atomic_write_settings({"permissions": {"defaultMode": "plan"}})
+    _apply_tier("auto")
+    backup = install._latest_settings_backup()
+    recoverable = backup.read_bytes()
+    if damage == "unreadable":
+        backup.write_bytes(b"{")
+    else:
+        backup.unlink()
+    before = settings_path.read_bytes()
+    assert damage in uninstall._routing_status()[1]
+    assert settings_path.read_bytes() == before
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 1
+    assert settings_path.read_bytes() == before
+    live = install._load_settings_for_update()
+    assert live["permissions"] == {"defaultMode": "bypassPermissions"}
+    assert install._INSTALLED_MODE_KEY in live["env"]
+    assert live["env"]["ANTHROPIC_BASE_URL"] == DEFAULT_PROXY
+    backup.write_bytes(recoverable)
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    restored = install._load_settings_for_update()
+    assert restored["permissions"] == {"defaultMode": "plan"}
+    assert "ANTHROPIC_BASE_URL" not in restored.get("env", {})
+    assert install._INSTALLED_MODE_KEY not in restored.get("env", {})
+
+
+def test_hard_uninstall_keeps_recovery_command_on_missing_backup(
+    settings_path, capsys, monkeypatch
+):
+    install._atomic_write_settings({"permissions": {"defaultMode": "plan"}})
+    _apply_tier("strict")
+    install._latest_settings_backup().unlink()
+    monkeypatch.setattr(
+        uninstall, "_remove_package", lambda *_: pytest.fail("removed recovery command")
+    )
+    capsys.readouterr()
+    assert uninstall.run_uninstall(hard=True, yes=True, output_json=True) == 1
+    receipt = json.loads(capsys.readouterr().out)
+    package = next(op for op in receipt["operations"] if op["phase"] == "package")
+    assert package["outcome"] == "skip"
+    assert "retry" in package["detail"]
+    assert install._INSTALLED_MODE_KEY in install._load_settings_for_update()["env"]
+
+
 @pytest.mark.parametrize("backup_kind", ["timestamped", "legacy"])
 def test_soft_uninstall_after_two_installs(settings_path, backup_kind, capsys):
     original = {
@@ -40,7 +179,7 @@ def test_soft_uninstall_after_two_installs(settings_path, backup_kind, capsys):
         "theme": "dark",
     }
     install._atomic_write_settings(original)
-    install.configure_settings(proxy_url="http://localhost:9000")
+    seed_legacy_claude_route("install", "http://localhost:9000")
     first_backup = install._latest_settings_backup()
     if backup_kind == "legacy":
         first_backup.rename(settings_path.with_suffix(".json.bak"))
@@ -48,8 +187,8 @@ def test_soft_uninstall_after_two_installs(settings_path, backup_kind, capsys):
     newest = install._latest_settings_backup()
     assert json.loads(newest.read_bytes())["env"]["ANTHROPIC_BASE_URL"] == "http://localhost:9000"
     if backup_kind == "legacy":
-        # A broken snapshot must not hide an earlier usable one.
-        invalid = newest.with_name(f"{settings_path.name}.bak.{int(newest.suffix[1:]) + 1}")
+        # A broken pre-stamp snapshot must not hide an earlier usable legacy backup.
+        invalid = newest.with_name(f"{settings_path.name}.bak.{int(newest.suffix[1:]) - 1}")
         invalid.write_bytes(b"{")
     backups = {p: p.read_bytes() for p in settings_path.parent.glob("settings.json.bak*")}
 
@@ -71,6 +210,55 @@ def test_soft_uninstall_after_two_installs(settings_path, backup_kind, capsys):
     assert list(settings_path.parent.glob("*.tmp")) == []
 
 
+def test_soft_uninstall_after_two_installs_later_corrupt_backup_fails_closed(
+    settings_path, monkeypatch, capsys
+):
+    """A corrupt backup one tick AFTER newest on legacy soft uninstall must fail closed."""
+    original = {
+        "env": {
+            "ANTHROPIC_BASE_URL": "https://anthropic.example",
+            "OPENAI_BASE_URL": "https://openai.example",
+            "USER_SETTING": "before",
+        },
+        "theme": "dark",
+    }
+    install._atomic_write_settings(original)
+    seed_legacy_claude_route("install", "http://localhost:9000")
+    first_backup = install._latest_settings_backup()
+    first_backup.rename(settings_path.with_suffix(".json.bak"))
+    install.configure_settings(proxy_url="http://localhost:9001")
+    newest = install._latest_settings_backup()
+    assert json.loads(newest.read_bytes())["env"]["ANTHROPIC_BASE_URL"] == "http://localhost:9000"
+
+    # Place a corrupt backup one tick AFTER the newest pinned backup (inside the active interval).
+    later_corrupt = newest.with_name(f"{settings_path.name}.bak.{int(newest.suffix[1:]) + 1}")
+    later_corrupt.write_bytes(b"{")
+    before_settings = settings_path.read_bytes()
+    backups = {p: p.read_bytes() for p in settings_path.parent.glob("settings.json.bak*")}
+
+    stop_calls: list[str] = []
+    codex_calls: list[str] = []
+    monkeypatch.setattr(
+        uninstall,
+        "_stop_proxy",
+        lambda: (stop_calls.append("stop"), ("done", "stopped"))[1],
+    )
+    monkeypatch.setattr(
+        uninstall,
+        "_teardown_codex",
+        lambda: (codex_calls.append("codex"), ("done", "removed"))[1],
+    )
+
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["operations"][0]["outcome"] == "fail"
+    assert settings_path.read_bytes() == before_settings
+    assert {p: p.read_bytes() for p in settings_path.parent.glob("settings.json.bak*")} == backups
+    assert stop_calls == []
+    assert codex_calls == []
+    assert list(settings_path.parent.glob("*.tmp")) == []
+
+
 CUSTOM_GATEWAY = "https://gateway.example.invalid"
 
 
@@ -79,18 +267,21 @@ CUSTOM_GATEWAY = "https://gateway.example.invalid"
 def test_soft_uninstall_restores_gateway_from_mixed_backup(
     settings_path, monkeypatch, backup_kind, router, capsys
 ):
-    # Setup with an OpenAI key routes both providers and, with no file yet, leaves no backup.
+    # Older pre-stamp setup with an OpenAI key routed both providers with no backup.
     monkeypatch.setattr(setup, "detect_openai", lambda: True)
-    setup.configure_claude_code(proxy_url=DEFAULT_PROXY)
+    seed_legacy_claude_route("setup", DEFAULT_PROXY)
+    mixed = install._load_settings_for_update()
+    mixed["env"]["OPENAI_BASE_URL"] = setup.OPENAI_PROXY_URL
+    mixed["env"][install._INSTALLED_OPENAI_BASE_URL_KEY] = setup.OPENAI_PROXY_URL
+    install._atomic_write_settings(mixed)
     assert list(settings_path.parent.glob("settings.json.bak*")) == []
     # The user then points Claude Code at their own gateway and routes again.
     mixed = install._load_settings_for_update()
     mixed["env"].update(ANTHROPIC_BASE_URL=CUSTOM_GATEWAY, USER_SETTING="before")
     install._atomic_write_settings(mixed)
-    if router == "install":
-        install.configure_settings(proxy_url="http://localhost:9000")
-    else:
-        setup.configure_claude_code(proxy_url=DEFAULT_PROXY)
+    seed_legacy_claude_route(
+        router, "http://localhost:9000" if router == "install" else DEFAULT_PROXY
+    )
 
     [backup] = settings_path.parent.glob("settings.json.bak*")
     assert json.loads(backup.read_bytes()) == mixed
@@ -127,10 +318,14 @@ def test_soft_uninstall_walks_each_route_back_on_its_own(settings_path, cycle_bo
         # The snapshot an install records when it found no settings file.
         settings_path.with_name("settings.json.bak.2").write_bytes(b"{}")
     mixed = {
-        "env": {"ANTHROPIC_BASE_URL": CUSTOM_GATEWAY, "OPENAI_BASE_URL": "http://127.0.0.1:8767"}
+        "env": {
+            "ANTHROPIC_BASE_URL": CUSTOM_GATEWAY,
+            "OPENAI_BASE_URL": "http://127.0.0.1:8767",
+            install._INSTALLED_OPENAI_BASE_URL_KEY: "http://127.0.0.1:8767",
+        }
     }
     install._atomic_write_settings(mixed)
-    install.configure_settings(proxy_url=DEFAULT_PROXY)
+    seed_legacy_claude_route("install", DEFAULT_PROXY)
 
     assert uninstall.run_uninstall(soft=True, output_json=True) == 0
     # The newest snapshot that does not route a key decides that key alone.
@@ -158,7 +353,6 @@ def test_soft_uninstall_after_routing_creates_settings(
     old_backup.write_bytes(original)
     assert not settings_path.exists()
 
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://process-gateway.invalid")
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
     if router == "setup":
         setup.configure_claude_code(proxy_url=DEFAULT_PROXY)
@@ -168,9 +362,18 @@ def test_soft_uninstall_after_routing_creates_settings(
     else:
         install.configure_settings(proxy_url="http://localhost:9000")
     boundary = install._latest_settings_backup()
-    if repeat_install:
+    if repeat_install and router == "setup":
+        # Older setup wrote no ownership record for the default endpoint.
+        before = settings_path.read_bytes()
+        with pytest.raises(ValueError, match="ANTHROPIC_BASE_URL"):
+            install.configure_settings(proxy_url="http://localhost:9001")
+        assert settings_path.read_bytes() == before
+        assert install._latest_settings_backup() == boundary
+        seed_legacy_claude_route("install", "http://localhost:9001")
+    elif repeat_install:
         install.configure_settings(proxy_url="http://localhost:9001")
 
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://process-gateway.invalid")
     assert uninstall.run_uninstall(soft=True, output_json=True) == 0
     assert install._load_settings_for_update() == {"env": {}}
     assert old_backup.read_bytes() == original
@@ -183,7 +386,6 @@ def test_soft_uninstall_restores_user_edit_matching_older_gateway(
 ):
     older = {"env": {"ANTHROPIC_BASE_URL": CUSTOM_GATEWAY}}
     settings_path.with_suffix(".json.bak").write_text(json.dumps(older), encoding="utf-8")
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", CUSTOM_GATEWAY)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     if router == "setup":
         setup.configure_claude_code(proxy_url=DEFAULT_PROXY)
@@ -192,8 +394,9 @@ def test_soft_uninstall_restores_user_edit_matching_older_gateway(
 
     # The user replaces the managed routing settings with their own gateway.
     install._atomic_write_settings(older)
-    install.configure_settings(proxy_url="http://localhost:9001")
+    seed_legacy_claude_route("install", "http://localhost:9001")
 
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", CUSTOM_GATEWAY)
     assert uninstall.run_uninstall(soft=True, output_json=True) == 0
     assert install._load_settings_for_update() == older
 
@@ -236,7 +439,7 @@ def test_soft_uninstall_after_clock_rollback(settings_path, monkeypatch):
     # A later install must still restore its own settings while the clock is behind.
     current = {"env": {"ANTHROPIC_BASE_URL": "https://current-gateway.invalid"}}
     install._atomic_write_settings(current)
-    install.configure_settings(proxy_url="http://localhost:9001")
+    seed_legacy_claude_route("install", "http://localhost:9001")
     assert uninstall.run_uninstall(soft=True, output_json=True) == 0
     assert install._load_settings_for_update() == current
     assert old_backup.read_bytes() == original
@@ -315,6 +518,10 @@ MISSING = object()
 
 
 def _route(router, proxy_url):
+    env = install._load_settings_for_update().get("env", {})
+    if "ANTHROPIC_BASE_URL" in env and env["ANTHROPIC_BASE_URL"] != env.get(RECORD):
+        seed_legacy_claude_route(router, proxy_url)
+        return
     if router == "install":
         install.configure_settings(proxy_url=proxy_url)
     else:
@@ -421,7 +628,7 @@ def test_soft_uninstall_settings_routed_before_the_record(
 @pytest.mark.parametrize("record_first_route", [False, True])
 def test_soft_uninstall_walks_back_by_recorded_endpoints(settings_path, record_first_route, capsys):
     install._atomic_write_settings({"env": {"ANTHROPIC_BASE_URL": PRIOR_GATEWAY}})
-    install.configure_settings(proxy_url=CUSTOM_PROXY)
+    seed_legacy_claude_route("install", CUSTOM_PROXY)
     live = install._load_settings_for_update()
     if record_first_route:
         # A gateway set between two routings is the user's and comes back.
@@ -434,7 +641,7 @@ def test_soft_uninstall_walks_back_by_recorded_endpoints(settings_path, record_f
         live["env"].pop(RECORD, None)
         expected = CUSTOM_PROXY
     install._atomic_write_settings(live)
-    install.configure_settings(proxy_url=CUSTOM_PROXY)
+    seed_legacy_claude_route("install", CUSTOM_PROXY)
 
     plan, step = _plan_then_uninstall(settings_path, capsys)
     assert install._load_settings_for_update() == {"env": {"ANTHROPIC_BASE_URL": expected}}
@@ -525,20 +732,20 @@ def test_soft_uninstall_judges_each_snapshot_by_its_own_record(
     if history == "unrecorded-snapshot":
         # The user's gateway, from before any routing, is the URL TokenPak installs.
         install._atomic_write_settings({"env": {**PRIOR, "ANTHROPIC_BASE_URL": CUSTOM_GATEWAY}})
-        _route(router, CUSTOM_GATEWAY)
+        seed_legacy_claude_route(router, CUSTOM_GATEWAY)
     elif history == "snapshot-records-other-url":
         install._atomic_write_settings({"env": dict(PRIOR)})
-        _route(router, CUSTOM_PROXY)
+        seed_legacy_claude_route(router, CUSTOM_PROXY)
         _set_endpoint(CUSTOM_GATEWAY)
-        _route(router, CUSTOM_GATEWAY)
+        seed_legacy_claude_route(router, CUSTOM_GATEWAY)
     else:
         # Each snapshot records a different URL. The user's gateway, set between
         # two routings, matches the record of an older, unrelated snapshot.
         install._atomic_write_settings({"env": dict(PRIOR)})
-        _route(router, CUSTOM_GATEWAY)
-        _route(router, CUSTOM_PROXY)
+        seed_legacy_claude_route(router, CUSTOM_GATEWAY)
+        seed_legacy_claude_route(router, CUSTOM_PROXY)
         _set_endpoint(CUSTOM_GATEWAY)
-        _route(router, OTHER_PROXY)
+        seed_legacy_claude_route(router, OTHER_PROXY)
 
     plan, step = _plan_then_uninstall(settings_path, capsys)
     restored = {"env": {**PRIOR, "ANTHROPIC_BASE_URL": CUSTOM_GATEWAY}}
@@ -700,7 +907,9 @@ def test_setup_after_kept_loopback_edit(
     assert settings_path.read_bytes() == kept_bytes
     assert backups() == earlier
 
-    setup.configure_claude_code(proxy_url=setup_url)
+    with pytest.raises(ValueError, match="ANTHROPIC_BASE_URL"):
+        setup.configure_claude_code(proxy_url=setup_url)
+    seed_legacy_claude_route("setup", setup_url)
     assert doctor._route_state() == ("active", setup_url)
     routed = settings_path.read_bytes()
     assert RECORD not in json.loads(routed)["env"]
@@ -736,7 +945,7 @@ def test_setup_after_kept_loopback_edit(
 def test_custom_setup_uninstall_roundtrip(settings_path, no_pip, capsys, edit, hard):
     original = {"env": {**PRIOR, "ANTHROPIC_BASE_URL": PRIOR_GATEWAY}, "theme": "dark"}
     install._atomic_write_settings(original)
-    setup.configure_claude_code(proxy_url=CUSTOM_PROXY)
+    seed_legacy_claude_route("setup", CUSTOM_PROXY)
     routed = settings_path.read_bytes()
     setup.configure_claude_code(proxy_url=CUSTOM_PROXY)
     assert settings_path.read_bytes() == routed
@@ -782,9 +991,14 @@ def test_setup_command_uses_process_proxy_override(settings_path, capsys, tmp_pa
         check=True,
     )
     assert result.stdout == ""
-    assert install._load_settings_for_update()["env"] == {
-        "ANTHROPIC_BASE_URL": CUSTOM_PROXY,
-        RECORD: CUSTOM_PROXY,
+    saved = install._load_settings_for_update()
+    assert saved["env"]["ANTHROPIC_BASE_URL"] == CUSTOM_PROXY
+    assert saved["env"][RECORD] == CUSTOM_PROXY
+    assert install._route_stamp(saved) is not None
+    assert set(saved["env"]) == {
+        "ANTHROPIC_BASE_URL",
+        RECORD,
+        install._INSTALLED_MODE_KEY,
     }
     plan, step = _plan_then_uninstall(settings_path, capsys)
     assert install._load_settings_for_update() == {"env": {}}
@@ -794,7 +1008,7 @@ def test_setup_command_uses_process_proxy_override(settings_path, capsys, tmp_pa
 def test_custom_setup_judges_each_backup_by_its_own_record(settings_path, capsys):
     original = {"env": {**PRIOR, "ANTHROPIC_BASE_URL": CUSTOM_PROXY}}
     install._atomic_write_settings(original)
-    setup.configure_claude_code(proxy_url=LATER_GATEWAY)
+    seed_legacy_claude_route("setup", LATER_GATEWAY)
     setup.configure_claude_code(proxy_url=PROCESS_PROXY)
     plan, step = _plan_then_uninstall(settings_path, capsys)
     _assert_reported(plan, step, settings_path, kept=False)
@@ -804,7 +1018,11 @@ def test_custom_setup_judges_each_backup_by_its_own_record(settings_path, capsys
 
 def test_setup_does_not_record_non_url_input(settings_path, capsys):
     setup.configure_claude_code(proxy_url=CUSTOM_PROXY)
-    setup.configure_claude_code(proxy_url="not-a-url")
+    with pytest.raises(ValueError, match="HTTP"):
+        setup.configure_claude_code(proxy_url="not-a-url")
+    # Simulate an older pre-stamp setup that wrote a non-URL without a route marker.
+    settings_path.unlink()
+    seed_legacy_claude_route("setup", "not-a-url")
     before = settings_path.read_bytes()
     assert install._load_settings_for_update() == {"env": {"ANTHROPIC_BASE_URL": "not-a-url"}}
     assert _repeat_uninstall(capsys) == "noop"
@@ -874,7 +1092,10 @@ def test_unusable_record_keeps_legacy_custom_setup(settings_path, capsys, record
 @pytest.mark.parametrize("source", ["setup", "live", "backup"])
 def test_malformed_url_record_cannot_claim_equal_value(settings_path, capsys, value, source):
     if source == "setup":
-        setup.configure_claude_code(proxy_url=value)
+        with pytest.raises(ValueError, match="HTTP"):
+            setup.configure_claude_code(proxy_url=value)
+        assert not settings_path.exists()
+        seed_legacy_claude_route("setup", value)
         assert install._load_settings_for_update() == {"env": {"ANTHROPIC_BASE_URL": value}}
         assert _repeat_uninstall(capsys) == "noop"
         assert install._load_settings_for_update() == {"env": {"ANTHROPIC_BASE_URL": value}}
@@ -882,7 +1103,7 @@ def test_malformed_url_record_cannot_claim_equal_value(settings_path, capsys, va
     env = {"ANTHROPIC_BASE_URL": value, RECORD: value}
     install._atomic_write_settings({"env": env})
     if source == "backup":
-        setup.configure_claude_code(proxy_url=CUSTOM_PROXY)
+        seed_legacy_claude_route("setup", CUSTOM_PROXY)
     plan, step = _plan_then_uninstall(settings_path, capsys)
     assert step["outcome"] == "done"
     assert plan["detail"] == ("" if source == "backup" else KEPT)
@@ -903,10 +1124,25 @@ def test_malformed_url_record_cannot_claim_equal_value(settings_path, capsys, va
     ],
 )
 def test_valid_custom_setup_url_with_uri_components(settings_path, capsys, value):
-    setup.configure_claude_code(proxy_url=value)
-    assert install._load_settings_for_update() == {
-        "env": {"ANTHROPIC_BASE_URL": value, RECORD: value}
-    }
+    if any(char in value for char in "@?#"):
+        with pytest.raises(ValueError, match="HTTP"):
+            setup.configure_claude_code(proxy_url=value)
+        assert not settings_path.exists()
+        seed_legacy_claude_route("setup", value)
+        assert install._load_settings_for_update() == {
+            "env": {"ANTHROPIC_BASE_URL": value, RECORD: value}
+        }
+    else:
+        setup.configure_claude_code(proxy_url=value)
+        saved = install._load_settings_for_update()
+        assert saved["env"]["ANTHROPIC_BASE_URL"] == value
+        assert saved["env"][RECORD] == value
+        assert install._route_stamp(saved) is not None
+        assert set(saved["env"]) == {
+            "ANTHROPIC_BASE_URL",
+            RECORD,
+            install._INSTALLED_MODE_KEY,
+        }
     plan, step = _plan_then_uninstall(settings_path, capsys)
     _assert_reported(plan, step, settings_path, kept=False)
     assert install._load_settings_for_update() == {"env": {}}
@@ -940,7 +1176,7 @@ def test_uninstall_validates_default_loopback_fallback(
         env[RECORD] = record
     install._atomic_write_settings({"env": env})
     if source == "backup":
-        setup.configure_claude_code(proxy_url=CUSTOM_PROXY)
+        seed_legacy_claude_route("setup", CUSTOM_PROXY)
     snapshots = {path: path.read_bytes() for path in settings_path.parent.glob("*.bak.*")}
 
     plan, step = _plan_then_uninstall(settings_path, capsys)
@@ -977,11 +1213,12 @@ def test_soft_uninstall_preserves_default_edit_with_malformed_record(
         initial["env"]["ANTHROPIC_BASE_URL"] = PRIOR_GATEWAY
         initial["env"]["OPENAI_BASE_URL"] = LATER_GATEWAY
     install._atomic_write_settings(initial)
-    _route(router, record)
+    seed_legacy_claude_route(router, record)
     assert install._load_settings_for_update()["env"][RECORD] == record
     _set_endpoint(edit)
     live = install._load_settings_for_update()
     live["env"]["OPENAI_BASE_URL"] = setup.OPENAI_PROXY_URL
+    live["env"][install._INSTALLED_OPENAI_BASE_URL_KEY] = setup.OPENAI_PROXY_URL
     install._atomic_write_settings(live)
     if history == "snapshot":
         _route(router, OTHER_PROXY)
