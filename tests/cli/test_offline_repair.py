@@ -571,28 +571,52 @@ def test_a_custom_address_can_be_undone_and_is_not_stored_or_shown(home, client,
 
 
 @pytest.mark.parametrize("client", CALLS)
-@pytest.mark.parametrize("damage", ["edit", "backup", "receipt", "other-gateway"])
+@pytest.mark.parametrize("damage", ["backup", "receipt", "other-gateway", "one-address"])
 def test_an_undo_of_a_custom_address_overwrites_no_change(home, client, damage):
     target, receipt = repair._paths(client)
     assert CALLS[client](_CUSTOM).ok
     record = json.loads(receipt.read_bytes())
-    if damage == "edit":
-        target.write_bytes(target.read_bytes() + b"\n")
-    elif damage == "backup":
+    if damage == "backup":
         target.with_name(record["backup"]).write_bytes(b"other")
     elif damage == "receipt":
         receipt.write_bytes(repair._json(dict(record, unrelated="mine")))
     else:
-        target.write_bytes(target.read_bytes().replace(b"custom.invalid", b"mine.invalid"))
+        changed = -1 if damage == "other-gateway" else 1
+        target.write_bytes(target.read_bytes().replace(b"custom.invalid", b"mine.invalid", changed))
     before = snapshot(home)
     assert _undo(client) == 1
     assert snapshot(home) == before
 
 
+def _edit(client, raw):
+    """Change an unrelated setting, as the client or the user does it."""
+    if client == "aider":
+        return raw + b"dark-mode: true\n"
+    return (json.dumps({**json.loads(raw), "later": 1}, indent=4) + "\n").encode()
+
+
 @pytest.mark.parametrize("client", CALLS)
-def test_an_interrupted_undo_of_a_custom_address_can_finish(home, client, monkeypatch):
+@pytest.mark.parametrize("address", [_CUSTOM, "https://custom.invalid/", "http://10.0.0.5:8766"])
+def test_an_undo_of_a_custom_address_keeps_later_changes(home, client, address):
+    target, receipt = repair._paths(client)
+    assert CALLS[client](address).ok
+    target.write_bytes(_edit(client, target.read_bytes()))
+    assert _undo(client) == 0
+    after, original = target.read_bytes(), FILES[client]
+    if client == "aider":
+        assert after == _edit(client, original)
+    else:
+        assert json.loads(after) == {**json.loads(original), "later": 1}
+    assert _undo(client) == 0 and target.read_bytes() == after
+
+
+@pytest.mark.parametrize("client", CALLS)
+@pytest.mark.parametrize("edited", [False, True])
+def test_an_interrupted_undo_of_a_custom_address_can_finish(home, client, monkeypatch, edited):
     target, receipt = repair._paths(client)
     assert CALLS[client](_CUSTOM).ok
+    if edited:
+        target.write_bytes(_edit(client, target.read_bytes()))
     original = repair._replace
 
     def fail_receipt(path, *args):
@@ -603,8 +627,9 @@ def test_an_interrupted_undo_of_a_custom_address_can_finish(home, client, monkey
     with monkeypatch.context() as patched:
         patched.setattr(repair, "_replace", fail_receipt)
         assert _undo(client) == 1
-    assert target.read_bytes() == FILES[client]
-    assert _undo(client) == 0 and target.read_bytes() == FILES[client]
+    after = target.read_bytes()
+    assert b"custom.invalid" not in after and (edited or after == FILES[client])
+    assert _undo(client) == 0 and target.read_bytes() == after
 
 
 @pytest.mark.parametrize("client", CALLS)

@@ -120,6 +120,33 @@ def has_managed_route(client: str, raw: bytes) -> bool:
     return bool(_MODELS.keys() & _continue(raw)[1].keys())
 
 
+def managed_addresses(client: str, raw: bytes) -> list[str]:
+    """Each proxy address that an installation could have used to write this file."""
+    if client == "aider":
+        lines, keys = _aider(raw)
+        values = [
+            lines[keys[key]].rstrip("\r\n").removeprefix(key + ": ") if key in keys else None
+            for key in (_ANTHROPIC, _OPENAI)
+        ]
+    elif client == "cursor":
+        data = _cursor(raw)
+        values = [data.get(key) for key in reversed(_CURSOR_KEYS)]
+    elif client == "continue":
+        data, titles = _continue(raw)
+        values = [
+            data["models"][titles[title]].get("apiBase") if title in titles else None
+            for title in _MODELS
+        ]
+    else:
+        raise ValueError("Unknown route client")
+    found: list[str] = []
+    for value in values:
+        if type(value) is str:
+            base = value.removesuffix("/v1")
+            found.extend(url for url in (value, base, base + "/") if url not in found)
+    return found
+
+
 def installed(client: str, prior: bytes, proxy_url: str) -> bytes:
     """Predict the existing installer's output without reading client files."""
     try:

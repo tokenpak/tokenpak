@@ -21,7 +21,13 @@ from ._repair_inventory import (
 from ._repair_inventory import _read as _safe_read
 from ._repair_inventory import cursor_settings_path as _default_cursor_settings_path
 from ._repair_inventory import inventory as _inventory
-from ._repair_routes import MAX_MANAGED_ITEMS, has_managed_route, installed, restore
+from ._repair_routes import (
+    MAX_MANAGED_ITEMS,
+    has_managed_route,
+    installed,
+    managed_addresses,
+    restore,
+)
 
 _CLIENTS = {"aider": ".aider.conf.yml", "continue": ".continue/config.json"}
 _ALL_CLIENTS = ("aider", "continue", "cursor")
@@ -240,7 +246,7 @@ def _check_proof(
 def _rollback_hint(client: str, proxy_url: str) -> str:
     if _LOCAL.fullmatch(proxy_url):
         return f"tokenpak-repair --client {client}"
-    return f"tokenpak integrate {client} --revert, before any other change of these settings"
+    return f"tokenpak integrate {client} --revert"
 
 
 def _write_route(
@@ -271,7 +277,7 @@ def _write_route(
             record = _entry(client, backup, proxy_url, result, target=explicit_target)
         else:
             # Never store a custom address, also not while updating an old
-            # install. The digests allow only the undo of an unedited file.
+            # install. The digests prove the address that the settings name.
             if installed(client, before or b"", proxy_url) != result:
                 raise ValueError("unrecognized installation")
             record = {
@@ -571,22 +577,40 @@ def _inspect(client: str, confirmation: str | None = None, target: Path | None =
 
 
 def _revert_custom(client: str, target: Path, receipt: Path) -> bool:
-    """Undo an installation with a custom address, if nothing changed since then."""
+    """Undo an installation with a custom address and keep unrelated later changes.
+
+    The settings file names the address. It counts only if the installation with
+    this address gives the recorded digest.
+    """
     with _lock(client, target if client == "cursor" else None):
         raw = _read(receipt)
         record = _custom_record(client, raw)
         if record is None:
             raise ValueError("recovery record changed")
         _, prior = _original_backup(target, record)
-        if record["backup"] is None and client in ("continue", "cursor"):
-            prior = b"{}\n"
-        current = _read(target)
-        if current != prior:
-            if _hash(current) != record["after"]:
+        current = result = _read(target)
+        if current != prior and has_managed_route(client, current):
+            for address in managed_addresses(client, current):
+                try:
+                    applied = installed(client, prior, address)
+                except ValueError:
+                    continue
+                if _hash(applied) == record["after"]:
+                    break
+            else:
                 return False
-            _replace(target, prior, current, lambda: _check_proof(target, receipt, raw, record))
-        done = _json({"client": client, "state": "restored", "current": _hash(prior)})
-        _replace(receipt, done, raw, lambda: _check_proof(target, receipt, raw, record, prior))
+            result, _, unresolved = restore(client, prior, applied, current)
+            if unresolved:
+                return False
+            if client in ("continue", "cursor") and not result:
+                result = b"{}\n"
+            _bounded(result)
+            if result != current:
+                _replace(
+                    target, result, current, lambda: _check_proof(target, receipt, raw, record)
+                )
+        done = _json({"client": client, "state": "restored", "current": _hash(result)})
+        _replace(receipt, done, raw, lambda: _check_proof(target, receipt, raw, record, result))
     return True
 
 
