@@ -178,6 +178,7 @@ _CHECKED_FIELDS = (
 _WORDS = {
     "mode": ("strict", "safe", "hybrid", "aggressive", "transparent"),
     "reroute.mode": ("off", "false", "advise", "enforce"),
+    "security.dlp_mode": ("block", "redact", "warn"),
     "validation.mode": ("off", "false", "warn", "strict"),
     "vault.retrieval_backend": ("json_blocks", "sqlite"),
 }
@@ -427,6 +428,15 @@ def check_variables(environ: Mapping[str, str], *, names: bool = True) -> list[P
     from tokenpak.core.config_loader import setting_variables
 
     problems = _wrong_numbers(environ)
+    if "TOKENPAK_DLP_MODE" in environ:
+        from tokenpak.security.dlp import InvalidDLPModeError, normalize_dlp_mode
+
+        try:
+            normalize_dlp_mode(environ["TOKENPAK_DLP_MODE"], source="TOKENPAK_DLP_MODE")
+        except InvalidDLPModeError:
+            problems.append(
+                Problem(True, "TOKENPAK_DLP_MODE", "must be one of: block, redact, warn.")
+            )
     settings = setting_variables() | _GUARD_VARIABLES
     try:
         known = known_settings()
