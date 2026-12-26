@@ -221,7 +221,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     _sqlite._truncate_wal_startup(conn)
 
 
-_MAX_EXPIRED_BODY_BYTES = 16 * 1024 * 1024
+# As much as the proxy accepts by default. A request with images can be this large.
+_MAX_EXPIRED_BODY_BYTES = 64 * 1024 * 1024
 
 # A transfer records its commit under this scope. Such a hold belongs to the
 # transfer, so no other transition can settle it.
