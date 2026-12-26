@@ -41,7 +41,7 @@ tokenpak_guard:  # legacy alias: spend_guard:
  pending_ttl_seconds: 600 # held requests expire after 10 min
 ```
 
-Every key is overrideable via `TOKENPAK_GUARD_*` (legacy alias: `TOKENPAK_GUARD_*` environment variables (e.g. `TOKENPAK_GUARD_BLOCK_COST_USD=5.0`).
+Every key is overrideable via `TOKENPAK_GUARD_*` (legacy alias: `TOKENPAK_SPEND_GUARD_*`) environment variables (e.g. `TOKENPAK_GUARD_BLOCK_COST_USD=5.0`).
 
 To disable entirely: `TOKENPAK_GUARD_ENABLED=0` or `tokenpak_guard.enabled: false`.
 
@@ -169,7 +169,10 @@ release this request.
 
 See [media estimates and context approvals](spend-guard-estimates.md) for image
 and PDF counting, observed usage anchors, late replies, and persistent context
-approvals. A bare `yes` releases one unexpired held request.
+approvals. A bare `yes` answers the spending question for one unexpired held request.
+If [Session Reroute](reroute.md#approving-a-held-request-in-enforce-mode) also
+pauses that request, reply `[TPK: allow=once reroute=skip] continue` to proceed
+once or `no` to cancel. Mandatory limits still apply.
 
 ### Interactive (Yes / No)
 
@@ -180,7 +183,7 @@ After receiving a block response, send a request whose last user-message content
 
 Match is **strict whole-string** (case-insensitive, trims trailing punctuation). `"I'll go ahead and write..."` is **AMBIGUOUS** — it will not auto-approve. Ambiguous replies trigger a re-prompt; the held request stays.
 
-On Yes, the proxy replays the **original** held request byte-identically (with the original headers, including auth) — not the word `yes` itself.
+Once the checks pass, the proxy replays the **original** held request body byte for byte.
 
 ### Programmatic (`[TPK: ...]` directive)
 
@@ -290,7 +293,7 @@ The 2026-05-07 v1.5.1 ship-defaults are intentionally conservative. The 7-day so
 - **Day 3–7:** review `tip_bypass` rows for repeating patterns that justify a permanent ceiling raise; or recommend per-cycle declared ceilings.
 - **Day 8+:** thresholds locked unless updated in a future policy revision.
 
-To override locally without waiting for the next default-tuning rollout: set the `TOKENPAK_GUARD_*` (legacy alias: `TOKENPAK_GUARD_*` env vars in your shell, or the `tokenpak_guard:  # legacy alias: spend_guard:` block in `~/.tokenpak/config.yaml`.
+To override locally without waiting for the next default-tuning rollout: set the `TOKENPAK_GUARD_*` (legacy alias: `TOKENPAK_SPEND_GUARD_*`) env vars in your shell, or the `tokenpak_guard:  # legacy alias: spend_guard:` block in `~/.tokenpak/config.yaml`.
 
 ---
 
