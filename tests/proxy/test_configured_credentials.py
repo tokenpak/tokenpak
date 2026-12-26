@@ -249,3 +249,105 @@ def test_anthropic_gets_the_content_type(recording_proxy, value):
     assert recording_proxy.send("POST", ANTHROPIC, MESSAGES[1], headers).status == 200
     (request,) = recording_proxy.received
     assert request.headers.get_list("content-type") == [value]
+
+
+@pytest.mark.parametrize("key", ["opaque-gateway-key", None], ids=["client", "configured"])
+def test_the_key_of_a_gateway_is_no_sign_in(gateway, monkeypatch, key):
+    """A secret is taken out of a Responses request to a gateway, as for any API key."""
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
+    proxy = gateway("openai-responses")
+    secret = "AKIA" + "IOSFODNN7" + "ABCDEFG"
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    body = {"model": "m", "input": f"key {secret}"}
+    response = proxy.send("POST", "https://gateway.test/v1/responses", body, headers)
+    assert response.status == 200, response.body
+    (request,) = proxy.received
+    assert secret.encode() not in request.content
+    assert request.headers["authorization"] == f"Bearer {key or 'configured'}"
+
+
+@pytest.mark.parametrize("kind", [KIND_API_KEY, KIND_BEARER])
+def test_a_gateway_key_of_the_credential_router_is_no_sign_in(router, monkeypatch, kind):
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
+    monkeypatch.setitem(router.router.provider_urls, "openai", "https://gateway.test")
+    key = Credential("gateway", "openai", kind, "test", "user-config", REFRESH_NONE, secret_ref="x")
+    router.known_credentials.append(replace(key, scope_hosts=("gateway.test",)))
+    router._intercept_hosts = {"gateway.test"}
+    secret = "AKIA" + "IOSFODNN7" + "ABCDEFG"
+    body = {"model": "m", "input": f"key {secret}"}
+    headers = {"X-Tokenpak-Credential": "gateway"}
+    response = router.send("POST", "https://gateway.test/v1/responses", body, headers)
+    assert response.status == 200, response.body
+    (request,) = router.received
+    assert secret.encode() not in request.content
+    assert request.headers["authorization"] == "Bearer configured"
+
+
+@pytest.mark.parametrize("name", ["openai", "anthropic", "google"])
+def test_the_credential_that_is_sent_decides_about_redaction(router, monkeypatch, name):
+    """Not the unused token of the client, and no OAuth token of Google."""
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
+    router._intercept_hosts = None
+    secret = "AKIA" + "IOSFODNN7" + "ABCDEFG"
+    headers = {"X-Tokenpak-Credential": name}
+    if name == "openai":
+        key = Credential(name, name, KIND_API_KEY, "test", "user-config", REFRESH_NONE)
+        router.known_credentials.append(replace(key, secret_ref=name))
+        url = "https://api.openai.com/v1/chat/completions"
+        headers["Authorization"] = "Bearer unused"
+        body = {"model": "gpt-4o", "messages": [{"role": "user", "content": f"key {secret}"}]}
+    elif name == "anthropic":
+        url = ANTHROPIC
+        headers["Authorization"] = "Bearer sk-ant-oat01-unused"
+        body = {
+            "model": "claude-opus-5-5",
+            "max_tokens": 5,
+            "messages": [{"role": "user", "content": f"key {secret}"}],
+        }
+    else:
+        router.known_credentials[:] = [
+            replace(c, kind=KIND_OAUTH) for c in router.known_credentials
+        ]
+        url, body = GOOGLE, {"contents": [{"role": "user", "parts": [{"text": f"key {secret}"}]}]}
+    response = router.send("POST", url, body, headers)
+    assert response.status == 200, response.body
+    (request,) = router.received
+    assert secret.encode() not in request.content
+    sent = {"x-api-key": "configured"} if name == "anthropic" else BEARER
+    assert _credentials(request) == sent
+
+
+@pytest.mark.parametrize("token", ["unused", "sk-ant-oat01-unused"])
+def test_an_unused_token_does_not_stop_the_vault(router, monkeypatch, token):
+    """The proxy sends the selected key, so the request gets its context as without the token."""
+    monkeypatch.setattr("tokenpak.proxy.config.VAULT_INJECTION_ENABLED", True)
+
+    def retrieve(body, *, adapter, request):
+        return adapter.inject_system_context(body, "from the vault"), 3, ["doc"], "from the vault"
+
+    monkeypatch.setattr("tokenpak.proxy.vault_bridge._retrieve_vault_context_with_text", retrieve)
+    router._intercept_hosts = None
+    name, url = ("openai", "https://api.openai.com/v1/chat/completions")
+    if token != "unused":
+        name, url = "anthropic", ANTHROPIC
+    key = Credential(name, name, KIND_API_KEY, "test", "user-config", REFRESH_NONE)
+    router.known_credentials[:] = [replace(key, secret_ref=name)]
+    body = {"model": "m", "max_tokens": 5, "messages": [{"role": "user", "content": "hello"}]}
+    headers = {"X-Tokenpak-Credential": name, "Authorization": f"Bearer {token}"}
+    assert router.send("POST", url, body, headers).status == 200
+    (request,) = router.received
+    assert b"from the vault" in request.content and token.encode() not in request.content
+    assert token not in str(request.headers)
+
+
+@pytest.mark.parametrize("extra", [{}, {"x-goog-api-key": "not-sent"}], ids=["alone", "google"])
+def test_a_sign_in_of_chatgpt_is_never_redacted(recording_proxy, monkeypatch, extra):
+    """The request of a sign-in keeps its bytes, so a secret in it stops the request."""
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
+    recording_proxy._intercept_hosts = None
+    body = {"model": "m", "input": "key AKIA" + "IOSFODNN7" + "ABCDEFG"}
+    headers = {"Authorization": "Bearer opaque-sign-in", **extra}
+    url = "https://chatgpt.com/backend-api/codex/responses"
+    response = recording_proxy.send("POST", url, body, headers)
+    assert (response.status, recording_proxy.received) == (403, [])
+    assert b"dlp_block_byte_exact" in response.body

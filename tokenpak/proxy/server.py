@@ -130,7 +130,8 @@ from tokenpak.telemetry.footer import render_footer_oneline
 from tokenpak.telemetry.monitoring.request_logger import log_request
 from tokenpak.telemetry.monitoring.request_logger import new_request_id as _new_request_id
 
-from . import _compliance_route
+from . import _compliance_route, _sdk_transforms
+from . import creds_injection as _creds_injection_mod
 from ._cache_attribution import cache_markers, cache_origin, price_request, whole_prompt
 from ._dashboard_access import is_from_web_page as _is_from_web_page
 from ._dashboard_access import refusal as _dashboard_refusal
@@ -3312,13 +3313,77 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             or provider_from_url(target_url)
             or "unknown"
         )
+        _sdk_policy = _sdk_transforms.configured(_route)
+        # Strip any local proxy bearer before previewing/resolving upstream
+        # credentials, preserving repeated headers (e.g. multiple anthropic-beta
+        # values) via the exact same merger used during forwarding so planning
+        # and forwarding always see identical effective upstream headers.
+        from tokenpak.proxy.headers import _merge_repeated_header_items
+
+        _effective_plan_headers = {
+            _hk: _hv
+            for _hk, _hv in _merge_repeated_header_items(self.headers)
+            if not (_hk.lower() == "authorization" and _is_proxy_credential(_hv))
+        }
+        if _custom_name is None:
+            drop_google_key(_effective_plan_headers, target_url)  # As before the send.
+        # Resolve proxy-selected credentials ONCE before building RoutePlan and
+        # reuse that exact decision at forwarding time so a request can never
+        # plan as unknown/api, mutate the body, and then resolve into an OAuth
+        # subscription at forwarding time.
+        _effective_conn_class: str | None = None
+        _pre_resolved_router_cred: _creds_injection_mod._ResolvedCredential | None = None
+        _pre_router_resolved = False
+        _pre_resolved_codex_cred: tuple[str, str] | None = None
+        _pre_codex_resolved = False
+        _target_is_https_early = urlparse(target_url).scheme.lower() == "https"
+        _from_web_page_early = _is_from_web_page(self.headers)
+        if not _custom_name and _target_is_https_early and not _from_web_page_early:
+            if _creds_router_inject is _creds_injection_mod.maybe_inject:
+                _pre_resolved_router_cred = _creds_injection_mod._resolve_for_request(
+                    target_url, _effective_plan_headers
+                )
+                _pre_router_resolved = True
+                if _pre_resolved_router_cred is not None:
+                    _effective_conn_class = _pre_resolved_router_cred.connection_class
+            if (
+                _effective_conn_class is None
+                and _is_codex_credential_target(target_url)
+                and provider_from_url(target_url) == "openai"
+                and not _has_upstream_credential(
+                    _effective_plan_headers, target_url, ignore_placeholders=True
+                )
+            ):
+                _peek_model = ""
+                try:
+                    _peek_parsed = json.loads(body) if body else {}
+                    if isinstance(_peek_parsed, dict):
+                        _peek_model = str(_peek_parsed.get("model") or "")
+                except Exception:
+                    _peek_model = ""
+                if (
+                    "/v1/responses" in target_url
+                    or "codex" in target_url.lower()
+                    or "codex" in _peek_model.lower()
+                    or str(self.headers.get("openai-beta", "")) == "responses=experimental"
+                ):
+                    _pre_codex_resolved = True
+                    try:
+                        _ctok, _cacc = _load_codex_credentials()
+                        if _ctok:
+                            _pre_resolved_codex_cred = (_ctok, _cacc)
+                            _effective_conn_class = "subscription"
+                    except Exception:
+                        _pre_resolved_codex_cred = None
         _route_plan = build_route_plan(
+            _sdk=_sdk_policy,
             route=_route,
             provider=_plan_provider,
             target_url=target_url,
-            headers=dict(self.headers),
+            headers=_effective_plan_headers,
             compilation_mode=ps.compilation_mode,
             should_intercept_host=should_log,
+            effective_connection_class=_effective_conn_class,
         )
         _is_byte_preserved = _route_plan.is_byte_exact
         _applied_transforms: list[Transform] = []
@@ -3567,7 +3632,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 from tokenpak.proxy.tokenpak_guard import pending as _sg_pending
 
                 # Stored with a hold, so that its approval cannot send it elsewhere.
-                _sg_route = held_route.describe(self.path, target_url, self.headers)
+                _sg_route = held_route.describe(
+                    self.path,
+                    target_url,
+                    self.headers,
+                )
                 _sg_pending.HELD_ROUTE.set(_sg_route)
                 # Resolve canonical inbound model cheaply from the request body.
                 _sg_model, _sg_inbound_malformed = _canonical_guard_model(body, target_url)
@@ -4151,6 +4220,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass  # fail-open: never break a request over telemetry
 
+            _vault_appended_system_block = False
             if _is_byte_preserved:
                 # Byte-exact path (Claude Code, Anthropic OAuth, transparent
                 # mode): READ-ONLY JSON parse for top-level ``stream`` boolean
@@ -4191,7 +4261,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _prj = _PReqJ(
                             method="POST",
                             url=target_url,
-                            headers=dict(self.headers),
+                            # The plan has decided about the credential that is sent. A
+                            # token that is replaced must not decide again in the stage.
+                            headers={
+                                _hk: _hv
+                                for _hk, _hv in dict(self.headers).items()
+                                if _hk.lower() != "authorization"
+                            },
                             body=body,
                             source_platform=_source_platform,
                             session_id=_rsiJ(self.headers, model),
@@ -4212,11 +4288,48 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             if _openai_api
                             else _detect_adapter(target_url, dict(self.headers), body)
                         )
-                        _prj, _vstage = stage_vault_injection(_prj, _policy, adapter=_adapter)
+                        # On Anthropic Messages routes handled by the downstream
+                        # CACHE_MARKERS stage, vault injection adds text ONLY so it
+                        # never inserts an unattributed hardcoded ephemeral marker
+                        # that would spoof caller-managed caching and drop configured
+                        # TTL, tool breakpoints, or CACHE_MARKERS receipt attribution.
+                        _defer_markers_to_stage = (
+                            is_anthropic_messages_url(target_url) and ps.request_hook is not None
+                        )
+                        _vault_policy = {
+                            **_policy,
+                            "vault_cache_markers": (
+                                False
+                                if _defer_markers_to_stage
+                                else _route_plan.permits(Transform.CACHE_MARKERS)
+                            ),
+                        }
+                        _prj, _vstage = stage_vault_injection(_prj, _vault_policy, adapter=_adapter)
                         body = _prj.body
                         if body != _body_before_vault:
                             _applied_transforms.append(Transform.VAULT_INJECT)
                             _body_mutated_by_transform = True
+                            if is_anthropic_messages_url(target_url):
+                                try:
+                                    _sys_before = json.loads(_body_before_vault).get("system")
+                                    _sys_after = json.loads(body).get("system")
+                                    _len_before = (
+                                        len(_sys_before)
+                                        if isinstance(_sys_before, list)
+                                        else (
+                                            1 if isinstance(_sys_before, str) and _sys_before else 0
+                                        )
+                                    )
+                                    if (
+                                        isinstance(_sys_after, list)
+                                        and len(_sys_after) > _len_before
+                                    ) or (
+                                        _sys_before in (None, "", [])
+                                        and _sys_after not in (None, "", [])
+                                    ):
+                                        _vault_appended_system_block = True
+                                except Exception:
+                                    pass
                         (
                             _injected_tokens,
                             _injected_sources,
@@ -4239,11 +4352,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if not _is_byte_preserved and not _is_guard_replay and body:
                 if _route_plan.permits(Transform.TOOL_SCHEMA_NORMALIZE):
                     try:
-                        from tokenpak.proxy.tool_schema_registry import (
-                            get_registry as _get_tool_registry,
-                        )
-
-                        _norm_body, _schema_changed = _get_tool_registry().normalize_request(body)
+                        _norm_body, _schema_changed = _sdk_transforms.normalize(body, _sdk_policy)
                         if _norm_body is not None and _norm_body != body:
                             body = _norm_body
                             _applied_transforms.append(Transform.TOOL_SCHEMA_NORMALIZE)
@@ -4278,7 +4387,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         ):
                             # Other providers have no ``cache_control`` field, and
                             # Google refuses a request with an unknown field.
-                            _marked_body = apply_stable_cache_control(_hooked[0])
+                            # Explicit 3-way branch: True -> mark_cache, None -> legacy, False -> unchanged.
+                            if _sdk_policy.cache_markers is True:
+                                _marked_body = _sdk_transforms.mark_cache(
+                                    _hooked[0],
+                                    exclude_last_system=_vault_appended_system_block,
+                                )
+                            elif _sdk_policy.cache_markers is None:
+                                _marked_body = apply_stable_cache_control(
+                                    _hooked[0],
+                                    exclude_last_system=_vault_appended_system_block,
+                                )
+                            else:
+                                _marked_body = _hooked[0]
                             _markers_changed = _marked_body != _hooked[0]
                             if _markers_changed:
                                 _hook_applied.append(Transform.CACHE_MARKERS)
@@ -4487,8 +4608,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             ):
                 import logging as _post_dlp_log
 
+                # The approval is for the exact bytes of the held request, and the plan
+                # describes the credential of the approval. So a replay never changes.
                 _post_dlp = _dlp_scan(
-                    body, _clean, may_redact=_route_plan.permits(Transform.DLP_REDACT)
+                    body,
+                    _clean,
+                    may_redact=not _is_guard_replay and _route_plan.permits(Transform.DLP_REDACT),
                 )
                 if _post_dlp.error:
                     if _post_dlp.invalid_mode:
@@ -4732,7 +4857,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             if _sg_refusal is None:
                                 _sg_refusal = self._scan_evaluator_body(
                                     _sg_expected,
-                                    may_redact=_route_plan.permits(Transform.DLP_REDACT),
+                                    may_redact=_sg_bodies.held is None
+                                    and _route_plan.permits(Transform.DLP_REDACT),
                                     evaluated=False,
                                 )
                         if _sg_refusal is None:
@@ -4848,7 +4974,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             elif _sg_next != _sg_expected:
                                 _sg_refusal = self._scan_evaluator_body(
                                     _sg_next,
-                                    may_redact=_route_plan.permits(Transform.DLP_REDACT),
+                                    may_redact=_sg_held is None
+                                    and _route_plan.permits(Transform.DLP_REDACT),
                                     evaluated=True,
                                 )
                             if _sg_refusal is None:
@@ -5082,19 +5209,26 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         fwd_headers = {name: value.strip(" \t") for name, value in fwd_headers.items()}
         # Keep decoded JSON bytes in ``body`` for durable guard admission,
         # before_send observation, ledger hashing, and cache-marker counting,
-        # while sending exact raw encoded bytes in ``_wire_body`` on non-OpenAI
-        # byte-exact routes when no permitted body edit occurred (leaving OpenAI
-        # decoded JSON forwarding untouched).
+        # while sending exact raw encoded bytes in ``_wire_body`` when no
+        # permitted body edit occurred. A hold keeps the decoded JSON, so an
+        # approved request leaves without the encoding.
         _wire_body = body
         _restored_raw_encoding = False
         if (
-            _is_byte_preserved
+            (
+                _is_byte_preserved
+                or (
+                    _sdk_policy.tool_ordering is False
+                    and _sdk_policy.cache_markers is False
+                    and not _body_mutated_by_transform
+                    and not _directive_stripped
+                )
+            )
             and _decoded_request_encoding
             and _raw_encoded_body is not None
             and _raw_content_encoding
             and body == _original_body
             and _body_before_scrub == _original_body
-            and provider_from_url(target_url) != "openai"
         ):
             _wire_body = _raw_encoded_body
             fwd_headers["Content-Encoding"] = _raw_content_encoding.strip(" \t")
@@ -5155,16 +5289,36 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _router_injected = False
         if not _is_custom_route and _target_is_https and not _from_web_page:
             try:
-                _router_injected = _creds_router_inject(
-                    fwd_headers,
-                    target_url,
-                    dict(self.headers),
-                    **(
-                        {"provenance_callback": self._guard_accounting.record_credential_kind}
-                        if self._guard_accounting.config.accounting_basis == "provider_tokens"
-                        else {}
-                    ),
+                _prov_kw = (
+                    {"provenance_callback": self._guard_accounting.record_credential_kind}
+                    if self._guard_accounting.config.accounting_basis == "provider_tokens"
+                    else {}
                 )
+                _router_headers = {
+                    name: value
+                    for name, value in _merge_repeated_header_items(self.headers)
+                    if not (name.lower() == "authorization" and _is_proxy_credential(value))
+                }
+                # A replay has the headers of the held request again. Only when they
+                # select in another way than the approval is there a second lookup.
+                if _pre_router_resolved and (
+                    not _is_guard_replay
+                    or _creds_injection_mod._selection(_router_headers)
+                    == _creds_injection_mod._selection(_effective_plan_headers)
+                ):
+                    if _pre_resolved_router_cred is not None:
+                        _router_injected = _creds_injection_mod._apply_resolved(
+                            fwd_headers,
+                            _pre_resolved_router_cred,
+                            **_prov_kw,
+                        )
+                else:
+                    _router_injected = _creds_router_inject(
+                        fwd_headers,
+                        target_url,
+                        _router_headers,
+                        **_prov_kw,
+                    )
             except Exception:
                 _router_injected = False  # fail-open
 
@@ -5231,7 +5385,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             )
         ):
             try:
-                _codex_token, _codex_account = _load_codex_credentials()
+                if _pre_codex_resolved:
+                    _codex_token, _codex_account = _pre_resolved_codex_cred or ("", "")
+                elif _body_mutated_by_transform and not _is_guard_replay:
+                    # Never re-resolve into an OAuth subscription after mutating the body.
+                    _codex_token, _codex_account = "", ""
+                else:
+                    _codex_token, _codex_account = _load_codex_credentials()
                 if _codex_token:
                     for _ak in [
                         k for k in fwd_headers if k.lower() in ("authorization", "x-api-key")
