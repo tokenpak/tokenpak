@@ -4152,8 +4152,10 @@ def test_r7_b1_single_corrupt_hold_negative_reply_revokes_and_fails_closed(
                 (time.time() - 60.0, held.pending_id),
             )
         if corrupt_kind == "zero_bytes":
+            # An expired hold that kept its question digest is settled, not damaged.
             conn.execute(
-                "UPDATE pending_requests SET raw_request_blob = ? WHERE pending_id = ?",
+                "UPDATE pending_requests SET raw_request_blob = ?, expired_question = NULL "
+                "WHERE pending_id = ?",
                 (b"", held.pending_id),
             )
         else:
