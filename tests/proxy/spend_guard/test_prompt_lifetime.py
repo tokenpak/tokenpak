@@ -3769,6 +3769,15 @@ def test_the_copy_of_a_preview_that_was_killed_is_wiped(tmp_path, monkeypatch):
         with _paths._staged_sqlite_readonly(source, Path(f"{source}-wal"), "-wal") as db:
             assert db.execute("SELECT count(*) FROM t").fetchone() == (1,)
         assert copies() == []
+
+        # A closed database has no WAL, so its next preview needs no copy.
+        kill_a_preview()
+        writer.close()
+        assert copies()
+        from tokenpak.cli.commands import cleanup
+
+        cleanup._look_at_guard_history(None, guard_store=str(source))
+        assert copies() == []
     finally:
         writer.close()
     # A folder of a live process, or one that is not a copy, stays.
