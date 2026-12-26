@@ -27,7 +27,7 @@ from tokenpak.proxy import tokenpak_guard as guard
 from tokenpak.proxy.monitor import Monitor
 from tokenpak.proxy.reroute import ERR_REROUTE_RECOMMENDED
 from tokenpak.proxy.server import ProxyServer
-from tokenpak.proxy.tokenpak_guard import _sqlite, orchestrator, rolling_caps, usage_anchor
+from tokenpak.proxy.tokenpak_guard import _sqlite, orchestrator, pending, rolling_caps, usage_anchor
 from tokenpak.proxy.tokenpak_guard.intent import approval_turn
 from tokenpak.proxy.tokenpak_guard.pending import reset_schema_cache_for_testing
 from tokenpak.proxy.tokenpak_guard.reservation import ReservationStore
@@ -814,6 +814,25 @@ def test_local_estimate_of_a_hold_never_pauses_for_reroute(rig, monkeypatch, wra
     reply = _request(messages=[{"role": "user", "content": "[TPK: estimate=on] yes"}])
     response = r.post(reply)
     assert (response.status_code, r.sent, r.holds, r.handoffs) == (200, [], ["pending"], [])
+
+
+@pytest.mark.parametrize("reply, kind", [("no", "discarded"), ("yes", "consumed")])
+def test_a_reply_to_an_expired_hold_above_the_decompression_limit(rig, monkeypatch, reply, kind):
+    """An uncompressed request can be larger than the body that the expiry may unpack."""
+    monkeypatch.setattr(pending, "_MAX_EXPIRED_BODY_BYTES", 1024)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db, db:
+        db.execute("UPDATE pending_requests SET expires_at=0")
+    assert pending.PendingStore(str(r.dir / "guard.db")).expire_old() == 1
+    assert (r.holds, r.rows("pending_requests", "length(raw_request_blob)")) == (["expired"], [0])
+    body = _request()
+    body["messages"].append({"role": "user", "content": reply})
+    assert r.post(body).status_code == 200
+    assert (len(r.sent), r.holds) == (reply == "yes", [kind])
+    assert r.rows("pending_requests", "expired_question") == [None]
 
 
 @pytest.mark.parametrize("held", [False, True])

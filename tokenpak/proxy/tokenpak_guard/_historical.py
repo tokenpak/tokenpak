@@ -302,8 +302,6 @@ def _ineligible_reason(row: sqlite3.Row, protected: set[str]) -> str | None:
         return "protected_unsettled_session"
     if row["status"] not in ("consumed", "retired", "discarded", "expired"):
         return "invalid_status"
-    if "expired_question" in row.keys() and row["expired_question"] is not None:
-        return "already_processed"
     if any(
         type(row[name]) not in (float, int) or not math.isfinite(row[name])
         for name in ("created_at", "expires_at")
@@ -342,6 +340,11 @@ def _ineligible_reason(row: sqlite3.Row, protected: set[str]) -> str | None:
             return "malformed_record"
         if row["request_hash"] != pending.hash_request(body, row["model"]):
             return "hash_mismatch"
+        # A hold has the digest of its question since it was stored. An earlier version
+        # can settle it and leave both. Any other value is not of a known writer.
+        digest = row["expired_question"] if "expired_question" in keys else None
+        if digest is not None and digest != pending._question_digest(body):
+            return "already_processed"
         return None
     except (ValueError, RecursionError, zlib.error):
         return "malformed_record"
