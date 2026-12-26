@@ -32,11 +32,16 @@ __all__ = (
 
 import logging
 import os
+from dataclasses import dataclass
 from typing import Callable, Mapping, Optional
 from urllib.parse import urlparse
 
 from tokenpak.creds.model import KIND_BEARER, KIND_OAUTH
-from tokenpak.proxy.url_credentials import is_placeholder_credential, usable_key
+from tokenpak.proxy.url_credentials import (
+    classify_connection_class,
+    is_placeholder_credential,
+    usable_key,
+)
 
 log = logging.getLogger(__name__)
 
@@ -97,6 +102,135 @@ def _client_has_credentials(headers: Mapping[str, str]) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class _ResolvedCredential:
+    """Single-resolution credential decision shared between RoutePlan and forwarding."""
+
+    credential_id: str
+    platform: str
+    kind: str
+    secret: str
+    layer: str
+    reason: str
+    connection_class: str
+
+
+def _resolve_for_request(
+    target_url: str,
+    client_headers: Mapping[str, str],
+) -> Optional[_ResolvedCredential]:
+    """Resolve a router-chosen credential ONCE for a single HTTP request.
+
+    Planning and forwarding must bind to the exact same resolved decision so a
+    request never plans as ``unknown``/``api``, mutates the body, and then
+    re-resolves into an OAuth ``subscription`` at forwarding time.
+    """
+    if not enabled():
+        return None
+    try:
+        explicit_tag = _get_header_ci(client_headers, _HEADER_EXPLICIT_TAG)
+        caller_identity = _get_header_ci(client_headers, _HEADER_CALLER)
+        has_tokenpak_hint = bool(explicit_tag or caller_identity)
+        client_has_creds = _client_has_credentials(client_headers)
+    except Exception as exc:
+        log.warning("creds router header inspection failed, passthrough: %s", exc)
+        return None
+    if client_has_creds and not has_tokenpak_hint:
+        return None
+    try:
+        from tokenpak.creds.providers import resolve_secret
+        from tokenpak.creds.router import (
+            AmbiguousRoute,
+            NoRoute,
+            RouteContext,
+            select,
+        )
+    except Exception as exc:
+        log.warning("creds router unavailable, falling back to passthrough: %s", exc)
+        return None
+    try:
+        dest_host = urlparse(target_url).netloc or ""
+        if not dest_host:
+            return None
+        ctx = RouteContext(
+            destination_host=dest_host,
+            caller_identity=caller_identity,
+            explicit_tag=explicit_tag,
+        )
+    except Exception as exc:
+        log.warning("creds router context prep failed, passthrough: %s", exc)
+        return None
+    try:
+        decision = select(ctx)
+    except (NoRoute, AmbiguousRoute) as exc:
+        log.info("creds router declined (%s): %s", exc.tag, exc)
+        return None
+    except Exception as exc:
+        log.warning("creds router raised, falling back to passthrough: %s", exc)
+        return None
+    try:
+        secret = usable_key(resolve_secret(decision.credential))
+    except Exception as exc:
+        log.warning("creds router secret resolution raised, passthrough: %s", exc)
+        return None
+    if not secret:
+        log.info(
+            "creds router chose %s but it has no usable secret; passthrough",
+            decision.credential.id,
+        )
+        return None
+    if decision.credential.kind == KIND_OAUTH:
+        conn_class = "subscription"
+    else:
+        probe: dict[str, str] = dict(client_headers)
+        _inject_secret(probe, decision.credential.platform, secret, decision.credential.kind)
+        conn_class = classify_connection_class(probe, target_url)
+    return _ResolvedCredential(
+        credential_id=str(decision.credential.id),
+        platform=str(decision.credential.platform),
+        kind=str(decision.credential.kind),
+        secret=secret,
+        layer=str(decision.layer),
+        reason=str(decision.reason),
+        connection_class=conn_class,
+    )
+
+
+def _apply_resolved(
+    fwd_headers: dict[str, str],
+    resolved: _ResolvedCredential,
+    *,
+    provenance_callback: Callable[[str, str], None] | None = None,
+) -> bool:
+    """Apply a previously resolved credential decision into ``fwd_headers``."""
+    _inject_secret(fwd_headers, resolved.platform, resolved.secret, resolved.kind)
+    if provenance_callback is not None:
+        provenance_callback(resolved.platform, resolved.kind)
+    log.info(
+        "creds router → %s (platform=%s layer=%s reason=%s)",
+        resolved.credential_id,
+        resolved.platform,
+        resolved.layer,
+        resolved.reason,
+    )
+    return True
+
+
+def _peek_selected_connection_class(
+    target_url: str,
+    client_headers: Mapping[str, str],
+) -> Optional[str]:
+    """Read-only preview of the connection class the creds router will inject.
+
+    Returns ``"subscription"`` if ``maybe_inject`` would select an OAuth /
+    subscription credential (e.g., Anthropic OAuth or Codex OAuth), ``"api"``
+    if it would inject an API key, or ``None`` if the router is disabled,
+    declines, or cannot resolve a usable secret. Never returns secret bytes.
+    """
+    resolved = _resolve_for_request(target_url, client_headers)
+    return resolved.connection_class if resolved is not None else None
+
+
 def maybe_inject(
     fwd_headers: dict[str, str],
     target_url: str,
@@ -121,84 +255,10 @@ def maybe_inject(
     resolved + headers injected). Any decline, ambiguity, unresolvable
     secret, or exception returns False with ``fwd_headers`` unchanged.
     """
-    if not enabled():
+    resolved = _resolve_for_request(target_url, client_headers)
+    if resolved is None:
         return False
-
-    try:
-        explicit_tag = _get_header_ci(client_headers, _HEADER_EXPLICIT_TAG)
-        caller_identity = _get_header_ci(client_headers, _HEADER_CALLER)
-        has_tokenpak_hint = bool(explicit_tag or caller_identity)
-        client_has_creds = _client_has_credentials(client_headers)
-    except Exception as exc:
-        log.warning("creds router header inspection failed, passthrough: %s", exc)
-        return False
-
-    # Explicit-only override: if the client brought its own creds and
-    # didn't ask tokenpak to route, don't touch the request.
-    if client_has_creds and not has_tokenpak_hint:
-        return False
-
-    try:
-        from tokenpak.creds.providers import resolve_secret
-        from tokenpak.creds.router import (
-            AmbiguousRoute,
-            NoRoute,
-            RouteContext,
-            select,
-        )
-    except Exception as exc:
-        # Import-time failure = bug in the creds subsystem; fail-open.
-        log.warning("creds router unavailable, falling back to passthrough: %s", exc)
-        return False
-
-    try:
-        dest_host = urlparse(target_url).netloc or ""
-        if not dest_host:
-            return False
-        ctx = RouteContext(
-            destination_host=dest_host,
-            caller_identity=caller_identity,
-            explicit_tag=explicit_tag,
-        )
-    except Exception as exc:  # defensive: any failure prepping context → passthrough
-        log.warning("creds router context prep failed, passthrough: %s", exc)
-        return False
-
-    try:
-        decision = select(ctx)
-    except (NoRoute, AmbiguousRoute) as exc:
-        # These are "user said fail-loud" at the router layer, but at
-        # the proxy layer a router miss just means "I don't know —
-        # use whatever the caller sent". Log so the operator can see
-        # the router isn't covering this request yet.
-        log.info("creds router declined (%s): %s", exc.tag, exc)
-        return False
-    except Exception as exc:
-        log.warning("creds router raised, falling back to passthrough: %s", exc)
-        return False
-
-    secret = usable_key(resolve_secret(decision.credential))
-    if not secret:
-        log.info(
-            "creds router chose %s but it has no usable secret; passthrough",
-            decision.credential.id,
-        )
-        return False
-
-    _inject_secret(fwd_headers, decision.credential.platform, secret, decision.credential.kind)
-    if provenance_callback is not None:
-        # The callback sees only classification enums. It cannot resolve,
-        # replace or retain the credential selected by this existing path.
-        provenance_callback(decision.credential.platform, decision.credential.kind)
-
-    log.info(
-        "creds router → %s (platform=%s layer=%s reason=%s)",
-        decision.credential.id,
-        decision.credential.platform,
-        decision.layer,
-        decision.reason,
-    )
-    return True
+    return _apply_resolved(fwd_headers, resolved, provenance_callback=provenance_callback)
 
 
 def _inject_secret(

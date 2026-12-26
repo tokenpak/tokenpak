@@ -32,8 +32,6 @@ import threading
 import time
 from typing import Any
 
-from tokenpak.core import shared_json
-
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -114,15 +112,30 @@ class ToolSchemaRegistry:
         and return (new_body_bytes, changed) where ``changed`` is True if the
         tool schemas differ from the previously frozen version.
 
-        If no ``tools`` key is present, returns the original body unchanged.
+        If no ``tools`` key is present, or if the JSON payload has ambiguous
+        duplicate object keys, returns the original body unchanged.
         """
+
+        def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError("duplicate JSON object keys")
+            return obj
+
         try:
-            data = shared_json.read(body_bytes)
-        except (json.JSONDecodeError, UnicodeDecodeError):
+            data = json.loads(body_bytes, object_pairs_hook=_reject_dup_keys)
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
+            return body_bytes, False
+
+        if not isinstance(data, dict):
             return body_bytes, False
 
         tools = data.get("tools")
         if not tools or not isinstance(tools, list):
+            return body_bytes, False
+        # TRU-04 conflict-safe guard: never reorder or rewrite tools when the
+        # caller pins a tool-level cache_control breakpoint.
+        if any(isinstance(t, dict) and "cache_control" in t for t in tools):
             return body_bytes, False
 
         normalized = _normalize_tools(tools)

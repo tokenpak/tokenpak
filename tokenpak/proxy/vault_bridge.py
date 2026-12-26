@@ -8,6 +8,7 @@ Extracted from runtime/proxy.py (L1177-1498) during the proxy modularization.
 from __future__ import annotations
 
 import codecs
+import contextvars
 import ctypes
 import gc
 import hashlib
@@ -1592,7 +1593,9 @@ def _retrieve_vault_context_with_text(
     if not vault_idx.available:
         return body_bytes, 0, [], ""
 
-    active_adapter = adapter or _detect_adapter("", {}, body_bytes)
+    _req_path = getattr(request, "url", "") or ""
+    _req_headers = getattr(request, "headers", None) or {}
+    active_adapter = adapter or _detect_adapter(_req_path, _req_headers, body_bytes)
 
     # --- Sub-step timing (surfaced in vault_stage.details via SESSION) ---
     _t = time.perf_counter()
@@ -1702,6 +1705,8 @@ def _retrieve_vault_context_with_text(
         new_body = active_adapter.inject_system_context(body_bytes, combined_injection)
     except Exception:
         return body_bytes, 0, [], ""
+    if new_body == body_bytes:
+        return body_bytes, 0, [], ""
     _t_inject_ms = (time.perf_counter() - _t5) * 1000
 
     _total_ms = (time.perf_counter() - _t) * 1000
@@ -1732,16 +1737,70 @@ def _inject_vault_context_with_text(
     """
     timeout_ms = max(1, int(RETRIEVAL_TIMEOUT_MS))
     retrieval_body = request.body if request is not None else body_bytes
+
+    # Enforce subscription/byte-exact preservation and effective SDK cache-marker
+    # policy even for direct vault_bridge callers that bypass pipeline.py.
+    from tokenpak.proxy._sdk_transforms import configured as _sdk_configured
+    from tokenpak.proxy.adapters.anthropic_adapter import _VAULT_ALLOW_CACHE_MARKERS
+    from tokenpak.proxy.request import ROUTE_SDK
+
+    if request is not None:
+        from tokenpak.proxy.headers import _merge_repeated_header_items
+        from tokenpak.proxy.passthrough import _classify_route
+        from tokenpak.proxy.route_policy import get_policy, is_byte_exact_request
+
+        req_url = getattr(request, "url", "") or ""
+        merged_headers = dict(_merge_repeated_header_items(getattr(request, "headers", None) or {}))
+        effective_route = _classify_route(req_url, merged_headers)
+        if is_byte_exact_request(
+            route=effective_route,
+            headers=merged_headers,
+            target_url=req_url,
+        ):
+            return retrieval_body, 0, [], ""
+        eff_policy = get_policy(effective_route)
+        if eff_policy.get("vault_injection") == "disabled":
+            return retrieval_body, 0, [], ""
+        default_allow_markers = bool(
+            eff_policy.get(
+                "vault_cache_markers", eff_policy.get("cache_control") != "client_managed"
+            )
+        )
+    else:
+        # Preserve three-state SdkTransforms.cache_markers semantics for direct
+        # request-less callers: None retains legacy compatibility (conflict-safe
+        # stable-prefix markers), True enables markers, and explicit False suppresses.
+        default_allow_markers = _sdk_configured(ROUTE_SDK).cache_markers is not False
+
+    effective_adapter = adapter
+    if effective_adapter is None and request is not None:
+        from tokenpak.proxy.adapters.utils import _detect_adapter
+
+        effective_adapter = _detect_adapter(
+            getattr(request, "url", "") or "",
+            getattr(request, "headers", None) or {},
+            retrieval_body,
+        )
+
+    marker_tok = None
+    if _VAULT_ALLOW_CACHE_MARKERS.get() is None:
+        marker_tok = _VAULT_ALLOW_CACHE_MARKERS.set(default_allow_markers)
     try:
+        ctx = contextvars.copy_context()
         future = _RETRIEVAL_POOL.submit(
-            lambda: _retrieve_vault_context_with_text(
+            lambda: ctx.run(
+                _retrieve_vault_context_with_text,
                 retrieval_body,
-                adapter=adapter,
+                adapter=effective_adapter,
+                request=request,
             )
         )
     except _VaultRetrievalBacklog:
         _record_retrieval_skip("retrieval_backlog")
         raise
+    finally:
+        if marker_tok is not None:
+            _VAULT_ALLOW_CACHE_MARKERS.reset(marker_tok)
 
     try:
         return future.result(timeout=timeout_ms / 1000)
