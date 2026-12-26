@@ -2511,6 +2511,20 @@ class TestDR2Round3Regressions:
         # Double-encoded %256D must decode once (to %6D), NOT twice (to m):
         assert not is_model_inference_target("POST", "https://api.anthropic.com/v1/%256Dessages")
 
+        # An encoded delimiter never takes a model request out of the spending limits.
+        for path in (
+            "/v1/chat/completions%3Froute=blue",
+            "/v1/messages%23part",
+            "/v1/responses%3Bv=1",
+            "/v1beta/models/m:generateContent%3Fa=b",
+            "/v1/messages%3Fa=/v1/messages/count_tokens",
+            "/gateway%3Fa/v1/chat/completions",
+        ):
+            assert is_model_inference_target("POST", "https://gw.example.com" + path), path
+        assert not is_model_inference_target(
+            "POST", "https://gw.example.com/v1/messages/count_tokens%3Fbeta=true"
+        )
+
         assert is_model_inference_target(
             "POST", "https://custom.example.com/threads/v1/chat/completions"
         )

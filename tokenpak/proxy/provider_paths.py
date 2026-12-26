@@ -394,6 +394,15 @@ def _repeatedly_decoded_outbound_path(target_url: str) -> str:
     return path
 
 
+def _before_encoded_delimiter(decoded: str) -> str:
+    """Return *decoded* up to an encoded ``?``, ``#`` or ``;``.
+
+    Some gateways read an encoded delimiter as a real one: they serve
+    ``/v1/chat/completions%3Froute=blue`` as ``/v1/chat/completions``.
+    """
+    return re.split(r"[?#;]", decoded, maxsplit=1)[0]
+
+
 def match_short_resource_path(target: str) -> ResourcePathSpec | None:
     """Match an allowlisted short provider path (ignoring query string).
 
@@ -548,7 +557,7 @@ def _is_gemini_inference_segment(segment: str) -> bool:
 
 def is_token_count_target(target_url: str) -> bool:
     """Return True if *target_url* targets a native provider token-count endpoint."""
-    decoded = _normalized_outbound_path(target_url)
+    decoded = _before_encoded_delimiter(_normalized_outbound_path(target_url))
     if decoded.endswith("/messages/count_tokens") or decoded.endswith("/responses/input_tokens"):
         return True
     return "/models/" in decoded and _gemini_operation_name(decoded) == "countTokens"
@@ -667,7 +676,13 @@ def is_model_inference_target(method: str, target_url: str) -> bool:
     """
     if method != "POST" or is_token_count_target(target_url):
         return False
+    # The spending limits depend on this answer, so either reading of the path is enough.
     decoded = _normalized_outbound_path(target_url)
+    readings = dict.fromkeys((decoded, _before_encoded_delimiter(decoded)))
+    return any(_is_inference_path(reading) for reading in readings)
+
+
+def _is_inference_path(decoded: str) -> bool:
     parts = [p for p in decoded.split("/") if p]
     if not parts:
         return False
