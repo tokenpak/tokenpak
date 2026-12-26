@@ -234,23 +234,12 @@ Override any config value with env vars:
 
 ---
 
-## Systemd Service (Linux)
+## Systemd service on Linux
 
-Run TokenPak as a system service:
-
-```bash
-# Install the service unit
-tokenpak service install
-
-# Start and enable
-systemctl --user enable tokenpak
-systemctl --user start tokenpak
-
-# Check status
-systemctl --user status tokenpak
-```
-
-The service file is written to `~/.config/systemd/user/tokenpak.service`.
+First confirm that the proxy starts in the intended account and environment.
+For managed deployment, use the [deployment guide](../DEPLOYMENT.md).
+Use the actual unit name and scope chosen by the administrator. A user
+service and a system service have different configuration locations.
 
 ---
 
@@ -274,12 +263,10 @@ explicitly invokes `compact_request_body`; lowering the threshold on
 tokenpak serve --profile safe
 ```
 
-**API key errors:**
-```bash
-# Verify passthrough is clean
-tokenpak debug on --requests 1
-# Make a request, then:
-tokenpak debug off
-tokenpak trace --last
-# Check that Authorization header was forwarded unchanged
-```
+**API key errors**
+
+Check the account that launches the proxy, the configured provider and
+the client’s intended endpoint. Use `tokenpak doctor` for local configuration
+checks. Keep authorization headers and request bodies out of diagnostic
+reports. A successful local configuration check does not establish that
+the provider accepted a request.
