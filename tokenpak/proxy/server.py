@@ -2408,10 +2408,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     self._send_503_shutdown()
                     return
                 g_spec = match_google_short_path(path)
-                if g_spec is None:
-                    self._send_json_error(404, unsupported_path_error("GET", path))
-                    return
-                if "GET" not in g_spec.allowed_methods:
+                if g_spec is not None and "GET" not in g_spec.allowed_methods:
                     body, allow_header = method_not_allowed_error("GET", path, g_spec)
                     self._send_json_error(405, body, extra_headers={"Allow": allow_header})
                     return
@@ -2676,8 +2673,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._forward_resource_path(method)
 
     def _forward_resource_path(self, method: str) -> None:
-        """Forward an absolute provider URL or a strictly allowlisted short provider
-        resource path (OpenAI, Anthropic, or Google).
+        """Forward an absolute provider URL, an allowlisted short OpenAI or Anthropic
+        resource path, or a safe short Google path.
 
         Unsupported non-POST short paths return actionable 404 JSON; unsupported
         methods on known resource paths return actionable 405 JSON with an
@@ -2686,8 +2683,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         ps = self._ps
         target_url = self.path
         if not target_url.startswith("http"):
-            if not target_url.startswith(("/v1/", *GOOGLE_PATHS)) or has_unsafe_short_path(
-                target_url
+            # A model name can have an encoded slash, which another path cannot.
+            if not is_models_catalog_path(target_url) and (
+                not target_url.startswith(("/v1/", *GOOGLE_PATHS))
+                or has_unsafe_short_path(target_url)
             ):
                 self._send_json_error(404, unsupported_path_error(method, target_url))
                 return
@@ -2701,10 +2700,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 return
             if route.provider == "google":
                 g_spec = match_google_short_path(target_url)
-                if g_spec is None:
-                    self._send_json_error(404, unsupported_path_error(method, target_url))
-                    return
-                if method not in g_spec.allowed_methods:
+                if g_spec is not None and method not in g_spec.allowed_methods:
                     body, allow_header = method_not_allowed_error(method, target_url, g_spec)
                     self._send_json_error(405, body, extra_headers={"Allow": allow_header})
                     return
