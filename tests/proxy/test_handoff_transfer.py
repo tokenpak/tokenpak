@@ -10,6 +10,7 @@ from __future__ import annotations
 import gzip
 import http.client
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -1804,6 +1805,29 @@ def test_r2_b1_concurrent_retrieves_racing_on_stage_promotion_both_succeed(tmp_p
 # ---------------------------------------------------------------------------
 # DR-2 Round 3 regression tests: R1, R2(a)/(b), R3, S1-S6, R3-B1..B6, R3-M3
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to open a file being renamed")
+def test_a_seed_that_cannot_be_opened_for_a_moment_is_found(tmp_path, monkeypatch):
+    """Another reader renames the seed at the same time. That is no missing transfer."""
+    from tokenpak.proxy import _handoff_transfer as ht
+
+    db, transfers = tmp_path / "spend_guard.db", tmp_path / "transfers"
+    _, held = _store_hold(db, session_id="busy-seed")
+    prev = preview_held_transfer(held.pending_id, destination="agent:dest", audit_db_path=str(db))
+    confirm_held_transfer(prev.binding, audit_db_path=str(db), transfer_dir=transfers)
+    real, refused = ht.saved_bytes, []
+
+    def busy_twice(path):
+        if len(refused) < 2:
+            return refused.append(path)
+        return real(path)
+
+    monkeypatch.setattr(ht, "saved_bytes", busy_twice)
+    found = retrieve_committed_transfer(
+        held.pending_id, audit_db_path=str(db), transfer_dir=transfers
+    )
+    assert found is not None and found.seed_digest == prev.binding.seed_digest
 
 
 def test_r3_b1_retrieve_against_other_empty_db_never_deletes_active_staging_file(
