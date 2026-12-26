@@ -1023,6 +1023,30 @@ def _cleanup_all_staged_dirs() -> None:
 
 atexit.register(_cleanup_all_staged_dirs)
 
+# The process that staged a copy is in its name: ``tpk-ro-<pid>-x7k2``.
+_STAGED_DIR_RE = re.compile(r"tpk-(?:guard-)?ro-([0-9]{1,10})-.+")
+
+
+def _remove_abandoned_copies() -> None:
+    """Wipe the staged copies of processes that ended before they could do it."""
+    from tokenpak.platform.process import pid_alive
+
+    try:
+        with os.scandir(tempfile.gettempdir()) as entries:
+            found = [(Path(e.path), _STAGED_DIR_RE.fullmatch(e.name)) for e in entries]
+    except OSError:
+        return
+    for path, name in found:
+        if name is None or int(name[1]) == os.getpid() or pid_alive(int(name[1])):
+            continue
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        # A shared temporary folder can hold a link or a folder of another user.
+        if stat.S_ISDIR(info.st_mode) and info.st_uid == getattr(os, "getuid", lambda: 0)():
+            _wipe_staged_dir_files(path, remove_dir=True)
+
 
 @contextmanager
 def _staged_sqlite_readonly(
@@ -1046,7 +1070,8 @@ def _staged_sqlite_readonly(
     """
     if sidecar_suffix != "-wal":
         raise OSError(f"refusing to stage unsupported SQLite sidecar {sidecar_suffix!r}")
-    with tempfile.TemporaryDirectory(prefix=prefix) as raw_dir:
+    _remove_abandoned_copies()
+    with tempfile.TemporaryDirectory(prefix=f"{prefix}{os.getpid()}-") as raw_dir:
         tmp_dir = Path(raw_dir)
         try:
             os.chmod(tmp_dir, 0o700)

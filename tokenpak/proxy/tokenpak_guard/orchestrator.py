@@ -592,8 +592,13 @@ class _EvaluatorBodies:
         The final model can find a hold that the inbound model did not see.
         Only the scanned, transformed body and an approved hold are candidates
         for forwarding. The original provides the directive and reply identity.
+        An estimate sends nothing, also without a hold.
         """
-        use_control = self.held is not None and (self.expected is not None or self.local_reply)
+        if self.held is None:
+            tip = self.limits.tip_directive
+            use_control = bool(tip and tip.estimate_only)
+        else:
+            use_control = self.expected is not None or self.local_reply
         return replace(
             self,
             stripped=transformed,
@@ -1583,10 +1588,20 @@ def _admit_final(
             admission_ticket = None
 
     try:
-        from .rolling_caps import check_rolling_caps_and_admit, record_session_agent
+        from .rolling_caps import (
+            _preview_rolling_caps,
+            check_rolling_caps_and_admit,
+            record_session_agent,
+        )
 
         cap_check = _rolling_cap_check(cfg, headers, est)
-        if cap_check is None:
+        if tip_directive is not None and tip_directive.estimate_only:
+            # The spend of the session stays with the agent that it counts for.
+            if cap_check is not None:
+                breach = _preview_rolling_caps(session_id, **cap_check)
+                if breach is not None:
+                    return _refuse_rolling_cap(cfg, session_id, breach, est, tip_directive)
+        elif cap_check is None:
             record_session_agent(session_id, _agent(headers))
         else:
             breach, admission_ticket = check_rolling_caps_and_admit(

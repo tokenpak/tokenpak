@@ -11,6 +11,7 @@ import gzip
 import http.client
 import json
 import sqlite3
+from contextlib import closing
 from typing import Any
 
 import httpx
@@ -495,12 +496,20 @@ def test_an_ordinary_request_reads_no_body_of_another_hold(monkeypatch, proxy, g
     assert set(models) == {"gpt-4o-mini"}
 
 
-def test_an_estimate_of_a_hold_of_an_earlier_version_sends_nothing(proxy, guard, tmp_path):
+@pytest.mark.parametrize("model", [_FLASH, _PRO], ids=["same", "other"])
+@pytest.mark.parametrize("reply", ["yes", "no", "Go on."])
+def test_an_estimate_keeps_a_hold_of_an_earlier_version(proxy, guard, tmp_path, model, reply):
     url = f"{_GOOGLE}{_FLASH}:generateContent"
     _hold(proxy, url, _gemini(_LONG), _GOOGLE_KEY)
-    _make_earlier(tmp_path, _PRO)
-    _send(proxy, url, _gemini("[TPK: estimate=on] yes"), _GOOGLE_KEY)
-    assert proxy.received == []
+    _make_earlier(tmp_path, model)
+
+    def rows():
+        with closing(sqlite3.connect(tmp_path / "guard.db")) as db:
+            return db.execute("SELECT * FROM pending_requests").fetchall()
+
+    before = rows()
+    _send(proxy, url, _gemini(f"[TPK: estimate=on] {reply}"), _GOOGLE_KEY)
+    assert (proxy.received, rows()) == ([], before)
 
 
 def test_a_hold_of_an_earlier_version_does_not_stop_another_request(proxy, guard, tmp_path):

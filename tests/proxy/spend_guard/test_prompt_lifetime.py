@@ -9,12 +9,14 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from tokenpak import _paths
 from tokenpak.proxy.tokenpak_guard import _historical, orchestrator, pending, reservation
 from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, ReplyClaimLost
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore, reset_schema_cache_for_testing
@@ -3719,3 +3721,57 @@ def test_cleanup_can_dispose_a_hold_that_an_older_version_settled(store, status)
     assert _historical.dispose(store.path, plan, confirmed=True) == 1
     assert bool(stored_digest(store, entry.pending_id)) == (status == "expired")
     check_removed(store, entry.pending_id)
+
+
+def test_the_copy_of_a_preview_that_was_killed_is_wiped(tmp_path, monkeypatch):
+    """A killed process runs no exit handler. The next proxy start or preview cleans up."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "temp"))
+    (tmp_path / "temp").mkdir()
+    source = tmp_path / "guard.db"
+    writer = sqlite3.connect(source)
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("CREATE TABLE t (x)")
+    writer.execute("INSERT INTO t VALUES ('held-prompt-marker')")
+    writer.commit()
+    script = (
+        "import os, sys, tempfile\n"
+        "from pathlib import Path\n"
+        "from tokenpak import _paths\n"
+        "tempfile.tempdir = sys.argv[2]\n"
+        "source = Path(sys.argv[1])\n"
+        "wal = Path(sys.argv[1] + '-wal')\n"
+        "with _paths._staged_sqlite_readonly(source, wal, '-wal', prefix='tpk-guard-ro-'):\n"
+        "    os._exit(9)\n"
+    )
+
+    def kill_a_preview():
+        command = [sys.executable, "-c", script, str(source), str(tmp_path / "temp")]
+        assert subprocess.run(command, timeout=60).returncode == 9
+
+    def copies():
+        found = [p for p in (tmp_path / "temp").rglob("*") if p.is_file()]
+        return [p for p in found if b"held-prompt-marker" in p.read_bytes()]
+
+    other = tmp_path / "temp" / "tpk-ro-notes"
+    running = tmp_path / "temp" / f"tpk-ro-{os.getppid()}-abc"
+    for folder in (other, running):
+        folder.mkdir()
+        (folder / "probe.db").write_bytes(b"kept")
+    try:
+        from tokenpak.proxy import server
+
+        kill_a_preview()
+        assert copies()
+        server._erase_expired_holds()
+        assert copies() == []
+
+        kill_a_preview()
+        with _paths._staged_sqlite_readonly(source, Path(f"{source}-wal"), "-wal") as db:
+            assert db.execute("SELECT count(*) FROM t").fetchone() == (1,)
+        assert copies() == []
+    finally:
+        writer.close()
+    # A folder of a live process, or one that is not a copy, stays.
+    assert sorted(p.name for p in (tmp_path / "temp").iterdir()) == sorted(
+        [other.name, running.name]
+    )
