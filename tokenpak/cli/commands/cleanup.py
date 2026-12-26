@@ -566,6 +566,7 @@ def _look_at_guard_history(
     """Legacy TokenPakGuard terminal replay records eligible for confirmed disposal."""
     from tokenpak.proxy.tokenpak_guard import _historical
 
+    _paths._remove_abandoned_copies()
     found: list[Target] = []
     for db_path in _guard_history_db_paths(guard_store=guard_store, extra_stores=extra_stores):
         should_inspect, problem = _may_contain_pending_requests(db_path)

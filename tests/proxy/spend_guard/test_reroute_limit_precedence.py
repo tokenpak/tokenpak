@@ -831,6 +831,9 @@ _ESTIMATED_NO = [
     ["[TPK: cancel estimate=on]"],
     ["[TPK: cancel estimate=on] no"],
     ["[TPK: estimate=on cancel] Go on."],
+    ["[TPK: estimate=on max=900k_tokens] no"],
+    ["[TPK: estimate=on max=$5 allow=session] no"],
+    ["[TPK: estimate=on allow=once bypass=on] no"],
 ]
 # A live hold asks again after other text. An expired one takes it as a new question.
 _ESTIMATES = [(texts, expired) for texts in _ESTIMATED_NO for expired in (False, True)]
@@ -978,6 +981,26 @@ def test_fresh_wrapped_directive_is_stripped_before_a_prefix_transform(rig, monk
         assert response.status_code == 200
         (chosen,) = r.sent
     assert json.loads(chosen)["messages"][-1]["content"] == "[VAULT_CTX] Go on."
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("mode", ["off", "advise", "enforce"])
+@pytest.mark.parametrize("text", ["estimate=on", "estimate=on reroute=skip"])
+def test_an_estimate_saves_no_handoff_and_is_not_sent(rig, monkeypatch, wrapped, mode, text):
+    """A transform moves the directive, and the history is long enough for a pause."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+
+    def prefix(body, _model, _trace):
+        data = json.loads(body)
+        data["messages"][-1]["content"] = "[VAULT_CTX] " + data["messages"][-1]["content"]
+        return json.dumps(data).encode(), 100, 100, 0
+
+    r = rig(prefix)
+    response = r.post(_request(f"[TPK: {text}] Go on."))
+    assert (response.status_code, r.sent, r.holds, r.handoffs) == (200, [], [], [])
+    assert "Nothing was sent." in response.text
 
 
 @pytest.mark.parametrize("mode", ["advise", "enforce"])
