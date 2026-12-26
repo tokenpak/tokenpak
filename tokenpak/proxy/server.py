@@ -3326,9 +3326,32 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # MUST agree on the session key for header-less traffic.
                 _sg_session = _resolve_session_id(self.headers, "")
                 _sg_durable_guard = self._guard_accounting.store is not None
-                if getattr(_sg_mod, "evaluate", None) is not getattr(
+                _sg_wrapped = getattr(_sg_mod, "evaluate", None) is not getattr(
                     _sg_mod, "_DEFAULT_EVALUATE", None
-                ):
+                )
+                if _sg_wrapped:
+                    # An estimate sends nothing, so the built-in guard answers it. A
+                    # replaced one sees the body after a transform can move the directive.
+                    try:
+                        _sg_first = _sg_mod._evaluator_bodies(
+                            body,
+                            _sg_inbound_model,
+                            _sg_session,
+                            dict(self.headers),
+                            config=(
+                                self._guard_accounting.preflight_config
+                                if _sg_durable_guard
+                                else None
+                            ),
+                        )
+                    except Exception as _lookup:
+                        _sg_first = _sg_mod._fail_closed_outcome(_lookup)
+                    if isinstance(_sg_first, _sg_mod.GuardOutcome):
+                        self._write_accounting_block(_sg_first)
+                        return
+                    _sg_first_tip = _sg_first.limits.tip_directive
+                    _sg_wrapped = not (_sg_first_tip and _sg_first_tip.estimate_only)
+                if _sg_wrapped:
                     # Preserve compatibility for callers/tests that explicitly wrap or
                     # stub tokenpak_guard.evaluate / spend_guard.evaluate: invoke their
                     # patched evaluate once in Phase 3 after transforms and DLP.
@@ -4342,7 +4365,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
             # A late replay replaces the request on which the forecast ran.
             # Check the held bytes below, never the approval message.
-            if _is_guard_replay:
+            # An estimate gets no pause, which saves a handoff.
+            if _is_guard_replay or (
+                _sg_ctx is not None
+                and _sg_ctx.tip_directive is not None
+                and _sg_ctx.tip_directive.estimate_only
+            ):
                 _reroute_enforced = _reroute_handoff = None
                 _reroute_response_headers = {}
 

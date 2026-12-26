@@ -559,7 +559,7 @@ def _strip_inbound(
     except Exception as e:
         failure = type(e).__name__
     _log_failure("TIP header parse", failure)
-    return tip_directive, forward_body, reply_at
+    return _estimate_alone(tip_directive), forward_body, reply_at
 
 
 @dataclass(frozen=True)
@@ -592,13 +592,8 @@ class _EvaluatorBodies:
         The final model can find a hold that the inbound model did not see.
         Only the scanned, transformed body and an approved hold are candidates
         for forwarding. The original provides the directive and reply identity.
-        An estimate sends nothing, also without a hold.
         """
-        if self.held is None:
-            tip = self.limits.tip_directive
-            use_control = bool(tip and tip.estimate_only)
-        else:
-            use_control = self.expected is not None or self.local_reply
+        use_control = self.held is not None and (self.expected is not None or self.local_reply)
         return replace(
             self,
             stripped=transformed,
@@ -984,6 +979,7 @@ def resolve_cross_model_hold(
                 inbound_fwd = merged_fwd
                 cross_merged_directive = merged_dir
                 cross_merged_held_blob = held_question
+                tip_directive = _estimate_alone(merged_dir)
             else:
                 tip_directive = None
                 inbound_fwd = ctx.forward_body
@@ -999,7 +995,7 @@ def resolve_cross_model_hold(
                     first, _ = parse_and_strip_tip_header(ctx.raw_body)
                     stripped = ctx.forward_body
                 if first is not None and not first.cancel:
-                    reply_at, tip_directive, inbound_fwd = 0, first, stripped
+                    reply_at, tip_directive, inbound_fwd = 0, _estimate_alone(first), stripped
         except Exception:
             pass
 
@@ -2075,6 +2071,11 @@ def _without_approval(tip: TIPDirective) -> TIPDirective:
     return replace(tip, allow_scope=None, bypass=False, limit_only=True)
 
 
+def _estimate_alone(tip: Optional[TIPDirective]) -> Optional[TIPDirective]:
+    """An estimate changes nothing, so its directive approves nothing. Its limits still count."""
+    return _without_approval(tip) if tip is not None and tip.estimate_only else tip
+
+
 def _estimate_only(tip: Optional[TIPDirective]) -> bool:
     return tip is not None and tip.estimate_only
 
@@ -2103,9 +2104,9 @@ def _one_request_tip(tip: Optional[TIPDirective]) -> bool:
 
     ``allow=15m`` and ``allow=session`` grant persistent approvals and keep
     their own expiry. ``allow=once``, ``bypass`` and a bare ``max=`` ceiling
-    authorize one send.
+    authorize one send. An estimate sends nothing.
     """
-    if tip is None or tip.allow_scope in ("15m", "session"):
+    if tip is None or tip.estimate_only or tip.allow_scope in ("15m", "session"):
         return False
     return bool(
         tip.allow_scope == "once"
