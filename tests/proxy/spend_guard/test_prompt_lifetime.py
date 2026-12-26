@@ -841,12 +841,21 @@ def test_cli_cleanup_guard_history_inventory_and_confirmed_disposal(tmp_path, mo
         reset_schema_cache_for_testing()
 
 
+def without_digest(store, pending_id):
+    """Make the row one of a writer that did not store the digest with the hold."""
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute(
+            "UPDATE pending_requests SET expired_question=NULL WHERE pending_id=?", (pending_id,)
+        )
+
+
 def test_forget_catches_broad_errors_and_oversized_gzip_without_stalling_expiry(store, monkeypatch):
     """Unexpected digest errors or oversized gzip blobs retire cleanly without stalling _expire."""
     from tokenpak.proxy.tokenpak_guard import pending as pending_mod
 
     # 1. Unexpected exception in _Question.from_body retires and erases the row cleanly.
     first = hold(store, session="err-shape", ttl=-1)
+    without_digest(store, first.pending_id)
     original_from_body = pending_mod._Question.from_body
 
     def broken_from_body(body):
@@ -871,6 +880,7 @@ def test_forget_catches_broad_errors_and_oversized_gzip_without_stalling_expiry(
             "UPDATE pending_requests SET raw_request_blob=? WHERE pending_id=?",
             (big_gz, oversized.pending_id),
         )
+    without_digest(store, oversized.pending_id)
     assert store.expire_old() == 2
     row_big = store.get_by_id(oversized.pending_id)
     row_valid = store.get_by_id(valid.pending_id)
@@ -3638,7 +3648,74 @@ def test_a_large_expired_question_still_recognizes_its_merged_reply(store):
             "UPDATE pending_requests SET raw_request_blob=? WHERE pending_id=?",
             (gzip.compress(body, 1), entry.pending_id),
         )
+    without_digest(store, entry.pending_id)
     assert store.expire_old() == 1
     row = store.get_by_id(entry.pending_id)
     assert row.status == "expired" and row._expired_question is not None
+    check_removed(store, entry.pending_id)
+
+
+def stored_digest(store, pending_id):
+    with closing(sqlite3.connect(store.path)) as db:
+        (digest,) = db.execute(
+            "SELECT expired_question FROM pending_requests WHERE pending_id=?", (pending_id,)
+        ).fetchone()
+    return digest
+
+
+@pytest.mark.parametrize("settle", ["consume", "discard", "retire"])
+def test_a_live_hold_with_its_digest_is_live_until_it_is_settled(store, settle):
+    entry = hold(store)
+    assert stored_digest(store, entry.pending_id)
+    live = store.latest_hold("s", model=MODEL, headers=HEADERS)
+    assert (live.status, live._expired_question) == ("pending", None)
+    assert live.raw_request_blob == question()
+    assert getattr(store, settle)(entry.pending_id)
+    assert stored_digest(store, entry.pending_id) is None
+    check_removed(store, entry.pending_id)
+
+
+@pytest.mark.parametrize("body", [b"not json", b"[]", b"{}", b'{"messages":[]}'])
+def test_the_digest_of_a_hold_is_the_one_of_its_expiry(store, body):
+    entries = [
+        store.store(
+            body=body,
+            headers=HEADERS,
+            session_id=session,
+            target_url="",
+            provider="anthropic",
+            model=MODEL,
+            projected_tokens=1,
+            projected_cost_usd=0,
+            ttl_seconds=-1,
+        )
+        for session in ("new", "old")
+    ]
+    without_digest(store, entries[1].pending_id)
+    assert store.expire_old() == 2
+    new, old = (store.get_by_id(entry.pending_id) for entry in entries)
+    assert new.status == old.status == "expired"
+    assert new._expired_question == old._expired_question is not None
+
+
+def test_a_hold_is_stored_when_its_digest_fails(store, monkeypatch):
+    def broken(body):
+        raise KeyError("unexpected shape")
+
+    monkeypatch.setattr(pending._Question, "from_body", staticmethod(broken))
+    entry = hold(store)
+    assert stored_digest(store, entry.pending_id) is None
+    assert store.consume(entry.pending_id).raw_request_blob == question()
+
+
+@pytest.mark.parametrize("status", ["expired", "consumed", "discarded"])
+def test_cleanup_can_dispose_a_hold_that_an_older_version_settled(store, status):
+    """Version 1.38.0 changes the status only. The digest of the newer writer stays."""
+    entry = hold(store, ttl=-1)
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute("UPDATE pending_requests SET status=?", (status,))
+    plan = _historical.preview(store.path)
+    assert set(plan) == {entry.pending_id}
+    assert _historical.dispose(store.path, plan, confirmed=True) == 1
+    assert bool(stored_digest(store, entry.pending_id)) == (status == "expired")
     check_removed(store, entry.pending_id)

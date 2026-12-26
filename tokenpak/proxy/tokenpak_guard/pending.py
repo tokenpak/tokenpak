@@ -171,7 +171,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     _sqlite._truncate_wal_startup(conn)
 
 
-# As much as the proxy accepts by default. A request with images can be this large.
+# For a hold of a writer that did not store the digest of its question. It is as much
+# as the proxy unpacks by default. A request that comes uncompressed can be larger.
 _MAX_EXPIRED_BODY_BYTES = 64 * 1024 * 1024
 
 
@@ -184,16 +185,26 @@ def _decompress_bounded(payload: bytes) -> bytes:
     return body
 
 
+def _question_digest(body: bytes) -> str | None:
+    """The digest that recognizes a late reply, or None when the body has none."""
+    try:
+        return _Question.from_body(body).encode() if body else None
+    except Exception:
+        return None
+
+
 def _forget(conn: sqlite3.Connection, pending_id: str) -> None:
     """Remove replay data at disposition or confirmed historical cleanup.
 
     Retain the two scope headers for principal fencing and grant revocation.
-    Only expired questions need a digest to identify a later merged reply.
+    Only expired questions need a digest to identify a later merged reply. A hold
+    has it since it was stored, whatever its size, and only an older row needs its body.
     Older readers can decode the empty blob and still see the terminal status.
     """
-    status, raw_headers, payload = conn.execute(
+    status, raw_headers, question, payload = conn.execute(
         "SELECT status, CAST(raw_request_headers AS BLOB), "
-        "CASE WHEN status='expired' THEN raw_request_blob END "
+        "CASE WHEN status='expired' THEN expired_question END, "
+        "CASE WHEN status='expired' AND expired_question IS NULL THEN raw_request_blob END "
         "FROM pending_requests WHERE pending_id=?",
         (pending_id,),
     ).fetchone()
@@ -206,18 +217,15 @@ def _forget(conn: sqlite3.Connection, pending_id: str) -> None:
         if isinstance(headers, dict)
         else {}
     )
-    question = None
-    if status == "expired":
+    if payload:
         try:
-            body = _decompress_bounded(payload) if payload else b""
-            if not body:
-                raise ValueError("Empty expired payload")
-            question = _Question.from_body(body).encode()
+            question = _question_digest(_decompress_bounded(payload))
         except Exception:
-            # A damaged, oversized, or unexpected payload must never stall the
-            # expiry sweep; retire the hold so it cannot authorize a late reply.
-            status = "retired"
-            question = None
+            pass
+    if status == "expired" and question is None:
+        # A damaged, oversized, or unexpected payload must never stall the
+        # expiry sweep; retire the hold so it cannot authorize a late reply.
+        status = "retired"
     conn.execute(
         "UPDATE pending_requests SET status=?, raw_request_blob=X'', "
         "raw_request_headers=?, target_url='', held_route='', block_response=NULL, "
@@ -244,7 +252,8 @@ def _close_hold(
         return False
     if (
         conn.execute(
-            "UPDATE pending_requests SET status=? WHERE pending_id=?", (status, pending_id)
+            "UPDATE pending_requests SET status=?, expired_question=NULL WHERE pending_id=?",
+            (status, pending_id),
         ).rowcount
         != 1
     ):
@@ -358,6 +367,7 @@ class PendingStore:
         expires_at = now + ttl_seconds
         request_hash = hash_request(body, model)
         blob = gzip.compress(body, compresslevel=3)
+        question = _question_digest(body)  # used only after the hold has expired
         # Credential headers never touch disk — replay re-applies live auth.
         safe_headers = redact_headers(headers)
         headers_json = _json_output.dumps(safe_headers, default=str)
@@ -405,8 +415,8 @@ class PendingStore:
                         request_hash, provider, model, projected_tokens,
                         projected_cost_usd, raw_request_blob,
                         raw_request_headers, target_url, projected_input_tokens,
-                        status, block_response, held_route)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
+                        status, block_response, held_route, expired_question)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)""",
                 (
                     pending_id,
                     session_id,
@@ -423,6 +433,7 @@ class PendingStore:
                     projected_input_tokens,
                     block_resp,
                     pending.held_route,
+                    question,
                 ),
             )
             if q_hash is not None:
