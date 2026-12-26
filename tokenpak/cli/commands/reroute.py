@@ -11,9 +11,12 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import shlex
 import sys
+import tempfile
 import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
@@ -705,6 +708,28 @@ def _gate_cli_pak_export(
     return "gated", exported, True
 
 
+def _write_new_file(path: str, text: str) -> None:
+    """Write *text* to a new file, complete or not at all. Never replace a file."""
+    target = Path(path)
+    fd, staged = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(staged, target)  # fails when the target exists
+        except FileExistsError:
+            raise
+        except OSError:
+            # A file system without hard links: reserve the name, then replace the empty file.
+            os.close(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            os.replace(staged, target)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(staged)
+
+
 def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
     from tokenpak.protocol._handoff_limits import ExportControlError
     from tokenpak.proxy._handoff_transfer import (
@@ -726,6 +751,16 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     reader_caps_path = getattr(args, "reader_capabilities", None)
     authz_rec_path = getattr(args, "authorization_record", None)
+
+    # Checked before anything is committed. The write itself refuses a file made later.
+    delivers = getattr(args, "retrieve", False) or getattr(args, "confirm", False)
+    if delivers and getattr(args, "out", None) and os.path.lexists(args.out):
+        payload = {"status": "rejected", "reason": "output_exists", "hold_id": hold_id}
+        if as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"{args.out} already exists. Choose a new file for --out.", file=sys.stderr)
+        return 1
 
     if getattr(args, "retrieve", False):
         found = retrieve_committed_transfer(
@@ -765,10 +800,18 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
                     print(f"Transfer export refused ({exc.code}).", file=sys.stderr)
                 return 1
         if out_path:
-            Path(out_path).write_text(
-                json.dumps({"pak": out_pak, "seed_prompt": found.seed_prompt}, indent=2),
-                encoding="utf-8",
-            )
+            try:
+                _write_new_file(
+                    out_path,
+                    json.dumps({"pak": out_pak, "seed_prompt": found.seed_prompt}, indent=2),
+                )
+            except OSError as exc:
+                payload = {"status": "rejected", "reason": "output_failed", "hold_id": hold_id}
+                if as_json:
+                    print(json.dumps(payload, indent=2))
+                else:
+                    print(f"Cannot write {out_path} ({type(exc).__name__}).", file=sys.stderr)
+                return 1
         if as_json:
             out_dict = found.to_dict()
             out_dict["pak"] = out_pak
@@ -862,11 +905,11 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
         if out_path:
 
             def _deliver_file(committed: Any) -> None:
-                Path(out_path).write_text(
+                _write_new_file(
+                    out_path,
                     json.dumps(
                         {"pak": committed.pak, "seed_prompt": committed.seed_prompt}, indent=2
                     ),
-                    encoding="utf-8",
                 )
 
             deliver_fn = _deliver_file

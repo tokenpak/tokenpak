@@ -14,9 +14,13 @@ from tokenpak.proxy._handoff_transfer import (
     preview_held_transfer,
     retrieve_committed_transfer,
 )
-from tokenpak.proxy.tokenpak_guard import _historical, orchestrator
+from tokenpak.proxy.tokenpak_guard import _historical, _sqlite, orchestrator
 from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals
-from tokenpak.proxy.tokenpak_guard.pending import PendingStore, reset_schema_cache_for_testing
+from tokenpak.proxy.tokenpak_guard.pending import (
+    HoldDataError,
+    PendingStore,
+    reset_schema_cache_for_testing,
+)
 from tokenpak.proxy.tokenpak_guard.policy import SpendGuardConfig
 
 MARKER = "synthetic-private-content"
@@ -146,6 +150,36 @@ def test_transfer_during_an_open_read_is_erased_by_the_next_sweep(store):
         assert stored_blob(store, entry.pending_id) == b""
     store.expire_old()
     check_gone(store, entry.pending_id, compressed, "transferred")
+
+
+def test_the_next_sweep_erases_what_another_process_left(store):
+    entry = hold(store)
+    compressed = stored_blob(store, entry.pending_id)
+    with closing(sqlite3.connect(store.path)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM pending_requests").fetchall()
+        assert transfer(store, entry).status == "transferred"
+        # The other process is gone, and with it the note that a purge is due.
+        for handle in _sqlite._HANDLES.values():
+            handle.scrub_pending = False
+    store.expire_old()
+    check_gone(store, entry.pending_id, compressed, "transferred")
+
+
+def test_a_hold_with_the_body_of_another_request_authorizes_nothing(store):
+    entry, other = hold(store), hold(store)
+    blob = gzip.compress(b'{"messages":[{"role":"user","content":"something else"}]}')
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute(
+            "UPDATE pending_requests SET raw_request_blob = ? WHERE pending_id = ?",
+            (blob, entry.pending_id),
+        )
+    with pytest.raises(HoldDataError, match="hash"):
+        store.get_by_id(entry.pending_id)
+    assert store.consume(entry.pending_id) is None
+    assert not ContextApprovals(store.path).consume_held("key", "yes", entry.pending_id)
+    assert stored_blob(store, entry.pending_id) == blob
+    assert store.get_by_id(other.pending_id).status == "pending"
 
 
 @pytest.mark.parametrize("failure", ["generation", "hash", "route", "expiry", "record"])

@@ -281,6 +281,14 @@ def _purge_if_needed(path: Path | str, *, changed: bool) -> str:
     return "deferred_busy"
 
 
+def _wal_has_frames(path: Path | str) -> bool:
+    """Whether the WAL holds bytes, for example those another process could not remove."""
+    try:
+        return os.path.getsize(f"{_key(path)}-wal") > 0
+    except OSError:
+        return False
+
+
 @contextmanager
 def _purge_after(path: Path | str) -> Iterator[None]:
     """After a terminal transaction commits, remove obsolete WAL frames if idle."""
