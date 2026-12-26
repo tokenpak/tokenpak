@@ -594,16 +594,17 @@ def test_mark_unsent_releases_reservation_and_allows_policy_checked_retry(ledger
 
     # Normal policy-checked retry on same operation_id succeeds with fresh reference and new capacity check
     assert ledger.claim(op, reserve=101, ttl=30) == Claim(False, None, "capacity")
-    retry_op = replace(
-        op,
-        destination="dest-b",
-        effective_http_authority="api.openai.com",
-        request_target="/v1/responses",
-    )
-    second = ledger.claim(retry_op, reserve=40, ttl=30)
+    for other in (
+        {"destination": "dest-b"},
+        {"effective_http_authority": "api.openai.com"},
+        {"request_target": "/v1/responses"},
+    ):
+        with pytest.raises(OperationConflict):
+            ledger.claim(replace(op, **other), reserve=40, ttl=30)
+    second = ledger.claim(op, reserve=40, ttl=30)
     assert second.dispatch and second.reference != first.reference
-    assert second.effective_http_authority == "api.openai.com"
-    assert second.request_target == "/v1/responses"
+    assert second.effective_http_authority == "api.anthropic.com"
+    assert second.request_target == "/v1/messages"
     assert ledger.balance() == Balance(100, 40, 0)
     # Historical unsent reference remains intact for audit/reconciliation!
     assert ledger.get_claim(first.reference).status == "unsent"

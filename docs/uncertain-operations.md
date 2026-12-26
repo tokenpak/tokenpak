@@ -18,7 +18,8 @@ The host must identify the caller, project, destination and immutable operation
 ID through a trusted channel. Client headers alone cannot establish any of
 these. Deduplication is keyed by `(caller, project, operation_id)`
 so reroute or failover across providers cannot double-bill the
-same logical operation. Bind the SHA-256 digest of the exact final outbound
+same logical operation. An ID stays bound to its destination, also when the
+first attempt was provably not sent, so another destination then needs a new ID. Bind the SHA-256 digest of the exact final outbound
 request bytes, including any request variation that affects execution. Reusing
 an `operation_id` with a different payload digest raises an explicit
 `OperationConflict` error (never silent replay). Each claim records

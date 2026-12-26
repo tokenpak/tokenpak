@@ -442,6 +442,10 @@ def test_connection_that_never_opens_releases_the_reservation(host, failure):
     host.pool = trusted
     with pytest.raises(OperationConflict), host.send(body=b"other"):
         pytest.fail("the ID stays bound to its request")
+    if url != host.options["url"]:
+        with pytest.raises(OperationConflict), host.send():
+            pytest.fail("the ID stays bound to its destination")
+        host.options["operation_id"] = "new"
     with host.send() as retried:
         assert retried.response.read() == b"answer"
     assert retried.claim.reference != unsent.reference
