@@ -28,6 +28,14 @@ import tokenpak
 from .tools import TOOLS, CompanionState, active_tools, current_session_id
 
 if _TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+    from pathlib import Path
+    from typing import TextIO
+
+    from tokenpak.companion._task_access import Actor, Task, TaskService, TaskSession
+    from tokenpak.companion._task_discovery import SharedSummary, TaskDiscovery
+    from tokenpak.companion._task_evidence import TaskEvidence
+    from tokenpak.companion._task_messages import TaskMessages, UpdateOptions
     from tokenpak.companion.codex._statusline import CodexFooter
 
 _NO_METHOD = -32601
@@ -162,7 +170,14 @@ class _Connection:
     """
 
     def __init__(self, state: CompanionState) -> None:
+        from tokenpak.status.binding import ENV
+
         self._state = state
+        self._discovery: TaskDiscovery | None = None
+        self._messages: TaskMessages | None = None
+        self._closed = False
+        self._aborted = False
+        self._launch_dir = os.environ.get(ENV, "")
         self._footer_on = _footer_offered("")
         self._footer: CodexFooter | None = None
         self._calls: queue.Queue[tuple[int | str, dict[str, Any]] | None] = queue.Queue(
@@ -170,10 +185,166 @@ class _Connection:
         )
         self._worker: threading.Thread | None = None
 
+    def bind_task(
+        self, service: TaskService, task: Task, actor: Actor, version: int
+    ) -> TaskSession:
+        """Bind a trusted service caller separately from the client's JSON-RPC methods."""
+        return service.bind(task, actor, version, current_session=self._session_check(actor))
+
+    def _session_check(self, actor: Actor) -> Callable[[], str]:
+        from tokenpak.status.binding import ENV
+
+        # Ordinary tools also support a shared marker and cached session. A
+        # task binding requires a live marker scoped to this original launch.
+        live = True
+
+        def current_session() -> str:
+            nonlocal live
+            live = (
+                live
+                and bool(self._launch_dir)
+                and os.path.isabs(self._launch_dir)
+                and os.environ.get(ENV) == self._launch_dir
+                and current_session_id() == actor.session
+                and not self._closed
+            )
+            return actor.session if live else ""
+
+        return current_session
+
+    @classmethod
+    def for_discovery(
+        cls,
+        state: CompanionState,
+        service: TaskService,
+        task: Task,
+        actor: Actor,
+        version: int,
+        source: Callable[[], tuple[SharedSummary, ...]],
+        *,
+        independent_review: bool = True,
+    ) -> _Connection:
+        """A dedicated local connection with no access to any personal tool."""
+        from tokenpak.companion._task_discovery import TaskDiscovery
+
+        connection = cls(state)
+        session = connection.bind_task(service, task, actor, version)
+        connection._discovery = TaskDiscovery(session, source, independent_review)
+        return connection
+
+    @classmethod
+    def for_messaging(
+        cls,
+        state: CompanionState,
+        service: TaskService,
+        task: Task,
+        actor: Actor,
+        version: int,
+        source: Callable[[], tuple[SharedSummary, ...]],
+        *,
+        path: Path,
+        recipients: Mapping[str, Actor],
+        presentation: Callable[[str], bool] | None = None,
+        evidence: TaskEvidence | None = None,
+        updates: UpdateOptions | None = None,
+        independent_review: bool = True,
+        store_id: str | None = None,
+        create_if_missing: bool | None = None,
+    ) -> _Connection:
+        """Only the host can create this dedicated local task connection."""
+        from tokenpak.companion._task_discovery import TaskDiscovery
+        from tokenpak.companion._task_messages import TaskMessages
+
+        connection = cls(state)
+        messages = TaskMessages(
+            path,
+            service,
+            task,
+            actor,
+            version,
+            recipients=recipients,
+            current_session=connection._session_check(actor),
+            presentation=presentation,
+            evidence=evidence,
+            updates=updates,
+            store_id=store_id,
+            create_if_missing=create_if_missing,
+        )
+        connection._discovery = TaskDiscovery(messages.mailbox.session, source, independent_review)
+        connection._messages = messages
+        return connection
+
+    def task_update_boundaries(self) -> tuple[str, ...]:
+        """Report only configured local opportunities. No hooks are installed here."""
+        return self._messages.boundaries if self._messages is not None else ()
+
+    def task_hint(self, boundary: str) -> dict | None:
+        """A host pull at a supported boundary, never a wakeup or action clearance."""
+        if self._messages is None:
+            raise PermissionError("Task updates are unavailable")
+        return self._messages.hint(boundary)
+
+    def task_cli(
+        self, argv: list[str], *, stdin: TextIO | None = None, stdout: TextIO | None = None
+    ) -> int:
+        """Run one local command under the same binding as the task tools."""
+        from tokenpak.companion.task_cli import main as task_command
+
+        return task_command(argv, commands=self._messages, stdin=stdin, stdout=stdout)
+
+    def task_digest(self, boundary: str, *, after: str | None = None) -> dict:
+        """Called by the trusted host at start, resume or compaction."""
+        if self._discovery is None:
+            raise PermissionError("Task discovery is unavailable")
+        return self._discovery.digest(boundary, after=after)
+
+    def _answer_task(self, req_id: int | str, method: str, params: dict[str, Any]) -> None:
+        from tokenpak.companion._task_discovery import TOOLS as discovery_tools
+
+        tools = list(discovery_tools)
+        if self._messages is not None:
+            tools.extend(self._messages.tools)
+
+        if method == "initialize":
+            _handle_initialize(req_id, params, False)
+        elif method == "ping":
+            _reply(req_id, {})
+        elif method == "tools/list":
+            _reply(req_id, {"tools": tools})
+        elif method == "tools/call" and self._discovery is not None:
+            name = params.get("name")
+            args = params.get("arguments", {})
+            if not isinstance(name, str) or name not in {tool["name"] for tool in tools}:
+                _refuse(req_id, _NO_METHOD, "Unknown task tool")
+                return
+            if not isinstance(args, dict):
+                _refuse(req_id, _BAD_PARAMS, "Invalid task arguments")
+                return
+            try:
+                if name in {tool["name"] for tool in discovery_tools}:
+                    result = self._discovery.call(name, args)
+                elif self._messages is not None and params.keys() <= {"name", "arguments", "_meta"}:
+                    result = self._messages.call(name, args)
+                else:
+                    raise ValueError("Invalid task arguments")
+                text = json.dumps(result)
+            except Exception:
+                # Never reflect data, internal paths or audit errors to a client.
+                _refuse(req_id, _INTERNAL_ERROR, "Task context unavailable")
+                return
+            _reply(req_id, {"content": [{"type": "text", "text": text}]})
+        else:
+            _refuse(req_id, _NO_METHOD, "Unknown task method")
+
     def receive(self, line: bytes | str) -> None:
         """Handle one line of stdin. A wrong line never ends the server."""
         try:
-            request = json.loads(line)
+            if self._messages is not None:
+                from tokenpak.companion._task_messages import load_request
+
+                request = load_request(line)
+            else:
+                request = json.loads(line)
         except (ValueError, RecursionError):  # Also a number with too many digits.
             # Request text and parser exception details may contain private content.
             print("tokenpak-companion-mcp JSON parse error", file=sys.stderr, flush=True)
@@ -206,13 +377,27 @@ class _Connection:
             )
             _refuse(req_id, _INTERNAL_ERROR, "Internal error")
 
-    def close(self) -> None:
-        """Wait for the calls that the client sent before it closed stdin."""
-        if self._worker is not None:
+    def close(self, *, wait: bool = True) -> None:
+        """Drain calls at EOF. A broken or interrupted input must not block shutdown."""
+        self._closed = True
+        if self._worker is None:
+            return
+        if wait:
             self._calls.put(None)
             self._worker.join()
+        else:
+            # Wake an idle daemon. A full queue already wakes it, and the
+            # worker will exit before handling the next call.
+            self._aborted = True
+            try:
+                self._calls.put_nowait(None)
+            except queue.Full:
+                pass
 
     def _answer(self, req_id: int | str, method: str, params: dict[str, Any]) -> None:
+        if self._discovery is not None:
+            self._answer_task(req_id, method, params)
+            return
         if method == "initialize":
             client = params.get("clientInfo")
             name = client.get("name") if isinstance(client, dict) else None
@@ -252,6 +437,8 @@ class _Connection:
 
     def _run_calls(self) -> None:
         while (call := self._calls.get()) is not None:
+            if self._aborted:
+                return
             req_id, params = call
             try:
                 _handle_tools_call(req_id, params, self._state)
@@ -280,12 +467,16 @@ class _Connection:
 def main() -> None:
     """MCP server main loop — read JSON-RPC from stdin, dispatch, respond."""
     connection = _Connection(CompanionState())
-    print(f"tokenpak-companion-mcp v{tokenpak.__version__} ready", file=sys.stderr, flush=True)
+    try:
+        print(f"tokenpak-companion-mcp v{tokenpak.__version__} ready", file=sys.stderr, flush=True)
 
-    # The protocol is UTF-8. The text mode of Windows would read it as cp1252.
-    for line in getattr(sys.stdin, "buffer", sys.stdin):
-        if line.strip():
-            connection.receive(line)
+        # The protocol is UTF-8. The text mode of Windows would read it as cp1252.
+        for line in getattr(sys.stdin, "buffer", sys.stdin):
+            if line.strip():
+                connection.receive(line)
+    except BaseException:
+        connection.close(wait=False)
+        raise
     connection.close()
 
 

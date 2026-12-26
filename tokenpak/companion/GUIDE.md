@@ -448,7 +448,7 @@ cost estimation and budget enforcement out-of-band in all profiles.
 | `load_pak` | Load one or more Paks from prior sessions. Use `session_ids` with `include_journal` to retrieve related context together; omit IDs to list available Paks. |
 | `load_capsule` | Deprecated legacy alias of `load_pak` — same behavior and parameters. Kept so existing configs and hooks continue to work. |
 | `prune_context` | Compress verbose text (large tool outputs, error logs) by keeping the beginning and end and eliding the middle. Default target: 2,000 tokens. |
-| `journal_read` | Read journal entries for the current or a named session. Omit `session_id` to list recent sessions with stats. |
+| `journal_read` | Read a named session journal. An omitted or empty `session_id` reads the current session, or lists recent sessions with stats when unbound. |
 | `journal_write` | Save a note, decision, or milestone to the current session journal for recall in future sessions. |
 | `session_info` | Return companion version, session ID, call count, config summary, and session cost/request counts. |
 | `vault_search` | Search indexed vault blocks with BM25 and return block IDs, relevance scores, paths, and token metadata. |
