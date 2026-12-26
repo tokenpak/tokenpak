@@ -684,7 +684,11 @@ class NativeApproval:
 
 @dataclass(frozen=True)
 class LaunchRequest:
-    """Input to :meth:`HarnessAdapter.launch_plan` for one wrapped invocation."""
+    """Input to :meth:`HarnessAdapter.launch_plan` for one wrapped invocation.
+
+    ``proxy_url`` asks the adapter to route this launch. The launcher leaves it
+    empty when the user has a gateway of their own, so that gateway is kept.
+    """
 
     proxy_url: str
     launch_id: str
