@@ -47,6 +47,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Optional
 
+from tokenpak import _json_output
 from tokenpak.proxy.safe_log import log_safely
 
 from .approvals import ContextApprovals, ReplyClaimLost, scope_key
@@ -97,6 +98,7 @@ from .usage_anchor import project_or_none, reply_start
 if TYPE_CHECKING:
     from .request_accounting import RequestAccounting
     from .rolling_caps import CapBreach
+    from .usage_anchor import Projection
 
 _log = logging.getLogger(__name__)
 
@@ -127,8 +129,7 @@ _EXPIRE_SWEEP_LOCK = threading.Lock()
 _LAST_EXPIRE_SWEEP = 0.0
 
 
-def _estimate_anchored(body: bytes, model: str, session_id: str):
-    projection = project_or_none(body, model, session_id)
+def _estimate_anchored(body: bytes, model: str, projection: "Projection | None") -> RiskEstimate:
     return (
         run_estimate(body, model, projection=projection)
         if projection
@@ -820,7 +821,7 @@ def prepare_inbound(
         return InboundGuardResult(
             outcome=GuardOutcome(
                 kind="block",
-                response_body=build_block(_synthetic_decision(recent), recent),
+                response_body=_repeat_block(recent),
                 http_status=402,
                 pending_id=recent.pending_id,
                 audit_event="anti_loop_hit",
@@ -1126,6 +1127,8 @@ def _refuse_rolling_cap(
     breach: "CapBreach",
     est: RiskEstimate,
     tip: Optional[TIPDirective],
+    *,
+    prior_count: int | None = None,
 ) -> GuardOutcome:
     """Audit and return the refusal of a rolling cap."""
     from .block_response import build_rolling_cap_block
@@ -1141,9 +1144,16 @@ def _refuse_rolling_cap(
         projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
         tip=tip,
     )
+    # Keep the 1-arg call when neither an allowance nor a prior count exists so
+    # callers or tests that stub ``build_rolling_cap_block(breach)`` remain compatible.
+    response_body = (
+        build_rolling_cap_block(breach, risk=est, prior_count=prior_count)
+        if est.unreadable_input_tokens or prior_count is not None
+        else build_rolling_cap_block(breach)
+    )
     return GuardOutcome(
         kind="block",
-        response_body=build_rolling_cap_block(breach),
+        response_body=response_body,
         http_status=402,
         decision=PreflightDecision(
             decision="block", reason=reason, requires_approval=False, risk=est
@@ -1158,6 +1168,8 @@ def _refuse_limit(
     decision: PreflightDecision,
     est: RiskEstimate,
     tip: Optional[TIPDirective],
+    *,
+    prior_count: int | None = None,
 ) -> GuardOutcome:
     """Audit and return the refusal of a hard stop or of a cap without approval."""
     hard = decision.decision == "hard_block"
@@ -1174,7 +1186,9 @@ def _refuse_limit(
     )
     return GuardOutcome(
         kind=kind,
-        response_body=build_hard_block(decision) if hard else build_block(decision),
+        response_body=build_hard_block(decision, prior_count=prior_count)
+        if hard
+        else build_block(decision, prior_count=prior_count),
         http_status=402,
         decision=decision,
         audit_event=kind,
@@ -1269,12 +1283,15 @@ def mandatory_refusal(
 
     est: Optional[RiskEstimate] = None
     decision: Optional[PreflightDecision] = None
+    prior_count: int | None = None
     if ctx is not None and ctx.cfg.enabled:
         from ._context_window import get_model_max_context
         from .rolling_caps import _preview_rolling_caps
 
         cfg, tip = ctx.cfg, ctx.tip_directive
-        est = _estimate_anchored(final_body, final_model, ctx.session_id)
+        projection = project_or_none(final_body, final_model, ctx.session_id)
+        est = _estimate_anchored(final_body, final_model, projection)
+        prior_count = projection.counted_tokens if projection else None
         breach = None
         try:
             cap_check = _rolling_cap_check(cfg, ctx.headers, est)
@@ -1285,7 +1302,9 @@ def mandatory_refusal(
             if fault is not None:
                 return fault
         if breach is not None:
-            return _refuse_rolling_cap(cfg, ctx.session_id, breach, est, tip)
+            return _refuse_rolling_cap(
+                cfg, ctx.session_id, breach, est, tip, prior_count=prior_count
+            )
         running = 0.0
         if cfg.session_block_cost_usd > 0:
             try:
@@ -1303,7 +1322,7 @@ def mandatory_refusal(
         if decision.decision == "hard_block" or (
             decision.decision == "block" and not decision.requires_approval and not estimate_only
         ):
-            return _refuse_limit(cfg, ctx.session_id, decision, est, tip)
+            return _refuse_limit(cfg, ctx.session_id, decision, est, tip, prior_count=prior_count)
         if estimate_only:
             return None  # Admission answers with the estimate and sends nothing.
     refusal = accounting.admit(
@@ -1313,6 +1332,7 @@ def mandatory_refusal(
         headers,
         precomputed_estimate=est,
         precomputed_decision=decision,
+        prior_count=prior_count,
         preview=True,
     )
     if refusal is None:
@@ -1458,7 +1478,7 @@ def _admit_final(
             )
             return GuardOutcome(
                 kind="block",
-                response_body=build_block(_synthetic_decision(recent), recent),
+                response_body=_repeat_block(recent),
                 http_status=402,
                 pending_id=recent.pending_id,
                 audit_event="anti_loop_hit",
@@ -1509,7 +1529,9 @@ def _admit_final(
     forward_body = eval_body
     body = ctx.raw_body
     try:
-        est = _estimate_anchored(forward_body, model, session_id)
+        projection = project_or_none(forward_body, model, session_id)
+        est = _estimate_anchored(forward_body, model, projection)
+        prior_count = projection.counted_tokens if projection else None
     except Exception as e:
         from . import _fail_closed_outcome
 
@@ -1568,7 +1590,9 @@ def _admit_final(
                 **cap_check, session_id=session_id
             )
             if breach is not None:
-                return _refuse_rolling_cap(cfg, session_id, breach, est, tip_directive)
+                return _refuse_rolling_cap(
+                    cfg, session_id, breach, est, tip_directive, prior_count=prior_count
+                )
     except Exception as e:
         # The rolling-caps engine itself fails closed on unmeasurable
         # usage, so reaching here means a genuine bug in the cap wiring.
@@ -1643,7 +1667,7 @@ def _admit_final(
             )
             return GuardOutcome(
                 kind="estimate",
-                response_body=build_estimate(est),
+                response_body=build_estimate(est, prior_count=prior_count),
                 http_status=200,
                 decision=decision,
                 audit_event="estimate",
@@ -1827,12 +1851,16 @@ def _admit_final(
         # ── Hard-block → return immediately, no pending stored
         if decision.decision == "hard_block":
             _cancel_admission()
-            return _refuse_limit(cfg, session_id, decision, est, tip_directive)
+            return _refuse_limit(
+                cfg, session_id, decision, est, tip_directive, prior_count=prior_count
+            )
 
         # ── Block → store pending atomically, return block JSON
         _cancel_admission()  # blocked requests never reach the provider
         if not decision.requires_approval:
-            return _refuse_limit(cfg, session_id, decision, est, tip_directive)
+            return _refuse_limit(
+                cfg, session_id, decision, est, tip_directive, prior_count=prior_count
+            )
         if scope_replay is not None:
             # An approval outside this band's scope leaves the original hold
             # available for a one-request approval, without adding another row.
@@ -1850,23 +1878,16 @@ def _admit_final(
             )
             return GuardOutcome(
                 kind="block",
-                response_body=build_block_subagent(decision, grant_helps)
+                response_body=build_block_subagent(decision, grant_helps, prior_count=prior_count)
                 if subagent
-                else build_block_session_identity_unavailable(decision),
+                else build_block_session_identity_unavailable(decision, prior_count=prior_count),
                 http_status=402,
                 decision=decision,
                 audit_event="block",
             )
 
         def _build_hold_response(pending_obj: PendingRequest) -> bytes:
-            resp = build_block(decision, pending_obj)
-            if earlier_hold_expired:
-                payload = json.loads(resp)
-                payload["error"]["message"] = (
-                    "The earlier hold expired and this request grew by more than 10% of the model context window. Review this new estimate and reply yes to approve this request."
-                )
-                resp = json.dumps(payload).encode()
-            return resp
+            return build_block(decision, pending_obj, prior_count=prior_count)
 
         store_failure = ""
         try:
@@ -1931,7 +1952,7 @@ def _admit_final(
             )
             return GuardOutcome(
                 kind="block",
-                response_body=build_block_store_unavailable(decision),
+                response_body=build_block_store_unavailable(decision, prior_count=prior_count),
                 http_status=402,
                 decision=decision,
                 audit_event="block",
@@ -2063,6 +2084,22 @@ def _one_request_tip(tip: Optional[TIPDirective]) -> bool:
         or tip.max_cost_usd is not None
         or tip.max_tokens is not None
     )
+
+
+def _repeat_block(recent: PendingRequest) -> bytes:
+    """Preserve a live hold's breakdown without estimating the request again."""
+    decision = _synthetic_decision(recent)
+    if recent.status == "pending" and recent.block_response:
+        try:
+            payload = json.loads(recent.block_response)
+            error = payload["error"]
+            if isinstance(error, dict) and "input_breakdown" in error:
+                error["reason"] = decision.reason
+                error["threshold_hit"] = decision.threshold_hit
+                return _json_output.dumps(payload).encode()
+        except (AttributeError, ValueError, KeyError, TypeError, RecursionError):
+            pass  # A missing or invalid cached explanation must never undo the block.
+    return build_block(decision, recent)
 
 
 def _synthetic_decision(recent: PendingRequest) -> PreflightDecision:
