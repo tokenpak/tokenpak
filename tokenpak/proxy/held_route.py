@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping, MutableMapping
 from contextlib import suppress
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from tokenpak.proxy.circuit_breaker import provider_from_url
@@ -22,6 +23,9 @@ from tokenpak.proxy.url_credentials import (
     credential_kinds,
     without_credentials,
 )
+
+if TYPE_CHECKING:
+    from tokenpak.proxy.tokenpak_guard.orchestrator import InboundGuardContext
 
 
 def describe(sent_url: str, target_url: str, headers: Mapping[str, str]) -> str:
@@ -160,6 +164,14 @@ def _place(destination: str) -> str:
     host = urlsplit(destination).hostname or "an unknown host"
     provider = provider_from_url(destination)
     return host if provider in (host, "unknown") else f"{provider} ({host})"
+
+
+def _refuse_replay_route(context: InboundGuardContext, route: str) -> GuardOutcome | None:
+    """:func:`refuse_other_route` for a replay. An estimate goes nowhere and drops no hold."""
+    held, tip = context.scope_replay, context.tip_directive
+    if held is None or (tip is not None and tip.estimate_only):
+        return None
+    return refuse_other_route(held, route, context.cfg.audit_db_path)
 
 
 def refuse_other_route(held: PendingRequest, route: str, audit_db_path: str) -> GuardOutcome | None:
