@@ -4209,6 +4209,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                         _cross_next,
                                         _sg_ctx.cross_merged_held_blob,
                                         allow_mid_earlier=_sg_ctx.cross_flat_allow_mid_earlier,
+                                        allow_empty_tail=True,
                                     )
                                     if (
                                         _sg_ctx.cross_flat_offset > 0
@@ -4216,17 +4217,22 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     )
                                     else 0
                                 )
-                                if _hist_pending:
+                                _hist_removed_keys: set[tuple[int, tuple[Any, ...]]] = set()
+                                if _sg_ctx.cross_flat_offset > 0:
                                     _hist_cleaned, _hist_removed = (
-                                        _cross_strip_history(_cross_next, _tx_flat)
+                                        _cross_strip_history(
+                                            _cross_next, _tx_flat, allow_empty_tail=True
+                                        )
                                         if _tx_flat > 0
                                         else (None, ())
                                     )
-                                    _hist_removed_keys = {
-                                        (_rslot, _cross_dir_id(_rdir))
-                                        for _rslot, _rdir in _hist_removed
-                                    }
-                                    if _hist_cleaned is None or any(
+                                    if _hist_cleaned is not None:
+                                        _cross_next = _hist_cleaned
+                                        _hist_removed_keys = {
+                                            (_rslot, _cross_dir_id(_rdir))
+                                            for _rslot, _rdir in _hist_removed
+                                        }
+                                    if _hist_pending and any(
                                         (_slot, _cross_dir_id(_dir)) not in _hist_removed_keys
                                         for _slot, _dir in _hist_pending
                                     ):
@@ -4240,7 +4246,26 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                             target_url,
                                         )
                                         return
-                                    _cross_next = _hist_cleaned
+                                    # Do not strip interior final-message controls twice when
+                                    # _cross_strip_history already removed them.
+                                    if _hist_removed_keys:
+                                        _last_pending = [
+                                            (_slot, _dir)
+                                            for _slot, _dir in _last_pending
+                                            if (_slot, _cross_dir_id(_dir))
+                                            not in _hist_removed_keys
+                                        ]
+                                elif _hist_pending:
+                                    self._write_guard_outcome(
+                                        _fail_closed_outcome(
+                                            ValueError(
+                                                "could not safely strip merged control directive from transformed body"
+                                            )
+                                        ),
+                                        body,
+                                        target_url,
+                                    )
+                                    return
                                 if _last_pending:
                                     _tx_at = (
                                         _cross_reply_start(

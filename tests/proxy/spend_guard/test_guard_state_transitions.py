@@ -2390,3 +2390,621 @@ def test_dr2_r25_p8_historical_lookup_hashes_incoming_attachment_once(
     assert counts["big"] == 1, (
         f"expected 1 incoming attachment hash across 64 offsets, got {counts['big']}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Codex DR-2 Round 26 regressions (3 P1 + 4 P2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r26_p1_split_cancel_with_detail_records_question_boundary(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, reservations: str
+):
+    """R26 P1-1: Cancelling A with [A] -> [detail, no] records offset 1 so [A] -> [yes] preserves B."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    r = rig()
+    model = "gpt-4o"
+    req_a = _request("Split detail cancel hold A.", model=model)
+    pid_a = _error(r.post(req_a))["pending_id"]
+
+    split_cancel = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *req_a["messages"],
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "detail"},
+                    {"type": "text", "text": "no"},
+                ],
+            },
+        ],
+    }
+    assert r.post(split_cancel).status_code == 200
+    assert r.sent == []
+
+    req_b = _request("Unrelated replacement hold B after detail cancel.", model=model)
+    pid_b = _error(r.post(req_b))["pending_id"]
+    assert pid_b != pid_a
+
+    split_yes = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [*req_a["messages"], {"role": "user", "content": "yes"}],
+    }
+    resp = r.post(split_yes)
+    assert resp.status_code == 402
+    assert r.sent == []
+    rows = {item[0]: item[2] for item in _pending_rows(r, model)}
+    assert rows == {pid_a: "discarded", pid_b: "pending"}
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r26_p2_recovered_split_directive_loses_approval_and_grant_authority(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, reservations: str
+):
+    """R26 P1-2: Recovered split [A] -> [[TPK: allow=*] ...] never consumes B or creates a grant."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    # Part A: With unrelated hold B active, split allow=once must reprompt and keep B pending.
+    r = rig()
+    model = "gpt-4o"
+    req_a = _request("Cancelled hold A for split directive test.", model=model)
+    pid_a = _error(r.post(req_a))["pending_id"]
+    cancel_a = _merged_blocks_request(req_a["messages"][-1]["content"], "no", model=model)
+    assert r.post(cancel_a).status_code == 200
+
+    req_b = _request("Active unrelated hold B.", model=model)
+    pid_b = _error(r.post(req_b))["pending_id"]
+
+    split_allow_once = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *req_a["messages"],
+            {"role": "user", "content": "[TPK: allow=once] Please draft report A."},
+        ],
+    }
+    resp = r.post(split_allow_once)
+    assert resp.status_code == 402
+    assert r.sent == []
+    rows = {item[0]: item[2] for item in _pending_rows(r, model)}
+    assert rows == {pid_a: "discarded", pid_b: "pending"}
+
+    # Part B: Without hold B, split allow=session must NOT create a persistent session grant.
+    assert r.post(_reply_msg("no", model)).status_code == 200
+    split_allow_session = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *req_a["messages"],
+            {"role": "user", "content": "[TPK: allow=session] Please draft report A."},
+        ],
+    }
+    resp_sess = r.post(split_allow_session)
+    assert resp_sess.status_code == 402
+    assert r.sent == []
+    assert r.rows("context_approvals", "scope_key") == []
+    # Cancel that new hold and verify a fresh unrelated request is still held (no grant exists).
+    assert r.post(_reply_msg("no", model)).status_code == 200
+    unrelated = _request("Fresh unrelated request verifying no session grant.", model=model)
+    assert r.post(unrelated).status_code == 402
+    assert r.sent == []
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("kind", ["media_image", "two_text_blocks"])
+def test_dr2_r26_p3_legacy_d49e1636_supersession_across_split_representations(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, kind: str
+):
+    """R26 P1-3: d49e1636 media: and multi-block text supersession rows block split [A] -> [yes]."""
+    from tokenpak.proxy.tokenpak_guard._transition import media_lead_turn
+    from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
+    from tokenpak.proxy.tokenpak_guard.intent import approval_turn
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    r = rig()
+    model = "gpt-4o"
+    if kind == "media_image":
+        img_a = {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "QUJDRA=="},
+        }
+        img_b = {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "WFlZWg=="},
+        }
+        req_a = {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "x" * 40_000},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": [img_a]},
+            ],
+        }
+        req_b = {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "x" * 40_000},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": [img_b]},
+            ],
+        }
+        merged_cancel_a = {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [
+                *req_a["messages"][:-1],
+                {"role": "user", "content": [img_a, {"type": "text", "text": "no"}]},
+            ],
+        }
+        legacy_offset = 1
+    else:
+        req_a = {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "x" * 40_000},
+                {"role": "assistant", "content": "ok"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Part one of question A."},
+                        {"type": "text", "text": "Part two of question A."},
+                    ],
+                },
+            ],
+        }
+        req_b = _request("Unrelated replacement hold B for two-block text.", model=model)
+        merged_cancel_a = {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [
+                *req_a["messages"][:-1],
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Part one of question A."},
+                        {"type": "text", "text": "Part two of question A."},
+                        {"type": "text", "text": "no"},
+                    ],
+                },
+            ],
+        }
+        legacy_offset = 2
+
+    pid_a = _error(r.post(req_a))["pending_id"]
+    store = PendingStore(str(r.dir / "guard.db"))
+    hold_a = store.get_by_id(pid_a)
+    assert hold_a is not None
+    raw_cancel = json.dumps(merged_cancel_a).encode()
+    # Exact d49e1636 cancellation supersession + answer format.
+    legacy_lead = (
+        media_lead_turn(raw_cancel) if kind == "media_image" else approval_turn(raw_cancel, 0)
+    )
+    assert legacy_lead
+    legacy_reply = f"reply:{approval_turn(raw_cancel, legacy_offset)}"
+    legacy_answer = (legacy_reply, f"{legacy_reply}:{approval_turn(hold_a.raw_request_blob)}")
+    approvals = ContextApprovals(store.path)
+    approvals.cancel_hold(
+        scope_key(hold_a.session_id, "", {}),
+        scope_key(hold_a.session_id, model, {}),
+        session_id=hold_a.session_id,
+        pending_id=pid_a,
+        revoke=True,
+        superseded_lead=(legacy_lead, legacy_offset),
+        answer=legacy_answer,
+    )
+
+    pid_b = _error(r.post(req_b))["pending_id"]
+    assert pid_b != pid_a
+
+    split_yes_a = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [*req_a["messages"], {"role": "user", "content": "yes"}],
+    }
+    retry = r.post(split_yes_a)
+    assert retry.status_code == 402
+    assert r.sent == []
+    rows = {item[0]: item[2] for item in _pending_rows(r, model)}
+    assert rows == {pid_a: "discarded", pid_b: "pending"}
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("expired", [False, True], ids=["active_hold", "expired_hold"])
+def test_dr2_r26_p4_cross_model_bare_estimate_succeeds(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, expired: bool
+):
+    """R26 P2-1: Cross-model mini->4o bare estimate [max=1k Q] -> [[TPK: estimate=on]] returns 200 estimate."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, target_model="gpt-4o"))
+    hold_req = _request("[TPK: max=1k_tokens] Cross-model bare estimate report.", model="gpt-4o")
+    pid = _error(r.post(hold_req))["pending_id"]
+    if expired:
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+            db.execute(
+                "UPDATE pending_requests SET expires_at = ? WHERE pending_id = ?",
+                (time.time() - 60, pid),
+            )
+            db.commit()
+
+    db_path = r.dir / "guard.db"
+    before = _table_snapshot(db_path)
+
+    active["on"] = True
+    # Test both [max=1k Q] -> [[TPK: estimate=on]] and stripped [Q] -> [[TPK: estimate=on]].
+    plain_q_msgs = [
+        *hold_req["messages"][:-1],
+        {"role": "user", "content": "Cross-model bare estimate report."},
+    ]
+    for lead_msgs in (hold_req["messages"], plain_q_msgs):
+        split_est = {
+            "model": "gpt-4o-mini",
+            "max_tokens": 64,
+            "messages": [
+                *lead_msgs,
+                {"role": "user", "content": "[TPK: estimate=on]"},
+            ],
+        }
+        resp = r.post(split_est)
+        assert resp.status_code == 200, resp.text[:300]
+        assert resp.headers.get("X-TokenPak-Guard") == "estimate"
+        assert r.sent == []
+        assert _table_snapshot(db_path) == before
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("capped", [True, False], ids=["capped_402", "uncapped_200"])
+def test_dr2_r26_p5_cross_model_historical_cleanup_strips_interior_once(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, reservations: str, capped: bool
+):
+    """R26 P2-2: Switched [Q] -> [detail, [TPK: allow=once] go, Translate] never double-strips interior controls."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, target_model="gpt-4o"))
+    lead_text = (
+        "[TPK: max=1k_tokens] Cross-model interior strip report."
+        if capped
+        else "Cross-model interior strip plain report."
+    )
+    hold_req = _request(lead_text, model="gpt-4o")
+    pid = _error(r.post(hold_req))["pending_id"]
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        db.execute(
+            "UPDATE pending_requests SET expires_at = ? WHERE pending_id = ?",
+            (time.time() - 60, pid),
+        )
+        db.commit()
+
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+    active["on"] = True
+    req = {
+        "model": "gpt-4o-mini",
+        "max_tokens": 64,
+        "messages": [
+            *hold_req["messages"],
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "detail"},
+                    {"type": "text", "text": "[TPK: allow=once] go"},
+                    {"type": "text", "text": "Translate"},
+                ],
+            },
+        ],
+    }
+    resp = r.post(req)
+    if capped:
+        assert resp.status_code == 402
+        err = _error(resp)
+        assert err.get("type") != "tokenpak_spend_guard_state_unavailable", err
+        assert err.get("reason") == "projected_exceeds_tip_ceiling" or "max=" in str(err)
+        assert r.sent == []
+    else:
+        assert resp.status_code == 200, resp.text[:300]
+        assert len(r.sent) == 1
+        assert b"[TPK:" not in r.sent[0]
+
+
+def test_dr2_r26_p6_largest_matching_offset_across_mixed_formats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """R26 P2-3: resolve_superseded_flat_offset picks max offset across formats & skips lower legacy work."""
+    import hashlib
+
+    from tokenpak.proxy.tokenpak_guard._transition import (
+        legacy_a893_modality_identity,
+        modality_turn_identity,
+        resolve_superseded_flat_offset,
+    )
+    from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
+
+    approvals = ContextApprovals(tmp_path / "guard.db")
+    sess = "mixed-fmt-sess"
+    sess_key = scope_key(sess, "", {})
+    body = json.dumps(
+        {
+            "model": "gpt-4o",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Question A"},
+                        {"type": "text", "text": "Follow-up B"},
+                        {"type": "text", "text": "Reply C"},
+                    ],
+                }
+            ],
+        }
+    ).encode()
+
+    # 1) m2: matches offset 1, a893e533 matches offset 2 -> MUST return 2 (largest offset!).
+    approvals.mark_superseded_lead(sess_key, modality_turn_identity(body, up_to_trailing_part=1), 1)
+    approvals.mark_superseded_lead(
+        sess_key, legacy_a893_modality_identity(body, up_to_trailing_part=2), 2
+    )
+    assert resolve_superseded_flat_offset(approvals, sess, {}, body, "") == 2
+
+    # 2) m2: matches offset 2, a893e533 at offset 1 -> returns 2 with ZERO legacy a893 hashing.
+    sess2 = "mixed-fmt-sess-2"
+    sess_key2 = scope_key(sess2, "", {})
+    big_data = "B" * (512 * 1024)
+    big_body = json.dumps(
+        {
+            "model": "gpt-4o",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": big_data,
+                            },
+                        }
+                    ],
+                },
+                {"role": "assistant", "content": "ok"},
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": f"blk-{i}"} for i in range(70)],
+                },
+            ],
+        }
+    ).encode()
+    # Seed 64 bare 182bd345 offsets with offset 64 matching -> 1 large SHA-256 update only!
+    for i in range(1, 64):
+        approvals.mark_superseded_lead(
+            sess_key2, hashlib.sha256(f"bare-unmatched-{i}".encode()).hexdigest(), i
+        )
+    bare_182_match = modality_turn_identity(big_body, up_to_trailing_part=64).removeprefix("m2:")
+    approvals.mark_superseded_lead(sess_key2, bare_182_match, 64)
+
+    orig_sha256 = hashlib.sha256
+    large_updates = {"n": 0}
+
+    class _CountingHash:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def update(self, data):
+            if len(data) >= 256 * 1024:
+                large_updates["n"] += 1
+            return self._inner.update(data)
+
+        def copy(self):
+            return _CountingHash(self._inner.copy())
+
+        def digest(self):
+            return self._inner.digest()
+
+        def hexdigest(self):
+            return self._inner.hexdigest()
+
+    monkeypatch.setattr(hashlib, "sha256", lambda *a, **k: _CountingHash(orig_sha256(*a, **k)))
+    assert resolve_superseded_flat_offset(approvals, sess2, {}, big_body, "") == 64
+    assert large_updates["n"] == 1, f"expected 1 large SHA-256 update, got {large_updates['n']}"
+
+
+def test_dr2_r26_p7_historical_pagination_uses_index_without_temp_btree(tmp_path: Path):
+    """R26 P2-4: Historical lookup avoids USE TEMP B-TREE FOR ORDER BY and scales linearly (no schema change)."""
+    import gzip
+
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+    db_path = tmp_path / "guard.db"
+    store = PendingStore(str(db_path))
+    store.get_by_id("init")  # ensure schema
+
+    with closing(sqlite3.connect(db_path)) as db:
+        q_meta = (
+            "EXPLAIN QUERY PLAN "
+            "SELECT rowid, created_at, raw_request_headers "
+            "FROM pending_requests "
+            "WHERE session_id = ? AND status IN ('discarded', 'consumed', 'expired')"
+        )
+        q_blob = (
+            "EXPLAIN QUERY PLAN "
+            "SELECT rowid, raw_request_blob FROM pending_requests WHERE rowid IN (?,?,?)"
+        )
+        plan_meta = " | ".join(str(r[3]) for r in db.execute(q_meta, ("s",)).fetchall())
+        plan_blob = " | ".join(str(r[3]) for r in db.execute(q_blob, (1, 2, 3)).fetchall())
+        assert "TEMP B-TREE" not in plan_meta.upper(), plan_meta
+        assert "TEMP B-TREE" not in plan_blob.upper(), plan_blob
+        assert "idx_pending_session" in plan_meta, plan_meta
+
+        # Functional check across 80 rows with tied created_at timestamps: oldest row still found.
+        target_blob = json.dumps(
+            {"model": "gpt-4o", "messages": [{"role": "user", "content": "Oldest tied hold"}]}
+        ).encode()
+        now = time.time() - 500
+        db.execute(
+            "INSERT INTO pending_requests ("
+            "pending_id, session_id, created_at, expires_at, request_hash, "
+            "provider, model, projected_tokens, projected_cost_usd, "
+            "raw_request_blob, raw_request_headers, target_url, status, held_route"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "oldest-tied",
+                "tied-sess",
+                now,
+                now + 60,
+                "h-old",
+                "openai",
+                "gpt-4o",
+                1000,
+                0.01,
+                gzip.compress(target_blob),
+                "{}",
+                "https://api.openai.com/v1/chat/completions",
+                "consumed",
+                "",
+            ),
+        )
+        for i in range(80):
+            other_blob = json.dumps(
+                {"model": "gpt-4o", "messages": [{"role": "user", "content": f"Newer {i}"}]}
+            ).encode()
+            db.execute(
+                "INSERT INTO pending_requests ("
+                "pending_id, session_id, created_at, expires_at, request_hash, "
+                "provider, model, projected_tokens, projected_cost_usd, "
+                "raw_request_blob, raw_request_headers, target_url, status, held_route"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    f"newer-{i}",
+                    "tied-sess",
+                    now + (i // 10),
+                    now + 60,
+                    f"h-{i}",
+                    "openai",
+                    "gpt-4o",
+                    1000,
+                    0.01,
+                    gzip.compress(other_blob),
+                    "{}",
+                    "https://api.openai.com/v1/chat/completions",
+                    "consumed",
+                    "",
+                ),
+            )
+        db.commit()
+
+    retry = json.dumps(
+        {
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "user", "content": "Oldest tied hold"},
+                {"role": "user", "content": "[TPK: estimate=on]"},
+            ],
+        }
+    ).encode()
+    assert store.find_historical_hold_reply("tied-sess", {}, retry) == 1
+
+    # Linear SQLite VM scaling check: 1024 rows must stay < 2.6x VM ops of 512 rows (not ~4x quadratic).
+    def _count_vm_ops(row_count: int) -> int:
+        p = tmp_path / f"scale_{row_count}.db"
+        s = PendingStore(str(p))
+        s.get_by_id("init")
+        blob = gzip.compress(
+            json.dumps(
+                {"model": "gpt-4o", "messages": [{"role": "user", "content": "Unmatched"}]}
+            ).encode()
+        )
+        with closing(sqlite3.connect(p)) as c:
+            c.executemany(
+                "INSERT INTO pending_requests ("
+                "pending_id, session_id, created_at, expires_at, request_hash, "
+                "provider, model, projected_tokens, projected_cost_usd, "
+                "raw_request_blob, raw_request_headers, target_url, status, held_route"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        f"row-{i}",
+                        "scale-sess",
+                        float(i),
+                        float(i + 60),
+                        f"h-{i}",
+                        "openai",
+                        "gpt-4o",
+                        1000,
+                        0.01,
+                        blob,
+                        "{}",
+                        "https://api.openai.com/v1/chat/completions",
+                        "consumed",
+                        "",
+                    )
+                    for i in range(row_count)
+                ],
+            )
+            c.commit()
+        from tokenpak.proxy.tokenpak_guard import _sqlite as guard_sqlite
+        from tokenpak.proxy.tokenpak_guard import pending as pending_mod
+
+        reader = guard_sqlite._reader(guard_sqlite._key(p), (pending_mod._ensure_schema,))
+        steps = [0]
+
+        def _prog() -> int:
+            steps[0] += 1
+            return 0
+
+        reader.set_progress_handler(_prog, 100)
+        try:
+            assert s.find_historical_hold_reply("scale-sess", {}, retry) == 0
+        finally:
+            reader.set_progress_handler(None, 0)
+        return steps[0] * 100
+
+    ops_512 = _count_vm_ops(512)
+    ops_1024 = _count_vm_ops(1024)
+    assert ops_512 > 0
+    assert ops_1024 < ops_512 * 2.6, (
+        f"expected linear VM scaling: 512={ops_512}, 1024={ops_1024} (ratio={ops_1024 / ops_512:.2f})"
+    )

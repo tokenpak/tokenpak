@@ -198,6 +198,7 @@ class _ReplacedRun:
     inbound_switched: bool = False
     superseded_lead_body: Optional[bytes] = None
     superseded_reply_at: int = 0
+    superseded_flat_offset: int = 0
     authoritative_cfg: Optional[SpendGuardConfig] = None
     admitted: list[tuple[bytes, str, tuple[Any, ...]]] = field(default_factory=list)
 
@@ -381,6 +382,7 @@ class InboundGuardContext:
     recovered_superseded: bool = False
     lead_ceiling: Optional[TIPDirective] = None
     verified_reply_at: int = 0
+    superseded_flat_offset: int = 0
 
 
 @dataclass(frozen=True)
@@ -416,6 +418,7 @@ def _resolve_pending_step(
     request_hash: str,
     defer_expired_discard: bool = False,
     recovered_superseded: bool = False,
+    superseded_flat_offset: int = 0,
     later: Optional[list[Callable[[], None]]] = None,
 ) -> tuple[
     Optional[GuardOutcome],
@@ -570,7 +573,11 @@ def _resolve_pending_step(
                 # case Reroute or DLP refuses it before Phase 3.
                 expired_to_discard = existing_pending.pending_id
             elif not (tip_directive is not None and tip_directive.estimate_only):
-                sup_lead = _superseded_lead_key(raw_body, reply_at) if session_id else None
+                sup_lead = (
+                    _superseded_lead_key(raw_body, reply_at, flat_offset=superseded_flat_offset)
+                    if session_id
+                    else None
+                )
                 approvals.discard_and_record(
                     existing_pending.pending_id,
                     session_scope_key=session_scope_key,
@@ -584,7 +591,11 @@ def _resolve_pending_step(
             forward_body = existing_pending.raw_request_blob
             outcome = None
         elif intent == Intent.NEGATIVE:
-            sup_lead = _superseded_lead_key(raw_body, reply_at) if session_id else None
+            sup_lead = (
+                _superseded_lead_key(raw_body, reply_at, flat_offset=superseded_flat_offset)
+                if session_id
+                else None
+            )
             cancel_answer = (
                 _reply_to(existing_pending, raw_body, reply_at)
                 if (session_id and (reply_at > 0 or _has_consecutive_user_prefix(raw_body)))
@@ -608,11 +619,13 @@ def _resolve_pending_step(
                 audit_event="cancel",
             )
         else:
+            # Approval was already evaluated above; never let resolve_pending
+            # independently consume the hold via a recovered/superseded directive.
             outcome = resolve_pending(
                 store=store,
                 pending=existing_pending,
                 intent=intent,
-                tip=tip_directive,
+                tip=_non_approving_constraints(tip_directive),
                 cfg=cfg,
                 builders={
                     "cancelled": build_cancelled,
@@ -756,6 +769,7 @@ def _inbound_hold(
     removed_out: Optional[list[tuple[int, TIPDirective]]] = None,
     identity_body: Optional[bytes] = None,
     superseded_reply_at_out: Optional[list[int]] = None,
+    superseded_flat_offset_out: Optional[list[int]] = None,
     recovered_superseded_out: Optional[list[bool]] = None,
     lead_ceiling_out: Optional[list[TIPDirective]] = None,
     verified_reply_at_out: Optional[list[int]] = None,
@@ -795,19 +809,12 @@ def _inbound_hold(
             )
             if tip is not None and not tip.cancel:
                 if (
-                    not spans_earlier
-                    and (
-                        not had_lead_directive
-                        or parse_intent(stripped, local_reply_at) == Intent.NEGATIVE
-                    )
-                ) or (
-                    spans_earlier
-                    and local_reply_at > 0
-                    and parse_intent(stripped, local_reply_at) == Intent.NEGATIVE
+                    not had_lead_directive
+                    or parse_intent(stripped, local_reply_at) == Intent.NEGATIVE
                 ):
-                    # A recovered merged turn whose lead had no directive (or
+                    # A recovered merged/split turn whose lead had no directive (or
                     # whose reply slice was negative, e.g. "[TPK: allow=session] no")
-                    # must never revive approval authority on retry.
+                    # must never revive approval or grant authority on retry.
                     tip = _non_approving_constraints(tip)
             lead_ceiling = _extract_trailing_unspent_ceilings(
                 approvals, approval_key, session_id, subagent, id_body, flat_offset
@@ -816,6 +823,8 @@ def _inbound_hold(
                 tip = _merge_constraints(tip, lead_ceiling)
                 if lead_ceiling_out is not None:
                     lead_ceiling_out.append(lead_ceiling)
+            if superseded_flat_offset_out is not None:
+                superseded_flat_offset_out.append(flat_offset)
             if local_reply_at > 0:
                 if superseded_reply_at_out is not None:
                     superseded_reply_at_out.append(local_reply_at)
@@ -848,6 +857,8 @@ def _inbound_hold(
                 local_reply_at,
                 lead_ceiling_out=lead_ceiling_out,
             )
+            if superseded_flat_offset_out is not None:
+                superseded_flat_offset_out.append(flat_offset)
             if local_reply_at > 0 and superseded_reply_at_out is not None:
                 superseded_reply_at_out.append(local_reply_at)
             if recovered_superseded_out is not None:
@@ -871,6 +882,8 @@ def _inbound_hold(
             # Consecutive trailing-user split reply/continuation directly matching
             # the active or expired hold blob (no prior supersession record required).
             local_reply_at, _ = _flat_offset_to_local_reply_at(body, hold_flat)
+            if superseded_flat_offset_out is not None:
+                superseded_flat_offset_out.append(hold_flat)
             if local_reply_at > 0 and verified_reply_at_out is not None:
                 verified_reply_at_out.append(local_reply_at)
             hist_stripped, hist_removed = _strip_trailing_history(body, hold_flat)
@@ -896,6 +909,8 @@ def _inbound_hold(
             flat_offset = _historical_flat_offset()
             if flat_offset > 0:
                 local_reply_at, spans_earlier = _flat_offset_to_local_reply_at(body, flat_offset)
+                if superseded_flat_offset_out is not None:
+                    superseded_flat_offset_out.append(flat_offset)
                 if not spans_earlier:
                     tip, stripped, reply_at, removed = _recover_superseded_on_hold(
                         approvals,
@@ -922,6 +937,11 @@ def _inbound_hold(
                     tip, stripped, reply_at, removed = _strip_inbound_detailed(
                         parse_body, hold, local_reply_at
                     )
+                    # A recovered split reply targeting an earlier settled question
+                    # must never retain approval or grant authority against an
+                    # unrelated hold (parity with merged _recover_superseded_on_hold).
+                    if tip is not None and not tip.cancel:
+                        tip = _non_approving_constraints(tip)
                     lead_ceiling = _extract_trailing_unspent_ceilings(
                         approvals, approval_key, session_id, subagent, id_body, flat_offset
                     )
@@ -1074,6 +1094,7 @@ class _EvaluatorBodies:
     inbound_switched: bool = field(default=False, repr=False)
     superseded_lead_body: Optional[bytes] = field(default=None, repr=False)
     superseded_reply_at: int = field(default=0, repr=False)
+    superseded_flat_offset: int = field(default=0, repr=False)
     recognized_cancel: bool = field(default=False, repr=False)
     recognized_cancel_hold_id: str = field(default="", repr=False)
     verified_reply_at: int = field(default=0, repr=False)
@@ -1250,6 +1271,11 @@ class _EvaluatorBodies:
                     if pre.superseded_reply_at > 0
                     else self.superseded_reply_at
                 ),
+                superseded_flat_offset=(
+                    pre.superseded_flat_offset
+                    if pre.superseded_flat_offset > 0
+                    else self.superseded_flat_offset
+                ),
                 recognized_cancel=pre.recognized_cancel,
                 recognized_cancel_hold_id=pre.recognized_cancel_hold_id,
             )
@@ -1291,9 +1317,15 @@ class _EvaluatorBodies:
         superseded_at = (
             pre.superseded_reply_at if pre.superseded_reply_at > 0 else self.superseded_reply_at
         )
+        superseded_flat = (
+            pre.superseded_flat_offset
+            if pre.superseded_flat_offset > 0
+            else self.superseded_flat_offset
+        )
         superseded_carried = (
             superseded_lead != self.superseded_lead_body
             or superseded_at != self.superseded_reply_at
+            or superseded_flat != self.superseded_flat_offset
         )
         self_keys = set(_removed_keys(self.stripped_directives))
         pre_only = tuple(
@@ -1354,6 +1386,7 @@ class _EvaluatorBodies:
                 inbound_switched=switched,
                 superseded_lead_body=superseded_lead,
                 superseded_reply_at=superseded_at,
+                superseded_flat_offset=superseded_flat,
                 recognized_cancel=next_cancel,
                 recognized_cancel_hold_id=next_cancel_hold_id,
             )
@@ -1381,6 +1414,7 @@ class _EvaluatorBodies:
             inbound_switched=switched,
             superseded_lead_body=superseded_lead,
             superseded_reply_at=superseded_at,
+            superseded_flat_offset=superseded_flat,
             recognized_cancel=next_cancel,
             recognized_cancel_hold_id=next_cancel_hold_id,
         )
@@ -1431,6 +1465,9 @@ class _EvaluatorBodies:
                     self.superseded_lead_body if self.limits.cfg.enabled else None
                 ),
                 superseded_reply_at=(self.superseded_reply_at if self.limits.cfg.enabled else 0),
+                superseded_flat_offset=(
+                    self.superseded_flat_offset if self.limits.cfg.enabled else 0
+                ),
                 authoritative_cfg=self.limits.cfg,
                 admitted=self.admitted,
             )
@@ -1500,6 +1537,7 @@ def _evaluator_bodies(
     approvals = ContextApprovals(store.path)
     removed_list: list[tuple[int, TIPDirective]] = []
     superseded_at_list: list[int] = []
+    superseded_flat_list: list[int] = []
     recovered_list: list[bool] = []
     lead_ceiling_list: list[TIPDirective] = []
     verified_at_list: list[int] = []
@@ -1512,11 +1550,13 @@ def _evaluator_bodies(
         headers,
         removed_out=removed_list,
         superseded_reply_at_out=superseded_at_list,
+        superseded_flat_offset_out=superseded_flat_list,
         recovered_superseded_out=recovered_list,
         lead_ceiling_out=lead_ceiling_list,
         verified_reply_at_out=verified_at_list,
     )
     recovered_superseded = bool(recovered_list)
+    superseded_flat_offset = superseded_flat_list[0] if superseded_flat_list else 0
     lead_ceiling = lead_ceiling_list[0] if lead_ceiling_list else None
     verified_reply_at = verified_at_list[0] if verified_at_list else reply_at
     removed = tuple(removed_list)
@@ -1698,6 +1738,7 @@ def _evaluator_bodies(
         inbound_hold_expired=expired_inbound_bound,
         superseded_lead_body=superseded_lead_body,
         superseded_reply_at=superseded_reply_at,
+        superseded_flat_offset=superseded_flat_offset,
         recognized_cancel=recognized_cancel,
         recognized_cancel_hold_id=matched_hold_id if recognized_cancel else "",
         verified_reply_at=verified_reply_at,
@@ -1738,6 +1779,7 @@ def prepare_inbound(
     approval_key = scope_key(session_id, model, headers)
     session_scope_key = scope_key(session_id, "", headers)
     inbound_removed_list: list[tuple[int, TIPDirective]] = []
+    superseded_flat_list: list[int] = []
     recovered_list: list[bool] = []
     lead_ceiling_list: list[TIPDirective] = []
     verified_at_list: list[int] = []
@@ -1750,11 +1792,13 @@ def prepare_inbound(
         headers,
         removed_out=inbound_removed_list,
         identity_body=identity_body,
+        superseded_flat_offset_out=superseded_flat_list,
         recovered_superseded_out=recovered_list,
         lead_ceiling_out=lead_ceiling_list,
         verified_reply_at_out=verified_at_list,
     )
     recovered_superseded = bool(recovered_list)
+    superseded_flat_offset = superseded_flat_list[0] if superseded_flat_list else 0
     lead_ceiling = lead_ceiling_list[0] if lead_ceiling_list else None
     verified_reply_at = verified_at_list[0] if verified_at_list else reply_at
     inbound_stripped = _removed_keys(tuple(inbound_removed_list))
@@ -1795,8 +1839,19 @@ def prepare_inbound(
                 cancel_reply_at = reply_at
                 if existing is not None and cancel_reply_at == 0:
                     cancel_reply_at = reply_start(identity_body, existing.raw_request_blob)
+                cancel_flat_offset = superseded_flat_offset or (
+                    _hold_prefix_flat_offset(
+                        identity_body, existing.raw_request_blob, allow_mid_earlier=True
+                    )
+                    if existing is not None
+                    else 0
+                )
                 sup_lead = (
-                    _superseded_lead_key(identity_body, cancel_reply_at) if session_id else None
+                    _superseded_lead_key(
+                        identity_body, cancel_reply_at, flat_offset=cancel_flat_offset
+                    )
+                    if session_id
+                    else None
                 )
                 cancel_answer = (
                     _reply_to(existing, identity_body, cancel_reply_at)
@@ -1955,6 +2010,7 @@ def prepare_inbound(
             request_hash=h,
             defer_expired_discard=True,
             recovered_superseded=recovered_superseded,
+            superseded_flat_offset=superseded_flat_offset,
         )
         if short_outcome is not None:
             return InboundGuardResult(outcome=short_outcome)
@@ -1985,6 +2041,7 @@ def prepare_inbound(
             recovered_superseded=recovered_superseded,
             lead_ceiling=lead_ceiling,
             verified_reply_at=verified_reply_at,
+            superseded_flat_offset=superseded_flat_offset,
         )
     )
 
@@ -2190,6 +2247,7 @@ def resolve_cross_model_hold(
         request_hash=hash_request(final_body, final_model),
         defer_expired_discard=True,
         recovered_superseded=cross_recovered,
+        superseded_flat_offset=hold_flat or ctx.superseded_flat_offset,
         later=later,
     )
     if short_outcome is not None:
@@ -2222,6 +2280,7 @@ def resolve_cross_model_hold(
             cross_flat_allow_mid_earlier=cross_flat_allow_mid_earlier,
             lead_ceiling=cross_lead_ceiling,
             verified_reply_at=cross_verified_reply_at,
+            superseded_flat_offset=hold_flat or ctx.superseded_flat_offset,
         )
     )
 
@@ -2541,6 +2600,7 @@ def _admit_final(
     _spent: list[bool],
     _carried_constraints: Optional[TIPDirective] = None,
     _superseded_reply_at: int = 0,
+    _superseded_flat_offset: int = 0,
 ) -> GuardOutcome:
     cfg = ctx.cfg
     if not cfg.enabled:
@@ -2567,15 +2627,19 @@ def _admit_final(
     eval_body = final_body
     reply_at = ctx.reply_at
 
+    _effective_flat_offset = ctx.superseded_flat_offset or _superseded_flat_offset
     _settled_prior = bool(
         scope_replay is not None
         or late_pending is not None
         or ctx.expired_to_discard
         or _superseded_reply_at > 0
+        or _effective_flat_offset > 0
         or reply_at > 0
     )
     superseded_lead: Optional[tuple[str, int]] = (
-        _superseded_lead_key(ctx.raw_body, _superseded_reply_at or reply_at)
+        _superseded_lead_key(
+            ctx.raw_body, _superseded_reply_at or reply_at, flat_offset=_effective_flat_offset
+        )
         if (session_id and not subagent and not is_est_only_turn and _settled_prior)
         else None
     )
@@ -3317,9 +3381,15 @@ def evaluate(
                     cancel_reply_at = replaced.superseded_reply_at
                     if cancel_reply_at == 0:
                         cancel_reply_at = reply_start(body, inbound_hold.raw_request_blob)
+                    cancel_flat_offset = (
+                        replaced.superseded_flat_offset
+                        or _hold_prefix_flat_offset(
+                            body, inbound_hold.raw_request_blob, allow_mid_earlier=True
+                        )
+                    )
                     sup_lead = (
-                        _superseded_lead_key(body, cancel_reply_at)
-                        if (session_id and cancel_reply_at > 0)
+                        _superseded_lead_key(body, cancel_reply_at, flat_offset=cancel_flat_offset)
+                        if (session_id and (cancel_reply_at > 0 or cancel_flat_offset > 0))
                         else None
                     )
                     cancel_turn = ""
@@ -3413,6 +3483,7 @@ def evaluate(
                 _superseded_reply_at=(
                     replaced.superseded_reply_at if replaced.superseded_reply_at > 0 else 0
                 ),
+                _superseded_flat_offset=replaced.superseded_flat_offset,
             )
     spent: list[bool] = []
     prep_body = (
@@ -3437,12 +3508,14 @@ def evaluate(
                 replaced.recognized_constraints is not None
                 and replaced.recognized_constraints.estimate_only
             )
-            and replaced.superseded_reply_at > 0
+            and (replaced.superseded_reply_at > 0 or replaced.superseded_flat_offset > 0)
             and session_id
             and not _subagent(headers)
         ):
             sup_cfg = config or replace(load_config(), reservations_enabled=False)
-            sup_key = _superseded_lead_key(body, replaced.superseded_reply_at)
+            sup_key = _superseded_lead_key(
+                body, replaced.superseded_reply_at, flat_offset=replaced.superseded_flat_offset
+            )
             if sup_cfg.enabled and sup_key is not None:
                 ContextApprovals(PendingStore(sup_cfg.audit_db_path).path).mark_superseded_lead(
                     scope_key(session_id, "", headers),
@@ -3502,9 +3575,14 @@ def evaluate(
             cancel_reply_at = replaced.superseded_reply_at
             if cancel_reply_at == 0 and discarded is not None:
                 cancel_reply_at = reply_start(body, discarded.raw_request_blob)
+            cancel_flat_offset = replaced.superseded_flat_offset or (
+                _hold_prefix_flat_offset(body, discarded.raw_request_blob, allow_mid_earlier=True)
+                if discarded is not None
+                else 0
+            )
             sup_lead = (
-                _superseded_lead_key(body, cancel_reply_at)
-                if (ctx.session_id and cancel_reply_at > 0)
+                _superseded_lead_key(body, cancel_reply_at, flat_offset=cancel_flat_offset)
+                if (ctx.session_id and (cancel_reply_at > 0 or cancel_flat_offset > 0))
                 else None
             )
             cancel_turn = ""
@@ -3638,6 +3716,7 @@ def evaluate(
             if (replaced is not None and replaced.superseded_reply_at > 0)
             else 0
         ),
+        _superseded_flat_offset=(replaced.superseded_flat_offset if replaced is not None else 0),
     )
     if spent and outcome.kind in ("forward", "forward_modified", "replay"):
         outcome.tip_spent = True
