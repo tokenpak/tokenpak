@@ -217,6 +217,9 @@ class PendingStore:
     def _query_one(self, sql: str, params: tuple[Any, ...] = ()) -> Optional[sqlite3.Row]:
         return _sqlite.query_one(self.path, sql, params, (_ensure_schema,))
 
+    def _read_snapshot(self):
+        return _sqlite.read_snapshot(self.path, (_ensure_schema,))
+
     # -- store -------------------------------------------------------------
     def store(
         self,
@@ -412,52 +415,57 @@ class PendingStore:
         principal_key = (
             scope_key(session_id, "", headers) if model is None and headers is not None else None
         )
-        meta_rows = self._query(
-            "SELECT rowid, created_at, model, status, raw_request_headers "
-            "FROM pending_requests WHERE session_id = ?",
-            (session_id,),
-        )
-        if not meta_rows:
-            return None
-        ordered = sorted(
-            meta_rows,
-            key=lambda r: (float(r["created_at"]), int(r["rowid"])),
-            reverse=True,
-        )
-        fenced_models: set[str] = set()
-        winning_rowid: Optional[int] = None
-        for row in ordered:
-            row_headers = json.loads(row["raw_request_headers"])
-            if key is not None:
-                if scope_key(session_id, row["model"], row_headers) != key:
-                    continue
-                # A settled row fences older holds in this exact scope.
-                if row["status"] not in ("pending", "expired"):
+        for _attempt in range(4):
+            with self._read_snapshot():
+                meta_rows = self._query(
+                    "SELECT rowid, created_at, model, status, raw_request_headers "
+                    "FROM pending_requests WHERE session_id = ?",
+                    (session_id,),
+                )
+                if not meta_rows:
                     return None
-                winning_rowid = int(row["rowid"])
-                break
-            if principal_key is not None:
-                if scope_key(session_id, "", row_headers) != principal_key:
-                    continue
-                row_model = row["model"]
-                if row_model in fenced_models:
-                    continue
-                if row["status"] not in ("pending", "expired"):
-                    fenced_models.add(row_model)
-                    continue
-                winning_rowid = int(row["rowid"])
-                break
-            if row["status"] not in ("pending", "expired"):
-                return None
-            winning_rowid = int(row["rowid"])
-            break
-        if winning_rowid is None:
-            return None
-        full_rows = self._query(
-            "SELECT * FROM pending_requests WHERE rowid = ?",
-            (winning_rowid,),
-        )
-        return _row_to_pending(full_rows[0]) if full_rows else None
+                ordered = sorted(
+                    meta_rows,
+                    key=lambda r: (float(r["created_at"]), int(r["rowid"])),
+                    reverse=True,
+                )
+                fenced_models: set[str] = set()
+                winning_rowid: Optional[int] = None
+                for row in ordered:
+                    row_headers = json.loads(row["raw_request_headers"])
+                    if key is not None:
+                        if scope_key(session_id, row["model"], row_headers) != key:
+                            continue
+                        # A settled row fences older holds in this exact scope.
+                        if row["status"] not in ("pending", "expired"):
+                            return None
+                        winning_rowid = int(row["rowid"])
+                        break
+                    if principal_key is not None:
+                        if scope_key(session_id, "", row_headers) != principal_key:
+                            continue
+                        row_model = row["model"]
+                        if row_model in fenced_models:
+                            continue
+                        if row["status"] not in ("pending", "expired"):
+                            fenced_models.add(row_model)
+                            continue
+                        winning_rowid = int(row["rowid"])
+                        break
+                    if row["status"] not in ("pending", "expired"):
+                        return None
+                    winning_rowid = int(row["rowid"])
+                    break
+                if winning_rowid is None:
+                    return None
+                full_rows = self._query(
+                    "SELECT * FROM pending_requests WHERE rowid = ? "
+                    "AND status IN ('pending', 'expired')",
+                    (winning_rowid,),
+                )
+                if full_rows and full_rows[0]["status"] in ("pending", "expired"):
+                    return _row_to_pending(full_rows[0])
+        return None
 
     def earlier_hold(self, session_id: str, headers: dict[str, str]) -> Optional[PendingRequest]:
         """The latest open hold of an earlier version for this principal, whatever its model."""
@@ -479,6 +487,9 @@ class PendingStore:
         session_id: str,
         headers: dict[str, str],
         body: bytes,
+        *,
+        statuses: tuple[str, ...] = ("discarded", "consumed", "expired"),
+        exclude_pending_id: str = "",
     ) -> int:
         """Read-only lookup of a prior settled/discarded hold whose blob prefixes ``body``.
 
@@ -486,10 +497,10 @@ class PendingStore:
         via ``idx_pending_session`` (zero ``TEMP B-TREE`` sort, zero schema
         change, strictly O(N) SQLite VM ops), filters principal scope before
         loading any blobs, and reads ``raw_request_blob`` newest-first in
-        bounded rowid chunks, returning the flat trailing-user part offset (> 0)
-        on the first match with zero durable writes.
+        bounded rowid chunks inside a consistent read snapshot, returning the
+        largest matching flat trailing-user part offset (> 0) with zero writes.
         """
-        if not session_id or not body:
+        if not session_id or not body or not statuses:
             return 0
         from ._transition import hold_prefix_flat_offset, prepare_incoming_hold_prefixes
         from .approvals import scope_key
@@ -497,43 +508,55 @@ class PendingStore:
         prepared = prepare_incoming_hold_prefixes(body)
         if prepared is None:
             return 0
-        principal_key = scope_key(session_id, "", headers)
-        meta_rows = self._query(
-            "SELECT rowid, created_at, raw_request_headers "
-            "FROM pending_requests "
-            "WHERE session_id = ? AND status IN ('discarded', 'consumed', 'expired')",
-            (session_id,),
-        )
-        candidates: list[tuple[float, int]] = []
-        for row in meta_rows:
-            try:
-                row_headers = json.loads(row["raw_request_headers"] or "{}")
-            except Exception:
-                row_headers = {}
-            if scope_key(session_id, "", row_headers) != principal_key:
-                continue
-            candidates.append((float(row["created_at"]), int(row["rowid"])))
-        if not candidates:
+        max_possible = len(prepared.trailing_parts) - 1
+        if max_possible <= 0:
             return 0
-        candidates.sort(reverse=True)
-        page_size = 32
-        for start in range(0, len(candidates), page_size):
-            batch_ids = [rid for _, rid in candidates[start : start + page_size]]
-            placeholders = ",".join("?" for _ in batch_ids)
-            blob_rows = self._query(
-                f"SELECT rowid, raw_request_blob FROM pending_requests WHERE rowid IN ({placeholders})",
-                tuple(batch_ids),
+        principal_key = scope_key(session_id, "", headers)
+        status_placeholders = ",".join("?" for _ in statuses)
+        with self._read_snapshot():
+            meta_rows = self._query(
+                "SELECT rowid, pending_id, created_at, raw_request_headers "
+                "FROM pending_requests "
+                f"WHERE session_id = ? AND status IN ({status_placeholders})",
+                (session_id, *statuses),
             )
-            blobs_by_id = {int(r["rowid"]): r["raw_request_blob"] for r in blob_rows}
-            for rid in batch_ids:
-                raw_blob = blobs_by_id.get(rid)
-                if raw_blob is None:
+            candidates: list[tuple[float, int]] = []
+            for row in meta_rows:
+                if exclude_pending_id and row["pending_id"] == exclude_pending_id:
                     continue
-                blob = gzip.decompress(raw_blob)
-                pos = hold_prefix_flat_offset(body, blob, allow_mid_earlier=True, prepared=prepared)
-                if pos > 0:
-                    return pos
-        return 0
+                try:
+                    row_headers = json.loads(row["raw_request_headers"] or "{}")
+                except Exception:
+                    row_headers = {}
+                if scope_key(session_id, "", row_headers) != principal_key:
+                    continue
+                candidates.append((float(row["created_at"]), int(row["rowid"])))
+            if not candidates:
+                return 0
+            candidates.sort(reverse=True)
+            page_size = 32
+            best_pos = 0
+            for start in range(0, len(candidates), page_size):
+                batch_ids = [rid for _, rid in candidates[start : start + page_size]]
+                placeholders = ",".join("?" for _ in batch_ids)
+                blob_rows = self._query(
+                    f"SELECT rowid, raw_request_blob FROM pending_requests WHERE rowid IN ({placeholders})",
+                    tuple(batch_ids),
+                )
+                blobs_by_id = {int(r["rowid"]): r["raw_request_blob"] for r in blob_rows}
+                for rid in batch_ids:
+                    raw_blob = blobs_by_id.get(rid)
+                    if raw_blob is None:
+                        continue
+                    blob = gzip.decompress(raw_blob)
+                    pos = hold_prefix_flat_offset(
+                        body, blob, allow_mid_earlier=True, prepared=prepared
+                    )
+                    if pos > best_pos:
+                        best_pos = pos
+                        if best_pos >= max_possible:
+                            return best_pos
+            return best_pos
 
     def discard_expired(self, session_id: str, *, keep_id: str = "") -> None:
         """Supersede expired holds without touching another session or active hold.

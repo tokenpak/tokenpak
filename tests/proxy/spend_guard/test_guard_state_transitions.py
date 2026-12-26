@@ -3447,3 +3447,767 @@ def test_dr2_r27_p6_latest_hold_avoids_temp_btree_and_blob_materialization(tmp_p
             for r in reader.execute(f"EXPLAIN QUERY PLAN {sql}", ("perf-latest",)).fetchall()
         )
         assert "TEMP B-TREE" not in plan.upper(), (sql, plan)
+
+
+# =========================================================================
+# DR-2 R28 regression tests (P1-1..P1-4, P2-1..P2-3)
+# =========================================================================
+
+
+def _row_status(db_path: Path, pending_id: str) -> str:
+    with closing(sqlite3.connect(db_path)) as db:
+        row = db.execute(
+            "SELECT status FROM pending_requests WHERE pending_id = ?", (pending_id,)
+        ).fetchone()
+    return str(row[0]) if row else ""
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("durable", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize(
+    "shape",
+    ["leading_directive_only", "interior_directive_only", "leading_directive_with_detail"],
+)
+def test_dr2_r28_p1_directive_only_blocks_normalized_supersession(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, durable: str, shape: str
+):
+    """R28 P1-1: Directive-only blocks are dropped consistently in supersession digests and offsets."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", durable)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    model = "gpt-4o"
+    r = rig(None)
+
+    base_hist = [
+        {"role": "user", "content": "R28 P1-1 context " + ("x" * 40_000)},
+        {"role": "assistant", "content": "ok"},
+    ]
+    if shape == "leading_directive_only":
+        hold_blocks = [
+            {"type": "text", "text": "[TPK: reason=original]"},
+            {"type": "text", "text": "Analyze report alpha."},
+        ]
+        stripped_msgs = [{"role": "user", "content": "Analyze report alpha."}]
+    elif shape == "interior_directive_only":
+        hold_blocks = [
+            {"type": "text", "text": "Analyze report alpha."},
+            {"type": "text", "text": "[TPK: reason=original]"},
+            {"type": "text", "text": "Include appendix delta."},
+        ]
+        stripped_msgs = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Analyze report alpha."},
+                    {"type": "text", "text": "Include appendix delta."},
+                ],
+            }
+        ]
+    else:
+        hold_blocks = [
+            {"type": "text", "text": "[TPK: reason=original]"},
+            {"type": "text", "text": "Analyze report alpha."},
+            {"type": "text", "text": "Include appendix delta."},
+        ]
+        stripped_msgs = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Analyze report alpha."},
+                    {"type": "text", "text": "Include appendix delta."},
+                ],
+            }
+        ]
+
+    req_a = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [*base_hist, {"role": "user", "content": hold_blocks}],
+    }
+    pid_a = _error(r.post(req_a))["pending_id"]
+    cancel_a = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *base_hist,
+            {"role": "user", "content": [*hold_blocks, {"type": "text", "text": "no"}]},
+        ],
+    }
+    cancel_resp = r.post(cancel_a)
+    assert cancel_resp.status_code == 200
+    assert _row_status(r.dir / "guard.db", pid_a) == "discarded"
+
+    # Without replacement hold: retrying with [TPK: allow=session] must NOT create a persistent grant.
+    if shape == "leading_directive_only":
+        grant_retry = {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [
+                *base_hist,
+                *stripped_msgs,
+                {"role": "user", "content": "[TPK: allow=session] Draft A."},
+            ],
+        }
+        grant_resp = r.post(grant_retry)
+        assert grant_resp.status_code == 402
+        assert r.sent == []
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+            grant_count = db.execute("SELECT COUNT(*) FROM context_approvals").fetchone()[0]
+        assert grant_count == 0
+
+    # Create unrelated hold B, then retry stripped question + [yes] -> must preserve B.
+    req_b = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [*base_hist, {"role": "user", "content": "Unrelated hold B."}],
+    }
+    pid_b = _error(r.post(req_b))["pending_id"]
+    assert pid_b != pid_a
+    retry_yes = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [*base_hist, *stripped_msgs, {"role": "user", "content": "yes"}],
+    }
+    retry_resp = r.post(retry_yes)
+    assert retry_resp.status_code == 402
+    assert _row_status(r.dir / "guard.db", pid_b) == "pending"
+    assert r.sent == []
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("durable", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r28_p2_pre_r28_raw_m2_upgrade_recovery_after_directive_removal(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, durable: str
+):
+    """R28 P1-2: Pre-R28 raw m2: supersession row protects B when retry omits the directive."""
+    from tokenpak.proxy.tokenpak_guard._transition import modality_turn_identity
+    from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", durable)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    model = "gpt-4o"
+    r = rig(None)
+
+    base_hist = [
+        {"role": "user", "content": "R28 P1-2 context " + ("x" * 40_000)},
+        {"role": "assistant", "content": "ok"},
+    ]
+    req_a = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *base_hist,
+            {"role": "user", "content": "Preface note."},
+            {"role": "user", "content": "[TPK: reason=original] Question A."},
+        ],
+    }
+    pid_a = _error(r.post(req_a))["pending_id"]
+
+    # Simulate exact 9d5f9270 cancellation persisting ONLY raw m2: digest (with directive text).
+    raw_cancel_9d = json.dumps(
+        {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [
+                *base_hist,
+                {"role": "user", "content": "Preface note."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "[TPK: reason=original] Question A."},
+                        {"type": "text", "text": "no"},
+                    ],
+                },
+            ],
+        }
+    ).encode()
+    store = PendingStore(str(r.dir / "guard.db"))
+    hold_a = store.get_by_id(pid_a)
+    assert hold_a is not None
+    raw_m2_lead = modality_turn_identity(
+        raw_cancel_9d, up_to_trailing_part=2, normalize_directives=False
+    )
+    approvals = ContextApprovals(store.path)
+    approvals.cancel_hold(
+        scope_key(hold_a.session_id, "", {}),
+        scope_key(hold_a.session_id, model, {}),
+        session_id=hold_a.session_id,
+        pending_id=pid_a,
+        revoke=True,
+        superseded_lead=(raw_m2_lead, 2),
+    )
+    assert _row_status(r.dir / "guard.db", pid_a) == "discarded"
+
+    req_b = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [*base_hist, {"role": "user", "content": "Unrelated hold B."}],
+    }
+    pid_b = _error(r.post(req_b))["pending_id"]
+
+    # Split retry omitting directive: [Preface] -> [A] -> [yes]
+    split_retry = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *base_hist,
+            {"role": "user", "content": "Preface note."},
+            {"role": "user", "content": "Question A."},
+            {"role": "user", "content": "yes"},
+        ],
+    }
+    resp1 = r.post(split_retry)
+    assert resp1.status_code == 402
+    assert _row_status(r.dir / "guard.db", pid_b) == "pending"
+    assert r.sent == []
+
+    # Regrouped retry omitting directive: [Preface, A] -> [yes]
+    regrouped_retry = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *base_hist,
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Preface note."},
+                    {"type": "text", "text": "Question A."},
+                ],
+            },
+            {"role": "user", "content": "yes"},
+        ],
+    }
+    resp2 = r.post(regrouped_retry)
+    assert resp2.status_code == 402
+    assert _row_status(r.dir / "guard.db", pid_b) == "pending"
+    assert r.sent == []
+
+    # Estimate-only on retry must perform ZERO durable writes.
+    db_path = r.dir / "guard.db"
+    before = _table_snapshot(db_path)
+    est_retry = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *base_hist,
+            {"role": "user", "content": "Preface note."},
+            {"role": "user", "content": "Question A."},
+            {"role": "user", "content": "[TPK: estimate=on]"},
+        ],
+    }
+    est_resp = r.post(est_retry)
+    assert est_resp.status_code == 200
+    assert est_resp.headers.get("X-TokenPak-Guard") == "estimate"
+    assert _table_snapshot(db_path) == before
+    assert r.sent == []
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("durable", ["0", "1"], ids=["standard", "durable"])
+@pytest.mark.parametrize("kind", ["text", "media_image"])
+def test_dr2_r28_p3_legacy_d49e1636_bridge_survives_preface_regrouping(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, durable: str, kind: str
+):
+    """R28 P1-3: Legacy d49e1636 bridge recovers offset 2 for both [Preface]->[A]->[yes] and [Preface, A]->[yes]."""
+    from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
+    from tokenpak.proxy.tokenpak_guard.intent import approval_turn
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+    from tokenpak.proxy.tokenpak_guard.usage_anchor import _prefixes, _shape
+
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", durable)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    model = "gpt-4o"
+    r = rig(None)
+
+    base_hist = [
+        {"role": "user", "content": "R28 P1-3 context " + ("x" * 40_000)},
+        {"role": "assistant", "content": "ok"},
+    ]
+    if kind == "media_image":
+        a_block: dict[str, Any] = {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "R28P13IMAGEA" * 20,
+            },
+        }
+        a_msg: dict[str, Any] = {"role": "user", "content": [a_block]}
+        cancel_last: dict[str, Any] = {
+            "role": "user",
+            "content": [a_block, {"type": "text", "text": "no"}],
+        }
+    else:
+        a_block = {"type": "text", "text": "Prefaced question A."}
+        a_msg = {"role": "user", "content": "Prefaced question A."}
+        cancel_last = {
+            "role": "user",
+            "content": [a_block, {"type": "text", "text": "no"}],
+        }
+
+    req_a = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [*base_hist, {"role": "user", "content": "Preface block."}, a_msg],
+    }
+    pid_a = _error(r.post(req_a))["pending_id"]
+    store = PendingStore(str(r.dir / "guard.db"))
+    hold_a = store.get_by_id(pid_a)
+    assert hold_a is not None
+
+    # Seed exact d49e1636 cancellation record: media: or approval_turn(raw, 0) with local_offset=1.
+    raw_cancel = json.dumps(
+        {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [*base_hist, {"role": "user", "content": "Preface block."}, cancel_last],
+        }
+    ).encode()
+    if kind == "media_image":
+        _, _, hist = _shape(raw_cancel)
+        truncated = [*hist[:-1], {**hist[-1], "content": hist[-1]["content"][:1]}]
+        prefs = _prefixes(truncated, set(), skip_background=True)
+        legacy_lead = f"media:{prefs[max(prefs)].digest.hex()}"
+    else:
+        legacy_lead = approval_turn(raw_cancel, 0)
+    approvals = ContextApprovals(store.path)
+    approvals.cancel_hold(
+        scope_key(hold_a.session_id, "", {}),
+        scope_key(hold_a.session_id, model, {}),
+        session_id=hold_a.session_id,
+        pending_id=pid_a,
+        revoke=True,
+        superseded_lead=(legacy_lead, 1),
+    )
+
+    req_b = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [*base_hist, {"role": "user", "content": "Unrelated hold B."}],
+    }
+    pid_b = _error(r.post(req_b))["pending_id"]
+
+    # Representation 1 (regrouped, tested FIRST before any backfill): [Preface, A] -> [yes]
+    regrouped_retry = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *base_hist,
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "Preface block."}, a_block],
+            },
+            {"role": "user", "content": "yes"},
+        ],
+    }
+    assert r.post(regrouped_retry).status_code == 402
+    assert _row_status(r.dir / "guard.db", pid_b) == "pending"
+    assert r.sent == []
+
+    # Representation 2: [Preface] -> [A] -> [yes]
+    split_retry = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *base_hist,
+            {"role": "user", "content": "Preface block."},
+            a_msg,
+            {"role": "user", "content": "yes"},
+        ],
+    }
+    assert r.post(split_retry).status_code == 402
+    assert _row_status(r.dir / "guard.db", pid_b) == "pending"
+    assert r.sent == []
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("durable", ["0", "1"], ids=["standard", "durable"])
+def test_dr2_r28_p4_longer_superseded_question_beats_shorter_active_hold(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, durable: str
+):
+    """R28 P1-4: Longer cancelled [A, detail] (offset 2) beats shorter active hold [A] (offset 1)."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", durable)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    model = "gpt-4o"
+    r = rig(None)
+
+    base_hist = [
+        {"role": "user", "content": "R28 P1-4 context " + ("x" * 40_000)},
+        {"role": "assistant", "content": "ok"},
+    ]
+    # 1) Hold and cancel longer [A, detail].
+    req_long = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *base_hist,
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Question A."},
+                    {"type": "text", "text": "Extra detail block."},
+                ],
+            },
+        ],
+    }
+    pid_long = _error(r.post(req_long))["pending_id"]
+    cancel_long = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *base_hist,
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Question A."},
+                    {"type": "text", "text": "Extra detail block."},
+                    {"type": "text", "text": "no"},
+                ],
+            },
+        ],
+    }
+    assert r.post(cancel_long).status_code == 200
+    assert _row_status(r.dir / "guard.db", pid_long) == "discarded"
+
+    # 2) Create shorter replacement hold [A].
+    req_short = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [*base_hist, {"role": "user", "content": "Question A."}],
+    }
+    pid_short = _error(r.post(req_short))["pending_id"]
+
+    # 3) All three representations of cancelled [A, detail] + yes must preserve shorter [A].
+    retries = [
+        # [A, detail, yes]
+        {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [
+                *base_hist,
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Question A."},
+                        {"type": "text", "text": "Extra detail block."},
+                        {"type": "text", "text": "yes"},
+                    ],
+                },
+            ],
+        },
+        # [A] -> [detail] -> [yes]
+        {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [
+                *base_hist,
+                {"role": "user", "content": "Question A."},
+                {"role": "user", "content": "Extra detail block."},
+                {"role": "user", "content": "yes"},
+            ],
+        },
+        # [A, detail] -> [yes]
+        {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [
+                *base_hist,
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Question A."},
+                        {"type": "text", "text": "Extra detail block."},
+                    ],
+                },
+                {"role": "user", "content": "yes"},
+            ],
+        },
+    ]
+    for retry in retries:
+        resp = r.post(retry)
+        assert resp.status_code == 402
+        assert _row_status(r.dir / "guard.db", pid_short) == "pending"
+        assert r.sent == []
+
+    # 4) Positive control (converse): cancel shorter [C], hold longer [C, extra], approve [C, extra, yes].
+    assert (
+        r.post(
+            {**req_short, "messages": [*base_hist, {"role": "user", "content": "no"}]}
+        ).status_code
+        == 200
+    )
+    req_c_short = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [*base_hist, {"role": "user", "content": "Question C."}],
+    }
+    pid_c_short = _error(r.post(req_c_short))["pending_id"]
+    cancel_c = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *base_hist,
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Question C."},
+                    {"type": "text", "text": "no"},
+                ],
+            },
+        ],
+    }
+    assert r.post(cancel_c).status_code == 200
+    assert _row_status(r.dir / "guard.db", pid_c_short) == "discarded"
+
+    req_c_long = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *base_hist,
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Question C."},
+                    {"type": "text", "text": "Follow-up detail C."},
+                ],
+            },
+        ],
+    }
+    pid_c_long = _error(r.post(req_c_long))["pending_id"]
+    approve_c_long = {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            *base_hist,
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Question C."},
+                    {"type": "text", "text": "Follow-up detail C."},
+                    {"type": "text", "text": "yes"},
+                ],
+            },
+        ],
+    }
+    ok_resp = r.post(approve_c_long)
+    assert ok_resp.status_code == 200
+    assert _row_status(r.dir / "guard.db", pid_c_long) == "consumed"
+    assert len(r.sent) == 1
+
+
+def test_dr2_r28_p5_latest_hold_consistent_read_on_concurrent_discard(tmp_path: Path):
+    """R28 P2-1: PendingStore.latest_hold() never returns a discarded row on concurrent discard."""
+    from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+    store = PendingStore(str(tmp_path / "consistent_latest.db"))
+    held = store.store(
+        session_id="race-sess",
+        body=b'{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}',
+        headers={},
+        target_url="https://api.openai.com/v1/chat/completions",
+        provider="openai",
+        model="gpt-4o",
+        projected_tokens=1000,
+        projected_cost_usd=0.01,
+        ttl_seconds=600,
+    )
+
+    orig_query = store._query
+    calls = {"n": 0}
+
+    def _race_query(sql: str, params: tuple[Any, ...] = ()):
+        rows = orig_query(sql, params)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Deterministically discard the winning row between query 1 and query 2.
+            assert store.discard(held.pending_id)
+        return rows
+
+    store._query = _race_query  # type: ignore[method-assign]
+    found = store.latest_hold("race-sess", model="gpt-4o", headers={})
+    # Either consistent snapshot (status=='pending') OR revalidate+retry (None); NEVER 'discarded'.
+    assert found is None or found.status in ("pending", "expired"), (
+        f"latest_hold returned settled status={found.status!r}"
+    )
+    # Subsequent lookup must observe the discard cleanly.
+    store._query = orig_query  # type: ignore[method-assign]
+    assert store.latest_hold("race-sess", model="gpt-4o", headers={}) is None
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["default", "wrapped"])
+@pytest.mark.parametrize("expired", [False, True], ids=["active", "expired"])
+@pytest.mark.parametrize("order", ["estimate_first", "image_first"])
+def test_dr2_r28_p6_cross_model_emptied_estimate_with_sibling_media(
+    rig, monkeypatch: pytest.MonkeyPatch, wrapped: bool, expired: bool, order: str
+):
+    """R28 P2-2: Cross-model [Q]->[allow=once go]->[estimate=on, image] returns 200 estimate (0 DB writes)."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+
+    active = {"on": False}
+    r = rig(_model_switch_hook(active, target_model="gpt-4o"))
+    hold_req = _request("[TPK: max=1k_tokens] Cross-model media estimate.", model="gpt-4o")
+    pid = _error(r.post(hold_req))["pending_id"]
+    if expired:
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+            db.execute(
+                "UPDATE pending_requests SET expires_at = ? WHERE pending_id = ?",
+                (time.time() - 60, pid),
+            )
+            db.commit()
+
+    db_path = r.dir / "guard.db"
+    before = _table_snapshot(db_path)
+    img_block = {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAA=="},
+    }
+    est_block = {"type": "text", "text": "[TPK: estimate=on]"}
+    tail_blocks = [est_block, img_block] if order == "estimate_first" else [img_block, est_block]
+
+    active["on"] = True
+    req = {
+        "model": "gpt-4o-mini",
+        "max_tokens": 64,
+        "messages": [
+            *hold_req["messages"],
+            {"role": "user", "content": "[TPK: allow=once] go"},
+            {"role": "user", "content": tail_blocks},
+        ],
+    }
+    resp = r.post(req)
+    assert resp.status_code == 200, resp.text[:300]
+    assert resp.headers.get("X-TokenPak-Guard") == "estimate"
+    assert r.sent == []
+    assert _table_snapshot(db_path) == before
+
+
+def test_dr2_r28_p7_linear_prefix_lookup_and_single_pass_legacy_media_hashing(
+    tmp_path: Path, monkeypatch
+):
+    """R28 P2-3: Legacy media lookup hashes each attachment <= 1x; modern lookup scales linearly."""
+    import hashlib
+
+    from tokenpak.proxy.tokenpak_guard._transition import (
+        modality_turn_identity,
+        resolve_superseded_flat_offset,
+    )
+    from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
+
+    approvals = ContextApprovals(tmp_path / "r28_perf.db")
+
+    # Part (a): 1 earlier 512 KiB image + 64 trailing 512 KiB image messages + unmatched legacy media: row.
+    sess_media = "r28-legacy-media-perf"
+    key_media = scope_key(sess_media, "", {})
+    approvals.mark_superseded_lead(key_media, "media:" + ("a" * 64), 1)
+    earlier_blob = "E" * (512 * 1024)
+    msgs: list[dict[str, Any]] = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": earlier_blob},
+                }
+            ],
+        },
+        {"role": "assistant", "content": "ok"},
+    ]
+    for i in range(64):
+        msgs.append(
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": f"{i:04d}" + ("T" * (512 * 1024 - 4)),
+                        },
+                    }
+                ],
+            }
+        )
+    media_body = json.dumps({"model": "gpt-4o", "messages": msgs}).encode()
+
+    orig_sha256 = hashlib.sha256
+    earlier_hits = {"n": 0}
+    total_large = {"n": 0}
+    earlier_marker = b"E" * 1024
+
+    class _CountingHash:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def update(self, data):
+            if len(data) >= 256 * 1024:
+                total_large["n"] += 1
+                if earlier_marker in data:
+                    earlier_hits["n"] += 1
+            return self._inner.update(data)
+
+        def copy(self):
+            return _CountingHash(self._inner.copy())
+
+        def digest(self):
+            return self._inner.digest()
+
+        def hexdigest(self):
+            return self._inner.hexdigest()
+
+    monkeypatch.setattr(hashlib, "sha256", lambda *a, **k: _CountingHash(orig_sha256(*a, **k)))
+    assert resolve_superseded_flat_offset(approvals, sess_media, {}, media_body, "") == 0
+    assert earlier_hits["n"] <= 1, f"earlier attachment hashed {earlier_hits['n']} times"
+    assert total_large["n"] <= 65, (
+        f"expected <= 1 hash per attachment (<=65), got {total_large['n']}"
+    )
+    monkeypatch.setattr(hashlib, "sha256", orig_sha256)
+
+    # Part (b): Modern-only lookup scales linearly across 512 -> 1024 -> 2048 -> 4096 user messages.
+    timings: dict[int, float] = {}
+    for n in (512, 1024, 2048, 4096):
+        sess_n = f"r28-modern-linear-{n}"
+        key_n = scope_key(sess_n, "", {})
+        body_n = json.dumps(
+            {
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": f"msg-{i}"} for i in range(n)],
+            }
+        ).encode()
+        lead_n = modality_turn_identity(
+            body_n, up_to_trailing_part=n - 1, normalize_directives=True
+        )
+        approvals.mark_superseded_lead(key_n, lead_n, n - 1)
+        # Warm once, then measure median of 3 calls.
+        assert resolve_superseded_flat_offset(approvals, sess_n, {}, body_n, "") == n - 1
+        samples = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            got = resolve_superseded_flat_offset(approvals, sess_n, {}, body_n, "")
+            samples.append(time.perf_counter() - t0)
+            assert got == n - 1
+        timings[n] = sorted(samples)[1]
+
+    ratio = timings[4096] / max(timings[1024], 1e-6)
+    assert ratio < 8.5, (
+        f"modern-only lookup grew super-linearly: timings={timings}, ratio={ratio:.2f}"
+    )
+    assert timings[4096] < 0.25, f"modern-only 4096-msg lookup too slow: {timings}"
