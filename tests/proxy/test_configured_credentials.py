@@ -283,7 +283,7 @@ def test_a_gateway_key_of_the_credential_router_is_no_sign_in(router, monkeypatc
     assert request.headers["authorization"] == "Bearer configured"
 
 
-@pytest.mark.parametrize("name", ["openai", "google"])
+@pytest.mark.parametrize("name", ["openai", "anthropic", "google"])
 def test_the_credential_that_is_sent_decides_about_redaction(router, monkeypatch, name):
     """Not the unused token of the client, and no OAuth token of Google."""
     monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
@@ -296,6 +296,14 @@ def test_the_credential_that_is_sent_decides_about_redaction(router, monkeypatch
         url = "https://api.openai.com/v1/chat/completions"
         headers["Authorization"] = "Bearer unused"
         body = {"model": "gpt-4o", "messages": [{"role": "user", "content": f"key {secret}"}]}
+    elif name == "anthropic":
+        url = ANTHROPIC
+        headers["Authorization"] = "Bearer sk-ant-oat01-unused"
+        body = {
+            "model": "claude-opus-5-5",
+            "max_tokens": 5,
+            "messages": [{"role": "user", "content": f"key {secret}"}],
+        }
     else:
         router.known_credentials[:] = [
             replace(c, kind=KIND_OAUTH) for c in router.known_credentials
@@ -305,7 +313,8 @@ def test_the_credential_that_is_sent_decides_about_redaction(router, monkeypatch
     assert response.status == 200, response.body
     (request,) = router.received
     assert secret.encode() not in request.content
-    assert _credentials(request) == BEARER
+    sent = {"x-api-key": "configured"} if name == "anthropic" else BEARER
+    assert _credentials(request) == sent
 
 
 def test_a_sign_in_of_chatgpt_is_never_redacted(recording_proxy, monkeypatch):

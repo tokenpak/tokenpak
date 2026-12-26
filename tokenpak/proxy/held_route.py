@@ -168,6 +168,16 @@ def _replay_pause(
     )
 
 
+def same_credentials(held: PendingRequest | None, route: str) -> bool:
+    """Whether the plan of this request also holds for the body that leaves now.
+
+    A replay gets the credentials of the held request back, so the plan of an
+    approval with other credentials does not say whether DLP may change it. A
+    hold of an earlier version did not record that the proxy signs it in.
+    """
+    return held is None or json.loads(held.held_route or "[]")[2:] == json.loads(route)[2:]
+
+
 def _place(destination: str) -> str:
     """The provider and host. A path can name a project or a private endpoint."""
     host = urlsplit(destination).hostname or "an unknown host"
