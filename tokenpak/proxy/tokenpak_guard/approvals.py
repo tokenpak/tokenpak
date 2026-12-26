@@ -237,6 +237,7 @@ class ContextApprovals:
         discard_expired: bool = False,
         revoke: bool = True,
         superseded_lead: tuple[str, int] | None = None,
+        remember_turn: str = "",
     ) -> None:
         """Atomically discard ``pending_id``, revoke session grants, and record supersession."""
         with self._connect() as conn:
@@ -255,6 +256,11 @@ class ContextApprovals:
                 )
             if revoke:
                 self._revoke_session_in_tx(conn, session_scope_key, key, session_id=session_id)
+            if key and remember_turn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
+                    (key, remember_turn, now),
+                )
             self._insert_superseded_lead_in_tx(conn, session_scope_key, superseded_lead, now)
 
     def discard_and_record(

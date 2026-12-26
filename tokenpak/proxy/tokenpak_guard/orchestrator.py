@@ -302,6 +302,8 @@ class InboundGuardContext:
     cross_merged_directive: Optional[TIPDirective] = None
     cross_merged_held_blob: bytes = b""
     inbound_stripped: tuple[tuple[int, tuple[Any, ...]], ...] = ()
+    recovered_superseded: bool = False
+    lead_ceiling: Optional[TIPDirective] = None
 
 
 @dataclass(frozen=True)
@@ -481,6 +483,7 @@ def _resolve_pending_step(
                 pending_id=existing_pending.pending_id,
                 revoke=True,
                 superseded_lead=sup_lead,
+                remember_turn=directive_turn,
             )
             outcome = GuardOutcome(
                 kind="cancel",
@@ -628,20 +631,67 @@ def _raw_reply_index(body: bytes, human_offset: int) -> int:
 def _strip_superseded_lead(
     body: bytes, reply_at: int
 ) -> tuple[Optional[bytes], tuple[tuple[int, TIPDirective], ...]]:
-    """Strip a superseded leading directive strictly before ``reply_at`` (slot < reply_at)."""
-    if reply_at <= 0:
+    """Strip ONLY a leading directive strictly before ``reply_at`` (slot < reply_at)."""
+    if reply_at <= 0 or not body:
         return None, ()
     try:
-        from .directive import _parse_and_strip_directive_with_removed
+        from tokenpak.core import shared_json
 
-        lead_dir, lead_stripped, lead_removed = _parse_and_strip_directive_with_removed(body, 0)
-        if (
-            lead_dir is not None
-            and lead_stripped != body
-            and lead_removed
-            and all(slot < reply_at for slot, _ in lead_removed)
-        ):
-            return lead_stripped, lead_removed
+        from ._gemini import guard_view
+        from .directive import parse_directive
+        from .intent import human_block
+
+        parsed = shared_json.read(body, "replace")
+        if not isinstance(parsed, dict):
+            return None, ()
+        view = guard_view(parsed)
+        found = False
+        for field_name in ("messages", "input"):
+            history = view.get(field_name)
+            if not isinstance(history, list):
+                continue
+            for item in reversed(history):
+                if isinstance(item, dict) and item.get("role") == "user":
+                    content = item.get("content")
+                    if isinstance(content, list):
+                        block = human_block(content, 0)
+                        if block is not None:
+                            block_idx = next(
+                                (i for i, b in enumerate(content) if b is block), reply_at
+                            )
+                            if block_idx < reply_at:
+                                lead_dir, _ = parse_directive(str(block.get("text") or ""))
+                                if lead_dir is not None:
+                                    found = True
+                    break
+            if found:
+                break
+        if not found:
+            return None, ()
+        own = json.loads(body.decode("utf-8", errors="replace"))
+        own_view = guard_view(own)
+        for field_name in ("messages", "input"):
+            history = own_view.get(field_name)
+            if not isinstance(history, list):
+                continue
+            for item in reversed(history):
+                if isinstance(item, dict) and item.get("role") == "user":
+                    content = item.get("content")
+                    if isinstance(content, list):
+                        block = human_block(content, 0)
+                        if block is not None:
+                            block_idx = next(
+                                (i for i, b in enumerate(content) if b is block), reply_at
+                            )
+                            if block_idx < reply_at:
+                                lead_dir, rest = parse_directive(str(block.get("text") or ""))
+                                if lead_dir is not None:
+                                    block["text"] = rest
+                                    return (
+                                        json.dumps(own).encode("utf-8"),
+                                        ((block_idx, replace(lead_dir)),),
+                                    )
+                    break
     except Exception:
         pass
     return None, ()
@@ -727,6 +777,8 @@ def _recover_superseded_on_hold(
     hold: PendingRequest,
     raw_saved_at: int,
     id_raw_saved_at: int,
+    *,
+    lead_ceiling_out: Optional[list[TIPDirective]] = None,
 ) -> tuple[Optional[TIPDirective], bytes, int, tuple[tuple[int, TIPDirective], ...]]:
     """Strip a recovered superseded lead and reply directive while preserving constraints."""
     lead_stripped, lead_removed = _strip_superseded_lead(body, raw_saved_at)
@@ -750,6 +802,8 @@ def _recover_superseded_on_hold(
     )
     if lead_ceiling is not None:
         tip = _merge_constraints(tip, lead_ceiling)
+        if lead_ceiling_out is not None:
+            lead_ceiling_out.append(lead_ceiling)
     return tip, stripped, raw_saved_at, lead_removed + removed
 
 
@@ -765,6 +819,7 @@ def _inbound_hold(
     identity_body: Optional[bytes] = None,
     superseded_reply_at_out: Optional[list[int]] = None,
     recovered_superseded_out: Optional[list[bool]] = None,
+    lead_ceiling_out: Optional[list[TIPDirective]] = None,
 ) -> tuple[Optional[PendingRequest], bool, Optional[TIPDirective], bytes, int]:
     """The hold in scope, whether ``body`` resends its question, and :func:`_strip_inbound`.
 
@@ -785,11 +840,21 @@ def _inbound_hold(
             tip, stripped, reply_at, removed = _strip_inbound_detailed(
                 parse_body, None, raw_saved_at
             )
+            if (
+                tip is not None
+                and not tip.cancel
+                and parse_intent(stripped, raw_saved_at) == Intent.NEGATIVE
+            ):
+                # A negative reply slice (e.g. "[TPK: allow=session] no") cancelled
+                # the prior hold; never revive its approval authority on retry.
+                tip = _non_approving_constraints(tip)
             lead_ceiling = _superseded_lead_ceilings(
                 approvals, approval_key, session_id, headers, id_body, id_raw_saved_at
             )
             if lead_ceiling is not None:
                 tip = _merge_constraints(tip, lead_ceiling)
+                if lead_ceiling_out is not None:
+                    lead_ceiling_out.append(lead_ceiling)
             if superseded_reply_at_out is not None:
                 superseded_reply_at_out.append(raw_saved_at)
             if recovered_superseded_out is not None:
@@ -818,6 +883,7 @@ def _inbound_hold(
                 hold,
                 raw_saved_at,
                 id_raw_saved_at,
+                lead_ceiling_out=lead_ceiling_out,
             )
             if superseded_reply_at_out is not None:
                 superseded_reply_at_out.append(raw_saved_at)
@@ -847,6 +913,7 @@ def _inbound_hold(
             hold,
             raw_saved_at,
             id_raw_saved_at,
+            lead_ceiling_out=lead_ceiling_out,
         )
         if superseded_reply_at_out is not None:
             superseded_reply_at_out.append(raw_saved_at)
@@ -1398,6 +1465,7 @@ def _evaluator_bodies(
     removed_list: list[tuple[int, TIPDirective]] = []
     superseded_at_list: list[int] = []
     recovered_list: list[bool] = []
+    lead_ceiling_list: list[TIPDirective] = []
     hold, resent, tip, stripped, reply_at = _inbound_hold(
         store,
         approvals,
@@ -1408,8 +1476,10 @@ def _evaluator_bodies(
         removed_out=removed_list,
         superseded_reply_at_out=superseded_at_list,
         recovered_superseded_out=recovered_list,
+        lead_ceiling_out=lead_ceiling_list,
     )
     recovered_superseded = bool(recovered_list)
+    lead_ceiling = lead_ceiling_list[0] if lead_ceiling_list else None
     removed = tuple(removed_list)
     reply_hold_blob = hold.raw_request_blob if hold is not None else b""
     matched_hold_id = hold.pending_id if hold is not None else ""
@@ -1485,13 +1555,17 @@ def _evaluator_bodies(
                 reply_at,
             )
         if reply_used:
-            if tip.estimate_only:
-                carried_constraints = TIPDirective(
+            kept = (
+                TIPDirective(
                     raw=tip.raw,
                     estimate_only=True,
                     limit_only=True,
                     reason=tip.reason,
                 )
+                if tip.estimate_only
+                else None
+            )
+            carried_constraints = _merge_constraints(kept, lead_ceiling)
         else:
             carried_constraints = _non_approving_constraints(tip)
     inbound_hold_action = ""
@@ -1593,6 +1667,7 @@ def prepare_inbound(
     session_scope_key = scope_key(session_id, "", headers)
     inbound_removed_list: list[tuple[int, TIPDirective]] = []
     recovered_list: list[bool] = []
+    lead_ceiling_list: list[TIPDirective] = []
     existing_pending, resent, tip_directive, forward_body, reply_at = _inbound_hold(
         store,
         approvals,
@@ -1603,8 +1678,10 @@ def prepare_inbound(
         removed_out=inbound_removed_list,
         identity_body=identity_body,
         recovered_superseded_out=recovered_list,
+        lead_ceiling_out=lead_ceiling_list,
     )
     recovered_superseded = bool(recovered_list)
+    lead_ceiling = lead_ceiling_list[0] if lead_ceiling_list else None
     inbound_stripped = _removed_keys(tuple(inbound_removed_list))
     any_no = bool(existing_pending and existing_pending.expires_at > time.time())
     if subagent and _tip_acts(tip_directive):
@@ -1680,7 +1757,7 @@ def prepare_inbound(
         )
         if added or (not persistent and used):
             if used:
-                tip_directive = (
+                kept = (
                     TIPDirective(
                         raw=tip_directive.raw,
                         estimate_only=True,
@@ -1690,6 +1767,7 @@ def prepare_inbound(
                     if tip_directive is not None and tip_directive.estimate_only
                     else None
                 )
+                tip_directive = _merge_constraints(kept, lead_ceiling)
             else:
                 tip_directive = _without_approval(tip_directive)
             directive_turn = ""
@@ -1793,6 +1871,8 @@ def prepare_inbound(
             deferred_cancel=deferred_cancel,
             resent_hold=resent,
             inbound_stripped=inbound_stripped,
+            recovered_superseded=recovered_superseded,
+            lead_ceiling=lead_ceiling,
         )
     )
 
@@ -1841,16 +1921,25 @@ def resolve_cross_model_hold(
     if model_pending is None:
         return InboundGuardResult(context=ctx)
 
-    reply_at = reply_start(ctx.raw_body, model_pending.raw_request_blob)
+    raw_reply_at = reply_start(ctx.raw_body, model_pending.raw_request_blob)
     resent = approvals.reply_used(approval_key, _question(model_pending, ctx.raw_body))
-    if resent:
+    cross_recovered = bool(ctx.recovered_superseded and raw_reply_at == 0)
+    if cross_recovered:
+        reply_at = ctx.reply_at
+    elif resent:
         reply_at = 0
+    else:
+        reply_at = raw_reply_at
     any_no = bool(model_pending.expires_at > time.time())
     inbound_fwd = ctx.forward_body
     tip_directive = ctx.tip_directive
+    if cross_recovered and tip_directive is not None and not tip_directive.cancel:
+        tip_directive = _merge_constraints(
+            _non_approving_constraints(tip_directive), ctx.lead_ceiling
+        )
     cross_merged_directive: Optional[TIPDirective] = None
     cross_merged_held_blob = b""
-    if reply_at:
+    if raw_reply_at and not resent:
         try:
             from .tip_header import parse_and_strip_tip_header
 
@@ -1879,13 +1968,13 @@ def resolve_cross_model_hold(
         except Exception:
             pass
 
-    # When reply_at > 0, Phase 2b is evaluating a fresh merged reply segment
-    # rather than an earlier directive at block 0, so do not inherit Phase 1's
-    # block-0 spent flag.
-    spent_list: list[bool] = [] if reply_at else ([True] if ctx.spent else [])
+    # When raw_reply_at > 0 (a genuine merged reply to model_pending), Phase 2b
+    # evaluates that fresh merged reply segment rather than Phase 1's block-0
+    # spent flag.
+    spent_list: list[bool] = [] if (raw_reply_at and not resent) else ([True] if ctx.spent else [])
     cross_directive_turn = ctx.directive_turn
     cross_tip_turn = ctx.tip_turn
-    if reply_at:
+    if raw_reply_at and not resent:
         persistent_cross = tip_directive is not None and tip_directive.allow_scope in (
             "15m",
             "session",
@@ -1939,6 +2028,7 @@ def resolve_cross_model_hold(
         spent=spent_list,
         request_hash=hash_request(final_body, final_model),
         defer_expired_discard=True,
+        recovered_superseded=cross_recovered,
         later=later,
     )
     if short_outcome is not None:
@@ -2356,7 +2446,20 @@ def _admit_final(
             added = False
         used = approvals.reply_used(approval_key, directive_turn)
         if added or used and not (persistent and approvals.active(approval_key)):
-            tip_directive = None if used else _without_approval(tip_directive)
+            if used:
+                kept = (
+                    TIPDirective(
+                        raw=tip_directive.raw,
+                        estimate_only=True,
+                        limit_only=True,
+                        reason=tip_directive.reason,
+                    )
+                    if tip_directive is not None and tip_directive.estimate_only
+                    else None
+                )
+                tip_directive = _merge_constraints(kept, ctx.lead_ceiling)
+            else:
+                tip_directive = _without_approval(tip_directive)
             if _carried_constraints is not None:
                 tip_directive = _merge_constraints(tip_directive, _carried_constraints)
             directive_turn = ""
