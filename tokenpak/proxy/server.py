@@ -1589,6 +1589,24 @@ def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
     return _DLPResult(mode, findings, redacted, error, invalid_mode)
 
 
+def _erase_expired_holds() -> None:
+    """Remove the content of holds that ended while the proxy was off. Creates no database."""
+    try:
+        from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+        from tokenpak.proxy.tokenpak_guard.policy import load_config
+
+        store = PendingStore(load_config().audit_db_path)
+        if store.path.is_file():
+            store.expire_old()
+    except Exception as exc:
+        # The sweep of the first request tries again.
+        log_safely(
+            logger.warning,
+            "tokenpak.proxy: expired holds were not erased at start (%s)",
+            type(exc).__name__,
+        )
+
+
 class _ProxyHandler(BaseHTTPRequestHandler):
     """
     HTTP request handler for the TokenPak proxy.
@@ -7767,6 +7785,7 @@ class ProxyServer:
                         "in-flight execution plan(s) interrupted by a "
                         "previous proxy restart."
                     )
+                _erase_expired_holds()
                 server = _ThreadedHTTPServer((self.host, self.port), _ProxyHandler)
             except Exception:
                 self._lifecycle_state = "start_failed"

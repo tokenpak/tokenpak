@@ -171,7 +171,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     _sqlite._truncate_wal_startup(conn)
 
 
-_MAX_EXPIRED_BODY_BYTES = 16 * 1024 * 1024
+# As much as the proxy accepts by default. A request with images can be this large.
+_MAX_EXPIRED_BODY_BYTES = 64 * 1024 * 1024
 
 
 def _decompress_bounded(payload: bytes) -> bytes:
