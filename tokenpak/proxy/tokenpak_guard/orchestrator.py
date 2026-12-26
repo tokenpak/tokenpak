@@ -89,6 +89,9 @@ from ._transition import (
     non_approving_constraints as _non_approving_constraints,
 )
 from ._transition import (
+    raw_reply_at_to_flat_offset as _raw_reply_at_to_flat_offset,
+)
+from ._transition import (
     resolve_superseded_flat_offset as _resolve_superseded_flat_offset,
 )
 from ._transition import (
@@ -789,18 +792,28 @@ def _inbound_hold(
     subagent = _subagent(headers)
     approval_key = scope_key(session_id, model, headers)
 
-    def _historical_flat_offset() -> int:
+    def _historical_flat_offset(exclude_pending_id: str = "") -> int:
         saved_flat = _resolve_superseded_flat_offset(
-            approvals, session_id, headers, id_body, subagent
+            approvals,
+            session_id,
+            headers,
+            id_body,
+            subagent,
+            store=store,
+            exclude_pending_id=exclude_pending_id,
         )
-        if saved_flat > 0:
-            return saved_flat
         if not session_id or subagent:
-            return 0
+            return saved_flat
         tail_dir = _trailing_tail_directive(id_body)
         if tail_dir is None or not tail_dir.estimate_only:
-            return 0
-        return store.find_historical_hold_reply(session_id, headers, id_body)
+            return saved_flat
+        hist = store.find_historical_hold_reply(
+            session_id,
+            headers,
+            id_body,
+            exclude_pending_id=exclude_pending_id,
+        )
+        return max(saved_flat, hist)
 
     hold = None if subagent else store.latest_hold(session_id, model=model, headers=headers)
     if hold is None:
@@ -843,7 +856,7 @@ def _inbound_hold(
                 removed_out.extend(removed)
             return None, False, tip, stripped, reply_at
     elif approvals.reply_used(approval_key, _question(hold, id_body)):
-        flat_offset = _historical_flat_offset()
+        flat_offset = _historical_flat_offset(exclude_pending_id=hold.pending_id)
         if flat_offset > 0:
             local_reply_at, spans_earlier = _flat_offset_to_local_reply_at(body, flat_offset)
             tip, stripped, reply_at, removed = _recover_superseded_on_hold(
@@ -870,96 +883,102 @@ def _inbound_hold(
             removed_out.extend(removed)
         return hold, True, tip, stripped, reply_at
     raw_reply_at = reply_start(body, hold.raw_request_blob)
-    if raw_reply_at > 0:
-        if verified_reply_at_out is not None:
-            verified_reply_at_out.append(raw_reply_at)
-        tip, stripped, reply_at, removed = _strip_inbound_detailed(body, hold, raw_reply_at)
-    else:
-        hold_expired = hold.expires_at <= time.time()
-        hold_flat = _hold_prefix_flat_offset(
-            body, hold.raw_request_blob, allow_mid_earlier=hold_expired
-        )
-        if hold_flat > 0:
-            # Consecutive trailing-user split reply/continuation directly matching
-            # the active or expired hold blob (no prior supersession record required).
-            local_reply_at, _ = _flat_offset_to_local_reply_at(body, hold_flat)
-            if superseded_flat_offset_out is not None:
-                superseded_flat_offset_out.append(hold_flat)
-            if local_reply_at > 0 and verified_reply_at_out is not None:
-                verified_reply_at_out.append(local_reply_at)
-            hist_stripped, hist_removed = _strip_trailing_history(body, hold_flat)
+    hold_expired = hold.expires_at <= time.time()
+    hold_flat = (
+        0
+        if raw_reply_at > 0
+        else _hold_prefix_flat_offset(body, hold.raw_request_blob, allow_mid_earlier=hold_expired)
+    )
+    active_flat = (
+        _raw_reply_at_to_flat_offset(body, raw_reply_at) if raw_reply_at > 0 else hold_flat
+    )
+    # Most-specific-owner precedence: a longer superseded question strictly
+    # beats a shorter active hold prefix (e.g. cancelled [A, detail] offset 2
+    # beats replacement hold [A] offset 1), whereas equal or longer active holds
+    # keep precedence (re-held [A] or longer [A, detail]).
+    hist_flat = _historical_flat_offset(exclude_pending_id=hold.pending_id)
+    if hist_flat > active_flat:
+        flat_offset = hist_flat
+        local_reply_at, spans_earlier = _flat_offset_to_local_reply_at(body, flat_offset)
+        if superseded_flat_offset_out is not None:
+            superseded_flat_offset_out.append(flat_offset)
+        if not spans_earlier:
+            tip, stripped, reply_at, removed = _recover_superseded_on_hold(
+                approvals,
+                approval_key,
+                session_id,
+                headers,
+                body,
+                id_body,
+                hold,
+                flat_offset,
+                local_reply_at,
+                lead_ceiling_out=lead_ceiling_out,
+            )
+            if local_reply_at > 0:
+                if superseded_reply_at_out is not None:
+                    superseded_reply_at_out.append(local_reply_at)
+                if verified_reply_at_out is not None:
+                    verified_reply_at_out.append(local_reply_at)
+            if recovered_superseded_out is not None:
+                recovered_superseded_out.append(True)
+        else:
+            hist_stripped, hist_removed = _strip_trailing_history(body, flat_offset)
             parse_body = hist_stripped if hist_stripped is not None else body
             tip, stripped, reply_at, removed = _strip_inbound_detailed(
                 parse_body, hold, local_reply_at
             )
-            if (
-                hold_expired
-                and not _approves(tip, stripped, reply_at)
-                and not (tip and (tip.cancel or tip.estimate_only))
-                and parse_intent(stripped, reply_at) == Intent.AMBIGUOUS
-            ):
-                lead_ceiling = _extract_trailing_unspent_ceilings(
-                    approvals, approval_key, session_id, subagent, id_body, hold_flat
-                )
-                if lead_ceiling is not None:
-                    tip = _merge_constraints(tip, lead_ceiling)
-                    if lead_ceiling_out is not None:
-                        lead_ceiling_out.append(lead_ceiling)
+            # A recovered split reply targeting an earlier settled question
+            # must never retain approval or grant authority against an
+            # unrelated hold (parity with merged _recover_superseded_on_hold).
+            if tip is not None and not tip.cancel:
+                tip = _non_approving_constraints(tip)
+            lead_ceiling = _extract_trailing_unspent_ceilings(
+                approvals, approval_key, session_id, subagent, id_body, flat_offset
+            )
+            if lead_ceiling is not None:
+                tip = _merge_constraints(tip, lead_ceiling)
+                if lead_ceiling_out is not None:
+                    lead_ceiling_out.append(lead_ceiling)
+            if local_reply_at > 0:
+                if superseded_reply_at_out is not None:
+                    superseded_reply_at_out.append(local_reply_at)
+                if verified_reply_at_out is not None:
+                    verified_reply_at_out.append(local_reply_at)
+            if recovered_superseded_out is not None:
+                recovered_superseded_out.append(True)
             removed = hist_removed + removed
-        else:
-            flat_offset = _historical_flat_offset()
-            if flat_offset > 0:
-                local_reply_at, spans_earlier = _flat_offset_to_local_reply_at(body, flat_offset)
-                if superseded_flat_offset_out is not None:
-                    superseded_flat_offset_out.append(flat_offset)
-                if not spans_earlier:
-                    tip, stripped, reply_at, removed = _recover_superseded_on_hold(
-                        approvals,
-                        approval_key,
-                        session_id,
-                        headers,
-                        body,
-                        id_body,
-                        hold,
-                        flat_offset,
-                        local_reply_at,
-                        lead_ceiling_out=lead_ceiling_out,
-                    )
-                    if local_reply_at > 0:
-                        if superseded_reply_at_out is not None:
-                            superseded_reply_at_out.append(local_reply_at)
-                        if verified_reply_at_out is not None:
-                            verified_reply_at_out.append(local_reply_at)
-                    if recovered_superseded_out is not None:
-                        recovered_superseded_out.append(True)
-                else:
-                    hist_stripped, hist_removed = _strip_trailing_history(body, flat_offset)
-                    parse_body = hist_stripped if hist_stripped is not None else body
-                    tip, stripped, reply_at, removed = _strip_inbound_detailed(
-                        parse_body, hold, local_reply_at
-                    )
-                    # A recovered split reply targeting an earlier settled question
-                    # must never retain approval or grant authority against an
-                    # unrelated hold (parity with merged _recover_superseded_on_hold).
-                    if tip is not None and not tip.cancel:
-                        tip = _non_approving_constraints(tip)
-                    lead_ceiling = _extract_trailing_unspent_ceilings(
-                        approvals, approval_key, session_id, subagent, id_body, flat_offset
-                    )
-                    if lead_ceiling is not None:
-                        tip = _merge_constraints(tip, lead_ceiling)
-                        if lead_ceiling_out is not None:
-                            lead_ceiling_out.append(lead_ceiling)
-                    if local_reply_at > 0:
-                        if superseded_reply_at_out is not None:
-                            superseded_reply_at_out.append(local_reply_at)
-                        if verified_reply_at_out is not None:
-                            verified_reply_at_out.append(local_reply_at)
-                    if recovered_superseded_out is not None:
-                        recovered_superseded_out.append(True)
-                    removed = hist_removed + removed
-            else:
-                tip, stripped, reply_at, removed = _strip_inbound_detailed(body, hold, 0)
+    elif raw_reply_at > 0:
+        if verified_reply_at_out is not None:
+            verified_reply_at_out.append(raw_reply_at)
+        tip, stripped, reply_at, removed = _strip_inbound_detailed(body, hold, raw_reply_at)
+    elif hold_flat > 0:
+        # Consecutive trailing-user split reply/continuation directly matching
+        # the active or expired hold blob (no prior supersession record required).
+        local_reply_at, _ = _flat_offset_to_local_reply_at(body, hold_flat)
+        if superseded_flat_offset_out is not None:
+            superseded_flat_offset_out.append(hold_flat)
+        if local_reply_at > 0 and verified_reply_at_out is not None:
+            verified_reply_at_out.append(local_reply_at)
+        hist_stripped, hist_removed = _strip_trailing_history(body, hold_flat)
+        parse_body = hist_stripped if hist_stripped is not None else body
+        tip, stripped, reply_at, removed = _strip_inbound_detailed(parse_body, hold, local_reply_at)
+        if (
+            hold_expired
+            and not _approves(tip, stripped, reply_at)
+            and not (tip and (tip.cancel or tip.estimate_only))
+            and parse_intent(stripped, reply_at) == Intent.AMBIGUOUS
+        ):
+            lead_ceiling = _extract_trailing_unspent_ceilings(
+                approvals, approval_key, session_id, subagent, id_body, hold_flat
+            )
+            if lead_ceiling is not None:
+                tip = _merge_constraints(tip, lead_ceiling)
+                if lead_ceiling_out is not None:
+                    lead_ceiling_out.append(lead_ceiling)
+        removed = hist_removed + removed
+    else:
+        tip, stripped, reply_at, removed = _strip_inbound_detailed(body, hold, 0)
     if removed_out is not None:
         removed_out.extend(removed)
     return hold, False, tip, stripped, reply_at
@@ -2109,7 +2128,27 @@ def resolve_cross_model_hold(
             ctx.raw_body, model_pending.raw_request_blob, allow_mid_earlier=model_expired
         )
     )
-    cross_recovered = bool(ctx.recovered_superseded and raw_reply_at == 0 and hold_flat == 0)
+    active_flat = (
+        _raw_reply_at_to_flat_offset(ctx.raw_body, raw_reply_at) if raw_reply_at > 0 else hold_flat
+    )
+    cross_hist_flat = max(
+        ctx.superseded_flat_offset,
+        _resolve_superseded_flat_offset(
+            approvals,
+            session_id,
+            headers,
+            ctx.raw_body,
+            ctx.subagent,
+            store=store,
+            exclude_pending_id=model_pending.pending_id,
+        ),
+    )
+    if cross_hist_flat > active_flat:
+        raw_reply_at = 0
+        hold_flat = 0
+        cross_recovered = True
+    else:
+        cross_recovered = bool(ctx.recovered_superseded and raw_reply_at == 0 and hold_flat == 0)
     if cross_recovered:
         reply_at = ctx.reply_at
     elif resent:

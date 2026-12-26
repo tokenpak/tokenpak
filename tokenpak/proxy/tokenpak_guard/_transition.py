@@ -202,19 +202,22 @@ class _BytesHashBuffer:
         return b"".join(self._chunks)
 
 
-def _normalize_lead_part(part: object) -> object:
+def _normalize_lead_part(part: object) -> Optional[object]:
     """Normalize a canonical user part for supersession lead identity.
 
     Matches ``usage_anchor._parts`` by stripping leading ``[TPK: ...]``
-    control directives and trailing newlines from text parts so
-    removing a historical directive (e.g. ``[TPK: max=1k_tokens] A`` -> ``A``)
-    preserves supersession matching while leaving non-text parts untouched.
+    control directives and trailing newlines from text parts and dropping
+    text parts that become empty (such as directive-only blocks
+    ``[[TPK: reason=original], A]``), while leaving non-text parts untouched
+    by identity so large attachments are never copied or re-hashed.
     """
     if isinstance(part, list) and len(part) == 2 and part[0] == "text":
         from .directive import parse_directive
 
         _, rest = parse_directive(str(part[1]))
         normalized = rest.removesuffix("\n")
+        if not normalized:
+            return None
         if normalized != part[1]:
             return ["text", normalized]
     return part
@@ -251,37 +254,80 @@ def _streaming_prefix_digests(
     _add(running, earlier_meta)
     for part in earlier_parts:
         effective = _normalize_lead_part(part) if normalize_directives else part
-        running.update(b"P")
-        running.update(_part_digest(effective))
+        if effective is not None:
+            running.update(b"P")
+            running.update(_part_digest(effective))
     out: dict[int, str] = {}
     if 0 in wanted_counts:
         out[0] = running.copy().hexdigest()
     for idx, (_, _, part) in enumerate(trailing_parts[:max_k], 1):
         effective = _normalize_lead_part(part) if normalize_directives else part
-        running.update(b"P")
-        running.update(_part_digest(effective))
+        if effective is not None:
+            running.update(b"P")
+            running.update(_part_digest(effective))
         if idx in wanted_counts:
             out[idx] = running.copy().hexdigest()
     return out
+
+
+def _normalized_prefix_identity(
+    earlier_meta: list[Any],
+    earlier_parts: list[object],
+    trailing_parts: list[tuple[int, Optional[int], object]],
+    raw_prefix_count: int,
+) -> tuple[str, int]:
+    """Return ``(f"m2:{hex}", norm_count)`` for ``trailing_parts[:raw_prefix_count]``.
+
+    Omits directive-only text parts from both the digest and the canonical part
+    count (matching ``usage_anchor._parts``) so removing a directive-only block
+    leaves persisted identity and offset invariant.
+    """
+    from .usage_anchor import _add
+
+    running = hashlib.sha256()
+    _add(running, earlier_meta)
+    for part in earlier_parts:
+        norm = _normalize_lead_part(part)
+        if norm is not None:
+            running.update(b"P")
+            running.update(_part_digest(norm))
+    norm_count = 0
+    for _, _, part in trailing_parts[:raw_prefix_count]:
+        norm = _normalize_lead_part(part)
+        if norm is not None:
+            running.update(b"P")
+            running.update(_part_digest(norm))
+            norm_count += 1
+    if norm_count <= 0:
+        return "", 0
+    return f"m2:{running.hexdigest()}", norm_count
 
 
 def _streaming_prefix_digests_dual(
     earlier_meta: list[Any],
     earlier_parts: list[object],
     trailing_parts: list[tuple[int, Optional[int], object]],
-    wanted_counts: set[int],
-) -> tuple[dict[int, str], dict[int, str]]:
-    """Compute directive-normalized AND raw streaming digests in ONE attachment pass.
+    wanted_norm_counts: set[int],
+    wanted_raw_counts: set[int],
+) -> tuple[dict[int, tuple[str, int]], dict[int, str]]:
+    """Compute directive-normalized AND raw streaming digests in ONE O(N) attachment pass.
 
-    Non-text attachments (and plain text without leading directives / trailing
-    newlines) share one ``_part_digest()`` call between both running hashes so
-    large attachments are still hashed exactly once.
+    - ``out_norm[norm_k] = (digest_hex, raw_end_idx)`` maps each surviving canonical
+      normalized part count ``norm_k`` back to the first raw flat end index covering
+      that part (including any leading dropped directive-only blocks while never
+      swallowing a trailing directive-only tail).
+    - ``out_raw[raw_k] = digest_hex`` preserves compatibility with pre-R28 raw
+      ``m2:`` and ``182bd345`` streaming rows.
+    - Non-text attachments and plain text parts share ONE ``_part_digest()`` call
+      between both running hashes so large attachments are hashed at most once.
     """
     from .usage_anchor import _add
 
-    if not wanted_counts:
+    if not wanted_norm_counts and not wanted_raw_counts:
         return {}, {}
-    max_k = max(wanted_counts)
+    total = len(trailing_parts)
+    max_norm = max(wanted_norm_counts, default=0)
+    max_raw = max(wanted_raw_counts, default=0)
     running_norm = hashlib.sha256()
     _add(running_norm, earlier_meta)
     running_raw: Optional[hashlib._Hash] = None
@@ -297,18 +343,19 @@ def _streaming_prefix_digests_dual(
         else:
             if running_raw is None:
                 running_raw = running_norm.copy()
-            running_norm.update(b"P")
-            running_norm.update(_part_digest(norm))
             running_raw.update(b"P")
             running_raw.update(_part_digest(part))
-    out_norm: dict[int, str] = {}
+            if norm is not None:
+                running_norm.update(b"P")
+                running_norm.update(_part_digest(norm))
+    out_norm: dict[int, tuple[str, int]] = {}
     out_raw: dict[int, str] = {}
-    if 0 in wanted_counts:
-        h_norm = running_norm.copy().hexdigest()
-        out_norm[0] = h_norm
-        out_raw[0] = running_raw.copy().hexdigest() if running_raw is not None else h_norm
-    for idx, (_, _, part) in enumerate(trailing_parts[:max_k], 1):
+    norm_count = 0
+    for raw_idx, (_, _, part) in enumerate(trailing_parts[:-1], 1):
+        if raw_idx > max_raw and norm_count >= max_norm:
+            break
         norm = _normalize_lead_part(part)
+        norm_advanced = False
         if norm is part:
             pd = _part_digest(part)
             running_norm.update(b"P")
@@ -316,17 +363,26 @@ def _streaming_prefix_digests_dual(
             if running_raw is not None:
                 running_raw.update(b"P")
                 running_raw.update(pd)
+            norm_count += 1
+            norm_advanced = True
         else:
             if running_raw is None:
                 running_raw = running_norm.copy()
-            running_norm.update(b"P")
-            running_norm.update(_part_digest(norm))
             running_raw.update(b"P")
             running_raw.update(_part_digest(part))
-        if idx in wanted_counts:
-            h_norm = running_norm.copy().hexdigest()
-            out_norm[idx] = h_norm
-            out_raw[idx] = running_raw.copy().hexdigest() if running_raw is not None else h_norm
+            if norm is not None:
+                running_norm.update(b"P")
+                running_norm.update(_part_digest(norm))
+                norm_count += 1
+                norm_advanced = True
+        if norm_advanced and norm_count in wanted_norm_counts and raw_idx < total:
+            out_norm[norm_count] = (running_norm.copy().hexdigest(), raw_idx)
+        if raw_idx in wanted_raw_counts and raw_idx < total:
+            out_raw[raw_idx] = (
+                running_raw.copy().hexdigest()
+                if running_raw is not None
+                else running_norm.copy().hexdigest()
+            )
     return out_norm, out_raw
 
 
@@ -790,54 +846,72 @@ def trailing_tail_directive(body: bytes) -> Optional[TIPDirective]:
     return None
 
 
+def raw_reply_at_to_flat_offset(body: bytes, raw_reply_at: int) -> int:
+    """Map an intra-message ``raw_reply_at`` index in the final user message to flat coordinates."""
+    if raw_reply_at <= 0:
+        return 0
+    local_non_bg = non_bg_reply_offset(body, raw_reply_at)
+    if local_non_bg <= 0:
+        return 0
+    decomp = _user_parts_decomposition(body)
+    if decomp is None:
+        return local_non_bg
+    _, _, trailing_parts, trailing = decomp
+    last_msg = trailing[-1]
+    earlier_count = sum(1 for msg_i, _, _ in trailing_parts if msg_i != last_msg)
+    return earlier_count + local_non_bg
+
+
 def superseded_lead_key(
     body: bytes, raw_reply_at: int, *, flat_offset: int = 0
 ) -> Optional[tuple[str, int]]:
-    """Return ``(modality_prefix_turn, prefix_part_count)`` for any merged or split reply.
+    """Return ``(modality_prefix_turn, canonical_norm_part_count)`` for any merged or split reply.
 
     When ``flat_offset > 0`` is known (the exact historical question boundary
     matched against the settled hold), it is used directly instead of reusing
-    a local tail-block parsing offset as the question length.
+    a local tail-block parsing offset as the question length. Directive-only
+    text blocks are excluded from both the digest and the persisted offset
+    (matching ``usage_anchor._parts()``).
     """
     decomp = _user_parts_decomposition(body)
     if flat_offset > 0:
         if decomp is None:
             return None
-        _, _, trailing_parts, _ = decomp
+        earlier_meta, earlier_parts, trailing_parts, _ = decomp
         if flat_offset >= len(trailing_parts):
             return None
-        lead_turn = modality_turn_identity(
-            body, up_to_trailing_part=flat_offset, normalize_directives=True
+        lead_turn, norm_count = _normalized_prefix_identity(
+            earlier_meta, earlier_parts, trailing_parts, flat_offset
         )
-        return (lead_turn, flat_offset) if lead_turn else None
+        return (lead_turn, norm_count) if (lead_turn and norm_count > 0) else None
     if raw_reply_at <= 0:
         if decomp is None:
             return None
-        _, _, trailing_parts, trailing = decomp
+        earlier_meta, earlier_parts, trailing_parts, trailing = decomp
         if len(trailing) < 2:
             return None
         last_msg = trailing[-1]
         prefix_count = sum(1 for msg_i, _, _ in trailing_parts if msg_i != last_msg)
         if prefix_count <= 0:
             return None
-        lead_turn = modality_turn_identity(
-            body, up_to_trailing_part=prefix_count, normalize_directives=True
+        lead_turn, norm_count = _normalized_prefix_identity(
+            earlier_meta, earlier_parts, trailing_parts, prefix_count
         )
-        return (lead_turn, prefix_count) if lead_turn else None
+        return (lead_turn, norm_count) if (lead_turn and norm_count > 0) else None
     offset = non_bg_reply_offset(body, raw_reply_at)
     if offset <= 0:
         return None
     if decomp is None:
         lead_turn = media_lead_turn(body) or approval_turn(body, 0)
         return (lead_turn, offset) if lead_turn else None
-    _, _, trailing_parts, trailing = decomp
+    earlier_meta, earlier_parts, trailing_parts, trailing = decomp
     last_msg = trailing[-1]
     earlier_trailing_count = sum(1 for msg_i, _, _ in trailing_parts if msg_i != last_msg)
     prefix_count = earlier_trailing_count + offset
-    lead_turn = modality_turn_identity(
-        body, up_to_trailing_part=prefix_count, normalize_directives=True
+    lead_turn, norm_count = _normalized_prefix_identity(
+        earlier_meta, earlier_parts, trailing_parts, prefix_count
     )
-    return (lead_turn, prefix_count) if lead_turn else None
+    return (lead_turn, norm_count) if (lead_turn and norm_count > 0) else None
 
 
 def _parse_superseded_entries(entries: frozenset[str]) -> dict[int, set[str]]:
@@ -867,18 +941,29 @@ def resolve_superseded_flat_offset(
     headers: dict[str, str],
     identity_body: bytes,
     subagent: str,
+    *,
+    store: Any = None,
+    exclude_pending_id: str = "",
 ) -> int:
     """Return the largest persisted flat trailing-user offset (> 0) matching ``identity_body``.
 
     Filters candidate offsets against persisted rows BEFORE computing any hash,
-    then evaluates all matching candidate prefix digests in one streaming pass.
+    evaluates all modern/legacy passes in strictly O(N) linear time with
+    single-pass attachment hashing, and falls back to retained settled hold
+    blobs for pre-R28 raw ``m2:`` rows when directives were omitted on retry.
     """
     if not session_id or subagent:
         return 0
     entries = approvals.superseded_lead_entries(scope_key(session_id, "", headers))
     if not entries:
         return 0
-    decomp = _user_parts_decomposition(identity_body)
+    from .usage_anchor import _add, _parts, _shape
+
+    try:
+        parsed, _, history = _shape(identity_body)
+    except ValueError:
+        return 0
+    decomp = _user_parts_from_parsed(parsed, history)
     if decomp is None:
         return 0
     earlier_meta, earlier_parts, trailing_parts, trailing = decomp
@@ -886,124 +971,140 @@ def resolve_superseded_flat_offset(
     if total <= 1:
         return 0
     by_offset = _parse_superseded_entries(entries)
-    candidates = sorted((k for k in by_offset if 0 < k < total), reverse=True)
-    if not candidates:
+    if not by_offset:
         return 0
-    norm_digests, raw_digests = _streaming_prefix_digests_dual(
-        earlier_meta, earlier_parts, trailing_parts, set(candidates)
-    )
-    # 1) Largest match in current directive-normalized ``m2:``, pre-R28 raw ``m2:``,
-    #    or ``182bd345`` single-pass streaming format.
+
+    stream_offsets: set[int] = set()
+    media_leads_to_offsets: dict[str, list[int]] = {}
+    hex_leads_to_offsets: dict[str, list[int]] = {}
+    has_m2_entries = False
+    for offset, leads in by_offset.items():
+        for lead in leads:
+            if lead.startswith("m2:"):
+                has_m2_entries = True
+                if 0 < offset < total:
+                    stream_offsets.add(offset)
+            elif lead.startswith("media:"):
+                media_leads_to_offsets.setdefault(lead, []).append(offset)
+            elif _is_bare_sha256_hex(lead):
+                if 0 < offset < total:
+                    stream_offsets.add(offset)
+                hex_leads_to_offsets.setdefault(lead, []).append(offset)
+
     best_k = 0
-    for k in candidates:
-        leads = by_offset[k]
-        h_norm = norm_digests.get(k)
-        h_raw = raw_digests.get(k)
-        if (h_norm and (f"m2:{h_norm}" in leads or h_norm in leads)) or (
-            h_raw and (f"m2:{h_raw}" in leads or h_raw in leads)
-        ):
-            best_k = k
-            break
 
-    # Precompute per-trailing-message base offsets so legacy d49e1636 rows
-    # (which recorded local offsets relative to the final user message, including
-    # after consecutive user prefaces like [Preface] -> [A, no]) map accurately
-    # onto flat trailing-user offsets across both merged and split retries.
-    msg_bases: list[tuple[int, int, int]] = []
-    for msg_idx in trailing:
-        base = sum(1 for msg_i, _, _ in trailing_parts if msg_i < msg_idx)
-        first_txt = next(
-            (
-                i
-                for i, (msg_i, _, part) in enumerate(trailing_parts)
-                if msg_i == msg_idx and isinstance(part, list) and part and part[0] == "text"
-            ),
-            -1,
+    # 1) Modern directive-normalized ``m2:``, pre-R28 raw ``m2:``, and
+    #    ``182bd345`` streaming rows (strictly O(N), skipped if no stream rows).
+    if stream_offsets:
+        norm_matches, raw_matches = _streaming_prefix_digests_dual(
+            earlier_meta, earlier_parts, trailing_parts, stream_offsets, stream_offsets
         )
-        msg_bases.append((msg_idx, base, first_txt))
+        for k, (h_norm, raw_end) in norm_matches.items():
+            if raw_end > best_k:
+                leads = by_offset[k]
+                if f"m2:{h_norm}" in leads or h_norm in leads:
+                    best_k = raw_end
+        for k, h_raw in raw_matches.items():
+            if k > best_k:
+                leads = by_offset[k]
+                if f"m2:{h_raw}" in leads or h_raw in leads:
+                    best_k = k
+        if best_k >= total - 1:
+            return best_k
 
-    # 2) Legacy ``media:<hex>`` rows strictly above ``best_k`` (across every
-    #    trailing user message, handling both [image, yes] and [Preface] -> [image] -> [yes]).
-    media_local_keys = [
-        local_k
-        for local_k, leads in by_offset.items()
-        if any(lead.startswith("media:") for lead in leads)
-    ]
-    if media_local_keys:
-        media_probes: list[tuple[int, int, int]] = []
-        for msg_idx, base, _ in msg_bases:
-            for local_k in media_local_keys:
-                flat_k = base + local_k
-                if best_k < flat_k < total:
-                    media_probes.append((flat_k, local_k, msg_idx))
-        if media_probes:
-            from .usage_anchor import _shape
+    # 1b) Upgrade recovery for pre-R28 raw ``m2:`` rows whose leading directive
+    #     was omitted on retry: match retained settled/discarded hold blobs
+    #     (read-only, zero DB writes).
+    if has_m2_entries and store is not None and best_k < total - 1:
+        hist = store.find_historical_hold_reply(
+            session_id,
+            headers,
+            identity_body,
+            statuses=("discarded", "consumed"),
+            exclude_pending_id=exclude_pending_id,
+        )
+        if hist > best_k:
+            best_k = hist
+            if best_k >= total - 1:
+                return best_k
 
-            media_probes.sort(key=lambda item: item[0], reverse=True)
-            try:
-                _, _, history = _shape(identity_body)
-            except ValueError:
-                history = []
-            media_cache: dict[int, str] = {}
-            for flat_k, local_k, msg_idx in media_probes:
-                if flat_k <= best_k:
-                    break
-                if msg_idx not in media_cache:
-                    media_cache[msg_idx] = _media_lead_at_message(history, msg_idx)
-                m_lead = media_cache[msg_idx]
-                if m_lead and m_lead in by_offset[local_k]:
-                    best_k = flat_k
-                    break
-
-    # 3) Legacy ``d49e1636`` text-only rows strictly above ``best_k`` (both merged
-    #    and split, single- and multi-block, and behind consecutive user prefaces;
-    #    hashes only text — zero attachment hashing).
-    hex_local_keys = [
-        local_k
-        for local_k, leads in by_offset.items()
-        if any(_is_bare_sha256_hex(lead) for lead in leads)
-    ]
-    if not hex_local_keys:
-        return best_k
-    text_probes: list[tuple[int, int, int]] = []
-    for _, base, first_txt in msg_bases:
-        for local_k in hex_local_keys:
-            flat_k = base + local_k
-            if best_k < flat_k < total:
-                text_probes.append((flat_k, local_k, first_txt))
-    if text_probes:
-        text_probes.sort(key=lambda item: item[0], reverse=True)
-        text_turn_cache: dict[int, str] = {}
-
-        def _cached_text_turn(flat_idx: int) -> str:
-            val = text_turn_cache.get(flat_idx)
-            if val is None:
-                val = _flat_prefix_text_turn(identity_body, flat_idx)
-                text_turn_cache[flat_idx] = val
-            return val
-
-        for flat_k, local_k, first_txt in text_probes:
-            if flat_k <= best_k:
-                break
-            leads = by_offset[local_k]
-            if _cached_text_turn(flat_k - 1) in leads or (
-                first_txt >= 0 and _cached_text_turn(first_txt) in leads
+    # 2) Representation-independent legacy ``d49e1636`` ``media:<hex>`` rows:
+    #    ONE single-pass streaming walk of ``usage_anchor._parts`` so every
+    #    attachment is hashed at most once regardless of message count or
+    #    preface regrouping (matches [Preface]->[A]->[yes] and [Preface, A]->[yes]).
+    if media_leads_to_offsets and best_k < total - 1:
+        end_to_flat: dict[tuple[int, int], int] = {}
+        for flat_idx, (msg_i, blk_i, part) in enumerate(trailing_parts):
+            if isinstance(part, list) and part and part[0] == "text":
+                continue
+            if blk_i is None:
+                done = (msg_i + 1, 0)
+            else:
+                content = history[msg_i].get("content")
+                clen = len(content) if isinstance(content, list) else 0
+                done = (msg_i, blk_i + 1) if blk_i + 1 < clen else (msg_i + 1, 0)
+            end_to_flat[done] = flat_idx
+        if end_to_flat:
+            media_digest = hashlib.sha256()
+            for part, done_item, done_block in _parts(
+                history[: trailing[-1] + 1], skip_background=True
             ):
-                best_k = flat_k
-                break
+                _add(media_digest, part)
+                flat_idx = end_to_flat.get((done_item, done_block))
+                if flat_idx is not None:
+                    offsets = media_leads_to_offsets.get(f"media:{media_digest.copy().hexdigest()}")
+                    if offsets:
+                        for local_k in offsets:
+                            flat_k = flat_idx + local_k
+                            if best_k < flat_k < total:
+                                best_k = flat_k
+            if best_k >= total - 1:
+                return best_k
+
+    # 3) Representation-independent legacy ``d49e1636`` text-only rows:
+    #    ONE incremental SHA-256 pass matching ``json.dumps([earlier_meta, texts])``
+    #    byte-for-byte with zero attachment hashing and zero O(N^2) serialization.
+    if not hex_leads_to_offsets:
+        return best_k
+    running_txt = hashlib.sha256()
+    running_txt.update(b"[" + json.dumps(earlier_meta).encode() + b", [")
+    has_any_text = False
+    for part in earlier_parts:
+        if isinstance(part, list) and len(part) == 2 and part[0] == "text" and part[1]:
+            if has_any_text:
+                running_txt.update(b", ")
+            running_txt.update(json.dumps(part[1]).encode())
+            has_any_text = True
+    for flat_idx, (_, _, part) in enumerate(trailing_parts[:-1]):
+        if isinstance(part, list) and len(part) == 2 and part[0] == "text" and part[1]:
+            if has_any_text:
+                running_txt.update(b", ")
+            running_txt.update(json.dumps(part[1]).encode())
+            has_any_text = True
+            snap = running_txt.copy()
+            snap.update(b"]]")
+            offsets = hex_leads_to_offsets.get(snap.hexdigest())
+            if offsets:
+                for local_k in offsets:
+                    flat_k = flat_idx + local_k
+                    if best_k < flat_k < total:
+                        best_k = flat_k
+    if best_k >= total - 1:
+        return best_k
 
     # 4) Legacy ``a893e533`` bare modality rows strictly above ``best_k``:
     #    serialize each part via ``usage_anchor._add`` once and check offsets
     #    lazily in descending order, stopping on the first (largest) match.
-    hex_higher = [
-        k
-        for k in candidates
-        if k > best_k and any(_is_bare_sha256_hex(lead) for lead in by_offset[k])
-    ]
+    hex_higher = sorted(
+        (
+            k
+            for k in stream_offsets
+            if k > best_k and any(_is_bare_sha256_hex(lead) for lead in by_offset[k])
+        ),
+        reverse=True,
+    )
     if not hex_higher:
         return best_k
-    from .usage_anchor import _add
-
     max_k = hex_higher[0]
     meta_buf = _BytesHashBuffer()
     _add(meta_buf, earlier_meta)
@@ -1073,7 +1174,10 @@ def resolve_split_superseded(
 
 
 def _has_emptied_tail(history: list[Any], trailing: list[int]) -> bool:
-    """True when the last trailing user message/block is empty (e.g. Phase-1 stripped tail)."""
+    """True when the trailing user message has an emptied text block at the tail
+    or has an emptied text block with no remaining human text (e.g. Phase-1
+    stripped a bare ``[TPK: estimate=on]`` before or after a sibling media block).
+    """
     from .intent import human_text
 
     if not trailing:
@@ -1082,15 +1186,28 @@ def _has_emptied_tail(history: list[Any], trailing: list[int]) -> bool:
     if isinstance(content, str):
         return not human_text(content)
     if isinstance(content, list) and content:
-        last_blk = content[-1]
-        if isinstance(last_blk, str):
-            return not human_text(last_blk)
-        if isinstance(last_blk, dict) and last_blk.get("type", "text") in (
-            "text",
-            "input_text",
-            "output_text",
-        ):
-            return not human_text(str(last_blk.get("text") or ""))
+        last_text_human: Optional[bool] = None
+        has_empty_text = False
+        has_nonempty_text = False
+        for blk in content:
+            if isinstance(blk, str):
+                raw_text = blk
+            elif (
+                isinstance(blk, dict)
+                and blk.get("type", "text") in ("text", "input_text", "output_text")
+                and not (blk.keys() - {"type", "text", "cache_control"})
+            ):
+                raw_text = str(blk.get("text") or "")
+            else:
+                continue
+            if not raw_text.strip():
+                has_empty_text = True
+                last_text_human = False
+            elif human_text(raw_text):
+                has_nonempty_text = True
+                last_text_human = True
+            # Non-empty background-only blocks (e.g. <system-reminder>) are ignored.
+        return has_empty_text and (last_text_human is False or not has_nonempty_text)
     return False
 
 
