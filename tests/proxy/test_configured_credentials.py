@@ -317,12 +317,36 @@ def test_the_credential_that_is_sent_decides_about_redaction(router, monkeypatch
     assert _credentials(request) == sent
 
 
-def test_a_sign_in_of_chatgpt_is_never_redacted(recording_proxy, monkeypatch):
+@pytest.mark.parametrize("token", ["unused", "sk-ant-oat01-unused"])
+def test_an_unused_token_does_not_stop_the_vault(router, monkeypatch, token):
+    """The proxy sends the selected key, so the request gets its context as without the token."""
+    monkeypatch.setattr("tokenpak.proxy.config.VAULT_INJECTION_ENABLED", True)
+
+    def retrieve(body, *, adapter, request):
+        return adapter.inject_system_context(body, "from the vault"), 3, ["doc"], "from the vault"
+
+    monkeypatch.setattr("tokenpak.proxy.vault_bridge._retrieve_vault_context_with_text", retrieve)
+    router._intercept_hosts = None
+    name, url = ("openai", "https://api.openai.com/v1/chat/completions")
+    if token != "unused":
+        name, url = "anthropic", ANTHROPIC
+    key = Credential(name, name, KIND_API_KEY, "test", "user-config", REFRESH_NONE)
+    router.known_credentials[:] = [replace(key, secret_ref=name)]
+    body = {"model": "m", "max_tokens": 5, "messages": [{"role": "user", "content": "hello"}]}
+    headers = {"X-Tokenpak-Credential": name, "Authorization": f"Bearer {token}"}
+    assert router.send("POST", url, body, headers).status == 200
+    (request,) = router.received
+    assert b"from the vault" in request.content and token.encode() not in request.content
+    assert token not in str(request.headers)
+
+
+@pytest.mark.parametrize("extra", [{}, {"x-goog-api-key": "not-sent"}], ids=["alone", "google"])
+def test_a_sign_in_of_chatgpt_is_never_redacted(recording_proxy, monkeypatch, extra):
     """The request of a sign-in keeps its bytes, so a secret in it stops the request."""
     monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
     recording_proxy._intercept_hosts = None
     body = {"model": "m", "input": "key AKIA" + "IOSFODNN7" + "ABCDEFG"}
-    headers = {"Authorization": "Bearer opaque-sign-in"}
+    headers = {"Authorization": "Bearer opaque-sign-in", **extra}
     url = "https://chatgpt.com/backend-api/codex/responses"
     response = recording_proxy.send("POST", url, body, headers)
     assert (response.status, recording_proxy.received) == (403, [])

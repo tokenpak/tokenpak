@@ -3037,6 +3037,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             for _hk, _hv in _merge_repeated_header_items(self.headers)
             if not (_hk.lower() == "authorization" and _is_proxy_credential(_hv))
         }
+        if _custom_name is None:
+            drop_google_key(_effective_plan_headers, target_url)  # As before the send.
         # Resolve proxy-selected credentials ONCE before building RoutePlan and
         # reuse that exact decision at forwarding time so a request can never
         # plan as unknown/api, mutate the body, and then resolve into an OAuth
@@ -3338,7 +3340,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     self.path,
                     target_url,
                     self.headers,
-                    sign_in=_is_byte_preserved and _route_plan.credential_class == "subscription",
                 )
                 _sg_pending.HELD_ROUTE.set(_sg_route)
                 # Resolve canonical inbound model cheaply from the request body.
@@ -3895,7 +3896,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _prj = _PReqJ(
                             method="POST",
                             url=target_url,
-                            headers=dict(self.headers),
+                            # The plan has decided about the credential that is sent. A
+                            # token that is replaced must not decide again in the stage.
+                            headers={
+                                _hk: _hv
+                                for _hk, _hv in dict(self.headers).items()
+                                if _hk.lower() != "authorization"
+                            },
                             body=body,
                             source_platform=_source_platform,
                             session_id=_rsiJ(self.headers, model),
@@ -4238,14 +4245,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             ):
                 import logging as _post_dlp_log
 
+                # The approval is for the exact bytes of the held request, and the plan
+                # describes the credential of the approval. So a replay never changes.
                 _post_dlp = _dlp_scan(
                     body,
                     _clean,
-                    may_redact=_route_plan.permits(Transform.DLP_REDACT)
-                    and (
-                        not _is_guard_replay
-                        or held_route.same_credentials(_sg_ctx.scope_replay, _sg_route)
-                    ),
+                    may_redact=not _is_guard_replay and _route_plan.permits(Transform.DLP_REDACT),
                 )
                 if _post_dlp.error:
                     if _post_dlp.mode in ("redact", "block"):
@@ -4421,8 +4426,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             if _sg_refusal is None:
                                 _sg_refusal = self._scan_evaluator_body(
                                     _sg_expected,
-                                    may_redact=_route_plan.permits(Transform.DLP_REDACT)
-                                    and held_route.same_credentials(_sg_bodies.held, _sg_route),
+                                    may_redact=_sg_bodies.held is None
+                                    and _route_plan.permits(Transform.DLP_REDACT),
                                     evaluated=False,
                                 )
                         if _sg_refusal is None:
@@ -4538,8 +4543,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             elif _sg_next != _sg_expected:
                                 _sg_refusal = self._scan_evaluator_body(
                                     _sg_next,
-                                    may_redact=_route_plan.permits(Transform.DLP_REDACT)
-                                    and held_route.same_credentials(_sg_held, _sg_route),
+                                    may_redact=_sg_held is None
+                                    and _route_plan.permits(Transform.DLP_REDACT),
                                     evaluated=True,
                                 )
                             if _sg_refusal is None:
@@ -4858,9 +4863,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     if self._guard_accounting.config.accounting_basis == "provider_tokens"
                     else {}
                 )
-                # A replay has the headers of the held request again, and they can
-                # name another credential than the approving request does.
-                if _pre_router_resolved and not _is_guard_replay:
+                _router_headers = {
+                    name: value
+                    for name, value in _merge_repeated_header_items(self.headers)
+                    if not (name.lower() == "authorization" and _is_proxy_credential(value))
+                }
+                # A replay has the headers of the held request again. Only when they
+                # select in another way than the approval is there a second lookup.
+                if _pre_router_resolved and (
+                    not _is_guard_replay
+                    or _creds_injection_mod._selection(_router_headers)
+                    == _creds_injection_mod._selection(_effective_plan_headers)
+                ):
                     if _pre_resolved_router_cred is not None:
                         _router_injected = _creds_injection_mod._apply_resolved(
                             fwd_headers,
@@ -4871,11 +4885,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _router_injected = _creds_router_inject(
                         fwd_headers,
                         target_url,
-                        {
-                            name: value
-                            for name, value in _merge_repeated_header_items(self.headers)
-                            if not (name.lower() == "authorization" and _is_proxy_credential(value))
-                        },
+                        _router_headers,
                         **_prov_kw,
                     )
             except Exception:

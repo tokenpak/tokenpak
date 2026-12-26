@@ -103,6 +103,15 @@ def _client_has_credentials(headers: Mapping[str, str]) -> bool:
     return False
 
 
+def _selection(headers: Mapping[str, str]) -> tuple[Optional[str], Optional[str], bool]:
+    """All that the router reads of a request: the tag, the caller, and own credentials."""
+    return (
+        _get_header_ci(headers, _HEADER_EXPLICIT_TAG),
+        _get_header_ci(headers, _HEADER_CALLER),
+        _client_has_credentials(headers),
+    )
+
+
 @dataclass(frozen=True)
 class _ResolvedCredential:
     """Single-resolution credential decision shared between RoutePlan and forwarding."""
@@ -129,10 +138,8 @@ def _resolve_for_request(
     if not enabled():
         return None
     try:
-        explicit_tag = _get_header_ci(client_headers, _HEADER_EXPLICIT_TAG)
-        caller_identity = _get_header_ci(client_headers, _HEADER_CALLER)
+        explicit_tag, caller_identity, client_has_creds = _selection(client_headers)
         has_tokenpak_hint = bool(explicit_tag or caller_identity)
-        client_has_creds = _client_has_credentials(client_headers)
     except Exception as exc:
         log.warning("creds router header inspection failed, passthrough: %s", exc)
         return None
