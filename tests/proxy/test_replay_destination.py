@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tokenpak.creds.model import KIND_OAUTH, Credential
 from tokenpak.proxy import config, tokenpak_guard
 from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore
@@ -598,3 +599,31 @@ def test_an_approved_request_keeps_the_credential_that_it_named(
     (sent,) = proxy.received
     assert json.loads(sent.content) == held
     assert _sent_credentials(sent) == {"authorization": f"Bearer {keys[0]}"}
+
+
+def test_an_api_key_does_not_approve_a_request_that_the_proxy_signs_in(
+    proxy, monkeypatch, tmp_path
+):
+    """The key would let DLP change the body that then leaves with the sign-in."""
+    url = "https://api.openai.com/v1/responses"
+    login = Credential(
+        "codex", "openai", KIND_OAUTH, "test", "codex_cli", scope_hosts=("api.openai.com",)
+    )
+    monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "1")
+    monkeypatch.setattr("tokenpak.creds.router.discover_all", lambda: [login])
+    monkeypatch.setattr("tokenpak.creds.router.load_rules", list)
+    monkeypatch.setattr("tokenpak.creds.providers.resolve_secret", lambda _: "codex-login")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")
+    held = {"model": "gpt-4o", "input": "key AKIA" + "IOSFODNN7" + "ABCDEFG " + _LONG}
+    _hold(proxy, url, held, {})
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
+    reply = {"model": "gpt-4o", "input": "yes"}
+    status, error = _send(proxy, url, reply, _OPENAI_KEY)
+    assert (status, error["type"], proxy.received) == (402, _MISMATCH, [])
+    assert _send(proxy, url, reply, {})[0] == 403
+    assert (proxy.received, _holds(tmp_path)) == ([], ["pending"])
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")
+    assert _send(proxy, url, reply, {})[0] == 200
+    (sent,) = proxy.received
+    assert json.loads(sent.content) == held
+    assert _sent_credentials(sent) == {"authorization": "Bearer codex-login"}

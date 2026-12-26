@@ -27,12 +27,15 @@ from tokenpak.proxy.url_credentials import (
 _CREDENTIAL_CHOICE = frozenset({"x-tokenpak-credential", "x-tokenpak-caller"})
 
 
-def describe(sent_url: str, target_url: str, headers: Mapping[str, str]) -> str:
+def describe(
+    sent_url: str, target_url: str, headers: Mapping[str, str], *, sign_in: bool = False
+) -> str:
     """What to store with a hold: the address, and the name and kind of each credential.
 
     The address is the one that the client sent and the one that the router made
     of it, without credentials. Only the provider knows whether another spelling
-    is the same place.
+    is the same place. With ``sign_in`` the credential, also one that the proxy adds,
+    forbids every change of the body, so an approval needs that kind, too.
     """
     addresses = [without_credentials(url) for url in (sent_url, target_url)]
     chosen = {
@@ -40,6 +43,8 @@ def describe(sent_url: str, target_url: str, headers: Mapping[str, str]) -> str:
         for name, value in headers.items()
         if name.lower() in _CREDENTIAL_CHOICE and value.strip()
     }
+    if sign_in:
+        chosen["sign-in"] = "exact"
     return json.dumps([*addresses, {**credential_kinds(headers, target_url), **chosen}])
 
 

@@ -168,11 +168,13 @@ def build_route_plan(
     effective_connection_class: str | None = None,
 ) -> _RoutePlan:
     """Build the single authoritative, immutable :class:`RoutePlan` for a request."""
-    conn_class = _classify_connection_class(headers, target_url)
-    if effective_connection_class == "subscription":
-        conn_class = "subscription"
-    elif effective_connection_class == "api" and conn_class == "unknown":
-        conn_class = "api"
+    # A credential that the proxy sends goes before the one of the client.
+    if effective_connection_class is None:
+        conn_class = _classify_connection_class(headers, target_url)
+        is_sign_in = _is_subscription_request(headers, target_url)
+    else:
+        conn_class = effective_connection_class
+        is_sign_in = conn_class == "subscription"
     billing_mode = _billing_mode_for_connection(conn_class)
 
     # Telemetry-only client profile attribution (never alters body semantics).
@@ -188,9 +190,7 @@ def build_route_plan(
         reasons.append(f"route_policy:{route}")
     if _is_anthropic_oauth_headers(headers, target_url):
         reasons.append("anthropic_oauth_subscription")
-    elif effective_connection_class == "subscription" or _is_subscription_request(
-        headers, target_url
-    ):
+    elif is_sign_in:
         reasons.append("oauth_subscription")
 
     if reasons:
