@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import asdict, replace
+from typing import Any
 
 from tokenpak.core import shared_json
 from tokenpak.proxy._failed_send import was_not_processed as _was_not_processed
@@ -110,7 +111,15 @@ class RequestAccounting:
         # TIP/pending/context policy still runs, without a second local hold.
         return replace(self.config, rolling_caps_enabled=False)
 
-    def admit(
+    def admit(self, *args: Any, **kwargs: Any) -> GuardOutcome | None:
+        """Reserve this request, or return the refusal of a limit."""
+        return self._admit(*args, **kwargs)
+
+    def preview_admit(self, *args: Any, **kwargs: Any) -> GuardOutcome | None:
+        """The refusal that :meth:`admit` would give. Reserves nothing."""
+        return self._admit(*args, **kwargs, preview=True)
+
+    def _admit(
         self,
         body: bytes,
         model: str,
@@ -127,48 +136,6 @@ class RequestAccounting:
         asks for them then if a replaced ``evaluate`` decided the request.
         A refusal is returned. A preview reserves nothing.
         """
-        return self._admit_impl(
-            body,
-            model,
-            request_id,
-            headers,
-            precomputed_estimate=precomputed_estimate,
-            precomputed_decision=precomputed_decision,
-            preview=preview,
-        )
-
-    def preview_admit(
-        self,
-        body: bytes,
-        model: str,
-        request_id: str,
-        headers,
-        *,
-        precomputed_estimate=None,
-        precomputed_decision=None,
-    ) -> GuardOutcome | None:
-        """Read-only durable limit preview that neither reserves nor invokes ``admit``."""
-        return self._admit_impl(
-            body,
-            model,
-            request_id,
-            headers,
-            precomputed_estimate=precomputed_estimate,
-            precomputed_decision=precomputed_decision,
-            preview=True,
-        )
-
-    def _admit_impl(
-        self,
-        body: bytes,
-        model: str,
-        request_id: str,
-        headers,
-        *,
-        precomputed_estimate=None,
-        precomputed_decision=None,
-        preview: bool = False,
-    ) -> GuardOutcome | None:
         if self.store is not None and self.config.has_user_limit(
             tagged=bool(self.agent_id), rolling_only=True
         ):

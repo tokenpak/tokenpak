@@ -61,6 +61,14 @@ _SENSITIVE_HEADERS = frozenset(
 # version stored the hold.
 HELD_ROUTE: ContextVar[str] = ContextVar("tokenpak_guard_held_route", default='["", "", {}]')
 
+#: Stored with the headers of a hold, and never sent: ``v1:<key>:<before>`` of the user
+#: turn that the guard asked about, whatever its model. ``key`` is the last one of
+#: ``_transition.Turn.keys`` and ``before`` is ``Turn.before``. It is the only record of
+#: an earlier question. A change of its meaning needs a new version, and a record of
+#: another version makes a reply uncertain. Earlier releases drop the header on a replay.
+HELD_QUESTION = "X-TokenPak-Held-Question"
+QUESTION_VERSION = "v1:"
+
 
 def redact_headers(headers: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of ``headers`` with credential-bearing headers removed.
@@ -217,9 +225,6 @@ class PendingStore:
     def _query_one(self, sql: str, params: tuple[Any, ...] = ()) -> Optional[sqlite3.Row]:
         return _sqlite.query_one(self.path, sql, params, (_ensure_schema,))
 
-    def _read_snapshot(self):
-        return _sqlite.read_snapshot(self.path, (_ensure_schema,))
-
     # -- store -------------------------------------------------------------
     def store(
         self,
@@ -237,9 +242,8 @@ class PendingStore:
         block_response_builder: Optional[Any] = None,
         question_scope_key: str = "",
         question_hash_builder: Optional[Any] = None,
-        preserve_active_out: Optional[list[PendingRequest]] = None,
-        superseded_scope_key: str = "",
-        superseded_lead: Optional[tuple[str, int]] = None,
+        question: str = "",
+        open_hold: Optional[list[PendingRequest]] = None,
     ) -> PendingRequest:
         """Insert a new pending request and return it.
 
@@ -247,10 +251,12 @@ class PendingStore:
         the pending row (with ``block_response``) and its anti-self-approval
         record in ``expired_approval_uses`` commit in ONE ``BEGIN IMMEDIATE``
         transaction so transient lock retries cannot leave partial state or
-        duplicate holds. When ``preserve_active_out`` is supplied, an existing
-        active unexpired hold in the exact scope is detected and returned
-        inside that same ``BEGIN IMMEDIATE`` transaction instead of inserting a
-        duplicate pending row.
+        duplicate holds.
+
+        ``question`` identifies the user turn, see :data:`HELD_QUESTION`. With
+        ``open_hold`` a hold that
+        another request opened in this scope meanwhile goes into that list and is
+        returned, and nothing is stored.
         """
         if not session_id:
             raise ValueError("pending requests require a non-empty session id")
@@ -261,7 +267,10 @@ class PendingStore:
         blob = gzip.compress(body, compresslevel=3)
         # Credential headers never touch disk — replay re-applies live auth.
         safe_headers = redact_headers(headers)
-        headers_json = _json_output.dumps(safe_headers, default=str)
+        safe_headers = {k: v for k, v in safe_headers.items() if k.lower() != HELD_QUESTION.lower()}
+        headers_json = _json_output.dumps(
+            {**safe_headers, HELD_QUESTION: question} if question else safe_headers, default=str
+        )
 
         pending = PendingRequest(
             pending_id=pending_id,
@@ -279,6 +288,7 @@ class PendingStore:
             status="pending",
             projected_input_tokens=projected_input_tokens,
             held_route=HELD_ROUTE.get(),
+            question=question,
         )
         block_resp: Optional[bytes] = (
             block_response_builder(pending) if block_response_builder is not None else None
@@ -290,51 +300,15 @@ class PendingStore:
             if question_scope_key and question_hash_builder is not None
             else None
         )
-        need_approvals_schema = q_hash is not None or bool(superseded_lead and superseded_scope_key)
-        if need_approvals_schema:
+        if q_hash is not None:
             from .approvals import _ensure_schema as _ensure_approvals_schema
 
             _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))
 
-        target_scope = ""
-        if preserve_active_out is not None:
-            from .approvals import scope_key
-
-            target_scope = scope_key(session_id, model, safe_headers)
-
         with self._write() as conn:
-            tx_now = time.time()
-            if preserve_active_out is not None:
-                from .approvals import scope_key
-
-                existing_rows = conn.execute(
-                    "SELECT * FROM pending_requests WHERE session_id = ? "
-                    "ORDER BY created_at DESC, rowid DESC",
-                    (session_id,),
-                ).fetchall()
-                for row in existing_rows:
-                    row_headers = json.loads(row["raw_request_headers"])
-                    if scope_key(session_id, row["model"], row_headers) != target_scope:
-                        continue
-                    if row["status"] not in ("pending", "expired"):
-                        break
-                    if row["status"] == "pending" and row["expires_at"] > tx_now:
-                        if superseded_lead and superseded_scope_key:
-                            lead_turn, human_offset = superseded_lead
-                            if lead_turn and human_offset > 0:
-                                conn.execute(
-                                    "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
-                                    (
-                                        superseded_scope_key,
-                                        f"superseded_lead:{lead_turn}:{human_offset}",
-                                        tx_now,
-                                    ),
-                                )
-                        existing = _row_to_pending(row)
-                        preserve_active_out.append(existing)
-                        return existing
-                    break
-
+            if open_hold is not None and (row := self._open_row(conn, pending)) is not None:
+                open_hold.append(_row_to_pending(row))
+                return open_hold[0]
             # NB: expired rows are filtered out at SELECT time
             # (``expires_at > now`` predicate). Explicit cleanup is via
             # :meth:`expire_old` — keep store() free of side effects so
@@ -370,19 +344,24 @@ class PendingStore:
                     "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
                     (question_scope_key, q_hash, now),
                 )
-            if superseded_lead and superseded_scope_key:
-                lead_turn, human_offset = superseded_lead
-                if lead_turn and human_offset > 0:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
-                        (
-                            superseded_scope_key,
-                            f"superseded_lead:{lead_turn}:{human_offset}",
-                            now,
-                        ),
-                    )
 
         return pending
+
+    @staticmethod
+    def _open_row(conn: sqlite3.Connection, new: PendingRequest) -> Optional[sqlite3.Row]:
+        """The newest hold in the scope of ``new``, when it still waits for its reply."""
+        from .approvals import scope_key
+
+        key = scope_key(new.session_id, new.model, new.raw_request_headers)
+        for row in conn.execute(
+            "SELECT * FROM pending_requests WHERE session_id = ? AND model = ? "
+            "ORDER BY created_at DESC, rowid DESC",
+            (new.session_id, new.model),
+        ):
+            if scope_key(new.session_id, new.model, json.loads(row["raw_request_headers"])) == key:
+                waits = row["status"] == "pending" and row["expires_at"] > time.time()
+                return row if waits else None
+        return None
 
     def remember_block_response(self, pending_id: str, response: bytes) -> None:
         with self._write() as conn:
@@ -415,57 +394,39 @@ class PendingStore:
         principal_key = (
             scope_key(session_id, "", headers) if model is None and headers is not None else None
         )
-        for _attempt in range(4):
-            with self._read_snapshot():
-                meta_rows = self._query(
-                    "SELECT rowid, created_at, model, status, raw_request_headers "
-                    "FROM pending_requests WHERE session_id = ?",
-                    (session_id,),
-                )
-                if not meta_rows:
-                    return None
-                ordered = sorted(
-                    meta_rows,
-                    key=lambda r: (float(r["created_at"]), int(r["rowid"])),
-                    reverse=True,
-                )
-                fenced_models: set[str] = set()
-                winning_rowid: Optional[int] = None
-                for row in ordered:
-                    row_headers = json.loads(row["raw_request_headers"])
-                    if key is not None:
-                        if scope_key(session_id, row["model"], row_headers) != key:
-                            continue
-                        # A settled row fences older holds in this exact scope.
-                        if row["status"] not in ("pending", "expired"):
-                            return None
-                        winning_rowid = int(row["rowid"])
-                        break
-                    if principal_key is not None:
-                        if scope_key(session_id, "", row_headers) != principal_key:
-                            continue
-                        row_model = row["model"]
-                        if row_model in fenced_models:
-                            continue
-                        if row["status"] not in ("pending", "expired"):
-                            fenced_models.add(row_model)
-                            continue
-                        winning_rowid = int(row["rowid"])
-                        break
-                    if row["status"] not in ("pending", "expired"):
-                        return None
-                    winning_rowid = int(row["rowid"])
-                    break
-                if winning_rowid is None:
-                    return None
-                full_rows = self._query(
-                    "SELECT * FROM pending_requests WHERE rowid = ? "
-                    "AND status IN ('pending', 'expired')",
-                    (winning_rowid,),
-                )
-                if full_rows and full_rows[0]["status"] in ("pending", "expired"):
-                    return _row_to_pending(full_rows[0])
-        return None
+        # Read the small columns first. The held body belongs to one row only, and
+        # that row is read again when another request settled it in between.
+        while True:
+            rows = self._query(
+                "SELECT rowid, created_at, model, status, raw_request_headers "
+                "FROM pending_requests WHERE session_id = ?",
+                (session_id,),
+            )
+            rows.sort(key=lambda row: (row["created_at"], row["rowid"]), reverse=True)
+            fenced_models: set[str] = set()
+            found = None
+            for row in rows:
+                row_headers = json.loads(row["raw_request_headers"])
+                is_open = row["status"] in ("pending", "expired")
+                if key is not None:
+                    if scope_key(session_id, row["model"], row_headers) != key:
+                        continue
+                elif principal_key is not None:
+                    if scope_key(session_id, "", row_headers) != principal_key:
+                        continue
+                    if row["model"] in fenced_models:
+                        continue
+                    if not is_open:
+                        fenced_models.add(row["model"])
+                        continue
+                # A settled row fences older holds in this exact scope.
+                found = row if is_open else None
+                break
+            if found is None:
+                return None
+            full = self._query("SELECT * FROM pending_requests WHERE rowid = ?", (found["rowid"],))
+            if full and full[0]["status"] in ("pending", "expired"):
+                return _row_to_pending(full[0])
 
     def earlier_hold(self, session_id: str, headers: dict[str, str]) -> Optional[PendingRequest]:
         """The latest open hold of an earlier version for this principal, whatever its model."""
@@ -481,82 +442,6 @@ class PendingStore:
             if scope_key(session_id, "", json.loads(row["raw_request_headers"])) == key:
                 return _row_to_pending(row)
         return None
-
-    def find_historical_hold_reply(
-        self,
-        session_id: str,
-        headers: dict[str, str],
-        body: bytes,
-        *,
-        statuses: tuple[str, ...] = ("discarded", "consumed", "expired"),
-        exclude_pending_id: str = "",
-    ) -> int:
-        """Read-only lookup of a prior settled/discarded hold whose blob prefixes ``body``.
-
-        Precomputes incoming prefix digests ONCE, fetches lightweight metadata
-        via ``idx_pending_session`` (zero ``TEMP B-TREE`` sort, zero schema
-        change, strictly O(N) SQLite VM ops), filters principal scope before
-        loading any blobs, and reads ``raw_request_blob`` newest-first in
-        bounded rowid chunks inside a consistent read snapshot, returning the
-        largest matching flat trailing-user part offset (> 0) with zero writes.
-        """
-        if not session_id or not body or not statuses:
-            return 0
-        from ._transition import hold_prefix_flat_offset, prepare_incoming_hold_prefixes
-        from .approvals import scope_key
-
-        prepared = prepare_incoming_hold_prefixes(body)
-        if prepared is None:
-            return 0
-        max_possible = len(prepared.trailing_parts) - 1
-        if max_possible <= 0:
-            return 0
-        principal_key = scope_key(session_id, "", headers)
-        status_placeholders = ",".join("?" for _ in statuses)
-        with self._read_snapshot():
-            meta_rows = self._query(
-                "SELECT rowid, pending_id, created_at, raw_request_headers "
-                "FROM pending_requests "
-                f"WHERE session_id = ? AND status IN ({status_placeholders})",
-                (session_id, *statuses),
-            )
-            candidates: list[tuple[float, int]] = []
-            for row in meta_rows:
-                if exclude_pending_id and row["pending_id"] == exclude_pending_id:
-                    continue
-                try:
-                    row_headers = json.loads(row["raw_request_headers"] or "{}")
-                except Exception:
-                    row_headers = {}
-                if scope_key(session_id, "", row_headers) != principal_key:
-                    continue
-                candidates.append((float(row["created_at"]), int(row["rowid"])))
-            if not candidates:
-                return 0
-            candidates.sort(reverse=True)
-            page_size = 32
-            best_pos = 0
-            for start in range(0, len(candidates), page_size):
-                batch_ids = [rid for _, rid in candidates[start : start + page_size]]
-                placeholders = ",".join("?" for _ in batch_ids)
-                blob_rows = self._query(
-                    f"SELECT rowid, raw_request_blob FROM pending_requests WHERE rowid IN ({placeholders})",
-                    tuple(batch_ids),
-                )
-                blobs_by_id = {int(r["rowid"]): r["raw_request_blob"] for r in blob_rows}
-                for rid in batch_ids:
-                    raw_blob = blobs_by_id.get(rid)
-                    if raw_blob is None:
-                        continue
-                    blob = gzip.decompress(raw_blob)
-                    pos = hold_prefix_flat_offset(
-                        body, blob, allow_mid_earlier=True, prepared=prepared
-                    )
-                    if pos > best_pos:
-                        best_pos = pos
-                        if best_pos >= max_possible:
-                            return best_pos
-            return best_pos
 
     def discard_expired(self, session_id: str, *, keep_id: str = "") -> None:
         """Supersede expired holds without touching another session or active hold.
@@ -681,6 +566,8 @@ class PendingStore:
 
 
 def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
+    headers = json.loads(row["raw_request_headers"] or "{}")
+    question = headers.pop(HELD_QUESTION, "")
     return PendingRequest(
         pending_id=row["pending_id"],
         session_id=row["session_id"],
@@ -692,10 +579,11 @@ def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
         projected_tokens=row["projected_tokens"],
         projected_cost_usd=row["projected_cost_usd"],
         raw_request_blob=gzip.decompress(row["raw_request_blob"]),
-        raw_request_headers=json.loads(row["raw_request_headers"] or "{}"),
+        raw_request_headers=headers,
         target_url=row["target_url"],
         status=row["status"],
         projected_input_tokens=row["projected_input_tokens"],
         block_response=row["block_response"],
         held_route=row["held_route"],
+        question=question,
     )

@@ -43,7 +43,6 @@ __all__ = [
     "is_writable",
     "query",
     "query_one",
-    "read_snapshot",
     "reset_for_testing",
     "writer",
 ]
@@ -331,33 +330,6 @@ def query_one(
 ) -> Optional[sqlite3.Row]:
     rows = query(path, sql, params, schemas)
     return rows[0] if rows else None
-
-
-@contextmanager
-def read_snapshot(
-    path: Path | str, schemas: Sequence[SchemaFn] = ()
-) -> Iterator[sqlite3.Connection]:
-    """Pin this thread's read-only connection to one consistent WAL read snapshot.
-
-    Always ends the read transaction on exit so no read mark stays open on a
-    cached reader connection.
-    """
-    key = _key(path)
-    conn = _reader(key, schemas)
-    nested = conn.in_transaction
-    if not nested:
-        conn.execute("BEGIN DEFERRED")
-    try:
-        yield conn
-    finally:
-        if not nested and conn.in_transaction:
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                readers = getattr(_LOCAL, "readers", {})
-                entry = readers.pop(key, None)
-                if entry is not None:
-                    _close(entry[0])
 
 
 def reset_for_testing() -> None:

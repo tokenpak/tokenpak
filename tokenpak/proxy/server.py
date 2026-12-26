@@ -3155,10 +3155,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sg_outcome_decision = None  # authoritative Phase 3 decision carried into durable admit
         _sg_ctx = None
         _sg_custom_evaluate = None
-        _sg_wrapped_command = None
-        _sg_tx_stripped = False
-        _sg_pre_stripped: tuple[tuple[int, Any], ...] = ()
-        _sg_pre_lookup: Any = None
+        # What a replaced evaluate may send, for the request as it arrived.
+        _sg_first: Any = None
+        _sg_reroute_only = False
         _sg_session = ""
         _sg_durable_guard = False
         _sg_inbound_model = ""
@@ -3298,6 +3297,23 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     # stub tokenpak_guard.evaluate / spend_guard.evaluate: invoke their
                     # patched evaluate once in Phase 3 after transforms and DLP.
                     _sg_custom_evaluate = _sg_mod.evaluate
+                    try:
+                        _sg_first = _sg_mod._evaluator_bodies(
+                            body,
+                            _sg_model,
+                            _sg_session,
+                            dict(self.headers),
+                            config=(
+                                self._guard_accounting.preflight_config
+                                if _sg_durable_guard
+                                else None
+                            ),
+                        )
+                    except Exception as _lookup:
+                        _sg_first = _sg_mod._fail_closed_outcome(_lookup)
+                    if isinstance(_sg_first, _sg_mod.GuardOutcome):
+                        self._write_accounting_block(_sg_first)
+                        return
                 else:
                     _sg_hdrs = {
                         _k: _v
@@ -3436,90 +3452,45 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         or isinstance(_rr_payload.get("input"), (list, str))
                     ):
                         _rr_pre_bypass = False
-                        _rr_expired_start = (
-                            _sg_ctx.verified_reply_at
-                            if (
-                                _sg_ctx is not None
-                                and (_sg_ctx.expired_to_discard or _sg_ctx.late_pending is not None)
-                                and _sg_ctx.verified_reply_at > 0
-                            )
-                            else 0
-                        )
+                        # A directive in an earlier question of this turn was for
+                        # that question. Only the text behind it can skip the pause.
+                        _rr_start = 0
+                        if _sg_first is not None and _sg_first.held is None:
+                            _rr_start = _sg_first.history
+                        elif _sg_ctx is not None:
+                            _rr_start = _sg_ctx.history
                         if _reroute_pre_sg_body and _reroute_pre_sg_body is not body:
                             try:
                                 _rr_pre_json = shared_json.read(_reroute_pre_sg_body, "replace")
                                 if isinstance(_rr_pre_json, dict):
-                                    _rr_pre_bypass = _rr_has_skip(
-                                        _rr_pre_json, start=_rr_expired_start
-                                    )
+                                    _rr_pre_bypass = _rr_has_skip(_rr_pre_json, start=_rr_start)
                                     if _rr_cfg.mode == "enforce" and _rr_approved_once(
-                                        _rr_pre_json, start=_rr_expired_start
+                                        _rr_pre_json, start=_rr_start
                                     ):
                                         _retry_policy.approved_once = True
                             except Exception:
                                 pass
-                        _rr_body_has_skip = (
-                            False if _rr_expired_start > 0 else _rr_has_skip(_rr_payload)
-                        )
-                        _rr_raw_has_skip = _rr_body_has_skip
-                        if (
-                            _rr_expired_start == 0
-                            and _sg_custom_evaluate is None
-                            and _rr_cfg.mode == "enforce"
-                            and _rr_approved_once(_rr_payload)
+                        _rr_body_has_skip = _rr_has_skip(_rr_payload, start=_rr_start)
+                        if _rr_cfg.mode == "enforce" and _rr_approved_once(
+                            _rr_payload, start=_rr_start
                         ):
                             _retry_policy.approved_once = True
-                        # A fresh directive must be removed before a transform
-                        # can move it away from the start of the message. Keep
-                        # control replies intact for the final hold lookup.
-                        if _rr_raw_has_skip and _sg_custom_evaluate is not None:
-                            try:
-                                _before = _sg_mod._evaluator_bodies(
-                                    body,
-                                    _sg_inbound_model,
-                                    _sg_session,
-                                    dict(self.headers),
-                                    config=(
-                                        self._guard_accounting.preflight_config
-                                        if _sg_durable_guard
-                                        else None
-                                    ),
-                                )
-                            except Exception as _lookup:
-                                _before = _sg_mod._fail_closed_outcome(_lookup)
-                            if isinstance(_before, _sg_mod.GuardOutcome):
-                                self._write_accounting_block(_before)
-                                return
-                            _sg_wrapped_command = body
-                            _sg_pre_lookup = _before
-                            if _before.inbound_hold_expired and _before.verified_reply_at > 0:
-                                _rr_expired_start = _before.verified_reply_at
-                                _rr_body_has_skip = _rr_has_skip(
-                                    _rr_payload, start=_rr_expired_start
-                                )
-                        if (
-                            _sg_custom_evaluate is not None
-                            and _rr_cfg.mode == "enforce"
-                            and _rr_approved_once(_rr_payload, start=_rr_expired_start)
-                        ):
-                            _retry_policy.approved_once = True
-                        if _rr_raw_has_skip:
+                        if _rr_has_skip(_rr_payload):
                             # TokenPakGuard was disabled or did not strip the leading
                             # [TIP: reroute=skip] directive; strip it before upstream send.
                             try:
-                                from tokenpak.proxy.tokenpak_guard.directive import (
-                                    _parse_and_strip_directive_with_removed as _rr_strip_tip,
+                                from tokenpak.proxy.tokenpak_guard.tip_header import (
+                                    parse_and_strip_tip_header as _rr_strip_tip,
                                 )
 
                                 # A merged reply lookup can start after the first
                                 # block. Still strip a leading control on a forward.
-                                if _sg_wrapped_command is not None and _before.stripped != body:
-                                    _rr_stripped = _before.stripped
-                                    _rr_removed = _before.stripped_directives
+                                if _sg_first is not None and _sg_first.stripped != body:
+                                    _rr_stripped = _sg_first.stripped
+                                    _sg_reroute_only = True
                                 else:
-                                    _, _rr_stripped, _rr_removed = _rr_strip_tip(body)
+                                    _, _rr_stripped = _rr_strip_tip(body)
                                 if _rr_stripped != body:
-                                    _sg_pre_stripped = _rr_removed
                                     _directive_stripped = True
                                     if _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP):
                                         if Transform.TPK_DIRECTIVE_STRIP not in _applied_transforms:
@@ -3550,12 +3521,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             config=_rr_cfg,
                             include_handoff=False,  # Built later, for a request that passes.
                             live_request=True,
-                            reply_start=_rr_expired_start,
+                            reply_start=_rr_start,
                         )
-                        _rr_bypassed = (
-                            bool(_rr_pre_bypass or _rr_body_has_skip)
-                            if _rr_expired_start > 0
-                            else bool(_rr_decision.bypassed or _rr_pre_bypass or _rr_body_has_skip)
+                        _rr_bypassed = bool(
+                            _rr_decision.bypassed or _rr_pre_bypass or _rr_body_has_skip
                         )
                         _reroute_response_headers = _rr_decision.response_headers()
                         _reroute_response_headers["X-TokenPak-Reroute-Mode"] = _rr_cfg.mode
@@ -3846,38 +3815,28 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # request hooks) can move it away from the start of the message.
             # If no transform mutates the body, restore the pre-transform bytes
             # so Phase 3 keeps its exact original-body and stripped-body DLP path.
-            _sg_pre_tx_orig = None
-            _sg_pre_tx_stripped = None
-            _sg_pre_tx_removed: tuple[tuple[int, Any], ...] = ()
-            if (
-                _sg_custom_evaluate is not None
-                and _sg_wrapped_command is None
-                and not _is_byte_preserved
-                and not _is_guard_replay
-                and not _sg_inbound_malformed
-                and body
-            ):
-                try:
-                    _sg_pre_tx = _sg_mod._evaluator_bodies(
+            _sg_raw = None
+            _sg_final = None
+            if _sg_first is not None and _sg_first.limits.cfg.enabled and body:
+                # A redaction changed the body, so its directives are read again.
+                _sg_now = (
+                    _sg_first
+                    if body == _sg_received
+                    else _sg_mod._evaluator_bodies(
                         body,
                         _sg_inbound_model,
                         _sg_session,
                         dict(self.headers),
-                        config=(
-                            self._guard_accounting.preflight_config if _sg_durable_guard else None
-                        ),
+                        config=_sg_first.limits.cfg,
                     )
-                except Exception as _sg_pre_tx_err:
-                    _sg_pre_tx = _sg_mod._fail_closed_outcome(_sg_pre_tx_err)
-                if isinstance(_sg_pre_tx, _sg_mod.GuardOutcome):
-                    self._write_accounting_block(_sg_pre_tx)
+                )
+                if isinstance(_sg_now, _sg_mod.GuardOutcome):
+                    self._write_accounting_block(_sg_now)
                     return
-                _sg_pre_lookup = _sg_pre_tx
-                if _sg_pre_tx.limits.cfg.enabled and _sg_pre_tx.stripped != body:
-                    _sg_pre_tx_orig = body
-                    _sg_pre_tx_stripped = _sg_pre_tx.stripped
-                    _sg_pre_tx_removed = _sg_pre_tx.stripped_directives
-                    body = _sg_pre_tx_stripped
+                if _sg_now.stripped != body:
+                    _sg_raw, _sg_final = body, _sg_now.stripped
+                    if not _is_byte_preserved:
+                        body = _sg_final
 
             if _is_byte_preserved:
                 # Byte-exact path (Claude Code, Anthropic OAuth, transparent
@@ -4043,12 +4002,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 else:
                     _skipped_transforms.append((Transform.CAPSULE, "disallowed_by_route_plan"))
 
-            if _sg_pre_tx_orig is not None:
-                if body == _sg_pre_tx_stripped:
-                    body = _sg_pre_tx_orig
+            if _sg_raw is not None and not _is_byte_preserved:
+                if body == _sg_final:
+                    body = _sg_raw
                 else:
-                    _sg_tx_stripped = True
-                    _sg_pre_stripped = _sg_pre_tx_removed
+                    _sg_final = None
                     _directive_stripped = True
                     if _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP):
                         if Transform.TPK_DIRECTIVE_STRIP not in _applied_transforms:
@@ -4120,7 +4078,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             return
                         # A mandatory limit goes first, and it needs the final body.
                         _sg_question = _sg_cross.outcome
-                    if _sg_cross.context is not None:
+                    if _sg_cross.context is not None and _sg_cross.context is not _sg_ctx:
                         _sg_ctx = _sg_cross.context
                         if _sg_ctx.scope_replay is not None:
                             _sg_other_route = held_route.refuse_other_route(
@@ -4148,187 +4106,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 is_streaming = _url_is_streaming or _body_requests_stream(body)
                             except Exception:
                                 is_streaming = _url_is_streaming
-                        elif (
-                            _sg_ctx.cross_merged_removed
-                            or _sg_ctx.cross_merged_directive is not None
-                        ):
-                            # Cross-model merged reply recognized control directive(s)
-                            # via the shared _strip_inbound_detailed sweep (including
-                            # interior controls behind verified_reply_at): strip every
-                            # newly-recognized directive not already stripped in Phase 1.
-                            # Fail closed if any removal is missing, ambiguous,
-                            # incomplete, or yields invalid JSON / model.
-                            from tokenpak.proxy.tokenpak_guard.directive import (
-                                _directive_identity as _cross_dir_id,
-                            )
-                            from tokenpak.proxy.tokenpak_guard.directive import (
-                                _strip_expected_merged_directive,
-                            )
-                            from tokenpak.proxy.tokenpak_guard.usage_anchor import (
-                                reply_start as _cross_reply_start,
-                            )
-
-                            _cross_entries = (
-                                _sg_ctx.cross_merged_removed
-                                if _sg_ctx.cross_merged_removed
-                                else (
-                                    ((_sg_ctx.reply_at, _sg_ctx.cross_merged_directive),)
-                                    if _sg_ctx.cross_merged_directive is not None
-                                    else ()
-                                )
-                            )
-                            _inbound_stripped_set = set(_sg_ctx.inbound_stripped)
-                            _cross_pending = [
-                                (_slot, _dir)
-                                for _slot, _dir in _cross_entries
-                                if (_slot, _cross_dir_id(_dir)) not in _inbound_stripped_set
-                            ]
-                            if _cross_pending:
-                                from tokenpak.proxy.tokenpak_guard import (
-                                    _fail_closed_outcome,
-                                )
-                                from tokenpak.proxy.tokenpak_guard._transition import (
-                                    flat_offset_to_local_reply_at as _cross_flat_to_local,
-                                )
-                                from tokenpak.proxy.tokenpak_guard._transition import (
-                                    hold_prefix_flat_offset as _cross_hold_flat,
-                                )
-                                from tokenpak.proxy.tokenpak_guard._transition import (
-                                    strip_trailing_history as _cross_strip_history,
-                                )
-
-                                _hist_pending = [
-                                    (_slot, _dir) for _slot, _dir in _cross_pending if _slot < 0
-                                ]
-                                _last_pending = [
-                                    (_slot, _dir) for _slot, _dir in _cross_pending if _slot >= 0
-                                ]
-                                _cross_next = body
-                                _tx_flat = (
-                                    _cross_hold_flat(
-                                        _cross_next,
-                                        _sg_ctx.cross_merged_held_blob,
-                                        allow_mid_earlier=_sg_ctx.cross_flat_allow_mid_earlier,
-                                        allow_empty_tail=True,
-                                    )
-                                    if (
-                                        _sg_ctx.cross_flat_offset > 0
-                                        and _sg_ctx.cross_merged_held_blob
-                                    )
-                                    else 0
-                                )
-                                _hist_removed_keys: set[tuple[int, tuple[Any, ...]]] = set()
-                                if _sg_ctx.cross_flat_offset > 0:
-                                    _hist_cleaned, _hist_removed = (
-                                        _cross_strip_history(
-                                            _cross_next, _tx_flat, allow_empty_tail=True
-                                        )
-                                        if _tx_flat > 0
-                                        else (None, ())
-                                    )
-                                    if _hist_cleaned is not None:
-                                        _cross_next = _hist_cleaned
-                                        _hist_removed_keys = {
-                                            (_rslot, _cross_dir_id(_rdir))
-                                            for _rslot, _rdir in _hist_removed
-                                        }
-                                    if _hist_pending and any(
-                                        (_slot, _cross_dir_id(_dir)) not in _hist_removed_keys
-                                        for _slot, _dir in _hist_pending
-                                    ):
-                                        self._write_guard_outcome(
-                                            _fail_closed_outcome(
-                                                ValueError(
-                                                    "could not safely strip merged control directive from transformed body"
-                                                )
-                                            ),
-                                            body,
-                                            target_url,
-                                        )
-                                        return
-                                    # Do not strip interior final-message controls twice when
-                                    # _cross_strip_history already removed them.
-                                    if _hist_removed_keys:
-                                        _last_pending = [
-                                            (_slot, _dir)
-                                            for _slot, _dir in _last_pending
-                                            if (_slot, _cross_dir_id(_dir))
-                                            not in _hist_removed_keys
-                                        ]
-                                elif _hist_pending:
-                                    self._write_guard_outcome(
-                                        _fail_closed_outcome(
-                                            ValueError(
-                                                "could not safely strip merged control directive from transformed body"
-                                            )
-                                        ),
-                                        body,
-                                        target_url,
-                                    )
-                                    return
-                                if _last_pending:
-                                    _tx_at = (
-                                        _cross_reply_start(
-                                            _cross_next, _sg_ctx.cross_merged_held_blob
-                                        )
-                                        if _sg_ctx.cross_merged_held_blob
-                                        else 0
-                                    )
-                                    if _tx_at == 0 and _tx_flat > 0:
-                                        _tx_at, _ = _cross_flat_to_local(_cross_next, _tx_flat)
-                                    for _slot, _dir in _last_pending:
-                                        _strip_at = (
-                                            _tx_at
-                                            if (
-                                                _sg_ctx.verified_reply_at > 0
-                                                and _slot >= _sg_ctx.verified_reply_at
-                                            )
-                                            else 0
-                                        )
-                                        _cross_stripped = _strip_expected_merged_directive(
-                                            _cross_next,
-                                            _dir,
-                                            reply_at=_strip_at,
-                                        )
-                                        if _cross_stripped is None:
-                                            self._write_guard_outcome(
-                                                _fail_closed_outcome(
-                                                    ValueError(
-                                                        "could not safely strip merged control directive from transformed body"
-                                                    )
-                                                ),
-                                                body,
-                                                target_url,
-                                            )
-                                            return
-                                        _cross_next = _cross_stripped
-                                body = _cross_next
-                                _sg_anchor_body = body
-                                _directive_stripped = True
-                                if (
-                                    _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP)
-                                    and Transform.TPK_DIRECTIVE_STRIP not in _applied_transforms
-                                ):
-                                    _applied_transforms.append(Transform.TPK_DIRECTIVE_STRIP)
-                                _sg_guard_model, _sg_strip_bad = _canonical_guard_model(
-                                    body, target_url, strict=True
-                                )
-                                _logged_model = (
-                                    _sg_guard_model or request_model(target_url, "") or "unknown"
-                                )
-                                if _sg_strip_bad:
-                                    from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
-
-                                    self._write_guard_outcome(
-                                        _fail_closed_outcome(
-                                            ValueError(
-                                                "body after cross-model directive strip is invalid JSON or has a malformed model field"
-                                            )
-                                        ),
-                                        body,
-                                        target_url,
-                                    )
-                                    return
+                        elif _sg_ctx.forward_body != body:
+                            # Only the hold of the final model showed this directive.
+                            body = _sg_ctx.forward_body
+                            _sg_anchor_body = body
+                            _directive_stripped = True
+                            if (
+                                _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP)
+                                and Transform.TPK_DIRECTIVE_STRIP not in _applied_transforms
+                            ):
+                                _applied_transforms.append(Transform.TPK_DIRECTIVE_STRIP)
                 except Exception as _sg_cross_exc:
                     from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
 
@@ -4455,58 +4242,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         if _sg_durable_guard
                         else {}
                     )
-                    # Always evaluate control intent against the original client
-                    # body so built-in evaluate sees the user's real reply even
-                    # if a hold is created concurrently before evaluation or an
-                    # expired hold must be cancelled and its session grant
-                    # revoked. Keep the scanned, transformed body as final_body
-                    # for forwarding / fresh admission.
-                    _sg_orig = (
-                        _sg_wrapped_command if _sg_wrapped_command is not None else _sg_received
-                    )
+                    # The reply is read from the request of the client, and the
+                    # transformed body is the one to send.
                     _sg_bodies = _sg_mod._evaluator_bodies(
-                        _sg_orig,
+                        _sg_received,
                         _sg_guard_model,
                         _sg_session,
                         dict(self.headers),
                         **_sg_config,
+                        first=_sg_first,
+                        final_body=_sg_final if _sg_final is not None else body,
+                        reroute_only=_sg_reroute_only,
                     )
                     if not isinstance(_sg_bodies, _sg_mod.GuardOutcome):
-                        _sg_was_transformed = bool(
-                            _sg_wrapped_command is not None
-                            or _sg_tx_stripped
-                            or body != _sg_received
-                        )
-                        if _sg_pre_lookup is not None:
-                            _sg_bodies = _sg_bodies.merge_pre_lookup(
-                                _sg_pre_lookup,
-                                body=body,
-                                transformed=_sg_was_transformed,
-                            )
-                        if _sg_wrapped_command is not None:
-                            _sg_bodies = _sg_bodies.after_strip(
-                                _sg_wrapped_command,
-                                body,
-                                stripped=bool(_sg_pre_stripped),
-                                reroute_stripped=True,
-                                pre_stripped=_sg_pre_stripped,
-                            )
-                        elif _sg_tx_stripped:
-                            _sg_bodies = _sg_bodies.after_strip(
-                                _sg_received,
-                                body,
-                                stripped=True,
-                                reroute_stripped=False,
-                                pre_stripped=_sg_pre_stripped,
-                            )
-                        elif body != _sg_received:
-                            _sg_bodies = _sg_bodies.after_strip(
-                                _sg_received,
-                                body,
-                                stripped=False,
-                                reroute_stripped=False,
-                                pre_stripped=(),
-                            )
                         _sg_wrapped_hold = _sg_bodies.held is not None
                         _sg_wrapped_local = _sg_bodies.local_reply
                 except Exception as _sg_lookup_error:
@@ -4514,61 +4262,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if isinstance(_sg_bodies, _sg_mod.GuardOutcome):
                     self._write_accounting_block(_sg_bodies)
                     return
-
-            # ── Reconcile expired-hold reroute bypass after final-model hold lookup ──
-            # When a model-switching hook or wrapped lookup matches an expired hold
-            # after the initial reroute check, historical leading directives before
-            # verified_reply_at must never retain reroute bypass authority.
-            _sg_late_expired_start = (
-                _sg_bodies.verified_reply_at
-                if (
-                    _sg_custom_evaluate is not None
-                    and _sg_bodies.inbound_hold_expired
-                    and _sg_bodies.verified_reply_at > 0
-                )
-                else (
-                    _sg_ctx.verified_reply_at
-                    if (
-                        _sg_custom_evaluate is None
-                        and _sg_ctx is not None
-                        and (_sg_ctx.expired_to_discard or _sg_ctx.late_pending is not None)
-                        and _sg_ctx.verified_reply_at > 0
-                    )
-                    else 0
-                )
-            )
-            if (
-                _sg_late_expired_start > 0
-                and not _is_guard_replay
-                and (
-                    _reroute_enforced is not None
-                    or "X-TokenPak-Reroute-Bypassed" in _reroute_response_headers
-                )
-            ):
-                try:
-                    from tokenpak.proxy.reroute import (
-                        _approved_once as _rr_recheck_once,
-                    )
-                    from tokenpak.proxy.reroute import (
-                        has_reroute_skip_directive as _rr_recheck_skip,
-                    )
-
-                    _sg_rr_raw = (
-                        _sg_orig
-                        if _sg_custom_evaluate is not None
-                        else (_reroute_pre_sg_body or _sg_received)
-                    )
-                    _sg_rr_json = shared_json.read(_sg_rr_raw, "replace")
-                    if isinstance(_sg_rr_json, dict):
-                        if not _rr_recheck_skip(_sg_rr_json, start=_sg_late_expired_start):
-                            _reroute_response_headers.pop("X-TokenPak-Reroute-Bypassed", None)
-                            if _reroute_enforced is not None:
-                                _reroute_pause = True
-                                _retry_policy.approved_once = bool(
-                                    _rr_recheck_once(_sg_rr_json, start=_sg_late_expired_start)
-                                )
-                except Exception:
-                    pass
 
             # ── Enforced reroute: a mandatory limit answers first, then the pause ──
             # A paused request goes no further, so it takes no approval or spend.
@@ -4608,19 +4301,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _write_audit()
                     self._write_guard_outcome(_sg_question, body, target_url)
                     return
-                if (
-                    _sg_custom_evaluate is not None
-                    and _sg_bodies.limits.cfg.enabled
-                    and _sg_bodies.verified_stripped is None
-                ):
-                    self._write_accounting_block(
-                        _sg_mod._fail_closed_outcome(
-                            ValueError(
-                                "could not safely strip control directive from transformed body"
-                            )
-                        )
-                    )
-                    return
                 if _reroute_pause and not _sg_is_estimate_only:
                     self._write_reroute_pause(*_reroute_handoff, _dlp_scanned)
                     return
@@ -4641,148 +4321,89 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _sg_expected = _sg_bodies.expected
                         _sg_scanned_expected = None
                         _sg_replay_refusal = None
-                        if _sg_expected is not None and _sg_bodies.held is None:
-                            # Scan an expected stripped fresh body before the
-                            # evaluator can use an approval. Held-body DLP
-                            # waits for _sg_before_replay so an unreleased hold
-                            # never blocks a passthrough replacement and route
-                            # checks precede held-body DLP.
-                            _sg_refusal = self._scan_evaluator_body(
-                                _sg_expected,
-                                may_redact=_route_plan.permits(Transform.DLP_REDACT),
-                                evaluated=False,
-                            )
+                        if _sg_expected is not None and _sg_expected != body:
+                            # Before the evaluator can use an approval.
+                            if _sg_bodies.held is not None:
+                                _sg_refusal = held_route.refuse_other_route(
+                                    _sg_bodies.held, _sg_route, _sg_bodies.limits.cfg.audit_db_path
+                                )
+                            if _sg_refusal is None:
+                                _sg_refusal = self._scan_evaluator_body(
+                                    _sg_expected,
+                                    may_redact=_route_plan.permits(Transform.DLP_REDACT),
+                                    evaluated=False,
+                                )
                             if _sg_refusal is None:
                                 _sg_scanned_expected = _sg_expected
                         if _sg_refusal is None:
-                            # Check destination, held-body DLP, and reroute pause
-                            # only when the replacement actually calls the built-in
-                            # evaluator and prepares to release a hold, never for a
-                            # passthrough replacement that leaves the hold untouched.
-                            def _sg_before_replay(_ctx: Any, _final_body: bytes) -> Any:
+                            # Runs when the built-in evaluator is about to admit the
+                            # request, never for a replacement that does not call it.
+                            def _sg_before_admission(_ctx: Any, _final: bytes) -> Any:
                                 nonlocal _sg_replay_refusal, _sg_scanned_expected
                                 nonlocal _sg_fresh_reroute_outcome, _sg_fresh_enforced_checked
-                                from dataclasses import replace as _sg_replace
 
-                                from tokenpak.proxy.tokenpak_guard.orchestrator import (
-                                    _mandatory_config_key as _sg_mandatory_key,
-                                )
-
-                                _sg_replay_refusal = None
-                                _sg_fresh_reroute_outcome = None
-                                _sg_fresh_enforced_checked = False
-                                _stale_cfg = _sg_bodies.limits.cfg.enabled and (
-                                    _sg_mandatory_key(_ctx.cfg)
-                                    != _sg_mandatory_key(_sg_bodies.limits.cfg)
-                                )
-                                _auth_ctx = (
-                                    _sg_replace(_ctx, cfg=_sg_bodies.limits.cfg)
-                                    if _stale_cfg
-                                    else _ctx
-                                )
-                                if _ctx.scope_replay is not None:
-                                    _replay_model, _ = _canonical_guard_model(
-                                        _ctx.forward_body,
-                                        target_url,
-                                        fallback=(_ctx.scope_replay.model or "").strip()
-                                        or _sg_guard_model,
-                                    )
-                                    _replay_advice.clear()
-                                    _ref = held_route.refuse_other_route(
-                                        _ctx.scope_replay, _sg_route, _auth_ctx.cfg.audit_db_path
-                                    )
-                                    if _ref is not None:
-                                        _sg_replay_refusal = _ref
-                                        return _ref
-                                    _ref = self._scan_evaluator_body(
-                                        _ctx.forward_body,
-                                        may_redact=_route_plan.permits(Transform.DLP_REDACT),
-                                        evaluated=False,
-                                    )
-                                    if _ref is not None:
-                                        _sg_replay_refusal = _ref
-                                        return _ref
-                                    _sg_scanned_expected = _ctx.forward_body
-                                    if _stale_cfg or _sg_durable_guard:
-                                        _limit = self._mandatory_refusal(
-                                            _auth_ctx, _ctx.forward_body, _replay_model
+                                def _refusal() -> Any:
+                                    nonlocal _sg_scanned_expected
+                                    nonlocal _sg_fresh_reroute_outcome, _sg_fresh_enforced_checked
+                                    _hold = _ctx.scope_replay
+                                    _tip = _ctx.tip_directive
+                                    if _hold is None and _tip is not None and _tip.estimate_only:
+                                        return None  # Sends nothing.
+                                    _model = _sg_guard_model
+                                    if _hold is not None:
+                                        _model, _ = _canonical_guard_model(
+                                            _final,
+                                            target_url,
+                                            fallback=(_hold.model or "").strip() or _sg_guard_model,
                                         )
-                                        if _limit is not None:
-                                            _sg_replay_refusal = _limit
-                                            return _limit
-                                    _ref = held_route._replay_pause(
-                                        _ctx.scope_replay,
-                                        _ctx.forward_body,
-                                        _ctx.tip_directive,
-                                        _replay_advice,
-                                        lambda: self._mandatory_refusal(
-                                            _auth_ctx, _ctx.forward_body, _replay_model
-                                        ),
-                                    )
-                                    if _ref is not None:
-                                        _sg_replay_refusal = _ref
-                                        return _ref
-                                else:
-                                    _is_est_only = bool(
-                                        _ctx.tip_directive and _ctx.tip_directive.estimate_only
-                                    )
-                                    if (
-                                        _final_body != body
-                                        and _final_body != _sg_scanned_expected
-                                        and not _is_est_only
+                                        _found = held_route.refuse_other_route(
+                                            _hold, _sg_route, _ctx.cfg.audit_db_path
+                                        )
+                                        if _found is not None:
+                                            return _found
+                                    if _final != _sg_scanned_expected and (
+                                        _hold is not None or _final != body
                                     ):
-                                        _ref = self._scan_evaluator_body(
-                                            _final_body,
+                                        _found = self._scan_evaluator_body(
+                                            _final,
                                             may_redact=_route_plan.permits(Transform.DLP_REDACT),
                                             evaluated=False,
                                         )
-                                        if _ref is not None:
-                                            _sg_replay_refusal = _ref
-                                            return _ref
-                                        _sg_scanned_expected = _final_body
-                                    _mandatory_checked = False
-                                    if _stale_cfg or (_sg_durable_guard and not _is_est_only):
-                                        _limit = self._mandatory_refusal(
-                                            _auth_ctx, _final_body, _sg_guard_model
-                                        )
-                                        if _limit is not None:
-                                            _sg_replay_refusal = _limit
-                                            return _limit
-                                        _mandatory_checked = True
-                                    if (
+                                        if _found is not None:
+                                            return _found
+                                        _sg_scanned_expected = _final
+                                    # The hold expired or was cancelled after the lookup, so
+                                    # this turn is a fresh request that still needs its pause.
+                                    _late_pause = _hold is None and (
                                         (_sg_wrapped_hold or _sg_wrapped_local)
                                         and _reroute_enforced is not None
-                                        and not _is_est_only
-                                    ):
-                                        # The hold expired or was cancelled between
-                                        # lookup and evaluation, switching this turn
-                                        # to fresh admission. Enforce mandatory limits
-                                        # and the reroute pause before _admit_final can
-                                        # mutate any guard row.
-                                        if not _mandatory_checked:
-                                            _limit = self._mandatory_refusal(
-                                                _auth_ctx, _final_body, _sg_guard_model
-                                            )
-                                            if _limit is not None:
-                                                _sg_replay_refusal = _limit
-                                                return _limit
+                                    )
+                                    if _sg_durable_guard or _late_pause:
+                                        _found = self._mandatory_refusal(_ctx, _final, _model)
+                                        if _found is not None:
+                                            return _found
+                                    if _hold is not None:
+                                        _replay_advice.clear()
+                                        return held_route._replay_pause(
+                                            _hold,
+                                            _final,
+                                            _tip,
+                                            _replay_advice,
+                                            lambda: self._mandatory_refusal(_ctx, _final, _model),
+                                        )
+                                    if _late_pause:
                                         if _reroute_pause:
                                             _sg_fresh_reroute_outcome = _sg_mod.GuardOutcome(
                                                 kind="block", http_status=402
                                             )
-                                            _sg_replay_refusal = _sg_fresh_reroute_outcome
                                             return _sg_fresh_reroute_outcome
                                         _sg_fresh_enforced_checked = True
                                     if not _ctx.spent:
-                                        # Prefer the unnormalized original directive's
-                                        # reroute choice (which keeps limit_only=False
-                                        # when unspent) so fresh-turn ceiling
-                                        # normalization never drops an explicit skip.
-                                        held_route._remember_skip(
-                                            _sg_route,
-                                            _sg_bodies.limits.tip_directive or _ctx.tip_directive,
-                                        )
-                                return None
+                                        held_route._remember_skip(_sg_route, _tip)
+                                    return None
+
+                                _sg_replay_refusal = _refusal()
+                                return _sg_replay_refusal
 
                             _sg_outcome = _sg_bodies.run(
                                 _sg_custom_evaluate,
@@ -4790,7 +4411,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _sg_guard_model,
                                 _sg_session,
                                 self._headers_for_hold(),
-                                before_replay=_sg_before_replay,
+                                before_admission=_sg_before_admission,
                                 **_sg_config,
                             )
                         else:
@@ -4851,19 +4472,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             and _sg_bodies.stripped != body
                             and (_chosen is None or _chosen == body)
                         )
-                        if (
-                            _sg_guard_active
-                            and not _sg_approved_replay
-                            and _sg_bodies.verified_stripped is None
-                        ):
-                            _sg_refusal = _sg_mod._fail_closed_outcome(
-                                ValueError(
-                                    "could not safely strip control directive from transformed body"
-                                )
-                            )
                         # Stripping a control reply can yield the exact bytes
                         # of the approved hold. It is still a replay.
-                        elif _sg_custom_evaluate is not None and (
+                        if _sg_custom_evaluate is not None and (
                             (_chosen is not None and (_chosen != body or _sg_approved_replay))
                             or _sg_passthrough_unstripped
                         ):
@@ -4960,7 +4571,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _sg_bodies.limits.cfg.enabled
                                 and not _sg_fresh_enforced_checked
                                 and not (_sg_pre_enforced_checked and body == _sg_bodies.stripped)
-                                and not _sg_bodies.was_admitted(body, _sg_guard_model)
+                                and body not in _sg_bodies.admitted
                             ):
                                 from dataclasses import replace as _sg_replace
 
