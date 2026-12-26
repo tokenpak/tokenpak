@@ -1257,6 +1257,36 @@ def test_a_required_guard_refuses_launches_that_cannot_enforce_it(
     assert not receipt.exists()
 
 
+@pytest.mark.parametrize("receipt_only", [False, True])
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["exec", "--", "- SECRET words"], ["exec", "--", "<redacted-positional>"]),
+        (["exec", "--", "-m", "SECRET"], ["exec", "--", "<redacted-positional>"]),
+        (["exec", "--", "--model=SECRET"], ["exec", "--", "<redacted-positional>"]),
+        (["exec", "- SECRET words"], ["exec", "- <redacted-value>"]),
+        (["exec", "--SECRET words"], ["exec", "<redacted-value>"]),
+        (["exec", "-ckey=SECRET", "hi"], ["exec", "-c<redacted-value>", "<redacted-positional>"]),
+    ],
+)
+def test_no_receipt_stores_text_that_looks_like_an_option(
+    monkeypatch, tmp_path, args, expected, receipt_only
+):
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "shared")
+    monkeypatch.setattr(
+        launcher, "_run_codex_process", lambda *a, **kw: (0, launcher.empty_usage())
+    )
+    receipt = tmp_path / "receipt.json"
+    launch = ["--receipt-only", *args] if receipt_only else args
+    assert launcher.main(launch, receipt_out=str(receipt), run_id="run_text") == 0
+    raw = receipt.read_text(encoding="utf-8")
+    assert "SECRET" not in raw
+    command = json.loads(raw)["command"]
+    assert command["argv_redacted"][-len(expected) :] == expected
+    assert command["model"] is None
+
+
 @pytest.mark.parametrize("args", [["login"], ["--receipt-only", "login"]])
 @pytest.mark.parametrize("named", [False, True])
 def test_shared_launch_names_a_missing_codex_home_only_if_the_user_did(
