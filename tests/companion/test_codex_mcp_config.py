@@ -38,6 +38,7 @@ def _capture_register_cmd(monkeypatch, env_vars=None):
         return _FakeCompleted()
 
     monkeypatch.setattr(mcp_config, "_is_registered", lambda codex_home=None: False)
+    monkeypatch.setattr(mcp_config, "_codex_executable", lambda: "codex")
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert mcp_config._register(env_vars) is True
     return captured["cmd"]

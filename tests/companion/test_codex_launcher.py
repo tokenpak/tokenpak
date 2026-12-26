@@ -60,7 +60,7 @@ def _stub_session_env(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "tokenpak-home"))
     monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "isolated")
     monkeypatch.delenv("CODEX_HOME", raising=False)
-    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda: False)
+    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda *a, **kw: False)
     monkeypatch.chdir(tmp_path)
 
 
@@ -937,7 +937,7 @@ def _launch(monkeypatch, args):
 def test_every_launch_gives_the_server_the_settings_of_today(monkeypatch, tmp_path, healthy):
     """Also in a home where an older budget is stored for the server."""
     _stub_setup(monkeypatch, tmp_path)
-    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda: healthy)
+    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda *a, **kw: healthy)
     monkeypatch.setenv("TOKENPAK_FOOTER_PRESET", "minimal")
     monkeypatch.setenv("TOKENPAK_PROXY_URL", "http://127.0.0.1:8123/")
     monkeypatch.setenv("TOKENPAK_FORECAST_ROUTING", "direct")  # Of an outer session.
@@ -1422,7 +1422,7 @@ def test_unhealthy_local_proxy_writes_spend_guard_bypass_audit_row(monkeypatch, 
 
     audit_db_path = tmp_path / "spend_guard.db"
     monkeypatch.setenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", str(audit_db_path))
-    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda: False)
+    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda *a, **kw: False)
 
     args, routed = launcher._with_tokenpak_proxy_route(
         ["exec", "hello"], session_id="test-session-unhealthy"
@@ -1449,7 +1449,7 @@ def test_explicit_route_override_does_not_write_bypass_audit_row(monkeypatch, tm
 
     audit_db_path = tmp_path / "spend_guard.db"
     monkeypatch.setenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", str(audit_db_path))
-    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda: True)
+    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda *a, **kw: True)
     explicit = ["-c", 'model_provider="company-proxy"', "exec", "hello"]
 
     args, routed = launcher._with_tokenpak_proxy_route(explicit, session_id="test-session-override")
@@ -1473,7 +1473,7 @@ def test_unhealthy_local_proxy_prefers_canonical_guard_audit_db_env_without_depr
     monkeypatch.setitem(sys.modules, "tokenpak.proxy.spend_guard.audit", None)
     monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", str(canonical_db))
     monkeypatch.setenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", str(legacy_db))
-    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda: False)
+    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda *a, **kw: False)
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", DeprecationWarning)
@@ -1504,7 +1504,7 @@ def test_unhealthy_local_proxy_keeps_legacy_env_and_default_spend_guard_db(monke
     write_audit(str(legacy_db), event_type="prior_event", session_id="sess-legacy-prior")
     monkeypatch.delenv("TOKENPAK_GUARD_AUDIT_DB", raising=False)
     monkeypatch.setenv("TOKENPAK_SPEND_GUARD_AUDIT_DB", str(legacy_db))
-    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda: False)
+    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda *a, **kw: False)
 
     args, routed = launcher._with_tokenpak_proxy_route(
         ["exec", "hello"], session_id="sess-legacy-only"
