@@ -576,7 +576,7 @@ def test_an_approved_request_has_each_held_header_once(monkeypatch, proxy, guard
 def test_an_approved_request_keeps_the_credential_that_it_named(
     proxy, monkeypatch, found_after_change
 ):
-    """The approving request can name another entry of a key pool. That one is not used."""
+    """An approval that names another entry of a key pool, or none, sends nothing."""
     keys = ["sk-" + name * 6 for name in ("first", "second")]
     monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "1")
     monkeypatch.setenv("OPENAI_KEY_POOL", ",".join(keys))
@@ -590,8 +590,11 @@ def test_an_approved_request_keeps_the_credential_that_it_named(
             5,
             0,
         )
-    other = {"X-Tokenpak-Credential": "openai-env-pool-1"}
-    assert _send(proxy, _OPENAI, _chat("yes", reply_model), other)[0] == 200
+    for other in ({"X-Tokenpak-Credential": "openai-env-pool-1"}, {}, _OPENAI_KEY):
+        status, error = _send(proxy, _OPENAI, _chat("yes", reply_model), other)
+        assert (status, error["type"], proxy.received) == (402, _MISMATCH, [])
+    same = {"x-tokenpak-credential": "openai-env-pool-0"}
+    assert _send(proxy, _OPENAI, _chat("yes", reply_model), same)[0] == 200
     (sent,) = proxy.received
     assert json.loads(sent.content) == held
     assert _sent_credentials(sent) == {"authorization": f"Bearer {keys[0]}"}
