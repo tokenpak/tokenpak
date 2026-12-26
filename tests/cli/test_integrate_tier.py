@@ -556,18 +556,20 @@ def test_repeated_revert_uses_previous_apply_each_time(tmp_home, tier):
 
 
 @pytest.mark.parametrize("edit", ["clear", "replace", "remove"])
-def test_revert_preserves_user_gateway_or_cleared_settings(tmp_home, edit):
+def test_revert_preserves_user_gateway_or_cleared_settings(tmp_home, edit, capsys):
     path = _seed_claude(tmp_home)
     assert run_integrate(_args(tier="strict")) == 0
     current = json.loads(path.read_bytes())
     if edit == "replace":
-        current["env"]["ANTHROPIC_BASE_URL"] = "https://changed.invalid"
+        current["env"]["ANTHROPIC_BASE_URL"] = "https://u:DEMO_A@changed.invalid/DEMO_B?k=DEMO_C"
     elif edit == "remove":
         del current["env"]["ANTHROPIC_BASE_URL"]
     else:
         current = {}
     path.write_text(json.dumps(current))
     assert run_integrate(_args(apply=False, revert=True)) == 0
+    output = capsys.readouterr().out
+    assert "DEMO_" not in output and ("changed.invalid" in output) == (edit == "replace")
     after = json.loads(path.read_bytes())
     if edit == "clear":
         assert after == {}
@@ -871,3 +873,13 @@ def test_setup_return_to_default_retains_prior_undo(tmp_home, monkeypatch):
     for expected in (gateway, None):
         assert run_integrate(_args(apply=False, revert=True)) == 0
         assert json.loads(path.read_bytes())["env"].get("ANTHROPIC_BASE_URL") == expected
+
+
+@pytest.mark.parametrize("client", [None, "claude-code", "cursor", "aider", "continue", "cline"])
+def test_no_output_shows_the_credential_of_the_proxy_url(tmp_home, monkeypatch, capsys, client):
+    url = "https://user:DEMO_A@proxy.invalid/DEMO_B?key=DEMO_C"
+    monkeypatch.setenv("TOKENPAK_PROXY_URL", url)
+    for apply in (False, True):
+        run_integrate(_args(client=client, proxy_url=url, apply=apply))
+    printed = capsys.readouterr()
+    assert "DEMO_" not in printed.out + printed.err

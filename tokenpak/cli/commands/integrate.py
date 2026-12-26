@@ -424,6 +424,11 @@ def _redact_url(url: object) -> str:
     )
 
 
+def _shown(url: object) -> str:
+    """How a line of output shows a stored URL, which can hold a credential."""
+    return "(unset)" if url in (None, "", "(unset)") else _redact_url(url)
+
+
 def _url_or_placeholder(url: object) -> str:
     """Return *url* when it has nothing to redact, else a placeholder."""
     if isinstance(url, str) and _redact_url(url) == url.strip():
@@ -668,7 +673,7 @@ def _apply_claude_code(proxy_url: str, *, tier: Optional[str] = None) -> ApplyRe
 
         changes: list[str] = []
         if prev_base != proxy_url:
-            changes.append(f"env.ANTHROPIC_BASE_URL: {prev_base or '(unset)'} → {proxy_url}")
+            changes.append(f"env.ANTHROPIC_BASE_URL: {_shown(prev_base)} → {_shown(proxy_url)}")
         if prev_profile != profile:
             changes.append(
                 f"env.TOKENPAK_PROFILE: {prev_profile or '(unset)'} → {profile} "
@@ -1043,7 +1048,7 @@ def _apply_cline(proxy_url: str) -> ApplyResult:
         error="cline_globalstate_not_writable_externally",
         rollback_cmd=(
             "Set manually: open the Cline panel in VS Code (gear icon) →"
-            f" Provider: Anthropic → Base URL: {proxy_url} → API Key: your own"
+            f" Provider: Anthropic → Base URL: {_url_or_placeholder(proxy_url)} → API Key: your own"
         ),
     )
 
@@ -1310,9 +1315,9 @@ def _preview_claude_code(proxy_url: str) -> str:
         except ValueError as exc:
             return f"  Cannot apply — {exc}"
         current = settings.get("env", {}).get("ANTHROPIC_BASE_URL", "(unset)")
-        return f"  File:  {_settings_path()}\n  env.ANTHROPIC_BASE_URL: {current!r} → {proxy_url!r}"
+        return f"  File:  {_settings_path()}\n  env.ANTHROPIC_BASE_URL: {_shown(current)!r} → {_shown(proxy_url)!r}"
     except Exception:
-        return f"  Will set env.ANTHROPIC_BASE_URL={proxy_url} in Claude Code settings.json"
+        return f"  Will set env.ANTHROPIC_BASE_URL={_shown(proxy_url)} in Claude Code settings.json"
 
 
 def _preview_cursor(proxy_url: str) -> str:
@@ -1333,7 +1338,7 @@ def _preview_cursor(proxy_url: str) -> str:
         _check_cursor_gateway(p, original, receipt, proxy_url)
         config = _json.loads(original) if original is not None else {}
         current = config.get("cursor.general.anthropicBaseUrl", "(unset)")
-        return f"  File:  {p}\n  cursor.general.anthropicBaseUrl: {current!r} → {proxy_url!r}"
+        return f"  File:  {p}\n  cursor.general.anthropicBaseUrl: {_shown(current)!r} → {_shown(proxy_url)!r}"
     except ValueError as exc:
         return f"  Cannot apply — {exc}"
     except Exception:
@@ -1352,13 +1357,13 @@ def _preview_aider(proxy_url: str) -> str:
     except Exception:
         return f"  Will update anthropic-api-base in {conf}"
     if not conf.exists():
-        return f"  Will create {conf} with anthropic-api-base: {proxy_url}"
+        return f"  Will create {conf} with anthropic-api-base: {_shown(proxy_url)}"
     try:
         for line in conf.read_text(encoding="utf-8").splitlines():
             if line.strip().startswith("anthropic-api-base:"):
                 current = line.split(":", 1)[1].strip()
-                return f"  File:  {conf}\n  anthropic-api-base: {current!r} → {proxy_url!r}"
-        return f"  File:  {conf}\n  Will add anthropic-api-base: {proxy_url}"
+                return f"  File:  {conf}\n  anthropic-api-base: {_shown(current)!r} → {_shown(proxy_url)!r}"
+        return f"  File:  {conf}\n  Will add anthropic-api-base: {_shown(proxy_url)}"
     except Exception:
         return f"  Will update anthropic-api-base in {conf}"
 
@@ -1394,8 +1399,8 @@ def _verify_claude_code(proxy_url: str) -> tuple[bool, str]:
         settings = _read_settings()
         got = settings.get("env", {}).get("ANTHROPIC_BASE_URL", "")
         if got == proxy_url:
-            return (True, f"ANTHROPIC_BASE_URL={got} — proxy route active")
-        return (False, f"ANTHROPIC_BASE_URL={got!r} (expected {proxy_url!r})")
+            return (True, f"ANTHROPIC_BASE_URL={_shown(got)} — proxy route active")
+        return (False, f"ANTHROPIC_BASE_URL={_shown(got)!r} (expected {_shown(proxy_url)!r})")
     except Exception as exc:
         return (False, f"verify read failed: {exc}")
 
@@ -1410,8 +1415,11 @@ def _verify_cursor(proxy_url: str) -> tuple[bool, str]:
         config = _json.loads(p.read_text(encoding="utf-8"))
         got = config.get("cursor.general.anthropicBaseUrl", "")
         if got == proxy_url:
-            return (True, f"cursor.general.anthropicBaseUrl={got} — proxy route active")
-        return (False, f"cursor.general.anthropicBaseUrl={got!r} (expected {proxy_url!r})")
+            return (True, f"cursor.general.anthropicBaseUrl={_shown(got)} — proxy route active")
+        return (
+            False,
+            f"cursor.general.anthropicBaseUrl={_shown(got)!r} (expected {_shown(proxy_url)!r})",
+        )
     except Exception as exc:
         return (False, f"verify read failed: {exc}")
 
@@ -1425,8 +1433,11 @@ def _verify_aider(proxy_url: str) -> tuple[bool, str]:
             if line.strip().startswith("anthropic-api-base:"):
                 got = line.split(":", 1)[1].strip()
                 if got == proxy_url:
-                    return (True, f"anthropic-api-base={got} — proxy route active")
-                return (False, f"anthropic-api-base={got!r} (expected {proxy_url!r})")
+                    return (True, f"anthropic-api-base={_shown(got)} — proxy route active")
+                return (
+                    False,
+                    f"anthropic-api-base={_shown(got)!r} (expected {_shown(proxy_url)!r})",
+                )
         return (False, "anthropic-api-base key not found in .aider.conf.yml")
     except Exception as exc:
         return (False, f"verify read failed: {exc}")
@@ -1584,6 +1595,13 @@ def _surgical_revert_claude_code(
             and bak.suffix == ".bak"
             and not {"env", "permissions"}.intersection(current.keys() | original.keys())
         ):
+            if current:
+                # Nothing here is from TokenPak, so every setting is the user's.
+                return ApplyResult(
+                    ok=True,
+                    summary="Kept settings without a TokenPak routing record.",
+                    backup_path=str(bak),
+                )
             if _validated_backup_out is not None and backup_bytes is not None:
                 _validated_backup_out.append((backup_bytes, original))
             return None
@@ -2252,7 +2270,7 @@ def _run_guided_form(integration: Integration, proxy_url: str) -> int:
         print()
         print(f"  ⚠  {integration.label} needs a manual step (auto-apply not available).")
         print()
-        for ln in integration.instructions(proxy_url).splitlines():
+        for ln in integration.instructions(_url_or_placeholder(proxy_url)).splitlines():
             print("  " + ln)
         print()
         print("  Tip: run  tokenpak status  after following the steps above.")
@@ -2552,7 +2570,7 @@ def _render_listing(proxy_url: str) -> str:
     lines: list[str] = [""]
     lines.append("  TOKENPAK integrate")
     lines.append("  " + "─" * 40)
-    lines.append(f"  Proxy URL  {proxy_url}")
+    lines.append(f"  Proxy URL  {_shown(proxy_url)}")
     lines.append("")
 
     clients = [i for i in INTEGRATIONS if i.kind == "client"]
@@ -2626,7 +2644,7 @@ def _render_one(integration: Integration, proxy_url: str) -> str:
     else:
         lines.append("  Detected   (not installed on this host — instructions below still apply)")
     lines.append("")
-    for ln in integration.instructions(proxy_url).splitlines():
+    for ln in integration.instructions(_url_or_placeholder(proxy_url)).splitlines():
         lines.append("  " + ln)
     lines.append("")
     lines.append("  After setup, verify with:  tokenpak status")
