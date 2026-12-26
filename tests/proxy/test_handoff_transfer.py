@@ -7,6 +7,7 @@ flows with real ``TokenPakGuard`` holds, ``spend_guard.db``, and ``monitor.db``.
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import sqlite3
@@ -2632,7 +2633,10 @@ def test_r4_b1_atomic_guard_cancel_tpk_cancel_unscoped_fallback_and_transfer_rac
     finally:
         PendingStore.latest_hold = orig_latest  # type: ignore[method-assign]
 
-    assert res_c.outcome is None or res_c.outcome.kind != "cancel"
+    # The "no" is answered locally. As a new request it would go to the provider.
+    assert res_c.outcome is not None and res_c.outcome.kind == "block"
+    assert res_c.outcome.http_status == 402
+    assert json.loads(res_c.outcome.response_body)["error"]["reason"] == "hold_already_transferred"
     with sqlite3.connect(str(db_c)) as conn:
         marker = conn.execute(
             "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? AND reply_hash = 'revoked:v1'",
@@ -6893,3 +6897,77 @@ def test_r12_b2_deepcopy_snapshot_isolates_caller_mutation_during_publish_and_ex
         signed_meta = json.loads(env.wire)["continuation_pak"]["reroute_metadata"]
         assert signed_meta["source_session_id"] == "sess-valid"
         assert signed_meta["next_task"] == "Review deploy.yaml"
+
+
+@pytest.mark.parametrize("settled", ["transferred", "consumed"])
+def test_a_no_that_loses_the_race_is_never_sent_as_a_new_request(tmp_path, monkeypatch, settled):
+    """The whole guard, with limits that would let the short reply through."""
+    from tokenpak.proxy.tokenpak_guard.orchestrator import evaluate
+    from tokenpak.proxy.tokenpak_guard.policy import TokenPakGuardConfig as SpendGuardConfig
+
+    db = tmp_path / "race.db"
+    _, hold = _store_hold(db, session_id="late-no")
+    preview = preview_held_transfer(
+        hold.pending_id, destination="agent:dest", audit_db_path=str(db)
+    )
+    real_latest = PendingStore.latest_hold
+    raced = []
+
+    def latest_then_settle(self, *args, **kwargs):
+        got = real_latest(self, *args, **kwargs)
+        if got is not None and not raced:
+            raced.append(True)
+            if settled == "transferred":
+                result = confirm_held_transfer(
+                    preview.binding, audit_db_path=str(db), transfer_dir=tmp_path / "transfers"
+                )
+                assert result.status == "transferred"
+            else:
+                with sqlite3.connect(str(db)) as conn:
+                    conn.execute("UPDATE pending_requests SET status='consumed'")
+        return got
+
+    monkeypatch.setattr(PendingStore, "latest_hold", latest_then_settle)
+    reply = json.dumps({"model": hold.model, "messages": [{"role": "user", "content": "no"}]})
+    outcome = evaluate(
+        reply.encode("utf-8"),
+        hold.model,
+        "late-no",
+        dict(hold.raw_request_headers),
+        config=SpendGuardConfig(enabled=True, audit_db_path=str(db)),
+    )
+    assert raced
+    assert (outcome.kind, outcome.http_status) == ("block", 402)
+    error = json.loads(outcome.response_body)["error"]
+    assert error["type"] == "tokenpak_guard_hold_already_settled"
+
+
+@pytest.mark.parametrize("when", ["preview", "confirm"])
+def test_a_hold_without_a_route_transfers_only_the_request_of_its_hash(tmp_path, when):
+    """A hold of 1.37.1 has no route, so reading it does not compare its hash."""
+    db = tmp_path / "old.db"
+    _, hold = _store_hold(db, held_route="")
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute("UPDATE pending_requests SET held_route = ''")
+    other = _large_request()
+    other["messages"][-1]["content"] = "Another request"
+    preview = None
+    if when == "confirm":
+        preview = preview_held_transfer(
+            hold.pending_id, destination="agent:dest", audit_db_path=str(db)
+        )
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute(
+            "UPDATE pending_requests SET raw_request_blob = ?",
+            (gzip.compress(json.dumps(other).encode("utf-8")),),
+        )
+    if preview is None:
+        with pytest.raises(TransferRejectedError) as refused:
+            preview_held_transfer(hold.pending_id, destination="agent:dest", audit_db_path=str(db))
+        assert refused.value.code == "hash_mismatch"
+        return
+    result = confirm_held_transfer(
+        preview.binding, audit_db_path=str(db), transfer_dir=tmp_path / "transfers"
+    )
+    assert (result.status, result.reason) == ("rejected", "hash_mismatch")
+    assert _hold_row(db, hold.pending_id)["status"] == "pending"

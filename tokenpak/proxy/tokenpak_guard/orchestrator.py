@@ -283,6 +283,31 @@ def _cancel_incomplete_outcome(reason: str, *, pending_id: Optional[str] = None)
     )
 
 
+def _already_settled_outcome(reason: str, pending_id: str) -> GuardOutcome:
+    """Local answer to a cancellation after another transition settled the hold.
+
+    HTTP 402 (not 409, which SDKs auto-retry into a false cancel).
+    """
+    return GuardOutcome(
+        kind="block",
+        response_body=json.dumps(
+            {
+                "error": {
+                    "type": "tokenpak_guard_hold_already_settled",
+                    "reason": reason,
+                    "pending_id": pending_id,
+                    "message": (
+                        "Held request was already transferred or settled and cannot be cancelled."
+                    ),
+                }
+            }
+        ).encode("utf-8"),
+        http_status=402,
+        pending_id=pending_id,
+        audit_event="cancel_race",
+    )
+
+
 def _resolve_pending_step(
     *,
     store: PendingStore,
@@ -418,7 +443,16 @@ def _resolve_pending_step(
                         projected_tokens=existing_pending.projected_tokens,
                         tip=tip_directive,
                     )
-                    return (None, forward_body, None, None, "", tip_directive, "", False)
+                    return (
+                        _already_settled_outcome(c_reason, existing_pending.pending_id),
+                        forward_body,
+                        None,
+                        None,
+                        "",
+                        tip_directive,
+                        "",
+                        False,
+                    )
                 if not c_ok or store._has_corrupt_open_hold(session_id):
                     inc_reason = c_reason if not c_ok else "corrupt_open_hold_in_session"
                     _audit(
@@ -497,7 +531,16 @@ def _resolve_pending_step(
                     projected_tokens=existing_pending.projected_tokens,
                     tip=tip_directive,
                 )
-                return (None, forward_body, None, None, "", tip_directive, "", False)
+                return (
+                    _already_settled_outcome(c_reason, existing_pending.pending_id),
+                    forward_body,
+                    None,
+                    None,
+                    "",
+                    tip_directive,
+                    "",
+                    False,
+                )
             if not c_ok or store._has_corrupt_open_hold(session_id):
                 inc_reason = c_reason if not c_ok else "corrupt_open_hold_in_session"
                 _audit(
@@ -920,27 +963,8 @@ def prepare_inbound(
                     tip=tip_directive,
                 )
                 if tip_directive.bare and existing is not None:
-                    # Return HTTP 402 (not 409, which SDKs auto-retry into a false cancel).
                     return InboundGuardResult(
-                        outcome=GuardOutcome(
-                            kind="block",
-                            response_body=json.dumps(
-                                {
-                                    "error": {
-                                        "type": "tokenpak_guard_hold_already_settled",
-                                        "reason": cancel_race_reason,
-                                        "pending_id": existing.pending_id,
-                                        "message": (
-                                            "Held request was already transferred or settled "
-                                            "and cannot be cancelled."
-                                        ),
-                                    }
-                                }
-                            ).encode("utf-8"),
-                            http_status=402,
-                            pending_id=existing.pending_id,
-                            audit_event="cancel_race",
-                        )
+                        outcome=_already_settled_outcome(cancel_race_reason, existing.pending_id)
                     )
                 if not subagent:
                     deferred_cancel = True
