@@ -560,10 +560,10 @@ class OperationLedger:
                 (op._key,),
             ).fetchone()
             if prior_unsent:
-                # Reusing an operation_id with a different body still conflicts
-                # even after a provable pre-send failure; historical unsent rows
-                # remain immutable so repeat_of FKs and audit trails stay intact.
-                _match_payload(prior_unsent, op)
+                # The ID stays bound to its body and destination, also after a
+                # provable pre-send failure. Historical unsent rows remain
+                # immutable so repeat_of FKs and audit trails stay intact.
+                _match_exact(prior_unsent, op)
             if repeat_of is None:
                 similar = db.execute(
                     "SELECT reference, effective_http_authority, request_target "
