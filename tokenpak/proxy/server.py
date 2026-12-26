@@ -4184,31 +4184,52 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 if (_slot, _cross_dir_id(_dir)) not in _inbound_stripped_set
                             ]
                             if _cross_pending:
-                                _tx_at = (
-                                    _cross_reply_start(body, _sg_ctx.cross_merged_held_blob)
-                                    if _sg_ctx.cross_merged_held_blob
+                                from tokenpak.proxy.tokenpak_guard import (
+                                    _fail_closed_outcome,
+                                )
+                                from tokenpak.proxy.tokenpak_guard._transition import (
+                                    flat_offset_to_local_reply_at as _cross_flat_to_local,
+                                )
+                                from tokenpak.proxy.tokenpak_guard._transition import (
+                                    hold_prefix_flat_offset as _cross_hold_flat,
+                                )
+                                from tokenpak.proxy.tokenpak_guard._transition import (
+                                    strip_trailing_history as _cross_strip_history,
+                                )
+
+                                _hist_pending = [
+                                    (_slot, _dir) for _slot, _dir in _cross_pending if _slot < 0
+                                ]
+                                _last_pending = [
+                                    (_slot, _dir) for _slot, _dir in _cross_pending if _slot >= 0
+                                ]
+                                _cross_next = body
+                                _tx_flat = (
+                                    _cross_hold_flat(
+                                        _cross_next,
+                                        _sg_ctx.cross_merged_held_blob,
+                                        allow_mid_earlier=_sg_ctx.cross_flat_allow_mid_earlier,
+                                    )
+                                    if (
+                                        _sg_ctx.cross_flat_offset > 0
+                                        and _sg_ctx.cross_merged_held_blob
+                                    )
                                     else 0
                                 )
-                                _cross_next = body
-                                for _slot, _dir in _cross_pending:
-                                    _strip_at = (
-                                        _tx_at
-                                        if (
-                                            _sg_ctx.verified_reply_at > 0
-                                            and _slot >= _sg_ctx.verified_reply_at
-                                        )
-                                        else 0
+                                if _hist_pending:
+                                    _hist_cleaned, _hist_removed = (
+                                        _cross_strip_history(_cross_next, _tx_flat)
+                                        if _tx_flat > 0
+                                        else (None, ())
                                     )
-                                    _cross_stripped = _strip_expected_merged_directive(
-                                        _cross_next,
-                                        _dir,
-                                        reply_at=_strip_at,
-                                    )
-                                    if _cross_stripped is None:
-                                        from tokenpak.proxy.tokenpak_guard import (
-                                            _fail_closed_outcome,
-                                        )
-
+                                    _hist_removed_keys = {
+                                        (_rslot, _cross_dir_id(_rdir))
+                                        for _rslot, _rdir in _hist_removed
+                                    }
+                                    if _hist_cleaned is None or any(
+                                        (_slot, _cross_dir_id(_dir)) not in _hist_removed_keys
+                                        for _slot, _dir in _hist_pending
+                                    ):
                                         self._write_guard_outcome(
                                             _fail_closed_outcome(
                                                 ValueError(
@@ -4219,7 +4240,43 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                             target_url,
                                         )
                                         return
-                                    _cross_next = _cross_stripped
+                                    _cross_next = _hist_cleaned
+                                if _last_pending:
+                                    _tx_at = (
+                                        _cross_reply_start(
+                                            _cross_next, _sg_ctx.cross_merged_held_blob
+                                        )
+                                        if _sg_ctx.cross_merged_held_blob
+                                        else 0
+                                    )
+                                    if _tx_at == 0 and _tx_flat > 0:
+                                        _tx_at, _ = _cross_flat_to_local(_cross_next, _tx_flat)
+                                    for _slot, _dir in _last_pending:
+                                        _strip_at = (
+                                            _tx_at
+                                            if (
+                                                _sg_ctx.verified_reply_at > 0
+                                                and _slot >= _sg_ctx.verified_reply_at
+                                            )
+                                            else 0
+                                        )
+                                        _cross_stripped = _strip_expected_merged_directive(
+                                            _cross_next,
+                                            _dir,
+                                            reply_at=_strip_at,
+                                        )
+                                        if _cross_stripped is None:
+                                            self._write_guard_outcome(
+                                                _fail_closed_outcome(
+                                                    ValueError(
+                                                        "could not safely strip merged control directive from transformed body"
+                                                    )
+                                                ),
+                                                body,
+                                                target_url,
+                                            )
+                                            return
+                                        _cross_next = _cross_stripped
                                 body = _cross_next
                                 _sg_anchor_body = body
                                 _directive_stripped = True

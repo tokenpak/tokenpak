@@ -465,36 +465,60 @@ class PendingStore:
     ) -> int:
         """Read-only lookup of a prior settled/discarded hold whose blob prefixes ``body``.
 
-        Scans all non-active holds in this principal's session newest-first
-        (no fixed cutoff) and returns the flat trailing-user part offset (> 0)
-        on the first match so estimate-only retries can recover historical
-        reply boundaries across merged and split representations with zero
-        durable writes.
+        Precomputes incoming prefix digests ONCE and keyset-paginates all
+        non-active holds in this principal's session newest-first (no fixed
+        cutoff, no full-history materialization) returning the flat
+        trailing-user part offset (> 0) on the first match with zero durable
+        writes.
         """
         if not session_id or not body:
             return 0
-        from ._transition import hold_prefix_flat_offset
+        from ._transition import hold_prefix_flat_offset, prepare_incoming_hold_prefixes
         from .approvals import scope_key
 
+        prepared = prepare_incoming_hold_prefixes(body)
+        if prepared is None:
+            return 0
         principal_key = scope_key(session_id, "", headers)
-        rows = self._query(
-            "SELECT raw_request_blob, raw_request_headers FROM pending_requests "
-            "WHERE session_id = ? AND status IN ('discarded', 'consumed', 'expired') "
-            "ORDER BY created_at DESC, rowid DESC",
-            (session_id,),
-        )
-        for row in rows:
-            try:
-                row_headers = json.loads(row["raw_request_headers"] or "{}")
-            except Exception:
-                row_headers = {}
-            if scope_key(session_id, "", row_headers) != principal_key:
-                continue
-            blob = gzip.decompress(row["raw_request_blob"])
-            pos = hold_prefix_flat_offset(body, blob)
-            if pos > 0:
-                return pos
-        return 0
+        page_size = 32
+        cursor_created: Optional[float] = None
+        cursor_rowid: Optional[int] = None
+        while True:
+            if cursor_created is None:
+                rows = self._query(
+                    "SELECT rowid, created_at, raw_request_blob, raw_request_headers "
+                    "FROM pending_requests "
+                    "WHERE session_id = ? AND status IN ('discarded', 'consumed', 'expired') "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (session_id, page_size),
+                )
+            else:
+                rows = self._query(
+                    "SELECT rowid, created_at, raw_request_blob, raw_request_headers "
+                    "FROM pending_requests "
+                    "WHERE session_id = ? AND status IN ('discarded', 'consumed', 'expired') "
+                    "AND (created_at < ? OR (created_at = ? AND rowid < ?)) "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (session_id, cursor_created, cursor_created, cursor_rowid, page_size),
+                )
+            if not rows:
+                return 0
+            for row in rows:
+                try:
+                    row_headers = json.loads(row["raw_request_headers"] or "{}")
+                except Exception:
+                    row_headers = {}
+                if scope_key(session_id, "", row_headers) != principal_key:
+                    continue
+                blob = gzip.decompress(row["raw_request_blob"])
+                pos = hold_prefix_flat_offset(body, blob, allow_mid_earlier=True, prepared=prepared)
+                if pos > 0:
+                    return pos
+            if len(rows) < page_size:
+                return 0
+            last = rows[-1]
+            cursor_created = last["created_at"]
+            cursor_rowid = last["rowid"]
 
     def discard_expired(self, session_id: str, *, keep_id: str = "") -> None:
         """Supersede expired holds without touching another session or active hold.

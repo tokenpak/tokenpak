@@ -77,6 +77,9 @@ from ._transition import (
     latest_user_blocks as _latest_user_blocks,
 )
 from ._transition import (
+    legacy_a893_modality_identity as _legacy_a893_modality_identity,
+)
+from ._transition import (
     merge_constraints as _merge_constraints,
 )
 from ._transition import (
@@ -372,6 +375,8 @@ class InboundGuardContext:
     cross_merged_directive: Optional[TIPDirective] = None
     cross_merged_removed: tuple[tuple[int, TIPDirective], ...] = ()
     cross_merged_held_blob: bytes = b""
+    cross_flat_offset: int = 0
+    cross_flat_allow_mid_earlier: bool = False
     inbound_stripped: tuple[tuple[int, tuple[Any, ...]], ...] = ()
     recovered_superseded: bool = False
     lead_ceiling: Optional[TIPDirective] = None
@@ -458,11 +463,15 @@ def _resolve_pending_step(
                 and intent != Intent.NEGATIVE
             )
         )
+        est_only_turn = bool(
+            tip_directive is not None and tip_directive.estimate_only and not tip_directive.cancel
+        )
         expired = existing_pending.expires_at <= time.time()
         if recovered_superseded and intent == Intent.POSITIVE:
             # A recovered merged reply targeting an earlier superseded question
-            # must never approve an unrelated or replacement hold.
-            if not expired:
+            # must never approve an unrelated or replacement hold. Estimate-only
+            # turns remain strictly read-only local estimates.
+            if not expired and not est_only_turn:
                 return (
                     _held_response(existing_pending),
                     forward_body,
@@ -480,12 +489,13 @@ def _resolve_pending_step(
             approval_key,
             session_scope_key,
             answer_pair,
-            legacy_answer_pair=_legacy_reply_to(existing_pending, raw_body, reply_at),
+            legacy_pairs_fn=partial(_legacy_reply_pairs, existing_pending, raw_body, reply_at),
         )
         if intent == Intent.NEGATIVE and (recovered_superseded or answered_other):
             # A settled negative merged reply targeting an earlier hold must
-            # never cancel or discard a distinct active hold.
-            if not expired:
+            # never cancel or discard a distinct active hold. Estimate-only
+            # turns remain strictly read-only local estimates.
+            if not expired and not est_only_turn:
                 return (
                     _held_response(existing_pending),
                     forward_body,
@@ -522,7 +532,7 @@ def _resolve_pending_step(
         if approving and (
             spent or approvals.reply_used(approval_key, reply_hash) or answered_other
         ):
-            if not expired:
+            if not expired and not est_only_turn:
                 return (
                     _held_response(existing_pending),
                     forward_body,
@@ -541,7 +551,7 @@ def _resolve_pending_step(
         # Estimate-only requests without an explicit [TPK: cancel] take
         # precedence over implicit text intent ('no' / 'yes') and are strictly
         # read-only: never consume, discard, revoke, or mutate any hold or grant.
-        if tip_directive is not None and tip_directive.estimate_only and not tip_directive.cancel:
+        if est_only_turn:
             if not expired and approving:
                 scope_replay = existing_pending
                 forward_body = existing_pending.raw_request_blob
@@ -811,9 +821,8 @@ def _inbound_hold(
                     superseded_reply_at_out.append(local_reply_at)
                 if verified_reply_at_out is not None:
                     verified_reply_at_out.append(local_reply_at)
-            if not spans_earlier or local_reply_at > 0:
-                if recovered_superseded_out is not None:
-                    recovered_superseded_out.append(True)
+            if recovered_superseded_out is not None:
+                recovered_superseded_out.append(True)
             removed = hist_removed + removed
         else:
             tip, stripped, reply_at, removed = _strip_inbound_detailed(body, None, 0)
@@ -841,7 +850,7 @@ def _inbound_hold(
             )
             if local_reply_at > 0 and superseded_reply_at_out is not None:
                 superseded_reply_at_out.append(local_reply_at)
-            if (not spans_earlier or local_reply_at > 0) and recovered_superseded_out is not None:
+            if recovered_superseded_out is not None:
                 recovered_superseded_out.append(True)
         else:
             tip, stripped, reply_at, removed = _strip_inbound_detailed(body, hold, 0)
@@ -854,22 +863,24 @@ def _inbound_hold(
             verified_reply_at_out.append(raw_reply_at)
         tip, stripped, reply_at, removed = _strip_inbound_detailed(body, hold, raw_reply_at)
     else:
-        hold_flat = (
-            _hold_prefix_flat_offset(body, hold.raw_request_blob)
-            if hold.expires_at <= time.time()
-            else 0
+        hold_expired = hold.expires_at <= time.time()
+        hold_flat = _hold_prefix_flat_offset(
+            body, hold.raw_request_blob, allow_mid_earlier=hold_expired
         )
         if hold_flat > 0:
             # Consecutive trailing-user split reply/continuation directly matching
-            # the expired hold blob (no prior supersession record required).
+            # the active or expired hold blob (no prior supersession record required).
             local_reply_at, _ = _flat_offset_to_local_reply_at(body, hold_flat)
+            if local_reply_at > 0 and verified_reply_at_out is not None:
+                verified_reply_at_out.append(local_reply_at)
             hist_stripped, hist_removed = _strip_trailing_history(body, hold_flat)
             parse_body = hist_stripped if hist_stripped is not None else body
             tip, stripped, reply_at, removed = _strip_inbound_detailed(
                 parse_body, hold, local_reply_at
             )
             if (
-                not _approves(tip, stripped, reply_at)
+                hold_expired
+                and not _approves(tip, stripped, reply_at)
                 and not (tip and (tip.cancel or tip.estimate_only))
                 and parse_intent(stripped, reply_at) == Intent.AMBIGUOUS
             ):
@@ -923,8 +934,8 @@ def _inbound_hold(
                             superseded_reply_at_out.append(local_reply_at)
                         if verified_reply_at_out is not None:
                             verified_reply_at_out.append(local_reply_at)
-                        if recovered_superseded_out is not None:
-                            recovered_superseded_out.append(True)
+                    if recovered_superseded_out is not None:
+                        recovered_superseded_out.append(True)
                     removed = hist_removed + removed
             else:
                 tip, stripped, reply_at, removed = _strip_inbound_detailed(body, hold, 0)
@@ -1520,7 +1531,7 @@ def _evaluator_bodies(
             scope_key(session_id, model, headers),
             scope_key(session_id, "", headers) if session_id else "",
             _ans,
-            legacy_answer_pair=_legacy_reply_to(raw_hold, body, reply_at),
+            legacy_pairs_fn=partial(_legacy_reply_pairs, raw_hold, body, reply_at),
         )
     expired_hold = hold is not None and (hold.status != "pending" or hold.expires_at <= time.time())
     if expired_hold:
@@ -1773,7 +1784,7 @@ def prepare_inbound(
                     approval_key,
                     session_scope_key,
                     _reply_to(existing, identity_body, reply_at),
-                    legacy_answer_pair=_legacy_reply_to(existing, identity_body, reply_at),
+                    legacy_pairs_fn=partial(_legacy_reply_pairs, existing, identity_body, reply_at),
                 )
             )
         )
@@ -2032,16 +2043,25 @@ def resolve_cross_model_hold(
 
     raw_reply_at = reply_start(ctx.raw_body, model_pending.raw_request_blob)
     resent = approvals.reply_used(approval_key, _question(model_pending, ctx.raw_body))
-    cross_recovered = bool(ctx.recovered_superseded and raw_reply_at == 0)
+    model_expired = model_pending.expires_at <= time.time()
+    hold_flat = (
+        0
+        if (raw_reply_at or resent)
+        else _hold_prefix_flat_offset(
+            ctx.raw_body, model_pending.raw_request_blob, allow_mid_earlier=model_expired
+        )
+    )
+    cross_recovered = bool(ctx.recovered_superseded and raw_reply_at == 0 and hold_flat == 0)
     if cross_recovered:
         reply_at = ctx.reply_at
     elif resent:
         reply_at = 0
     else:
         reply_at = raw_reply_at
-    any_no = bool(model_pending.expires_at > time.time())
+    any_no = bool(not model_expired)
     inbound_fwd = ctx.forward_body
     tip_directive = ctx.tip_directive
+    cross_lead_ceiling = ctx.lead_ceiling
     if cross_recovered and tip_directive is not None and not tip_directive.cancel:
         tip_directive = _merge_constraints(
             _non_approving_constraints(tip_directive), ctx.lead_ceiling
@@ -2049,6 +2069,8 @@ def resolve_cross_model_hold(
     cross_merged_directive: Optional[TIPDirective] = None
     cross_merged_removed: tuple[tuple[int, TIPDirective], ...] = ()
     cross_merged_held_blob = b""
+    cross_flat_offset = 0
+    cross_flat_allow_mid_earlier = False
     cross_verified_reply_at = ctx.verified_reply_at
     if raw_reply_at and not resent:
         cross_verified_reply_at = raw_reply_at
@@ -2061,14 +2083,45 @@ def resolve_cross_model_hold(
             cross_merged_held_blob = model_pending.raw_request_blob
         else:
             inbound_fwd = ctx.forward_body
+    elif hold_flat > 0 and not resent:
+        local_reply_at, _ = _flat_offset_to_local_reply_at(ctx.raw_body, hold_flat)
+        if local_reply_at > 0:
+            cross_verified_reply_at = local_reply_at
+        hist_stripped, hist_removed = _strip_trailing_history(ctx.raw_body, hold_flat)
+        parse_body = hist_stripped if hist_stripped is not None else ctx.raw_body
+        tip_directive, inbound_fwd, reply_at, cross_removed = _strip_inbound_detailed(
+            parse_body, model_pending, local_reply_at
+        )
+        if (
+            model_expired
+            and not _approves(tip_directive, inbound_fwd, reply_at)
+            and not (tip_directive and (tip_directive.cancel or tip_directive.estimate_only))
+            and parse_intent(inbound_fwd, reply_at) == Intent.AMBIGUOUS
+        ):
+            lead_ceiling = _extract_trailing_unspent_ceilings(
+                approvals, approval_key, session_id, ctx.subagent, ctx.raw_body, hold_flat
+            )
+            if lead_ceiling is not None:
+                tip_directive = _merge_constraints(tip_directive, lead_ceiling)
+                cross_lead_ceiling = _merge_constraints(cross_lead_ceiling, lead_ceiling)
+        all_cross_removed = hist_removed + cross_removed
+        if all_cross_removed:
+            cross_merged_removed = all_cross_removed
+            cross_merged_directive = tip_directive or all_cross_removed[0][1]
+            cross_merged_held_blob = model_pending.raw_request_blob
+            cross_flat_offset = hold_flat
+            cross_flat_allow_mid_earlier = model_expired
+        else:
+            inbound_fwd = ctx.forward_body
 
-    # When raw_reply_at > 0 (a genuine merged reply to model_pending), Phase 2b
-    # evaluates that fresh merged reply segment rather than Phase 1's block-0
-    # spent flag.
-    spent_list: list[bool] = [] if (raw_reply_at and not resent) else ([True] if ctx.spent else [])
+    # When raw_reply_at > 0 or hold_flat > 0 (a genuine merged/split reply to
+    # model_pending), Phase 2b evaluates that fresh reply segment rather than
+    # Phase 1's block-0 spent flag.
+    matched_cross_reply = bool((raw_reply_at or hold_flat) and not resent)
+    spent_list: list[bool] = [] if matched_cross_reply else ([True] if ctx.spent else [])
     cross_directive_turn = ctx.directive_turn
     cross_tip_turn = ctx.tip_turn
-    if raw_reply_at and not resent:
+    if matched_cross_reply:
         persistent_cross = tip_directive is not None and tip_directive.allow_scope in (
             "15m",
             "session",
@@ -2088,7 +2141,7 @@ def resolve_cross_model_hold(
             )
             if added_cross or (not persistent_cross and used_cross):
                 tip_directive = (
-                    _void_approval(tip_directive, keep_ceilings=False, surviving=ctx.lead_ceiling)
+                    _void_approval(tip_directive, keep_ceilings=False, surviving=cross_lead_ceiling)
                     if used_cross
                     else _without_approval(tip_directive)
                 )
@@ -2097,7 +2150,7 @@ def resolve_cross_model_hold(
                 spent_list.append(True)
             elif cancelled_cross:
                 tip_directive = _void_approval(
-                    tip_directive, keep_ceilings=True, surviving=ctx.lead_ceiling
+                    tip_directive, keep_ceilings=True, surviving=cross_lead_ceiling
                 )
                 cross_directive_turn = ""
                 cross_tip_turn = ""
@@ -2165,6 +2218,9 @@ def resolve_cross_model_hold(
             cross_merged_directive=cross_merged_directive,
             cross_merged_removed=cross_merged_removed,
             cross_merged_held_blob=cross_merged_held_blob,
+            cross_flat_offset=cross_flat_offset,
+            cross_flat_allow_mid_earlier=cross_flat_allow_mid_earlier,
+            lead_ceiling=cross_lead_ceiling,
             verified_reply_at=cross_verified_reply_at,
         )
     )
@@ -3608,11 +3664,42 @@ def _reply_to(pending: PendingRequest, body: bytes, reply_at: int) -> tuple[str,
 def _legacy_reply_to(
     pending: PendingRequest, body: bytes, reply_at: int
 ) -> Optional[tuple[str, str]]:
-    """Pre-upgrade text-only ``_reply_to`` key for purely textual requests, else ``None``."""
+    """Pre-upgrade text-only ``_reply_to`` key (exact ``d49e1636`` offset semantics), else ``None``."""
     if _has_non_text_user_parts(body) or _has_non_text_user_parts(pending.raw_request_blob):
         return None
-    reply = f"reply:{approval_turn(body, reply_at if reply_at > 0 else None)}"
+    reply = f"reply:{approval_turn(body, reply_at)}"
     return reply, f"{reply}:{approval_turn(pending.raw_request_blob)}"
+
+
+def _legacy_reply_pairs(
+    pending: PendingRequest, body: bytes, reply_at: int
+) -> tuple[tuple[str, str], ...]:
+    """Pre-m2 ownership key pairs (182bd345 streaming, a893e533 modality, d49e1636 text-only)."""
+    pairs: list[tuple[str, str]] = []
+    # 1) 182bd345 bare streaming digest (strip 'm2:' prefix — no re-hashing).
+    cur_body = _modality_turn_identity(body).removeprefix("m2:")
+    cur_held = _modality_turn_identity(pending.raw_request_blob).removeprefix("m2:")
+    bare_stream = f"reply:{cur_body}"
+    pairs.append((bare_stream, f"{bare_stream}:{cur_held}"))
+    # 2) a893e533 modality-aware digest (both text and multimodal turns).
+    a893_reply = f"reply:{_legacy_a893_modality_identity(body)}"
+    pairs.append(
+        (a893_reply, f"{a893_reply}:{_legacy_a893_modality_identity(pending.raw_request_blob)}")
+    )
+    # 3) d49e1636 text-only digest (exact reply_at semantics, plus full-turn fallback when reply_at == 0).
+    if not _has_non_text_user_parts(body) and not _has_non_text_user_parts(
+        pending.raw_request_blob
+    ):
+        held_text = approval_turn(pending.raw_request_blob)
+        exact_turn = approval_turn(body, reply_at)
+        exact_reply = f"reply:{exact_turn}"
+        pairs.append((exact_reply, f"{exact_reply}:{held_text}"))
+        if reply_at == 0:
+            full_turn = approval_turn(body, None)
+            if full_turn != exact_turn:
+                full_reply = f"reply:{full_turn}"
+                pairs.append((full_reply, f"{full_reply}:{held_text}"))
+    return tuple(pairs)
 
 
 def _question(pending: PendingRequest, body: bytes) -> str:

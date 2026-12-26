@@ -345,6 +345,23 @@ class ContextApprovals:
             is not None
         )
 
+    def has_legacy_reply(self, key: str, session_scope_key: str) -> bool:
+        """True when ``expired_approval_uses`` has any pre-m2 ``reply:*`` row in scope."""
+        scopes = tuple(s for s in dict.fromkeys((key, session_scope_key)) if s)
+        if not scopes:
+            return False
+        placeholders = ",".join("?" for _ in scopes)
+        return (
+            _sqlite.query_one(
+                self.path,
+                f"SELECT 1 FROM expired_approval_uses WHERE scope_key IN ({placeholders}) "
+                "AND reply_hash LIKE 'reply:%' AND reply_hash NOT LIKE 'reply:m2:%' LIMIT 1",
+                scopes,
+                (_ensure_schema,),
+            )
+            is not None
+        )
+
     def turn_cancelled(self, session_scope_key: str, key: str, turn: str) -> bool:
         """Whether ``turn`` cancelled a hold (approval authority void; spending ceilings remain)."""
         if not turn:
