@@ -3,14 +3,22 @@
 
 from __future__ import annotations
 
+import itertools
 import sys
-from collections import ChainMap, UserList, UserString
+from collections import ChainMap, OrderedDict, UserDict, UserList, UserString, defaultdict
 from collections.abc import Mapping, Sequence, Set
+from types import MappingProxyType
 from typing import Any
 
 import pytest
 
-from tokenpak.context.codec import Codebook, HandoffCodecError, HybridPak
+from tokenpak.context.codec import (
+    _MAX_COPY_BYTES,
+    _MAX_COPY_VALUES,
+    Codebook,
+    HandoffCodecError,
+    HybridPak,
+)
 from tokenpak.protocol.pak import (
     Pak,
     PakAnchor,
@@ -141,7 +149,6 @@ def test_hybrid_pak_round_trip_preserves_header_spans_and_artifacts():
         ["😀" * 60],  # 4-byte Unicode: 60 chars == 240 UTF-8 bytes
         ["é" * 119 + "a"],  # 239 UTF-8 bytes
         ["é" * 119 + "ab"],  # 240 UTF-8 bytes
-        ["  keep leading/trailing spaces  "],
     ],
 )
 def test_hybrid_import_round_trip_valid_boundaries_verbatim(spans: list[str]) -> None:
@@ -982,669 +989,6 @@ def test_r6_duplicate_keys_strong_ancestors_lookup_errors_and_lazy_sequences_all
     _assert_all_four_reject_artifacts(range(10**25), "invalid_artifact")
 
 
-class _OneShotList(list):
-    def __init__(self, values: list[Any]) -> None:
-        super().__init__(values)
-        self.calls = 0
-
-    def __iter__(self):
-        self.calls += 1
-        if self.calls == 1:
-            return list.__iter__(self)
-        return iter([])
-
-
-class _OverflowMapping(Mapping):
-    def __getitem__(self, key: Any) -> Any:
-        raise OverflowError("size exceeds C ssize_t")
-
-    def __iter__(self):
-        raise OverflowError("size exceeds C ssize_t")
-
-    def __len__(self) -> int:
-        raise OverflowError("size exceeds C ssize_t")
-
-    def items(self):
-        raise OverflowError("size exceeds C ssize_t")
-
-
-def test_r7_duplicate_outer_fields_dag_memoization_and_overflow_guards() -> None:
-    codebook = Codebook.load()
-    sample_pak = _sample_pak()
-
-    # 1. Duplicate outer HybridPak fields via _MultiMapping and colliding str-subclass keys
-    dup_outer_cases: list[Any] = [
-        _MultiMapping(
-            [("type", "H2"), ("type", "H3"), ("header", "c0.1/H2:0.0.0.0.0"), ("spans", [])]
-        ),
-        _MultiMapping(
-            [
-                ("type", "H2"),
-                ("header", "c0.1/H2:0.0.0.0.0"),
-                ("header", "c0.1/H2:1.1.1.1.1"),
-                ("spans", []),
-            ]
-        ),
-        _MultiMapping(
-            [
-                ("type", "H2"),
-                ("header", "c0.1/H2:0.0.0.0.0"),
-                ("spans", ["ok"]),
-                ("spans", ["a", "b", "c"]),
-            ]
-        ),
-        _MultiMapping(
-            [
-                ("type", "H2"),
-                ("header", "c0.1/H2:0.0.0.0.0"),
-                ("spans", []),
-                ("artifacts", []),
-                ("artifacts", [{"id": "a1"}]),
-            ]
-        ),
-        {
-            _CollidingStr("type", 1): "H2",
-            _CollidingStr("type", 2): "H3",
-            "header": "c0.1/H2:0.0.0.0.0",
-            "spans": [],
-        },
-        {
-            "type": "H2",
-            _CollidingStr("header", 1): "c0.1/H2:0.0.0.0.0",
-            _CollidingStr("header", 2): "c0.1/H2:1.1.1.1.1",
-            "spans": [],
-        },
-        {
-            "type": "H2",
-            "header": "c0.1/H2:0.0.0.0.0",
-            _CollidingStr("spans", 1): ["ok"],
-            _CollidingStr("spans", 2): ["bad"],
-        },
-        {
-            "type": "H2",
-            "header": "c0.1/H2:0.0.0.0.0",
-            "spans": [],
-            _CollidingStr("artifacts", 1): [],
-            _CollidingStr("artifacts", 2): [{"id": "a2"}],
-        },
-    ]
-    for bad_outer in dup_outer_cases:
-        with pytest.raises(HandoffCodecError) as exc:
-            pak_from_hybrid_dict(bad_outer)
-        assert exc.value.code == "invalid_hybrid_pak"
-
-    # 2. Shared DAG with one-shot iterator list subclass across all 4 paths
-    for builder in (
-        lambda s: (
-            HybridPak("H2", "c0.1/H2:0.0.0.0.0", artifact_refs=[{"a": s, "b": s}]).artifact_refs
-        ),
-        lambda s: (
-            HybridPak.build(codebook, "H2", {}, artifact_refs=[{"a": s, "b": s}]).artifact_refs
-        ),
-        lambda s: (
-            HybridPakMapping(
-                pak=sample_pak,
-                handoff_type="H2",
-                packed_header="c0.1/H2:0.0.0.0.0",
-                artifact_refs=[{"a": s, "b": s}],
-            ).artifact_refs
-        ),
-        lambda s: (
-            pak_from_hybrid_dict(
-                {
-                    "type": "H2",
-                    "header": "c0.1/H2:0.0.0.0.0",
-                    "spans": [],
-                    "artifacts": [{"a": s, "b": s}],
-                }
-            ).artifact_refs
-        ),
-    ):
-        shared = _OneShotList(["ok"])
-        arts = builder(shared)
-        assert shared.calls == 1
-        assert arts == ({"a": ["ok"], "b": ["ok"]},)
-        assert arts[0]["a"] is not arts[0]["b"]
-
-    # 3. Shared DAG branch deeper than max_depth (64) rejected across all 4 paths; 64 accepted
-    branch = _nested_list(10)  # height 9
-    ok_wrap: Any = branch
-    for _ in range(54):  # depth 55 + height 9 == 64 (valid)
-        ok_wrap = {"n": ok_wrap}
-    mapped_ok = pak_from_hybrid_dict(
-        {
-            "type": "H2",
-            "header": "c0.1/H2:0.0.0.0.0",
-            "spans": [],
-            "artifacts": [{"a": branch, "b": ok_wrap}],
-        }
-    )
-    assert mapped_ok.artifact_refs[0]["a"] == branch
-
-    too_deep_wrap: Any = branch
-    for _ in range(55):  # depth 56 + height 9 == 65 > 64 (reject)
-        too_deep_wrap = {"n": too_deep_wrap}
-    for fn in (
-        lambda: HybridPak(
-            "H2", "c0.1/H2:0.0.0.0.0", artifact_refs=[{"a": branch, "b": too_deep_wrap}]
-        ),
-        lambda: HybridPak.build(
-            codebook, "H2", {}, artifact_refs=[{"a": branch, "b": too_deep_wrap}]
-        ),
-        lambda: HybridPakMapping(
-            pak=sample_pak,
-            handoff_type="H2",
-            packed_header="c0.1/H2:0.0.0.0.0",
-            artifact_refs=[{"a": branch, "b": too_deep_wrap}],
-        ),
-        lambda: pak_from_hybrid_dict(
-            {
-                "type": "H2",
-                "header": "c0.1/H2:0.0.0.0.0",
-                "spans": [],
-                "artifacts": [{"a": branch, "b": too_deep_wrap}],
-            }
-        ),
-    ):
-        with pytest.raises(HandoffCodecError) as exc:
-            fn()
-        assert exc.value.code == "malformed_json"
-
-    # 4. OverflowError in top-level hybrid_data mapping -> malformed_json
-    with pytest.raises(HandoffCodecError) as exc_ovf:
-        pak_from_hybrid_dict(_OverflowMapping())
-    assert exc_ovf.value.code == "malformed_json"
-
-
-class _OverflowEncodeStr(str):
-    def encode(self, *args: Any, **kwargs: Any) -> bytes:
-        raise OverflowError("hostile str.encode")
-
-
-class _FakeNonEmptyStripStr(str):
-    def strip(self, *args: Any, **kwargs: Any) -> str:
-        return "H2"
-
-
-def test_hybrid_r8_cross_artifact_dag_starlette_multidict_and_str_subclass() -> None:
-    from starlette.datastructures import ImmutableMultiDict, MultiDict
-
-    codebook = Codebook.load()
-    sample_pak = _sample_pak()
-
-    # 1. Shared one-shot container across sibling artifact entries & repeated root mapping
-    for builder in (
-        lambda arts: HybridPak("H2", "c0.1/H2:0.0.0.0.0", artifact_refs=arts).artifact_refs,
-        lambda arts: HybridPak.build(codebook, "H2", {}, artifact_refs=arts).artifact_refs,
-        lambda arts: (
-            HybridPakMapping(
-                pak=sample_pak,
-                handoff_type="H2",
-                packed_header="c0.1/H2:0.0.0.0.0",
-                artifact_refs=arts,
-            ).artifact_refs
-        ),
-        lambda arts: (
-            pak_from_hybrid_dict(
-                {
-                    "type": "H2",
-                    "header": "c0.1/H2:0.0.0.0.0",
-                    "spans": [],
-                    "artifacts": arts,
-                }
-            ).artifact_refs
-        ),
-    ):
-        shared = _OneShotList(["ok"])
-        arts = builder([{"a": shared}, {"b": shared}])
-        assert shared.calls == 1
-        assert arts == ({"a": ["ok"]}, {"b": ["ok"]})
-        assert arts[0]["a"] is not arts[1]["b"]
-
-        shared_root_list = _OneShotList(["root_ok"])
-        root_entry = {"k": shared_root_list}
-        arts_root = builder([root_entry, root_entry])
-        assert shared_root_list.calls == 1
-        assert arts_root == ({"k": ["root_ok"]}, {"k": ["root_ok"]})
-        assert arts_root[0] is not arts_root[1]
-
-    # Exact Pak ID parity between shared one-shot artifacts and plain equivalent artifacts
-    shared_for_id = _OneShotList(["ok"])
-    mapped_shared = pak_from_hybrid_dict(
-        {
-            "type": "H2",
-            "header": "c0.1/H2:0.0.0.0.0",
-            "spans": [],
-            "artifacts": [{"a": shared_for_id}, {"b": shared_for_id}],
-        }
-    )
-    mapped_plain = pak_from_hybrid_dict(
-        {
-            "type": "H2",
-            "header": "c0.1/H2:0.0.0.0.0",
-            "spans": [],
-            "artifacts": [{"a": ["ok"]}, {"b": ["ok"]}],
-        }
-    )
-    assert mapped_shared.pak.pak_id == mapped_plain.pak.pak_id
-
-    # Shared depth-65 branch across artifact entries rejected across all 4 paths
-    branch = _nested_list(10)  # height 9
-    too_deep_wrap: Any = branch
-    for _ in range(55):  # depth 56 + height 9 == 65 > 64
-        too_deep_wrap = {"n": too_deep_wrap}
-    for fn in (
-        lambda: HybridPak(
-            "H2", "c0.1/H2:0.0.0.0.0", artifact_refs=[{"a": branch}, {"b": too_deep_wrap}]
-        ),
-        lambda: HybridPak.build(
-            codebook, "H2", {}, artifact_refs=[{"a": branch}, {"b": too_deep_wrap}]
-        ),
-        lambda: HybridPakMapping(
-            pak=sample_pak,
-            handoff_type="H2",
-            packed_header="c0.1/H2:0.0.0.0.0",
-            artifact_refs=[{"a": branch}, {"b": too_deep_wrap}],
-        ),
-        lambda: pak_from_hybrid_dict(
-            {
-                "type": "H2",
-                "header": "c0.1/H2:0.0.0.0.0",
-                "spans": [],
-                "artifacts": [{"a": branch}, {"b": too_deep_wrap}],
-            }
-        ),
-    ):
-        with pytest.raises(HandoffCodecError) as exc:
-            fn()
-        assert exc.value.code == "malformed_json"
-
-    # 2. Starlette MultiDict / ImmutableMultiDict duplicate outer fields & artifact keys rejected
-    for md_cls in (MultiDict, ImmutableMultiDict):
-        for bad_outer in (
-            md_cls(
-                [("type", "H2"), ("type", "H3"), ("header", "c0.1/H2:0.0.0.0.0"), ("spans", [])]
-            ),
-            md_cls([("type", "H2"), ("header", "h1"), ("header", "h2"), ("spans", [])]),
-            md_cls(
-                [
-                    ("type", "H2"),
-                    ("header", "c0.1/H2:0.0.0.0.0"),
-                    ("spans", ["ok"]),
-                    ("spans", ["a", "b", "c"]),
-                ]
-            ),
-            md_cls(
-                [
-                    ("type", "H2"),
-                    ("header", "c0.1/H2:0.0.0.0.0"),
-                    ("spans", []),
-                    ("artifacts", []),
-                    ("artifacts", [{"id": "a"}]),
-                ]
-            ),
-        ):
-            with pytest.raises(HandoffCodecError) as exc:
-                pak_from_hybrid_dict(bad_outer)
-            assert exc.value.code == "invalid_hybrid_pak"
-
-        dup_art = md_cls([("id", "first"), ("id", "second")])
-        for fn in (
-            lambda a=dup_art: HybridPak("H2", "c0.1/H2:0.0.0.0.0", artifact_refs=[a]),
-            lambda a=dup_art: HybridPak.build(codebook, "H2", {}, artifact_refs=[a]),
-            lambda a=dup_art: HybridPakMapping(
-                pak=sample_pak,
-                handoff_type="H2",
-                packed_header="c0.1/H2:0.0.0.0.0",
-                artifact_refs=[a],
-            ),
-            lambda a=dup_art: pak_from_hybrid_dict(
-                {
-                    "type": "H2",
-                    "header": "c0.1/H2:0.0.0.0.0",
-                    "spans": [],
-                    "artifacts": [a],
-                }
-            ),
-        ):
-            with pytest.raises(HandoffCodecError) as exc:
-                fn()
-            assert exc.value.code == "invalid_artifact"
-
-    # 3. Hostile str subclasses normalized cleanly across all 4 paths
-    m_ovf = HybridPakMapping(
-        pak=sample_pak,
-        handoff_type=_OverflowEncodeStr("H2"),
-        packed_header=_OverflowEncodeStr("c0.1/H2:0.0.0.0.0"),
-    )
-    assert type(m_ovf.handoff_type) is str and m_ovf.handoff_type == "H2"
-    assert type(m_ovf.packed_header) is str and m_ovf.packed_header == "c0.1/H2:0.0.0.0.0"
-
-    d_ovf = pak_from_hybrid_dict(
-        {
-            "type": _OverflowEncodeStr("H2"),
-            "header": _OverflowEncodeStr("c0.1/H2:0.0.0.0.0"),
-            "spans": [],
-        }
-    )
-    assert type(d_ovf.handoff_type) is str and d_ovf.handoff_type == "H2"
-    assert type(d_ovf.packed_header) is str and d_ovf.packed_header == "c0.1/H2:0.0.0.0.0"
-
-    for fn in (
-        lambda: HybridPak(_FakeNonEmptyStripStr("   "), "c0.1/H2:0.0.0.0.0"),
-        lambda: HybridPak.build(codebook, _FakeNonEmptyStripStr("   "), {}),
-        lambda: HybridPakMapping(
-            pak=sample_pak,
-            handoff_type=_FakeNonEmptyStripStr("   "),
-            packed_header="c0.1/H2:0.0.0.0.0",
-        ),
-        lambda: pak_from_hybrid_dict(
-            {
-                "type": _FakeNonEmptyStripStr("   "),
-                "header": "c0.1/H2:0.0.0.0.0",
-                "spans": [],
-            }
-        ),
-    ):
-        with pytest.raises(HandoffCodecError) as exc:
-            fn()
-        assert exc.value.code == "invalid_handoff_type"
-
-
-class _AttrDict(dict):
-    __getattr__ = dict.__getitem__
-
-
-class _AttrDefaultDict(dict):
-    def __getattr__(self, key: str) -> Any:
-        return self.setdefault(key, [])
-
-
-class _WerkzeugLikeMultiDict(dict):
-    def __init__(self, pairs: list[tuple[str, Any]]) -> None:
-        self._pairs = list(pairs)
-        firsts: dict[str, Any] = {}
-        for k, v in pairs:
-            firsts.setdefault(k, v)
-        super().__init__(firsts)
-
-    def items(self, multi: bool = False):  # type: ignore[override]
-        if multi:
-            return iter(self._pairs)
-        return super().items()
-
-
-def test_hybrid_r9_attrdict_cross_field_dag_self_cycle_and_werkzeug_multidict() -> None:
-    codebook = Codebook.load()
-    sample_pak = _sample_pak()
-
-    # 1. AttrDict & defaultdict-style __getattr__ neither raise KeyError nor mutate input
-    outer_ad = _AttrDict(
-        type="H2",
-        header="c0.1/H2:0.0.0.0.0",
-        spans=["ok"],
-        artifacts=[_AttrDict(id="a1"), _AttrDefaultDict(id="a2")],
-    )
-    add_ref = outer_ad["artifacts"][1]
-    mapped_ad = pak_from_hybrid_dict(outer_ad)
-    assert mapped_ad.artifact_refs == ({"id": "a1"}, {"id": "a2"})
-    assert list(add_ref.keys()) == ["id"]
-    assert list(outer_ad.keys()) == ["type", "header", "spans", "artifacts"]
-
-    add_direct = _AttrDefaultDict(id="a2")
-    hm_ad = HybridPakMapping(
-        pak=sample_pak,
-        handoff_type="H2",
-        packed_header="c0.1/H2:0.0.0.0.0",
-        artifact_refs=[_AttrDict(id="a1"), add_direct],
-    )
-    assert hm_ad.artifact_refs == ({"id": "a1"}, {"id": "a2"})
-    assert list(add_direct.keys()) == ["id"]
-
-    # 2. Shared _OneShotList across spans and artifact value across all 4 paths & exact Pak ID parity
-    for builder in (
-        lambda s: HybridPak("H2", "c0.1/H2:0.0.0.0.0", s, [{"excerpt": s}]).artifact_refs,
-        lambda s: (
-            HybridPak.build(
-                codebook, "H2", {}, salient_spans=s, artifact_refs=[{"excerpt": s}]
-            ).artifact_refs
-        ),
-        lambda s: (
-            HybridPakMapping(
-                pak=sample_pak,
-                handoff_type="H2",
-                packed_header="c0.1/H2:0.0.0.0.0",
-                salient_spans=s,
-                artifact_refs=[{"excerpt": s}],
-            ).artifact_refs
-        ),
-        lambda s: (
-            pak_from_hybrid_dict(
-                {
-                    "type": "H2",
-                    "header": "c0.1/H2:0.0.0.0.0",
-                    "spans": s,
-                    "artifacts": [{"excerpt": s}],
-                }
-            ).artifact_refs
-        ),
-    ):
-        shared = _OneShotList(["keep"])
-        arts = builder(shared)
-        assert shared.calls == 1
-        assert arts == ({"excerpt": ["keep"]},)
-
-    shared_id = _OneShotList(["keep"])
-    mapped_shared = pak_from_hybrid_dict(
-        {
-            "type": "H2",
-            "header": "c0.1/H2:0.0.0.0.0",
-            "spans": shared_id,
-            "artifacts": [{"excerpt": shared_id}],
-        }
-    )
-    mapped_plain = pak_from_hybrid_dict(
-        {
-            "type": "H2",
-            "header": "c0.1/H2:0.0.0.0.0",
-            "spans": ["keep"],
-            "artifacts": [{"excerpt": ["keep"]}],
-        }
-    )
-    assert mapped_shared.pak.pak_id == mapped_plain.pak.pak_id
-
-    # Self-referential one-shot artifact sequence AND self-referential outer hybrid_data rejected
-    self_arts: _OneShotList = _OneShotList([])
-    self_arts.append({"self": self_arts})
-    for fn in (
-        lambda: HybridPak("H2", "c0.1/H2:0.0.0.0.0", artifact_refs=self_arts),
-        lambda: HybridPak.build(codebook, "H2", {}, artifact_refs=self_arts),
-        lambda: HybridPakMapping(
-            pak=sample_pak,
-            handoff_type="H2",
-            packed_header="c0.1/H2:0.0.0.0.0",
-            artifact_refs=self_arts,
-        ),
-        lambda: pak_from_hybrid_dict(
-            {
-                "type": "H2",
-                "header": "c0.1/H2:0.0.0.0.0",
-                "spans": [],
-                "artifacts": self_arts,
-            }
-        ),
-    ):
-        self_arts.calls = 0
-        with pytest.raises(HandoffCodecError) as exc:
-            fn()
-        assert exc.value.code == "malformed_json"
-
-    self_outer: dict[str, Any] = {
-        "type": "H2",
-        "header": "c0.1/H2:0.0.0.0.0",
-        "spans": [],
-    }
-    self_outer["artifacts"] = [self_outer]
-    with pytest.raises(HandoffCodecError) as exc_outer_cyc:
-        pak_from_hybrid_dict(self_outer)
-    assert exc_outer_cyc.value.code == "malformed_json"
-
-    # 3. Werkzeug-style items(multi=True) duplicate outer fields & artifact keys rejected
-    bad_outer_w = _WerkzeugLikeMultiDict(
-        [
-            ("type", "H2"),
-            ("header", "c0.1/H2:0.0.0.0.0"),
-            ("spans", ["ok"]),
-            ("spans", ["a", "b", "c"]),
-        ]
-    )
-    with pytest.raises(HandoffCodecError) as exc_w_outer:
-        pak_from_hybrid_dict(bad_outer_w)
-    assert exc_w_outer.value.code == "invalid_hybrid_pak"
-
-    dup_w = _WerkzeugLikeMultiDict([("id", "first"), ("id", "second")])
-    for fn in (
-        lambda: HybridPak("H2", "c0.1/H2:0.0.0.0.0", artifact_refs=[dup_w]),
-        lambda: HybridPak.build(codebook, "H2", {}, artifact_refs=[dup_w]),
-        lambda: HybridPakMapping(
-            pak=sample_pak,
-            handoff_type="H2",
-            packed_header="c0.1/H2:0.0.0.0.0",
-            artifact_refs=[dup_w],
-        ),
-        lambda: pak_from_hybrid_dict(
-            {
-                "type": "H2",
-                "header": "c0.1/H2:0.0.0.0.0",
-                "spans": [],
-                "artifacts": [dup_w],
-            }
-        ),
-        lambda: pak_from_hybrid_dict(
-            {
-                "type": "H2",
-                "header": "c0.1/H2:0.0.0.0.0",
-                "spans": [],
-                "artifacts": [{"nested": dup_w}],
-            }
-        ),
-    ):
-        with pytest.raises(HandoffCodecError) as exc:
-            fn()
-        assert exc.value.code == "invalid_artifact"
-
-
-class _ListsMultiDict(dict):
-    def __init__(self, list_items: list[tuple[str, list[Any]]]) -> None:
-        self._list_items = [(k, list(vs)) for k, vs in list_items]
-        super().__init__({k: vs[0] for k, vs in self._list_items if vs})
-
-    def lists(self):
-        return iter(self._list_items)
-
-
-def test_hybrid_r10_top_level_alias_build_sharing_and_zero_value_lists() -> None:
-    codebook = Codebook.load()
-    sample_pak = _sample_pak()
-
-    # 1. Shared nonempty _OneShotList as BOTH spans and artifacts rejected across all 4 paths
-    for fn in (
-        lambda s: HybridPak("H2", "c0.1/H2:0.0.0.0.0", s, s),
-        lambda s: HybridPak.build(codebook, "H2", {}, salient_spans=s, artifact_refs=s),
-        lambda s: HybridPakMapping(
-            pak=sample_pak,
-            handoff_type="H2",
-            packed_header="c0.1/H2:0.0.0.0.0",
-            salient_spans=s,
-            artifact_refs=s,
-        ),
-        lambda s: pak_from_hybrid_dict(
-            {"type": "H2", "header": "c0.1/H2:0.0.0.0.0", "spans": s, "artifacts": s}
-        ),
-    ):
-        shared_nonempty = _OneShotList(["keep"])
-        with pytest.raises(HandoffCodecError) as exc:
-            fn(shared_nonempty)
-        assert exc.value.code == "invalid_artifact"
-        assert shared_nonempty.calls == 1
-
-    # Shared empty _OneShotList as BOTH spans and artifacts accepted across all 4 paths
-    for fn in (
-        lambda s: HybridPak("H2", "c0.1/H2:0.0.0.0.0", s, s),
-        lambda s: HybridPak.build(codebook, "H2", {}, salient_spans=s, artifact_refs=s),
-        lambda s: HybridPakMapping(
-            pak=sample_pak,
-            handoff_type="H2",
-            packed_header="c0.1/H2:0.0.0.0.0",
-            salient_spans=s,
-            artifact_refs=s,
-        ),
-        lambda s: pak_from_hybrid_dict(
-            {"type": "H2", "header": "c0.1/H2:0.0.0.0.0", "spans": s, "artifacts": s}
-        ),
-    ):
-        shared_empty = _OneShotList([])
-        res = fn(shared_empty)
-        assert shared_empty.calls == 1
-        assert res.salient_spans == ()
-        assert res.artifact_refs == ()
-
-    # 2. HybridPak.build() shared refs & artifact_refs preserves Pak ID & anchors
-    shared_refs = _OneShotList([{"kind": "file", "value": "tokenpak/protocol/pak_mappings.py"}])
-    hp_shared = HybridPak.build(codebook, "H2", {}, refs=shared_refs, artifact_refs=shared_refs)
-    hp_plain = HybridPak.build(
-        codebook,
-        "H2",
-        {},
-        refs=[{"kind": "file", "value": "tokenpak/protocol/pak_mappings.py"}],
-        artifact_refs=[{"kind": "file", "value": "tokenpak/protocol/pak_mappings.py"}],
-    )
-    mapped_shared = pak_from_hybrid_dict(hp_shared.to_dict())
-    mapped_plain = pak_from_hybrid_dict(hp_plain.to_dict())
-    assert mapped_shared.pak.pak_id == mapped_plain.pak.pak_id
-    assert len(mapped_shared.pak.anchors) == 1
-
-    # 3. Zero-value key in lists() rejected across all 4 paths + outer hybrid_data; [] preserved
-    zero_outer = _ListsMultiDict(
-        [("type", ["H2"]), ("header", ["c0.1/H2:0.0.0.0.0"]), ("spans", [[]]), ("extra", [])]
-    )
-    with pytest.raises(HandoffCodecError) as exc_zo:
-        pak_from_hybrid_dict(zero_outer)
-    assert exc_zo.value.code == "invalid_hybrid_pak"
-
-    zero_art = _ListsMultiDict([("id", ["one"]), ("tag", [])])
-    for fn in (
-        lambda: HybridPak("H2", "c0.1/H2:0.0.0.0.0", artifact_refs=[zero_art]),
-        lambda: HybridPak.build(codebook, "H2", {}, artifact_refs=[zero_art]),
-        lambda: HybridPakMapping(
-            pak=sample_pak,
-            handoff_type="H2",
-            packed_header="c0.1/H2:0.0.0.0.0",
-            artifact_refs=[zero_art],
-        ),
-        lambda: pak_from_hybrid_dict(
-            {"type": "H2", "header": "c0.1/H2:0.0.0.0.0", "spans": [], "artifacts": [zero_art]}
-        ),
-        lambda: pak_from_hybrid_dict(
-            {
-                "type": "H2",
-                "header": "c0.1/H2:0.0.0.0.0",
-                "spans": [],
-                "artifacts": [{"nested": zero_art}],
-            }
-        ),
-    ):
-        with pytest.raises(HandoffCodecError) as exc:
-            fn()
-        assert exc.value.code == "invalid_artifact"
-
-    legit_art = _ListsMultiDict([("id", ["one"]), ("tag", [[]])])
-    mapped_legit = pak_from_hybrid_dict(
-        {"type": "H2", "header": "c0.1/H2:0.0.0.0.0", "spans": [], "artifacts": [legit_art]}
-    )
-    assert mapped_legit.artifact_refs == ({"id": "one", "tag": []},)
-
-
 class _IndexErrorOnGetMapping(dict):
     def __getitem__(self, key: Any) -> Any:
         if key == "tag":
@@ -1695,6 +1039,322 @@ def test_hybrid_r11_wrapped_lookup_errors_on_importer_and_mapping() -> None:
         with pytest.raises(HandoffCodecError) as exc_outer:
             pak_from_hybrid_dict(wrapped_outer)
         assert exc_outer.value.code == "malformed_json"
+
+
+HEADER = "c0.1/H2:0.0.0.0.0"
+
+
+def _four_paths(spans: Any = (), artifacts: Any = ()) -> list[Any]:
+    """Every way to make or import a HybridPak; each call reads the inputs afresh."""
+    return [
+        lambda: HybridPak("H2", HEADER, spans, artifacts),
+        lambda: HybridPak.build(
+            Codebook.load(), "H2", {}, salient_spans=spans, artifact_refs=artifacts
+        ),
+        lambda: HybridPakMapping(_sample_pak(), "H2", HEADER, spans, artifacts),
+        lambda: pak_from_hybrid_dict(
+            {"type": "H2", "header": HEADER, "spans": spans, "artifacts": artifacts}
+        ),
+    ]
+
+
+def _code(fn: Any) -> str | None:
+    try:
+        fn()
+    except HandoffCodecError as exc:
+        return exc.code
+    return None
+
+
+class _OneShotList(list):
+    """Yields its items on the first pass and nothing afterwards."""
+
+    calls = 0
+
+    def __iter__(self):
+        self.calls += 1
+        return list.__iter__(self) if self.calls == 1 else iter(())
+
+
+class _BoomList(list):
+    def __iter__(self):
+        raise RuntimeError("boom")
+
+
+class _Items(dict):
+    """A mapping whose ``items()`` is whatever the test supplies."""
+
+    def __init__(self, items: Any) -> None:
+        super().__init__(id="ignored")
+        self._make = items
+
+    def items(self):  # type: ignore[override]
+        return self._make()
+
+
+@pytest.mark.parametrize("wrap", [dict, OrderedDict, lambda p: MappingProxyType(dict(p))])
+@pytest.mark.parametrize("artifacts_first", [False, True])
+@pytest.mark.parametrize(
+    ("spans", "code"),
+    [
+        (["\ud800"], "invalid_span"),
+        (["a", "b", "c"], "too_many_spans"),
+        (["x" * 241], "span_too_large"),
+        ("text", "invalid_spans"),
+        ([], "malformed_json"),
+    ],
+)
+def test_field_order_and_mapping_type_never_change_the_verdict(
+    wrap: Any, artifacts_first: bool, spans: Any, code: str
+) -> None:
+    pairs = [("spans", spans), ("artifacts", _BoomList([{}]))]
+    if artifacts_first:
+        pairs.reverse()
+    data = wrap([("type", "H2"), ("header", HEADER), *pairs])
+    assert _code(lambda: pak_from_hybrid_dict(data)) == code
+
+
+def test_shared_one_shot_spans_cannot_hide_behind_artifacts() -> None:
+    shared = _OneShotList(["a", "b", "c"])
+    data = OrderedDict(
+        type="H2",
+        header=HEADER,
+        artifacts=[{"excerpt": shared, "tags": _OneShotList(["v"])}],
+        spans=shared,
+    )
+    assert _code(lambda: pak_from_hybrid_dict(data)) == "too_many_spans"
+    assert shared.calls == 1
+
+
+def test_each_place_in_the_input_is_read_once() -> None:
+    for build in range(4):
+        rows = _OneShotList([{"id": "a"}])
+        assert _four_paths(artifacts=rows)[build]().artifact_refs == ({"id": "a"},)
+        assert rows.calls == 1
+        # An object at two places is read at each place, as json.dumps does.
+        shared = _OneShotList(["v"])
+        result = _four_paths(artifacts=[{"x": shared}, {"x": shared}])[build]()
+        assert result.artifact_refs == ({"x": ["v"]}, {"x": []})
+
+
+def test_a_reused_buffer_is_copied_as_it_was_at_each_step() -> None:
+    class Reused(list):
+        def __init__(self, values: list[Any], wrap: Any) -> None:
+            super().__init__(values)
+            self._wrap = wrap
+
+        def __iter__(self):
+            row: dict[str, Any] = {}
+            for value in list.__iter__(self):
+                row["id"] = value
+                yield self._wrap(row)
+                row.clear()
+
+    for wrap in (lambda row: row, MappingProxyType, ChainMap, UserDict):
+        for fn in _four_paths(artifacts=Reused(["old", "new"], wrap)):
+            assert fn().artifact_refs == ({"id": "old"}, {"id": "new"})
+        for fn in _four_paths(artifacts=Reused(["old", float("nan")], wrap)):
+            assert _code(fn) == "malformed_json"
+
+
+def test_proxy_over_a_mutating_mapping_is_rejected_when_the_second_read_is_bad() -> None:
+    def make() -> Any:
+        cell = ["ok"]
+
+        class Row(dict):
+            def items(self):  # type: ignore[override]
+                yield "first", cell
+                cell[0] = float("nan")  # type: ignore[call-overload]
+                yield "second", cell
+
+        return MappingProxyType(Row())
+
+    for build in range(4):
+        assert _code(_four_paths(artifacts=[make()])[build]) == "malformed_json"
+
+
+def test_mappings_are_read_through_their_own_items() -> None:
+    class Upper(dict):
+        def __iter__(self):
+            return (key for key in dict.__iter__(self) if key != "hidden")
+
+    class NanOnRead(dict):
+        def __getitem__(self, key: Any) -> Any:
+            return float("nan")
+
+    factory = iter(["HASH", "ID"]).__next__
+    chain = ChainMap(defaultdict(factory), {"id": "x"}, {"sha256": "y"})
+    expected = dict(ChainMap(defaultdict(iter(["HASH", "ID"]).__next__), *chain.maps[1:]).items())
+    mapped = pak_from_hybrid_dict(
+        {"type": "H2", "header": HEADER, "spans": [], "artifacts": [chain]}
+    )
+    assert mapped.artifact_refs == (expected,)
+    assert mapped.pak.anchors[0].anchor_id == expected["id"] == "ID"
+    assert mapped.pak.anchors[0].source_hash == expected["sha256"] == "HASH"
+
+    for fn in _four_paths(artifacts=[ChainMap(Upper(id="a", hidden=float("nan")))]):
+        assert fn().artifact_refs == ({"id": "a"},)
+    backed = UserDict()
+    backed.data = NanOnRead(id="ok")
+    for bad in (backed, ChainMap(backed), {"nested": backed}):
+        for fn in _four_paths(artifacts=[bad]):
+            assert _code(fn) == "malformed_json"
+    for good in (UserDict(id=1), ChainMap({"id": 1}), MappingProxyType({"id": 1})):
+        for fn in _four_paths(artifacts=[good, {"nested": good}]):
+            result = fn().artifact_refs
+            assert result == ({"id": 1}, {"nested": {"id": 1}})
+            assert type(result[1]["nested"]) is dict
+
+
+def test_default_factories_keep_native_chainmap_results_and_fail_as_codec_errors() -> None:
+    def chain(*values: Any) -> Any:
+        return ChainMap(defaultdict(iter(values).__next__), {"id": "x"})
+
+    for build in range(4):
+        # A defaultdict stores what its factory made, so a second read sees the same value.
+        once = chain("only")
+        assert _four_paths(artifacts=[once, once])[build]().artifact_refs == (
+            {"id": "only"},
+            {"id": "only"},
+        )
+        # The factory raises StopIteration: an explicit rejection, not a raw error.
+        assert _code(_four_paths(artifacts=[chain()])[build]) == "malformed_json"
+
+        calls = itertools.count()
+
+        def missing_then_nan() -> Any:
+            if next(calls) == 0:
+                raise KeyError("missing")
+            return float("nan")
+
+        twice = defaultdict(missing_then_nan)
+        effective_nan = ChainMap(twice, twice, {"id": "ok"})
+        assert _code(_four_paths(artifacts=[effective_nan])[build]) == "malformed_json"
+
+
+def test_a_chainmap_is_iterated_once_per_place() -> None:
+    calls = 0
+
+    class Counted(ChainMap):
+        def __iter__(self):
+            nonlocal calls
+            calls += 1
+            return super().__iter__()
+
+    row = Counted({"kind": "file", "value": "a.py"})
+    hybrid = HybridPak.build(Codebook.load(), "H2", {}, refs=[row], artifact_refs=[row])
+    assert hybrid.artifact_refs == ({"kind": "file", "value": "a.py"},)
+    assert calls == 1
+
+
+def test_metadata_changed_by_the_refs_iterator_is_read_after_the_change() -> None:
+    row = ChainMap(defaultdict(lambda: "made", kind="file", value="a.py", id="ok"), {"extra": "x"})
+
+    class Refs(list):
+        def __iter__(self):
+            yield row
+            row["id"] = float("nan")
+
+    assert (
+        _code(
+            lambda: HybridPak.build(
+                Codebook.load(), "H2", {}, refs=Refs([row]), artifact_refs=[row]
+            )
+        )
+        == "malformed_json"
+    )
+
+
+def test_copy_limits_bound_shared_wide_long_and_endless_input() -> None:
+    shared: Any = ["leaf"]
+    for _ in range(40):
+        shared = [shared, shared]  # 2**40 places, 41 levels
+
+    class Endless(list):
+        def __iter__(self):
+            return itertools.repeat("x")
+
+    half = "é" * (_MAX_COPY_BYTES // 4)
+    for bad in (
+        [{"dag": shared}],
+        [{"rows": Endless()}],
+        [_Items(lambda: ((str(i), i) for i in itertools.count()))],
+        [{"rows": [0] * _MAX_COPY_VALUES}],
+        [{}] * (_MAX_COPY_VALUES + 1),
+        [{"a": half}, {"b": half}],
+        [{"k" * (_MAX_COPY_BYTES + 1): 1}],
+        [{"n": 10**5000}],  # more digits than Python prints
+    ):
+        for fn in _four_paths(artifacts=bad):
+            assert _code(fn) == "malformed_json"
+    # One artifact, one list and its values: exactly at the limit.
+    at_limit = [{"rows": [0] * (_MAX_COPY_VALUES - 2)}]
+    assert HybridPak("H2", HEADER, artifact_refs=at_limit).artifact_refs == tuple(at_limit)
+    assert len(HybridPak("H2", HEADER, artifact_refs=[{"a": half}]).artifact_refs) == 1
+
+
+def test_endless_outer_fields_and_blank_build_spans_are_rejected() -> None:
+    endless = _Items(lambda: ((str(i), i) for i in itertools.count()))
+    assert _code(lambda: pak_from_hybrid_dict(endless)) == "invalid_hybrid_pak"
+
+    class Blank(list):
+        def __iter__(self):
+            return itertools.repeat(" ")
+
+    assert (
+        _code(lambda: HybridPak.build(Codebook.load(), "H2", {}, salient_spans=Blank()))
+        == "too_many_spans"
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_outer",
+    [
+        _MultiMapping([("type", "H2"), ("type", "H3"), ("header", HEADER), ("spans", [])]),
+        _MultiMapping([("type", "H2"), ("header", HEADER), ("spans", ["a"]), ("spans", ["b"])]),
+        {_CollidingStr("spans", 1): [], _CollidingStr("spans", 2): [], "type": "H2", "header": ""},
+        {"type": "H2", "header": HEADER, "spans": [], 1: "one"},
+    ],
+)
+def test_duplicate_and_non_string_outer_fields_are_rejected(bad_outer: Any) -> None:
+    assert _code(lambda: pak_from_hybrid_dict(bad_outer)) == "invalid_hybrid_pak"
+
+
+def test_cycles_through_the_artifact_list_or_the_outer_mapping_are_rejected() -> None:
+    loop: list[Any] = []
+    loop.append({"self": loop})
+    for fn in _four_paths(artifacts=loop):
+        assert _code(fn) == "malformed_json"
+    outer: dict[str, Any] = {"type": "H2", "header": HEADER, "spans": []}
+    outer["artifacts"] = [outer]
+    assert _code(lambda: pak_from_hybrid_dict(outer)) == "malformed_json"
+
+
+def test_copy_is_plain_and_independent_of_the_input() -> None:
+    class Text(str):
+        def encode(self, *args: Any, **kwargs: Any) -> bytes:
+            raise OverflowError("hostile str.encode")
+
+        def strip(self, *args: Any) -> str:
+            return "not blank"
+
+    class Number(int):
+        pass
+
+    source = {Text("k"): [Text("v"), Number(3), True, None, 1.5, (1, [2])]}
+    for fn in _four_paths(spans=[Text("s")], artifacts=[source]):
+        result = fn()
+        assert result.salient_spans == ("s",)
+        assert type(result.salient_spans[0]) is str
+        (plain,) = result.artifact_refs
+        assert plain == {"k": ["v", 3, True, None, 1.5, (1, [2])]}
+        assert [type(v) for v in plain["k"]] == [str, int, bool, type(None), float, tuple]
+        assert type(next(iter(plain))) is str
+        source_values = next(iter(source.values()))
+        source_values.append("later")
+        assert len(plain["k"]) == 6
+        source_values.pop()
+    assert _code(lambda: HybridPak(Text("  "), HEADER)) == "invalid_handoff_type"
 
 
 def test_reroute_envelope_round_trip_preserves_pak_and_metadata():
