@@ -444,8 +444,10 @@ def main(args: list[str] | None = None) -> int:
         env["TOKENPAK_PROXY_OFFLINE"] = "1"
         env["TOKENPAK_FORECAST_ROUTING"] = "direct"
 
-    # Print styled startup banner
+    # Print styled startup banner. A URL can hold a credential.
     from tokenpak.cli.commands.status import MEME_LINES, _get_version
+
+    from .gemini._redact import redact_url
 
     meme = random.choice(MEME_LINES)
     version = _get_version()  # dynamic, e.g. "v1.8.0" (single source: tokenpak.__version__)
@@ -459,13 +461,13 @@ def main(args: list[str] | None = None) -> int:
         file=sys.stderr,
     )
     if proxy_url:
-        print(f"     {_DIM}Proxy active \u2192 {proxy_url}{_RESET}", file=sys.stderr)
+        print(f"     {_DIM}Proxy active \u2192 {redact_url(proxy_url)}{_RESET}", file=sys.stderr)
     elif inherited_base_url:
         # TokenPak selected nothing, but the child is still routed. Saying
         # nothing here reads as a direct connection.
         print(
             f"     {_DIM}Routed by inherited ANTHROPIC_BASE_URL \u2192 "
-            f"{inherited_base_url} (not selected by TokenPak){_RESET}",
+            f"{redact_url(inherited_base_url)} (not selected by TokenPak){_RESET}",
             file=sys.stderr,
         )
     elif direct_start:
