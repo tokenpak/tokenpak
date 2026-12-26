@@ -63,7 +63,7 @@ from tokenpak.proxy.reroute import (
     load_reroute_config,
 )
 from tokenpak.proxy.tokenpak_guard.contracts import PendingRequest
-from tokenpak.proxy.tokenpak_guard.pending import HoldDataError, PendingStore
+from tokenpak.proxy.tokenpak_guard.pending import HoldDataError, PendingStore, hash_request
 
 TransferStatus = Literal[
     "transferred",
@@ -429,6 +429,10 @@ def _build_checked_seed_for_hold(
         if len(blob) > _MAX_HOLD_BODY_BYTES:
             raise TransferRejectedError(
                 "hold_body_too_large", "Held request body exceeds size limit"
+            )
+        if pending.request_hash != hash_request(blob, pending.model):
+            raise TransferRejectedError(
+                "hash_mismatch", "Held request does not match its recorded hash"
             )
         raw_text = blob.decode("utf-8")
         body = json.loads(raw_text)
