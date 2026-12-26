@@ -4398,6 +4398,24 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _sg_wrapped_hold = _sg_bodies.held is not None
                         if _sg_wrapped_command is not None:
                             _sg_bodies = _sg_bodies.after_strip(_sg_wrapped_command, body)
+                        elif (
+                            not _is_guard_replay
+                            and body != _original_body
+                            and not _sg_bodies.is_control
+                        ):
+                            # A transform can hide where the reply starts.
+                            _sg_sent = _sg_mod._evaluator_bodies(
+                                _original_body,
+                                _sg_guard_model,
+                                _sg_session,
+                                dict(self.headers),
+                                **_sg_config,
+                            )
+                            if isinstance(_sg_sent, _sg_mod.GuardOutcome):
+                                _sg_bodies = _sg_sent
+                            elif _sg_sent.is_control:
+                                _sg_wrapped_hold = _sg_sent.held is not None
+                                _sg_bodies = _sg_sent.after_strip(_original_body, body)
                 except Exception as _sg_lookup_error:
                     _sg_bodies = _sg_mod._fail_closed_outcome(_sg_lookup_error)
                 if isinstance(_sg_bodies, _sg_mod.GuardOutcome):
