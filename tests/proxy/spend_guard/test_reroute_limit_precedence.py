@@ -1987,3 +1987,42 @@ def test_replay_advice_uses_held_request(rig, monkeypatch, wrapped, reservations
         assert "X-TokenPak-Reroute-Handoff-Path" not in result.headers
     else:
         assert not any(name.lower().startswith("x-tokenpak-reroute") for name in result.headers)
+
+
+@pytest.mark.parametrize("evaluator", ["built-in", "wrapped", "passthrough"])
+@pytest.mark.parametrize("ended", [False, True], ids=["pending", "expired"])
+@pytest.mark.parametrize("mode", ["off", "enforce"])
+def test_an_estimate_that_only_the_final_model_shows_sends_and_saves_nothing(
+    rig, monkeypatch, evaluator, ended, mode
+):
+    """The first look finds no hold on the inbound model and takes the text for a question."""
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+
+    def change_model_only(body, _model, _trace):
+        data = json.loads(body)
+        data["model"] = "gpt-4o"
+        return json.dumps(data).encode(), 100, 100, 0
+
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    if ended:
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db, db:
+            db.execute("UPDATE pending_requests SET expires_at=0")
+        pending.PendingStore(str(r.dir / "guard.db")).expire_old()
+    before = _guard_state(r)
+    if evaluator == "wrapped":
+        _wrap_evaluate(monkeypatch)
+    elif evaluator == "passthrough":
+        monkeypatch.setattr(
+            guard,
+            "evaluate",
+            lambda body, *_a, **_k: guard.GuardOutcome(kind="forward", body=body),
+        )
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", mode)
+    r.proxy.request_hook = change_model_only
+    question = {"type": "text", "text": "Now write a haiku about autumn leaves."}
+    reply = {"type": "text", "text": "[TPK: estimate=on] yes"}
+    response = r.post(_request([question, reply], model="gpt-4o-mini"))
+    assert response.status_code == 200 and "Nothing was sent." in response.text
+    assert (_guard_state(r), r.sent, r.handoffs) == (before, [], [])

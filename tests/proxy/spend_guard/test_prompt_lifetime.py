@@ -3784,3 +3784,27 @@ def test_the_copy_of_a_preview_that_was_killed_is_wiped(tmp_path, monkeypatch):
     assert sorted(p.name for p in (tmp_path / "temp").iterdir()) == sorted(
         [other.name, running.name]
     )
+
+
+def test_the_start_finds_the_guard_database_behind_a_link(tmp_path, monkeypatch):
+    """The guard opens ``a/link/../guard.db`` as ``a/guard.db``, wherever the link goes."""
+    from tokenpak.proxy import server
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b" / "child").mkdir(parents=True)
+    link = tmp_path / "a" / "link"
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(tmp_path / "b" / "child"), str(link))
+    else:
+        link.symlink_to(tmp_path / "b" / "child", target_is_directory=True)
+    spelled = f"{link}{os.sep}..{os.sep}guard.db"
+    monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", spelled)
+    store = PendingStore(spelled)
+    assert store.get_by_session("s") is None
+    assert (tmp_path / "a" / "guard.db").is_file()
+    swept = []
+    monkeypatch.setattr(PendingStore, "expire_old", lambda self: swept.append(str(self.path)))
+    server._erase_expired_holds()
+    assert swept == [str(tmp_path / "a" / "guard.db")]
