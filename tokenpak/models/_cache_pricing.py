@@ -9,13 +9,20 @@ request. Add the costs of requests, not their tokens.
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import NamedTuple
 
-from ._pricing import PricingContext, RateBand, _long_prompt_band, select_rate_band
+from ._pricing import (
+    PricingContext,
+    RateBand,
+    _long_prompt_band,
+    parse_pricing_timestamp,
+    select_rate_band,
+)
 from ._registry import ModelInfo, get_registry
 
 FIVE_MINUTES = 300
@@ -153,13 +160,34 @@ def request_rates(
     )
 
 
+_NAIVE_LOCAL_ISO_RE = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2})[Tt ]"
+    r"(?P<time>\d{2}:\d{2}(?::\d{2}(?:[.,](?P<frac>\d+))?)?)$",
+    re.ASCII,
+)
+
+
+def _parse_naive_local_timestamp(candidate: str) -> datetime | None:
+    """Parse a strictly timezone-naive ISO timestamp deterministically on Python 3.10+."""
+    match = _NAIVE_LOCAL_ISO_RE.fullmatch(candidate)
+    if match is None:
+        return None
+    raw_time = match.group("time")
+    if int(raw_time[:2]) > 23:
+        return None
+    frac = match.group("frac")
+    time_part = f"{raw_time[:8]}.{frac[:6].ljust(6, '0')}" if frac is not None else raw_time
+    return datetime.fromisoformat(f"{match.group('date')}T{time_part}")
+
+
 def _normalize_as_of(as_of: str | datetime | None) -> str | None:
     """Normalize ISO-8601 / naive local timestamps to UTC ISO-8601 for band selection.
 
     Production ``monitor.db`` rows store timezone-naive local ISO strings via
     ``datetime.now().isoformat()``; naive strings are therefore interpreted in
     the host's local timezone before converting to UTC. Any malformed or
-    out-of-range timestamp returns ``None`` instead of raising.
+    out-of-range timestamp (including invalid UTC offsets) returns ``None``
+    instead of raising.
     """
     if isinstance(as_of, datetime):
         try:
@@ -175,9 +203,13 @@ def _normalize_as_of(as_of: str | datetime | None) -> str | None:
     if len(candidate) == 10 and candidate[4] == "-" and candidate[7] == "-":
         candidate = f"{candidate}T00:00:00Z"
     try:
-        parsed = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.astimezone()
+        try:
+            parsed = parse_pricing_timestamp(candidate)
+        except ValueError:
+            parsed_naive = _parse_naive_local_timestamp(candidate)
+            if parsed_naive is None:
+                return None
+            parsed = parsed_naive.astimezone()
         return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
     except (ValueError, OverflowError, OSError):
         return None
