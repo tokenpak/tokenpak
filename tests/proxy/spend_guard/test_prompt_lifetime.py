@@ -3786,6 +3786,20 @@ def test_the_copy_of_a_preview_that_was_killed_is_wiped(tmp_path, monkeypatch):
     )
 
 
+def test_the_start_finds_the_guard_database_below_the_home_folder(tmp_path, monkeypatch):
+    from tokenpak.proxy import server
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", "~/g/guard.db")
+    assert PendingStore("~/g/guard.db").get_by_session("s") is None
+    assert (tmp_path / "g" / "guard.db").is_file()
+    swept = []
+    monkeypatch.setattr(PendingStore, "expire_old", lambda self: swept.append(str(self.path)))
+    server._erase_expired_holds()
+    assert swept == [str(tmp_path / "g" / "guard.db")]
+
+
 def test_the_start_finds_the_guard_database_behind_a_link(tmp_path, monkeypatch):
     """The guard opens ``a/link/../guard.db`` as ``a/guard.db``, wherever the link goes."""
     from tokenpak.proxy import server

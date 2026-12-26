@@ -1593,11 +1593,12 @@ def _erase_expired_holds() -> None:
     """Remove the content of holds that ended while the proxy was off. Creates no database."""
     _paths._remove_abandoned_copies()
     try:
+        from tokenpak.core._guard_path import _expand_guard_path
         from tokenpak.proxy.tokenpak_guard.pending import PendingStore
         from tokenpak.proxy.tokenpak_guard.policy import load_config
 
-        # The guard opens this spelling of the path. A link before ``..`` changes it.
-        path = os.path.abspath(load_config().audit_db_path)
+        # The guard opens this spelling of the path. ``~`` and a link before ``..`` change it.
+        path = str(_expand_guard_path(load_config().audit_db_path))
         if os.path.isfile(path):
             PendingStore(path).expire_old()
     except Exception as exc:
