@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shadow-only token projection decomposition and route-calibrated candidate.
 
-Strictly for offline evaluation and opt-in shadow comparison (SGR-10 / SGR-11).
+Strictly for offline evaluation and opt-in shadow comparison.
 This module never alters live TokenPakGuard admission decisions, policy
 thresholds, reservations, or forwarded provider wire bytes.
 """
