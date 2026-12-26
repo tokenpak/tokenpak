@@ -266,6 +266,23 @@ def test_the_key_of_a_gateway_is_no_sign_in(gateway, monkeypatch, key):
     assert request.headers["authorization"] == f"Bearer {key or 'configured'}"
 
 
+@pytest.mark.parametrize("kind", [KIND_API_KEY, KIND_BEARER])
+def test_a_gateway_key_of_the_credential_router_is_no_sign_in(router, monkeypatch, kind):
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
+    monkeypatch.setitem(router.router.provider_urls, "openai", "https://gateway.test")
+    key = Credential("gateway", "openai", kind, "test", "user-config", REFRESH_NONE, secret_ref="x")
+    router.known_credentials.append(replace(key, scope_hosts=("gateway.test",)))
+    router._intercept_hosts = {"gateway.test"}
+    secret = "AKIA" + "IOSFODNN7" + "ABCDEFG"
+    body = {"model": "m", "input": f"key {secret}"}
+    headers = {"X-Tokenpak-Credential": "gateway"}
+    response = router.send("POST", "https://gateway.test/v1/responses", body, headers)
+    assert response.status == 200, response.body
+    (request,) = router.received
+    assert secret.encode() not in request.content
+    assert request.headers["authorization"] == "Bearer configured"
+
+
 def test_a_sign_in_of_chatgpt_is_never_redacted(recording_proxy, monkeypatch):
     """The request of a sign-in keeps its bytes, so a secret in it stops the request."""
     monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")

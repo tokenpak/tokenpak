@@ -36,8 +36,9 @@ from dataclasses import dataclass
 from typing import Callable, Mapping, Optional
 from urllib.parse import urlparse
 
-from tokenpak.creds.model import KIND_BEARER, KIND_OAUTH
+from tokenpak.creds.model import KIND_API_KEY, KIND_BEARER, KIND_OAUTH
 from tokenpak.proxy.url_credentials import (
+    _is_subscription_request,
     classify_connection_class,
     is_placeholder_credential,
     usable_key,
@@ -185,6 +186,11 @@ def _resolve_for_request(
         probe: dict[str, str] = dict(client_headers)
         _inject_secret(probe, decision.credential.platform, secret, decision.credential.kind)
         conn_class = classify_connection_class(probe, target_url)
+        if conn_class == "subscription" and (
+            decision.credential.kind == KIND_API_KEY
+            or not _is_subscription_request(probe, target_url)
+        ):
+            conn_class = "api"  # An opaque key, such as the one of a gateway.
     return _ResolvedCredential(
         credential_id=str(decision.credential.id),
         platform=str(decision.credential.platform),

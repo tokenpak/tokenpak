@@ -23,6 +23,9 @@ from tokenpak.proxy.url_credentials import (
     without_credentials,
 )
 
+# These headers select a credential of the user, so they decide what may change the body.
+_CREDENTIAL_CHOICE = frozenset({"x-tokenpak-credential", "x-tokenpak-caller"})
+
 
 def describe(sent_url: str, target_url: str, headers: Mapping[str, str]) -> str:
     """What to store with a hold: the address, and the name and kind of each credential.
@@ -32,7 +35,12 @@ def describe(sent_url: str, target_url: str, headers: Mapping[str, str]) -> str:
     is the same place.
     """
     addresses = [without_credentials(url) for url in (sent_url, target_url)]
-    return json.dumps([*addresses, credential_kinds(headers, target_url)])
+    chosen = {
+        name.lower(): value.strip()
+        for name, value in headers.items()
+        if name.lower() in _CREDENTIAL_CHOICE and value.strip()
+    }
+    return json.dumps([*addresses, {**credential_kinds(headers, target_url), **chosen}])
 
 
 def keep_held_credentials(headers: MutableMapping[str, str], held: PendingRequest) -> None:
@@ -169,7 +177,12 @@ def refuse_other_route(held: PendingRequest, route: str, audit_db_path: str) -> 
     so that the original request can get a new hold.
     """
     stored, current = json.loads(held.held_route or "[]"), json.loads(route)
-    if stored and stored[:2] == current[:2] and stored[2].items() <= current[2].items():
+    if (
+        stored
+        and stored[:2] == current[:2]
+        and stored[2].items() <= current[2].items()
+        and all(stored[2].get(name) == current[2].get(name) for name in _CREDENTIAL_CHOICE)
+    ):
         return None
     waits = "The held request still waits and no approval was used."
     if not stored:
