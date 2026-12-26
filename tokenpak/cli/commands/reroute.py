@@ -11,9 +11,12 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import shlex
 import sys
+import tempfile
 import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
@@ -291,7 +294,9 @@ def cmd_reroute_check(args: argparse.Namespace) -> int:
         last_model = _read_session_cache_context(db_path, session)[3]
         payload["model"] = last_model or "claude-sonnet-4-6"
 
-    cfg = load_reroute_config()
+    from dataclasses import replace as _dc_replace
+
+    cfg = _dc_replace(load_reroute_config(), write_handoff_pak=False)
     pack = bool(getattr(args, "pack", False))
     text = f"[{raw},{json.dumps(payload)}]"  # The payload also has the options.
     decision = evaluate_reroute(
@@ -310,9 +315,42 @@ def cmd_reroute_check(args: argparse.Namespace) -> int:
     if not pack:
         decision = checked_decision(decision, payload, build=False, request_text=text)
 
-    if getattr(args, "json", False):
-        print(json.dumps(decision.to_dict(), indent=2))
-        return 0
+    reader_caps_path = getattr(args, "reader_capabilities", None)
+    authz_rec_path = getattr(args, "authorization_record", None)
+    as_json = bool(getattr(args, "json", False))
+    explicit_gate = reader_caps_path is not None or authz_rec_path is not None
+
+    if as_json or explicit_gate:
+        out_dict = decision.to_dict()
+        pak_dict = out_dict.get("tip_handoff_pak")
+        if isinstance(pak_dict, dict) or explicit_gate:
+            from tokenpak.protocol._handoff_limits import ExportControlError
+
+            try:
+                gate_mode, gated_pak, authz_req = _gate_cli_pak_export(
+                    pak_dict if isinstance(pak_dict, dict) else {},
+                    session_id=session,
+                    reader_caps_path=reader_caps_path,
+                    authz_rec_path=authz_rec_path,
+                )
+            except ExportControlError as exc:
+                if as_json:
+                    print(json.dumps({"status": "rejected", "reason": exc.code}, indent=2))
+                else:
+                    print(f"Handoff export refused ({exc.code}).", file=sys.stderr)
+                return 1
+            if gate_mode == "omit":
+                out_dict.pop("tip_handoff_pak", None)
+                out_dict["authorization_required"] = True
+                out_dict["pak_omitted_reason"] = "authorization_export_gate_required"
+            elif gate_mode == "gated":
+                out_dict["tip_handoff_pak"] = gated_pak
+                out_dict["authorization_required"] = True
+            elif authz_req is False and as_json and isinstance(pak_dict, dict):
+                out_dict["authorization_required"] = False
+        if as_json:
+            print(json.dumps(out_dict, indent=2))
+            return 0
 
     print(_format_decision(decision, show_curve=True, show_pack=bool(getattr(args, "pack", False))))
     return 0
@@ -364,13 +402,27 @@ def cmd_reroute_pack(args: argparse.Namespace) -> int:
 
     if getattr(args, "model", None):
         payload["model"] = args.model
-    session_id = getattr(args, "session", "") or "cli"
+    from dataclasses import replace as _dc_replace
+
+    reader_caps_path = getattr(args, "reader_capabilities", None)
+    authz_rec_path = getattr(args, "authorization_record", None)
+    explicit_gate = reader_caps_path is not None or authz_rec_path is not None
+    pack_cfg = load_reroute_config()
+    if explicit_gate:
+        pack_cfg = _dc_replace(pack_cfg, write_handoff_pak=False)
+
+    raw_session = getattr(args, "session", None)
+    if explicit_gate:
+        # Explicit gated exports MUST NOT manufacture a default 'cli' session ID.
+        session_id = raw_session if isinstance(raw_session, str) else ""
+    else:
+        session_id = raw_session or "cli"
     text = f"[{raw},{json.dumps(payload)}]"  # The payload also has the options.
     decision = evaluate_reroute(
         payload,
         db_path=None,
         session_id=session_id,
-        config=load_reroute_config(),
+        config=pack_cfg,
         include_handoff=True,
         request_text=text,
     )
@@ -386,30 +438,62 @@ def cmd_reroute_pack(args: argparse.Namespace) -> int:
         return 1
     pak_dict = decision.tip_handoff_pak or {}
     seed_prompt = decision.seed_prompt
-
+    as_json = bool(getattr(args, "json", False))
     out_path = getattr(args, "out", None)
+
+    gate_mode = "pass"
+    emitted_pak: Optional[dict[str, Any]] = pak_dict
+    authz_required = False
+    if out_path or as_json or explicit_gate:
+        from tokenpak.protocol._handoff_limits import ExportControlError
+
+        try:
+            gate_mode, emitted_pak, authz_required = _gate_cli_pak_export(
+                pak_dict,
+                session_id=session_id,
+                reader_caps_path=reader_caps_path,
+                authz_rec_path=authz_rec_path,
+            )
+        except ExportControlError as exc:
+            if as_json:
+                print(json.dumps({"status": "rejected", "reason": exc.code}, indent=2))
+            else:
+                print(f"Handoff export refused ({exc.code}).", file=sys.stderr)
+            return 1
+
     if out_path:
-        Path(out_path).write_text(
-            json.dumps({"pak": pak_dict, "seed_prompt": seed_prompt}, indent=2),
-            encoding="utf-8",
-        )
+        if gate_mode == "omit":
+            out_payload: dict[str, Any] = {
+                "seed_prompt": seed_prompt,
+                "authorization_required": True,
+                "pak_omitted_reason": "authorization_export_gate_required",
+                "reroute_metadata": pak_dict.get("reroute_metadata"),
+            }
+        else:
+            out_payload = {"pak": emitted_pak, "seed_prompt": seed_prompt}
+        Path(out_path).write_text(json.dumps(out_payload, indent=2), encoding="utf-8")
 
     if getattr(args, "prompt_only", False):
         print(seed_prompt)
         return 0
 
-    if getattr(args, "json", False):
-        print(
-            json.dumps(
-                {
-                    "pak": pak_dict,
-                    "seed_prompt": seed_prompt,
-                    "decision": decision.to_dict(),
-                    "written_to": out_path,
-                },
-                indent=2,
-            )
-        )
+    if as_json:
+        decision_dict = decision.to_dict()
+        json_payload: dict[str, Any] = {
+            "seed_prompt": seed_prompt,
+            "decision": decision_dict,
+            "written_to": out_path,
+            "authorization_required": authz_required,
+        }
+        if gate_mode == "omit":
+            decision_dict.pop("tip_handoff_pak", None)
+            json_payload["pak_omitted_reason"] = "authorization_export_gate_required"
+            json_payload["reroute_metadata"] = pak_dict.get("reroute_metadata")
+        else:
+            if gate_mode == "gated":
+                decision_dict["tip_handoff_pak"] = emitted_pak
+            json_payload["pak"] = emitted_pak
+        print(json.dumps(json_payload, indent=2))
         return 0
 
     print(f"Generated TIP Handoff Pak: {pak_dict['pak_id']} ({pak_dict['pak_type']})")
@@ -417,6 +501,516 @@ def cmd_reroute_pack(args: argparse.Namespace) -> int:
         print(f"Written to: {out_path}")
     print("-" * 64)
     print(seed_prompt)
+    return 0
+
+
+def _load_cli_export_gate_args(
+    reader_path: Optional[str], authz_path: Optional[str]
+) -> tuple[Any, Any, Optional[tuple[Any, ...]], bool]:
+    """Load optional host-authenticated reader capabilities and authorization record JSON."""
+    from datetime import datetime, timezone
+
+    from tokenpak.protocol._handoff_limits import (
+        Effect,
+        ExportControlError,
+        Instruction,
+        ReaderCapabilities,
+        Scope,
+    )
+
+    target_reader = None
+    if reader_path is not None:
+        try:
+            if not isinstance(reader_path, str) or not reader_path.strip():
+                raise ValueError("reader capabilities path must be non-empty")
+            raw = json.loads(Path(reader_path).read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("reader capabilities must be a JSON object")
+            reader_id = raw.get("reader_id", "")
+            protocol_version = raw.get("protocol_version", "")
+            if not isinstance(reader_id, str):
+                raise ValueError("reader_id must be a string")
+            if not isinstance(protocol_version, str):
+                raise ValueError("protocol_version must be a string")
+            caps_raw = raw.get("capabilities", [])
+            if not isinstance(caps_raw, list) or not all(isinstance(c, str) for c in caps_raw):
+                raise ValueError("capabilities must be a list of strings")
+            enforces_raw = raw.get("enforces_restrictions", False)
+            if type(enforces_raw) is not bool:
+                raise ValueError("enforces_restrictions must be a boolean")
+            max_schema_raw = raw.get("max_authorization_schema", 0)
+            if type(max_schema_raw) is not int:
+                raise ValueError("max_authorization_schema must be an integer")
+            target_reader = ReaderCapabilities(
+                reader_id=reader_id,
+                protocol_version=protocol_version,
+                capabilities=frozenset(caps_raw),
+                enforces_restrictions=enforces_raw,
+                max_authorization_schema=max_schema_raw,
+            )
+        except Exception as exc:
+            raise ExportControlError(
+                "invalid_reader_capabilities", f"Cannot load reader capabilities: {exc}"
+            ) from None
+
+    authz_scope = None
+    authz_history: Optional[tuple[Any, ...]] = None
+    authz_complete = False
+    if authz_path is not None:
+        try:
+            if not isinstance(authz_path, str) or not authz_path.strip():
+                raise ValueError("authorization record path must be non-empty")
+            raw = json.loads(Path(authz_path).read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("authorization record must be a JSON object")
+            s = raw.get("scope")
+            if not isinstance(s, dict):
+                raise ValueError("scope must be an object")
+            for scope_field in ("project", "workspace", "recipient", "revision"):
+                scope_val = s.get(scope_field, "")
+                if not isinstance(scope_val, str):
+                    raise ValueError(f"scope.{scope_field} must be a string")
+            raw_source_session = s.get("source_session")
+            if not isinstance(raw_source_session, str):
+                raise ValueError("scope.source_session must be a string")
+            authz_scope = Scope(
+                project=s.get("project", ""),
+                workspace=s.get("workspace", ""),
+                recipient=s.get("recipient", ""),
+                revision=s.get("revision", ""),
+                source_session=raw_source_session,
+            )
+            authz_complete = raw.get("complete") is True
+            rows = raw.get("history")
+            if not isinstance(rows, list):
+                raise ValueError("history must be a list")
+            parsed_rows = []
+            for item in rows:
+                if not isinstance(item, dict) or not isinstance(item.get("effect"), dict):
+                    raise ValueError("history entry malformed")
+                exp_str = item.get("expires")
+                if not isinstance(exp_str, str) or not exp_str.strip():
+                    raise ValueError("expires must be an ISO-8601 timestamp with timezone")
+                raw_dt = datetime.fromisoformat(exp_str.replace("Z", "+00:00"))
+                if raw_dt.tzinfo is None or raw_dt.utcoffset() is None:
+                    raise ValueError("expires must include an explicit timezone")
+                exp_dt = raw_dt.astimezone(timezone.utc)
+                conds = item.get("conditions", [])
+                if not isinstance(conds, list) or not all(isinstance(c, str) for c in conds):
+                    raise ValueError("conditions must be a list of strings")
+                role = item.get("role")
+                turn = item.get("turn")
+                authority = item.get("authority")
+                eff_action = item["effect"].get("action")
+                eff_target = item["effect"].get("target")
+                state = item.get("state")
+                supersedes = item.get("supersedes")
+                if (
+                    role not in ("user", "policy")
+                    or type(turn) is not int
+                    or not isinstance(authority, str)
+                    or not isinstance(eff_action, str)
+                    or not isinstance(eff_target, str)
+                    or state not in ("withdrawn", "blocked", "limited", "lifted", "historical")
+                    or (supersedes is not None and type(supersedes) is not int)
+                ):
+                    raise ValueError("history instruction fields invalid")
+                parsed_rows.append(
+                    Instruction(
+                        role=role,  # type: ignore[arg-type]
+                        turn=turn,
+                        authority=authority,
+                        effect=Effect(
+                            action=eff_action,
+                            target=eff_target,
+                        ),
+                        state=state,  # type: ignore[arg-type]
+                        expires=exp_dt,
+                        conditions=tuple(conds),
+                        supersedes=supersedes,
+                    )
+                )
+            authz_history = tuple(parsed_rows)
+        except Exception as exc:
+            raise ExportControlError(
+                "invalid_authorization_history", f"Cannot load authorization record: {exc}"
+            ) from None
+
+    return target_reader, authz_scope, authz_history, authz_complete
+
+
+def _gate_cli_pak_export(
+    pak_dict: dict[str, Any],
+    *,
+    session_id: str,
+    reader_caps_path: Optional[str],
+    authz_rec_path: Optional[str],
+) -> tuple[str, Optional[dict[str, Any]], bool]:
+    """Apply the shared authorization/truncation export gate for CLI pack/check outputs.
+
+    Returns ``(mode, pak_or_none, authorization_required)`` where ``mode`` is one of:
+    - ``"pass"``: complete non-truncated selected Pak with no explicit gate flags.
+    - ``"omit"``: authorization/truncation gate required and no gate flags supplied.
+    - ``"gated"``: verified via :func:`export_handoff_for_reader` (``host_policy_gated``).
+    """
+    from tokenpak.protocol._handoff_limits import (
+        ExportControlError,
+        export_handoff_for_reader,
+        requires_authorization_export,
+    )
+
+    requires_gate = requires_authorization_export(pak_dict)
+    explicit_gate = reader_caps_path is not None or authz_rec_path is not None
+    if not requires_gate and not explicit_gate:
+        return "pass", pak_dict, False
+    if not explicit_gate:
+        return "omit", None, True
+
+    t_reader, a_scope, a_hist, a_complete = _load_cli_export_gate_args(
+        reader_caps_path, authz_rec_path
+    )
+    if t_reader is None or a_scope is None:
+        raise ExportControlError(
+            "incomplete_authorization_history",
+            "Gated export requires both --reader-capabilities and --authorization-record.",
+        )
+    pak_meta = pak_dict.get("reroute_metadata") if isinstance(pak_dict, dict) else None
+    pak_session = (
+        pak_meta.get("source_session_id")
+        if isinstance(pak_meta, dict) and isinstance(pak_meta.get("source_session_id"), str)
+        else ""
+    )
+    if (
+        not isinstance(session_id, str)
+        or not session_id
+        or session_id != session_id.strip()
+        or not pak_session
+        or pak_session != pak_session.strip()
+        or pak_session != session_id
+    ):
+        raise ExportControlError(
+            "source_session_required",
+            "Gated export requires an exact, non-empty source_session_id matching the emitted "
+            "Pak and authorization record.",
+        )
+    if a_scope.source_session != session_id:
+        raise ExportControlError(
+            "source_session_mismatch",
+            "Authorization scope source_session does not match the handoff session.",
+        )
+    exported = export_handoff_for_reader(
+        pak_dict,
+        scope=a_scope,
+        history=a_hist if a_hist is not None else (),
+        complete=a_complete,
+        reader=t_reader,
+    )
+    return "gated", exported, True
+
+
+def _write_new_file(path: str, text: str) -> None:
+    """Write *text* to a new file, complete or not at all. Never replace a file."""
+    target = Path(path)
+    fd, staged = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(staged, target)  # fails when the target exists
+        except FileExistsError:
+            raise
+        except OSError:
+            # A file system without hard links: reserve the name, then replace the empty file.
+            os.close(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            os.replace(staged, target)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(staged)
+
+
+def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
+    from tokenpak.protocol._handoff_limits import ExportControlError
+    from tokenpak.proxy._handoff_transfer import (
+        TransferBinding,
+        TransferRejectedError,
+        _requires_authorization_export,
+        cancel_held_transfer,
+        confirm_held_transfer,
+        decline_held_transfer,
+        export_transfer_for_reader,
+        preview_held_transfer,
+        retrieve_committed_transfer,
+    )
+    from tokenpak.proxy.tokenpak_guard.pending import HoldDataError
+
+    hold_id = str(args.hold_id)
+    db_path = getattr(args, "db", None)
+    transfer_dir = getattr(args, "transfer_dir", None)
+    as_json = bool(getattr(args, "json", False))
+    reader_caps_path = getattr(args, "reader_capabilities", None)
+    authz_rec_path = getattr(args, "authorization_record", None)
+
+    # Checked before anything is committed. The write itself refuses a file made later.
+    delivers = getattr(args, "retrieve", False) or getattr(args, "confirm", False)
+    if delivers and getattr(args, "out", None) and os.path.lexists(args.out):
+        payload = {"status": "rejected", "reason": "output_exists", "hold_id": hold_id}
+        if as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"{args.out} already exists. Choose a new file for --out.", file=sys.stderr)
+        return 1
+
+    if getattr(args, "retrieve", False):
+        found = retrieve_committed_transfer(
+            hold_id, audit_db_path=db_path, transfer_dir=transfer_dir
+        )
+        if found is None:
+            payload = {"status": "rejected", "reason": "transfer_not_found", "hold_id": hold_id}
+            if as_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(f"No committed transfer found for hold {hold_id}.", file=sys.stderr)
+            return 1
+        out_path = getattr(args, "out", None)
+        out_pak = found.pak
+        needs_machine_export = bool(out_path) or as_json
+        if needs_machine_export and (
+            _requires_authorization_export(found.pak)
+            or reader_caps_path is not None
+            or authz_rec_path is not None
+        ):
+            try:
+                t_reader, a_scope, a_hist, a_complete = _load_cli_export_gate_args(
+                    reader_caps_path, authz_rec_path
+                )
+                out_pak = export_transfer_for_reader(
+                    found,
+                    scope=a_scope,
+                    history=a_hist if a_hist is not None else (),
+                    complete=a_complete,
+                    reader=t_reader,
+                )
+            except ExportControlError as exc:
+                payload = {"status": "rejected", "reason": exc.code, "hold_id": hold_id}
+                if as_json:
+                    print(json.dumps(payload, indent=2))
+                else:
+                    print(f"Transfer export refused ({exc.code}).", file=sys.stderr)
+                return 1
+        if out_path:
+            try:
+                _write_new_file(
+                    out_path,
+                    json.dumps({"pak": out_pak, "seed_prompt": found.seed_prompt}, indent=2),
+                )
+            except OSError as exc:
+                payload = {"status": "rejected", "reason": "output_failed", "hold_id": hold_id}
+                if as_json:
+                    print(json.dumps(payload, indent=2))
+                else:
+                    print(f"Cannot write {out_path} ({type(exc).__name__}).", file=sys.stderr)
+                return 1
+        if as_json:
+            out_dict = found.to_dict()
+            out_dict["pak"] = out_pak
+            print(json.dumps(out_dict, indent=2))
+        else:
+            print(found.seed_prompt)
+        return 0
+
+    if getattr(args, "cancel", False):
+        try:
+            res = cancel_held_transfer(
+                hold_id,
+                audit_db_path=db_path,
+                expected_generation=getattr(args, "generation", None),
+            )
+        except (TransferRejectedError, HoldDataError) as exc:
+            if as_json:
+                print(
+                    json.dumps(
+                        {"status": "rejected", "reason": exc.code, "hold_id": hold_id}, indent=2
+                    )
+                )
+            else:
+                print(f"Transfer cancel refused ({exc.code}).", file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(res.to_dict(), indent=2))
+        else:
+            print(f"{res.status}: {res.reason} ({res.hold_id})")
+        return 0 if res.status == "cancelled" else 1
+
+    if getattr(args, "decline", False):
+        try:
+            res = decline_held_transfer(hold_id, audit_db_path=db_path)
+        except (TransferRejectedError, HoldDataError) as exc:
+            if as_json:
+                print(
+                    json.dumps(
+                        {"status": "rejected", "reason": exc.code, "hold_id": hold_id}, indent=2
+                    )
+                )
+            else:
+                print(f"Transfer decline refused ({exc.code}).", file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(res.to_dict(), indent=2))
+        else:
+            print(f"{res.status}: {res.reason} ({res.hold_id})")
+        return 0 if res.status == "declined" else 1
+
+    destination = getattr(args, "destination", None) or ""
+    if getattr(args, "confirm", False):
+        generation = getattr(args, "generation", None)
+        seed_digest = getattr(args, "seed_digest", None) or ""
+        expires_at = getattr(args, "expires_at", None)
+        confirmation_digest = getattr(args, "confirmation_digest", None) or ""
+        if (
+            generation is None
+            or not seed_digest
+            or not destination
+            or expires_at is None
+            or not confirmation_digest
+        ):
+            print(
+                "Error: --confirm requires --destination, --generation, --seed-digest, "
+                "--expires-at, and --confirmation-digest.",
+                file=sys.stderr,
+            )
+            return 2
+        binding = TransferBinding(
+            hold_id=hold_id,
+            generation=int(generation),
+            seed_digest=str(seed_digest),
+            destination=str(destination),
+            expires_at=float(expires_at),
+            confirmation_digest=str(confirmation_digest),
+        )
+        try:
+            t_reader, a_scope, a_hist, a_complete = _load_cli_export_gate_args(
+                reader_caps_path, authz_rec_path
+            )
+        except ExportControlError as exc:
+            payload = {"status": "rejected", "reason": exc.code, "hold_id": hold_id}
+            if as_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(f"Transfer export refused ({exc.code}).", file=sys.stderr)
+            return 1
+        out_path = getattr(args, "out", None)
+        deliver_fn = None
+        if out_path:
+
+            def _deliver_file(committed: Any) -> None:
+                _write_new_file(
+                    out_path,
+                    json.dumps(
+                        {"pak": committed.pak, "seed_prompt": committed.seed_prompt}, indent=2
+                    ),
+                )
+
+            deliver_fn = _deliver_file
+        try:
+            res = confirm_held_transfer(
+                binding,
+                expected_destination=str(destination),
+                audit_db_path=db_path,
+                transfer_dir=transfer_dir,
+                deliver=deliver_fn,
+                target_reader=t_reader,
+                authorization_scope=a_scope,
+                authorization_history=a_hist,
+                authorization_complete=a_complete,
+            )
+        except (TransferRejectedError, HoldDataError) as exc:
+            if as_json:
+                print(
+                    json.dumps(
+                        {"status": "rejected", "reason": exc.code, "hold_id": hold_id}, indent=2
+                    )
+                )
+            else:
+                print(f"Transfer confirm refused ({exc.code}).", file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(res.to_dict(), indent=2))
+        else:
+            print(f"{res.status}: {res.reason} ({res.hold_id})")
+        return 0 if res.status == "transferred" else 1
+
+    # Default action: offline local preview (sends nothing, writes no approval).
+    try:
+        preview = preview_held_transfer(
+            hold_id,
+            destination=destination,
+            audit_db_path=db_path,
+        )
+    except TransferRejectedError as exc:
+        if as_json:
+            print(
+                json.dumps({"status": "rejected", "reason": exc.code, "hold_id": hold_id}, indent=2)
+            )
+        else:
+            print(f"Transfer preview refused ({exc.code}).", file=sys.stderr)
+        return 1
+    if as_json:
+        payload = preview.to_dict()
+        requires_gate = _requires_authorization_export(preview.pak)
+        explicit_gate = reader_caps_path is not None or authz_rec_path is not None
+        payload["authorization_required"] = requires_gate or explicit_gate
+        if requires_gate or explicit_gate:
+            if explicit_gate:
+                from tokenpak.proxy._handoff_transfer import CommittedTransfer
+
+                try:
+                    t_reader, a_scope, a_hist, a_complete = _load_cli_export_gate_args(
+                        reader_caps_path, authz_rec_path
+                    )
+                    preview_snapshot = CommittedTransfer(
+                        hold_id=preview.binding.hold_id,
+                        session_id=preview.session_id,
+                        generation=preview.binding.generation,
+                        destination=preview.binding.destination,
+                        seed_digest=preview.binding.seed_digest,
+                        confirmation_digest=preview.binding.confirmation_digest,
+                        pak=preview.pak,
+                        seed_prompt=preview.seed_prompt,
+                        committed_at=0.0,
+                        delivery_status="none",
+                        delivery_error="",
+                        approvals_transferred=False,
+                    )
+                    payload["pak"] = export_transfer_for_reader(
+                        preview_snapshot,
+                        scope=a_scope,
+                        history=a_hist if a_hist is not None else (),
+                        complete=a_complete,
+                        reader=t_reader,
+                    )
+                except ExportControlError as exc:
+                    print(
+                        json.dumps(
+                            {"status": "rejected", "reason": exc.code, "hold_id": hold_id},
+                            indent=2,
+                        )
+                    )
+                    return 1
+            else:
+                # Never emit a portable ungated authorization-controlled Pak in preview JSON.
+                payload.pop("pak", None)
+                payload["pak_omitted_reason"] = "authorization_export_gate_required"
+        print(json.dumps(payload, indent=2))
+    else:
+        b = preview.binding
+        print(
+            f"Offline Transfer Preview: hold={b.hold_id} gen={b.generation} "
+            f"dest={b.destination} digest={b.seed_digest[:16]}..."
+        )
+        print("-" * 64)
+        print(preview.seed_prompt)
     return 0
 
 
@@ -479,6 +1073,16 @@ def build_reroute_parser(sub: Any) -> None:
     p_check.add_argument("--db", default=None, help="Path to monitor.db")
     p_check.add_argument(
         "--pack", action="store_true", help="Print generated TIP Handoff Pak seed prompt"
+    )
+    p_check.add_argument(
+        "--reader-capabilities",
+        default=None,
+        help="Optional JSON file with host-authenticated target reader capabilities for gated export",
+    )
+    p_check.add_argument(
+        "--authorization-record",
+        default=None,
+        help="Optional JSON file with host-authenticated authorization scope and history",
     )
     p_check.add_argument("--json", action="store_true", help="Emit JSON output")
     p_check.set_defaults(func=cmd_reroute_check)
@@ -543,8 +1147,78 @@ def build_reroute_parser(sub: Any) -> None:
     p_pack.add_argument(
         "--prompt-only", action="store_true", help="Print only the paste-ready seed prompt"
     )
+    p_pack.add_argument(
+        "--reader-capabilities",
+        default=None,
+        help="Optional JSON file with host-authenticated target reader capabilities for gated export",
+    )
+    p_pack.add_argument(
+        "--authorization-record",
+        default=None,
+        help="Optional JSON file with host-authenticated authorization scope and history",
+    )
     p_pack.add_argument("--json", action="store_true", help="Emit JSON output")
     p_pack.set_defaults(func=cmd_reroute_pack)
+
+    # transfer (offline local preview & confirmed mutually-exclusive held-request handoff)
+    p_xfer = rrsub.add_parser(
+        "transfer",
+        help="Offline local preview or confirmed mutually-exclusive handoff of a held request",
+    )
+    p_xfer.add_argument("--hold-id", required=True, help="Pending hold ID (tpg_...)")
+    p_xfer.add_argument("--destination", default="", help="Target destination identifier")
+    mode_grp = p_xfer.add_mutually_exclusive_group()
+    mode_grp.add_argument(
+        "--preview", action="store_true", help="Build an ephemeral local preview (default)"
+    )
+    mode_grp.add_argument(
+        "--confirm",
+        action="store_true",
+        help="Confirm and commit transfer bound to hold ID, generation, digest, and destination",
+    )
+    mode_grp.add_argument(
+        "--decline",
+        action="store_true",
+        help="Decline transfer and leave the hold pending",
+    )
+    mode_grp.add_argument(
+        "--cancel",
+        action="store_true",
+        help="Cancel the held request and end both replay and transfer",
+    )
+    mode_grp.add_argument(
+        "--retrieve",
+        action="store_true",
+        help=(
+            "Retrieve the committed seed for an already-transferred hold "
+            "(plain output prints human-readable seed_prompt; --json/--out enforce export gating)"
+        ),
+    )
+    p_xfer.add_argument("--generation", type=int, default=None, help="Bound hold generation")
+    p_xfer.add_argument("--seed-digest", default="", help="Bound SHA-256 seed digest")
+    p_xfer.add_argument("--expires-at", type=float, default=None, help="Bound hold expiry epoch")
+    p_xfer.add_argument(
+        "--confirmation-digest",
+        default="",
+        help="Authoritative SHA-256 binding hold ID, generation, seed digest, destination, and expiry",
+    )
+    p_xfer.add_argument("--db", default=None, help="Path to spend_guard.db")
+    p_xfer.add_argument(
+        "--transfer-dir", default=None, help="Directory for committed transfer seeds"
+    )
+    p_xfer.add_argument("--out", default=None, help="Optional file destination for seed delivery")
+    p_xfer.add_argument(
+        "--reader-capabilities",
+        default=None,
+        help="Optional JSON file with host-authenticated target reader capabilities for gated export",
+    )
+    p_xfer.add_argument(
+        "--authorization-record",
+        default=None,
+        help="Optional JSON file with host-authenticated authorization scope and history",
+    )
+    p_xfer.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_xfer.set_defaults(func=_cmd_reroute_transfer)
 
     # Default when `tokenpak reroute` is invoked with no subcommand -> status
     p_rr.add_argument("--hours", type=int, default=24, help=argparse.SUPPRESS)
