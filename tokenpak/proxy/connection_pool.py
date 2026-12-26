@@ -68,7 +68,8 @@ import ssl
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from types import TracebackType
@@ -389,6 +390,7 @@ class ConnectionPool:
         self._client_slot_clients: dict[int, httpx.Client] = {}
         self._client_slot_rejections = 0
         self._ssl_context: Optional[ssl.SSLContext] = None
+        self._http1_ssl_context: Optional[ssl.SSLContext] = None
         self._ssl_context_lock = threading.Lock()
 
     # ------------------------------------------------------------------
@@ -402,10 +404,22 @@ class ConnectionPool:
                 self._ssl_context = httpx.create_ssl_context()
             return self._ssl_context
 
-    def _make_client(self) -> httpx.Client:
-        """Create a new ``httpx.Client`` with pooling and HTTP/2."""
+    def _shared_http1_ssl_context(self) -> ssl.SSLContext:
+        """Return the TLS context of the HTTP/1.1-only clients, built on first use.
+
+        ``httpcore`` writes the protocols to offer into the context at each
+        connect. In a context shared with HTTP/2 clients, one could change the
+        offer of the other between that write and the handshake.
+        """
+        with self._ssl_context_lock:
+            if self._http1_ssl_context is None:
+                self._http1_ssl_context = httpx.create_ssl_context()
+            return self._http1_ssl_context
+
+    def _make_client(self, http2: bool = True) -> httpx.Client:
+        """Create a new ``httpx.Client`` with pooling and, unless refused, HTTP/2."""
         cfg = self._config
-        use_http2 = cfg.http2 and _H2_AVAILABLE
+        use_http2 = http2 and cfg.http2 and _H2_AVAILABLE
 
         limits = httpx.Limits(
             max_connections=cfg.max_connections,
@@ -419,23 +433,26 @@ class ConnectionPool:
             pool=cfg.connect_timeout,
         )
 
+        # enforces certificate validation
+        verify = self._shared_ssl_context() if http2 else self._shared_http1_ssl_context()
+
         return httpx.Client(
             http2=use_http2,
             limits=limits,
             timeout=timeout,
             follow_redirects=False,
-            verify=self._shared_ssl_context(),  # enforces certificate validation
+            verify=verify,
             cookies=_no_cookies(),
         )
 
-    def _new_client(self) -> httpx.Client:
+    def _new_client(self, make: Optional[Callable[[], httpx.Client]] = None) -> httpx.Client:
         """Construct one client under the pool-wide hard resource bound."""
         if not self._client_slots.acquire(blocking=False):
             with self._client_slot_lock:
                 self._client_slot_rejections += 1
             raise httpx.PoolTimeout("connection client-slot cap is saturated")
         try:
-            client = self._make_client()
+            client = (make or self._make_client)()
         except Exception:
             self._client_slots.release()
             raise
@@ -455,6 +472,25 @@ class ConnectionPool:
             if self._client_slot_clients.pop(id(client), None) is None:
                 return
         self._client_slots.release()
+
+    @contextmanager
+    def single_send_client(self) -> Iterator[httpx.Client]:
+        """Lend a new client for one request that nothing may send twice.
+
+        Its connection is new, so no send can meet an idle connection that the
+        provider has ended. It speaks HTTP/1.1 only, because ``httpcore`` can
+        send a request again after an HTTP/2 GOAWAY. Like all clients of the pool
+        it follows no redirect and has no transport retries. No other request can
+        get this client, and every exit hands it to the cleanup workers.
+        """
+        self._kick_cleanup()
+        if self._closed:
+            raise RuntimeError("connection pool is closed")
+        client = self._new_client(lambda: self._make_client(http2=False))
+        try:
+            yield client
+        finally:
+            self._schedule_close(client)
 
     def _get_client(self, netloc: str, checkout: bool = False) -> httpx.Client:
         """
