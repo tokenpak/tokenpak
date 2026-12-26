@@ -569,7 +569,11 @@ class ProviderRouter:
         if "/v1/messages" in route_path:
             return "anthropic"
         if route_path == "/v1/batches" or route_path.startswith("/v1/batches/"):
-            return "openai"
+            # Gemini has batches too. Its key says which provider is meant.
+            google = has_google_key(path) or any(
+                k.lower() == "x-goog-api-key" and v for k, v in headers.items()
+            )
+            return "google" if google else "openai"
         if "/codex/responses" in route_path or "/v1/codex/responses" in route_path:
             # ChatGPT Codex backend path (OpenClaw's tokenpak-openai-codex
             # provider posts here). Proxy injects the JWT from

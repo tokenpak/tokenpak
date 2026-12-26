@@ -191,7 +191,7 @@ _MODELS_ITEM_SPEC = ResourcePathSpec(
     providers=None,
 )
 
-# Google-specific short-path specs for strict non-POST allowlisting and 405 enforcement.
+# Known Google short paths and their methods. Another safe path is not refused.
 _GOOGLE_MODEL_OP_SPEC = ResourcePathSpec(
     template="/{version}/models/{model}:{operation}",
     allowed_methods=frozenset({"POST"}),
@@ -328,29 +328,6 @@ def _decoded_ids(raw_path: str) -> list[str]:
     return parts[:2] + [unquote(part) for part in parts[2:]]
 
 
-def _is_catalog_model_id(segment: str) -> bool:
-    """Return True for a valid single-segment model ID (including OpenAI ``ft:...`` IDs),
-    allowing empty optional ``{suffix}`` (``::``) while excluding bare ``ft:``, empty base
-    or trailing segments (``ft::x``, ``ft:x:``), non-``ft:`` colon segments, and Gemini RPC
-    ``{model}:{operation}``."""
-    if not _is_safe_id_segment(segment):
-        return False
-    if ":" in segment:
-        colon_parts = segment.split(":")
-        # OpenAI ft:{base}:{org}:{suffix}:{id}[:ckpt-step-N] — optional {suffix} is
-        # empty (``::``) when omitted.
-        if (
-            colon_parts[0] != "ft"
-            or len(colon_parts) < 2
-            or not colon_parts[1]
-            or not colon_parts[-1]
-        ):
-            return False
-        if colon_parts[-1] in _GEMINI_POST_OPERATIONS:
-            return False
-    return True
-
-
 def has_unsafe_short_path(target: str) -> bool:
     """Return True if a short request-target carries traversal, fragments, or control bytes."""
     if not isinstance(target, str) or not target.startswith("/"):
@@ -417,6 +394,9 @@ def match_short_resource_path(target: str) -> ResourcePathSpec | None:
 
     Returns ``None`` for unknown, unallowlisted, or unsafe paths.
     """
+    if is_models_catalog_path(target):
+        exact = target.partition("?")[0] == "/v1/models"
+        return _EXACT_SHORT_SPECS[("v1", "models")] if exact else _MODELS_ITEM_SPEC
     if has_unsafe_short_path(target):
         return None
     raw_path = target.partition("?")[0]
@@ -428,9 +408,6 @@ def match_short_resource_path(target: str) -> ResourcePathSpec | None:
     exact = _EXACT_SHORT_SPECS.get(key)
     if exact is not None:
         return exact
-
-    if len(parts) == 3 and parts[0] == "v1" and parts[1] == "models":
-        return _MODELS_ITEM_SPEC if _is_catalog_model_id(parts[2]) else None
 
     if len(parts) == 3 and parts[0] == "v1" and parts[1] == "files":
         return _FILES_ITEM_SPEC if _is_safe_id_segment(parts[2]) else None
@@ -469,8 +446,18 @@ def match_short_resource_path(target: str) -> ResourcePathSpec | None:
     return None
 
 
+def _is_plain_id(segment: str) -> bool:
+    """Return True for an ID without a Google ``{id}:{operation}`` suffix."""
+    return ":" not in segment and _is_safe_id_segment(segment)
+
+
 def match_google_short_path(target: str) -> ResourcePathSpec | None:
-    """Match an allowlisted Google short path for strict non-POST allowlisting and 405 checks."""
+    """Match a known Google short path, to refuse a method that it does not have.
+
+    ``None`` is no refusal: Google has more resources and operations than these
+    (``/models/{m}/operations/{id}``, ``/openai/models``, ``/operations/{id}:cancel``),
+    and a safe path goes to Google.
+    """
     if has_unsafe_short_path(target):
         return None
     raw_path = target.partition("?")[0]
@@ -509,9 +496,9 @@ def match_google_short_path(target: str) -> ResourcePathSpec | None:
             if _is_safe_id_segment(parts[2]):
                 return _GOOGLE_MODELS_ITEM_SPEC
             return None
-        if parts[1] == "files" and _is_safe_id_segment(parts[2]):
+        if parts[1] == "files" and _is_plain_id(parts[2]):
             return _FILES_ITEM_SPEC
-        if parts[1] == "cachedContents" and _is_safe_id_segment(parts[2]):
+        if parts[1] == "cachedContents" and _is_plain_id(parts[2]):
             return _GOOGLE_CACHED_ITEM_SPEC
         if parts[1] == "batches":
             if parts[2].endswith(":cancel"):
@@ -519,10 +506,10 @@ def match_google_short_path(target: str) -> ResourcePathSpec | None:
                 if _is_safe_id_segment(batch_id):
                     return _GOOGLE_BATCHES_CANCEL_SPEC
                 return None
-            if _is_safe_id_segment(parts[2]):
+            if _is_plain_id(parts[2]):
                 return _GOOGLE_BATCHES_ITEM_SPEC
             return None
-        if parts[1] == "operations" and _is_safe_id_segment(parts[2]):
+        if parts[1] == "operations" and _is_plain_id(parts[2]):
             return _GOOGLE_OPERATIONS_ITEM_SPEC
         return None
 
@@ -536,19 +523,25 @@ def match_google_short_path(target: str) -> ResourcePathSpec | None:
 
 
 def is_models_catalog_path(target: str) -> bool:
-    """Return True only for exact ``/v1/models`` or single-ID ``/v1/models/{id}``
-    (allowing OpenAI ``ft:...`` fine-tuned IDs while excluding Gemini RPC ``:op`` suffixes)."""
-    if has_unsafe_short_path(target):
+    """Return True for ``/v1/models`` and for the address of one model below it.
+
+    Compatible servers name a model in many ways: ``ft:gpt-4o:acme::id``,
+    ``llama3.2:3b``, ``org/name`` or ``org%2Fname``. Only the provider knows its
+    names, so this refuses a path that can leave ``/v1/models`` and a Gemini
+    ``{model}:{operation}``, nothing else.
+    """
+    if not isinstance(target, str) or "#" in target:
         return False
-    clean = target.partition("?")[0]
-    parts = _decoded_ids(clean)
-    if not parts or any(not p for p in parts):
-        return False
-    if parts == ["v1", "models"]:
+    raw_path = target.partition("?")[0]
+    if raw_path == "/v1/models":
         return True
-    if len(parts) == 3 and parts[0] == "v1" and parts[1] == "models":
-        return _is_catalog_model_id(parts[2])
-    return False
+    if not raw_path.startswith("/v1/models/"):
+        return False
+    name = unquote(raw_path[len("/v1/models/") :])
+    if len(name) > 1024 or has_unsafe_short_path("/" + name):
+        return False
+    segments = name.split("/")
+    return all(segments) and segments[-1].rpartition(":")[2] not in _GEMINI_POST_OPERATIONS
 
 
 def _is_gemini_inference_segment(segment: str) -> bool:
