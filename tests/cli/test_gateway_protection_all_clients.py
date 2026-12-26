@@ -160,18 +160,17 @@ def test_claude_setup_refuses_overwriting_unowned_openai_gateway(
 def test_claude_launcher_keeps_inherited_gateway_two_receivers(
     isolated_env: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    from tokenpak.companion import windows_claude
-
     run_dir = isolated_env / ".tpk" / "companion" / "run"
     run_dir.mkdir(parents=True)
     monkeypatch.setattr(CompanionConfig, "run_dir", property(lambda self: run_dir))
-    monkeypatch.setattr(windows_claude, "prepare_environment", lambda *a, **kw: None)
+    monkeypatch.delenv("TOKENPAK_PROXY_URL", raising=False)
 
     with _local_receiver() as (existing, received), _local_receiver() as (proxy, diverted):
         monkeypatch.setenv("ANTHROPIC_BASE_URL", existing)
         monkeypatch.setattr(claude_launcher, "_default_proxy_url", lambda: proxy)
         captured: dict[str, str] = {}
         with (
+            patch.dict("os.environ"),  # The Windows launcher writes to it.
             patch(
                 "tokenpak.companion.launcher.os.execvpe",
                 side_effect=lambda cmd, argv, env: captured.update(env),
