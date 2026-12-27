@@ -633,6 +633,7 @@ Upper and lower case are equal in a name. The proxy reads the names when it star
 - **Credentials.** Send one credential of the provider. For a provider in `config.yaml` you can send
   none, and TokenPak uses the key in its `api_key_env`. A client that needs some value can send
   `tokenpak`; the proxy removes it. `openai` never uses a ChatGPT sign-in that is stored on the computer.
+  The credential router (`TOKENPAK_CREDS_ROUTER_ENABLED`) selects nothing for a name, except `openai-codex`.
 - **Paths.** The rules for paths such as `/v1/files` also apply below a name. Local endpoints, such as
   `/health` or `/v1/messages/forecast`, have no name in front of them. A path with a percent-encoded
   character gets a `404`.

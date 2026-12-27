@@ -63,6 +63,11 @@ class NamedRoute:
         return f"{_PREFIX}{quote(self.provider, safe='')}{self.path}"
 
 
+def _one_slash(target: str) -> str:
+    """*target* as ``http.server`` gives it to the worker, with one slash at its start."""
+    return "/" + target.lstrip("/") if target.startswith("//") else target
+
+
 def is_named(path: str) -> bool:
     return path.startswith(_PREFIX) or path.partition("?")[0] == "/p"
 
@@ -85,6 +90,7 @@ def is_messages(path: str) -> bool:
     The configured address of a named provider can hold a part of the endpoint
     path, such as ``/v1``, so the client can leave that part out.
     """
+    path = _one_slash(path)
     if not is_named(path):
         return path.startswith("/v1/messages")
     from tokenpak.proxy.router import normal_path
@@ -92,8 +98,8 @@ def is_messages(path: str) -> bool:
     return "/messages" in normal_path(path_below(path).partition("?")[0])
 
 
-def scope(sent: str) -> str:
-    """A mark for the provider and endpoint in :attr:`NamedRoute.sent`, or ``""``.
+def scope(sent: str, upstream: str = "") -> str:
+    """A mark for the route in :attr:`NamedRoute.sent` and its address, or ``""``.
 
     It is a digest, so that it can stay with a hold whose address is removed.
     The mark of a mark is the mark itself: no provider name starts with ``#``.
@@ -102,7 +108,8 @@ def scope(sent: str) -> str:
         return ""
     if sent.startswith(_PREFIX + "#"):
         return sent
-    return f"{_PREFIX}#{hashlib.sha256(sent.partition('?')[0].encode()).hexdigest()}"
+    route = "\n".join(url.partition("?")[0] for url in (sent, upstream))
+    return f"{_PREFIX}#{hashlib.sha256(route.encode()).hexdigest()}"
 
 
 class NamedRoutes:
