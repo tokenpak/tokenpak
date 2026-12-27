@@ -1138,6 +1138,18 @@ def test_codex_accounting_flags_are_stripped_from_forwarded_args():
     assert forwarded == ["exec", "--model", "gpt-5.5", "prompt body"]
 
 
+def test_codex_a_prompt_behind_the_separator_is_no_flag_of_tokenpak():
+    prompts = ["--run-id=private", "--receipt-out=file", "--receipt-only", "--budget=5"]
+    for prompt in [*prompts, "--install-only"]:
+        ns = _cli_core._codex_namespace_from_tail(
+            ["--receipt-out", "out.json", "exec", "--run-id", "normal", "--", prompt]
+        )
+        assert ns.args == ["exec", "--", prompt]
+        assert (ns.receipt_out, ns.run_id) == ("out.json", "normal")
+        assert (ns.receipt_only, ns.budget, ns.install_only) == (False, None, False)
+        assert _cli_core._extract_codex_accounting_flags(["--", prompt])[0] == ["--", prompt]
+
+
 def test_codex_receipt_only_flag_is_stripped_from_forwarded_args():
     forwarded, receipt_only = _cli_core._extract_codex_receipt_only_flag(
         ["exec", "--receipt-only", "--version"]
@@ -1176,6 +1188,36 @@ def test_codex_manual_namespace_preserves_receipt_only_flag():
     assert ns.receipt_out == "/tmp/receipt.json"
     assert ns.run_id == "run_flag_first"
     assert ns.args == ["--version"]
+
+
+@pytest.mark.parametrize("prompt", ["--receipt-only", "--install-only", "--run-id=private"])
+def test_a_prompt_behind_the_separator_keeps_the_budget_and_the_hooks(
+    monkeypatch, tmp_path, prompt
+):
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(launcher, "_fleet_state_enabled", lambda: False)
+    monkeypatch.setattr(_cli_core, "_require_companion_client", lambda _name: None)
+    monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "9")
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "shared")
+    launcher.CompanionConfig.from_env().hooks_enabled = True
+    children = []
+
+    def _fake_run(argv, env, *, on_start=None):
+        children.append((list(argv), dict(env or {})))
+        return 0, launcher.empty_usage()
+
+    monkeypatch.setattr(launcher, "_run_codex_process", _fake_run)
+    receipt = tmp_path / "receipt.json"
+    args = ["--budget", "1", "--receipt-out", str(receipt), "--run-id", "demo", "--", prompt]
+    with pytest.raises(SystemExit) as done:
+        _cli_core.cmd_codex(_cli_core._codex_namespace_from_tail(args))
+    assert done.value.code == 0
+    [(argv, env)] = children
+    assert argv[-2:] == ["--", prompt]
+    assert float(env["TOKENPAK_COMPANION_BUDGET"]) == 1
+    assert any(word.startswith("hooks.UserPromptSubmit=") for word in argv)
+    assert json.loads(receipt.read_text(encoding="utf-8"))["run_id"] == "demo"
+    assert prompt not in receipt.read_text(encoding="utf-8")
 
 
 def test_main_receipt_mode_runs_child_and_writes_no_body_receipt(monkeypatch, tmp_path):

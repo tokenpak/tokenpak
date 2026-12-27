@@ -23,6 +23,7 @@ __all__: list[str] = []
 
 TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 FALSY_ENV_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
+REQUIRE_GUARD_ENV = "TOKENPAK_CODEX_REQUIRE_GUARD"
 
 # Exact historical TokenPak bash hook scripts shipped under tokenpak/companion/codex/
 # mapped to the canonical lifecycle event each script dispatches.
@@ -199,7 +200,7 @@ def env_flag_enabled(env: Mapping[str, str], key: str, *, default: bool = True) 
 
 def require_guard_env_state(
     env: Mapping[str, str],
-    key: str = "TOKENPAK_CODEX_REQUIRE_GUARD",
+    key: str = REQUIRE_GUARD_ENV,
 ) -> tuple[bool, str | None]:
     """Fail-closed parser for security-enforcement flags such as ``TOKENPAK_CODEX_REQUIRE_GUARD``.
 
@@ -2218,6 +2219,21 @@ def hook_command_fault(
     return None
 
 
+def _runs_this_installation(folder: Path, env: Mapping[str, str] | None) -> bool:
+    """Whether the bash wrappers in *folder* start this TokenPak with this Python.
+
+    Versions before the per-launch hooks installed them, and an upgrade keeps the folder.
+    They use the interpreter that each TokenPak launch names (``hooks_run.sh``).
+    """
+    own = Path(__file__).parent / "companion" / "codex"
+    try:
+        return (env or {}).get("TOKENPAK_COMPANION_PYTHON") == sys.executable and own.samefile(
+            folder
+        )
+    except OSError:
+        return False
+
+
 def assess_hook_startability(
     command: str,
     *,
@@ -2537,6 +2553,8 @@ def assess_hook_startability(
                 "indeterminate",
                 f"launcher {program!r} selects an interpreter dynamically and cannot be verified",
             )
+        if require_current_python and inline_env:
+            return "indeterminate", "hook sets its own variables before the command"
         if require_current_python and not is_current_py:
             return (
                 "indeterminate",
@@ -2581,7 +2599,10 @@ def assess_hook_startability(
             dep_path = script_path.parent / dep_name
             if not dep_path.is_file():
                 return "fault", f"missing required hook dependency {dep_path}"
-        if require_current_python:
+        if require_current_python and (
+            # The user's own variables before the command can name another Python.
+            inline_env or not _runs_this_installation(script_path.parent, env)
+        ):
             return (
                 "indeterminate",
                 "POSIX bash wrapper resolves Python dynamically and cannot be verified to "

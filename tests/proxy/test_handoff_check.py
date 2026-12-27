@@ -1241,7 +1241,12 @@ def test_the_file_is_created_for_the_owner_only(tmp_path, monkeypatch):
     """The part of the check above that runs on each platform."""
     modes, real = [], os.open
     monkeypatch.setattr(
-        os, "open", lambda path, flags, mode=0o777: modes.append(mode) or real(path, flags, mode)
+        os,
+        "open",
+        # The folder is opened too, to write its entry to the disk. That creates nothing.
+        lambda path, flags, mode=0o777: (
+            (modes.append(mode) if flags & os.O_CREAT else None) or real(path, flags, mode)
+        ),
     )
     config = reroute.RerouteConfig(handoff_dir=str(tmp_path / "handoffs"))
     path = reroute.persist_handoff_pak({"a": "\n"}, "seed", config, "s")

@@ -99,7 +99,10 @@ When a pre-existing user `SessionStart` hook was placed in disposable
 user `hooks.json` `SessionStart` hook and TokenPak's `sessionFlags`
 `SessionStart` hook as distinct entries without creating `hooks.state`.
 
-### Executed Real-Client Test IDs (`TOKENPAK_REALCLIENT=1`)
+### Executed Real-Client Test IDs
+
+These tests start a real Codex, so they are skipped unless the test run has `TOKENPAK_REALCLIENT=1`.
+Only the test suite (`tests/realclient/conftest.py`) reads this variable. TokenPak itself does not.
 
 All 11 real-Codex tests below were re-executed on the current branch HEAD after the Round 16 fixes with **0 skips**:
 

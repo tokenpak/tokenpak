@@ -108,7 +108,9 @@ def test_the_hooks_that_windows_cannot_start(windows, tmp_path):
 
 def test_the_windows_command_of_a_hook(windows, home):
     """Codex uses ``commandWindows`` there."""
-    both = {**entry(STALE.format("stop")), "commandWindows": f"py -3 {MODULE} Stop"}
+    escaped_py = sys.executable.replace("'", "''")
+    works = f"& '{escaped_py}' -u {MODULE} Stop"
+    both = {**entry(STALE.format("stop")), "commandWindows": works}
     path = put(home, {"Stop": [{"hooks": [both]}]})
     assert not hooks._needs_windows_hook_refresh(path)
     broken = {**entry(f"python3 {MODULE} Stop"), "commandWindows": STALE.format("stop")}
