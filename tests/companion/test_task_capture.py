@@ -38,6 +38,7 @@ START = 1_800_000_000
 DAY = 24 * 3600
 TASK = Task("org", "workspace", "project", "repository", "work-item", "task")
 ME = Actor("person", "client", "session", "builder")
+SECOND = replace(ME, session="second")
 OTHER = Actor("other", "client", "session-2", "reviewer")
 SOURCE = CaptureSource("machine", "source", "conversation", "evidence")
 KEY = b"k" * 32
@@ -66,14 +67,18 @@ class Host:
         self.path, self.task, self.now = path, task, START
         self.service = TaskService(self.policy(), audit=lambda _: None, clock=lambda: self.now)
 
-    def policy(self, version=1, actors=(ME, OTHER), rights=RIGHTS, source_end=START + 90 * DAY):
-        def resource(name, end):
-            grants = frozenset((actor, right) for actor in actors for right in rights)
-            return Resource(self.task, name, "owner", end, grants)
+    def policy(self, version=1, actors=(ME, SECOND, OTHER), rights=RIGHTS, days=90, ends=()):
+        """All permissions end after *days*. *ends* has other days for a source or an actor."""
 
-        end = START + 90 * DAY
-        people = tuple(Assignment(actor, end, rights) for actor in actors)
-        items = (resource("task", end), resource("source", source_end), resource("source-2", end))
+        def end(name):
+            return START + dict(ends).get(name, days) * DAY
+
+        def resource(name):
+            grants = frozenset((actor, right) for actor in actors for right in rights)
+            return Resource(self.task, name, "owner", end(name), grants)
+
+        people = tuple(Assignment(actor, end(actor), rights) for actor in actors)
+        items = tuple(resource(name) for name in (self.task.task_id, "source", "source-2"))
         return Policy(self.task, version, "owner", RIGHTS, RIGHTS, people, items)
 
     def mailbox(self, actor=ME, version=1):
@@ -481,7 +486,7 @@ def test_an_older_policy_or_clock_in_another_process_is_refused(capture, host):
 
 @pytest.mark.parametrize("source_days,kept_days", [(90, 30), (10, 10)])
 def test_references_end_after_30_days_or_with_the_permission(host, source_days, kept_days):
-    host.service.replace(host.policy(2, source_end=START + source_days * DAY))
+    host.service.replace(host.policy(2, ends={"source": source_days}))
     own = host.capture(version=2)
     own.enroll(100)
     own.commit(100, (note("native-1", observed_at=START, effective_at=START),), 120)
@@ -502,7 +507,7 @@ def test_references_end_after_30_days_or_with_the_permission(host, source_days, 
 
 def renew(host, version, days):
     """A newer policy, with the source permission until *days* after the start."""
-    host.service.replace(host.policy(version, source_end=START + days * DAY))
+    host.service.replace(host.policy(version, ends={"source": days}))
     return host.capture(version=version)
 
 
@@ -579,21 +584,90 @@ def test_a_shorter_permission_applies_to_all_records_of_the_source(host):
     assert saved_ids(project.capture()) == [names[3]]
 
 
-@pytest.mark.parametrize("generation", [1, 3])
-def test_an_older_policy_or_clock_is_refused_for_all_records_of_the_source(host, generation):
-    host.capture().enroll(100)
+SAME_SOURCE = dict(second=5, other=5, source_2=30)
+SAME_PERSON = dict(second=30, other=30, source_2=5)
+
+
+@pytest.mark.parametrize("name,expected", [("source", SAME_SOURCE), (ME, SAME_PERSON)])
+def test_a_shorter_end_applies_to_all_that_it_covers(host, name, expected):
+    """The end of a source is for all its users, the end of a membership for all its sources."""
+    project = Host(host.path, replace(TASK, project="project-2"))
+    owners = {
+        "used": (host, SOURCE, ME),
+        "second": (host, SOURCE, SECOND),
+        "other": (host, SOURCE, OTHER),
+        "source_2": (host, replace(SOURCE, source_id="source-2"), ME),
+        "project": (project, SOURCE, ME),
+    }
+    for native_id, (side, source, actor) in owners.items():
+        own = side.capture(source, actor)
+        own.enroll(100)
+        own.commit(100, (note(native_id, **OLD),), 120)
+    host.now = START + DAY
+    host.service.replace(host.policy(2, ends={name: 5}))
+    host.capture(version=2).cursor()
+    ends = rows(host.path, "SELECT native_id,expires_at FROM task_capture_events")
+    days = {native_id: (end - START) // DAY for native_id, end in ends}
+    assert days == dict(used=5, project=30, **expected)
+
+    host.now = project.now = START + 6 * DAY
+    project.capture().cursor()  # Another project clears what has ended.
+    assert (b"second" in file_bytes(host.path)) is (days["second"] == 30)
+    host.now = START + 7 * DAY
+    host.service.replace(host.policy(3))
+    gap = note("m-gap", 120, 130, observed_at=START + 6 * DAY, effective_at=START + 6 * DAY)
+    for native_id, (side, source, actor) in owners.items():
+        own = side.capture(source, actor, version=3 if side is host else 1)
+        if days[native_id] == 30:
+            assert saved_ids(own) == [native_id]
+            continue
+        with pytest.raises(PermissionError, match="not enrolled"):
+            own.read()
+        assert own.enroll(130) == 130 and own.read() == ()
+        with pytest.raises(ValueError, match="Conflicting"):
+            own.commit(120, (gap,), 130)
+
+
+OLDER = {
+    "same": (SOURCE, ME),
+    "generation": (replace(SOURCE, generation=3), ME),
+    "source": (replace(SOURCE, source_id="source-2"), ME),
+    "session": (SOURCE, SECOND),
+    "person": (SOURCE, OTHER),
+}
+
+
+@pytest.mark.parametrize("task", [TASK, replace(TASK, task_id="task-2")])
+@pytest.mark.parametrize("name", OLDER)
+def test_an_older_policy_or_clock_is_refused_in_the_whole_work_item(host, task, name):
+    source, actor = OLDER[name]
+    host.capture(source, actor).enroll(100)
     host.now += 5
-    renew(host, 2, 90)
-    host.capture(replace(SOURCE, generation=2), version=2).enroll(0)
-    source = replace(SOURCE, generation=generation)
-    old_policy, old_clock = Host(host.path), Host(host.path)
-    old_policy.now = host.now
-    renew(old_clock, 2, 90)
-    for own in (old_policy.capture(source), old_clock.capture(source, version=2)):
-        with pytest.raises(PermissionError, match="older than"):
-            own.enroll(100)
-    other = replace(SOURCE, source_id="source-2")
-    assert old_policy.capture(other).enroll(100) == 100
+    newer = Host(host.path, task)  # A new task ID continues the version of its work item.
+    newer.now = host.now
+    newer.service.replace(newer.policy(2))
+    newer.capture(replace(SOURCE, generation=2), version=2).enroll(0)
+    old_clock = Host(host.path)
+    old_clock.service.replace(old_clock.policy(2))
+    for own in (host.capture(source, actor), old_clock.capture(source, actor, version=2)):
+        for call in (own.cursor, lambda: own.enroll(100)):
+            with pytest.raises(PermissionError, match="older than"):
+                call()
+    first = host.capture(replace(source, conversation="not-yet-enrolled"), actor)
+    with pytest.raises(PermissionError, match="older than"):
+        first.enroll(100)
+    assert Host(host.path, replace(TASK, project="project-2")).capture().enroll(100) == 100
+
+
+def test_a_shorter_end_under_a_new_task_id_is_kept(host):
+    own = host.capture()
+    own.enroll(100)
+    own.commit(100, (note(**OLD),), 120)
+    newer = Host(host.path, replace(TASK, task_id="task-2"))
+    newer.service.replace(newer.policy(2, ends={"source": 5}))
+    newer.capture(version=2).enroll(100)
+    host.service.replace(host.policy(3))
+    assert [item.expires_at for item in host.capture(version=3).read()] == [START + 5 * DAY]
 
 
 def test_a_removed_record_gets_no_new_times(host):
@@ -691,7 +765,7 @@ def test_removal_keeps_only_keyed_ids_and_the_cursor(capture, host):
 
     streams, events = state(host.path)
     (stream,) = [row for row in streams if row[0] == capture.stream]
-    assert stream[3:] == (120, None, None, None, None)
+    assert stream[5:] == (120, None, None, None, None)
     (event,) = [row for row in events if row[0] == capture.stream]
     assert len(event[1]) == 64 and set(event[2:]) == {None}
     content = file_bytes(host.path)

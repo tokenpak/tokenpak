@@ -268,11 +268,11 @@ class TaskSession:
         return self._checked("review", None, Right.REVIEW, lambda c: operation(lambda: c()[0]))
 
     def _capture(
-        self, source_id: str, operation: Callable[[Callable[[], tuple[float, int]]], _T]
+        self, source_id: str, operation: Callable[[Callable[[], tuple[float, int, int]]], _T]
     ) -> _T:
         """Keep an evidence transaction under the permission for its exact source.
 
-        The check returns the time and when that permission ends.
+        The check returns the time, the end of the source and the end of the membership.
         """
         return self._checked("capture", source_id, Right.CAPTURE, operation)
 
@@ -281,14 +281,14 @@ class TaskSession:
         action: str,
         resource_id: str | None,
         right: Right,
-        operation: Callable[[Callable[[], tuple[float, int]]], _T],
+        operation: Callable[[Callable[[], tuple[float, int, int]]], _T],
     ) -> _T:
         service = self.__service
         binding = self.__binding
         actor = binding.assignment.actor
         active = False
 
-        def check() -> tuple[float, int]:
+        def check() -> tuple[float, int, int]:
             if not active or not getattr(service._thread, "busy", False):
                 raise PermissionError("Task transaction ended")
             item = service._resources.get(resource_id or service._policy.task.task_id)
@@ -302,7 +302,7 @@ class TaskSession:
             )
             service._check(now, actor, action, item, allowed, binding_version=binding.version)
             assert item is not None
-            return now, min(item.expires_at, binding.assignment.expires_at)
+            return now, item.expires_at, binding.assignment.expires_at
 
         with service._locked():
             active = True

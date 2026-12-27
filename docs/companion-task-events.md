@@ -282,10 +282,14 @@ is rounded down, so within that second only the position separates old from new 
 **End of an enrollment.** An enrollment ends with the permission that it had. After that
 end, each use is refused, also under a new permission. The host must enroll again at the
 present end of the source, so records from the gap are never saved. To adopt a longer
-permission, the host calls `enroll` before the old end; the cursor stays. A shorter
-permission applies from the first successful use under it, also to saved references. It
-then applies to all conversations and generations of the same source, project and person.
-A longer one never extends a saved reference.
+permission, the host calls `enroll` before the old end; the cursor stays.
+
+Two end times count: that of the source resource, which is the same for all its users,
+and that of the membership, which the policy sets for each session of a person. Every
+enrollment and reference ends at the earlier one. Each successful use applies both to all
+that they cover in the work item: the end of the source to all its users, and the end of
+the membership to all sources of that session. A longer end never extends a saved
+reference.
 
 **Saving.** `commit(expected, references, following)` saves the references and moves
 the cursor in one transaction. The same batch again returns the same result. A changed
@@ -300,21 +304,23 @@ and slashes, but a single word passes, so the host must not use a title or a fil
 as an ID. It also supplies each type and role, because nothing is inferred.
 
 **Permission and time.** Permission and clock are checked before the write and again
-just before the commit. A policy change in another process is seen only after the source
-was used there with the newer version. An older policy version or clock is then refused
-for all conversations and generations of the source. A change that was seen for another
-source or another person is not applied to this one until it is used.
-The last check also applies the time limits: what ended before it is not returned. A
-permission that was withdrawn or shortened and restored without a successful use between
-leaves no trace in the database. In that case the host must call `remove`.
+just before the commit. The policy version counts for the whole work item. After one
+successful use with a newer version, an older version or clock is refused in the whole
+work item, also under another task ID. Before that use, another process does not see the
+change. The last check also applies the time limits: what ended before it is not returned.
+
+A successful use sees only the ends of its own source and its own membership. If another
+end was shortened, or a permission was withdrawn, and it was restored without a use that
+saw it, the database has no trace of it. In that case the host must call `remove`. A
+complete `remove(path)` also clears the saved policy versions and clock values.
 
 **Key.** The host supplies a key of 32 random bytes and keeps it outside the database,
 its folder and its backups, for example in the credential store of the system. TokenPak
 does not store it. The keyed IDs of streams and records are HMAC-SHA256 values with this
 key. After an expiry or removal only they stay, and short IDs cannot be guessed from them.
 Until then the original record, parent and request IDs and the issuer are also stored as
-plain text. The fingerprint is stored the
-same way, because the plain hash of a short message can be guessed.
+plain text. The fingerprint is stored as a keyed value too, because the plain hash of a
+short message can be guessed.
 `TaskCapture.matches` compares it with the SHA-256 of the original. A key check in the
 database refuses a different key. If the key is lost, saved references cannot be read
 and recording stops for this database for good, also after a removal. Removal still
@@ -322,14 +328,17 @@ works. There is no key change.
 
 **Removal.** `remove(path)` clears all references and `remove(path, stream)` those of one
 stream. Neither needs a permission or the key. The keyed IDs, the key check and the
-cursor stay. Each conversation and generation is a stream of its own, so the removal of a
-source needs all its streams. Removed bytes are overwritten in the database, and the write-ahead log is
-emptied. Disk blocks that the log used are not overwritten. The result is false while a
-reader still holds old pages; then call it again. After a withdrawal the host must call
-`remove`. Expired references are never returned. Each successful use of the module clears
-those of all streams and empties the log. `TaskCapture.cleaned` then has the same meaning
-as the result of `remove`, and the next use tries again. A host that stays idle, or whose
-enrollment ended, must call `enroll` or `remove` to clear expired references.
+cursor stay. Each conversation, generation and session is a stream of its own, so the
+removal of a source needs all its streams. Removed bytes are overwritten in the database,
+and the write-ahead log is emptied. Disk blocks that the log used are not overwritten.
+The result is false while a reader still holds old pages; then call it again. After a
+withdrawal the host must call `remove`.
+
+Expired references are never returned. Each successful `enroll`, `commit`, `read` or
+`cursor` clears those of all streams and empties the log. `TaskCapture.cleaned` then has
+the same meaning as the result of `remove`, and the next use tries again. The removal of
+one stream does not clear expired references of others. A host that stays idle, or whose
+enrollment ended, must call `enroll` or `remove(path)` to clear them.
 
 ## Local storage
 
