@@ -443,7 +443,8 @@ def _inbound_hold(
             reply_at = history
     tip, stripped, tip_at = _strip_inbound(body, hold, reply_at)
     if tip is not None and tip.estimate_only:
-        tip = replace(tip, cancel=False)  # It asks for a number and stops nothing.
+        # It asks for a number, so it stops and approves nothing. Its limits still count.
+        tip = replace(_without_approval(tip), cancel=False)
     if hold is None and not subagent and _approves(tip, parse_intent(stripped)):
         hold = store.earlier_hold(session_id, headers)
 
@@ -625,6 +626,12 @@ class _EvaluatorBodies:
     reroute_only: bool = False
     released: list[PendingRequest] = field(default_factory=list, repr=False)
     admitted: list[bytes] = field(default_factory=list, repr=False)
+
+    @property
+    def is_estimate(self) -> bool:
+        """Whether the request only asks for an estimate, so nothing may be sent or saved."""
+        tip = self.limits.tip_directive
+        return tip is not None and tip.estimate_only
 
     def run(
         self,
@@ -2293,9 +2300,9 @@ def _one_request_tip(tip: Optional[TIPDirective]) -> bool:
 
     ``allow=15m`` and ``allow=session`` grant persistent approvals and keep
     their own expiry. ``allow=once``, ``bypass`` and a bare ``max=`` ceiling
-    authorize one send.
+    authorize one send. An estimate sends nothing.
     """
-    if tip is None or tip.allow_scope in ("15m", "session"):
+    if tip is None or tip.estimate_only or tip.allow_scope in ("15m", "session"):
         return False
     return bool(
         tip.allow_scope == "once"

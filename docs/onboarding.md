@@ -1,5 +1,7 @@
 # Onboarding Guide: Day 1 → Day 30
 
+Local command checks used TokenPak 1.37.1, CPython 3.12.11 and Windows build 10.0.26300.0.
+
 Welcome to TokenPak. This guide takes you from a fresh install to running TokenPak in production, one milestone at a time. Each section ends with a checklist — complete it before moving on.
 
 > **Already signed in to Codex?** The Day 1 path reuses that OAuth session and
@@ -74,19 +76,21 @@ for the three-command reference path.
 
 By day three you have a few sessions of real data. Let's look at what you've saved so far and understand the numbers.
 
-### Weekly and Lifetime Reports
+### Weekly and Savings Reports
 
 ```bash
 tokenpak cost --week
 ```
 
-This shows a breakdown by day and model — you can see which models and use cases save the most tokens.
+This covers the last seven calendar days, including today. For a model
+breakdown, use `tokenpak cost --week --by-model`.
 
 ```bash
 tokenpak savings
 ```
 
-This shows your cumulative savings since install: total tokens saved, estimated dollar savings, and a compression ratio per session.
+Check estimated savings, the cache hit rate and compressed tokens separately.
+Preserved turns can show zero compression savings.
 
 ### What to Look For
 
@@ -101,36 +105,26 @@ reduction, check these:
 - Inspect the explicit operation's own counts. Run `tokenpak demo` separately
   to inspect the offline fixture.
 
-### The 48.9% Benchmark
-
-TokenPak's headline number — 48.9% token reduction — is reproducible on the included benchmark suite:
-
-```bash
-pytest tests/benchmarks/ -v --benchmark-json=benchmark.json
-python scripts/check_benchmark_thresholds.py benchmark.json
-```
-
-The benchmark runs against the `tests/benchmarks/fixtures/` payloads, which represent real-world coding, writing, and ops tasks. Your real-world savings will vary by workload.
-
 ### Day 3 Checklist
 
-- [ ] `tokenpak cost --week` shows data for at least 2 days
-- [ ] `tokenpak savings` shows a compression ratio
+- [ ] You checked the period covered by `tokenpak cost --week`
+- [ ] You compared `tokenpak savings` with your recorded traffic
 - [ ] You understand that profiles do not override conversation-turn preservation
 
 ---
 
 ## Day 7: Customize a Recipe
 
-Recipes are the heart of TokenPak's compression. Each recipe is a YAML file that describes how to compress a specific content type — code, markdown, JSON, config files. On day seven, you'll add or modify one to fit your workload.
+Each recipe is a YAML file that describes how to compress a specific content
+type. Try one on local text without changing how the proxy handles requests.
 
 ### Find the Built-in Recipes
 
 ```bash
-ls tokenpak/recipes_oss/
+tokenpak recipe list
 ```
 
-You'll see files like `gen-whitespace-normalization.yaml` and `cp-log-output-compression.yaml`. These ship with TokenPak.
+If you have a source checkout, the built-in files are in `tokenpak/recipes_oss/`.
 
 ### Write a Recipe
 
@@ -152,8 +146,11 @@ action:
 
 ### Test It
 
+Save a small Markdown sample as `sample.md` beside the recipe. Put a line of
+three hyphens between two paragraphs and check whether the rule removes it.
+
 ```bash
-tokenpak recipe test my-recipe.yaml --input-file docs/onboarding.md
+tokenpak recipe test my-recipe.yaml --input-file sample.md
 ```
 
 This works offline. It shows the result of the recipe and sends nothing to your LLM. (`tokenpak compress` uses no recipes.)
@@ -167,70 +164,37 @@ See [Recipe Development](guides/recipes.md) for the full YAML reference and [Rec
 ### Day 7 Checklist
 
 - [ ] You've read at least one built-in recipe YAML
-- [ ] You've written a recipe and tested it with `tokenpak recipe test`
+- [ ] You've checked the recipe's output against the sample text
 
 ---
 
 ## Day 14: Set a Budget and Configure Alerts
 
-On day 14, you're using TokenPak regularly and ready to put guardrails in place. A budget prevents runaway costs; an alert tells you before you hit it.
+Review the active profile before saving a target. Use the example only if it
+matches the budget you want to track.
 
 ### Set a Monthly Budget
 
 ```bash
-tokenpak budget set --monthly 50
+tokenpak budget status
+tokenpak budget set --monthly 50 --alert-at 80
 ```
 
-This sets a $50/month hard limit. Requests that would exceed the budget are blocked and return an error to your client. You can adjust this anytime.
+For a $50 monthly target, 80% corresponds to $40 of recorded spend.
+This setting alone does not block requests or configure a Slack webhook.
+See [TokenPakGuard](spend-guard.md) for pre-send checks.
 
-### Configure an Alert
+### Verify the Threshold
 
 ```bash
-tokenpak budget alert --at 80%
-```
-
-This triggers a warning at 80% of your monthly budget ($40 in this example). By default the alert logs to `~/.tokenpak/logs/budget.log`.
-
-### Configure a Slack Alert
-
-To send alerts to Slack, add your webhook URL to the configuration file
-(`tokenpak config path` shows which one):
-
-```yaml
-alerts:
-  channels:
-    - type: slack
-      webhook: https://hooks.slack.com/services/YOUR/WEBHOOK/URL
-```
-
-Then restart the proxy:
-
-```bash
-tokenpak stop
-tokenpak serve --port 8766 &
-```
-
-### Verify the Alert Fires
-
-Test it by temporarily setting a very low budget:
-
-```bash
-tokenpak budget set --monthly 0.01
-```
-
-Make one request through your LLM client. You should see a budget warning in the logs (and in Slack if configured). Then restore your real budget:
-
-```bash
-tokenpak budget set --monthly 50
+tokenpak budget status
+tokenpak budget history --month --limit 10
 ```
 
 ### Day 14 Checklist
 
-- [ ] `tokenpak budget set --monthly 50` ran without error
-- [ ] `tokenpak budget alert --at 80%` is configured
-- [ ] `tokenpak budget status` shows the correct monthly limit
-- [ ] Alert triggered successfully with the low test budget
-- [ ] Budget restored to working value
+- [ ] `tokenpak budget status` shows the intended target and alert percentage
+- [ ] You checked the dates and amounts recorded in the history
 
 ---
 
@@ -250,7 +214,7 @@ After=network.target
 [Service]
 Type=simple
 User=tokenpak
-ExecStart=/usr/local/bin/tokenpak serve --port 8766 --workers 4
+ExecStart=/usr/local/bin/tokenpak serve --port 8766
 Restart=on-failure
 RestartSec=5
 Environment=TOKENPAK_LOG_LEVEL=info
@@ -281,33 +245,33 @@ curl http://localhost:8766/health
 # {"status": "ok", "version": "...", "uptime_seconds": ...}
 ```
 
-View the dashboard (if configured):
+Read the monthly estimate in JSON.
 
 ```bash
-tokenpak cost --month --json | jq .
+tokenpak cost --month --json
 ```
 
 For longer-term monitoring, the `/metrics` endpoint exposes Prometheus-compatible metrics. Point Grafana or your existing monitoring stack at it.
 
-### Audit Log Query
+### Recent Request Receipts
 
-Every request is logged locally. Query recent activity:
+Inspect up to 50 receipts from the selected local ledger, newest first.
 
 ```bash
-tokenpak trace --last 50
+tokenpak last --limit 50 --line
 ```
 
-Filter by model or cost:
+Filter by exact model ID. Replace the example with a model from your receipts.
 
 ```bash
-tokenpak trace --last 50 --model claude-3-5-sonnet
-tokenpak trace --last 50 --min-cost 0.01
+tokenpak last --limit 50 --model claude-3-5-sonnet
 ```
 
-Export the full log for analysis:
+Save the latest 50 receipts for local analysis. Review identifying details
+before sharing the file.
 
 ```bash
-tokenpak trace --export --format json > audit.json
+tokenpak last --limit 50 --json > audit.json
 ```
 
 ### Production Checklist
@@ -316,9 +280,9 @@ tokenpak trace --export --format json > audit.json
 - [ ] Service restarts automatically on failure
 - [ ] `curl http://localhost:8766/health` returns `"status": "ok"`
 - [ ] Monthly budget is set
-- [ ] At least one alert channel is configured
-- [ ] `tokenpak trace --last 50` returns recent request data
-- [ ] You know how to query the audit log
+- [ ] You checked the configured alert threshold
+- [ ] `tokenpak last --limit 50` returns recent request data
+- [ ] You can identify the active home and restore the original client route
 
 ---
 

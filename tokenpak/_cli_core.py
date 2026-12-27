@@ -837,6 +837,51 @@ def _home_override_escape(*candidates: Path) -> Optional[str]:
 # ── Alias commands ────────────────────────────────────────────────────────────
 
 
+def _preserved_profile_sections(existing: Path | None) -> tuple[JsonObject, JsonObject]:
+    """Return ``(features, sdk)`` blocks to write for init/setup.
+
+    A brand-new profile (``existing is None``) or a discovered fallback path that
+    is outside the writable target (``not may_write(existing)`` — e.g. a legacy
+    read-only or symlinked config outside the active sandbox), or a file that cannot
+    be read, receives freshly
+    initialized v2 defaults with both SDK transforms disabled.
+
+    Reconfiguring an existing writable profile deep-preserves BOTH its full
+    ``features`` mapping (including non-SDK features) and any ``sdk`` alias
+    mapping so explicit opt-outs, version markers, and omissions are never lost.
+    """
+    from copy import deepcopy
+
+    from tokenpak.core.config_loader import may_write, read_file
+    from tokenpak.proxy._sdk_transforms import SDK_POLICY_VERSION
+
+    loaded: JsonObject | None = None
+    if existing is not None and may_write(existing):
+        try:
+            loaded = read_file(existing)
+        except (OSError, ValueError):
+            pass  # The caller replaces a damaged file and keeps the old one as a copy.
+    if loaded is None:
+        return (
+            {
+                "sdk_policy_version": SDK_POLICY_VERSION,
+                "sdk_tool_ordering": False,
+                "sdk_cache_markers": False,
+            },
+            {},
+        )
+    features = loaded.get("features")
+    sdk = loaded.get("sdk")
+    preserved_features: JsonObject = deepcopy(features) if isinstance(features, dict) else {}
+    preserved_sdk: JsonObject = deepcopy(sdk) if isinstance(sdk, dict) else {}
+    return preserved_features, preserved_sdk
+
+
+def _sdk_profile_features(existing: Path | None) -> JsonObject:
+    """Compatibility wrapper returning the preserved ``features`` section."""
+    return _preserved_profile_sections(existing)[0]
+
+
 def cmd_init(args: CommandArgs) -> int:
     """Guided first-run setup wizard: API key, port, vault path."""
     import os as _os
@@ -962,6 +1007,11 @@ def cmd_init(args: CommandArgs) -> int:
     }
     if vault_path:
         config["vault_path"] = vault_path
+    sdk_features, sdk_section = _preserved_profile_sections(existing_config)
+    if sdk_features:
+        config["features"] = sdk_features
+    if sdk_section:
+        config["sdk"] = sdk_section
 
     import yaml as _yaml
 
@@ -1160,6 +1210,11 @@ def cmd_setup(args: CommandArgs) -> int:
         "api_keys": {},
         "profile": profile_name,
     }
+    sdk_features, sdk_section = _preserved_profile_sections(existing_config)
+    if sdk_features:
+        config["features"] = sdk_features
+    if sdk_section:
+        config["sdk"] = sdk_section
     profile = get_profile(profile_name)
 
     reroute_mode = getattr(args, "reroute_mode", None)
@@ -6308,11 +6363,19 @@ def cmd_config(args: CommandArgs) -> None:
         from dataclasses import asdict
 
         try:
+            from tokenpak.proxy._sdk_transforms import configured as _sdk_configured
             from tokenpak.proxy.config import profile_settings
             from tokenpak.proxy.spend_guard.policy import _KNOWN_SPEND_GUARD_KEYS
             from tokenpak.proxy.spend_guard.policy import load_config as guard_config
 
             cfg = {**get_all(), **profile_settings()}
+            _sdk_eff = _sdk_configured("tokenpak")
+            cfg["features.sdk_tool_ordering"] = (
+                "legacy" if _sdk_eff.tool_ordering is None else _sdk_eff.tool_ordering
+            )
+            cfg["features.sdk_cache_markers"] = (
+                "legacy" if _sdk_eff.cache_markers is None else _sdk_eff.cache_markers
+            )
         except ValueError as exc:
             print(_display_text(f"✗ {exc}"), file=sys.stderr)
             raise SystemExit(EXIT_NOT_CONFIGURED) from None

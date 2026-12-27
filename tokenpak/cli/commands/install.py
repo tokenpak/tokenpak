@@ -360,7 +360,7 @@ def _atomic_write_settings(
                 )
         if before_replace is not None:
             before_replace()
-            # R20-B4: Recheck expected_bytes AFTER before_replace() completes so
+            # Recheck expected_bytes AFTER before_replace() completes so
             # concurrent user edits arriving during receipt re-reads are never clobbered.
             if expected_bytes is not _UNSET:
                 live = p.read_bytes() if p.exists() else None
@@ -684,7 +684,7 @@ def _malformed_provenance_marker(settings: Dict[str, Any]) -> str | None:
     if _INSTALLED_OPENAI_ROUTE_KEY in env:
         if _openai_route_evidence(settings) is None:
             return _INSTALLED_OPENAI_ROUTE_KEY
-    # R15-B4: Reject cross-receipt digest contradictions where Claude and OpenAI
+    # Reject cross-receipt digest contradictions where Claude and OpenAI
     # provenance markers reference the same backup stamp with different digests.
     if _INSTALLED_MODE_KEY in env and _INSTALLED_OPENAI_ROUTE_KEY in env:
         claude_digests = _all_recorded_digests(settings)
@@ -1082,7 +1082,7 @@ def _undo_integrated_mode(
         return "kept the user's later permission setting"
 
     path = settings_path if settings_path is not None else _settings_path()
-    # R15-B5: Validate the claimed permission origin (first_stamp/first_hash)
+    # Validate the claimed permission origin (first_stamp/first_hash)
     # against the linked backup chain before restoring permissions.
     local_cache: dict[str, tuple[Dict[str, Any], bytes, str]] = (
         snapshot_cache if snapshot_cache is not None else {}

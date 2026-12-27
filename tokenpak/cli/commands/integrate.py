@@ -424,6 +424,15 @@ def _redact_url(url: object) -> str:
     )
 
 
+def _shown(url: object) -> str:
+    """How a line of output shows a stored URL, which can hold a credential."""
+    if url in (None, "", "(unset)"):
+        return "(unset)"
+    if isinstance(url, str) and url.endswith("/v1"):  # TokenPak adds this path itself.
+        return _redact_url(url.removesuffix("/v1")) + "/v1"
+    return _redact_url(url)
+
+
 def _url_or_placeholder(url: object) -> str:
     """Return *url* when it has nothing to redact, else a placeholder."""
     if isinstance(url, str) and _redact_url(url) == url.strip():
@@ -668,7 +677,7 @@ def _apply_claude_code(proxy_url: str, *, tier: Optional[str] = None) -> ApplyRe
 
         changes: list[str] = []
         if prev_base != proxy_url:
-            changes.append(f"env.ANTHROPIC_BASE_URL: {prev_base or '(unset)'} → {proxy_url}")
+            changes.append(f"env.ANTHROPIC_BASE_URL: {_shown(prev_base)} → {_shown(proxy_url)}")
         if prev_profile != profile:
             changes.append(
                 f"env.TOKENPAK_PROFILE: {prev_profile or '(unset)'} → {profile} "
@@ -997,7 +1006,7 @@ def _apply_cursor(proxy_url: str) -> ApplyResult:
             prev = config.get(k)
             if prev != v:
                 config[k] = v
-                changes.append(f"{k}: {prev or '(unset)'} → {v}")
+                changes.append(f"{k}: {_shown(prev)} → {_shown(v)}")
 
         if not changes:
             existing_bak = _latest_file_backup(settings_path)
@@ -1043,7 +1052,7 @@ def _apply_cline(proxy_url: str) -> ApplyResult:
         error="cline_globalstate_not_writable_externally",
         rollback_cmd=(
             "Set manually: open the Cline panel in VS Code (gear icon) →"
-            f" Provider: Anthropic → Base URL: {proxy_url} → API Key: your own"
+            f" Provider: Anthropic → Base URL: {_url_or_placeholder(proxy_url)} → API Key: your own"
         ),
     )
 
@@ -1088,14 +1097,14 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
                     desired = f"{key}: {val}"
                     if line != desired:
                         lines[i] = desired
-                        changes.append(f"set {key}: {val}")
+                        changes.append(f"set {key}: {_shown(val)}")
                     seen[key] = i
                     break
 
         for key, val in managed_keys.items():
             if key not in seen:
                 lines.append(f"{key}: {val}")
-                changes.append(f"added {key}: {val}")
+                changes.append(f"added {key}: {_shown(val)}")
 
         if not changes:
             existing_bak = _latest_file_backup(conf)
@@ -1310,9 +1319,9 @@ def _preview_claude_code(proxy_url: str) -> str:
         except ValueError as exc:
             return f"  Cannot apply — {exc}"
         current = settings.get("env", {}).get("ANTHROPIC_BASE_URL", "(unset)")
-        return f"  File:  {_settings_path()}\n  env.ANTHROPIC_BASE_URL: {current!r} → {proxy_url!r}"
+        return f"  File:  {_settings_path()}\n  env.ANTHROPIC_BASE_URL: {_shown(current)!r} → {_shown(proxy_url)!r}"
     except Exception:
-        return f"  Will set env.ANTHROPIC_BASE_URL={proxy_url} in Claude Code settings.json"
+        return f"  Will set env.ANTHROPIC_BASE_URL={_shown(proxy_url)} in Claude Code settings.json"
 
 
 def _preview_cursor(proxy_url: str) -> str:
@@ -1333,7 +1342,7 @@ def _preview_cursor(proxy_url: str) -> str:
         _check_cursor_gateway(p, original, receipt, proxy_url)
         config = _json.loads(original) if original is not None else {}
         current = config.get("cursor.general.anthropicBaseUrl", "(unset)")
-        return f"  File:  {p}\n  cursor.general.anthropicBaseUrl: {current!r} → {proxy_url!r}"
+        return f"  File:  {p}\n  cursor.general.anthropicBaseUrl: {_shown(current)!r} → {_shown(proxy_url)!r}"
     except ValueError as exc:
         return f"  Cannot apply — {exc}"
     except Exception:
@@ -1352,13 +1361,13 @@ def _preview_aider(proxy_url: str) -> str:
     except Exception:
         return f"  Will update anthropic-api-base in {conf}"
     if not conf.exists():
-        return f"  Will create {conf} with anthropic-api-base: {proxy_url}"
+        return f"  Will create {conf} with anthropic-api-base: {_shown(proxy_url)}"
     try:
         for line in conf.read_text(encoding="utf-8").splitlines():
             if line.strip().startswith("anthropic-api-base:"):
                 current = line.split(":", 1)[1].strip()
-                return f"  File:  {conf}\n  anthropic-api-base: {current!r} → {proxy_url!r}"
-        return f"  File:  {conf}\n  Will add anthropic-api-base: {proxy_url}"
+                return f"  File:  {conf}\n  anthropic-api-base: {_shown(current)!r} → {_shown(proxy_url)!r}"
+        return f"  File:  {conf}\n  Will add anthropic-api-base: {_shown(proxy_url)}"
     except Exception:
         return f"  Will update anthropic-api-base in {conf}"
 
@@ -1394,8 +1403,8 @@ def _verify_claude_code(proxy_url: str) -> tuple[bool, str]:
         settings = _read_settings()
         got = settings.get("env", {}).get("ANTHROPIC_BASE_URL", "")
         if got == proxy_url:
-            return (True, f"ANTHROPIC_BASE_URL={got} — proxy route active")
-        return (False, f"ANTHROPIC_BASE_URL={got!r} (expected {proxy_url!r})")
+            return (True, f"ANTHROPIC_BASE_URL={_shown(got)} — proxy route active")
+        return (False, f"ANTHROPIC_BASE_URL={_shown(got)!r} (expected {_shown(proxy_url)!r})")
     except Exception as exc:
         return (False, f"verify read failed: {exc}")
 
@@ -1410,8 +1419,11 @@ def _verify_cursor(proxy_url: str) -> tuple[bool, str]:
         config = _json.loads(p.read_text(encoding="utf-8"))
         got = config.get("cursor.general.anthropicBaseUrl", "")
         if got == proxy_url:
-            return (True, f"cursor.general.anthropicBaseUrl={got} — proxy route active")
-        return (False, f"cursor.general.anthropicBaseUrl={got!r} (expected {proxy_url!r})")
+            return (True, f"cursor.general.anthropicBaseUrl={_shown(got)} — proxy route active")
+        return (
+            False,
+            f"cursor.general.anthropicBaseUrl={_shown(got)!r} (expected {_shown(proxy_url)!r})",
+        )
     except Exception as exc:
         return (False, f"verify read failed: {exc}")
 
@@ -1425,8 +1437,11 @@ def _verify_aider(proxy_url: str) -> tuple[bool, str]:
             if line.strip().startswith("anthropic-api-base:"):
                 got = line.split(":", 1)[1].strip()
                 if got == proxy_url:
-                    return (True, f"anthropic-api-base={got} — proxy route active")
-                return (False, f"anthropic-api-base={got!r} (expected {proxy_url!r})")
+                    return (True, f"anthropic-api-base={_shown(got)} — proxy route active")
+                return (
+                    False,
+                    f"anthropic-api-base={_shown(got)!r} (expected {_shown(proxy_url)!r})",
+                )
         return (False, "anthropic-api-base key not found in .aider.conf.yml")
     except Exception as exc:
         return (False, f"verify read failed: {exc}")
@@ -1584,6 +1599,13 @@ def _surgical_revert_claude_code(
             and bak.suffix == ".bak"
             and not {"env", "permissions"}.intersection(current.keys() | original.keys())
         ):
+            if current:
+                # Nothing here is from TokenPak, so every setting is the user's.
+                return ApplyResult(
+                    ok=True,
+                    summary="Kept settings without a TokenPak routing record.",
+                    backup_path=str(bak),
+                )
             if _validated_backup_out is not None and backup_bytes is not None:
                 _validated_backup_out.append((backup_bytes, original))
             return None
@@ -1616,7 +1638,7 @@ def _surgical_revert_claude_code(
                 raise _ModeRecoveryError(
                     f"Backup {d_bak.name} is unavailable; cannot verify {label}."
                 )
-            # R18-B4: Always re-read fresh bytes from disk (never trusting stale
+            # Always re-read fresh bytes from disk (never trusting stale
             # cached backup_bytes) so post-read mutations fail closed before commit.
             fresh_bytes = d_bak.read_bytes()
             if d_stamp == stamp and backup_bytes is not None and fresh_bytes != backup_bytes:
@@ -1638,7 +1660,7 @@ def _surgical_revert_claude_code(
                     f"Post-revert {bad_after} provenance marker is malformed or contradictory; "
                     "refusing automatic revert."
                 )
-            # R18-B4: Revalidate the active revert backup fresh from disk before
+            # Revalidate the active revert backup fresh from disk before
             # creating any pre-retirement backup or committing live settings.json.
             if bak is not None and backup_bytes is not None:
                 if bak.is_symlink() or not bak.is_file() or bak.read_bytes() != backup_bytes:
@@ -1650,9 +1672,9 @@ def _surgical_revert_claude_code(
                 _verify_backup_digest_on_disk(d_stamp, recorded_hash, "OpenAI provenance")
 
         def _ensure_surviving_openai_provenance(target_env: dict[str, Any]) -> None:
-            """Preserve, upgrade (R15-B1/R16-B3/R17-B3), verify (R17-B2), or backfill (R15-B2/R16-B1)."""
+            """Preserve, upgrade, verify, or backfill."""
             if _INSTALLED_OPENAI_ROUTE_KEY in target_env:
-                # R15-B1 / R16-B3 / R17-B3: Upgrade stamp-only pre-R14 OpenAI receipts
+                # Upgrade stamp-only pre-R14 OpenAI receipts
                 # (`route:<o_stamp>`) using ONLY previously recorded verified digest
                 # evidence. If none exists for a nonzero stamp, refuse automatic revert
                 # fail-closed instead of leaving an unverified receipt behind.
@@ -1702,7 +1724,7 @@ def _surgical_revert_claude_code(
                         _verify_backup_digest_on_disk(o_stamp, verified_hash, "OpenAI provenance")
                         target_env[_INSTALLED_OPENAI_ROUTE_KEY] = f"route:{o_stamp}:{verified_hash}"
                     else:
-                        # R17-B2: Verify EVERY surviving nonzero OpenAI digest (both latest
+                        # Verify EVERY surviving nonzero OpenAI digest (both latest
                         # and first in five-field OpenAI route markers) before commit.
                         for d_stamp, recorded_hash in o_ev[1].items():
                             _verify_backup_digest_on_disk(
@@ -1721,7 +1743,7 @@ def _surgical_revert_claude_code(
                 target_env[_INSTALLED_OPENAI_ROUTE_KEY] = "route:0"
                 return
 
-            # R15-B2 / R17-B4: Never bless a Claude-only backup that captured a temporary
+            # Never bless a Claude-only backup that captured a temporary
             # non-empty unrouted OpenAI gateway alongside an active OpenAI receipt. Trace
             # back to the earlier origin so uninstall catches the intermediate snapshot.
             cur_doc = original
@@ -1829,7 +1851,7 @@ def _surgical_revert_claude_code(
                 cur_env[_INSTALLED_MODE_KEY] = preserved_marker
             if isinstance(cur_env, dict):
                 _ensure_surviving_openai_provenance(cur_env)
-            # R16-B2 / R17-B2: Validate combined post-revert receipts and every
+            # Validate combined post-revert receipts and every
             # surviving nonzero digest BEFORE creating any pre-retirement backup
             # or committing live settings.json.
             _validate_post_revert_receipts(current)
@@ -1838,7 +1860,7 @@ def _surgical_revert_claude_code(
                 try:
                     if before_ev is not None and _mode_evidence(current) is None:
                         pre_bak = _backup_settings(target, expected_bytes=expected_bytes)
-                        # R20-B7: Verify pre_bak INSIDE cleanup try so immediate
+                        # Verify pre_bak INSIDE cleanup try so immediate
                         # corruption unlinks pre_bak instead of stranding a corrupt file.
                         _verified_backup_digest(pre_bak, expected_bytes)
 
@@ -1847,7 +1869,7 @@ def _surgical_revert_claude_code(
                         if pre_bak is not None:
                             _verified_backup_digest(pre_bak, expected_bytes)
 
-                    # R19-B4 / R20-B7: Revalidate active backup bytes, surviving OpenAI
+                    # Revalidate active backup bytes, surviving OpenAI
                     # digests, and pre_bak inside the final before_replace callback.
                     _atomic_write_settings(
                         current,
@@ -1905,7 +1927,7 @@ def _surgical_revert_claude_code(
         if not cur_env and "env" not in original:
             current.pop("env", None)
 
-        # R16-B2 / R17-B2 / R19-B4: Validate combined post-revert receipts before
+        # Validate combined post-revert receipts before
         # staging AND revalidate fresh from disk inside the final before_replace callback.
         _validate_post_revert_receipts(current)
 
@@ -1934,6 +1956,11 @@ def _revert_integration(integration: Integration) -> ApplyResult:
         )
     if integration.key in ("continue", "aider", "cursor"):
         from tokenpak._offline_repair import (
+            _custom_record,
+            _revert_owned,
+            _verified,
+        )
+        from tokenpak._offline_repair import (
             _json as _repair_json,
         )
         from tokenpak._offline_repair import (
@@ -1947,10 +1974,6 @@ def _revert_integration(integration: Integration) -> ApplyResult:
         )
         from tokenpak._offline_repair import (
             _read as _repair_read,
-        )
-        from tokenpak._offline_repair import (
-            _revert_owned,
-            _verified,
         )
 
         cursor_target: Optional[Path] = None
@@ -1987,7 +2010,7 @@ def _revert_integration(integration: Integration) -> ApplyResult:
                     if (
                         isinstance(rec_obj, dict)
                         and _repair_json(rec_obj) == rec_bytes
-                        and rec_obj.get("state") in ("installed", "partial", "repairing")
+                        and rec_obj.get("state") in ("installed", "partial", "repairing", "custom")
                     ):
                         cursor_receipt_bak, _ = _repair_original_backup(cursor_target, rec_obj)
                 except (OSError, ValueError, RecursionError):
@@ -2002,6 +2025,9 @@ def _revert_integration(integration: Integration) -> ApplyResult:
                         state = rec.get("state")
                         if state == "installed":
                             _verified("cursor", rec, target=cursor_target)
+                        elif state == "custom":
+                            if _custom_record("cursor", rec_bytes) is None:
+                                raise ValueError("unverified custom receipt")
                         elif state == "restored":
                             current_hash = rec.get("current")
                             if (
@@ -2252,7 +2278,7 @@ def _run_guided_form(integration: Integration, proxy_url: str) -> int:
         print()
         print(f"  ⚠  {integration.label} needs a manual step (auto-apply not available).")
         print()
-        for ln in integration.instructions(proxy_url).splitlines():
+        for ln in integration.instructions(_url_or_placeholder(proxy_url)).splitlines():
             print("  " + ln)
         print()
         print("  Tip: run  tokenpak status  after following the steps above.")
@@ -2552,7 +2578,7 @@ def _render_listing(proxy_url: str) -> str:
     lines: list[str] = [""]
     lines.append("  TOKENPAK integrate")
     lines.append("  " + "─" * 40)
-    lines.append(f"  Proxy URL  {proxy_url}")
+    lines.append(f"  Proxy URL  {_shown(proxy_url)}")
     lines.append("")
 
     clients = [i for i in INTEGRATIONS if i.kind == "client"]
@@ -2626,7 +2652,7 @@ def _render_one(integration: Integration, proxy_url: str) -> str:
     else:
         lines.append("  Detected   (not installed on this host — instructions below still apply)")
     lines.append("")
-    for ln in integration.instructions(proxy_url).splitlines():
+    for ln in integration.instructions(_url_or_placeholder(proxy_url)).splitlines():
         lines.append("  " + ln)
     lines.append("")
     lines.append("  After setup, verify with:  tokenpak status")

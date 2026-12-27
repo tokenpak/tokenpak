@@ -49,6 +49,12 @@ from tokenpak.core import shared_json
 _SKIP_TOOL_SCHEMA_NORMALIZE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "tokenpak_skip_tool_schema_normalize", default=False
 )
+_ACTIVE_ROUTE: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "tokenpak_capsule_active_route", default="sdk"
+)
+_BYTE_EXACT_REQUEST: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "tokenpak_capsule_byte_exact", default=False
+)
 
 if TYPE_CHECKING:
     from .server import PipelineTrace, StageTrace
@@ -148,12 +154,15 @@ def capsule_request_hook(
             stage.details["skip_reason"] = "disabled"
             trace.stages.append(stage)
 
-        # ── Tool schema normalization (skipped when server.py gates it independently) ──
-        if not _SKIP_TOOL_SCHEMA_NORMALIZE.get():
+        # ── Tool schema normalization (skipped when server.py gates it independently
+        #    or when the caller classified the request as byte-exact) ──
+        if not _SKIP_TOOL_SCHEMA_NORMALIZE.get() and not _BYTE_EXACT_REQUEST.get():
             try:
-                from tokenpak.proxy.tool_schema_registry import get_registry as _get_registry
+                from . import _sdk_transforms
 
-                body, _schema_changed = _get_registry().normalize_request(body)
+                body, _schema_changed = _sdk_transforms.normalize(
+                    body, _sdk_transforms.configured(_ACTIVE_ROUTE.get())
+                )
             except Exception as _exc:
                 logger.debug("tool_schema_registry: normalization skipped (%s)", _exc)
 
@@ -209,12 +218,15 @@ def capsule_request_hook(
 
     # ── Tool schema normalization (Poison 3: freeze schemas for cache stability) ──
     # Normalize tool schemas to bit-for-byte identical bytes on every request
-    # unless the caller gates Transform.TOOL_SCHEMA_NORMALIZE independently.
-    if not _SKIP_TOOL_SCHEMA_NORMALIZE.get():
+    # unless the caller gates Transform.TOOL_SCHEMA_NORMALIZE independently or
+    # classified the request as byte-exact (Claude Code / OAuth / transparent).
+    if not _SKIP_TOOL_SCHEMA_NORMALIZE.get() and not _BYTE_EXACT_REQUEST.get():
         try:
-            from tokenpak.proxy.tool_schema_registry import get_registry as _get_registry
+            from . import _sdk_transforms
 
-            body, _schema_changed = _get_registry().normalize_request(body)
+            body, _schema_changed = _sdk_transforms.normalize(
+                body, _sdk_transforms.configured(_ACTIVE_ROUTE.get())
+            )
             if _schema_changed:
                 sent_tokens = _estimate_tokens(body)
         except Exception as _exc:

@@ -14,6 +14,8 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+from ._paths import LEGACY_DIRNAME
+
 __all__: list[str] = []
 
 _CLIENTS = {
@@ -149,7 +151,7 @@ def cursor_settings_path() -> Path | None:
             continue
         if not any(os.path.samestat(info, parent_info) for info, _ in existing_dirs):
             existing_dirs.append((parent_info, candidate))
-        receipt = candidate.with_name(candidate.name + ".tokenpak-repair.json")
+        receipt = candidate.with_name(candidate.name + ".tpk-repair.json")
         has_cfg = _checked(candidate) is not None
         has_receipt = _checked(receipt) is not None
         if has_cfg or has_receipt:
@@ -390,7 +392,7 @@ def inventory() -> dict:
     try:
         cursor_cfg = cursor_settings_path()
         if cursor_cfg is not None:
-            cursor_receipt = cursor_cfg.with_name(cursor_cfg.name + ".tokenpak-repair.json")
+            cursor_receipt = cursor_cfg.with_name(cursor_cfg.name + ".tpk-repair.json")
             if _checked(cursor_cfg) or _checked(cursor_receipt):
                 if "cursor" not in checks:
                     checks.append("cursor")
@@ -399,7 +401,7 @@ def inventory() -> dict:
             checks.append("cursor")
         if "indirect_client_settings" not in limits:
             limits.append("indirect_client_settings")
-    locations = {"canonical": root / ".tpk", "legacy": root / ".tokenpak"}
+    locations = {"canonical": root / ".tpk", "legacy": root / LEGACY_DIRNAME}
     selected = os.environ.get("TOKENPAK_HOME", "").strip()
     if selected:
         path = Path(selected)

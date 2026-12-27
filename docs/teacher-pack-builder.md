@@ -1,26 +1,20 @@
 # Teacher Pack Builder
 
-`tokenpak teacher` auto-generates deterministic intent→context recipes from known source trees and CLI command surfaces.
+The recipe generator runs from a source checkout with TokenPak installed.
+Review the input trees at `~/.tokenpak/vault` and `~/.tokenpak/commands`
+before running it. The script selects those paths explicitly.
 
-## Commands
-
-```bash
-tokenpak teacher generate
-tokenpak teacher validate
-```
-
-### Repeatable script path
+From the repository root, check the active CLI version and run the generator in the project's Python environment.
 
 ```bash
-python3 scripts/generate_teacher_recipes.py
+tokenpak --version
+python scripts/generate_teacher_recipes.py
 ```
 
-## Output
+The script writes two files under `~/.tokenpak/teacher-output/<version>/`.
 
-Versioned output is written to:
-
-- `~/Projects/tokenpak/recipes/context/<version>/intent_recipes.json`
-- `~/Projects/tokenpak/recipes/context/<version>/validation_report.json`
+- `intent_recipes.json` lists the generated recipes.
+- `validation_report.json` records the results of the validation checks.
 
 Each recipe contains:
 
@@ -39,6 +33,6 @@ Validation report includes:
 ## Governance / review workflow
 
 1. Regenerate when vault structure, frontmatter conventions, or command intents change.
-2. Review git diff for `recipes/context/<version>/` artifacts.
+2. Compare the generated files with the last reviewed version before sharing them.
 3. Block publish if validation summary reports non-zero stale refs or missing sources.
 4. Keep generator inputs deterministic (stable source roots + sorted traversal) to prevent drift.

@@ -59,14 +59,13 @@
       "tokenpak/proxy/tokenpak_guard/replay.py": 1,
       "tokenpak/proxy/tokenpak_guard/usage_anchor.py": 1,
       "tokenpak/sdk/client.py": 10,
-      "tokenpak/services/optimization/attribution_stage.py": 2,
+      "tokenpak/services/optimization/attribution_stage.py": 1,
       "tokenpak/services/optimization/cache_policy.py": 1,
       "tokenpak/services/optimization/cache_trace.py": 1,
-      "tokenpak/services/optimization/contract_builder.py": 1,
       "tokenpak/services/optimization/trace.py": 3,
       "tokenpak/services/providers/__init__.py": 1,
       "tokenpak/services/providers/_registry.py": 1,
-      "tokenpak/telemetry/savings.py": 2,
+      "tokenpak/telemetry/savings.py": 1,
       "tokenpak/vault/pak_adapter.py": 2,
       "tokenpak/version.json": 1
     }

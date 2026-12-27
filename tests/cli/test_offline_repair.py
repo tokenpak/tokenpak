@@ -6,11 +6,13 @@ from __future__ import annotations
 import json
 import os
 import socket
+import stat
 import subprocess
 from argparse import Namespace
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tokenpak import _offline_repair as repair
 from tokenpak.cli.commands import integrate
@@ -531,12 +533,215 @@ def test_unverified_route_without_backup_is_not_reported_as_reverted(home, clien
 
 
 @pytest.mark.parametrize("client", CALLS)
-def test_guided_custom_address_requires_manual_review(home, client, monkeypatch, capsys):
+def test_guided_custom_address_names_its_undo(home, client, monkeypatch, capsys):
     monkeypatch.setattr(integrate, "_tty_confirm", lambda *a, **kw: True)
     assert integrate._run_guided_form(integrate._find(client), "https://custom.invalid") == 0
     output = capsys.readouterr().out
-    assert "--revert" not in output and "cp " not in output
-    assert "manual" in output.lower()
+    assert f"tokenpak integrate {client} --revert" in output and "cp " not in output
+
+
+_CUSTOM = "https://custom.invalid/DEMO_SECRET"
+
+
+# The custom address cases run for all three clients.
+_FILES = FILES | {"cursor": b'{"editor.fontSize": 14}\n'}
+_CALLS = CALLS | {"cursor": integrate._apply_cursor}
+
+
+@pytest.fixture
+def home3(home, monkeypatch):
+    path = home / "Cursor" / "User" / "settings.json"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(_FILES["cursor"])
+    monkeypatch.setattr(integrate, "_cursor_settings_path", lambda: path)
+    monkeypatch.setattr(repair, "_cursor_settings_path", lambda: path)
+    return home
+
+
+def _undo(client):
+    args = Namespace(client=client, apply=False, all=False, revert=True, proxy_url=URL)
+    return integrate.run_integrate(args)
+
+
+@pytest.mark.parametrize("client", _CALLS)
+@pytest.mark.parametrize("earlier", ["file", "none", "local"])
+def test_a_custom_address_can_be_undone_and_is_not_stored_or_shown(home3, client, earlier, capsys):
+    target, receipt = repair._paths(client)
+    if earlier == "none":
+        target.unlink()
+    elif earlier == "local":
+        assert _CALLS[client](URL).ok
+    args = Namespace(client=client, apply=True, all=False, revert=False, proxy_url=_CUSTOM)
+    assert integrate.run_integrate(args) == 0
+    assert _CUSTOM.encode() in target.read_bytes()
+    assert (
+        b"DEMO_SECRET" not in receipt.read_bytes() and b"custom.invalid" not in receipt.read_bytes()
+    )
+    assert repair._inspect(client)["status"] == "unverified"
+    assert _undo(client) == 0
+    empty = b"" if client == "aider" else b"{}\n"
+    restored = target.read_bytes()
+    assert restored == (empty if earlier == "none" else _FILES[client])
+    assert "DEMO_SECRET" not in capsys.readouterr().out
+    assert _undo(client) == 0 and target.read_bytes() == restored
+
+
+@pytest.mark.parametrize("client", _CALLS)
+@pytest.mark.parametrize("damage", ["backup", "receipt", "other-gateway", "one-address"])
+def test_an_undo_of_a_custom_address_overwrites_no_change(home3, client, damage):
+    target, receipt = repair._paths(client)
+    assert _CALLS[client](_CUSTOM).ok
+    record = json.loads(receipt.read_bytes())
+    if damage == "backup":
+        target.with_name(record["backup"]).write_bytes(b"other")
+    elif damage == "receipt":
+        receipt.write_bytes(repair._json(dict(record, unrelated="mine")))
+    else:
+        changed = -1 if damage == "other-gateway" else 1
+        target.write_bytes(target.read_bytes().replace(b"custom.invalid", b"mine.invalid", changed))
+    before = snapshot(home3)
+    assert _undo(client) == 1
+    assert snapshot(home3) == before
+
+
+def _edit(client, raw):
+    """Change an unrelated setting, as the client or the user does it."""
+    if client == "aider":
+        return raw + b"dark-mode: true\n"
+    return (json.dumps({**json.loads(raw), "later": 1}, indent=4) + "\n").encode()
+
+
+@pytest.mark.parametrize("client", _CALLS)
+@pytest.mark.parametrize("address", [_CUSTOM, "https://custom.invalid/", "http://10.0.0.5:8766"])
+def test_an_undo_of_a_custom_address_keeps_later_changes(home3, client, address):
+    target, receipt = repair._paths(client)
+    assert _CALLS[client](address).ok
+    target.write_bytes(_edit(client, target.read_bytes()))
+    assert _undo(client) == 0
+    after, original = target.read_bytes(), _FILES[client]
+    if client == "aider":
+        assert after == _edit(client, original)
+    else:
+        assert json.loads(after) == {**json.loads(original), "later": 1}
+    assert _undo(client) == 0 and target.read_bytes() == after
+
+
+@pytest.mark.parametrize("client", _CALLS)
+@pytest.mark.parametrize("edited", [False, True])
+def test_a_custom_address_can_be_applied_again(home3, client, edited):
+    target, _ = repair._paths(client)
+    assert _CALLS[client](_CUSTOM).ok
+    if edited:
+        target.write_bytes(_edit(client, target.read_bytes()))
+    before = snapshot(home3)
+    again = _CALLS[client](_CUSTOM)
+    assert again.ok and not again.changes
+    assert snapshot(home3) == before
+    other = _CALLS[client]("https://other.invalid")
+    if edited:  # One undo keeps the edit, then the other address goes in.
+        assert not other.ok and "--revert" in other.error + other.summary
+        assert target.read_bytes() == before[target]
+        assert _undo(client) == 0 and _CALLS[client]("https://other.invalid").ok
+    else:
+        assert other.ok
+    assert _undo(client) == 0
+    after = target.read_bytes()
+    assert b"other.invalid" not in after and b"custom.invalid" not in after
+    assert edited or target.read_bytes() == _FILES[client]
+
+
+@pytest.mark.parametrize("client", _CALLS)
+@pytest.mark.parametrize("address", [URL, _CUSTOM])
+def test_an_edit_after_an_undo_does_not_stop_the_next_installation(home3, client, address):
+    target, _ = repair._paths(client)
+    assert _CALLS[client](address).ok and _undo(client) == 0
+    edited = _edit(client, target.read_bytes())
+    target.write_bytes(edited)
+    assert _undo(client) == 0 and target.read_bytes() == edited
+    assert _CALLS[client](address).ok and _undo(client) == 0
+    assert target.read_bytes() == edited
+
+
+@pytest.mark.parametrize("client", _CALLS)
+@pytest.mark.parametrize("address", [URL, _CUSTOM])
+def test_settings_removed_after_an_undo_can_be_installed_again(home3, client, address):
+    target, _ = repair._paths(client)
+    assert _CALLS[client](address).ok and _undo(client) == 0
+    target.unlink()
+    assert _CALLS[client](address).ok and address.encode() in target.read_bytes()
+    assert _undo(client) == 0 and address.encode() not in target.read_bytes()
+
+
+_AIDER_LISTS = b"""---
+read: [CONVENTIONS.md, "a: b.md"]  # mine
+lint-cmd:
+- "python: ruff check"
+  # openai-api-base: a comment
+- 'js: eslint'
+alias:
+    - "fast:gpt-4o"
+file: [
+one.md,
+two.md
+]
+notes: |
+  openai-api-base: a text
+set-env: {A: "1"}
+"""
+
+
+@pytest.mark.parametrize("address", [URL, _CUSTOM])
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_lists_and_texts_of_aider_stay(home3, address, newline, when):
+    """``read: [CONVENTIONS.md]`` is a usual setting of a project."""
+    target, _ = repair._paths("aider")
+    lists = _AIDER_LISTS.replace(b"\n", newline)
+    start = lists if when == "before" else b"model: gpt-4o" + newline
+    target.write_bytes(start)
+    assert integrate._apply_aider(address).ok
+    if when == "after":
+        lists = lists.replace(b"---" + newline, b"")
+        target.write_bytes(target.read_bytes() + lists)
+    settings = yaml.safe_load(target.read_bytes())
+    assert settings["anthropic-api-base"] == address
+    assert settings["openai-api-base"] == f"{address}/v1"
+    assert _undo("aider") == 0
+    assert target.read_bytes() == (start if when == "before" else start + lists)
+
+
+@pytest.mark.parametrize("client", _CALLS)
+@pytest.mark.parametrize("address", [URL, _CUSTOM])
+def test_an_undo_gives_no_right_to_a_later_gateway_of_the_user(home3, client, address):
+    target, _ = repair._paths(client)
+    assert _CALLS[client](address).ok and _undo(client) == 0
+    target.write_bytes(repair.installed(client, target.read_bytes(), "https://mine.invalid"))
+    before = snapshot(home3)
+    assert not _CALLS[client](address).ok
+    assert _undo(client) == 1
+    assert snapshot(home3) == before
+
+
+@pytest.mark.parametrize("client", _CALLS)
+@pytest.mark.parametrize("edited", [False, True])
+def test_an_interrupted_undo_of_a_custom_address_can_finish(home3, client, monkeypatch, edited):
+    target, receipt = repair._paths(client)
+    assert _CALLS[client](_CUSTOM).ok
+    if edited:
+        target.write_bytes(_edit(client, target.read_bytes()))
+    original = repair._replace
+
+    def fail_receipt(path, *args):
+        if path == receipt:
+            raise OSError("interrupted")
+        original(path, *args)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(repair, "_replace", fail_receipt)
+        assert _undo(client) == 1
+    after = target.read_bytes()
+    assert b"custom.invalid" not in after and (edited or after == _FILES[client])
+    assert _undo(client) == 0 and target.read_bytes() == after
 
 
 @pytest.mark.parametrize("client", CALLS)
@@ -571,7 +776,8 @@ def test_evidence_rechecked_after_settings_flush(home, client, monkeypatch, oper
     def edit(fd):
         nonlocal count
         fsync(fd)
-        count += 1
+        # Only POSIX also flushes the folder after each replacement.
+        count += not stat.S_ISDIR(os.fstat(fd).st_mode)
         if count == 2:
             to_edit.write_bytes(b"unrelated edit")
 
