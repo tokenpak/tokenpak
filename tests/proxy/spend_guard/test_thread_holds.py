@@ -380,6 +380,41 @@ def test_a_used_reply_releases_no_other_hold(client, late, upgraded):
     assert (len(c.sent), c.status()[other]) == (before + 1, "consumed")
 
 
+@pytest.mark.parametrize("late", [False, True], ids=["live", "late"])
+def test_an_earlier_version_still_knows_a_used_answer_after_a_rollback(client, late):
+    """It looks for the records that 1.38.0 itself wrote for the same answer."""
+    session = f"answered-{'late' if late else 'live'}"
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.executescript(PUBLISHED.read_text(encoding="utf-8"))
+        find = "SELECT scope_key, reply_hash FROM expired_approval_uses WHERE reply_hash LIKE 'reply:%'"
+        written = set(conn.execute(find))
+    c = client("codex_responses")
+    c.session = session
+    c.hold(A)
+    if late:
+        c.expire()
+    assert c.answer(A, "yes").status_code == 200
+    with closing(sqlite3.connect(c.rig.dir / "guard.db")) as conn:
+        found = set(conn.execute(find))
+    ((key, _), *_) = found
+    known = {row for row in written if row[0] == key}
+    assert len(known) == 2 and known < found
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["live", "late"])
+def test_the_record_for_an_earlier_version_counts_for_no_unnamed_client(client, late):
+    """An unnamed "yes" answers its own hold after the same "yes" of a named thread."""
+    c = client("codex_responses")
+    for headers in (c.named(A), c.named()):
+        asked = c.body(f"Question {len(c.sent)}", large=f"x{len(c.sent)}")
+        held = _error(c.post(asked, headers))["pending_id"]
+        if late:
+            c.expire()
+        before = len(c.sent)
+        assert c.post(c.body("yes"), headers).status_code == 200
+        assert (len(c.sent), c.status()[held]) == (before + 1, "consumed")
+
+
 #: Which thread can answer a hold, by the thread of the hold.
 OWNERS = {"named": A, "session": LEAD, "none": None, "published": A}
 
