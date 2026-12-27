@@ -74,6 +74,8 @@ def _grant_key(key: str) -> str:
 #: thread of the agent that asks in ``thread-id``. A hold keeps it with its other headers.
 #: ``Turn.conversation`` is something else: the ``conversation`` field in the body.
 THREAD_HEADER = "thread-id"
+#: The keys of a reply and of that reply with its question: for its thread, and without one.
+_Answer = tuple[tuple[str, str], tuple[str, str]]
 _THREAD_RE = re.compile(r"[!-+\--~]{1,256}")  # Printable, without space or comma.
 
 
@@ -517,7 +519,7 @@ class ContextApprovals:
     def _answered_another(conn: sqlite3.Connection, key: str, answer: tuple[str, str]) -> bool:
         found = conn.execute(
             "SELECT reply_hash FROM expired_approval_uses "
-            "WHERE scope_key = ? AND reply_hash IN (?, ?)",
+            "WHERE scope_key = ? AND reply_hash IN (?, ?) AND used_at > 0",
             (key, *answer),
         ).fetchall()
         return [row[0] for row in found] == [answer[0]]
@@ -532,12 +534,19 @@ class ContextApprovals:
         with self._connect() as conn:
             return self._answered_another(conn, key, answer)
 
-    def _record_answer(self, conn: sqlite3.Connection, key: str, answer: tuple[str, str]) -> None:
-        if self._answered_another(conn, key, answer):
-            raise ReplyClaimLost(answer[0])
+    def _record_answer(self, conn: sqlite3.Connection, key: str, answer: _Answer) -> None:
+        """Record the answer of a thread, and at the time 0 as an earlier version reads it.
+
+        That version knows no thread and reads no time, so after a rollback the reply
+        stays used. This version skips the time 0, so the threads stay apart.
+        """
+        own, plain = answer
+        if self._answered_another(conn, key, own):
+            raise ReplyClaimLost(own[0])
         conn.executemany(
-            "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
-            [(key, name, time.time()) for name in answer],
+            "INSERT INTO expired_approval_uses VALUES (?, ?, ?) ON CONFLICT "
+            "DO UPDATE SET used_at = max(used_at, excluded.used_at)",
+            [(key, name, 0) for name in plain] + [(key, name, time.time()) for name in own],
         )
 
     def claim_reply(self, key: str, reply_hash: str) -> bool:
@@ -561,7 +570,7 @@ class ContextApprovals:
         risk: RiskEstimate | None = None,
         grant_turn: str = "",
         session_scope_key: str = "",
-        answer: tuple[str, str] | None = None,
+        answer: _Answer | None = None,
     ) -> bool:
         """Consume a live (unexpired) hold, claim ``reply_hash``, and optionally save a grant atomically.
 
@@ -627,7 +636,7 @@ class ContextApprovals:
         tip: TIPDirective | None = None,
         risk: RiskEstimate | None = None,
         session_scope_key: str = "",
-        answer: tuple[str, str] | None = None,
+        answer: _Answer | None = None,
     ) -> bool:
         """Consume an expired hold, its approval(s), and optional persistent grant atomically."""
         from .pending import HoldDataError, _is_finite_ts, _row_to_pending, _transfer_recorded
