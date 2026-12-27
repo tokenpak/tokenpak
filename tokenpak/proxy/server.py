@@ -3395,8 +3395,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _pre_codex_resolved = False
         _target_is_https_early = urlparse(target_url).scheme.lower() == "https"
         _from_web_page_early = _is_from_web_page(self.headers)
+        # A name selects the provider and its own key. The credential router selects by
+        # host, so it could send a stored sign-in to the API of a named provider.
+        _router_may_select = _named is None or _named.subscription
         if not _custom_name and _target_is_https_early and not _from_web_page_early:
-            if _creds_router_inject is _creds_injection_mod.maybe_inject:
+            if _router_may_select and _creds_router_inject is _creds_injection_mod.maybe_inject:
                 _pre_resolved_router_cred = _creds_injection_mod._resolve_for_request(
                     target_url, _effective_plan_headers
                 )
@@ -5353,7 +5356,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # plain-HTTP target never receives a router-selected credential.
         _target_is_https = parsed.scheme.lower() == "https"
         _router_injected = False
-        if not _is_custom_route and _target_is_https and not _from_web_page:
+        if _router_may_select and not _is_custom_route and _target_is_https and not _from_web_page:
             try:
                 _prov_kw = (
                     {"provenance_callback": self._guard_accounting.record_credential_kind}

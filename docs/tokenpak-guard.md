@@ -234,7 +234,7 @@ A hold and its approval belong to the route of the request. This includes a
 
 - A `yes` through another route sends nothing, and the held request still waits.
 - An `allow=15m` or `allow=session` approval counts for one endpoint of one provider name, or for the
-  URLs without a name. The other ones ask again.
+  URLs without a name. The other ones ask again, and so does a name that gets another address.
 - A directive that is used is used for every URL.
 - `no` and `[TPK: cancel]` work through every URL.
 

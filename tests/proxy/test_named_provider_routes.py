@@ -18,6 +18,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tokenpak.creds.model import KIND_OAUTH, REFRESH_NONE, Credential
 from tokenpak.proxy import _named_routes, server, tokenpak_guard
 from tokenpak.proxy.custom_providers import CustomProvider
 from tokenpak.proxy.router import ProviderRouter
@@ -335,6 +336,25 @@ def test_a_placeholder_is_no_credential(proxy, monkeypatch):
     assert len(proxy.received) == 3
 
 
+def test_the_credential_router_adds_no_stored_sign_in(proxy, monkeypatch):
+    """It selects by host, and a Codex sign-in also names the host of the API."""
+    stored = Credential(
+        "codex", "openai", KIND_OAUTH, "test", "codex-cli", REFRESH_NONE, secret_ref="codex"
+    )
+    monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "1")
+    monkeypatch.setattr("tokenpak.creds.router.discover_all", lambda: [stored])
+    monkeypatch.setattr("tokenpak.creds.router.load_rules", list)
+    monkeypatch.setattr("tokenpak.creds.providers.resolve_secret", lambda _: "stored-sign-in")
+    selected = {"Authorization": "Bearer tokenpak", "X-Tokenpak-Credential": "codex"}
+    body = {"model": "gpt-4o", "input": "hi"}
+    assert _send(proxy, "/p/openai/v1/responses", body, selected)[0] == 401
+    assert _send(proxy, "/p/openai/v1/models", None, selected, "GET")[0] == 200
+    assert [request.headers.get("authorization") for request in proxy.received] == [None]
+    # The same request without a name gets it, so the router did have it to give.
+    assert _send(proxy, "/v1/responses", body, selected)[0] == 200
+    assert proxy.received[1].headers["authorization"] == "Bearer stored-sign-in"
+
+
 # ── What the guard decides ───────────────────────────────────────────────────
 
 #: What a caller can say about itself. None of it is proof, so none of it counts.
@@ -418,6 +438,29 @@ def test_another_endpoint_of_the_provider_does_not_use_a_saved_approval(proxy, g
     assert _rows(tmp_path, left) == before
 
 
+@pytest.mark.parametrize("state", ["saved", "due", "swept"])
+def test_an_approval_does_not_follow_a_name_to_another_address(proxy, tmp_path, state):
+    """The owner gives the name another address and starts the proxy again."""
+    path, more = "/p/west/v1/chat/completions", _chat("more " + _LONG)
+    _configure(proxy, _custom("west", "https://a.example.com/v1"))
+    assert _send(proxy, path, _chat(_LONG), _BEARER)[0] == 402
+    if state == "saved":
+        assert _send(proxy, path, _chat("[TPK: allow=session] go"), _BEARER)[0] == 200
+        assert _send(proxy, path, more, _BEARER)[0] == 200
+    else:
+        _expire(tmp_path, state == "swept")
+        more = {**_chat(), "messages": _late_reply()["messages"]}
+    before = _sent(proxy)
+    _configure(proxy, _custom("west", "https://b.example.com/v1"))
+    assert _send(proxy, path, more, _BEARER)[0] == 402
+    assert _sent(proxy) == before
+    # The new address has a hold of its own now. The old one still has its approval.
+    _rows(tmp_path, "DELETE FROM pending_requests WHERE rowid > 1")
+    _configure(proxy, _custom("west", "https://a.example.com/v1"))
+    assert _send(proxy, path, more, _BEARER)[0] == 200
+    assert {httpx.URL(url).host for url in _sent(proxy)} == {"a.example.com"}
+
+
 def test_the_saved_approval_counts_on_its_own_url_until_a_cancel_anywhere(proxy, tmp_path):
     _hold(proxy, _NAMED)
     assert _send(proxy, _NAMED, _claude("[TPK: allow=session] go"), _CLAUDE)[0] == 200
@@ -472,7 +515,10 @@ def test_a_late_reply_approves_on_its_own_url_only(proxy, guard, tmp_path, held,
 
 
 @pytest.mark.parametrize("state", ["due", "swept", "swept-before"])
-@pytest.mark.parametrize("damage", ["changed", "[]", "[5]", '{"0": 1}', '"text"', "[[]]"])
+@pytest.mark.parametrize(
+    "damage",
+    ["changed", "[]", "[5]", '{"0": 1}', '"text"', "[[]]", '["changed"]', '["/x/#00"]', '["", ""]'],
+)
 @pytest.mark.parametrize("path", [_ROOT, _NAMED])
 def test_a_damaged_route_approves_no_late_reply(proxy, tmp_path, damage, state, path):
     _hold(proxy, path)
@@ -512,6 +558,7 @@ def test_the_limit_for_background_agents_counts_a_named_route(proxy, monkeypatch
     # ``west`` can have an address that ends in ``/v1``: the first of its paths is
     # then the same endpoint as ``/v1/messages``.
     others = ["/p/west/messages", "/p/west/v1/%6dessages", "/p/west/api/v1/messages?beta=true"]
+    others += ["/" + _NAMED, "//" + _ROOT]  # The worker gets each with one slash.
     for path in (_ROOT, _NAMED, *others, "/p/openai/v1/chat/completions"):
         with closing(socket.create_connection(("127.0.0.1", proxy.port), timeout=10)) as client:
             head = f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Probe: {path}\r\n"
