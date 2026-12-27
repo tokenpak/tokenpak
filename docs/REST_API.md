@@ -634,7 +634,8 @@ Upper and lower case are equal in a name. The proxy reads the names when it star
   none, and TokenPak uses the key in its `api_key_env`. A client that needs some value can send
   `tokenpak`; the proxy removes it. `openai` never uses a ChatGPT sign-in that is stored on the computer.
 - **Paths.** The rules for paths such as `/v1/files` also apply below a name. Local endpoints, such as
-  `/health` or `/v1/messages/forecast`, have no name in front of them.
+  `/health` or `/v1/messages/forecast`, have no name in front of them. A path with a percent-encoded
+  character gets a `404`.
 - **Spending approvals.** A name changes no limit. See
   [Another URL for the same session](tokenpak-guard.md#another-url-for-the-same-session).
 

@@ -1255,7 +1255,7 @@ class _ThreadedHTTPServer(HTTPServer):
             first_line = peeked.split(b"\r\n", 1)[0]
             parts = first_line.split(b" ", 2)
             path = parts[1].decode("latin-1", "ignore") if len(parts) > 1 else ""
-            if not _named_routes.path_below(path).startswith("/v1/messages"):
+            if not _named_routes.is_messages(path):
                 # Only model-endpoint requests are classified from the full
                 # header block; everything else needs just the request line.
                 return peeked
@@ -1304,7 +1304,7 @@ class _ThreadedHTTPServer(HTTPServer):
             or path.startswith("/pak/v1/")
         )
         managed = False
-        if not control and _named_routes.path_below(path).startswith("/v1/messages"):
+        if not control and _named_routes.is_messages(path):
             from tokenpak.proxy.tokenpak_guard.classifier import MANAGED, classify
 
             headers = {}

@@ -7,6 +7,7 @@ and a used directive keep their meaning when the client changes the URL.
 
 from __future__ import annotations
 
+import http.client
 import json
 import socket
 import sqlite3
@@ -20,6 +21,7 @@ import pytest
 from tokenpak.proxy import _named_routes, server, tokenpak_guard
 from tokenpak.proxy.custom_providers import CustomProvider
 from tokenpak.proxy.router import ProviderRouter
+from tokenpak.proxy.tokenpak_guard.pending import PendingStore
 
 _LONG = "word " * 16_000
 _KEY = "sk-" + "ant-api03-" + "synthetic"
@@ -230,6 +232,11 @@ def test_a_host_header_of_another_provider_is_refused(proxy, monkeypatch):
         ("OPTIONS", "/p/openai/v1/responses", 405),
         ("POST", "/p/openai/v1/messages", 400),
         ("POST", "/p/openai/v1/%2e%2e/chat/completions", 404),
+        # No client has to encode these. The router and the provider could read them apart.
+        ("POST", "/p/openai/v1/%72esponses", 404),
+        ("POST", "/p/openai/v1/chat/%63ompletions", 404),
+        ("POST", "/p/openai/v1/%2572esponses", 404),
+        ("GET", "/p/openai/v1/models/ft%3Agpt-4o", 404),
         ("POST", "/p/openai//evil.test/v1/chat/completions", 404),
         ("POST", "/p/anthropic/v1/messages/forecast", 404),
     ],
@@ -284,6 +291,26 @@ def test_two_credentials_are_refused(proxy, monkeypatch, path, headers):
     status, error = _send(proxy, path, _claude("hi"), headers)
     assert (status, error["type"], proxy.received) == (400, "ambiguous_credential", [])
     assert "second" not in error["message"] and "another-one" not in error["message"]
+
+
+def test_a_placeholder_does_not_hide_a_second_line_with_a_key(proxy, monkeypatch):
+    monkeypatch.setenv("NAMED_WEST", "west-key")
+    _configure(proxy, _custom("west", "https://gw.example.com/v1", "NAMED_WEST"))
+    for name in ("x-api-key", "Authorization"):
+        for values in (("tokenpak", "client-key"), ("client-key", "tokenpak")):
+            connection = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=20)
+            with closing(connection):
+                body = json.dumps(_chat()).encode()
+                connection.putrequest("POST", "/p/west/v1/chat/completions")
+                connection.putheader("Content-Length", str(len(body)))
+                for value in values:
+                    connection.putheader(name, value)
+                connection.endheaders(body)
+                response = connection.getresponse()
+                error = json.loads(response.read())["error"]
+            assert (response.status, error["type"]) == (400, "duplicate_credential_header")
+            assert "client-key" not in json.dumps(error)
+    assert proxy.received == []
 
 
 def test_a_placeholder_is_no_credential(proxy, monkeypatch):
@@ -372,6 +399,25 @@ def test_another_url_does_not_use_a_saved_approval(proxy, guard, tmp_path, held,
     assert len(proxy.received) == 1
 
 
+def test_another_endpoint_of_the_provider_does_not_use_a_saved_approval(proxy, guard, tmp_path):
+    _configure(
+        proxy,
+        urls={"openai-chat": "https://chat.test", "openai-responses": "https://responses.test"},
+    )
+    chat, responses = "/p/openai/v1/chat/completions", "/p/openai/v1/responses"
+    assert _send(proxy, chat, _chat(_LONG), _BEARER)[0] == 402
+    assert _send(proxy, chat, _chat("[TPK: allow=session max=$5] go"), _BEARER)[0] == 200
+    # A query is no other endpoint.
+    assert _send(proxy, f"{chat}?trace=1", _chat("more " + _LONG), _BEARER)[0] == 200
+    left = "SELECT remaining_cost FROM context_approvals"
+    before = _rows(tmp_path, left)
+    assert len(before) == 1
+    other = {"model": "gpt-4o", "input": "more " + _LONG}
+    assert _send(proxy, responses, other, _BEARER)[0] == 402
+    assert {httpx.URL(url).host for url in _sent(proxy)} == {"chat.test"}
+    assert _rows(tmp_path, left) == before
+
+
 def test_the_saved_approval_counts_on_its_own_url_until_a_cancel_anywhere(proxy, tmp_path):
     _hold(proxy, _NAMED)
     assert _send(proxy, _NAMED, _claude("[TPK: allow=session] go"), _CLAUDE)[0] == 200
@@ -390,19 +436,56 @@ def test_a_used_directive_is_used_on_every_url(proxy, tmp_path):
     assert len(proxy.received) == 1
 
 
-@pytest.mark.parametrize(("held", "other"), [(_ROOT, _NAMED), (_NAMED, _ROOT)])
-def test_a_late_reply_approves_on_its_own_url_only(proxy, guard, tmp_path, held, other):
-    _hold(proxy, held)
-    _rows(tmp_path, f"UPDATE pending_requests SET expires_at = {time.time() - 5}")
+def _late_reply() -> dict[str, Any]:
     late = _claude(_LONG)
     late["messages"] += [
         {"role": "assistant", "content": "The request is held. Proceed?"},
         {"role": "user", "content": "yes"},
     ]
+    return late
+
+
+def _expire(tmp_path, swept: bool) -> None:
+    _rows(tmp_path, f"UPDATE pending_requests SET expires_at = {time.time() - 5}")
+    if swept:
+        assert PendingStore(str(tmp_path / "guard.db")).expire_old() == 1
+
+
+@pytest.mark.parametrize("swept", [False, True], ids=["due", "swept"])
+@pytest.mark.parametrize(
+    ("held", "other"),
+    [(_ROOT, _NAMED), (_NAMED, _ROOT), (_NAMED, "/p/anthropic/v1/messages/")],
+)
+def test_a_late_reply_approves_on_its_own_url_only(proxy, guard, tmp_path, held, other, swept):
+    _hold(proxy, held)
+    _expire(tmp_path, swept)
+    if swept:
+        # The sweep removes the address. What stays only tells two named routes apart.
+        [mark] = _rows(tmp_path, "SELECT held_route FROM pending_requests")
+        assert (mark == "") == (held == _ROOT)
+        assert "anthropic" not in mark and "messages" not in mark
+    late = _late_reply()
     assert _send(proxy, other, late, _CLAUDE)[0] == 402
     assert proxy.received == []
     assert _send(proxy, held, late, _CLAUDE)[0] == 200
     assert _sent(proxy) == [_ANTHROPIC]
+
+
+@pytest.mark.parametrize("state", ["due", "swept", "swept-before"])
+@pytest.mark.parametrize("damage", ["changed", "[]", "[5]", '{"0": 1}', '"text"', "[[]]"])
+@pytest.mark.parametrize("path", [_ROOT, _NAMED])
+def test_a_damaged_route_approves_no_late_reply(proxy, tmp_path, damage, state, path):
+    _hold(proxy, path)
+    if state == "swept-before":
+        _expire(tmp_path, True)
+    _rows(tmp_path, f"UPDATE pending_requests SET held_route = '{damage}'")
+    if state != "swept-before":
+        _expire(tmp_path, state == "swept")
+    status, error = _send(proxy, path, _late_reply(), _CLAUDE)
+    # It gets a hold of its own, and not the message about an internal error.
+    assert status == 402 and error["pending_id"]
+    assert proxy.received == []
+    assert "consumed" not in _holds(tmp_path)
 
 
 @pytest.mark.parametrize("path", [_ROOT, _NAMED])
@@ -426,10 +509,12 @@ def test_the_limit_for_background_agents_counts_a_named_route(proxy, monkeypatch
         return original(headers)
 
     monkeypatch.setattr(classifier, "classify", classify)
-    for path in (_ROOT, _NAMED, "/p/openai/v1/chat/completions"):
+    # ``west`` can have an address that ends in ``/v1``: the first of its paths is
+    # then the same endpoint as ``/v1/messages``.
+    others = ["/p/west/messages", "/p/west/v1/%6dessages", "/p/west/api/v1/messages?beta=true"]
+    for path in (_ROOT, _NAMED, *others, "/p/openai/v1/chat/completions"):
         with closing(socket.create_connection(("127.0.0.1", proxy.port), timeout=10)) as client:
             head = f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Probe: {path}\r\n"
             client.sendall(f"{head}Content-Length: 0\r\nConnection: close\r\n\r\n".encode())
             client.recv(1024)
-    assert [path for path in seen if path.endswith("messages")][:1] == [_ROOT]
-    assert _NAMED in seen and "/p/openai/v1/chat/completions" not in seen
+    assert {_ROOT, _NAMED, *others} == set(seen)
