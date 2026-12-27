@@ -175,7 +175,7 @@ def test_expired_digest_recognizes_merged_replies_after_restart(store):
 
 
 @pytest.mark.parametrize("digest", ["stored", "older row"])
-@pytest.mark.parametrize("damage", ["hash", "body", "gzip"])
+@pytest.mark.parametrize("damage", ["hash", "body", "gzip", "large"])
 def test_expiry_retires_a_hold_that_is_not_the_request_of_its_hash(store, damage, digest):
     """Expiry erases the body, so a later reader could not see the damage any more."""
     cfg = SpendGuardConfig(audit_db_path=str(store.path), rolling_caps_enabled=False)
@@ -186,6 +186,10 @@ def test_expiry_retires_a_hold_that_is_not_the_request_of_its_hash(store, damage
         "hash": ("request_hash=?", "0" * 32),
         "body": ("raw_request_blob=?", gzip.compress(other.encode())),
         "gzip": ("raw_request_blob=?", b"no gzip member"),
+        "large": (
+            "raw_request_blob=?",
+            gzip.compress(b"A" * (pending._MAX_EXPIRED_BODY_BYTES + 65536)),
+        ),
     }[damage]
     with closing(sqlite3.connect(store.path)) as db, db:
         db.execute(f"UPDATE pending_requests SET {change[0]}", (change[1],))
@@ -196,6 +200,30 @@ def test_expiry_retires_a_hold_that_is_not_the_request_of_its_hash(store, damage
     assert store.get_by_id(entry.pending_id).status == "retired"
     check_removed(store, entry.pending_id)
     assert orchestrator.evaluate(question("yes"), MODEL, "s", HEADERS, config=cfg).kind == "block"
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_a_hold_that_an_older_version_expired_needs_its_hash_for_a_late_reply(store, damaged):
+    """That version kept the body of an expired hold, and stored no route and no digest."""
+    cfg = SpendGuardConfig(audit_db_path=str(store.path), rolling_caps_enabled=False)
+    cfg.default_context_window_percent = 1
+    hold(store, ttl=-1)
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute(
+            "UPDATE pending_requests SET status='expired', held_route='', expired_question=NULL"
+        )
+        if damaged:
+            db.execute("UPDATE pending_requests SET request_hash=?", ("0" * 32,))
+    reset_schema_cache_for_testing()
+    result = orchestrator.evaluate(question("yes"), MODEL, "s", HEADERS, config=cfg)
+    assert (result.kind == "block") == damaged
+
+
+def test_the_check_of_a_body_ends(monkeypatch):
+    monkeypatch.setattr(pending, "_MAX_HASHED_BODY_BYTES", 10)
+    for body, fits in ((b"A" * 10, True), (b"A" * 11, False)):
+        stored, digest = gzip.compress(body), pending.hash_request(body, MODEL)
+        assert pending._is_request_of_hash(stored, MODEL, digest) == fits
 
 
 def test_a_hold_that_lost_its_body_cannot_authorize_a_late_reply(store):
