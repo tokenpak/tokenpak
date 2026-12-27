@@ -19,6 +19,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tokenpak.creds.model import KIND_OAUTH, REFRESH_NONE, Credential
 from tokenpak.proxy import _model_gateway, _named_routes, config, server
 from tokenpak.proxy.custom_providers import CustomProvider
 from tokenpak.proxy.router import ProviderRouter
@@ -396,6 +397,42 @@ def test_each_provider_gets_only_its_own_key(proxy):
     assert _refused(proxy, _RESPONSES, body) == (401, "credential_required")
 
 
+def test_the_credential_router_adds_no_stored_sign_in(proxy, monkeypatch):
+    stored = Credential(
+        "codex", "openai", KIND_OAUTH, "test", "codex-cli", REFRESH_NONE, secret_ref="codex"
+    )
+    monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "1")
+    monkeypatch.setattr("tokenpak.creds.router.discover_all", lambda: [stored])
+    monkeypatch.setattr("tokenpak.creds.router.load_rules", list)
+    monkeypatch.setattr("tokenpak.creds.providers.resolve_secret", lambda _: "stored-sign-in")
+    selected = {"X-Tokenpak-Credential": "codex"}
+    body = {"model": "openai/gpt-4o", "input": "hi"}
+    assert _refused(proxy, _RESPONSES, body, selected) == (401, "credential_required")
+    assert "openai/gpt-4o" not in _visible(proxy, selected)
+    # The key of the client stays, also when the client names the stored one.
+    assert _send(proxy, _RESPONSES, body, {**_OPENAI, **selected})[0] == 200
+    assert proxy.received[0].headers["authorization"] == _OPENAI["Authorization"]
+    # An ordinary request gets the stored one, so the router did have it to give.
+    ordinary = {**body, "model": "gpt-4o"}
+    assert _send(proxy, "/v1/responses", ordinary, {**_OPENAI, **selected})[0] == 200
+    assert proxy.received[1].headers["authorization"] == "Bearer stored-sign-in"
+
+
+@pytest.mark.parametrize("swept", [False, True], ids=["due", "swept"])
+def test_a_late_reply_does_not_follow_a_provider_to_another_address(proxy, tmp_path, swept):
+    """The owner gives the provider another address and starts the proxy again."""
+    old, new = (f"https://west.example.com/v1?team={team}" for team in ("blue", "red"))
+    _configure(proxy, ["west/gpt-4o"], _custom("west", old))
+    _hold(proxy, _CHAT, "west/gpt-4o")
+    _expire(tmp_path, swept)
+    _configure(proxy, ["west/gpt-4o"], _custom("west", new))
+    assert _send(proxy, _CHAT, _late("west/gpt-4o"), _OPAQUE)[0] == 402
+    assert proxy.received == []
+    _configure(proxy, ["west/gpt-4o"], _custom("west", old))
+    assert _send(proxy, _CHAT, _late("west/gpt-4o"), _OPAQUE)[0] == 200
+    assert [str(request.url) for request in proxy.received] == [f"{_WEST}?team=blue"]
+
+
 def test_a_second_account_at_openai_takes_an_openai_key(proxy):
     _configure(proxy, ["second/gpt-4o"], _custom("second", "https://api.openai.com/v1", "NOT_SET"))
     assert _visible(proxy, _OPENAI) == ["second/gpt-4o"]
@@ -436,6 +473,21 @@ def _hold(proxy, path: str, model: str) -> str:
     status, answer = _send(proxy, path, _chat(model, _LONG), _OPAQUE)
     assert (status, len(proxy.received)) == (402, before)
     return answer["error"]["pending_id"]
+
+
+def _late(model: str) -> dict[str, Any]:
+    body = _chat(model, _LONG)
+    body["messages"] += [
+        {"role": "assistant", "content": "The request is held. Proceed?"},
+        {"role": "user", "content": "yes"},
+    ]
+    return body
+
+
+def _expire(tmp_path, swept: bool) -> None:
+    _rows(tmp_path, f"UPDATE pending_requests SET expires_at = {time.time() - 5}")
+    if swept:
+        assert PendingStore(str(tmp_path / "guard.db")).expire_old() == 1
 
 
 _ROUTES = {
@@ -504,25 +556,16 @@ def test_a_saved_approval_counts_for_one_endpoint_on_the_gateway(proxy, tmp_path
 def test_a_late_reply_approves_only_the_same_gateway_endpoint(proxy, tmp_path, path, model, swept):
     _configure(proxy, ["west/gpt-4o", "local/gpt-4o"])
 
-    def late(name: str) -> dict[str, Any]:
-        body = _chat(name, _LONG)
-        body["messages"] += [
-            {"role": "assistant", "content": "The request is held. Proceed?"},
-            {"role": "user", "content": "yes"},
-        ]
-        return body
-
     _hold(proxy, _CHAT, "west/gpt-4o")
-    _rows(tmp_path, f"UPDATE pending_requests SET expires_at = {time.time() - 5}")
+    _expire(tmp_path, swept)
     if swept:
-        assert PendingStore(str(tmp_path / "guard.db")).expire_old() == 1
         [stored] = _rows(tmp_path, "SELECT held_route FROM pending_requests")
         # The mark says that the gateway was used. It has no provider and no address.
         assert json.loads(stored)[0].startswith("/gateway/p/#")
         assert "west" not in stored and "completions" not in stored
-    assert _send(proxy, path, late(model), _OPAQUE)[0] == 402
+    assert _send(proxy, path, _late(model), _OPAQUE)[0] == 402
     assert proxy.received == []
-    assert _send(proxy, _CHAT, late("west/gpt-4o"), _OPAQUE)[0] == 200
+    assert _send(proxy, _CHAT, _late("west/gpt-4o"), _OPAQUE)[0] == 200
     assert [str(request.url) for request in proxy.received] == [_WEST]
 
 
