@@ -604,6 +604,58 @@ def test_the_cleanup_leaves_the_file_of_a_process_that_commits_late(home, monkey
     assert TASK in found.seed_prompt
 
 
+# The process ends at once: no exception, no ROLLBACK and no other cleanup of its own.
+KILLED_CONFIRM = """
+import os, sys
+from tokenpak.proxy import _handoff_transfer as transfer
+from tokenpak.proxy.tokenpak_guard import pending
+
+where, hold_id, db, folder = sys.argv[1:]
+
+def then_die(owner, name):
+    original = getattr(owner, name)
+    def wrapped(*args, **kwargs):
+        original(*args, **kwargs)
+        os._exit(77)
+    setattr(owner, name, wrapped)
+
+if where == "seed staged":
+    then_die(transfer, "_write_immutable_seed")
+elif where == "in the transaction":
+    then_die(pending, "_forget")
+elif where == "committed":
+    then_die(pending.PendingStore, "_commit_transfer")
+else:
+    then_die(transfer, "_promote_staged_seed")
+preview = transfer.preview_held_transfer(hold_id, destination="new", audit_db_path=db)
+transfer.confirm_held_transfer(preview.binding, audit_db_path=db, transfer_dir=folder)
+"""
+
+
+@pytest.mark.parametrize(
+    ("where", "status"),
+    [
+        ("seed staged", "pending"),
+        ("in the transaction", "pending"),
+        ("committed", "transferred"),
+        ("seed in place", "transferred"),
+    ],
+)
+def test_a_killed_confirm_leaves_the_request_or_the_handoff(home, where, status):
+    _store, held = _store_hold(home.db)
+    words = [sys.executable, "-c", KILLED_CONFIRM, where, held.pending_id, home.db, home.transfers]
+    assert subprocess.run([str(word) for word in words], timeout=60).returncode == 77
+    assert _hold_row(home.db, held.pending_id)["status"] == status
+    found = transfer.retrieve_committed_transfer(
+        held.pending_id, audit_db_path=str(home.db), transfer_dir=home.transfers
+    )
+    sent = PendingStore(str(home.db)).consume(held.pending_id)
+    if status == "pending":
+        assert found is None and TASK.encode() in sent.raw_request_blob
+    else:
+        assert sent is None and TASK in found.seed_prompt
+
+
 def test_a_refused_confirm_also_removes_the_file(home, cli, monkeypatch):
     _store, held = _store_hold(home.db)
     command = printed(previewed(cli, held.pending_id).out)
