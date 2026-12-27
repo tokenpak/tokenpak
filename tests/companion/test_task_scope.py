@@ -335,6 +335,21 @@ def test_a_root_is_no_project_also_on_another_disk_than_the_home_folder(tmp_path
 
 
 @only_supported
+def test_the_home_folder_is_no_project_when_its_number_was_missing_once(site, monkeypatch):
+    home, real, asked = (site.disk / "home").resolve(), _task_scope._number, []
+
+    def number(folder):
+        asked.append(folder)
+        return None if folder == home and asked.count(home) == 1 else real(folder)
+
+    monkeypatch.setattr(_task_scope, "_number", number)
+    git(home)
+    assert root_id(home, KEY) is None
+    asked.clear()
+    assert folder_id(home, KEY, ()) is None
+    assert asked.count(home) >= 1
+
+
 def test_no_home_folder_means_no_id(site, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: site.disk / "none")
     assert root_id(site.disk / "a", KEY) is None
