@@ -7,6 +7,7 @@ The folders are real, because the number of a folder comes from the file system.
 from __future__ import annotations
 
 import errno
+import io
 import os
 import platform
 import shutil
@@ -217,9 +218,9 @@ def test_no_id_comes_again_after_2000_deleted_folders(disk):
     for turn in range(2000):
         project.mkdir()
         found = _task_scope._number(project)  # All that the ID is made of.
-        assert found is not None and found not in seen
+        assert found is not None and found[0] not in seen
         assert turn % 100 or root_id(project, KEY)
-        seen.add(found)
+        seen.add(found[0])
         # On Windows the number has a counter above the 48 bits of the place on the disk.
         places.add(project.stat().st_ino & (2**48 - 1 if WINDOWS else -1))
         project.rmdir()
@@ -264,9 +265,71 @@ def test_the_home_folder_and_all_above_it_are_no_project(site):
     assert site.saved("home/work")
 
 
+@only_supported
+@pytest.mark.parametrize("path", ["", ".", "sub", "../a", "~", *(["\\", "C:", "C:sub"] * WINDOWS)])
+def test_a_path_that_is_not_absolute_does_not_mean_the_current_folder(site, monkeypatch, path):
+    monkeypatch.chdir(site.disk / "a")
+    listed = {root_id(site.disk / "a", KEY)}
+    assert folder_id(Path.cwd(), KEY, listed) in listed
+    assert root_id(path, KEY) is None and folder_id(path, KEY, listed) is None
+
+
+def other_disk(monkeypatch, folder):
+    """Let the system report another disk for *folder* and all in it, as for a mounted one."""
+    name = "stat" if WINDOWS else "fstat"
+    real = getattr(os, name)
+
+    def stat(item, *args, **kwargs):
+        found = real(item, *args, **kwargs)
+        path = item if WINDOWS else os.readlink(f"/proc/self/fd/{item}")
+        if not Path(path).is_relative_to(folder):
+            return found
+        return SimpleNamespace(st_dev=77, st_ino=found.st_ino, st_mode=found.st_mode)
+
+    monkeypatch.setattr(os, name, stat)
+
+
+@only_supported
+def test_the_search_does_not_leave_a_mounted_disk(site, monkeypatch):
+    git(site.disk / "a" / "sub" / "deep" / "own")
+    other_disk(monkeypatch, site.disk / "a" / "sub")
+    assert not site.saved("a/sub") and not site.saved("a/sub/deep")
+    assert site.saved("a")
+    site.list(a=ALPHA, a__sub__deep__own=ALPHA)  # A project inside the mounted disk.
+    assert site.saved("a/sub/deep/own")
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not SUPPORTED, reason="Linux only")
+@pytest.mark.parametrize("line", ["mnt_id:\t7777\n", "", None])
+def test_the_search_does_not_leave_a_bind_mount(site, monkeypatch, line):
+    """A bind mount has the same disk number, so only the mount ID tells it.
+
+    The mount is simulated in what the system reports, because a real one needs root.
+    """
+    mounted = site.disk / "a" / "sub"
+    before = root_id(mounted, KEY)
+
+    def report(name, *args, **kwargs):
+        with open(name, *args, **kwargs) as file:
+            text = file.read()
+        assert "mnt_id:\t" in text
+        if Path(os.readlink(name.replace("fdinfo", "fd"))).is_relative_to(mounted):
+            if line is None:
+                raise FileNotFoundError(errno.ENOENT, "no /proc", name)
+            kept = (item for item in text.splitlines(True) if not item.startswith("mnt_id:"))
+            text = "".join(kept) + line
+        return io.StringIO(text)
+
+    monkeypatch.setattr(_task_scope, "open", report, raising=False)
+    assert not site.saved("a/sub") and not site.saved("a/sub/deep")
+    assert site.saved("a")
+    # The mounted folder itself keeps its ID if its mount is known.
+    assert root_id(mounted, KEY) == (before if line else None)
+
+
 def test_a_root_is_no_project_also_on_another_disk_than_the_home_folder(tmp_path, monkeypatch):
     numbers = iter(range(10_000))
-    monkeypatch.setattr(_task_scope, "_number", lambda folder: (next(numbers),))
+    monkeypatch.setattr(_task_scope, "_number", lambda folder: ((0, next(numbers)), ""))
     assert root_id(tmp_path, KEY)
     assert root_id(tmp_path.anchor, KEY) is None
 
