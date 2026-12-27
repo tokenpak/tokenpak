@@ -273,23 +273,28 @@ This contract applies, "Evidence reference contract v1":
 > that nothing is imported twice. Copies in backups are not covered.
 
 **Enrollment.** The host registers the source as a resource of the task and grants the
-actor the `read` and `capture` rights on it. `TaskCapture.enroll(position)` creates two
-tables in the existing task database. Before that, the database does not change. Older
-versions ignore the tables. The position is the present end of the source. Records from
-an earlier position or time are refused. Times have whole seconds. The enrollment time
-is rounded down, so within that second only the position separates old from new records.
+actor the `read` and `capture` rights on it. `TaskCapture.enroll(position)` creates three
+tables in the existing task database. Before that, the module writes nothing and leaves
+the contents and the journal mode as they are. SQLite can still finish the log that
+another program left, as at each opening. Older versions ignore the tables. The position
+is the present end of the source. Records from an earlier position or time are refused.
+Times have whole seconds. The enrollment time is rounded down, so within that second only
+the position separates old from new records.
 
-**End of an enrollment.** An enrollment ends with the permission that it had. After that
-end, each use is refused, also under a new permission. The host must enroll again at the
-present end of the source, so records from the gap are never saved. To adopt a longer
-permission, the host calls `enroll` before the old end; the cursor stays.
+**Ends.** Two end times count. The source permission has one end for all its users. The
+membership has one end for each session of a person.
 
-Two end times count: that of the source resource, which is the same for all its users,
-and that of the membership, which the policy sets for each session of a person. Every
-enrollment and reference ends at the earlier one. Each successful use applies both to all
-that they cover in the work item: the end of the source to all its users, and the end of
-the membership to all sources of that session. A longer end never extends a saved
-reference.
+- A saved reference ends after 30 days or with the source permission, whichever is first.
+  The end of a membership does not shorten it.
+- An enrollment ends with the source permission or the membership, whichever is first.
+  After that, each use is refused, also under a new permission. The host must enroll
+  again at the present end of the source, so records from the gap are not saved. Saved
+  references that have not ended can then be read again by the same session.
+
+Each successful use, whichever it is, applies both ends to all that they cover in the work
+item: the source to all its users, the membership to all sources of that session. To adopt
+a longer permission, the host calls `enroll` before the old end; the cursor stays. A
+longer permission never extends a saved reference. Another session cannot read them.
 
 **Saving.** `commit(expected, references, following)` saves the references and moves
 the cursor in one transaction. The same batch again returns the same result. A changed
@@ -311,8 +316,8 @@ change. The last check also applies the time limits: what ended before it is not
 
 A successful use sees only the ends of its own source and its own membership. If another
 end was shortened, or a permission was withdrawn, and it was restored without a use that
-saw it, the database has no trace of it. In that case the host must call `remove`. A
-complete `remove(path)` also clears the saved policy versions and clock values.
+saw it, the database has no trace of it. The enrollment then continues, and records from
+the gap can be saved. In that case the host must call `remove` and enroll again.
 
 **Key.** The host supplies a key of 32 random bytes and keeps it outside the database,
 its folder and its backups, for example in the credential store of the system. TokenPak
@@ -328,11 +333,13 @@ works. There is no key change.
 
 **Removal.** `remove(path)` clears all references and `remove(path, stream)` those of one
 stream. Neither needs a permission or the key. The keyed IDs, the key check and the
-cursor stay. Each conversation, generation and session is a stream of its own, so the
-removal of a source needs all its streams. Removed bytes are overwritten in the database,
-and the write-ahead log is emptied. Disk blocks that the log used are not overwritten.
-The result is false while a reader still holds old pages; then call it again. After a
-withdrawal the host must call `remove`.
+cursor stay. The last policy version and clock of the work item stay too, so an older
+policy is still refused. Only a complete `remove(path)` clears them. Each conversation,
+generation and session is a stream of its own, so the removal of a source needs all its
+streams. Removed bytes are overwritten in the database, and the write-ahead log is
+emptied. Disk blocks that the log used are not overwritten. The result is false while a
+reader still holds old pages; then call it again. After a withdrawal the host must call
+`remove`.
 
 Expired references are never returned. Each successful `enroll`, `commit`, `read` or
 `cursor` clears those of all streams and empties the log. `TaskCapture.cleaned` then has
