@@ -316,6 +316,7 @@ def connect(
     foreign_keys: bool = False,
     wait_ms: int = BUSY_TIMEOUT_MS,
     uri: bool = False,
+    wal: bool = True,
 ) -> sqlite3.Connection:
     """Open a companion database with concurrency-safe pragmas.
 
@@ -325,14 +326,16 @@ def connect(
     still works with the rollback journal — and a WAL switch that loses a
     cross-process race is harmless because whichever opener succeeds
     converts the file persistently for everyone. ``wait_ms`` is the longest
-    wait for a lock, for a caller that has only a short time.
+    wait for a lock, for a caller that has only a short time. ``wal=False``
+    keeps the journal mode that the file has, because the switch changes it.
     """
     conn = sqlite3.connect(
         str(db_path), timeout=timeout, check_same_thread=check_same_thread, uri=uri
     )
     try:
         conn.execute(f"PRAGMA busy_timeout={int(wait_ms)}")
-        conn.execute("PRAGMA journal_mode=WAL")
+        if wal:
+            conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         if foreign_keys:
             conn.execute("PRAGMA foreign_keys=ON")

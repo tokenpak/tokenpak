@@ -39,7 +39,8 @@ does not persist grants alongside messages.
 An operation needs permission from the organization, the delegator, the live
 assignment and the resource's explicit audience. An empty grant set denies
 access. Discovery, shared reads, sending, artifact reads, forwarding, review,
-policy and deployment are separate rights. A role label confers none on its
+[capture](companion-task-events.md#references-to-client-messages-off), policy
+and deployment are separate rights. A role label confers none on its
 own. The pilot refuses policy and deployment operations even if all four grant
 sets name them. External merge decisions also remain outside this service.
 
