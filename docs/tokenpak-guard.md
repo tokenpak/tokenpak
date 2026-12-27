@@ -238,7 +238,7 @@ A hold and its approval belong to the route of the request. This includes a
   name that gets another address.
 - The [model gateway](REST_API.md#model-gateway) is a route of its own for each provider and endpoint.
 - A directive that is used is used for every URL.
-- `no` and `[TPK: cancel]` work through every URL.
+- `no` and `[TPK: cancel]` work through every URL, but only for the request that they answer.
 
 ---
 

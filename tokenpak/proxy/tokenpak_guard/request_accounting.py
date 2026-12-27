@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import asdict, replace
+from typing import Any
 
 from tokenpak.core import shared_json
 from tokenpak.proxy._failed_send import was_not_processed as _was_not_processed
@@ -113,7 +114,15 @@ class RequestAccounting:
         # TIP/pending/context policy still runs, without a second local hold.
         return replace(self.config, rolling_caps_enabled=False)
 
-    def admit(
+    def admit(self, *args: Any, **kwargs: Any) -> GuardOutcome | None:
+        """Reserve this request, or return the refusal of a limit."""
+        return self._admit(*args, **kwargs)
+
+    def preview_admit(self, *args: Any, **kwargs: Any) -> GuardOutcome | None:
+        """The refusal that :meth:`admit` would give. Reserves nothing."""
+        return self._admit(*args, **kwargs, preview=True)
+
+    def _admit(
         self,
         body: bytes,
         model: str,

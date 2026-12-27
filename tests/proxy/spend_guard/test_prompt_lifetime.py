@@ -256,7 +256,7 @@ def test_invalid_expired_digest_cannot_authorize_a_reply(store, count):
     with closing(sqlite3.connect(store.path)) as db, db:
         db.execute(
             "UPDATE pending_requests SET expired_question=?",
-            (json.dumps(["a" * 64, "messages", count, "b" * 64]),),
+            (json.dumps(["", "a" * 64, "messages", count, "b" * 64]),),
         )
     # Corrupt expired_question degrades gracefully to retired/absent rather than raising.
     assert store.latest_hold("s", model=MODEL, headers=HEADERS) is None

@@ -165,7 +165,9 @@ In `advise` mode, a successful replay can return `X-TokenPak-Reroute` headers fo
 
 ### Approving a held request in `enforce` mode
 
-If TokenPakGuard already holds a request, it checks the current reroute policy on the stored request before sending it. This includes holds found after a model change. A plain `yes` approves the spending question alone. If a new reroute pause also applies, the original request stays pending.
+If TokenPakGuard already holds a request, it checks the current reroute policy on the stored request before sending it. This includes holds found after a model change. A plain `yes` approves the spending question alone. If a new reroute pause also applies, the original request stays pending and the HTTP `402` pause carries the same `X-TokenPak-Reroute*` headers (including `X-TokenPak-Reroute-Mode: enforce`) computed on the held request, without `X-TokenPak-Reroute-Handoff-Path` because replays never write a handoff file.
+
+If the usage database path cannot be resolved while forecasting a held request, TokenPak evaluates the pause without history so `enforce` still produces the normal pause when applicable. If the forecast still fails, TokenPakGuard keeps the hold pending and returns HTTP `402` naming `[TPK: allow=once reroute=skip] continue` as the way out.
 
 Reply `[TPK: allow=once reroute=skip] continue` to proceed once, or `no` to cancel. This combined reply deliberately requires a single-use approval. Neither `allow=15m` nor `allow=session` resolves this pause or grants ongoing approval through it. Mandatory limits still apply.
 
