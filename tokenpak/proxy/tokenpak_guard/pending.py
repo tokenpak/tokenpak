@@ -611,7 +611,7 @@ class PendingStore:
             headers = _parse_strict_headers(row["raw_request_headers"])
             if headers is None:
                 return None
-            if not same_thread(new.session_id, headers, new.raw_request_headers):
+            if not same_thread(headers, new.raw_request_headers):
                 continue
             if scope_key(new.session_id, new.model, headers) == key:  # type: ignore[arg-type]
                 if row["status"] != "pending":
@@ -674,7 +674,7 @@ class PendingStore:
                     # A newer row in this session has unreadable headers: fence the scope
                     # (stop scanning) so an older hold can never be mistakenly replayed.
                     return None
-                if headers is not None and not same_thread(session_id, row_headers, headers):
+                if headers is not None and not same_thread(row_headers, headers):
                     continue
                 is_open = row["status"] in ("pending", "expired")
                 if key is not None:
@@ -716,7 +716,7 @@ class PendingStore:
             row_headers = _parse_strict_headers(row["raw_request_headers"])
             if row_headers is None:
                 return None
-            if not same_thread(session_id, row_headers, headers):
+            if not same_thread(row_headers, headers):
                 continue
             if scope_key(session_id, "", row_headers) == key:  # type: ignore[arg-type]
                 try:
@@ -758,7 +758,7 @@ class PendingStore:
         for row in rows:
             held = _parse_strict_headers(row["raw_request_headers"])
             if headers is not None and held is not None:
-                if not same_thread(session_id, held, headers):
+                if not same_thread(held, headers):
                     continue
             try:
                 decoded = _row_to_pending(row)
@@ -786,7 +786,7 @@ class PendingStore:
             return [
                 name
                 for name, stored in held
-                if headers is None or stored is None or same_thread(session_id, stored, headers)
+                if headers is None or stored is None or same_thread(stored, headers)
             ]
 
         _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))
@@ -887,7 +887,7 @@ class PendingStore:
         for row in rows:
             held = _parse_strict_headers(row["raw_request_headers"])
             if headers is not None and held is not None:
-                if not same_thread(session_id, held, headers):
+                if not same_thread(held, headers):
                     continue
             try:
                 return _row_to_pending(row)
