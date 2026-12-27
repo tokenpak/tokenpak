@@ -56,6 +56,7 @@ from .approvals import (
     ContextApprovals,
     ReplyClaimLost,
     UnreadableHistory,
+    _on_held_route,
     scope_key,
     thread_of,
 )
@@ -425,14 +426,17 @@ def _inbound_hold(
     subagent = _subagent(headers)
     key = scope_key(session_id, model, headers)
     hold = None if subagent else store.latest_hold(session_id, model=model, headers=headers)
-    turn = Turn() if subagent or not session_id else read_turn(body)
+    turn = Turn() if subagent else read_turn(body)
     parts = turn.parts
-    question_key = f"{_QUESTION_VERSION}{turn.keys[-1]}:{turn.before}" if turn.keys else ""
-    if question_key and turn.conversation:
-        question_key += f":{turn.conversation}"
+    question_key = ""
+    if session_id and (turn.keys or turn.conversation):
+        # Without a text of the user, only the conversation tells a reply from another one.
+        question_key = f"{_QUESTION_VERSION}{(turn.keys or [turn.before])[-1]}:{turn.before}"
+        if turn.conversation:
+            question_key += f":{turn.conversation}"
     asked_by: dict[str, bool] = {}
     count, readable = 0, True
-    if len(parts) > 1 or hold is not None:
+    if session_id and (len(parts) > 1 or hold is not None):
         try:
             count, asked_by = approvals.last_question(
                 scope_key(session_id, "", headers), key, turn, session_id, body, headers
@@ -459,9 +463,10 @@ def _inbound_hold(
         if not reply_at and hold.pending_id in asked_by:
             reply_at = history
     tip, stripped, tip_at = _strip_inbound(body, hold, reply_at)
-    asks = bool(parts and parts[last].tip and parts[last].tip.estimate_only)
-    if asks and turn.newest and (count or any(part.withdraws for part in parts)):
-        tip = with_limits(parts[last].tip, limits_of(tip))  # It wins over an earlier stop.
+    said = parts[last].tip if parts and turn.newest else None  # What the newest text says.
+    asks = said is not None and said.estimate_only
+    if asks:
+        tip = with_limits(said, limits_of(tip))  # It wins over everything in front of it.
     if tip is not None and tip.estimate_only:
         # It asks for a number, so it stops and approves nothing. Its limits still count.
         tip = replace(_without_approval(tip), cancel=False)
@@ -528,6 +533,9 @@ def _inbound_hold(
             if number != own and not earlier:
                 limits = with_limits(limits, limits_of(part.tip, estimate=number == last))
         tip = with_limits(tip, limits)
+        stripped = strip_turn(body, turn)
+    elif (limited := with_limits(tip, limits_of(said))) != tip:
+        tip = limited  # The newest text has a limit that the first text does not have.
         stripped = strip_turn(body, turn)
 
     cancels = intent == Intent.NEGATIVE or bool(tip is not None and tip.cancel)
@@ -603,6 +611,10 @@ def _asked_elsewhere(hold: PendingRequest, asked_by: dict[str, bool], question_k
     if asked_by and not asked_by.get(hold.pending_id):
         return True
     named, held = question_key.split(":")[3:], hold.question.split(":")[3:]
+    if named and not hold.question and hold.raw_request_blob:
+        # An earlier version stored it, so its body has the only name.
+        name = read_turn(hold.raw_request_blob).conversation
+        held = [name] if name else []
     return bool(named and held) and named != held
 
 
@@ -1641,6 +1653,10 @@ def _admit_final(
     eval_body = final_body
     reply_at = ctx.reply_at
 
+    if late_pending is not None and not estimates:
+        if not _on_held_route(late_pending.held_route):
+            return _held_response(late_pending)  # Before anything here changes the store.
+
     # Execute deferred Phase 1 maintenance writes now that Phase 2 (Reroute /
     # transforms / final outbound DLP) has succeeded.
     _commit_cancel(ctx, approvals, final_model)
@@ -1777,7 +1793,6 @@ def _admit_final(
         else:
             earlier_hold_expired = True
             approvals.remember_reply(approval_key, late_reply_hash)
-            store.discard(late_pending.pending_id)
             tip_directive = with_limits(limits_of(tip_directive), ctx.limits)
 
     # ── Rolling/cumulative caps (2026-05-15 post-incident P0).
@@ -2176,6 +2191,8 @@ def _admit_final(
             if open_hold:
                 # Another request asked first. One reply must not have two targets.
                 return _ask_again(pending)
+            if earlier_hold_expired and late_pending is not None:
+                store.discard(late_pending.pending_id)  # The new hold replaces it.
             if _patched_remember:
                 approvals.remember_reply(approval_key, _question(pending, body))
             response = pending.block_response or _build_hold_response(pending)

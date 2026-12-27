@@ -7,12 +7,21 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
 from tokenpak.proxy.tokenpak_guard.contracts import RiskEstimate, TIPDirective
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore
 
+from ..test_named_provider_routes import (
+    _BEARER,
+    _expire,
+    _guard_state,
+    _send,
+    guard,  # noqa: F401
+    proxy,  # noqa: F401
+)
 from .test_reroute_limit_precedence import (
     _error,
     _isolated,  # noqa: F401
@@ -186,3 +195,110 @@ def test_an_estimate_wins_over_an_earlier_stop(make, reservations, shape, ended,
             response = r.post({"model": model, "max_tokens": 64, "messages": [alone]})
             assert (_state(r), r.sent) == (before, []), (stop, newest)
             assert response.headers["X-TokenPak-Guard"] == "estimate", (stop, newest)
+
+
+@RESERVATIONS
+@ENDED
+@pytest.mark.parametrize("earlier", [False, True], ids=["this-version", "earlier-version"])
+@pytest.mark.parametrize("answer", ["yes", "[TPK: allow=once] go", "no", "[TPK: cancel]"])
+def test_a_hold_without_a_text_keeps_its_conversation(make, reservations, ended, earlier, answer):
+    r = make(reservations)
+    path = "/v1/responses"
+    result = {"type": "function_call_output", "call_id": "call_1", "output": "word " * 16_000}
+    held = {"model": "gpt-4o", "conversation": "conv_A", "input": [result]}
+    _hold(r, held, ended=ended and not earlier, path=path)
+    if earlier:  # It recorded no question. Its body has the name, until the sweep.
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db, db:
+            db.execute("UPDATE pending_requests SET expired_question = NULL")
+            if ended:
+                db.execute("UPDATE pending_requests SET expires_at = 1")
+    reply = {"model": "gpt-4o", "input": answer}
+    _refused(r, {**reply, "conversation": "conv_B"}, "reply_target_uncertain", path=path)
+    assert r.post({**reply, "conversation": "conv_A"}, path=path).status_code == 200
+    approved = answer in ("yes", "[TPK: allow=once] go")
+    end = "consumed" if approved else "discarded"
+    assert (r.holds, len(r.sent)) == ([end], int(approved))
+
+
+def _alone(shape: str, *texts: str) -> dict[str, Any]:
+    """Texts of the user without the question in front of them."""
+    body = _body(shape, *texts)
+    return {**body, "messages": [m for m in body["messages"] if isinstance(m["content"], list)]}
+
+
+@RESERVATIONS
+@SHAPES
+@pytest.mark.parametrize("first", ["[TPK: allow=once] go", "[TPK: bypass] go", "yes", "Hm."])
+def test_the_newest_limit_counts_without_the_question(make, reservations, shape, first):
+    r = make(reservations)
+    _hold(r, _body(shape, "Question A."))
+    before = _state(r)[:2]
+    for newest in ("[TPK: max=1k_tokens] yes", "[TPK: allow=once max=1k_tokens] go"):
+        _error(r.post(_alone(shape, first, newest)))
+        assert (_state(r)[:2], r.sent) == (before, [])
+
+
+@RESERVATIONS
+@SHAPES
+@pytest.mark.parametrize("first", ["[TPK: allow=once] go", "[TPK: bypass] go"])
+def test_a_newest_limit_that_is_enough_approves(make, reservations, shape, first):
+    r = make(reservations)
+    _hold(r, _body(shape, "Question A."))
+    enough = _alone(shape, first, "[TPK: max=900k_tokens] yes")
+    assert r.post(enough).status_code == 200
+    assert (r.holds, len(r.sent)) == (["consumed"], 1)
+
+
+@RESERVATIONS
+@SHAPES
+@pytest.mark.parametrize("session", [False, True], ids=["no-session", "session"])
+def test_the_newest_estimate_is_never_sent(make, reservations, shape, session):
+    r = make(reservations)
+    headers = {"Authorization": "Bearer " + "sk-" + "test"}
+    if session:
+        headers["X-TokenPak-Session"] = SESSION
+    with httpx.Client(proxy=f"http://127.0.0.1:{r.proxy.port}", timeout=30) as client:
+        for first in ("no", "yes", "Hello.", "[TPK: allow=once] go", "[TPK: cancel]"):
+            for newest in ("[TPK: estimate=on] yes", "[TPK: estimate=on] Hello."):
+                response = client.post(r.url, json=_alone(shape, first, newest), headers=headers)
+                assert response.headers.get("X-TokenPak-Guard") == "estimate", (first, newest)
+    assert (r.sent, r.holds) == ([], [])
+
+
+@RESERVATIONS
+@pytest.mark.parametrize("swept", [False, True], ids=["due", "swept"])
+@pytest.mark.parametrize(
+    ("other", "stop"),
+    [("/v1/responses", "10"), ("/v1/responses", "99"), ("/p/openai/v1/responses", "10")],
+    ids=["other-route-stopped", "other-route", "stopped"],
+)
+def test_a_larger_late_reply_keeps_the_hold(
+    proxy,  # noqa: F811
+    guard,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    reservations,
+    swept,
+    other,
+    stop,
+):
+    """Neither another route nor a hard stop ends the hold for a valid reply."""
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    monkeypatch.setenv("TOKENPAK_GUARD_HARD_STOP_CONTEXT_WINDOW_PERCENT", stop)
+    named = "/p/openai/v1/responses"
+    question = "word " * 4_000
+
+    def late(answer: str) -> dict[str, Any]:
+        texts = [("user", question), ("assistant", "Proceed?"), ("user", answer)]
+        items = [{"role": role, "content": text} for role, text in texts]
+        return {"model": "gpt-4o", "conversation": "conv_1", "input": items}
+
+    asked = {"model": "gpt-4o", "conversation": "conv_1", "input": question}
+    assert _send(proxy, named, asked, _BEARER)[0] == 402
+    _expire(tmp_path, swept)
+    before = _guard_state(tmp_path)
+    larger = {**late("yes"), "instructions": "word " * 20_000}
+    assert _send(proxy, other, larger, _BEARER)[0] == 402
+    assert (proxy.received, _guard_state(tmp_path)) == ([], before)
+    assert _send(proxy, named, late("ok"), _BEARER)[0] == 200
+    assert len(proxy.received) == 1
