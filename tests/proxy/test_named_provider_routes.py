@@ -595,3 +595,61 @@ def test_the_limit_for_background_agents_counts_a_named_route(proxy, monkeypatch
             client.sendall(f"{head}Content-Length: 0\r\nConnection: close\r\n\r\n".encode())
             client.recv(1024)
     assert {_ROOT, _NAMED, *others} == set(seen)
+
+
+# ── Where the rule of the route and the rule of the reply meet ───────────────
+
+_PLAIN_RESPONSES, _NAMED_RESPONSES = "/v1/responses", "/p/openai/v1/responses"
+_OTHER_URL = pytest.mark.parametrize(
+    ("held", "other"),
+    [(_PLAIN_RESPONSES, _NAMED_RESPONSES), (_NAMED_RESPONSES, _PLAIN_RESPONSES)],
+    ids=["held-plain", "held-named"],
+)
+
+
+def _response(text: str, conversation: str) -> dict[str, Any]:
+    return {"model": "gpt-4o", "input": text, "conversation": conversation}
+
+
+def _guard_state(tmp_path) -> list[list[Any]]:
+    """The holds and the saved approvals. The guard can note the words of a refused reply."""
+    names = ("pending_requests", "context_approvals")
+    with closing(sqlite3.connect(tmp_path / "guard.db")) as connection:
+        return [connection.execute(f"SELECT * FROM {n} ORDER BY rowid").fetchall() for n in names]
+
+
+@_OTHER_URL
+@pytest.mark.parametrize("state", ["live", "due", "swept"])
+@pytest.mark.parametrize("reply", ["yes", "[TPK: allow=session] go"])
+def test_a_reply_alone_needs_the_route_and_the_conversation(
+    proxy, guard, tmp_path, held, other, state, reply
+):
+    assert _send(proxy, held, _response(_LONG, "conv_1"), _BEARER)[0] == 402
+    if state != "live":
+        _expire(tmp_path, state == "swept")
+    before = _guard_state(tmp_path)
+    for path, conversation in ((other, "conv_1"), (held, "conv_2"), (other, "conv_2")):
+        assert _send(proxy, path, _response(reply, conversation), _BEARER)[0] == 402
+        assert (proxy.received, _guard_state(tmp_path)) == ([], before)
+    assert _send(proxy, held, _response(reply, "conv_1"), _BEARER)[0] == 200
+    assert (_holds(tmp_path), len(proxy.received)) == (["consumed"], 1)
+
+
+@_OTHER_URL
+@pytest.mark.parametrize("swept", [False, True], ids=["live", "swept"])
+@pytest.mark.parametrize("reply", ["no", "[TPK: cancel]"])
+def test_a_stop_works_through_another_url_in_its_conversation_only(
+    proxy, guard, tmp_path, held, other, swept, reply
+):
+    """It ends the hold and the saved approvals of every URL."""
+    assert _send(proxy, held, _response("[TPK: allow=session] go", "conv_1"), _BEARER)[0] == 200
+    assert _send(proxy, other, _response(_LONG, "conv_1"), _BEARER)[0] == 402
+    if swept:
+        _expire(tmp_path, True)
+    before = _guard_state(tmp_path)
+    assert _send(proxy, held, _response(reply, "conv_2"), _BEARER)[0] == 402
+    assert _guard_state(tmp_path) == before
+    assert _send(proxy, held, _response(reply, "conv_1"), _BEARER)[0] == 200
+    assert _holds(tmp_path) == ["discarded"]
+    assert _rows(tmp_path, "SELECT count(*) FROM context_approvals") == [0]
+    assert len(proxy.received) == 1
