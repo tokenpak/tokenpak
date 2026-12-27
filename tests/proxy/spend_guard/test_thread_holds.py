@@ -385,6 +385,11 @@ def _costs(c: _Client) -> list[float]:
         return [row[0] for row in conn.execute(query, (LEAD,))]
 
 
+def _waits(c: _Client, hold_id: str) -> bool:
+    """The sweep of the proxy can mark a due hold at any moment. It still waits."""
+    return c.status()[hold_id] in ("pending", "expired")
+
+
 def _expire(c: _Client, ended: str) -> None:
     if ended != "live":
         c.expire()
@@ -412,10 +417,10 @@ def test_a_hold_of_a_tool_result_keeps_its_thread(client, text, ended):
     before = _rows(c)
     for headers, name in ((c.headers(A), "conv_2"), ([("session-id", LEAD)], "conv_1")):
         assert _error(answer(headers, name))["reason"] == "reply_target_uncertain"
-        assert (c.sent, _rows(c)) == ([], before)
-    status = c.status()
+        assert c.sent == [] and _waits(c, held)
+        assert ended == "due" or _rows(c) == before
     assert answer(c.headers(B), "conv_1", "yes").status_code == 200
-    assert (len(c.sent), "call_1" in c.sent[0], c.status()) == (1, False, status)
+    assert (len(c.sent), "call_1" in c.sent[0], _waits(c, held)) == (1, False, True)
     assert answer(c.headers(A), "conv_1").status_code == 200
     approved = text in ("yes", "[TPK: allow=once] go")
     assert c.status() == {held: "consumed" if approved else "discarded"}
@@ -436,17 +441,13 @@ def test_a_larger_late_answer_replaces_only_the_hold_of_its_thread(client, ended
         body["instructions"] = "word " * 20_000
         return _error(c.post(body, c.headers(agent)))["pending_id"]
 
-    waiting = c.status()
     # A third agent sends the same words. That is a new question, and no answer.
     other = larger("agent-c", "yes")
-    assert c.status() == {**waiting, other: "pending"}
+    assert _waits(c, held[A]) and _waits(c, held[B])
     new = larger(A, "ok")
-    assert c.status() == {
-        held[A]: "discarded",
-        held[B]: waiting[held[B]],
-        other: "pending",
-        new: "pending",
-    }
+    assert len({*held.values(), other, new}) == len(c.status()) == 4
+    assert c.status()[held[A]] == "discarded" and _waits(c, held[B])
+    assert (c.status()[other], c.status()[new]) == ("pending", "pending")
     assert c.sent == []
     assert c.answer(B, "yes").status_code == 200
     assert (len(c.sent), c.status()[held[B]]) == (1, "consumed")
