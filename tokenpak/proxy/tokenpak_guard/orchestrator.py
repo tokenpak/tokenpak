@@ -1687,7 +1687,8 @@ def _admit_final(
     headers = ctx.headers
     subagent = ctx.subagent
     store = PendingStore(cfg.audit_db_path)
-    _maybe_expire_pending(store)
+    if not _estimate_only(ctx.tip_directive):  # an estimate changes no hold
+        _maybe_expire_pending(store)
     approvals = ContextApprovals(store.path)
     approval_key = scope_key(session_id, final_model, headers)
     session_scope_key = scope_key(session_id, "", headers)
