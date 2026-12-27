@@ -167,3 +167,22 @@ def test_the_newest_approval_keeps_its_limit(make, reservations, shape, first):
     for newest in ("[TPK: max=1k_tokens] yes", "[TPK: allow=once max=1k_tokens] go"):
         _error(r.post(_body(shape, "Question A.", first, newest)))
         assert (_state(r)[:2], r.sent) == (before, [])
+
+
+@RESERVATIONS
+@SHAPES
+@ENDED
+@pytest.mark.parametrize("model", ["gpt-4o", "gpt-4o-mini"])
+def test_an_estimate_wins_over_an_earlier_stop(make, reservations, shape, ended, model):
+    r = make(reservations)
+    _hold(r, _body(shape, "Question A."), ended=ended)
+    before = _state(r)
+    for stop in ("[TPK: cancel] stop that", "[TPK: cancel]", "no"):
+        for newest in ("[TPK: estimate=on] yes", "[TPK: estimate=on] no"):
+            response = r.post(_body(shape, "Question A.", stop, newest, model=model))
+            assert (_state(r), r.sent) == (before, []), (stop, newest)
+            assert response.headers["X-TokenPak-Guard"] == "estimate", (stop, newest)
+            alone = _body("merged", stop, newest)["messages"][-1]
+            response = r.post({"model": model, "max_tokens": 64, "messages": [alone]})
+            assert (_state(r), r.sent) == (before, []), (stop, newest)
+            assert response.headers["X-TokenPak-Guard"] == "estimate", (stop, newest)
