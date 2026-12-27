@@ -1190,6 +1190,36 @@ def test_codex_manual_namespace_preserves_receipt_only_flag():
     assert ns.args == ["--version"]
 
 
+@pytest.mark.parametrize("prompt", ["--receipt-only", "--install-only", "--run-id=private"])
+def test_a_prompt_behind_the_separator_keeps_the_budget_and_the_hooks(
+    monkeypatch, tmp_path, prompt
+):
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(launcher, "_fleet_state_enabled", lambda: False)
+    monkeypatch.setattr(_cli_core, "_require_companion_client", lambda _name: None)
+    monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "9")
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "shared")
+    launcher.CompanionConfig.from_env().hooks_enabled = True
+    children = []
+
+    def _fake_run(argv, env, *, on_start=None):
+        children.append((list(argv), dict(env or {})))
+        return 0, launcher.empty_usage()
+
+    monkeypatch.setattr(launcher, "_run_codex_process", _fake_run)
+    receipt = tmp_path / "receipt.json"
+    args = ["--budget", "1", "--receipt-out", str(receipt), "--run-id", "demo", "--", prompt]
+    with pytest.raises(SystemExit) as done:
+        _cli_core.cmd_codex(_cli_core._codex_namespace_from_tail(args))
+    assert done.value.code == 0
+    [(argv, env)] = children
+    assert argv[-2:] == ["--", prompt]
+    assert float(env["TOKENPAK_COMPANION_BUDGET"]) == 1
+    assert any(word.startswith("hooks.UserPromptSubmit=") for word in argv)
+    assert json.loads(receipt.read_text(encoding="utf-8"))["run_id"] == "demo"
+    assert prompt not in receipt.read_text(encoding="utf-8")
+
+
 def test_main_receipt_mode_runs_child_and_writes_no_body_receipt(monkeypatch, tmp_path):
     _stub_setup(monkeypatch, tmp_path)
     monkeypatch.setattr(launcher, "_fleet_state_enabled", lambda: False)
