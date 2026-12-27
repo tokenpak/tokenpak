@@ -4608,12 +4608,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             ):
                 import logging as _post_dlp_log
 
-                # The approval is for the exact bytes of the held request, and the plan
-                # describes the credential of the approval. So a replay never changes.
                 _post_dlp = _dlp_scan(
-                    body,
-                    _clean,
-                    may_redact=not _is_guard_replay and _route_plan.permits(Transform.DLP_REDACT),
+                    body, _clean, may_redact=_route_plan.permits(Transform.DLP_REDACT)
                 )
                 if _post_dlp.error:
                     if _post_dlp.invalid_mode:
@@ -4664,6 +4660,20 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _post_dlp.findings,
                         hint=" (detected after outbound transform)",
                     )
+                elif _post_dlp.redacted is not None and _is_guard_replay:
+                    # The approval is for the exact bytes of the held request, and the
+                    # plan describes the credential of the approval. A replay never changes.
+                    self._refuse_for_dlp(
+                        {
+                            "type": "dlp_block",
+                            "message": (
+                                "Request blocked by final outbound DLP scanner: the approved "
+                                "request contains a secret, and an approved request is never "
+                                "changed. Nothing was sent."
+                            ),
+                        }
+                    )
+                    return
                 elif _post_dlp.redacted is not None:
                     body = _post_dlp.redacted
                     if Transform.DLP_REDACT not in _applied_transforms:
@@ -4857,8 +4867,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             if _sg_refusal is None:
                                 _sg_refusal = self._scan_evaluator_body(
                                     _sg_expected,
-                                    may_redact=_sg_bodies.held is None
-                                    and _route_plan.permits(Transform.DLP_REDACT),
+                                    may_redact=_route_plan.permits(Transform.DLP_REDACT),
                                     evaluated=False,
                                 )
                         if _sg_refusal is None:
@@ -4974,8 +4983,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             elif _sg_next != _sg_expected:
                                 _sg_refusal = self._scan_evaluator_body(
                                     _sg_next,
-                                    may_redact=_sg_held is None
-                                    and _route_plan.permits(Transform.DLP_REDACT),
+                                    may_redact=_route_plan.permits(Transform.DLP_REDACT),
                                     evaluated=True,
                                 )
                             if _sg_refusal is None:

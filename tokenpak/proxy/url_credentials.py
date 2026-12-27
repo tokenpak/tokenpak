@@ -308,6 +308,11 @@ def classify_connection_class(
     if is_anthropic_oauth_headers(headers, target_url):
         return "subscription"
     lower = {str(k).lower(): str(v) for k, v in headers.items()}
+    path = urlsplit(target_url).path if "://" in target_url else target_url.split("?", 1)[0]
+    if "chatgpt.com" in target_url.lower() or ("://" not in target_url and "/codex/" in path):
+        if lower.get("authorization", "").strip():
+            # ChatGPT reads only this header.
+            lower = {"authorization": lower["authorization"]}
     if lower.get("x-api-key", "").strip() and not is_placeholder_credential(lower["x-api-key"]):
         return "api"
     if lower.get("x-goog-api-key", "").strip() and not is_placeholder_credential(
@@ -324,7 +329,6 @@ def classify_connection_class(
         # Non-sk Bearer on Codex/ChatGPT target -> subscription OAuth
         from tokenpak.proxy.circuit_breaker import provider_from_url
 
-        path = urlsplit(target_url).path if "://" in target_url else target_url.split("?", 1)[0]
         if (
             provider_from_url(target_url) == "openai"
             or "chatgpt.com" in target_url.lower()
