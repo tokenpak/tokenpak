@@ -69,7 +69,7 @@ def proxy(tmp_path, monkeypatch):
         instance.stop()
 
 
-def _post(proxy, body=None, *, headers=None, suffix=""):
+def _post(proxy, body=None, *, headers=None, suffix="", path="guard-snapshot"):
     if body is None:
         body = {"session_id": "explicit-session"}
     raw = json.dumps(body).encode() if not isinstance(body, bytes) else body
@@ -77,7 +77,7 @@ def _post(proxy, body=None, *, headers=None, suffix=""):
     combined.update(headers or {})
     conn = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=5)
     try:
-        conn.request("POST", "/tpk/v1/sessions/guard-snapshot" + suffix, raw, headers=combined)
+        conn.request("POST", f"/tpk/v1/sessions/{path}{suffix}", raw, headers=combined)
         response = conn.getresponse()
         return response.status, dict(response.getheaders()), json.loads(response.read())
     finally:
@@ -132,6 +132,14 @@ def test_serving_proxy_exposes_components_without_metering_or_spend_permission(p
             "",
             400,
         ),
+        # The thread of an agent does not name the session, and does not hide another one.
+        (
+            {"session_id": "agent"},
+            {"session-id": "explicit-session", "thread-id": "agent"},
+            "",
+            400,
+        ),
+        ({"session_id": "explicit-session"}, {"thread-id": "agent"}, "", 400),
         ({"session_id": "explicit-session"}, {"Content-Type": "text/plain"}, "", 400),
         ({"session_id": "explicit-session"}, {}, "?now=2020-01-01", 400),
         ({"session_id": "explicit-session"}, {"X-TPK-Key": "wrong"}, "", 401),
@@ -148,6 +156,18 @@ def test_invalid_http_input_refuses_before_accounting(
     assert actual == status
     assert response_headers["Cache-Control"] == "no-store"
     assert calls == []
+
+
+@pytest.mark.needs_proxy
+@pytest.mark.parametrize("path", ["guard-snapshot", "workload-snapshot", "token-snapshot"])
+def test_an_agent_of_a_session_gets_the_snapshot_of_that_session(proxy, path):
+    """Codex sends the session of the lead and the thread of the agent."""
+    body = {"session_id": "explicit-session"}
+    lead = _post(proxy, body, headers={"session-id": "explicit-session"}, path=path)
+    agent = {"session-id": "explicit-session", "thread-id": "agent"}
+    found = _post(proxy, body, headers=agent, path=path)
+    assert found[0] == lead[0] != 400
+    assert found[2].get("recorded_usage") == lead[2].get("recorded_usage")
 
 
 @pytest.mark.needs_proxy

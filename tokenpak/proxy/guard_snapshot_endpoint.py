@@ -176,8 +176,9 @@ def handle_post(
             "x-claude-code-session-id",
             "x-tokenpak-session",
             "session-id",
-            "thread-id",
         }
+        if not handler.headers.get("session-id"):  # With it, this is an agent of the session.
+            stable_headers.add("thread-id")
         if any(
             name.lower() in stable_headers and value != session_id
             for name, value in handler.headers.items()
