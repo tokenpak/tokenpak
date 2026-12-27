@@ -276,7 +276,15 @@ This contract applies, "Evidence reference contract v1":
 actor the `read` and `capture` rights on it. `TaskCapture.enroll(position)` creates two
 tables in the existing task database. Before that, the database does not change. Older
 versions ignore the tables. The position is the present end of the source. Records from
-an earlier position or time are refused.
+an earlier position or time are refused. Times have whole seconds. The enrollment time
+is rounded down, so within that second only the position separates old from new records.
+
+**End of an enrollment.** An enrollment ends with the permission that it had. After that
+end, each use is refused, also under a new permission. The host must enroll again at the
+present end of the source, so records from the gap are never saved. To adopt a longer
+permission, the host calls `enroll` before the old end; the cursor stays. A shorter
+permission applies from the first successful use under it, also to saved references. A
+longer one never extends a saved reference.
 
 **Saving.** `commit(expected, references, following)` saves the references and moves
 the cursor in one transaction. The same batch again returns the same result. A changed
@@ -293,28 +301,37 @@ as an ID. It also supplies each type and role, because nothing is inferred.
 **Permission and time.** Permission and clock are checked before the write and again
 just before the commit. A policy change in another process is seen only after the stream
 was used there with the newer version. An older policy version or clock is then refused.
+The last check also applies the time limits: what ended before it is not returned. A
+permission that was withdrawn or shortened and restored without a successful use between
+leaves no trace in the database. In that case the host must call `remove`.
 
 **Key.** The host supplies a key of 32 random bytes and keeps it outside the database,
 its folder and its backups, for example in the credential store of the system. TokenPak
-does not store it. The IDs of streams and records are HMAC-SHA256 values with this key,
-so short IDs cannot be guessed from the database alone. The fingerprint is stored the
+does not store it. The keyed IDs of streams and records are HMAC-SHA256 values with this
+key. After an expiry or removal only they stay, and short IDs cannot be guessed from them.
+Until then the original record, parent and request IDs and the issuer are also stored as
+plain text. The fingerprint is stored the
 same way, because the plain hash of a short message can be guessed.
 `TaskCapture.matches` compares it with the SHA-256 of the original. A key check in the
 database refuses a different key. If the key is lost, saved references cannot be read
-and recording stops for this database. Removal still works. There is no key change.
+and recording stops for this database for good, also after a removal. Removal still
+works. There is no key change.
 
 **Removal.** `remove(path)` clears all references and `remove(path, stream)` those of one
 stream. Neither needs a permission or the key. The keyed IDs, the key check and the
-cursor stay. Removed bytes are overwritten. The result is false while a reader still
-holds old pages; then call it again. After a withdrawal the host must call `remove`.
-Expired references are never returned. Each use of the module clears those of all
-streams, so a host that stays idle for longer must call `cursor` or `remove`.
+cursor stay. Removed bytes are overwritten in the database, and the write-ahead log is
+emptied. Disk blocks that the log used are not overwritten. The result is false while a
+reader still holds old pages; then call it again. After a withdrawal the host must call
+`remove`. Expired references are never returned. Each successful use of the module clears
+those of all streams and empties the log. `TaskCapture.cleaned` then has the same meaning
+as the result of `remove`, and the next use tries again. A host that stays idle, or whose
+enrollment ended, must call `enroll` or `remove` to clear expired references.
 
 ## Local storage
 
 The database stores message text locally in plain text and requires SQLite
-3.15 or later (row values, partial/expression indexes and `INDEXED BY`). Treat
-it as private and treat received text as untrusted. The host must protect the
+3.24 or later (row values, partial/expression indexes, `INDEXED BY` and
+`ON CONFLICT DO UPDATE`). Treat it as private and treat received text as untrusted. The host must protect the
 file and its SQLite side files; on Windows, POSIX `0o600` mode bits are
 ignored, so file privacy relies on the directory ACLs configured by the host.
 Direct file access or a shared OS account defeats this isolation.
