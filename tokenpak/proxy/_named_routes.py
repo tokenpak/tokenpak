@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from tokenpak.proxy.router import ProviderRouter
 
 _PREFIX = "/p/"
+#: Before the prefix in :attr:`NamedRoute.sent`, for a request to the model gateway.
+_GATEWAY = "/gateway"
 #: Endpoints of the proxy itself, below a path of Anthropic. No provider has them.
 _LOCAL_TOOLS = frozenset(
     f"/v1/messages/{name}" for name in ("forecast", "reroute", "session-economics")
@@ -57,11 +59,14 @@ class NamedRoute:
     provider: str  # As the router and the receipts name it, such as ``custom-west``.
     path: str
     subscription: bool
+    wire_format: str
+    gateway: bool = False  # The client named the provider in the model, not in the path.
 
     @property
     def sent(self) -> str:
         """The address for a hold: two spellings of one name are one route."""
-        return f"{_PREFIX}{quote(self.provider, safe='')}{self.path}"
+        way = _GATEWAY if self.gateway else ""
+        return f"{way}{_PREFIX}{quote(self.provider, safe='')}{self.path}"
 
 
 def _one_slash(target: str) -> str:
@@ -106,7 +111,10 @@ def scope(sent: str, upstream: str = "") -> str:
     the request goes, and nothing here can tell whose parameter it was.
     It is a digest, so that it can stay with a hold whose address is removed.
     The mark of a mark is the mark itself: no provider name starts with ``#``.
+    A request to the model gateway keeps its prefix, so its marks are its own.
     """
+    if sent.startswith(_GATEWAY + _PREFIX):
+        return _GATEWAY + scope(sent[len(_GATEWAY) :], upstream)
     if not sent.startswith(_PREFIX):
         return ""
     if sent.startswith(_PREFIX + "#"):
@@ -178,7 +186,7 @@ class NamedRoutes:
             )
         self._check_host(provider, headers)
         self._check_credentials(path, headers)
-        return NamedRoute(provider, path, spec.is_subscription_backend)
+        return NamedRoute(provider, path, spec.is_subscription_backend, spec.wire_format)
 
     def check_address(self, route: NamedRoute, url: str) -> None:
         """Refuse when the address of the route belongs to another configured provider.

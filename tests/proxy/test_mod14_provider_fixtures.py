@@ -305,6 +305,40 @@ def test_two_independent_providers_alone_together_and_removed(
     _assert_builtin_agreement(by_label["named_anthropic"], "anthropic")
 
 
+@pytest.mark.parametrize("active", [("alpha", "beta"), ("beta",)], ids=["listed", "removed"])
+def test_the_model_gateway_agrees_with_the_named_provider(
+    tmp_path: Path, active: tuple[str, ...]
+) -> None:
+    """The list comes from ``config.yaml``. A removed provider leaves it at the next start."""
+    listed = ("mod14_openai/mod14-chat-model", "mod14_anthropic/any", "openai/mod14-chat-model")
+    config = _yaml(*active) + "gateway:\n  models:\n" + "".join(f"    - {m}\n" for m in listed)
+    path = "/gateway/v1/chat/completions"
+    openai = {"Authorization": "Bearer " + OPENAI_CRED}
+    catalog = {"label": "catalog", "method": "GET", "path": "/gateway/v1/models"}
+    alpha, beta, builtin, models = _run_proxy(
+        tmp_path,
+        config,
+        [
+            {"label": "a", "path": path, "body": {**CHAT_BODY, "model": listed[0]}, "headers": {}},
+            {"label": "b", "path": path, "body": {**CHAT_BODY, "model": listed[1]}, "headers": {}},
+            {"label": "c", "path": path, "body": {**CHAT_BODY, "model": listed[2]}}
+            | {"headers": openai},
+            {**catalog, "body": {}, "headers": {}},
+        ],
+    )
+    visible = [model["id"] for model in json.loads(models["response"])["data"]]
+    if "alpha" in active:
+        _assert_custom_agreement(alpha, "alpha")
+        assert json.loads(alpha["sent"][0]["body"])["model"] == CHAT_BODY["model"]
+        assert alpha["row"]["model"] == CHAT_BODY["model"]
+        assert visible == [listed[0]]
+    else:
+        assert (alpha["status"], alpha["sent"], visible) == (404, [], [])
+    # The Anthropic format is not the one of the gateway.
+    assert (beta["status"], beta["sent"]) == (404, [])
+    _assert_builtin_agreement(builtin, "openai")
+
+
 def test_removed_then_restored_has_zero_stale_breaker_limit_or_routing_leak(
     tmp_path: Path,
 ) -> None:
