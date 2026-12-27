@@ -105,12 +105,10 @@ _FILE_MODE_CACHE: Tuple[str, int, int, object] | None = None
 
 
 def _extract_config_dlp_mode(config: Mapping[str, Any]) -> object:
-    """Read ``security.dlp_mode`` from a parsed config mapping (nested or flat)."""
+    """Read ``dlp_mode`` below ``security``, as the other readers of the settings do."""
     security = config.get("security")
     if isinstance(security, Mapping) and "dlp_mode" in security:
         return security["dlp_mode"]
-    if "security.dlp_mode" in config:
-        return config["security.dlp_mode"]
     return None
 
 

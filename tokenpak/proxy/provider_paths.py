@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Known short provider resource paths, token-count mode resolution,
-outbound DLP/inference classification, and actionable local refusal payloads (TRU-05).
+outbound DLP/inference classification, and actionable local refusal payloads.
 
 Short non-POST requests for OpenAI and Anthropic (and resource-specific subpaths)
 are admitted only through explicit, method-scoped rules. A safe path of Google goes

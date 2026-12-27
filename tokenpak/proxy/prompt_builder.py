@@ -266,7 +266,7 @@ def apply_deterministic_cache_breakpoints(
 ) -> bytes:
     """Apply deterministic multi-breakpoint cache markers to Anthropic requests.
 
-    Conflict-safe rule (TRU-04): if the caller's request already
+    Conflict-safe rule: if the caller's request already
     contains any ``cache_control`` marker anywhere in the payload (or has
     ambiguous duplicate JSON object keys), return *body_bytes* unchanged without
     injecting or mutating markers.
