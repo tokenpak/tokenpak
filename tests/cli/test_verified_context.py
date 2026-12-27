@@ -269,6 +269,24 @@ def test_metadata_request_tail_blocks_conflicts_before_recovery(state):
             verify_handoff(wire, m, **SCOPE)
 
 
+def test_requests_to_choose_from_block_conflicts():
+    wire, m = fixture(FACT, "Write a poem about rain\n" + "x" * 1001 + "\n- REV-1 use version 43")
+    pak = json.loads(wire)
+    pak["reroute_metadata"].update(
+        next_task="", candidates=["Write a poem\n- REV-1 use version 43"]
+    )
+    for candidates, error in (
+        (None, "conflicting evidence"),
+        ("text", "invalid"),
+        ([1], "invalid"),
+    ):
+        if candidates is not None:
+            pak["reroute_metadata"]["candidates"] = candidates
+        wire = json.dumps(pak)
+        with pytest.raises(ValueError, match=error):
+            verify_handoff(wire, {**m, "sha256": digest(wire)}, **SCOPE)
+
+
 def test_recover_omissions_only():
     records = dict(**SCOPE, facts={"REV-1": FACT})
     wire, m = fixture("nothing here")
@@ -447,3 +465,39 @@ def test_forecast_history_is_point_in_time():
         forecast(current, prior + prior)
     with pytest.raises(ValueError):
         forecast(dict(current, calls=[0]), prior)
+
+
+def test_v1_handoff_evidence_reader_refuses_authorization_control_and_withdrawals():
+    """Older v1 handoff_evidence reader fails closed on authorization-bearing handoffs."""
+    wire, manifest = fixture(FACT, "continue")
+    pak = json.loads(wire)
+    pak["authorization_control"] = {
+        "schema_version": 1,
+        "required_capability": "tokenpak.handoff.authorization_record.v1",
+        "requires_host_policy_check": True,
+        "restriction_present": True,
+        "grants_transferred": False,
+        "history_digest": "0" * 64,
+    }
+    controlled_wire = json.dumps(pak)
+    with pytest.raises(ValueError, match="unsupported authorization control"):
+        verify_handoff(controlled_wire, {**manifest, "sha256": digest(controlled_wire)}, **SCOPE)
+
+    # A handoff carrying an authorization withdrawal/change also refuses v1 load.
+    withdrawn_pak, _ = build_reroute_handoff_pak(
+        {
+            "messages": [
+                {"role": "user", "content": "You may deploy to production."},
+                {"role": "assistant", "content": FACT},
+                {"role": "user", "content": "I withdraw permission to deploy to production."},
+            ]
+        },
+        session_id="sess",
+        model="fixture",
+        tokens_shed=5000,
+        savings_usd=0,
+        topic_drift=TopicDriftResult(score=0.1, label="on_topic", reason="test"),
+    )
+    withdrawn_wire = json.dumps(withdrawn_pak)
+    with pytest.raises(ValueError, match="policy-aware v2 reader"):
+        verify_handoff(withdrawn_wire, {**manifest, "sha256": digest(withdrawn_wire)}, **SCOPE)

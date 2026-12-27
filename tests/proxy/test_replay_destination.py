@@ -11,11 +11,13 @@ import gzip
 import http.client
 import json
 import sqlite3
+from contextlib import closing
 from typing import Any
 
 import httpx
 import pytest
 
+from tokenpak.creds.model import KIND_API_KEY, KIND_OAUTH, Credential
 from tokenpak.proxy import config, tokenpak_guard
 from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore
@@ -495,12 +497,20 @@ def test_an_ordinary_request_reads_no_body_of_another_hold(monkeypatch, proxy, g
     assert set(models) == {"gpt-4o-mini"}
 
 
-def test_an_estimate_of_a_hold_of_an_earlier_version_sends_nothing(proxy, guard, tmp_path):
+@pytest.mark.parametrize("model", [_FLASH, _PRO], ids=["same", "other"])
+@pytest.mark.parametrize("reply", ["yes", "no", "Go on."])
+def test_an_estimate_keeps_a_hold_of_an_earlier_version(proxy, guard, tmp_path, model, reply):
     url = f"{_GOOGLE}{_FLASH}:generateContent"
     _hold(proxy, url, _gemini(_LONG), _GOOGLE_KEY)
-    _make_earlier(tmp_path, _PRO)
-    _send(proxy, url, _gemini("[TPK: estimate=on] yes"), _GOOGLE_KEY)
-    assert proxy.received == []
+    _make_earlier(tmp_path, model)
+
+    def rows():
+        with closing(sqlite3.connect(tmp_path / "guard.db")) as db:
+            return db.execute("SELECT * FROM pending_requests").fetchall()
+
+    before = rows()
+    _send(proxy, url, _gemini(f"[TPK: estimate=on] {reply}"), _GOOGLE_KEY)
+    assert (proxy.received, rows()) == ([], before)
 
 
 def test_a_hold_of_an_earlier_version_does_not_stop_another_request(proxy, guard, tmp_path):
@@ -570,3 +580,124 @@ def test_an_approved_request_has_each_held_header_once(monkeypatch, proxy, guard
     assert [h for h in approved if h[0] not in varying] == [
         h for h in direct if h[0] not in varying
     ]
+
+
+@pytest.mark.parametrize(
+    "approval",
+    [
+        {"x-tokenpak-credential": "openai-env-pool-0"},
+        {"X-Tokenpak-Credential": "openai-env-pool-1"},
+        {},
+        _OPENAI_KEY,
+    ],
+    ids=["same", "other", "none", "own-key"],
+)
+@pytest.mark.parametrize("found_after_change", [False, True], ids=["at-once", "after-a-change"])
+def test_an_approved_request_keeps_the_credential_that_it_named(
+    proxy, monkeypatch, found_after_change, approval
+):
+    """The held request goes out with its entry of the key pool, whatever the approval names."""
+    keys = ["sk-" + name * 6 for name in ("first", "second")]
+    monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "1")
+    monkeypatch.setenv("OPENAI_KEY_POOL", ",".join(keys))
+    held, reply_model = _chat(_LONG), "gpt-4o"
+    _hold(proxy, _OPENAI, held, {"X-Tokenpak-Credential": "openai-env-pool-0"})
+    if found_after_change:
+        reply_model = "gpt-4o-mini"
+        proxy.request_hook = lambda body, model, trace: (
+            body.replace(b"gpt-4o-mini", b"gpt-4o"),
+            5,
+            5,
+            0,
+        )
+    assert _send(proxy, _OPENAI, _chat("yes", reply_model), approval)[0] == 200
+    (sent,) = proxy.received
+    assert json.loads(sent.content) == held
+    assert _sent_credentials(sent) == {"authorization": f"Bearer {keys[0]}"}
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("named", [False, True])
+def test_dlp_never_changes_a_request_that_was_approved(
+    proxy, monkeypatch, tmp_path, named, wrapped
+):
+    """The approval is for these bytes, and they can leave with a sign-in that the
+    credential of the approval does not show."""
+    if wrapped:
+        evaluate = tokenpak_guard.evaluate
+        monkeypatch.setattr(tokenpak_guard, "evaluate", lambda *a, **k: evaluate(*a, **k))
+    url = "https://api.openai.com/v1/responses"
+    login = Credential(
+        "codex", "openai", KIND_OAUTH, "test", "codex_cli", scope_hosts=("api.openai.com",)
+    )
+    monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "1")
+    monkeypatch.setattr("tokenpak.creds.router.discover_all", lambda: [login])
+    monkeypatch.setattr("tokenpak.creds.router.load_rules", list)
+    monkeypatch.setattr("tokenpak.creds.providers.resolve_secret", lambda _: "codex-login")
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")
+    held = {"model": "gpt-4o", "input": "key AKIA" + "IOSFODNN7" + "ABCDEFG " + _LONG}
+    headers = {**_OPENAI_KEY, "X-Tokenpak-Credential": "codex"} if named else {}
+    _hold(proxy, url, held, headers)
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
+    reply = {"model": "gpt-4o", "input": "yes"}
+    for approval in (_OPENAI_KEY, headers):
+        assert _send(proxy, url, reply, approval)[0] == 403
+    assert (proxy.received, _holds(tmp_path)) == ([], ["pending"])
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")
+    assert _send(proxy, url, reply, _OPENAI_KEY)[0] == 200
+    (sent,) = proxy.received
+    assert json.loads(sent.content) == held
+    assert _sent_credentials(sent) == {"authorization": "Bearer codex-login"}
+
+
+def test_what_redaction_leaves_alone_does_not_stop_an_approval(proxy, monkeypatch):
+    """Thinking and the sign-in of an MCP server go out as they are, held or not."""
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
+    secret = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+    server = {"type": "url", "url": "https://mcp.example", "name": "m"}
+    held = _claude(_LONG)
+    held["mcp_servers"] = [{**server, "authorization_token": secret}]
+    thinking = {"type": "thinking", "thinking": f"token {secret}", "signature": "s"}
+    held["messages"] += [
+        {"role": "assistant", "content": [thinking, {"type": "text", "text": "ok"}]},
+        {"role": "user", "content": "go on"},
+    ]
+    _hold(proxy, _ANTHROPIC, held, _API_KEY)
+    assert _send(proxy, _ANTHROPIC, _claude("yes"), _API_KEY)[0] == 200
+    assert json.loads(proxy.received[0].content) == held
+
+
+def test_a_request_that_was_redacted_before_the_hold_can_be_approved(proxy, monkeypatch):
+    """Redaction leaves its own marks alone, so the held request does not change again."""
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
+    secrets = ("AKIA" + "IOSFODNN7" + "ABCDEFG", "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8")
+    text = f"key {secrets[0]} token={secrets[1]} mail jane.doe@example.org password=hunter2x "
+    _hold(proxy, _OPENAI, _chat(text + _LONG), _OPENAI_KEY)
+    assert _send(proxy, _OPENAI, _chat("yes"), _OPENAI_KEY)[0] == 200
+    (sent,) = proxy.received
+    assert b"[REDACTED:" in sent.content
+    assert not any(secret.encode() in sent.content for secret in secrets)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("client", ["bearer", "google", "google-only"])
+def test_the_credential_of_an_approval_is_resolved_once(proxy, monkeypatch, client, wrapped):
+    """A provider that fails at the second lookup must not leave the unused token in place."""
+    if wrapped:
+        evaluate = tokenpak_guard.evaluate
+        monkeypatch.setattr(tokenpak_guard, "evaluate", lambda *a, **k: evaluate(*a, **k))
+    key = Credential(
+        "mine", "openai", KIND_API_KEY, "test", "user-config", scope_hosts=("api.openai.com",)
+    )
+    monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "1")
+    monkeypatch.setattr("tokenpak.creds.router.discover_all", lambda: [key])
+    monkeypatch.setattr("tokenpak.creds.router.load_rules", list)
+    monkeypatch.setattr("tokenpak.creds.providers.resolve_secret", lambda _: "configured")
+    headers = {"Authorization": "Bearer unused"} if client == "bearer" else dict(_GOOGLE_KEY)
+    if client != "google-only":
+        headers["X-Tokenpak-Credential"] = "mine"
+    _hold(proxy, _OPENAI, _chat(_LONG), headers)
+    answers = iter(["configured"])
+    monkeypatch.setattr("tokenpak.creds.providers.resolve_secret", lambda _: next(answers, None))
+    assert _send(proxy, _OPENAI, _chat("yes"), headers)[0] == 200
+    assert _sent_credentials(proxy.received[0]) == {"authorization": "Bearer configured"}

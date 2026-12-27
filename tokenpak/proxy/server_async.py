@@ -382,6 +382,7 @@ def _build_forward_headers(request: Request, target_url: str) -> dict[str, str]:
     """Build headers to forward to the upstream provider."""
     from urllib.parse import urlparse
 
+    from tokenpak.proxy.headers import _merge_repeated_header_items
     from tokenpak.proxy.tokenpak_guard.classifier import is_internal_header
 
     parsed = urlparse(target_url)
@@ -399,7 +400,7 @@ def _build_forward_headers(request: Request, target_url: str) -> dict[str, str]:
     }
     headers = {
         k: v.strip(" \t")
-        for k, v in request.headers.items()
+        for k, v in _merge_repeated_header_items(request.headers)
         if k.lower() not in skip and not is_internal_header(k)
     }
     headers["host"] = parsed.netloc
@@ -423,19 +424,43 @@ def _client_headers(upstream_headers: httpx.Headers) -> MutableHeaders:
 
 
 def _run_pipeline_sync(
-    ps: ProxyServer, body: bytes, model: str, trace: PipelineTrace | None, target_url: str = ""
+    ps: ProxyServer,
+    body: bytes,
+    model: str,
+    trace: PipelineTrace | None,
+    target_url: str = "",
+    *,
+    route: str = "",
+    byte_exact: bool = False,
 ) -> tuple[bytes, int, int, int]:
     """
     Run the synchronous compression/injection pipeline in a thread.
     Returns (new_body, sent_tokens, raw_tokens, protected_tokens).
+
+    Byte-exact requests (Claude Code, Anthropic subscription OAuth, transparent
+    mode, or unintercepted hosts) bypass both the request hook and cache-marker
+    transforms completely so outbound bytes remain untouched.
     """
-    if ps.request_hook is None:
+    if byte_exact or ps.request_hook is None:
         tokens = _estimate_tokens(body)
         return body, tokens, tokens, 0
     try:
-        result = ps.request_hook(body, model, trace)
+        from . import _sdk_transforms
+        from .capsule_integration import _ACTIVE_ROUTE, _BYTE_EXACT_REQUEST
+
+        route_tok = _ACTIVE_ROUTE.set(route)
+        exact_tok = _BYTE_EXACT_REQUEST.set(False)
+        try:
+            result = ps.request_hook(body, model, trace)
+        finally:
+            _ACTIVE_ROUTE.reset(route_tok)
+            _BYTE_EXACT_REQUEST.reset(exact_tok)
         if is_anthropic_messages_url(target_url):
-            result = (apply_stable_cache_control(result[0]), *result[1:])
+            _sdk_policy = _sdk_transforms.configured(route)
+            if _sdk_policy.cache_markers is True:
+                result = (_sdk_transforms.mark_cache(result[0]), *result[1:])
+            elif _sdk_policy.cache_markers is None:
+                result = (apply_stable_cache_control(result[0]), *result[1:])
         return result
     except Exception as exc:
         import logging as _logging
@@ -461,6 +486,28 @@ async def _forward_request(request: Request, target_url: str) -> Response:
     if refused is not None:
         error = {"type": _compliance_route.ERROR_TYPE, "message": refused}
         return JSONResponse({"error": error}, status_code=400)
+    dlp_mode: str | None = None
+    if os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0":
+        try:
+            from tokenpak.security.dlp import resolve_dlp_mode
+
+            dlp_mode = resolve_dlp_mode(read_config_file=True)
+        except Exception as exc:
+            is_invalid = type(exc).__name__ == "InvalidDLPModeError"
+            return JSONResponse(
+                {
+                    "error": {
+                        "type": "dlp_invalid_mode" if is_invalid else "dlp_scan_error",
+                        "message": (
+                            "Request blocked: invalid DLP scanner mode configured "
+                            "(fail-closed). Valid modes: block, redact, warn."
+                            if is_invalid
+                            else "Request blocked: DLP scanner unavailable (fail-closed)."
+                        ),
+                    }
+                },
+                status_code=403,
+            )
     ps = _ps()
     t0 = time.monotonic()
     target_url, google_key = take_google_key(target_url)
@@ -468,8 +515,34 @@ async def _forward_request(request: Request, target_url: str) -> Response:
     should_log = _should_intercept(target_url)
     is_messages = _is_messages_endpoint(target_url)
 
-    # Read body
-    body = scrub_request_body(await request.body())
+    # Read and decode body (matching sync proxy Content-Encoding handling)
+    raw_body = await request.body()
+    decoded_request_encoding = False
+    raw_content_encoding = request.headers.get("content-encoding", "")
+    if raw_body and raw_content_encoding:
+        from .request_body import BodyTooLarge, decode_body
+
+        try:
+            raw_body, decoded_request_encoding = decode_body(raw_body, raw_content_encoding)
+        except BodyTooLarge as exc:
+            return JSONResponse(
+                {"error": {"type": "request_too_large", "message": str(exc)}},
+                status_code=413,
+            )
+        except ValueError:
+            return JSONResponse(
+                {
+                    "error": {
+                        "type": "unsupported_request_encoding",
+                        "message": (
+                            "TokenPak could not decode the compressed request body. "
+                            "Reinstall TokenPak or send identity, gzip, or zstd content."
+                        ),
+                    }
+                },
+                status_code=415,
+            )
+    body = scrub_request_body(raw_body)
     request_id = request.headers.get("x-request-id") or str(uuid.uuid4())[:8]
     retry_policy = UpstreamRetryPolicy.from_env(
         body=body,
@@ -549,6 +622,30 @@ async def _forward_request(request: Request, target_url: str) -> Response:
         if not is_streaming and ("streamGenerateContent" in target_url or "alt=sse" in target_url):
             is_streaming = True
 
+        # Classify route and byte-preservation contract before running any body transform
+        from functools import partial as _partial
+
+        from .config import COMPILATION_MODE as _DEFAULT_COMP_MODE
+        from .headers import _merge_repeated_header_items
+        from .passthrough import _classify_route
+        from .route_policy import is_byte_exact_request
+
+        _req_headers = dict(_merge_repeated_header_items(request.headers))
+        _route_class = _classify_route(request.url.path, _req_headers)
+        _comp_mode = str(
+            getattr(ps, "compilation_mode", None)
+            or os.environ.get("TOKENPAK_COMPILATION_MODE")
+            or os.environ.get("TOKENPAK_MODE")
+            or _DEFAULT_COMP_MODE
+        )
+        _byte_exact = is_byte_exact_request(
+            route=_route_class,
+            headers=_req_headers,
+            target_url=target_url,
+            compilation_mode=_comp_mode,
+            should_intercept_host=should_log,
+        )
+
         # Run pipeline in thread pool (sync code, must not block event loop)
         (
             body,
@@ -556,14 +653,115 @@ async def _forward_request(request: Request, target_url: str) -> Response:
             input_tokens,
             protected_tokens,
         ) = await asyncio.get_event_loop().run_in_executor(
-            None, _run_pipeline_sync, ps, body, model, trace, target_url
+            None,
+            _partial(
+                _run_pipeline_sync,
+                ps,
+                body,
+                model,
+                trace,
+                target_url,
+                route=_route_class,
+                byte_exact=_byte_exact,
+            ),
         )
 
     if sent_input_tokens == 0:
         sent_input_tokens = input_tokens
 
+    # Outbound DLP scan before forwarding (honors validated config/env mode).
+    if dlp_mode is not None and body:
+        try:
+            from tokenpak.security.dlp import DLPScanner, _warn_findings
+
+            scanner = DLPScanner(mode=dlp_mode)
+            try:
+                decoded = body.decode("utf-8")
+                valid_utf8 = True
+            except UnicodeDecodeError:
+                valid_utf8 = False
+                decoded = body.decode("utf-8", errors="replace")
+            if dlp_mode == "warn":
+                findings = scanner.scan_request_text(decoded)
+                if findings:
+                    _warn_findings(
+                        logging.getLogger(__name__),
+                        findings,
+                        hint=" (async proxy warn mode)",
+                    )
+            elif dlp_mode == "redact":
+                if not valid_utf8:
+                    return JSONResponse(
+                        {
+                            "error": {
+                                "type": "dlp_block",
+                                "message": (
+                                    "Request blocked by outbound DLP scanner: non-UTF-8 "
+                                    "request body cannot be safely redacted."
+                                ),
+                            }
+                        },
+                        status_code=403,
+                    )
+                redacted = scanner._redact_request_text(decoded)
+                remaining = scanner.scan_request_text(redacted)
+                if remaining:
+                    return JSONResponse(
+                        {
+                            "error": {
+                                "type": "dlp_block",
+                                "message": (
+                                    "Request blocked by outbound DLP scanner: secret could not "
+                                    "be safely redacted."
+                                ),
+                                "rule_ids": sorted({f.rule_id for f in remaining}),
+                            }
+                        },
+                        status_code=403,
+                    )
+                if redacted != decoded:
+                    body = redacted.encode("utf-8")
+            else:
+                findings = scanner.scan_request_text(decoded)
+                if findings:
+                    _warn_findings(
+                        logging.getLogger(__name__),
+                        findings,
+                        action="detected on async proxy; request blocked",
+                    )
+                    return JSONResponse(
+                        {
+                            "error": {
+                                "type": "dlp_block",
+                                "message": (
+                                    "Request blocked by outbound DLP scanner: secret detected "
+                                    "under TOKENPAK_DLP_MODE=block."
+                                ),
+                                "rule_ids": sorted({f.rule_id for f in findings}),
+                            }
+                        },
+                        status_code=403,
+                    )
+        except Exception:
+            if dlp_mode != "warn":
+                return JSONResponse(
+                    {
+                        "error": {
+                            "type": "dlp_scan_error",
+                            "message": (
+                                f"Request blocked: outbound DLP scanner failed while "
+                                f"TOKENPAK_DLP_MODE={dlp_mode} is active (fail-closed)."
+                            ),
+                        }
+                    },
+                    status_code=403,
+                )
+
     # Build forward headers
     fwd_headers = _build_forward_headers(request, target_url)
+    if decoded_request_encoding:
+        for hdr_key in [k for k in fwd_headers if k.lower() in {"content-encoding", "content-md5"}]:
+            del fwd_headers[hdr_key]
     if google_key and not fwd_headers.get("x-goog-api-key"):
         fwd_headers["x-goog-api-key"] = google_key
     if body is not None:

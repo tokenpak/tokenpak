@@ -229,16 +229,54 @@ def is_anthropic_messages_url(url: str) -> bool:
     return url.partition("?")[0].rstrip("/").endswith("/messages")
 
 
-def apply_stable_cache_control(body_bytes: bytes) -> bytes:
+def _contains_cache_control(value: Any) -> bool:
+    """Return True if *value* contains any caller-supplied ``cache_control`` key.
+
+    Uses an explicit iterative stack so arbitrarily deep valid JSON structures
+    (e.g. 500+ nested arrays) never raise ``RecursionError``.
+    """
+    stack: list[Any] = [value]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if "cache_control" in cur:
+                return True
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return False
+
+
+def apply_stable_cache_control(body_bytes: bytes, *, exclude_last_system: bool = False) -> bytes:
     """Backward-compatible entrypoint for deterministic cache breakpoints."""
-    return apply_deterministic_cache_breakpoints(body_bytes)
+    return apply_deterministic_cache_breakpoints(
+        body_bytes, exclude_last_system=exclude_last_system
+    )
 
 
-def apply_deterministic_cache_breakpoints(body_bytes: bytes) -> bytes:
-    """Apply deterministic multi-breakpoint cache markers to Anthropic requests."""
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON object keys")
+    return obj
+
+
+def apply_deterministic_cache_breakpoints(
+    body_bytes: bytes, *, exclude_last_system: bool = False
+) -> bytes:
+    """Apply deterministic multi-breakpoint cache markers to Anthropic requests.
+
+    Conflict-safe rule: if the caller's request already
+    contains any ``cache_control`` marker anywhere in the payload (or has
+    ambiguous duplicate JSON object keys), return *body_bytes* unchanged without
+    injecting or mutating markers.
+    """
     try:
-        data = json.loads(body_bytes)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+        data = json.loads(body_bytes, object_pairs_hook=_reject_duplicate_json_keys)
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
+        return body_bytes
+
+    if not isinstance(data, dict) or _contains_cache_control(data):
         return body_bytes
 
     changed = False
@@ -248,14 +286,21 @@ def apply_deterministic_cache_breakpoints(body_bytes: bytes) -> bytes:
     # Breakpoint 1: last stable system block
     system = data.get("system")
     if isinstance(system, str):
-        if system.strip():
+        if system.strip() and not exclude_last_system:
             data["system"] = [{"type": "text", "text": system, "cache_control": cc}]
             changed = True
             _stats.record_breakpoint("system_last", True)
         else:
             _stats.record_breakpoint("system_last", False)
     elif isinstance(system, list) and system:
-        stable_blocks, volatile_blocks = classify_system_blocks(system)
+        if exclude_last_system:
+            if len(system) >= 2:
+                stable_blocks, volatile_blocks = classify_system_blocks(system[:-1])
+                volatile_blocks = list(volatile_blocks) + [system[-1]]
+            else:
+                stable_blocks, volatile_blocks = [], list(system)
+        else:
+            stable_blocks, volatile_blocks = classify_system_blocks(system)
         if stable_blocks:
             marked_stable = _mark_last_block_cacheable(stable_blocks)
             rebuilt = marked_stable + volatile_blocks

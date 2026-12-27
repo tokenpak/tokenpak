@@ -93,7 +93,14 @@ def resolve_pending(
         )
 
     if intent == Intent.NEGATIVE:
-        store.discard(pending.pending_id)
+        if not store.discard(pending.pending_id):
+            return GuardOutcome(
+                kind="block",
+                response_body=builders["pending_waiting"](pending),
+                http_status=402,
+                pending_id=pending.pending_id,
+                audit_event="cancel_race",
+            )
         return GuardOutcome(
             kind="cancel",
             response_body=builders["cancelled"](pending),
