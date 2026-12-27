@@ -943,6 +943,30 @@ def test_an_estimate_with_no_or_cancel_changes_nothing(rig, monkeypatch, texts, 
     assert (r.holds, r.sent, _guard_state(r)[2]) == (["discarded"], [], [])
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_an_estimate_does_not_start_the_expiry_of_holds(rig, monkeypatch, wrapped):
+    """The next other request, or a start of the proxy, does it."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    r = rig()
+    assert _error(r.post(_request()))["type"] == SOFT
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db, db:
+        db.execute("UPDATE pending_requests SET expires_at=1")
+    before = _guard_state(r)
+    monkeypatch.setattr(orchestrator, "_LAST_EXPIRE_SWEEP", 0.0)
+    history = _request()["messages"][:-1]
+    for text in ("[TPK: estimate=on] no", "[TPK: estimate=on]"):
+        message = {"role": "user", "content": text}
+        response = r.post(_request(messages=[*history, message]))
+        assert "Nothing was sent." in response.text
+        assert (_guard_state(r), r.sent) == (before, [])
+    message = {"role": "user", "content": "[TPK: allow=once] Go on."}
+    assert r.post(_request(messages=[message])).status_code == 200
+    assert r.rows("pending_requests", "length(raw_request_blob)") == [0]
+
+
 @pytest.mark.parametrize("text", ["[TPK: estimate=on] no", "[TPK: cancel estimate=on]"])
 def test_an_estimate_with_no_after_a_model_change_changes_nothing(rig, monkeypatch, text):
     """The hold is of the model that the hook selects, so the proxy finds it later."""

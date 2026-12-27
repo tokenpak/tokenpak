@@ -139,7 +139,7 @@ class ToolSchemaRegistry:
         tools = data.get("tools")
         if not tools or not isinstance(tools, list):
             return body_bytes, False
-        # TRU-04 conflict-safe guard: never reorder or rewrite tools when the
+        # Conflict-safe guard: never reorder or rewrite tools when the
         # caller pins a tool-level cache_control breakpoint.
         if any(isinstance(t, dict) and "cache_control" in t for t in tools):
             return body_bytes, False
