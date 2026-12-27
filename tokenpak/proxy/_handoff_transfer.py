@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline local preview and confirmed mutually-exclusive handoff transfer (SGR-07).
+"""Offline local preview and confirmed mutually-exclusive handoff transfer.
 
 Guarantees:
 - Preview is strictly local and ephemeral: sends nothing upstream, writes no
@@ -1107,7 +1107,7 @@ def confirm_held_transfer(
             generation=current_generation,
         )
 
-    # Mandatory TRU-08 reader-capability export gate BEFORE committing the hold:
+    # Mandatory reader-capability export gate BEFORE committing the hold:
     # authorization-controlled paks ('instructions_changed' or 'authorization_control')
     # leaving via delivery (or any explicit reader export) MUST pass export_transfer_for_reader.
     explicit_export_requested = (
@@ -1710,7 +1710,7 @@ def export_transfer_for_reader(
     complete: bool,
     reader: Any,
 ) -> dict[str, Any]:
-    """Export a committed transfer Pak through the TRU-08 reader-capability gate.
+    """Export a committed transfer Pak through the reader-capability gate.
 
     Enforces strict binding between the confirmed transfer and authorization:
     ``reader.reader_id == scope.recipient == committed.destination`` and
