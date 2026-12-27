@@ -159,14 +159,15 @@ class _Question:
             return cls(turn, "", 0, "")
         return cls(turn, field, count, digest)
 
-    def encode(self) -> str:
-        return json.dumps([self.turn, self.field, self.count, self.digest])
+    def encode(self, asked: str = "") -> str:
+        """As the question record of a hold, see ``pending._question_record``."""
+        return json.dumps([asked, self.turn, self.field, self.count, self.digest])
 
     @classmethod
     def decode(cls, encoded: str) -> _Question:
         data = json.loads(encoded)
-        if isinstance(data, list) and len(data) == 4:
-            turn, field, count, digest = data
+        if isinstance(data, list) and len(data) == 5:
+            _, turn, field, count, digest = data
             if (
                 isinstance(turn, str)
                 and re.fullmatch("[0-9a-f]{64}", turn)
@@ -178,7 +179,7 @@ class _Question:
                     or (field == "" and count == 0 and digest == "")
                 )
             ):
-                return cls(*data)
+                return cls(turn, field, count, digest)
         raise ValueError("Invalid expired question digest")
 
 
