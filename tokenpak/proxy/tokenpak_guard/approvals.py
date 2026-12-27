@@ -302,7 +302,7 @@ class ContextApprovals:
                     raise UnreadableHistory(low)
         try:
             holds = self._rows(
-                "SELECT pending_id, model, raw_request_headers, expired_question "
+                "SELECT pending_id, model, raw_request_headers, expired_question, status "
                 "FROM pending_requests WHERE session_id = ?",
                 session_id,
             )
@@ -311,7 +311,7 @@ class ContextApprovals:
         ends = {name: count for count, name in enumerate(turn.keys[:-1], 1)}
         found: dict[int, dict[str, bool]] = {}
         turns: Optional[list[str]] = None
-        for pending_id, model, raw_headers, record in holds:
+        for pending_id, model, raw_headers, record, status in holds:
             headers = _parse_strict_headers(raw_headers)
             if headers is None:
                 if ends:  # Its question can be one of these, and its owner is unknown.
@@ -320,7 +320,7 @@ class ContextApprovals:
             if scope_key(session_id, "", headers) != session_key:  # type: ignore[arg-type]
                 continue
             try:
-                question = _asked(record)
+                question = _asked(record, status)
             except ValueError:
                 raise UnreadableHistory(pending_id) from None
             if question:

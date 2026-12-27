@@ -21,7 +21,7 @@ from tokenpak.core import shared_json
 from ._gemini import guard_view
 from .contracts import TIPDirective
 from .directive import parse_directive
-from .intent import _NEGATIVE, _normalize, _typed
+from .intent import _NEGATIVE, _POSITIVE, _normalize, _typed
 
 __all__: list[str] = []
 
@@ -42,6 +42,14 @@ class Part:
         if self.tip and self.tip.estimate_only:
             return False
         return bool(self.tip and self.tip.cancel) or _normalize(self.text or "") in _NEGATIVE
+
+    @property
+    def approves(self) -> bool:
+        """Whether this text alone is an approval."""
+        if self.withdraws or self.tip and self.tip.estimate_only:
+            return False
+        allows = bool(self.tip and (self.tip.allow_scope or self.tip.bypass))
+        return allows or _normalize(self.text or "") in _POSITIVE
 
 
 @dataclass(frozen=True)

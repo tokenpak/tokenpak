@@ -263,17 +263,19 @@ def _question_record(body: bytes, asked: str = "") -> str | None:
         return None
 
 
-def _asked(record: str | None) -> str:
+def _asked(record: str | None, status: str = "") -> str:
     """The identity in a question record, or "" for a hold of an earlier version.
 
     Raises ValueError for a damaged record and for one of an unknown writer, so that
-    a reply is refused.
+    a reply is refused. A hold with an open ``status`` has the whole record.
     """
     if record is None:
         return ""
     try:
         asked, *rest = json.loads(record)
-        if len(rest) in (0, 4) and _ASKED_RE.fullmatch(asked):
+        if rest or status in ("pending", "expired"):
+            _Question.decode(record)
+        if _ASKED_RE.fullmatch(asked):
             return asked
     except (TypeError, ValueError, RecursionError):
         pass
@@ -1240,7 +1242,7 @@ def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
     if can_approve and row["request_hash"] != hash_request(body, row["model"]):
         raise HoldDataError("hash_mismatch", "Persisted request does not match its hash")
     try:
-        question = _asked(row["expired_question"])
+        question = _asked(row["expired_question"], row["status"])
     except ValueError:
         question = ""  # ContextApprovals.last_question refuses each reply then.
     pending = PendingRequest(
