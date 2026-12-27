@@ -422,9 +422,8 @@ class WindowsPackagedLaunchers(unittest.TestCase):
                 self.launch("codex", args, exit_code)
                 record = json.loads(self.record.read_text(encoding="utf-8"))
                 self.assertIn(PROMPT, record["args"])
-                self.assertIn(("GET", "/health"), self.requests)
-                self.assertIn(("POST", "/caller-v1/responses"), self.requests)
-                self.assertNotIn(("POST", "/v1/responses"), self.requests)
+                # Nothing goes through TokenPak, so its proxy is not asked or started.
+                self.assertEqual(self.requests, [("POST", "/caller-v1/responses")])
                 self.assertEqual(record["url"], caller_base + "/responses")
                 self.assertEqual(record["forecast_routing"], "unknown")
                 overrides = record["overrides"]
