@@ -1447,9 +1447,12 @@ def main(
         )
         show_display = False
 
-    install_only = "--install-only" in args
-    receipt_only = "--receipt-only" in args
-    args = [a for a in args if a not in {"--install-only", "--receipt-only"}]
+    # The words behind "--" are Codex's: one of them can be a prompt.
+    end = args.index("--") if "--" in args else len(args)
+    install_only = "--install-only" in args[:end]
+    receipt_only = "--receipt-only" in args[:end]
+    own = {"--install-only", "--receipt-only"}
+    args = [a for a in args[:end] if a not in own] + args[end:]
 
     if receipt_only and not (receipt_out and run_id):
         print(

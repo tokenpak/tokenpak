@@ -2597,7 +2597,10 @@ def assess_hook_startability(
             dep_path = script_path.parent / dep_name
             if not dep_path.is_file():
                 return "fault", f"missing required hook dependency {dep_path}"
-        if require_current_python and not _runs_this_installation(script_path.parent, env):
+        if require_current_python and (
+            # The user's own variables before the command can name another Python.
+            inline_env or not _runs_this_installation(script_path.parent, env)
+        ):
             return (
                 "indeterminate",
                 "POSIX bash wrapper resolves Python dynamically and cannot be verified to "

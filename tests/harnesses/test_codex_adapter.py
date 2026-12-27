@@ -1376,6 +1376,7 @@ def test_r2_reconciles_existing_global_tokenpak_hooks_without_duplicate_executio
     tmp_path: Path, published: bool
 ) -> None:
     """Codex P1-03 & Claude P2-3: upgrade from valid global hooks.json avoids duplicate hooks & rules."""
+    from tokenpak._codex_hook_cmd import assess_hook_startability
     from tokenpak.companion.codex import hooks as codex_hooks
 
     env, client_home, tpk_home = _isolated_env(tmp_path)
@@ -1438,6 +1439,22 @@ def test_r2_reconciles_existing_global_tokenpak_hooks_without_duplicate_executio
             dataclasses.replace(req, user_env=other, headless=False, require_guard=False)
         )
         assert all(f"hooks.{ev}=" in " ".join(plan.argv_additions) for ev in _HOOK_SPECS)
+        # Nor does a hook that names its own Python, which can be gone.
+        for prefix in ("TOKENPAK_COMPANION_PYTHON=/opt/gone/bin/python3 ", "HOME=/tmp "):
+            state = assess_hook_startability(
+                prefix + cmd,
+                windows=False,
+                env=env,
+                require_current_python=True,
+                expected_event=ev,
+            )
+            assert state[0] == "indeterminate"
+        assert (
+            assess_hook_startability(
+                cmd, windows=False, env=env, require_current_python=True, expected_event=ev
+            )[0]
+            == "verified"
+        )
 
 
 def test_r2_default_on_accurate_routing_and_no_false_legacy_agents_warning(
