@@ -655,3 +655,193 @@ def test_a_restart_keeps_the_question_of_each_hold(rig, monkeypatch, wrapped, re
     _refused(second, _turn("Question A.", "yes"), hold)
     assert second.post(_turn("Question B.", "yes")).status_code == 200
     assert (_status(second, hold), len(first.sent)) == ("consumed", 1)
+
+
+# ── Review round 1 ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.needs_proxy
+@WRAPPED
+@pytest.mark.parametrize("split", [False, True], ids=["merged", "split"])
+@pytest.mark.parametrize("ended", [False, True], ids=["live", "expired"])
+@pytest.mark.parametrize("shape", ["responses", "chat"])
+def test_a_reply_in_another_conversation_leaves_the_same_question(
+    rig, monkeypatch, wrapped, split, ended, shape
+):
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    r = rig()
+
+    def ask(conversation: str, *texts: str):
+        if shape == "chat":
+            body = _turn(*texts, split=split)
+            body["messages"][0]["content"] = f"Audit {conversation}."
+            return r.post(body)
+        body = _responses(*texts, previous_response_id=conversation)
+        if split:
+            body["input"][-1:] = [{"role": "user", "content": text} for text in texts]
+        return r.post(body, path="/v1/responses")
+
+    _error(ask("resp_1", "Question A."))
+    assert ask("resp_1", "Question A.", "no").status_code == 200
+    hold = _error(ask("resp_2", "Question A."))["pending_id"]
+    if ended:
+        _run_sql(r, "UPDATE pending_requests SET expires_at = 1 WHERE pending_id = ?", hold)
+        assert PendingStore(r.dir / "guard.db").expire_old() == 1
+    before = _tables(r)
+    for answer in ("yes", "[TPK: allow=once] go", "no", "[TPK: cancel]"):
+        error = _error(ask("resp_1", "Question A.", answer))
+        assert (error["reason"], error["pending_id"]) == ("reply_target_uncertain", hold)
+        assert (_tables(r), r.sent) == (before, [])
+
+
+def _with_file(texts: list[str], place: str) -> list[dict[str, Any]]:
+    """The newest messages of the user, with a file behind the first of these texts."""
+    image = {"type": "image_url", "image_url": {"url": "https://example.com/a"}}
+    blocks: list[dict[str, Any]] = [{"type": "text", "text": text} for text in texts]
+    if place == "own message":
+        return [{"role": "user", "content": blocks}, {"role": "user", "content": [image]}]
+    blocks.insert(len(blocks) - 1 if place == "before" else len(blocks), image)
+    if place == "both":
+        blocks.insert(len(blocks) - 2, image)
+    return [{"role": "user", "content": blocks}]
+
+
+@pytest.mark.needs_proxy
+@WRAPPED
+@pytest.mark.parametrize("place", ["before", "behind", "both", "own message"])
+@pytest.mark.parametrize("ended", [False, True], ids=["live", "expired"])
+@pytest.mark.parametrize(
+    "answer", ["[TPK: estimate=on] no", "[TPK: estimate=on] yes", "[TPK: cancel estimate=on]"]
+)
+def test_an_estimate_beside_a_file_changes_nothing(rig, monkeypatch, wrapped, place, ended, answer):
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    r = rig()
+    hold = _error(r.post(_turn("Question A.")))["pending_id"]
+    _grant(r.dir / "guard.db", "gpt-4o-mini")
+    if ended:
+        _run_sql(r, "UPDATE pending_requests SET expires_at = 1 WHERE pending_id = ?", hold)
+        assert PendingStore(r.dir / "guard.db").expire_old() == 1
+    before = _tables(r)
+    body = _turn("x")
+    body["messages"][-1:] = _with_file(["Question A.", answer], place)
+    response = r.post(body)
+    assert (_tables(r), r.sent) == (before, [])
+    assert "Nothing was sent." in response.text
+
+
+@pytest.mark.needs_proxy
+@WRAPPED
+@pytest.mark.parametrize("place", ["before", "behind", "both", "own message"])
+def test_an_estimate_beside_a_file_after_a_settled_question_is_not_sent(
+    rig, monkeypatch, wrapped, place
+):
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    r = rig()
+    _error(r.post(_turn("Question A.")))
+    assert r.post(_turn("Question A.", "yes")).status_code == 200
+    r.sent.clear()
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+    before = _tables(r)
+    body = _turn("Question A.")
+    body["messages"] += _with_file(["yes", "[TPK: estimate=on]"], place)
+    response = r.post(body)
+    assert (_tables(r), r.sent) == (before, [])
+    assert "Nothing was sent." in response.text
+
+
+@pytest.mark.needs_proxy
+@WRAPPED
+@pytest.mark.parametrize(
+    "answer, lookup",
+    [
+        ("[TPK: cancel]", "latest_hold"),
+        ("[TPK: cancel] What is next?", "latest_hold"),
+        ("no", "latest_hold"),
+        ("yes", "earlier_hold"),
+        ("[TPK: allow=once] go", "earlier_hold"),
+    ],
+)
+def test_a_reply_leaves_a_hold_that_opened_after_it(rig, monkeypatch, wrapped, answer, lookup):
+    """The lookup that takes a hold of another model or version runs after the reply came."""
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    r = rig()
+    original = getattr(PendingStore, lookup)
+    opened: list[str] = []
+
+    def late(self: PendingStore, session_id: str, *args: Any, **kwargs: Any):
+        any_model = lookup == "earlier_hold" or kwargs.get("model") is None or answer == "no"
+        if any_model and not opened:
+            opened.append("")  # The next request looks for a hold too.
+            model = "gpt-4o" if answer == "no" else "gpt-4o-mini"
+            opened[0] = _error(r.post(_turn("Question B.", model=model)))["pending_id"]
+            if lookup == "earlier_hold":
+                _run_sql(r, "UPDATE pending_requests SET held_route = '', expired_question = NULL")
+        return original(self, session_id, *args, **kwargs)
+
+    monkeypatch.setattr(PendingStore, lookup, late)
+    body = {**_request(), "messages": [{"role": "user", "content": answer}]}
+    _error(r.post(body))
+    assert (_status(r, opened[0]), r.sent) == ("pending", [])
+
+
+@pytest.mark.needs_proxy
+@WRAPPED
+@pytest.mark.parametrize("ended", [False, True], ids=["live", "expired"])
+@pytest.mark.parametrize(
+    "at, value",
+    [
+        (1, "x"),
+        (1, None),
+        (2, "contents"),
+        (2, ""),
+        (3, -1),
+        (3, True),
+        (4, "x"),
+        (4, None),
+        (4, ...),
+        (1, ...),
+    ],
+)
+def test_a_damaged_question_record_refuses_every_reply(rig, monkeypatch, wrapped, ended, at, value):
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    r = rig()
+    _error(r.post(_turn("Question A.")))
+    if ended:
+        _run_sql(r, "UPDATE pending_requests SET expires_at = 1")
+        assert PendingStore(r.dir / "guard.db").expire_old() == 1
+    record = json.loads(r.rows("pending_requests", "expired_question")[0])
+    record[at:] = record[:0] if value is ... else [value, *record[at + 1 :]]
+    _run_sql(r, "UPDATE pending_requests SET expired_question = ?", json.dumps(record))
+    before = _tables(r)
+    for answer in ("yes", "[TPK: allow=once] go", "no", "[TPK: cancel]"):
+        alone = {**_request(), "messages": [{"role": "user", "content": answer}]}
+        merged, split = (_turn("Question A.", answer, split=split) for split in (False, True))
+        for body in (alone, merged, split):
+            _error(r.post(body))
+            assert (_tables(r), r.sent) == (before, [])
+
+
+@pytest.mark.needs_proxy
+@WRAPPED
+@pytest.mark.parametrize("split", [False, True], ids=["merged", "split"])
+@pytest.mark.parametrize("answer", ["yes", "[TPK: allow=once] go"])
+@pytest.mark.parametrize("limit", ["1k_tokens", "$0.001"])
+def test_the_limit_of_a_refused_approval_is_not_for_the_next_one(
+    rig, monkeypatch, wrapped, split, answer, limit
+):
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    r = rig()
+    hold = _error(r.post(_turn("Question A.")))["pending_id"]
+    for refused in (f"[TPK: max={limit}] yes", f"[TPK: allow=once max={limit}] go"):
+        _error(r.post(_turn("Question A.", refused, split=split)))
+    # A limit with other words is no approval, so it counts for the later reply.
+    _error(r.post(_turn("Question A.", f"[TPK: max={limit}] Be brief.", answer, split=split)))
+    assert (_status(r, hold), r.sent) == ("pending", [])
+    assert r.post(_turn("Question A.", refused, answer, split=split)).status_code == 200
+    assert (_status(r, hold), len(r.sent)) == ("consumed", 1)

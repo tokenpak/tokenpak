@@ -424,13 +424,15 @@ def _inbound_hold(
             )
         except UnreadableHistory:
             readable = False
+    # The newest text decides, also with a file behind it.
+    last = max((n for n, part in enumerate(parts) if part.text is not None), default=len(parts) - 1)
     # With only a file behind it, it is the question again and not a reply to it.
     answered = any(part.text is not None for part in parts[count:]) if count else False
     # A directive alone changes no identity, so a stop can sit at the end of a match.
     asked_to = count
     while asked_to > 1 and turn.keys[asked_to - 2] == turn.keys[count - 1]:
         asked_to -= 1
-    stopped = any(part.withdraws for part in parts[asked_to:-1]) if count else False
+    stopped = any(part.withdraws for part in parts[asked_to:last]) if count else False
     # The first block behind the last question, when it is in the last message.
     history = 0
     if answered and parts[count].message == parts[count - 1].message == parts[-1].message:
@@ -452,7 +454,7 @@ def _inbound_hold(
     intent = parse_intent(stripped, tip_at)
     if tip is not None and tip.estimate_only and intent == Intent.NEGATIVE:
         intent = Intent.AMBIGUOUS
-    asks = bool(parts and parts[-1].tip and parts[-1].tip.estimate_only)
+    asks = bool(parts and parts[last].tip and parts[last].tip.estimate_only)
     if active and not asks and parse_intent(stripped, 1) == Intent.NEGATIVE:
         intent = Intent.NEGATIVE
     if hold is None and not subagent and intent == Intent.NEGATIVE:
@@ -467,15 +469,15 @@ def _inbound_hold(
     voided = False
     limits = None
     if count:
-        own = len(parts) - 1
-        if not tip_at and not (tip is not None and tip.cancel and parts[-1].withdraws):
+        own = last
+        if not tip_at and not (tip is not None and tip.cancel and parts[last].withdraws):
             own = next(
                 (
                     n
                     for n, part in enumerate(parts)
                     if part.message == parts[-1].message and part.text is not None
                 ),
-                own,
+                len(parts) - 1,
             )
         if own < count and tip is not None and answered:
             # In front of the question of the open hold it is new, or it was refused.
@@ -497,15 +499,16 @@ def _inbound_hold(
     approves = turn.newest and _approves(tip, intent)
     # What stands behind the last question, which can be longer than that of the hold.
     decides = bool(history) and (
-        parse_intent(stripped, history) != Intent.AMBIGUOUS or _tip_acts(parts[-1].tip)
+        parse_intent(stripped, history) != Intent.AMBIGUOUS or _tip_acts(parts[last].tip)
     )
     if count:
         # An answer to the held question also answers the limit of that question.
         answers = hold is not None and not voided and (approves or _tip_acts(tip))
         first = count if answers else 0
         for number, part in enumerate(parts[first:], first):
-            if number != own:
-                limits = with_limits(limits, limits_of(part.tip, estimate=number == len(parts) - 1))
+            # An earlier approval of the question had its limit for itself only.
+            if number != own and not (answers and approves and part.approves):
+                limits = with_limits(limits, limits_of(part.tip, estimate=number == last))
         tip = with_limits(tip, limits)
         stripped = strip_turn(body, turn)
 
@@ -516,9 +519,7 @@ def _inbound_hold(
     elif not readable:
         uncertain = len(parts) > 1 or approves or cancels
     elif hold is not None and not resent and (approves or cancels or decides):
-        same = hold.pending_id in asked_by
-        merged = count and parts[count].message == parts[count - 1].message
-        if count and not same or merged and not asked_by[hold.pending_id]:
+        if count and not asked_by.get(hold.pending_id):  # Or in another conversation.
             uncertain = True
         elif count:
             uncertain = approves and stopped
@@ -536,6 +537,8 @@ def _inbound_hold(
     elif hold is None and approves and intent == Intent.POSITIVE and not subagent:
         # It can be the reply to an open hold that is damaged, which nobody can read.
         uncertain = store._has_corrupt_open_hold(session_id)
+    if hold is not None and hold.created_at > seen_at and (approves or cancels):
+        uncertain = True  # Another request opened it after this reply arrived.
     return _Reply(
         hold=hold,
         resent=resent,
@@ -851,7 +854,6 @@ def _resolve_inbound(
     approval_key = scope_key(session_id, model, headers)
     session_scope_key = scope_key(session_id, "", headers)
     hold, tip_directive, forward_body = reply.hold, reply.tip, reply.stripped
-    cancels = reply.intent == Intent.NEGATIVE or bool(tip_directive and tip_directive.cancel)
 
     def refuse(pending: Optional[PendingRequest]) -> InboundGuardResult:
         _audit(
@@ -923,9 +925,7 @@ def _resolve_inbound(
             )
         )
 
-    if reply.uncertain or (
-        hold is not None and hold.created_at > seen_at and (reply.approves or cancels)
-    ):
+    if reply.uncertain:
         if (
             hold is not None
             and hold.expires_at > time.time()
@@ -954,7 +954,10 @@ def _resolve_inbound(
             existing = store.latest_hold(session_id, headers=headers)
             if existing is None:
                 existing = store.latest_hold(session_id, model=model, headers={})
-            if existing and reply.asked_by and existing.pending_id not in reply.asked_by:
+            if existing and (
+                existing.created_at > seen_at
+                or (reply.asked_by and existing.pending_id not in reply.asked_by)
+            ):
                 return refuse(existing)
         # A hold that another request settled meanwhile was still what this stops.
         if not reply.resent and (existing or tip_directive.bare or seen_hold):
