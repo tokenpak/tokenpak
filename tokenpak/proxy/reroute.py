@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Union
 
 from tokenpak import _json_output, _paths
+from tokenpak.core._handoff_mode import HandoffMode, resolve_handoff_mode
 from tokenpak.core._ledger_time import request_epoch
 from tokenpak.proxy._handoff_check import (
     OMITTED_REASON,
@@ -239,6 +240,7 @@ class RerouteConfig:
     pivot_handoff_tokens: int = 250
     write_handoff_pak: bool = True
     handoff_dir: str = ""
+    handoff: HandoffMode = HandoffMode()
 
     def resolved_handoff_dir(self) -> Path:
         """The folder of the checked files. Versions up to 1.37.0 wrote into the one above."""
@@ -332,6 +334,7 @@ def load_reroute_config(config_path: Optional[Union[str, Path]] = None) -> Rerou
         handoff_dir=str(
             os.environ.get("TOKENPAK_REROUTE_HANDOFF_DIR", raw.get("handoff_dir", "")) or ""
         ),
+        handoff=resolve_handoff_mode(raw, os.environ, reroute_on=enabled and mode != "off"),
     )
 
 

@@ -28,9 +28,9 @@ from tests.proxy.test_handoff_transfer import (
 )
 from tokenpak import _cli_core
 from tokenpak._cli_core import build_parser
-from tokenpak.cli.commands import cleanup
 from tokenpak.companion.config import CompanionConfig
 from tokenpak.companion.mcp import tools
+from tokenpak.core import _shell_quote
 from tokenpak.proxy import _handoff_transfer as transfer
 from tokenpak.proxy import token_cache
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore, reset_schema_cache_for_testing
@@ -249,7 +249,7 @@ def _shown_command(args, **values):
 
 @pytest.mark.parametrize("name", NAMES)
 def test_the_command_is_quoted_for_posix(monkeypatch, name):
-    monkeypatch.setattr(cleanup, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(_shell_quote, "os", SimpleNamespace(name="posix"))
     words = shlex.split(_shown_command("/my files/guard.db", destination=name))
     args = build_parser().parse_args(words[1:])
     assert (args.destination, args.db) == (name, "/my files/guard.db")

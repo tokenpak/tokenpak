@@ -181,6 +181,34 @@ lists the open holds, shows a preview and prints the command that confirms it. T
 a short handoff for a new session. No approval moves with it, and the recorded cost stays with the old session.
 See [Move a held request into a new session](reroute.md#move-a-held-request-into-a-new-session).
 
+With `reroute.handoff_mode` set, the `402` itself offers this. Its text names the same three choices as the
+field `actions`, for clients that show only `error.message`:
+
+```json
+"actions": [
+  {"id": "continue_once", "label": "Send this request once", "reply": "yes"},
+  {"id": "cancel", "label": "Cancel this request", "reply": "no"},
+  {"id": "reroute", "label": "Continue in a new session",
+   "preview_command": "tokenpak reroute transfer --hold-id tpg_... --destination new-session",
+   "command": "tokenpak reroute transfer --hold-id tpg_... --destination new-session --confirmation-digest ... --confirm"}
+],
+"handoff": {"configured": "confirm", "effective": "confirm", "source": "reroute.handoff_mode",
+            "reason": "set in reroute.handoff_mode", "auto_available": false, "recommended": true,
+            "has_task": true, "messages": 42, "characters": 2310, "savings_usd": 0.41}
+```
+
+`command` is there only with `confirm`, a recommendation and a task. When Session Reroute also pauses the held
+request, the first action is `continue_here_once` with the reply `[TPK: allow=once reroute=skip] continue`. Hard
+stops, caps and blocks of a subagent have no `actions`. See [Handoff preference](reroute.md#handoff-preference).
+
+#### Implementation notes
+
+- **Mark of a new setup.** A new configuration file has `handoff_mode: confirm` written in it. That value is the
+  mark. `sdk_policy_version` is not used for it, because files of earlier versions can have it too.
+- **No value.** Without a value the answer does not change, not even by the offer that `advise` makes. So an upgrade
+  changes nothing until you write a preference.
+- **One confirmation.** It is a command in a terminal, not a button, because no client has such a button today.
+
 ### Interactive (Yes / No)
 
 After receiving a block response, send a request whose last user-message content is **exactly** one of:

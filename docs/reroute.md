@@ -32,6 +32,7 @@ Add a `reroute:` block to your TokenPak `config.yaml` (or use `TOKENPAK_REROUTE_
 reroute:
   enabled: true
   mode: advise                 # off | advise | enforce
+  handoff_mode: confirm        # advise | confirm | auto, see "Handoff preference"
   horizon_turns: 6             # lookahead turns for break-even calculation
   min_history_tokens: 12000    # ignore short sessions below this history size
   min_savings_usd: 0.02        # minimum projected USD savings over horizon
@@ -45,6 +46,7 @@ Environment variable overrides:
 
 - `TOKENPAK_REROUTE_ENABLED=1|0`
 - `TOKENPAK_REROUTE_MODE=off|advise|enforce`
+- `TOKENPAK_REROUTE_HANDOFF_MODE=advise|confirm|auto`
 - `TOKENPAK_REROUTE_HORIZON_TURNS=6`
 - `TOKENPAK_REROUTE_MIN_HISTORY_TOKENS=12000`
 - `TOKENPAK_REROUTE_MIN_SAVINGS_USD=0.02`
@@ -52,6 +54,27 @@ Environment variable overrides:
 - `TOKENPAK_REROUTE_DRIFT_THRESHOLD=0.72`
 - `TOKENPAK_REROUTE_CACHE_TTL_SECONDS=300`
 - `TOKENPAK_REROUTE_WRITE_HANDOFF=1|0`
+
+---
+
+## Handoff preference
+
+`reroute.handoff_mode` sets what the HTTP `402` of a held request offers besides `yes` and `no`:
+
+| Value | What the `402` adds |
+|-------|---------------------|
+| not set | Nothing. The answer is the same as in earlier versions. |
+| `advise` | The command that previews a handoff to a new session. |
+| `confirm` *(written by a new setup)* | The same. If the forecast for the held request says `reroute`, also the estimated saving, whether the handoff has a task, its size, and the command that confirms the transfer. |
+| `auto` | Not available in this version. It works as `confirm` and says so. |
+
+- `reroute.mode: off` wins over each value: the `402` then adds nothing. `tokenpak reroute transfer` still works when you type it.
+- `tokenpak setup` and `tokenpak init` write `confirm` only if there is no configuration file yet. An existing file keeps its value, or has none.
+- A value that is not known is an error in `tokenpak config validate`. The proxy then uses `advise`.
+- `tokenpak reroute status` shows which preference applies and why.
+- TokenPak starts no client and sends nothing by itself. The one confirmation is the command that you run, see [Move a held request into a new session](#move-a-held-request-into-a-new-session).
+
+The `402` never repeats text of your request. For a held request above 2 MB it has only the preview command. If the forecast fails, or if the credential check refuses the handoff, the answer stays as it is without a preference. If your request had `[TPK: reroute=skip]`, TokenPak does not recommend a new session for it.
 
 ---
 

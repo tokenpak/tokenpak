@@ -3029,7 +3029,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # hold until usage is recorded.
         if self._guard_accounting is not None and self._guard_accounting.attempts == 0:
             self._release_request_holds()
-        raw = outcome.response_body or b"{}"
+        from tokenpak.proxy.held_route import _with_handoff
+
+        raw = _with_handoff(outcome).response_body or b"{}"
         self.send_response(outcome.http_status or 402)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
@@ -3194,7 +3196,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     def _write_guard_outcome(self, outcome, body: bytes, target_url: str) -> None:
         """Write a non-forward TokenPakGuard response cleanly without falling through."""
-        _sg_resp = outcome.response_body or b"{}"
+        from tokenpak.proxy.held_route import _with_handoff
+
+        _sg_resp = _with_handoff(outcome).response_body or b"{}"
         _sg_status, _sg_type = outcome.http_status or 402, "application/json"
         try:
             if outcome.kind in ("cancel", "estimate"):

@@ -157,6 +157,7 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
         "config": {
             "enabled": cfg.enabled,
             "mode": cfg.mode,
+            "handoff_mode": cfg.handoff.to_dict(),
             "horizon_turns": cfg.horizon_turns,
             "min_history_tokens": cfg.min_history_tokens,
             "min_savings_usd": cfg.min_savings_usd,
@@ -178,6 +179,7 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
     for line in section_header("TIP Session Reroute", f"mode: {cfg.mode}"):
         print(line)
     print(f"  Mode:                 {mode_badge} ({'active' if cfg.enabled else 'disabled'})")
+    print(f"  Handoff preference:   {cfg.handoff.effective} ({cfg.handoff.reason})")
     print(f"  Forecast horizon:     {cfg.horizon_turns} turns")
     print(f"  Min history tokens:   {cfg.min_history_tokens:,}")
     print(f"  Min savings gate:     {fmt_usd(cfg.min_savings_usd)} AND {cfg.min_savings_pct:.0f}%")
@@ -753,20 +755,11 @@ def _print_text(text: str) -> None:
 
 
 def _transfer_command(args: argparse.Namespace, *options: tuple[str, str]) -> str:
-    """The command that continues with the same files, quoted for the shell of this system."""
-    from tokenpak.cli.commands.cleanup import _quote_cli
+    """The command that continues with the same files."""
+    from tokenpak.proxy._handoff_transfer import transfer_command
 
-    words = ["tokenpak reroute transfer"]
-    for name, value in (
-        *options,
-        ("--db", getattr(args, "db", None)),
-        ("--transfer-dir", getattr(args, "transfer_dir", None)),
-    ):
-        if value and value[0] in "-@":  # An option, or a variable of PowerShell.
-            words.append(_quote_cli(f"{name}={value}"))
-        elif value:
-            words.append(f"{name} {_quote_cli(value)}")
-    return " ".join(words)
+    files = (("--db", args.db), ("--transfer-dir", args.transfer_dir))
+    return transfer_command(*options, *files)
 
 
 def _time_left(expires_at: float) -> str:

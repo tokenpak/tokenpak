@@ -51,6 +51,7 @@ from typing import Any, Literal, Optional
 
 from tokenpak import _paths
 from tokenpak.core._guard_path import resolve_configured_guard_db_path
+from tokenpak.core._shell_quote import _quote_cli
 from tokenpak.proxy._handoff_check import (
     HandoffOmitted,
     check_json,
@@ -282,6 +283,17 @@ def _is_held_session(destination: str, session_id: str) -> bool:
 def hold_store_path(db: Optional[str] = None) -> str:
     """The database of the holds: *db*, or the one that the proxy of this home uses."""
     return os.path.expanduser(db) if db else str(resolve_configured_guard_db_path()[0])
+
+
+def transfer_command(*options: tuple[str, Optional[str]]) -> str:
+    """A transfer command with the *options* that have a value, for the shell of this system."""
+    words = ["tokenpak reroute transfer"]
+    for name, value in options:
+        if value and value[0] in "-@":  # An option, or a variable of PowerShell.
+            words.append(_quote_cli(f"{name}={value}"))
+        elif value:
+            words.append(f"{name} {_quote_cli(value)}")
+    return " ".join(words)
 
 
 def open_holds(db_path: str) -> list[dict[str, Any]]:

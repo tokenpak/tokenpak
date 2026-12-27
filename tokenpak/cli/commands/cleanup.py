@@ -12,7 +12,6 @@ import functools
 import json
 import os
 import re
-import shlex
 import signal
 import sqlite3
 import stat
@@ -24,6 +23,7 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 from tokenpak import _paths
+from tokenpak.core._shell_quote import _quote_cli
 from tokenpak.core.runtime import _cleanup_plan as _plan
 from tokenpak.core.runtime._cleanup_plan import BUSY, RECLAIMABLE, RETAINED, UNVERIFIABLE, Target
 from tokenpak.core.runtime._storage_safety import is_link
@@ -344,19 +344,6 @@ class _GuardScrubTarget(Target):
         self.identity = identity
         self.scrub_status = ""
         self.scrub_detail = ""
-
-
-_SAFE_CLI_TOKEN = re.compile(r"^[A-Za-z0-9_./:\\@+-]+$")
-
-
-def _quote_cli(value: str) -> str:
-    """Quote a CLI argument value safely without shell/PowerShell variable expansion."""
-    if _SAFE_CLI_TOKEN.fullmatch(value) and (os.name == "nt" or "\\" not in value):
-        return value
-    if os.name == "nt":
-        # PowerShell also ends a text at a typographic single quote.
-        return "'" + re.sub("(['\u2018-\u201b])", r"\1\1", value) + "'"
-    return shlex.quote(value)
 
 
 def _check_explicit_guard_store(guard_store: str) -> Optional[str]:
