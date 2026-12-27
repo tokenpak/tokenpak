@@ -427,8 +427,7 @@ def test_another_endpoint_of_the_provider_does_not_use_a_saved_approval(proxy, g
     chat, responses = "/p/openai/v1/chat/completions", "/p/openai/v1/responses"
     assert _send(proxy, chat, _chat(_LONG), _BEARER)[0] == 402
     assert _send(proxy, chat, _chat("[TPK: allow=session max=$5] go"), _BEARER)[0] == 200
-    # A query is no other endpoint.
-    assert _send(proxy, f"{chat}?trace=1", _chat("more " + _LONG), _BEARER)[0] == 200
+    assert _send(proxy, chat, _chat("more " + _LONG), _BEARER)[0] == 200
     left = "SELECT remaining_cost FROM context_approvals"
     before = _rows(tmp_path, left)
     assert len(before) == 1
@@ -440,17 +439,27 @@ def test_another_endpoint_of_the_provider_does_not_use_a_saved_approval(proxy, g
 
 @pytest.mark.parametrize("state", ["saved", "due", "swept"])
 @pytest.mark.parametrize(
-    ("old", "new"),
+    ("old", "new", "sent"),
     [
-        ("https://a.example.com/v1", "https://b.example.com/v1"),
-        ("https://a.example.com/v1?team=blue", "https://a.example.com/v1?team=red"),
-        ("https://a.example.com/v1", "https://a.example.com/v1?team=red"),
+        ("https://a.example.com/v1", "https://b.example.com/v1", ("", "")),
+        ("https://a.example.com/v1?team=blue", "https://a.example.com/v1?team=red", ("", "")),
+        ("https://a.example.com/v1", "https://a.example.com/v1?team=red", ("", "")),
+        # The client can send the parameter too. The one of the owner counts.
+        (
+            "https://a.example.com/v1?team=blue",
+            "https://a.example.com/v1?team=red",
+            ("?team=blue", "?team=red"),
+        ),
+        ("https://a.example.com/v1", "https://a.example.com/v1", ("", "?team=red")),
     ],
-    ids=["host", "parameter", "new-parameter"],
+    ids=["host", "parameter", "new-parameter", "same-parameter-sent", "parameter-of-the-client"],
 )
-def test_an_approval_does_not_follow_a_name_to_another_address(proxy, tmp_path, old, new, state):
+def test_an_approval_does_not_follow_a_name_to_another_address(
+    proxy, tmp_path, old, new, sent, state
+):
     """The owner gives the name another address and starts the proxy again."""
-    path, more = "/p/west/v1/chat/completions", _chat("more " + _LONG)
+    more = _chat("more " + _LONG)
+    path = "/p/west/v1/chat/completions" + sent[0]
     _configure(proxy, _custom("west", old))
     assert _send(proxy, path, _chat(_LONG), _BEARER)[0] == 402
     if state == "saved":
@@ -461,12 +470,12 @@ def test_an_approval_does_not_follow_a_name_to_another_address(proxy, tmp_path, 
         more = {**_chat(), "messages": _late_reply()["messages"]}
     before = _sent(proxy)
     _configure(proxy, _custom("west", new))
-    assert _send(proxy, path, more, _BEARER)[0] == 402
+    assert _send(proxy, "/p/west/v1/chat/completions" + sent[1], more, _BEARER)[0] == 402
     assert _sent(proxy) == before
     # The new address has a hold of its own now. The old one still has its approval.
     _rows(tmp_path, "DELETE FROM pending_requests WHERE rowid > 1")
     _configure(proxy, _custom("west", old))
-    assert _send(proxy, f"{path}?trace=1", more, _BEARER)[0] == 200
+    assert _send(proxy, path, more, _BEARER)[0] == 200
     assert {httpx.URL(url).host for url in _sent(proxy)} == {"a.example.com"}
     assert not any("team=red" in url for url in _sent(proxy))
 
