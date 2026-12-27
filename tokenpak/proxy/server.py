@@ -8715,8 +8715,8 @@ class ProxyServer:
                 # Durable-ledger recovery pass — runs before the listener
                 # accepts any connection. Any row still "in_flight" here
                 # belongs to a process other than this one (this process
-                # has not yet dispatched a single upstream call), so it can
-                # only mean that a prior process died mid-request. Each
+                # has not yet dispatched a single upstream call). If that
+                # process is gone, it died mid-request. Each
                 # such row is marked failed so the client's next retry with
                 # the same tip_plan_id gets an explicit signal instead of a
                 # bare connection reset repeated indefinitely.

@@ -18,9 +18,9 @@ This module adds exactly one durable fact: a row, keyed by ``tip_plan_id``,
 that is written *before* the upstream call is dispatched (write-ahead) and
 updated once the outcome is known. On process startup, before the listener
 accepts a single connection, :func:`recover_orphaned_plans` sweeps rows still
-marked ``in_flight`` — since this process has not yet served any request,
-every such row necessarily belongs to a process that died mid-call — and
-marks them ``failed`` with ``failure_reason="proxy_restart_detected"``. If
+marked ``in_flight`` whose process is gone (a live one, such as a second proxy
+on this ledger, holds a lock in the file ``<ledger>.lock``) and marks them
+``failed`` with ``failure_reason="proxy_restart_detected"``. If
 the client later retries with the same ``tip_plan_id``,
 :func:`check_restart_recovered_failure` lets the request handler answer with
 an explicit terminal-failure signal (the same
@@ -71,7 +71,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import secrets
 import sqlite3
+import sys
 import threading
 import time
 from pathlib import Path
@@ -201,6 +203,51 @@ def hash_request(body: Optional[bytes]) -> str:
     return hashlib.sha256(body or b"").hexdigest()
 
 
+# This process with its ledger, the open lock file, and the number of this proxy: the
+# process ID, or another one if a container with the same ledger has the same ID.
+_OWNER: Optional[tuple[tuple[int, str], int, int]] = None
+
+
+def _take(file: int, number: int) -> bool:
+    """Lock the byte *number* until this process ends. False if another one holds it."""
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(file, number, os.SEEK_SET)
+            msvcrt.locking(file, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.lockf(file, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, number)
+    except (BlockingIOError, PermissionError):
+        return False
+    except OSError:  # No locks here: report a request too many, not one too few.
+        pass
+    return True
+
+
+def _own_number(path: Path) -> Optional[int]:
+    return _OWNER[2] if _OWNER and _OWNER[0] == (os.getpid(), str(path)) else None
+
+
+def _gone(path: Path, numbers: set[int]) -> set[int]:
+    """Which of the *numbers* no live proxy has. The first call also takes one for this proxy."""
+    global _OWNER
+    own = _own_number(path)
+    if own is not None:
+        numbers = numbers - {own}  # Of another server in this process.
+    else:
+        if _OWNER:
+            os.close(_OWNER[1])
+        file, own = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600), os.getpid()
+        if not _take(file, own):
+            own = 2**32 + secrets.randbelow(2**48)
+            _take(file, own)
+        _OWNER = (os.getpid(), str(path)), file, own
+    return {item for item in numbers if item == own or _take(_OWNER[1], item)}
+
+
 # ---------------------------------------------------------------------------
 # Write-ahead API
 # ---------------------------------------------------------------------------
@@ -256,7 +303,7 @@ def begin_plan(
                     1 if stream_started else 0,
                     now,
                     now,
-                    os.getpid(),
+                    _own_number(path) or os.getpid(),
                 ),
             )
             conn.commit()
@@ -331,8 +378,8 @@ def recover_orphaned_plans(
     """Startup recovery pass — call once, before the listener accepts requests.
 
     Any row still ``in_flight`` at this point belongs to a process other than
-    this one (this process has not yet dispatched a single upstream call),
-    which can only mean that process died mid-request. Each such row is
+    this one (this process has not yet dispatched a single upstream call). If
+    that process does not live any more, it died mid-request. Each such row is
     marked ``failed`` / ``proxy_restart_detected`` so a subsequent client
     retry carrying the same ``tip_plan_id`` gets an explicit signal instead
     of TokenPak silently attempting a stale, possibly half-consumed request.
@@ -354,12 +401,13 @@ def recover_orphaned_plans(
             _ensure_schema_once(conn, path)
             now = time.time()
             rows = conn.execute("SELECT * FROM execution_plans WHERE status='in_flight'").fetchall()
-            for row in rows:
+            gone = _gone(path, {row["pid"] for row in rows})
+            for row in (row for row in rows if row["pid"] in gone):
                 conn.execute(
                     "UPDATE execution_plans SET status='failed', "
                     "failure_reason=?, updated_at=?, recovered_at=? "
-                    "WHERE tip_plan_id=? AND status='in_flight'",
-                    (RESTART_FAILURE_REASON, now, now, row["tip_plan_id"]),
+                    "WHERE tip_plan_id=? AND status='in_flight' AND pid=?",
+                    (RESTART_FAILURE_REASON, now, now, row["tip_plan_id"], row["pid"]),
                 )
                 recovered.append(
                     {
