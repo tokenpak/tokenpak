@@ -11,6 +11,7 @@ from __future__ import annotations
 
 __all__: list[str] = []
 
+import hashlib
 import re
 from collections import Counter
 from collections.abc import MutableMapping, Sequence
@@ -25,6 +26,7 @@ from tokenpak.proxy.url_credentials import (
     CREDENTIAL_QUERY_KEYS,
     _name,
     _strip_bearer,
+    has_duplicate_auth_headers,
     is_placeholder_credential,
 )
 
@@ -77,9 +79,30 @@ def path_below(path: str) -> str:
     return _split(path)[1] if is_named(path) else path
 
 
+def is_messages(path: str) -> bool:
+    """Whether the listener counts *path* as a request to the Messages API.
+
+    The configured address of a named provider can hold a part of the endpoint
+    path, such as ``/v1``, so the client can leave that part out.
+    """
+    if not is_named(path):
+        return path.startswith("/v1/messages")
+    from tokenpak.proxy.router import normal_path
+
+    return "/messages" in normal_path(path_below(path).partition("?")[0])
+
+
 def scope(sent: str) -> str:
-    """The provider name in :attr:`NamedRoute.sent`, or ``""`` for another address."""
-    return sent[len(_PREFIX) :].partition("/")[0] if sent.startswith(_PREFIX) else ""
+    """A mark for the provider and endpoint in :attr:`NamedRoute.sent`, or ``""``.
+
+    It is a digest, so that it can stay with a hold whose address is removed.
+    The mark of a mark is the mark itself: no provider name starts with ``#``.
+    """
+    if not sent.startswith(_PREFIX):
+        return ""
+    if sent.startswith(_PREFIX + "#"):
+        return sent
+    return f"{_PREFIX}#{hashlib.sha256(sent.partition('?')[0].encode()).hexdigest()}"
 
 
 class NamedRoutes:
@@ -129,6 +152,14 @@ class NamedRoutes:
                 "No provider with this name was configured when the proxy started.",
             )
         provider = self._router_names.get(spec.name, spec.name)
+        if "%" in path.partition("?")[0]:
+            # The router and the provider could read two endpoints in it, and the
+            # path of a supported client has no character that needs it.
+            raise _Refused(
+                404,
+                "unsupported_path",
+                "The path below the provider name has a percent-encoded character.",
+            )
         if path.partition("?")[0] in _LOCAL_TOOLS:
             raise _Refused(
                 404,
@@ -165,6 +196,13 @@ class NamedRoutes:
 
     @staticmethod
     def _check_credentials(path: str, headers: MutableMapping[str, str]) -> None:
+        duplicate = has_duplicate_auth_headers(headers)
+        if duplicate:  # Before the removal below, which takes every line of a name.
+            raise _Refused(
+                400,
+                "duplicate_credential_header",
+                f"Duplicate authentication header {duplicate!r} is not allowed.",
+            )
         found: set[str] = set()
         for name, value in list(headers.items()):
             if name.lower() not in CREDENTIAL_HEADERS or _is_proxy_credential(str(value)):

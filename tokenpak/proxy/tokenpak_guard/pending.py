@@ -272,13 +272,14 @@ def _forget(conn: sqlite3.Connection, pending_id: str) -> None:
     Older readers can decode the empty blob and still see the terminal status.
     Headers that cannot name their principal become an empty string, which is
     never valid: ``{}`` would turn an unknown principal into the unscoped one.
+    An expired hold of a named route keeps the mark of that route, for its late reply.
     """
-    from .approvals import _parse_strict_headers
+    from .approvals import _named_scope, _parse_strict_headers
 
-    status, raw_headers, question, payload, request_hash, model = conn.execute(
+    status, raw_headers, question, payload, request_hash, model, held_route = conn.execute(
         "SELECT status, CAST(raw_request_headers AS BLOB), "
         "CASE WHEN status='expired' THEN expired_question END, "
-        "CASE WHEN status='expired' THEN raw_request_blob END, request_hash, model "
+        "CASE WHEN status='expired' THEN raw_request_blob END, request_hash, model, held_route "
         "FROM pending_requests WHERE pending_id=?",
         (pending_id,),
     ).fetchone()
@@ -305,16 +306,18 @@ def _forget(conn: sqlite3.Connection, pending_id: str) -> None:
                 question = _question_digest(_decompress_bounded(payload, _MAX_EXPIRED_BODY_BYTES))
         except Exception:
             question = None
-    if status == "expired" and question is None:
+    mark = _named_scope(held_route) if status == "expired" else ""
+    if status == "expired" and (question is None or mark is None):
         # A damaged or unexpected payload, or one that is not the request of its hash,
         # must never stall the expiry sweep; retire the hold so it cannot authorize a
         # late reply.
         status = "retired"
+    route = json.dumps([mark]) if mark and status == "expired" else ""
     conn.execute(
         "UPDATE pending_requests SET status=?, raw_request_blob=X'', "
-        "raw_request_headers=?, target_url='', held_route='', block_response=NULL, "
+        "raw_request_headers=?, target_url='', held_route=?, block_response=NULL, "
         "expired_question=? WHERE pending_id=?",
-        (status, scope, question, pending_id),
+        (status, scope, route, question, pending_id),
     )
 
 

@@ -30,21 +30,29 @@ def scope_key(session: str, model: str, headers: dict[str, str]) -> str:
     ).hexdigest()
 
 
-def _named_provider(held_route: str) -> str:
-    """The provider that the client named in the path of a request, or ``""``."""
+def _named_scope(held_route: str) -> str | None:
+    """The mark of the named route in *held_route*, ``""`` without one, None if damaged."""
     from tokenpak.proxy._named_routes import scope
 
-    return scope(json.loads(held_route)[0])
+    if not held_route:
+        return ""
+    try:
+        stored = json.loads(held_route)
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(stored, list) and stored and isinstance(stored[0], str):
+        return scope(stored[0])
+    return None
 
 
 def _grant_key(key: str) -> str:
-    """*key* for a saved approval: one of a named provider route counts only there.
+    """*key* for a saved approval: one of a named endpoint counts only there.
 
     Holds, used replies and used directives keep *key*, so another URL never
     hides a decision that is open or an approval that is spent.
     """
-    name = _named_provider(HELD_ROUTE.get())
-    return hashlib.sha256(json.dumps([key, name]).encode()).hexdigest() if name else key
+    name = _named_scope(HELD_ROUTE.get())
+    return key if name == "" else hashlib.sha256(json.dumps([key, name]).encode()).hexdigest()
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
@@ -513,8 +521,8 @@ class ContextApprovals:
                 return False  # A damaged question digest cannot authorize a reply.
             # The client sends an expired request again itself, so no route check
             # of a replay runs. Its approval still counts for one named route only.
-            held_for = _named_provider(decoded.held_route or '[""]')
-            if held_for != _named_provider(HELD_ROUTE.get()):
+            held_for = _named_scope(decoded.held_route)
+            if held_for is None or held_for != _named_scope(HELD_ROUTE.get()):
                 return False
             now = time.time()
             if not _close_hold(conn, pending_id, "consumed", expired_by=now):
