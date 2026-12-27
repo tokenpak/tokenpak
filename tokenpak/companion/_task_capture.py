@@ -40,8 +40,8 @@ _CLEAR = (
 )
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS task_capture_streams (
-        stream TEXT PRIMARY KEY, scope TEXT NOT NULL, key_check TEXT NOT NULL,
-        cursor INTEGER NOT NULL,
+        stream TEXT PRIMARY KEY, work_item TEXT NOT NULL, source TEXT NOT NULL,
+        member TEXT NOT NULL, key_check TEXT NOT NULL, cursor INTEGER NOT NULL,
         enrolled_at INTEGER, ends_at INTEGER, checked_at REAL, version TEXT
     )""",
     """CREATE TABLE IF NOT EXISTS task_capture_events (
@@ -136,11 +136,7 @@ def stream_id(key: bytes, task: Task, actor: Actor, source: CaptureSource) -> st
         raise ValueError("Expected a 32-byte key")
     if type(task) is not Task or type(actor) is not Actor or type(source) is not CaptureSource:
         raise ValueError("Missing capture scope")
-    return _digest(key, "stream", astuple(task), _owner(actor), astuple(source))
-
-
-def _owner(actor: Actor) -> tuple[str, str, str]:
-    return actor.principal, actor.client, actor.session
+    return _digest(key, "stream", astuple(task), astuple(actor)[:-1], astuple(source))
 
 
 def _enrolled(db: sqlite3.Connection) -> bool:
@@ -198,9 +194,12 @@ class TaskCapture:
             raise ValueError("A source needs its own resource")
         self._mailbox, self._source, self._key = mailbox, source, key
         self._key_check = _digest(key, "check")
-        # One permission covers all conversations and generations of the source.
-        owner = _owner(mailbox._actor)
-        self._scope = _digest(key, "scope", astuple(mailbox._task), owner, source.source_id)
+        # What a policy decides is for all streams of its work item, whatever the task ID is:
+        # its version, the end of a source for all users, and the end of a member's session.
+        item, member = astuple(mailbox._task)[:-1], astuple(mailbox._actor)[:-1]
+        self._work_item = _digest(key, "work item", item)
+        self._shared = _digest(key, "source", item, source.source_id)
+        self._member = _digest(key, "member", item, member)
 
     def _run(
         self,
@@ -213,9 +212,9 @@ class TaskCapture:
         box, self.cleaned = self._mailbox, None
         path, store = box._path, box._store_id
 
-        def checked(check: Callable[[], tuple[float, int]]) -> _T:
+        def checked(check: Callable[[], tuple[float, int, int]]) -> _T:
             with _transaction(path, create=False, expected_store_id=store, wal=False) as db:
-                now, until = check()  # The wait for the lock can be long.
+                now, *ends = check()  # The wait for the lock can be long.
                 if enroll:
                     for statement in _SCHEMA:
                         db.execute(statement)
@@ -227,13 +226,13 @@ class TaskCapture:
                     raise CaptureKeyError("Capture key does not match")
                 own = "SELECT * FROM task_capture_streams WHERE stream=?"
                 row = db.execute(own, (self.stream,)).fetchone()
-                used = "SELECT max(checked_at),version FROM task_capture_streams WHERE scope=?"
-                last, version = db.execute(used, (self._scope,)).fetchone()
+                used = "SELECT max(checked_at),version FROM task_capture_streams WHERE work_item=?"
+                last, version = db.execute(used, (self._work_item,)).fetchone()
                 if last is not None and (now < last or box._version < int(version)):
                     raise PermissionError("Clock or policy is older than the last use")
                 if not enroll and not _active(row, now):
                     raise PermissionError("Source not enrolled")
-                result = operation(db, row, now, until)
+                result = operation(db, row, now, min(ends))
                 self._limit(db, *check())
                 box._store_id = db.execute("SELECT store_id FROM task_store_meta").fetchone()[0]
                 return result if load is None else load(db)
@@ -242,28 +241,32 @@ class TaskCapture:
         self.cleaned = _truncate(path)
         return result
 
-    def _limit(self, db: sqlite3.Connection, now: float, until: int) -> None:
-        """Apply the last check to all records of the source, and clear what has ended.
+    def _limit(self, db: sqlite3.Connection, now: float, source: int, member: int) -> None:
+        """Apply the last check to all that it covers, and clear what has ended.
 
-        No end moves later. A removed record keeps its empty fields.
+        No end moves later. A removed stream keeps its empty fields.
         """
+        shorter = 0
+        for column, scope, end in (
+            ("source", self._shared, source),
+            ("member", self._member, member),
+        ):
+            change = f"UPDATE task_capture_streams SET ends_at=? WHERE {column}=? AND ends_at>?"
+            shorter += db.execute(change, (end, scope, end)).rowcount
         db.execute(
-            "UPDATE task_capture_streams SET checked_at=?,version=?,ends_at=min(ends_at,?) "
-            "WHERE scope=? AND ends_at IS NOT NULL",
-            (now, str(self._mailbox._version), until, self._scope),
+            "UPDATE task_capture_streams SET checked_at=?,version=? "
+            "WHERE work_item=? AND ends_at IS NOT NULL",
+            (now, str(self._mailbox._version), self._work_item),
         )
         own = "SELECT * FROM task_capture_streams WHERE stream=?"
-        row = db.execute(own, (self.stream,)).fetchone()
-        if not _active(row, now):
+        if not _active(db.execute(own, (self.stream,)).fetchone(), now):
             raise PermissionError("Source not enrolled")
-        end = (
-            "(SELECT ends_at FROM task_capture_streams s WHERE s.stream=task_capture_events.stream)"
-        )
-        db.execute(
-            f"UPDATE task_capture_events SET expires_at={end} WHERE expires_at>{end} "
-            "AND stream IN (SELECT stream FROM task_capture_streams WHERE scope=?)",
-            (self._scope,),
-        )
+        if shorter:
+            join = "s.stream=task_capture_events.stream"
+            limit = f"(SELECT ends_at FROM task_capture_streams s WHERE {join})"
+            db.execute(
+                f"UPDATE task_capture_events SET expires_at={limit} WHERE expires_at>{limit}"
+            )
         db.execute(_CLEAR + "expires_at<=?", (now,))
 
     def enroll(self, start: int) -> int:
@@ -282,10 +285,11 @@ class TaskCapture:
             elif row is not None and start < row["cursor"]:
                 raise ValueError("Enrollment cannot start before the saved cursor")
             db.execute(
-                "INSERT INTO task_capture_streams(stream,scope,key_check,cursor,enrolled_at,ends_at)"
-                " VALUES (?,?,?,?,?,?) ON CONFLICT(stream) DO UPDATE SET cursor=excluded.cursor,"
-                "enrolled_at=excluded.enrolled_at,ends_at=excluded.ends_at",
-                (self.stream, self._scope, self._key_check, position, since, until),
+                "INSERT INTO task_capture_streams(stream,work_item,source,member,key_check,cursor,"
+                "enrolled_at,ends_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(stream) DO UPDATE SET "
+                "cursor=excluded.cursor,enrolled_at=excluded.enrolled_at,ends_at=excluded.ends_at",
+                (self.stream, self._work_item, self._shared, self._member, self._key_check)
+                + (position, since, until),
             )
             return position
 
@@ -331,7 +335,7 @@ class TaskCapture:
                 db.execute(
                     f"INSERT INTO task_capture_events(stream,event,expires_at,{_FIELDS}) "
                     f"VALUES (?,?,?{',?' * len(fields)})",
-                    (self.stream, event, int(now) + _KEPT_SECONDS, *fields),
+                    (self.stream, event, min(int(now) + _KEPT_SECONDS, row["ends_at"]), *fields),
                 )
             if not repeated:
                 move = "UPDATE task_capture_streams SET cursor=? WHERE stream=?"
