@@ -42,7 +42,9 @@ def _named_scope(held_route: str) -> str | None:
         return None
     if not isinstance(stored, list) or not all(isinstance(url, str) for url in stored[:2]):
         return None
-    if len(stored) > 2:  # The two addresses and the credentials of a whole route.
+    if len(stored) > 2 and isinstance(
+        stored[2], dict
+    ):  # The two addresses and the credentials of a whole route.
         return scope(stored[0], stored[1])
     # Only the mark stays with an expired hold.
     return stored[0] if len(stored) == 1 and stored[0] and scope(stored[0]) == stored[0] else None

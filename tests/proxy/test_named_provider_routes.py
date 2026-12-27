@@ -439,10 +439,19 @@ def test_another_endpoint_of_the_provider_does_not_use_a_saved_approval(proxy, g
 
 
 @pytest.mark.parametrize("state", ["saved", "due", "swept"])
-def test_an_approval_does_not_follow_a_name_to_another_address(proxy, tmp_path, state):
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("https://a.example.com/v1", "https://b.example.com/v1"),
+        ("https://a.example.com/v1?team=blue", "https://a.example.com/v1?team=red"),
+        ("https://a.example.com/v1", "https://a.example.com/v1?team=red"),
+    ],
+    ids=["host", "parameter", "new-parameter"],
+)
+def test_an_approval_does_not_follow_a_name_to_another_address(proxy, tmp_path, old, new, state):
     """The owner gives the name another address and starts the proxy again."""
     path, more = "/p/west/v1/chat/completions", _chat("more " + _LONG)
-    _configure(proxy, _custom("west", "https://a.example.com/v1"))
+    _configure(proxy, _custom("west", old))
     assert _send(proxy, path, _chat(_LONG), _BEARER)[0] == 402
     if state == "saved":
         assert _send(proxy, path, _chat("[TPK: allow=session] go"), _BEARER)[0] == 200
@@ -451,14 +460,15 @@ def test_an_approval_does_not_follow_a_name_to_another_address(proxy, tmp_path, 
         _expire(tmp_path, state == "swept")
         more = {**_chat(), "messages": _late_reply()["messages"]}
     before = _sent(proxy)
-    _configure(proxy, _custom("west", "https://b.example.com/v1"))
+    _configure(proxy, _custom("west", new))
     assert _send(proxy, path, more, _BEARER)[0] == 402
     assert _sent(proxy) == before
     # The new address has a hold of its own now. The old one still has its approval.
     _rows(tmp_path, "DELETE FROM pending_requests WHERE rowid > 1")
-    _configure(proxy, _custom("west", "https://a.example.com/v1"))
-    assert _send(proxy, path, more, _BEARER)[0] == 200
+    _configure(proxy, _custom("west", old))
+    assert _send(proxy, f"{path}?trace=1", more, _BEARER)[0] == 200
     assert {httpx.URL(url).host for url in _sent(proxy)} == {"a.example.com"}
+    assert not any("team=red" in url for url in _sent(proxy))
 
 
 def test_the_saved_approval_counts_on_its_own_url_until_a_cancel_anywhere(proxy, tmp_path):
@@ -517,7 +527,18 @@ def test_a_late_reply_approves_on_its_own_url_only(proxy, guard, tmp_path, held,
 @pytest.mark.parametrize("state", ["due", "swept", "swept-before"])
 @pytest.mark.parametrize(
     "damage",
-    ["changed", "[]", "[5]", '{"0": 1}', '"text"', "[[]]", '["changed"]', '["/x/#00"]', '["", ""]'],
+    [
+        "changed",
+        "[]",
+        "[5]",
+        '{"0": 1}',
+        '"text"',
+        "[[]]",
+        '["changed"]',
+        '["/x/#00"]',
+        '["", ""]',
+        '["", "", null]',
+    ],
 )
 @pytest.mark.parametrize("path", [_ROOT, _NAMED])
 def test_a_damaged_route_approves_no_late_reply(proxy, tmp_path, damage, state, path):
