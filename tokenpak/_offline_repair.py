@@ -79,7 +79,7 @@ def _paths(client: str, target: Path | None = None) -> tuple[Path, Path]:
     _checked_ancestors(target)
     if target.parent.exists():
         _checked(target.parent, directory=True)
-    return target, target.with_name(target.name + ".tokenpak-repair.json")
+    return target, target.with_name(target.name + ".tpk-repair.json")
 
 
 @contextmanager
@@ -134,7 +134,7 @@ def _replace(
     """Flush a protected same-directory replacement and compare again at commit."""
     _bounded(data)
     _checked(path.parent, directory=True)
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".tokenpak-repair-")
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".tpk-repair-")
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
