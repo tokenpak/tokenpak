@@ -12,6 +12,7 @@ import pytest
 
 from tokenpak._cli_core import build_parser
 from tokenpak.protocol.pak import Pak
+from tokenpak.proxy import reroute
 from tokenpak.proxy._handoff_check import OMITTED_REASON, HandoffOmitted
 from tokenpak.proxy._handoff_seed import render_seed, select_handoff_seed
 from tokenpak.proxy.reroute import (
@@ -781,6 +782,18 @@ def test_different_limit_wordings_do_not_erase_another_rule():
     assert "Do not touch staging." in meta["constraints"]
     assert "lifted" in prompt.lower() and "a.py" in prompt
     assert "Do not edit a.py" not in prompt and "Never edit a.py" not in prompt
+
+
+def test_a_long_conversation_is_read_once(monkeypatch):
+    """The reroute tool waits only five seconds for its answer."""
+    read, real = [], reroute._extract_terms_and_files
+    monkeypatch.setattr(
+        reroute, "_extract_terms_and_files", lambda text: read.append(len(text)) or real(text)
+    )
+    texts = [f"part {i} of tests/a.py " + "word " * 200 for i in range(40)]
+    messages = [{"role": "user", "content": text} for text in texts]
+    select_handoff_seed({"messages": messages})
+    assert read and sum(read) < 4 * sum(map(len, texts))
 
 
 @pytest.mark.timeout(60)
