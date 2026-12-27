@@ -1074,6 +1074,23 @@ class PendingStore:
             _forget(conn, pending_id)
         return True, "transferred", tx_now
 
+    def _ended_without_transfer(self, pending_id: str) -> bool:
+        """Whether this hold can no longer be transferred.
+
+        The write lock waits for a transfer that is about to commit. Elapsed time alone is
+        no end, and a stored end is final.
+        """
+        from .approvals import _ensure_schema as _ensure_approvals_schema
+
+        _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))
+        with self._write() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM pending_requests WHERE pending_id = ? "
+                "AND status IN ('consumed', 'discarded', 'retired', 'expired')",
+                (pending_id,),
+            ).fetchone()
+            return row is not None and not _transfer_recorded(conn, pending_id)
+
     def _get_transfer_commit_record(
         self, pending_id: str
     ) -> tuple[Literal["absent", "valid", "invalid"], Optional[dict[str, Any]]]:

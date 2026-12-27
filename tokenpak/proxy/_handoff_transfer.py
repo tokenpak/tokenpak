@@ -64,6 +64,7 @@ from tokenpak.proxy.reroute import (
     decompose_request_tokens,
     load_reroute_config,
 )
+from tokenpak.proxy.token_cache import estimate_tokens
 from tokenpak.proxy.tokenpak_guard.contracts import PendingRequest
 from tokenpak.proxy.tokenpak_guard.pending import HoldDataError, PendingStore, hash_request
 
@@ -88,9 +89,6 @@ _VALID_DELIVERY_STATUSES = frozenset(
     {"none", "pending_delivery", "committed_local", "delivered", "delivery_failed"}
 )
 _TERMINAL_NON_TRANSFERRED_STATUSES = frozenset({"consumed", "discarded", "retired", "expired"})
-_ENDED_REASONS = frozenset(
-    {"hold_already_consumed", "hold_cancelled", "hold_retired", "hold_expired"}
-)
 
 
 class TransferRejectedError(ValueError):
@@ -280,14 +278,25 @@ def hold_store_path(db: Optional[str] = None) -> str:
 
 
 def open_holds(db_path: str) -> list[dict[str, Any]]:
-    """The holds that still wait for an answer, the oldest first. Reads no request."""
+    """The holds that still wait for an answer, the oldest first. Reads no request.
+
+    A session or a model that can hold a credential is empty.
+    """
     now = time.time()
+
+    def shown(value: str) -> str:
+        try:
+            check_json(json.dumps([value]))
+        except HandoffOmitted:
+            return ""
+        return value
+
     rows = PendingStore(db_path)._query(
         "SELECT pending_id AS hold_id, session_id, model, expires_at FROM pending_requests "
         "WHERE status = 'pending' ORDER BY created_at, rowid"
     )
     return [
-        dict(row)
+        {**dict(row), "session_id": shown(row["session_id"]), "model": shown(row["model"])}
         for row in rows
         if _is_finite_timestamp(row["expires_at"]) and row["expires_at"] > now
     ]
@@ -370,6 +379,7 @@ def _stage_belongs_to_store(
 ) -> bool:
     """Verify *candidate* affirmatively belongs to *store_fingerprint*.
 
+    Its name must be the one that its own nonce gives. A copy with another name is of the user.
     Legacy staging files without ``store_fingerprint`` cannot be affirmatively
     assigned to one DB (e.g. cloned DBs share ``request_hash``) and are preserved.
     """
@@ -381,6 +391,11 @@ def _stage_belongs_to_store(
     try:
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, Mapping) or data.get("hold_id") != hold_id:
+            return False
+        nonce = data.get("stage_nonce")
+        if not isinstance(nonce, str) or not _STAGE_NONCE_RE.fullmatch(nonce):
+            return False
+        if candidate.name != f"staging_{_hold_file_key(hold_id)}_{nonce}.json":
             return False
         file_fp = data.get("store_fingerprint")
         return isinstance(file_fp, str) and bool(file_fp) and file_fp == store_fingerprint
@@ -414,34 +429,27 @@ def _cleanup_abandoned_stages(
 def remove_ended_stages(
     audit_db_path: Optional[str] = None,
     transfer_dir: Optional[str | Path] = None,
-    *,
-    now: Optional[float] = None,
 ) -> None:
     """Remove what stopped transfers of this store left, when their hold ended without one.
 
     Such a file has the text of a task. The file of an open or an unknown hold, of another
-    store and of a committed transfer stays.
+    store and of a committed transfer stays. So does that of a hold which is only past its
+    time: another process can commit it at this moment.
     """
     folder = _resolve_transfer_dir(transfer_dir)
     if not folder.is_dir():
         return
     remove_stale_files(folder)
-    check_now = time.time() if now is None else now
     store = PendingStore(audit_db_path)
     fingerprint = _store_fingerprint(store.path)
     for path in folder.glob("staging_*.json"):
         try:
             hold_id = json.loads(saved_bytes(path) or b"{}").get("hold_id")
-            if not isinstance(hold_id, str) or _hold_file_key(hold_id) not in path.name:
-                continue
-            if not _stage_belongs_to_store(path, hold_id=hold_id, store_fingerprint=fingerprint):
-                continue
-            found = store._get_with_generation(hold_id)
-            if (
-                found is not None
-                and _hold_rejection_reason(found[0], check_now) in _ENDED_REASONS
-                and store._get_transfer_commit_record(hold_id)[0] == "absent"
+            if not isinstance(hold_id, str) or not _stage_belongs_to_store(
+                path, hold_id=hold_id, store_fingerprint=fingerprint
             ):
+                continue
+            if store._ended_without_transfer(hold_id):
                 path.unlink(missing_ok=True)
         except Exception:
             continue  # Not certain, so the file stays.
@@ -523,7 +531,8 @@ def _build_checked_seed_for_hold(
             "invalid_held_request", "Held request body must be a JSON object"
         )
 
-    _, hist_tok, _, _ = decompose_request_tokens(body)
+    # The digest covers this number, so each process has to count alike. Loads no vocabulary.
+    _, hist_tok, _, _ = decompose_request_tokens(body, count=estimate_tokens)
     messages = body.get("messages") if isinstance(body.get("messages"), list) else []
     if messages:
         drift = compute_topic_drift(messages)
@@ -1090,7 +1099,7 @@ def confirm_held_transfer(
         clock_fn = time.time
 
     check_now = clock_fn()
-    remove_ended_stages(audit_db_path, transfer_dir, now=check_now)
+    remove_ended_stages(audit_db_path, transfer_dir)
     if not _is_finite_timestamp(binding.expires_at) or check_now >= binding.expires_at:
         return TransferResult(
             status="rejected",

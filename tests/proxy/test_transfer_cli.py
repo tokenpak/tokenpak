@@ -7,6 +7,7 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -25,11 +26,13 @@ from tests.proxy.test_handoff_transfer import (
     _store_hold,
     guarded_loopback_proxy,  # noqa: F401
 )
+from tokenpak import _cli_core
 from tokenpak._cli_core import build_parser
 from tokenpak.cli.commands import cleanup
 from tokenpak.companion.config import CompanionConfig
 from tokenpak.companion.mcp import tools
 from tokenpak.proxy import _handoff_transfer as transfer
+from tokenpak.proxy import token_cache
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore, reset_schema_cache_for_testing
 
 NO_TASK = {
@@ -87,7 +90,8 @@ def ask(hold_id):
     state = tools.CompanionState(session_id="new", config=CompanionConfig())
     single = tools._handle_load_capsule(state, {"session_id": hold_id})
     batch = tools._handle_load_capsule(state, {"session_ids": [hold_id]})
-    assert batch == f"[Pak: {hold_id}]\n{single}"
+    kind = "Error" if "transfer_not_found" in single else "Pak"
+    assert batch == f"[{kind}: {hold_id}]\n{single}"
     return single
 
 
@@ -175,6 +179,7 @@ def test_the_long_form_still_works_and_a_part_of_it_does_not(home, cli):
 
 
 NAMES = ["it's new $HOME `x` & more", "-dash", "@name", "plain:one"]
+NAMES += ["it\u2019s", "\u2018a\u201a; b\u201b"]
 
 
 def _shown_command(args, **values):
@@ -270,6 +275,112 @@ def test_the_list_has_only_open_holds_and_changes_no_row(home, cli):
     assert [hold["hold_id"] for hold in listed] == [first.pending_id, second.pending_id]
     assert cli("--confirm").code == 2  # It never chooses a hold.
     assert [_hold_row(home.db, hold.pending_id) for hold in holds] == before
+
+
+@pytest.mark.parametrize("field", ["session_id", "model"])
+def test_the_list_repeats_no_credential(home, cli, field):
+    _store, held = _store_hold(home.db)
+    with sqlite3.connect(home.db) as conn:
+        conn.execute(f"UPDATE pending_requests SET {field} = ?", (AWS_FAKE,))
+    shown, data = cli().out, cli("--json").out
+    assert AWS_FAKE not in shown + data
+    assert held.pending_id in shown and "(not shown)" in shown
+    (hold,) = json.loads(data)["holds"]
+    assert hold[field] == "" and hold["hold_id"] == held.pending_id
+
+
+def test_an_unknown_outcome_names_the_way_to_the_seed(home, cli, monkeypatch):
+    _store, held = _store_hold(home.db)
+    command = printed(previewed(cli, held.pending_id).out)
+    result = transfer.TransferResult("rejected", "commit_outcome_unknown", held.pending_id)
+    monkeypatch.setattr(transfer, "confirm_held_transfer", lambda *_a, **_k: result)
+    done = cli(*command)
+    assert done.code == 1 and "--retrieve" in done.err
+
+
+# ---------------------------------------------------------------------------
+# The real entry point
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def main(home, monkeypatch, capsys):
+    """Run the program as in a terminal, with update checks on and no network."""
+    tried = []
+
+    def no_network(*args, **_kwargs):
+        tried.append(args)
+        raise OSError("no network in this test")
+
+    for name in ("CI", "TOKENPAK_NONINTERACTIVE", "TOKENPAK_NO_UPDATE_CHECK", "NO_COLOR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setattr(_cli_core, "_update_nudge_opted_out", lambda: False)
+    monkeypatch.setattr(_cli_core, "_no_tui", lambda: False)
+    monkeypatch.setattr(socket.socket, "connect", no_network)
+    monkeypatch.setattr(socket, "getaddrinfo", no_network)
+    vocabulary = SimpleNamespace(get_encoding=no_network)
+    monkeypatch.setitem(sys.modules, "tiktoken", vocabulary)
+    monkeypatch.setattr(token_cache, "_LOADED", False)
+    monkeypatch.setattr(token_cache, "_ENC", None)
+    assert _cli_core._set_automatic_update_checks(True)
+
+    def run(*argv):
+        capsys.readouterr()
+        monkeypatch.setattr(sys, "argv", ["tokenpak", "reroute", *argv])
+        for stream in (sys.stdin, sys.stdout):
+            monkeypatch.setattr(stream, "isatty", lambda: True, raising=False)
+        code = 0
+        try:
+            _cli_core.main()
+        except SystemExit as stop:
+            code = stop.code or 0
+        done = capsys.readouterr()
+        return SimpleNamespace(code=code, out=done.out, err=done.err)
+
+    run.tried = tried
+    return run
+
+
+def files_of(folder):
+    """Each file and its content, without the working files of SQLite."""
+    return {
+        path: path.read_bytes()
+        for path in folder.rglob("*")
+        if path.is_file() and not path.name.endswith(("-wal", "-shm"))
+    }
+
+
+def test_the_program_sends_nothing_and_a_preview_writes_nothing(home, main):
+    _store, held = _store_hold(home.db)
+    base = ("transfer", "--hold-id", held.pending_id)
+    before = files_of(home.root)
+    assert held.pending_id in main("transfer").out
+    shown = main(*base, "--destination", "new-session")
+    assert shown.code == 0 and TASK in shown.out and "Welcome" not in shown.out
+    assert main(*base, "--destination", "new-session", "--json").code == 0
+    assert files_of(home.root) == before and main.tried == []
+
+    done = main("transfer", *printed(shown.out))
+    assert done.code == 0 and TASK in done.out
+    assert main(*base, "--retrieve").code == 0
+    assert main.tried == []
+    new = set(files_of(home.root)) - set(before)
+    assert new and all(path.parent == home.transfers for path in new)
+
+
+def test_the_program_still_checks_after_another_command(main):
+    """The fixture above can see a check."""
+    main("status")
+    assert main.tried
+
+
+def test_a_vocabulary_does_not_change_the_digest(home, cli, monkeypatch):
+    _store, held = _store_hold(home.db)
+    first = printed(previewed(cli, held.pending_id).out)
+    monkeypatch.setattr(token_cache, "_LOADED", True)
+    monkeypatch.setattr(token_cache, "_ENC", SimpleNamespace(encode_ordinary=lambda text: [1]))
+    assert printed(previewed(cli, held.pending_id).out) == first
 
 
 @pytest.mark.parametrize("name", ["sess-source", "SESS-SOURCE", "session:sess-source"])
@@ -374,9 +485,65 @@ def test_a_stop_before_the_commit_leaves_the_hold_and_later_no_file(home, cli, m
                 "UPDATE pending_requests SET expires_at = 5 WHERE pending_id = ?",
                 (held.pending_id,),
             )
+        assert confirm_another() and left.exists()  # Only its time is over.
+        assert store.expire_old() == 1
+    copy = left.with_name(left.name.replace(".json", " - Copy.json"))
+    notes = left.with_name(".tpk-handoff-notes.tmp")
+    for mine in (copy, notes):
+        shutil.copy(left, mine)
+        os.utime(mine, (1, 1))
     assert confirm_another() and not left.exists()
-    assert other_store.exists()
-    assert len(list(home.transfers.glob("transfer_*.status.json"))) == 2
+    assert other_store.exists() and copy.exists() and notes.exists()
+    assert len(list(home.transfers.glob("transfer_*.status.json"))) == 2 + (end == "expire")
+
+
+# The process stops inside the transaction, after its last statement and before the COMMIT.
+SLOW_CONFIRM = """
+import sys
+from tokenpak.proxy import _handoff_transfer as transfer
+from tokenpak.proxy.tokenpak_guard import pending
+
+hold_id, db, folder = sys.argv[1:]
+forget = pending._forget
+
+def paused(conn, pending_id):
+    forget(conn, pending_id)
+    print("paused", flush=True)
+    sys.stdin.readline()
+
+pending._forget = paused
+preview = transfer.preview_held_transfer(hold_id, destination="new", audit_db_path=db)
+result = transfer.confirm_held_transfer(preview.binding, audit_db_path=db, transfer_dir=folder)
+print(result.status, result.seed_retrievable, flush=True)
+"""
+
+
+def test_the_cleanup_leaves_the_file_of_a_process_that_commits_late(home, monkeypatch):
+    store, held = _store_hold(home.db)
+    assert store._get_transfer_commit_record(held.pending_id)[0] == "absent"  # The store is open.
+    program = [sys.executable, "-c", SLOW_CONFIRM, held.pending_id, home.db, home.transfers]
+    with subprocess.Popen(
+        [str(word) for word in program],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as other:
+        try:
+            assert other.stdout.readline().strip() == "paused"
+            (stage,) = home.transfers.glob("staging_*.json")
+            # Here the time of the hold is over, and the other process has not committed.
+            later = SimpleNamespace(time=lambda: held.expires_at + 1, sleep=time.sleep)
+            with monkeypatch.context() as patch:
+                patch.setattr(transfer, "time", later)
+                transfer.remove_ended_stages(str(home.db), home.transfers)
+            assert stage.exists()
+            assert other.communicate("go\n", timeout=60)[0].split() == ["transferred", "True"]
+        finally:
+            other.kill()
+    found = transfer.retrieve_committed_transfer(
+        held.pending_id, audit_db_path=str(home.db), transfer_dir=home.transfers
+    )
+    assert TASK in found.seed_prompt
 
 
 def test_a_refused_confirm_also_removes_the_file(home, cli, monkeypatch):

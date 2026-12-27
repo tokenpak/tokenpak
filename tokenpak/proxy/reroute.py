@@ -39,7 +39,7 @@ import uuid
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Literal, Mapping, Optional, Union
+from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Union
 
 from tokenpak import _json_output, _paths
 from tokenpak.core._ledger_time import request_epoch
@@ -650,24 +650,29 @@ def compute_topic_drift(
     )
 
 
-def _decompose(body: Mapping[str, Any]) -> tuple[int, int, int, set[str], int]:
+def _decompose(
+    body: Mapping[str, Any], count: Optional[Callable[[str], int]] = None
+) -> tuple[int, int, int, set[str], int]:
     """The tokens of each section, the cache markers, and the tokens up to the last one."""
     from tokenpak.proxy.token_cache import count_tokens
 
+    count = count or count_tokens
     counts = {"system": 0, "history": 0, "current": 0}
     markers: set[str] = set()
     marked = 0
     for section, text, marker in request_parts(body):
-        counts[section] += count_tokens(text)
+        counts[section] += count(text)
         if marker:
             markers.add(marker)
             marked = sum(counts.values())
     return counts["system"], counts["history"], counts["current"], markers, marked
 
 
-def decompose_request_tokens(body: Mapping[str, Any]) -> tuple[int, int, int, bool]:
+def decompose_request_tokens(
+    body: Mapping[str, Any], *, count: Optional[Callable[[str], int]] = None
+) -> tuple[int, int, int, bool]:
     """Return ``(system_and_tools_tokens, history_tokens, current_turn_tokens, has_cache_markers)``."""
-    system, history, current, markers, _ = _decompose(body)
+    system, history, current, markers, _ = _decompose(body, count)
     return system, history, current, bool(markers)
 
 
