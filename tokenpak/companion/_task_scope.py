@@ -22,8 +22,11 @@ __all__: list[str] = []
 _GENERATION = 0x80087601
 
 
-def _number(folder: Path) -> tuple[int, ...] | None:
-    """What no other folder has, also after this one is deleted, or None if in doubt."""
+def _number(folder: Path) -> tuple[tuple[int, ...], str] | None:
+    """What no other folder has, also after this one is deleted, and its mount on Linux.
+
+    The first number is the disk. None if in doubt.
+    """
     if sys.platform == "win32":
         import ctypes
 
@@ -40,7 +43,8 @@ def _number(folder: Path) -> tuple[int, ...] | None:
             return None
         found = os.stat(folder)
         # Python before 3.12 has only these 32 bits of the disk number.
-        return (found.st_dev & 0xFFFFFFFF, found.st_ino) if stat.S_ISDIR(found.st_mode) else None
+        number = found.st_dev & 0xFFFFFFFF, found.st_ino
+        return (number, "") if stat.S_ISDIR(found.st_mode) else None
     if sys.platform == "linux" and platform.machine() in ("x86_64", "aarch64"):
         import fcntl
 
@@ -50,11 +54,15 @@ def _number(folder: Path) -> tuple[int, ...] | None:
                 found = os.fstat(file)
                 # A deleted folder's number is used again at once, with another generation.
                 made = fcntl.ioctl(file, _GENERATION, bytes(8))[:4]
+                # A bind mount has the same disk number, so only this tells it.
+                with open(f"/proc/self/fdinfo/{file}", encoding="ascii") as info:
+                    mount = next((line for line in info if line.startswith("mnt_id:")), "")
             finally:
                 os.close(file)
         except OSError:  # Also a folder above the home folder can be one of those.
             return None
-        return found.st_dev, found.st_ino, int.from_bytes(made, sys.byteorder)
+        number = found.st_dev, found.st_ino, int.from_bytes(made, sys.byteorder)
+        return (number, mount) if mount else None
     return None
 
 
@@ -63,11 +71,18 @@ def _first(path: str | Path, key: bytes, chosen: Callable[[str, Path], bool]) ->
     if type(key) is not bytes or len(key) != 32:
         raise ValueError("Expected a 32-byte key")
     try:
+        if not Path(path).is_absolute():  # An empty path is the current folder.
+            return None
         folder, home = (Path(item).resolve(strict=True) for item in (path, Path.home()))
-        refused = {_number(item) for item in (home, *home.parents)}
+        refused = {item[0] for item in map(_number, (home, *home.parents)) if item}
+        mounts = set()
         while folder != folder.parent:
-            number = _number(folder)
-            if number is None or number in refused:
+            known = _number(folder)
+            if known is None or known[0] in refused:
+                return None
+            number, mount = known
+            mounts.add((number[0], mount))
+            if len(mounts) > 1:  # What is mounted in a project can belong to another one.
                 return None
             found = _digest(key, "folder", *number)
             if chosen(found, folder):
