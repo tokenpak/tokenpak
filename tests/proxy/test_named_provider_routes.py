@@ -653,3 +653,34 @@ def test_a_stop_works_through_another_url_in_its_conversation_only(
     assert _holds(tmp_path) == ["discarded"]
     assert _rows(tmp_path, "SELECT count(*) FROM context_approvals") == [0]
     assert len(proxy.received) == 1
+
+
+@pytest.mark.parametrize("state", ["live", "due", "swept"])
+@pytest.mark.parametrize("stop", ["no", "[TPK: cancel]"])
+def test_two_agent_threads_on_two_named_routes(proxy, guard, tmp_path, state, stop):
+    """An approval needs the thread and the route of its hold, and a stop only the thread."""
+    chat = "/p/openai/v1/chat/completions"
+
+    def send(thread: str, path: str, text: str) -> tuple[int, dict[str, Any]]:
+        body = _chat(text) if path == chat else {"model": "gpt-4o", "input": text}
+        headers = {**_BEARER, "session-id": "named", "thread-id": thread}
+        return _send(proxy, path, body, headers)
+
+    assert send("agent-a", _NAMED_RESPONSES, "a " + _LONG)[0] == 402
+    assert send("agent-b", chat, "b " + _LONG)[0] == 402
+    if state != "live":
+        _rows(tmp_path, f"UPDATE pending_requests SET expires_at = {time.time() - 5}")
+        if state == "swept":
+            assert PendingStore(str(tmp_path / "guard.db")).expire_old() == 2
+    waits = "expired" if state == "swept" else "pending"
+    before = _guard_state(tmp_path)
+    assert send("agent-a", chat, "yes")[0] == 402
+    assert send("agent-b", _NAMED_RESPONSES, "yes")[0] == 402
+    assert (proxy.received, _guard_state(tmp_path)) == ([], before)
+    assert send("agent-b", chat, "yes")[0] == 200
+    assert (_holds(tmp_path), len(proxy.received)) == ([waits, "consumed"], 1)
+    send("agent-b", _NAMED_RESPONSES, stop)
+    assert _holds(tmp_path) == [waits, "consumed"]
+    assert send("agent-a", chat, stop)[0] == 200
+    assert _holds(tmp_path) == ["discarded", "consumed"]
+    assert not any(b"a word" in request.content for request in proxy.received)

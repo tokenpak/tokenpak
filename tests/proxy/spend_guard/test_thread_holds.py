@@ -1,0 +1,385 @@
+# SPDX-License-Identifier: Apache-2.0
+"""A hold and its answer belong to one thread, the conversation of one agent in a session.
+
+A Codex sub-agent sends the ``session-id`` of its lead and its own ``thread-id``. The
+header names are those of the client; no request of a real client was recorded here.
+Claude Code marks a sub-agent with ``x-claude-code-agent-id``, and a request of that
+agent never waits for an answer.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from contextlib import closing
+from typing import Any
+
+import httpx
+import pytest
+
+from tests.proxy.spend_guard.test_reroute_limit_precedence import (
+    _CHUNK,
+    _isolated,  # noqa: F401
+    _Rig,
+)
+
+pytestmark = pytest.mark.needs_proxy
+
+LEAD, A, B = "lead", "agent-a", "agent-b"
+SMALL = "Write a haiku about autumn leaves."
+CLIENTS = ["codex_responses", "codex_chat", "claude"]
+
+
+@pytest.fixture(params=["0", "1"], ids=["reservations_off", "reservations_on"])
+def reservations(request, monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", request.param)
+    return request.param
+
+
+class _Client:
+    """The agents of one session behind the proxy. An agent keeps no history here."""
+
+    def __init__(self, rig: _Rig, kind: str) -> None:
+        self.rig, self.kind = rig, kind
+
+    def body(self, text: str, large: str = "") -> dict[str, Any]:
+        """A request with this newest text, and with ``large`` one that is held."""
+        texts = [("user", f"Audit {large}."), ("assistant", _CHUNK * 600)] if large else []
+        if self.kind == "codex_responses":
+            kinds = {"user": "input_text", "assistant": "output_text"}
+            return {
+                "model": "gpt-4o",
+                "max_output_tokens": 16,
+                "input": [
+                    {"type": "message", "role": r, "content": [{"type": kinds[r], "text": t}]}
+                    for r, t in [*texts, ("user", text)]
+                ],
+            }
+        model = "claude-sonnet-4-5" if self.kind == "claude" else "gpt-4o"
+        messages = [{"role": r, "content": t} for r, t in [*texts, ("user", text)]]
+        return {"model": model, "max_tokens": 16, "messages": messages}
+
+    def headers(self, agent: str) -> list[tuple[str, str]]:
+        if self.kind == "claude":
+            own = [] if agent == LEAD else [("X-Claude-Code-Agent-Id", agent)]
+            return [("X-Claude-Code-Session-Id", LEAD), *own]
+        return [("session-id", LEAD), ("thread-id", agent)]
+
+    def post(self, body: dict[str, Any], headers: list[tuple[str, str]]) -> httpx.Response:
+        paths = {"codex_responses": "/v1/responses", "claude": "/v1/messages"}
+        path = paths.get(self.kind, "/v1/chat/completions")
+        with httpx.Client(proxy=f"http://127.0.0.1:{self.rig.proxy.port}", timeout=30) as client:
+            return client.post(
+                f"http://127.0.0.1:{self.rig.upstream.server_address[1]}{path}",
+                json=body,
+                headers=[("Authorization", "Bearer " + "sk-" + "test"), *headers],
+            )
+
+    def ask(self, agent: str, text: str, large: str = "") -> httpx.Response:
+        return self.post(self.body(text, large), self.headers(agent))
+
+    def answer(self, agent: str, text: str, large: str = "", headers: Any = None):
+        """Answer the held question of this agent, with its history as a client sends it."""
+        large = large or agent
+        body = self.body(f"Question of {agent}", large=large)
+        key = "input" if self.kind == "codex_responses" else "messages"
+        old = body[key][1]["content"]
+        said = "ok" if isinstance(old, str) else [{**old[0], "text": "ok"}]
+        body[key] += [{**body[key][1], "content": said}, self.body(text)[key][0]]
+        return self.post(body, self.headers(agent) if headers is None else headers)
+
+    def as_published(self) -> None:
+        """Give the records of used words the scope that a published version writes."""
+        self.sql("UPDATE OR IGNORE expired_approval_uses SET scope_key = substr(scope_key, 1, 64)")
+
+    def hold(self, agent: str) -> str:
+        """Let the guard hold a request of this agent. The result is the id of the hold."""
+        error = _error(self.ask(agent, f"Question of {agent}", large=agent))
+        assert error["pending_id"]
+        return error["pending_id"]
+
+    def status(self) -> dict[str, str]:
+        return dict(
+            row.split() for row in self.rig.rows("pending_requests", "pending_id || ' ' || status")
+        )
+
+    def sql(self, *statement: Any) -> None:
+        with closing(sqlite3.connect(self.rig.dir / "guard.db")) as conn, conn:
+            conn.execute(*statement)
+
+    def expire(self) -> None:
+        self.sql("UPDATE pending_requests SET expires_at = ?", (time.time() - 1,))
+
+    @property
+    def sent(self) -> list[str]:
+        return [raw.decode() for raw in self.rig.sent]
+
+
+def _error(response: httpx.Response) -> dict[str, Any]:
+    assert response.status_code == 402, response.text[:300]
+    return response.json()["error"]
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch: pytest.MonkeyPatch, reservations: str):
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    made: list[_Rig] = []
+
+    def make(kind: str) -> _Client:
+        made.append(_Rig(tmp_path))
+        return _Client(made[-1], kind)
+
+    yield make
+    for rig in made:
+        rig.close()
+
+
+@pytest.mark.parametrize("kind", CLIENTS)
+def test_a_hold_of_the_lead_stops_no_sub_agent_and_gets_no_answer_from_one(client, kind):
+    c = client(kind)
+    held = c.hold(LEAD)
+    for agent in (A, B):
+        for text in (SMALL, "yes", "continue", "go ahead", "no"):
+            assert c.ask(agent, text).status_code == 200, (agent, text)
+            assert text in c.sent[-1] and "Audit lead" not in c.sent[-1]
+    assert c.status() == {held: "pending"}
+    before = len(c.sent)
+    assert c.ask(LEAD, "yes").status_code == 200
+    assert "Question of lead" in c.sent[-1]
+    assert (len(c.sent), c.status()) == (before + 1, {held: "consumed"})
+
+
+@pytest.mark.parametrize("kind", CLIENTS[:2])
+def test_each_open_hold_gets_only_the_answer_of_its_own_thread(client, kind):
+    c = client(kind)
+    lead, a, b = (c.hold(agent) for agent in (LEAD, A, B))
+    assert c.status() == dict.fromkeys((lead, a, b), "pending")
+    assert _error(c.ask(LEAD, SMALL))["pending_id"] == lead
+    assert c.answer(A, "no").status_code == 200
+    assert c.sent == []
+    assert c.status() == {lead: "pending", a: "discarded", b: "pending"}
+    assert c.answer(B, "yes").status_code == 200
+    assert c.status() == {lead: "pending", a: "discarded", b: "consumed"}
+    assert c.answer(LEAD, "yes").status_code == 200
+    assert ["Question of agent-b" in c.sent[0], "Question of lead" in c.sent[1]] == [True, True]
+    assert len(c.sent) == 2
+
+
+@pytest.mark.parametrize("kind", CLIENTS[:2])
+def test_agents_with_the_same_question_and_the_same_answer(client, kind):
+    """Neither the repeat check nor the record of a used answer mixes the agents."""
+    c = client(kind)
+    held = {agent: _error(c.ask(agent, "Go.", large="one"))["pending_id"] for agent in (LEAD, A, B)}
+    assert len(set(held.values())) == 3
+    for agent in (A, LEAD, B):
+        assert _error(c.ask(agent, "Go.", large="one"))["pending_id"] == held[agent]
+    for count, agent in enumerate((A, B, LEAD), 1):
+        assert c.ask(agent, "yes").status_code == 200
+        assert (len(c.sent), c.status()[held[agent]]) == (count, "consumed")
+
+
+@pytest.mark.parametrize("kind", CLIENTS)
+@pytest.mark.parametrize("swept", [False, True])
+def test_a_late_answer_still_counts_after_requests_of_other_agents(client, kind, swept):
+    c = client(kind)
+    held = c.hold(LEAD)
+    c.expire()
+    if swept:
+        from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+        PendingStore(str(c.rig.dir / "guard.db")).expire_old()
+    for agent, text in ((A, SMALL), (B, "yes"), (A, "no")):
+        assert c.ask(agent, text).status_code == 200
+    assert c.status()[held] == ("expired" if swept else "pending")
+    _error(c.ask(A, "yes", large=A))  # It is new, and not approved by the hold of the lead.
+    before = len(c.sent)
+    assert c.answer(LEAD, "yes").status_code == 200
+    assert (len(c.sent), c.status()[held]) == (before + 1, "consumed")
+
+
+@pytest.mark.parametrize(
+    ("ids", "text"),
+    [
+        ([], "yes"),
+        ([], "no"),
+        ([], "[TPK: cancel]"),
+        ([""], "yes"),
+        (["a b"], "no"),
+        (["lead,agent-a"], "[TPK: cancel]"),
+        (["lead", "agent-a"], "yes"),
+        (["agent-a", "lead"], "no"),
+    ],
+)
+def test_an_answer_without_one_thread_changes_nothing(client, ids, text):
+    c = client("codex_responses")
+    held = c.hold(LEAD)
+    headers = [("session-id", LEAD), *(("thread-id", name) for name in ids)]
+    response = c.post(c.body(text), headers)
+    assert _error(response)["reason"] == "reply_target_uncertain"
+    assert held not in response.text
+    assert (c.sent, c.status()) == ([], {held: "pending"})
+    if ids:  # A hold for a malformed id could get no answer.
+        assert _error(c.post(c.body("Other", large="x"), headers))["pending_id"] is None
+        assert c.status() == {held: "pending"}
+
+
+@pytest.mark.parametrize("text", ["yes", "no", "[TPK: cancel]", "[TPK: allow=once]"])
+def test_an_unnamed_answer_changes_nothing_while_a_named_hold_is_open(client, text):
+    c = client("codex_responses")
+    unnamed = [("session-id", LEAD)]
+    own = _error(c.post(c.body("Question", large="x"), unnamed))["pending_id"]
+    named = c.hold(A)
+    assert _error(c.post(c.body(text), unnamed))["reason"] == "reply_target_uncertain"
+    assert (c.sent, c.status()) == ([], {own: "pending", named: "pending"})
+    assert c.answer(A, "no").status_code == 200
+    assert c.post(c.body(text), unnamed).status_code == 200  # As before without a named hold.
+    ends = "consumed" if text in ("yes", "[TPK: allow=once]") else "discarded"
+    assert c.status() == {own: ends, named: "discarded"}
+    assert len(c.sent) == (ends == "consumed")
+
+
+@pytest.mark.parametrize("stored", ['["lead"]', '{"a": 1}', "1", "null"])
+def test_a_stored_thread_that_is_no_text_is_damage(client, stored):
+    c = client("codex_responses")
+    held = c.hold(LEAD)
+    c.sql(
+        "UPDATE pending_requests SET raw_request_headers = "
+        "json_set(raw_request_headers, '$.thread-id', json(?))",
+        (stored,),
+    )
+    assert c.rig.rows("pending_requests", "json_type(raw_request_headers, '$.thread-id')") != [
+        "text"
+    ]
+    response = c.ask(LEAD, "yes")
+    assert _error(response)["reason"] == "reply_target_uncertain"
+    assert (c.sent, c.status()) == ([], {held: "pending"})
+
+
+def test_a_hold_of_an_earlier_version_that_forgot_its_thread(client):
+    """Only the lead can still answer it, as before."""
+    c = client("codex_chat")
+    held = c.hold(LEAD)
+    c.sql("UPDATE pending_requests SET raw_request_headers = '{}'")
+    for text in ("yes", "no"):
+        assert c.ask(A, text).status_code == 200
+    assert (len(c.sent), c.status()) == (2, {held: "pending"})
+    assert c.ask(LEAD, "yes").status_code == 200
+    assert (len(c.sent), c.status()) == (3, {held: "consumed"})
+
+
+def test_a_damaged_hold_stops_only_its_own_thread(client):
+    c = client("codex_responses")
+    c.hold(LEAD)
+    c.sql("UPDATE pending_requests SET raw_request_blob = X'00'")
+    assert c.ask(A, "yes").status_code == 200
+    assert c.ask(A, "no").status_code == 200
+    assert _error(c.ask(LEAD, "yes"))["reason"] == "reply_target_uncertain"
+    assert (len(c.sent), c.rig.holds) == (2, ["pending"])
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["live", "expired"])
+@pytest.mark.parametrize("text", ["yes", "[TPK: allow=once] go", "no", "[TPK: cancel]"])
+def test_an_answer_needs_the_thread_and_the_conversation_field_of_its_hold(client, text, ended):
+    """The header names the agent, and the body can name a conversation of the API."""
+    c = client("codex_responses")
+    body = {**c.body("Question", large="x"), "conversation": "conv_1"}
+    held = _error(c.post(body, c.headers(A)))["pending_id"]
+    if ended:
+        c.expire()
+
+    def answer(headers: Any, name: str, words: str = text, **other: str) -> httpx.Response:
+        return c.post({**c.body(words), "conversation": name, **other}, headers)
+
+    before = _rows(c)
+    unnamed = [("session-id", LEAD)]
+    for headers, name in ((c.headers(A), "conv_2"), (unnamed, "conv_1"), (unnamed, "conv_2")):
+        assert _error(answer(headers, name))["reason"] == "reply_target_uncertain"
+        if text == "[TPK: cancel]" and not ended:  # It reaches a hold of another model.
+            assert _error(answer(headers, name, model="gpt-4o-mini"))["reason"]
+        assert (c.sent, _rows(c)) == ([], before)
+    # The words of another named thread are no answer to this hold, so they just go on.
+    assert answer(c.headers(B), "conv_1", "yes").status_code == 200
+    assert (len(c.sent), "Question" in c.sent[0]) == (1, False)
+    assert c.status() == {held: "pending"}
+    assert answer(c.headers(A), "conv_1").status_code == 200
+    approved = text in ("yes", "[TPK: allow=once] go")
+    assert c.status() == {held: "consumed" if approved else "discarded"}
+    assert len(c.sent) == 1 + approved
+
+
+def _rows(c: _Client) -> tuple[list[Any], ...]:
+    names = ("pending_requests", "context_approvals", "expired_approval_uses")
+    with closing(sqlite3.connect(c.rig.dir / "guard.db")) as conn:
+        return tuple(conn.execute(f"SELECT * FROM {n} ORDER BY rowid").fetchall() for n in names)
+
+
+def test_a_grant_and_a_used_directive_are_for_the_whole_session(client):
+    c = client("codex_responses")
+    assert c.ask(LEAD, "[TPK: allow=once] go", large="one").status_code == 200
+    for agent in (LEAD, A):  # The same words approve nothing more, whoever sends them.
+        assert _error(c.ask(agent, "[TPK: allow=once] go", large="one"))["pending_id"]
+        assert c.ask(agent, "yes").status_code == 200
+    assert len(c.sent) == 3
+    assert c.ask(LEAD, "[TPK: allow=session] on", large="two").status_code == 200
+    assert c.ask(B, "more", large="three").status_code == 200
+
+
+@pytest.mark.parametrize("ids", [[A], [A, A], [LEAD, LEAD], [""]])
+@pytest.mark.parametrize("words", ["[TPK: allow=once] go", "[TPK: max=30k_tokens] go"])
+def test_a_used_directive_stays_used_after_an_upgrade_or_with_another_id(client, ids, words):
+    c = client("codex_responses")
+    first = LEAD if LEAD in ids else A
+    assert c.ask(first, words, large="one").status_code == 200
+    c.as_published()
+    headers = [("session-id", LEAD), *(("thread-id", name) for name in ids)]
+    assert c.post(c.body(words, large="one"), headers).status_code == 402
+    assert len(c.sent) == 1
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_a_reply_used_before_an_upgrade_releases_no_other_hold(client, late):
+    """A client can send the request with the old "yes" again after its next question."""
+    c = client("codex_responses")
+    c.hold(A)
+    if late:
+        c.expire()
+    assert c.answer(A, "yes").status_code == 200
+    c.as_published()
+    other = _error(c.ask(A, "Another question", large="other"))["pending_id"]
+    before = len(c.sent)
+    assert c.answer(A, "yes").status_code == 402
+    assert (len(c.sent), c.status()[other]) == (before, "pending")
+
+
+def test_an_estimate_of_a_sub_agent_changes_no_hold(client):
+    c = client("codex_responses")
+    held = c.hold(LEAD)
+    assert c.ask(A, "[TPK: estimate=on] yes", large=A).status_code == 200
+    assert (c.sent, c.status()) == ([], {held: "pending"})
+
+
+@pytest.mark.parametrize("limit", ["SESSION_BLOCK_COST_USD", "ROLLING_PER_FLEET_COST_USD"])
+def test_limits_count_all_agents_of_the_session(client, monkeypatch, limit):
+    """The spend of the lead and one sub-agent, each below the limit, stops the other one."""
+    c = client("codex_chat")
+    costs: list[float] = []
+    for count, agent in enumerate((LEAD, A), 1):
+        assert c.ask(agent, SMALL).status_code == 200
+        deadline = time.monotonic() + 10
+        while len(costs) < count and time.monotonic() < deadline:
+            time.sleep(0.05)
+            costs = _costs(c)
+        assert len(costs) == count
+    most = 0.75 * sum(costs)
+    assert 0 < max(costs) < most
+    monkeypatch.setenv(f"TOKENPAK_GUARD_{limit}", str(most))
+    _error(c.ask(B, SMALL))
+    assert len(c.sent) == 2
+
+
+def _costs(c: _Client) -> list[float]:
+    with closing(sqlite3.connect(c.rig.dir / "monitor.db")) as conn:
+        query = "SELECT estimated_cost FROM requests WHERE session_id = ? AND output_tokens > 0"
+        return [row[0] for row in conn.execute(query, (LEAD,))]

@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Optional
 
@@ -62,6 +64,37 @@ def _grant_key(key: str) -> str:
     return key if name == "" else hashlib.sha256(json.dumps([key, name]).encode()).hexdigest()
 
 
+#: Codex sends the session of the lead in ``session-id``, also for a sub-agent, and the
+#: thread of the agent that asks in ``thread-id``. A hold keeps it with its other headers.
+#: ``Turn.conversation`` is something else: the ``conversation`` field in the body.
+THREAD_HEADER = "thread-id"
+_THREAD_RE = re.compile(r"[!-+\--~]{1,256}")  # Printable, without space or comma.
+
+
+def thread_of(headers: Mapping[str, object]) -> Optional[str]:
+    """The thread that these headers name, "" without one, None for a malformed one."""
+    found = {value for name, value in headers.items() if name.lower() == THREAD_HEADER}
+    if not found:
+        return ""
+    value = found.pop()
+    if found or not isinstance(value, str) or not _THREAD_RE.fullmatch(value):
+        return None
+    return value
+
+
+def same_thread(session: str, held: Mapping[str, object], request: Mapping[str, object]) -> bool:
+    """Whether a request can answer, or replace, a hold that was stored with ``held``.
+
+    A hold that names no thread can come from an earlier version, which forgot
+    it when the hold ended. Only the lead of the session, whose thread has the
+    id of the session, can still answer that one. A malformed id owns nothing.
+    """
+    owner, asking = thread_of(held), thread_of(request)
+    if owner is None or asking is None:
+        return False
+    return owner == asking or (not owner and asking == session)
+
+
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     """Create the approval tables. Runs once per shared writer connection."""
     # The statement text is stored in sqlite_master and pinned by the
@@ -85,8 +118,9 @@ def _parse_strict_headers(raw_hdrs: object) -> dict[str, object] | None:
     """Strictly parse persisted ``raw_request_headers`` JSON.
 
     Returns ``None`` on empty/whitespace strings, malformed JSON, non-dict JSON,
-    non-string keys, or non-string principal-bearing headers (``x-tokenpak-fleet``
-    / ``x-tokenpak-agent``). Valid holds with no headers are stored as ``'{}'``.
+    non-string keys, or non-string headers that name the principal
+    (``x-tokenpak-fleet`` / ``x-tokenpak-agent``) or the thread. Valid holds
+    with no headers are stored as ``'{}'``.
     """
     if not isinstance(raw_hdrs, str) or not raw_hdrs.strip():
         return None
@@ -99,7 +133,7 @@ def _parse_strict_headers(raw_hdrs: object) -> dict[str, object] | None:
     for k, v in parsed.items():
         if not isinstance(k, str):
             return None
-        if k.lower() in _PRINCIPAL_HEADERS and not isinstance(v, str):
+        if k.lower() in (*_PRINCIPAL_HEADERS, THREAD_HEADER) and not isinstance(v, str):
             return None
     return parsed
 
@@ -317,13 +351,20 @@ class ContextApprovals:
             )
 
     def last_question(
-        self, session_key: str, key: str, turn: Turn, session_id: str, body: bytes
+        self,
+        session_key: str,
+        key: str,
+        turn: Turn,
+        session_id: str,
+        body: bytes,
+        request: Optional[dict[str, str]] = None,
     ) -> tuple[int, dict[str, bool]]:
         """The last question in front of the newest part of ``turn``, and its holds.
 
         The result is the number of parts up to its end, and the ids of every hold
         that asked it, each with whether it had the same conversation in front of
         it. Without a question it is ``(0, {})``. Raises :class:`UnreadableHistory`.
+        With the headers of the ``request`` only holds of its thread count.
         """
         find = "SELECT reply_hash FROM expired_approval_uses WHERE scope_key = ? AND "
         for low, high in _UNREADABLE:
@@ -350,6 +391,8 @@ class ContextApprovals:
                     raise UnreadableHistory(pending_id)
                 continue
             if scope_key(session_id, "", headers) != session_key:  # type: ignore[arg-type]
+                continue
+            if request is not None and not same_thread(session_id, headers, request):
                 continue
             try:
                 question = _asked(record, status)
