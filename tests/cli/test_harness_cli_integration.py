@@ -524,6 +524,351 @@ def test_default_off_works_without_loading_untrusted_moved_incompatible_or_broke
     assert cfg.read_bytes() == original_bytes
 
 
+def test_preserved_route_remains_incomplete_after_revocation_and_package_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from tokenpak.core.harness import list_preserved_harness_entries, revert_adapter_state
+
+    home = _isolate_home(tmp_path, monkeypatch)
+    cfg = tmp_path / "settings.json"
+    cfg.write_bytes(b'{"theme":"light"}\r\n')
+    adapter = _DemoHarnessAdapter(name="offline-demo", target_file=cfg)
+    store = HarnessTrustStore(home / "trust.json")
+    ep = SimpleNamespace(
+        name=adapter.name,
+        value="demo:make",
+        dist=SimpleNamespace(name="demo"),
+        load=lambda: adapter,
+    )
+    registry = HarnessRegistry(trust_store=store, entry_points_fn=lambda **_: (ep,))
+    registry.approve_external(adapter.name)
+    parser = build_parser()
+    base = ["integrate", adapter.name, "--default"]
+    with patch("tokenpak.harnesses.get_default_registry", return_value=registry):
+        assert integrate_cmd.run_integrate(parser.parse_args([*base, "on", "--json"])) == 0
+    capsys.readouterr()
+    settings = json.loads(cfg.read_bytes())
+    assert "base_url" in settings
+    settings["theme"] = "changed"
+    edited = (json.dumps(settings) + "\r\n").encode()
+    cfg.write_bytes(edited)
+
+    # Recovery cannot depend on an adapter still existing, or import it after revocation.
+    with patch("tokenpak.harnesses.get_default_registry", side_effect=AssertionError("no adapter")):
+        for first in (True, False):
+            assert store.revoke(adapter.name) is first
+            assert integrate_cmd.run_integrate(parser.parse_args([*base, "off", "--json"])) == 1
+            reply = json.loads(capsys.readouterr().out)
+            assert reply["ok"] is False
+            assert reply["warnings"]
+            [item] = reply["outcomes"]
+            assert item["status"] == "preserved"
+            assert Path(item["target"]) == cfg
+            assert "may still be active" in item["detail"]
+            assert "Back up" in item["detail"]
+            assert cfg.read_bytes() == edited
+            assert list_preserved_harness_entries() == ((adapter.name, str(cfg)),)
+
+        assert integrate_cmd.run_integrate(parser.parse_args([*base, "off"])) == 1
+        text = capsys.readouterr().out
+        assert "incomplete" in text.lower() and "Disabled" not in text
+        assert str(cfg) in text and "Back up" in text
+        [preview] = revert_adapter_state(adapter.name, dry_run=True).outcomes
+        assert preview.status == "preserved" and preview.target == cfg
+        assert cfg.read_bytes() == edited
+
+
+def test_new_opt_in_on_same_file_cannot_clear_an_earlier_unresolved_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from tokenpak.core.harness import apply_edit_plan, revert_adapter_state
+
+    _isolate_home(tmp_path, monkeypatch)
+    cfg = tmp_path / "client.json"
+    cfg.write_bytes(b"{}\n")
+    adapter = _DemoHarnessAdapter(name="two-cycles", target_file=cfg)
+    apply_edit_plan(adapter.plan(EditPlanRequest("http://127.0.0.1:8766")))
+    current = json.loads(cfg.read_bytes())
+    current["theme"] = "dark"
+    edited = json.dumps(current).encode()
+    cfg.write_bytes(edited)
+    assert revert_adapter_state(adapter.name).outcomes[0].status == "preserved"
+
+    # A subsequent opt-in can still restore an unrelated file exactly.
+    sibling = tmp_path / "fresh.json"
+    sibling.write_bytes(b"{}\n")
+    plan = _DemoHarnessAdapter(adapter.name, sibling).plan(EditPlanRequest("http://127.0.0.1:8766"))
+    apply_edit_plan(plan)
+    args = build_parser().parse_args(["integrate", adapter.name, "--default", "off", "--json"])
+    assert integrate_cmd.run_integrate(args) == 1
+    reply = json.loads(capsys.readouterr().out)
+    assert {Path(o["target"]): o["status"] for o in reply["outcomes"]} == {
+        cfg: "preserved",
+        sibling: "restored_exact",
+    }
+    assert sibling.read_bytes() == b"{}\n"
+    assert cfg.read_bytes() == edited
+
+    # A later opt-in manages a different setting in the same file. Its clean
+    # backup already contains the old route and cannot discharge the prior marker.
+    second = EditPlan(
+        adapter.name,
+        "Add independent setting",
+        (EditOp(cfg, EditOpKind.JSON_SET_PATH, "Add flag", json_path=("flag",), value=True),),
+    )
+    for dry_run in (True, False):
+        result = apply_edit_plan(second, dry_run=dry_run)
+        assert result.unresolved_targets == (cfg,)
+        assert any(str(cfg) in w and "earlier rollback" in w for w in result.warnings)
+        assert any("before downgrading" in w for w in result.warnings)
+        if dry_run:
+            assert cfg.read_bytes() == edited
+    before = cfg.read_bytes()
+    assert json.loads(before)["flag"] is True
+    preview = revert_adapter_state(adapter.name, dry_run=True)
+    assert [(o.target, o.status) for o in preview.outcomes] == [(cfg, "preserved")]
+    assert any("may still be active" in w for w in preview.warnings)
+    assert cfg.read_bytes() == before
+    for _ in range(2):
+        [outcome] = revert_adapter_state(adapter.name).outcomes
+        assert cfg.read_bytes() == edited
+        assert outcome.status == "preserved"
+        assert "may still be active" in outcome.detail
+
+
+def test_downgrade_safe_manifest_retains_preserved_marker_and_doctor_surfaces_incomplete_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """Later opt-in on a preserved file sets exact_restore_allowed=False so older readers
+    (such as 227deda0) never erase preserved.json, while current readers undo the latest
+    cycle and doctor/status clearly distinguish full revert vs partial preserved rollback."""
+    from tokenpak.core.harness import (
+        HarnessError,
+        _manifest_path_for,
+        apply_edit_plan,
+        list_preserved_harness_entries,
+        revert_adapter_state,
+    )
+
+    home = _isolate_home(tmp_path, monkeypatch)
+    client = "downgrade-guard"
+    cfg = tmp_path / "first.json"
+    sibling = tmp_path / "clean.json"
+    orig = b'{"theme": "light"}\r\n'
+    cfg.write_bytes(orig)
+    sibling.write_bytes(orig)
+
+    # Cycle 1: opt-in both files, edit first.json, rollback -> first.json preserved, clean.json exact.
+    first_plan = EditPlan(
+        client,
+        "Cycle 1 route",
+        (
+            EditOp(
+                cfg,
+                EditOpKind.JSON_SET_PATH,
+                "route",
+                json_path=("base_url",),
+                value="http://127.0.0.1:8766",
+            ),
+            EditOp(
+                sibling,
+                EditOpKind.JSON_SET_PATH,
+                "route",
+                json_path=("base_url",),
+                value="http://127.0.0.1:8766",
+            ),
+        ),
+    )
+    apply_edit_plan(first_plan)
+    edited_doc = json.loads(cfg.read_bytes())
+    edited_doc["theme"] = "user-edited"
+    edited_bytes = (json.dumps(edited_doc, indent=2) + "\r\n").encode()
+    cfg.write_bytes(edited_bytes)
+
+    first_revert = revert_adapter_state(client)
+    assert {o.target: o.status for o in first_revert.outcomes} == {
+        cfg: "preserved",
+        sibling: "restored_exact",
+    }
+    assert sibling.read_bytes() == orig
+    assert cfg.read_bytes() == edited_bytes
+    assert list_preserved_harness_entries() == ((client, str(cfg)),)
+
+    # Doctor and --default status both surface the incomplete rollback clearly.
+    adapter = _DemoHarnessAdapter(name=client, target_file=cfg)
+    registry = HarnessRegistry(
+        trust_store=HarnessTrustStore(home / "trust.json"),
+        entry_points_fn=lambda **_: (),
+    )
+    registry.register_builtin(adapter)
+    with (
+        patch("tokenpak.harnesses.get_default_registry", return_value=registry),
+        patch.object(doctor_cmd, "_proxy_get", return_value=None),
+    ):
+        rc_doc = doctor_cmd.run_doctor(output_json=True)
+        doc_payload = json.loads(capsys.readouterr().out)
+        assert rc_doc in (1, 2)
+        assert doc_payload["preserved_harness_targets"] == [{"adapter": client, "target": str(cfg)}]
+        check_map = {c["check"]: c for c in doc_payload["checks"]}
+        assert check_map["harness_preserved_rollback"]["status"] == "warn"
+        assert str(cfg) in check_map["harness_preserved_rollback"]["detail"]
+        harness_map = {h["adapter_name"]: h for h in doc_payload["harnesses"]}
+        assert harness_map[client]["preserved_targets"] == [str(cfg)]
+
+        rc_status = integrate_cmd.run_integrate(
+            build_parser().parse_args(["integrate", client, "--default", "status", "--json"])
+        )
+        assert rc_status == 0
+        status_payload = json.loads(capsys.readouterr().out)
+        assert status_payload["inspect"]["preserved_targets"] == [str(cfg)]
+        assert any("incomplete" in w.lower() for w in status_payload["inspect"]["warnings"])
+
+    # Cycle 2: later opt-in on BOTH first.json (already preserved) and clean.json (untouched).
+    second_plan = EditPlan(
+        client,
+        "Cycle 2 flag",
+        (
+            EditOp(cfg, EditOpKind.JSON_SET_PATH, "flag", json_path=("alt",), value=True),
+            EditOp(sibling, EditOpKind.JSON_SET_PATH, "flag", json_path=("alt",), value=True),
+        ),
+    )
+    apply_res = apply_edit_plan(second_plan)
+    assert apply_res.unresolved_targets == (cfg,)
+
+    # Manifest must set exact_restore_allowed=False on first.json so older 227deda0 readers
+    # never run exact restore or remove first.json from preserved.json, while keeping
+    # restore_latest_while_preserved=True for current readers and exact_restore_allowed=True on clean.json.
+    mpath = _manifest_path_for(client)
+    manifest_doc = json.loads(mpath.read_text(encoding="utf-8"))
+    by_target = {Path(t["target"]): t for t in manifest_doc["targets"]}
+    assert by_target[cfg]["exact_restore_allowed"] is False
+    assert by_target[cfg]["restore_latest_while_preserved"] is True
+    assert by_target[cfg]["backup_path"] is not None
+    assert by_target[sibling]["exact_restore_allowed"] is True
+    assert "restore_latest_while_preserved" not in by_target[sibling]
+
+    # Contradictory manifest (both exact_restore_allowed=True and restore_latest_while_preserved=True)
+    # or non-bool restore_latest_while_preserved must fail closed.
+    bad_manifest = json.loads(json.dumps(manifest_doc))
+    bad_manifest["targets"][0]["exact_restore_allowed"] = True
+    bad_manifest["targets"][0]["restore_latest_while_preserved"] = True
+    mpath.write_text(json.dumps(bad_manifest), encoding="utf-8")
+    with pytest.raises(HarnessError, match="cannot set both"):
+        revert_adapter_state(client, dry_run=True)
+
+    bad_type = json.loads(json.dumps(manifest_doc))
+    bad_type["targets"][0]["restore_latest_while_preserved"] = "yes"
+    mpath.write_text(json.dumps(bad_type), encoding="utf-8")
+    with pytest.raises(HarnessError, match="must be a boolean"):
+        revert_adapter_state(client, dry_run=True)
+
+    # Restore valid manifest, then run current rollback: clean.json restored exact,
+    # first.json latest backup restored back to edited_bytes while STAYING preserved + warning + exit 1.
+    mpath.write_text(json.dumps(manifest_doc), encoding="utf-8")
+    rc_off = integrate_cmd.run_integrate(
+        build_parser().parse_args(["integrate", client, "--default", "off", "--json"])
+    )
+    assert rc_off == 1
+    off_payload = json.loads(capsys.readouterr().out)
+    assert off_payload["ok"] is False
+    assert {Path(o["target"]): o["status"] for o in off_payload["outcomes"]} == {
+        sibling: "restored_exact",
+        cfg: "preserved",
+    }
+    assert sibling.read_bytes() == orig
+    assert cfg.read_bytes() == edited_bytes
+    assert list_preserved_harness_entries() == ((client, str(cfg)),)
+
+    # Corrupt preserved.json -> doctor fails closed with harness_preserved_state=fail (exit 2).
+    preserved_path = home / "companion" / "harnesses" / "preserved.json"
+    preserved_path.write_bytes(b"{corrupt")
+    with (
+        patch("tokenpak.harnesses.get_default_registry", return_value=registry),
+        patch.object(doctor_cmd, "_proxy_get", return_value=None),
+    ):
+        rc_corrupt = doctor_cmd.run_doctor(output_json=True)
+        corrupt_payload = json.loads(capsys.readouterr().out)
+        assert rc_corrupt == 2
+        corrupt_checks = {c["check"]: c for c in corrupt_payload["checks"]}
+        assert corrupt_checks["harness_preserved_state"]["status"] == "fail"
+
+
+def test_mixed_preview_reports_earlier_rollback_and_protected_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from tokenpak.core.harness import apply_edit_plan, revert_adapter_state
+
+    home = _isolate_home(tmp_path, monkeypatch)
+    client = "preview-demo"
+    config = tmp_path / "client.json"
+    sibling = tmp_path / "sibling.json"
+    config.write_bytes(b"{}\n")
+    sibling.write_bytes(b"{}\n")
+    adapter = _DemoHarnessAdapter(client, config)
+    apply_edit_plan(adapter.plan(EditPlanRequest("http://127.0.0.1:8766")))
+    config.write_bytes(config.read_bytes() + b"\n")
+    assert revert_adapter_state(client).outcomes[0].status == "preserved"
+    second = EditPlan(
+        client,
+        "Add separate setting",
+        tuple(
+            EditOp(p, EditOpKind.JSON_SET_PATH, "Add flag", json_path=("flag",), value=True)
+            for p in (config, sibling)
+        ),
+    )
+    registry = HarnessRegistry()
+    registry.register_builtin(adapter)
+    args = build_parser().parse_args(["integrate", client, "--default", "on", "--json"])
+    with (
+        patch("tokenpak.harnesses.get_default_registry", return_value=registry),
+        patch.object(adapter, "plan", return_value=second),
+    ):
+        assert integrate_cmd.run_integrate(args) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["unresolved_targets"] == [str(config)]
+        assert any("earlier rollback" in w for w in payload["warnings"])
+        args.json = False
+        assert integrate_cmd.run_integrate(args) == 0
+        assert "earlier rollback" in capsys.readouterr().out
+
+    def snapshot():
+        return {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+    for folder in ("harnesses", "ownership"):
+        (home / "companion" / folder).mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_bytes(b"fixture: true\n")
+    before = snapshot()
+    preview = revert_adapter_state(client, dry_run=True)
+    assert {o.target: o.status for o in preview.outcomes} == {
+        sibling: "preview",
+        config: "preserved",
+    }
+    assert preview.warnings
+    fake = SimpleNamespace(text="mock removal", problem="", first="", argv=[])
+    monkeypatch.setattr(uninstall_cmd._installation, "removal_command", lambda: fake)
+    assert uninstall_cmd.run_uninstall(hard=True, dry_run=True, output_json=True, teardowns=[]) == 0
+    plan = json.loads(capsys.readouterr().out)["operations"]
+    [package] = [op for op in plan if op["phase"] == "package"]
+    assert package["op"] == uninstall_cmd._STAYS and "recovery" in package["detail"]
+    assert any("Back up" in op["detail"] and str(config) in op["detail"] for op in plan)
+    for name in ("harnesses", "ownership"):
+        path = home / "companion" / name
+        assert any(op["op"] == f"Keep {path}" for op in plan)
+        assert all(op["op"] != f"Delete {path}" for op in plan)
+    assert any(op["op"] == f"Delete {home / 'config.yaml'}" for op in plan)
+    assert all(op["op"] != "Stop running proxy (if any)" for op in plan)
+    with (
+        patch("sys.stdin.isatty", return_value=True),
+        patch("sys.stdout.isatty", return_value=True),
+        patch("builtins.input", return_value="n"),
+    ):
+        assert uninstall_cmd.run_uninstall(hard=True, teardowns=[]) == 2
+    confirmation = capsys.readouterr().out
+    assert uninstall_cmd._STAYS in confirmation and fake.text not in confirmation
+    assert f"Delete {home / 'companion' / 'harnesses'}" not in confirmation
+    assert snapshot() == before
+
+
 def test_partial_default_on_failure_still_records_first_target_and_reverts_cleanly(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -870,7 +1215,7 @@ def test_default_off_and_uninstall_never_delete_preexisting_files(
     harness_ops = [op for op in ops if "mixed-client" in op.describe]
     assert len(harness_ops) == 1
     outcome, _ = harness_ops[0].run()
-    assert outcome == uninstall_cmd._OUTCOME_DONE
+    assert outcome == uninstall_cmd._OUTCOME_INCOMPLETE
     assert preexisting_json.is_file()
     assert preexisting_json.read_text(encoding="utf-8") == reformatted_json
     assert preexisting_md.is_file()
@@ -959,10 +1304,10 @@ def test_post_backup_user_edits_are_preserved_not_overwritten_on_off_and_uninsta
         rc_off = integrate_cmd.run_integrate(
             parser.parse_args(["integrate", "edited-client", "--default", "off", "--json"])
         )
-        assert rc_off == 0
+        assert rc_off == 1
         off_doc = json.loads(capsys.readouterr().out)
 
-    assert off_doc["ok"] is True
+    assert off_doc["ok"] is False
     assert off_doc["warnings"]
     statuses = {Path(o["target"]).name: o["status"] for o in off_doc["outcomes"]}
     assert statuses["settings.json"] == "preserved"
@@ -1005,8 +1350,8 @@ def test_post_backup_user_edits_are_preserved_not_overwritten_on_off_and_uninsta
     harness_ops = [op for op in ops if "edited-client" in op.describe]
     assert len(harness_ops) == 1
     outcome, detail = harness_ops[0].run()
-    assert outcome == uninstall_cmd._OUTCOME_DONE
-    assert "warning" in detail
+    assert outcome == uninstall_cmd._OUTCOME_INCOMPLETE
+    assert "warning" in detail and "Back up" in detail
     after_uninstall = json.loads(json_cfg.read_text(encoding="utf-8"))
     assert after_uninstall == {
         "theme": "dark",
@@ -1391,7 +1736,7 @@ def test_repeat_default_on_after_user_edit_never_clobbers_or_deletes_on_off_or_u
                             ["integrate", "repeat-client", "--default", "off", "--json"]
                         )
                     )
-                    == 0
+                    == 1
                 )
                 capsys.readouterr()
             else:
@@ -1399,7 +1744,7 @@ def test_repeat_default_on_after_user_edit_never_clobbers_or_deletes_on_off_or_u
                 harness_ops = [op for op in ops if "repeat-client" in op.describe]
                 assert len(harness_ops) == 1
                 outcome, _ = harness_ops[0].run()
-                assert outcome == uninstall_cmd._OUTCOME_DONE
+                assert outcome == uninstall_cmd._OUTCOME_INCOMPLETE
 
         # Every user edit MUST survive untouched, and created_json/created_txt MUST NOT be deleted!
         assert json.loads(existing_json.read_text(encoding="utf-8")) == {
@@ -5344,7 +5689,7 @@ def test_uninstall_preserves_modified_or_failed_harness_files_and_hard_backups(
         output_json=True,
         teardowns=[_FakeCompanion()],
     )
-    assert rc == 0
+    assert rc == 1
     # Preserved files stay untouched, legacy teardowns & _stop_proxy skipped, live proxy DB/config
     # survive intact, and backups & ancestor dir survive.
     after = json.loads(settings_path.read_text(encoding="utf-8"))
@@ -5391,7 +5736,7 @@ def test_uninstall_preserves_modified_or_failed_harness_files_and_hard_backups(
         output_json=True,
         teardowns=[_FakeCompanion()],
     )
-    assert rc_retry == 0
+    assert rc_retry == 1
     assert json.loads(settings_path.read_text(encoding="utf-8"))["env"]["ANTHROPIC_BASE_URL"] == (
         "http://127.0.0.1:8766"
     )
@@ -5413,7 +5758,7 @@ def test_uninstall_preserves_modified_or_failed_harness_files_and_hard_backups(
         output_json=True,
         teardowns=[_FakeCompanion()],
     )
-    assert rc_stopped == 0
+    assert rc_stopped == 1
     assert not proxy_cfg.exists()
     assert not proxy_db.exists()
     assert nested_agents_md.read_text(encoding="utf-8") == "# user edited AGENTS.md\n"
@@ -6015,8 +6360,12 @@ def test_preservation_crash_safety_delete_only_verification_pid_liveness_and_cli
         output_json=True,
         teardowns=[],
     )
-    assert rc_pid == 0
+    assert rc_pid == 1
     pid_payload = json.loads(capsys.readouterr().out)
+    assert pid_payload["errors"] >= 1
+    prior = next(op for op in pid_payload["operations"] if "preserved" in op["op"])
+    assert prior["outcome"] == "fail"
+    assert str(crash_target) in prior["detail"] and "Back up" in prior["detail"]
     for fname in ("config.yaml", "monitor.db", "telemetry.db", "license.json"):
         assert (tpk_home / fname).is_file(), f"{fname} must survive while recorded PID is alive"
     pkg_ops = [o for o in pid_payload["operations"] if o["op"] == fake_pkg.text]
@@ -6552,7 +6901,7 @@ def test_preservation_crash_safety_delete_only_verification_pid_liveness_and_cli
         output_json=True,
         teardowns=[],
     )
-    assert rc_utf16 == 0
+    assert rc_utf16 == 1
     utf16_payload = json.loads(capsys.readouterr().out)
     for fname in ("config.yaml", "monitor.db", "telemetry.db", "license.json"):
         assert (tpk_home / fname).is_file()

@@ -3289,13 +3289,19 @@ def cmd_codex(args: CommandArgs) -> None:
 def _extract_codex_accounting_flags(
     forwarded: list[str],
 ) -> tuple[list[str], str | None, str | None]:
-    """Consume TokenPak accounting flags even when placed after Codex args."""
+    """Consume TokenPak accounting flags even when placed after Codex args.
+
+    ``--`` ends them, as for Codex: a word behind it can be a prompt.
+    """
     receipt_out: str | None = None
     run_id: str | None = None
     stripped: list[str] = []
     index = 0
     while index < len(forwarded):
         token = forwarded[index]
+        if token == "--":
+            stripped.extend(forwarded[index:])
+            break
         if token == "--receipt-out":
             if index + 1 >= len(forwarded):
                 print(
@@ -3327,15 +3333,10 @@ def _extract_codex_accounting_flags(
 
 
 def _extract_codex_receipt_only_flag(forwarded: list[str]) -> tuple[list[str], bool]:
-    """Consume TokenPak's Vanilla receipt-only flag wherever it appears."""
-    stripped: list[str] = []
-    receipt_only = False
-    for token in forwarded:
-        if token == "--receipt-only":
-            receipt_only = True
-            continue
-        stripped.append(token)
-    return stripped, receipt_only
+    """Consume TokenPak's Vanilla receipt-only flag wherever it appears before ``--``."""
+    end = forwarded.index("--") if "--" in forwarded else len(forwarded)
+    stripped = [token for token in forwarded[:end] if token != "--receipt-only"]
+    return stripped + forwarded[end:], len(stripped) < end
 
 
 def _codex_namespace_from_tail(tail: list[str]) -> argparse.Namespace:
@@ -3349,6 +3350,9 @@ def _codex_namespace_from_tail(tail: list[str]) -> argparse.Namespace:
     index = 0
     while index < len(stripped):
         token = stripped[index]
+        if token == "--":
+            passthrough.extend(stripped[index:])
+            break
         if token == "--budget":
             if index + 1 >= len(stripped):
                 print("tokenpak codex: --budget requires USD", file=sys.stderr)
