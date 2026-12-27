@@ -368,7 +368,7 @@ tokenpak status
 tokenpak status --full
 
 # Cost tracking
-tokenpak cost --today
+tokenpak cost --local
 tokenpak cost --week
 tokenpak savings
 
@@ -382,7 +382,7 @@ tokenpak savings
 
 ### Single Instance (default)
 
-The proxy is one process that answers requests at the same time. For most teams (<50 developers, <10K req/day), a single instance is sufficient. `tokenpak serve --workers` is only for the ingest service, not for the proxy.
+One proxy process can handle multiple requests concurrently. Measure latency and resource use under a representative workload before adding instances.
 
 ### Multi-Instance (load-balanced)
 
@@ -506,13 +506,9 @@ times, and cache hits or misses.
 
 ### Performance tuning
 
-```bash
-# Calibrate workers for your hardware (run once)
-tokenpak calibrate
-
-# Check recommended settings
-cat ~/.tokenpak/calibration.json
-```
+Measure the same workload before and after a change. Record response time,
+error counts and resource usage. Check local spend with `tokenpak cost --local`.
+Keep a copy of the working configuration so you can undo the change.
 
 ---
 
@@ -739,18 +735,38 @@ sudo systemctl restart tokenpak # or: docker compose pull && docker compose up -
 
 ## Uninstall
 
+Check every account using the proxy. Record client routes, custom gateways
+and permission choices, then close the clients. A soft uninstall can stop a
+managed proxy. First move any other dependent clients to their intended
+endpoints and verify that they work. Keep the package available for recovery.
+
+The following example assumes one account, a system service named `tokenpak`
+and a pip installation. Adapt it to your actual service and installation.
+Use the same account and Python environment that installed the package.
+Review each step before proceeding.
+
 ```bash
-# Stop service
-sudo systemctl stop tokenpak
-sudo systemctl disable tokenpak
+(
+  set -e
+  tokenpak uninstall --soft --dry-run
+  read -r -p "Type unroute to undo managed client settings " choice
+  [ "$choice" = unroute ] || exit 1
+  tokenpak uninstall --soft
 
-# Remove package
-pip uninstall tokenpak
-
-# Remove data (optional — deletes all telemetry and vault indexes)
-rm -rf ~/.tokenpak
-sudo rm -rf /etc/tokenpak
+  # Check every affected client, including Aider and Continue.
+  # Compare unresolved settings with a known pre-install backup.
+  # Stop here if a client still depends on the proxy or recovery failed.
+  read -r -p "Type verified after checking all client routes " choice
+  [ "$choice" = verified ] || exit 1
+  sudo systemctl stop tokenpak
+  sudo systemctl disable tokenpak
+  python -m pip uninstall tokenpak
+)
 ```
+
+Data retention is a separate decision. Check `TOKENPAK_HOME`, the current
+`~/.tpk` home, any older `~/.tokenpak` home and any separate database paths.
+Review retained records and backups before deciding which files to remove.
 
 ---
 

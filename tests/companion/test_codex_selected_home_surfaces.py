@@ -91,6 +91,7 @@ def test_codex_commands_receive_selected_home(monkeypatch, tmp_path: Path):
 
     monkeypatch.setattr(mcp_config.subprocess, "run", fake_run)
     monkeypatch.setattr(hooks.subprocess, "run", fake_run)
+    monkeypatch.setattr(mcp_config, "_codex_executable", lambda: "codex")
 
     assert mcp_config._is_registered(selected)
     assert mcp_config._unregister(selected)
@@ -109,16 +110,19 @@ def test_mcp_registration_writes_selected_config(monkeypatch, tmp_path: Path):
         stdout = ""
         stderr = ""
 
-        def __init__(self, returncode: int):
+        def __init__(self, returncode: int, stderr: str = ""):
             self.returncode = returncode
+            self.stderr = stderr
 
-    results = iter((Result(1), Result(0)))
+    absent = f"Error: No MCP server named '{mcp_config.SERVER_NAME}' found."
+    results = iter((Result(1, absent), Result(0)))
 
     def fake_run(command, **kwargs):
         calls.append((command, kwargs["env"]))
         return next(results)
 
     monkeypatch.setattr(mcp_config.subprocess, "run", fake_run)
+    monkeypatch.setattr(mcp_config, "_codex_executable", lambda: "codex")
 
     assert mcp_config._register({"TOKENPAK_COMPANION_PROFILE": "test"}, codex_home=selected)
     assert calls[0][0][:3] == ["codex", "mcp", "get"]
@@ -299,7 +303,7 @@ def test_uninstall_cleans_only_selected_home_artifacts(monkeypatch, tmp_path: Pa
     (other / "AGENTS.md").write_text("# Keep\n")
     selected.chmod(0o700)
 
-    monkeypatch.setattr(uninstall, "_remove_mcp", lambda codex_home=None: True)
+    monkeypatch.setattr(uninstall, "_remove_mcp_status", lambda codex_home=None: "removed")
     monkeypatch.setattr(uninstall, "clean_rates_snapshot", lambda: (False, "absent"))
 
     assert uninstall._run_selected(paths=paths) == 0
@@ -322,7 +326,7 @@ def test_explicit_global_skill_removal_preserves_unrelated_skills(monkeypatch, t
     unrelated.mkdir()
     (unrelated / "SKILL.md").write_text("# unrelated\n")
     paths = select_paths("workspace", selected_home=tmp_path / "selected-codex")
-    monkeypatch.setattr(uninstall, "_remove_mcp", lambda codex_home=None: True)
+    monkeypatch.setattr(uninstall, "_remove_mcp_status", lambda codex_home=None: "removed")
     monkeypatch.setattr(uninstall, "clean_rates_snapshot", lambda: (False, "absent"))
 
     assert uninstall._run_selected(paths=paths, remove_global_skills=True) == 0
@@ -340,7 +344,7 @@ def test_shared_uninstall_removes_global_skills_when_no_managed_home_references_
     assert skills.list_installed_skills(canonical) == ["alpha", "beta"]
     selected = Path.home() / ".codex"
     paths = select_paths("shared", selected_home=selected)
-    monkeypatch.setattr(uninstall, "_remove_mcp", lambda codex_home=None: True)
+    monkeypatch.setattr(uninstall, "_remove_mcp_status", lambda codex_home=None: "removed")
     monkeypatch.setattr(uninstall, "clean_rates_snapshot", lambda: (False, "absent"))
 
     assert uninstall._run_selected(paths=paths) == 0
@@ -362,7 +366,7 @@ def test_shared_uninstall_preserves_global_skills_referenced_by_workspace_home(
     )
     session_home.provision(workspace)
     selected = select_paths("shared", selected_home=Path.home() / ".codex")
-    monkeypatch.setattr(uninstall, "_remove_mcp", lambda codex_home=None: True)
+    monkeypatch.setattr(uninstall, "_remove_mcp_status", lambda codex_home=None: "removed")
     monkeypatch.setattr(uninstall, "clean_rates_snapshot", lambda: (False, "absent"))
 
     assert uninstall._run_selected(paths=selected) == 0
@@ -480,7 +484,7 @@ def test_uninstall_reprobes_after_lease_before_mutation(monkeypatch, tmp_path: P
     statuses = iter((clear, contended))
     monkeypatch.setattr(state_lock, "probe", lambda _home: next(statuses))
     calls: list[str] = []
-    monkeypatch.setattr(uninstall, "_remove_mcp", lambda *_a, **_k: calls.append("mcp"))
+    monkeypatch.setattr(uninstall, "_remove_mcp_status", lambda *_a, **_k: calls.append("mcp"))
 
     assert uninstall._run_selected(paths=paths) == 1
     assert calls == []

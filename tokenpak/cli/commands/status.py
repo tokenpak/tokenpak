@@ -1086,6 +1086,15 @@ def _print_runtime_and_routing(
             "found" if snap.configured else "not found",
             snap.config_path or "run `tokenpak setup`",
         )
+        if snap.configured:
+            try:
+                from tokenpak.proxy import _sdk_transforms as _sdk_tr
+
+                _sdk_notice = _sdk_tr.legacy_profile_notice()
+                if _sdk_notice:
+                    row("SDK fidelity", "legacy", _sdk_notice)
+            except Exception:
+                pass
     if uptime_s > 0:
         row("Uptime", _fmt_uptime(uptime_s))
     if errors > 0:

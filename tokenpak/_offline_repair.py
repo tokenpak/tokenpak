@@ -21,7 +21,13 @@ from ._repair_inventory import (
 from ._repair_inventory import _read as _safe_read
 from ._repair_inventory import cursor_settings_path as _default_cursor_settings_path
 from ._repair_inventory import inventory as _inventory
-from ._repair_routes import MAX_MANAGED_ITEMS, has_managed_route, installed, restore
+from ._repair_routes import (
+    MAX_MANAGED_ITEMS,
+    has_managed_route,
+    installed,
+    managed_addresses,
+    restore,
+)
 
 _CLIENTS = {"aider": ".aider.conf.yml", "continue": ".continue/config.json"}
 _ALL_CLIENTS = ("aider", "continue", "cursor")
@@ -73,7 +79,7 @@ def _paths(client: str, target: Path | None = None) -> tuple[Path, Path]:
     _checked_ancestors(target)
     if target.parent.exists():
         _checked(target.parent, directory=True)
-    return target, target.with_name(target.name + ".tokenpak-repair.json")
+    return target, target.with_name(target.name + ".tpk-repair.json")
 
 
 @contextmanager
@@ -128,7 +134,7 @@ def _replace(
     """Flush a protected same-directory replacement and compare again at commit."""
     _bounded(data)
     _checked(path.parent, directory=True)
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".tokenpak-repair-")
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".tpk-repair-")
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
@@ -171,6 +177,44 @@ def _entry(
     }
 
 
+def _custom_record(client: str, raw: bytes | None) -> dict | None:
+    """The record of a custom address: digests only, never the address."""
+    record = json.loads(raw) if raw is not None else None
+    if not isinstance(record, dict) or record.get("state") != "custom" or _json(record) != raw:
+        return None
+    digests = (record.get("before"), record.get("after"))
+    if (
+        set(record) != {"client", "version", "state", "backup", "before", "after"}
+        or record["client"] != client
+        or type(record["version"]) is not int
+        or record["version"] != 1
+        or not all(isinstance(d, str) and re.fullmatch(r"[a-f0-9]{64}", d) for d in digests)
+    ):
+        raise ValueError("unrecognized recovery record")
+    return record
+
+
+def _custom_applied(client: str, record: dict, prior: bytes, current: bytes) -> bytes | None:
+    """What the recorded installation wrote, or None if the settings do not name its address."""
+    for address in managed_addresses(client, current):
+        try:
+            applied = installed(client, prior, address)
+        except ValueError:
+            continue
+        if _hash(applied) == record["after"]:
+            return applied
+    return None
+
+
+def _is_restored(client: str, raw: bytes) -> bool:
+    """Whether the receipt says that a recovery is complete. It then owns nothing."""
+    record = json.loads(raw)
+    if not isinstance(record, dict) or not isinstance(record.get("current"), str):
+        return False
+    done = {"state": "restored", "client": client, "current": record["current"]}
+    return raw == _json(done) and bool(re.fullmatch(r"[a-f0-9]{64}", record["current"]))
+
+
 def _prior_install(
     client: str,
     before: bytes | None,
@@ -180,10 +224,17 @@ def _prior_install(
     """Require a complete, recognizable receipt before updating an owned route."""
     if raw is None or raw == _json({"state": "superseded", "client": client}):
         return None
-    if before is not None and raw == _json(
-        {"state": "restored", "client": client, "current": _hash(before)}
-    ):
+    if _is_restored(client, raw):
         return None
+    custom = _custom_record(client, raw)
+    if custom is not None:
+        if before is None or not has_managed_route(client, before):
+            return None  # The user removed the route.
+        _, first = _original_backup(_paths(client, target)[0], custom)
+        applied = _custom_applied(client, custom, first, before)
+        if applied is None or restore(client, first, applied, before)[2]:
+            return None  # An address of the user. The gateway check decides.
+        return custom, first
     old = json.loads(raw)
     if not isinstance(old, dict) or old.get("state") != "installed" or _json(old) != raw:
         raise ValueError("unrecognized or unfinished recovery record")
@@ -221,7 +272,7 @@ def _check_proof(
 def _rollback_hint(client: str, proxy_url: str) -> str:
     if _LOCAL.fullmatch(proxy_url):
         return f"tokenpak-repair --client {client}"
-    return "Review custom routing manually. Preserve any later changes."
+    return f"tokenpak integrate {client} --revert"
 
 
 def _write_route(
@@ -251,34 +302,39 @@ def _write_route(
         if local:
             record = _entry(client, backup, proxy_url, result, target=explicit_target)
         else:
-            # Custom addresses are not eligible for automatic repair. Never store
-            # the address in the receipt, even while updating an old install.
+            # Never store a custom address, also not while updating an old
+            # install. The digests prove the address that the settings name.
             if installed(client, before or b"", proxy_url) != result:
                 raise ValueError("unrecognized installation")
-            if prior_record is None:
-                _replace(target, result, before, lambda: _check_proof(target, receipt, None, None))
-                return
-            record = {"state": "superseded", "client": client}
+            record = {
+                "client": client,
+                "version": 1,
+                "state": "custom",
+                "backup": backup.name if backup else None,
+                "before": _hash(before or b""),
+                "after": _hash(result),
+            }
         if previous is not None:
             old, first = previous
             if installed(client, first, proxy_url) != result:
-                raise ValueError("settings changed since installation; review offline repair first")
-            if local:
-                record["backup"], record["before"] = old["backup"], old["before"]
+                raise ValueError(
+                    "settings changed since installation; "
+                    f"run tokenpak integrate {client} --revert first"
+                )
+            record["backup"], record["before"] = old["backup"], old["before"]
         # A crash on either side of the settings replacement is not evidence
         # of a completed install. Leave it for explicit manual reconciliation.
         serialized = _json(dict(record, state="preparing"))
         _replace(receipt, serialized, prior_record)
-        proof = record if local else (previous[0] if previous else None)
         try:
             _replace(
-                target, result, before, lambda: _check_proof(target, receipt, serialized, proof)
+                target, result, before, lambda: _check_proof(target, receipt, serialized, record)
             )
             _replace(
                 receipt,
                 _json(record),
                 serialized,
-                lambda: _check_proof(target, receipt, serialized, proof, result),
+                lambda: _check_proof(target, receipt, serialized, record, result),
             )
         except BaseException:
             if (
@@ -430,10 +486,14 @@ def _inspect(client: str, confirmation: str | None = None, target: Path | None =
     if not _plain(receipt):
         return {"client": client, "status": "unverified", "reason": "no ownership evidence"}
     previous = _read(receipt)
-    if previous == _json(
-        {"client": client, "state": "restored", "current": _hash(_read(resolved))}
-    ):
-        return {"client": client, "status": "restored"}
+    if _is_restored(client, previous):
+        current = _read(resolved)
+        if json.loads(previous)["current"] == _hash(current) or not has_managed_route(
+            client, current
+        ):
+            return {"client": client, "status": "restored"}
+    if _custom_record(client, previous) is not None:
+        return {"client": client, "status": "unverified", "reason": "custom address"}
     parsed = json.loads(previous)
     if isinstance(parsed, dict) and parsed.get("state") == "partial" and _json(parsed) == previous:
         _, prior, applied = _verified(client, parsed, target=resolved)
@@ -547,6 +607,38 @@ def _inspect(client: str, confirmation: str | None = None, target: Path | None =
     }
 
 
+def _revert_custom(client: str, target: Path, receipt: Path) -> bool:
+    """Undo an installation with a custom address and keep unrelated later changes.
+
+    The settings file names the address. It counts only if the installation with
+    this address gives the recorded digest.
+    """
+    with _lock(client, target if client == "cursor" else None):
+        raw = _read(receipt)
+        record = _custom_record(client, raw)
+        if record is None:
+            raise ValueError("recovery record changed")
+        _, prior = _original_backup(target, record)
+        current = result = _read(target)
+        if current != prior and has_managed_route(client, current):
+            applied = _custom_applied(client, record, prior, current)
+            if applied is None:
+                return False
+            result, _, unresolved = restore(client, prior, applied, current)
+            if unresolved:
+                return False
+            if client in ("continue", "cursor") and not result:
+                result = b"{}\n"
+            _bounded(result)
+            if result != current:
+                _replace(
+                    target, result, current, lambda: _check_proof(target, receipt, raw, record)
+                )
+        done = _json({"client": client, "state": "restored", "current": _hash(result)})
+        _replace(receipt, done, raw, lambda: _check_proof(target, receipt, raw, record, result))
+    return True
+
+
 def _revert_owned(client: str, target: Path | None = None) -> bool | None:
     """Use verified evidence for an explicit, single-client integrate --revert."""
     try:
@@ -557,6 +649,8 @@ def _revert_owned(client: str, target: Path | None = None) -> bool | None:
         if _plain(resolved) and has_managed_route(client, _read(resolved)):
             return False
         return None
+    if _plain(resolved) and _custom_record(client, _read(receipt)) is not None:
+        return _revert_custom(client, resolved, receipt)
     report = _inspect(client, target=resolved)
     if report["status"] == "preview":
         report = _inspect(client, report["confirmation"], target=resolved)

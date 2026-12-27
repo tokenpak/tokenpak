@@ -22,6 +22,9 @@ from tokenpak.proxy.tokenpak_guard import (
     usage_anchor,
 )
 
+# The first use of `results` runs the whole comparison, about a minute or more on a busy machine.
+pytestmark = pytest.mark.timeout(300)
+
 
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch):
@@ -38,7 +41,7 @@ def run_cli(output, *args):
         [sys.executable, "-m", "scripts.eval.guard_projection", "--output", str(output), *args],
         cwd=cases.ROOT,
         capture_output=True,
-        timeout=90,
+        timeout=270,
         text=True,
     )
 
@@ -773,7 +776,7 @@ def test_project_shadow_fail_safe_default_and_invalid_payload_safety():
     assert surrogate_res.projected_input_tokens == 500
 
     # Deeply nested JSON triggers RecursionError and falls back cleanly.
-    depth = max(sys.getrecursionlimit() + 500, 5000)
+    depth = 100_000  # The C limit is above 10,000 on some systems.
     deep = ('{"a":' * depth) + "0" + ("}" * depth)
     deep_bytes = deep.encode("ascii")
     deep_res = shadow_projection.project_shadow(

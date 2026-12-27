@@ -124,6 +124,16 @@ def _in_effect(key: str) -> object:
     section, _, name = key.partition(".")
     if section in GUARD_SECTIONS:
         return cast(object, asdict(guard_config())[name.replace(".", "_")])
+    if key in ("features.sdk_tool_ordering", "sdk.tool_ordering"):
+        from tokenpak.proxy._sdk_transforms import configured as _sdk_configured
+
+        eff = _sdk_configured("tokenpak").tool_ordering
+        return "legacy" if eff is None else eff
+    if key in ("features.sdk_cache_markers", "sdk.cache_markers"):
+        from tokenpak.proxy._sdk_transforms import configured as _sdk_configured
+
+        eff = _sdk_configured("tokenpak").cache_markers
+        return "legacy" if eff is None else eff
     return get_all().get(key)
 
 

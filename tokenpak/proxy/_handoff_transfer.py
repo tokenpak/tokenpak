@@ -739,6 +739,17 @@ def _promote_staged_seed(stage_path: Path, final_path: Path) -> bool:
     return True
 
 
+def _seed_bytes(path: Path) -> Optional[bytes]:
+    """The content of a seed. Windows refuses to open a file during its promotion."""
+    raw = saved_bytes(path)
+    for _ in range(9 if os.name == "nt" else 0):
+        if raw is not None:
+            break
+        time.sleep(0.02)
+        raw = saved_bytes(path)
+    return raw
+
+
 def _load_verified_seed_file(
     path: Path,
     *,
@@ -750,7 +761,7 @@ def _load_verified_seed_file(
 ) -> Optional[dict[str, Any]]:
     if commit_state == "invalid":
         return None
-    raw = saved_bytes(path)
+    raw = _seed_bytes(path)
     if not raw:
         return None
     try:

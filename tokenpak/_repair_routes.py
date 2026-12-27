@@ -8,6 +8,8 @@ import math
 import re
 from urllib.parse import urlsplit
 
+import yaml
+
 __all__: list[str] = []
 
 _OPENAI = "openai-api-base"
@@ -35,27 +37,43 @@ def _text(raw: bytes) -> str:
 
 
 def _aider(raw: bytes) -> tuple[list[str], dict[str, int]]:
-    """Recognize the installer's flat YAML subset. Refuse ambiguous syntax."""
+    """The lines, and where each address stands. Refuse an address that is not a plain line."""
     text = _text(raw)
     if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029]|\r(?!\n)", text):
         raise ValueError("Unsupported Aider line break or control character")
     lines = text.splitlines(keepends=True)
+    try:
+        root = yaml.compose(text, Loader=yaml.SafeLoader)
+    except (yaml.YAMLError, RecursionError):
+        raise ValueError("Invalid Aider YAML") from None
     keys: dict[str, int] = {}
-    for i, line in enumerate(lines):
-        if not line.strip() or line.lstrip().startswith("#"):
+    if root is None:
+        settings = []
+    elif isinstance(root, yaml.MappingNode) and not root.flow_style and not root.start_mark.column:
+        settings = root.value
+    else:
+        raise ValueError("Unsupported Aider settings")
+    if any(line.startswith(("...", "%")) for line in lines):
+        raise ValueError("Unsupported Aider document marker")
+    if any(name.tag == "tag:yaml.org,2002:merge" for name, _ in settings):
+        raise ValueError("Unsupported Aider merge key")  # It can bring an address in.
+    for name, node in settings:
+        if not isinstance(name, yaml.ScalarNode) or name.value not in (_OPENAI, _ANTHROPIC):
             continue
-        match = re.fullmatch(r"([A-Za-z0-9_.-]+):(?:[ \t]+(.*))?", line.rstrip("\r\n"))
-        if not match or match[1] in keys:
+        index = name.start_mark.line
+        match = re.fullmatch(
+            re.escape(name.value) + r":(?:[ \t]+(.*))?", lines[index].rstrip("\r\n")
+        )
+        if not match or name.value in keys:
             raise ValueError("Unsupported or duplicate Aider setting")
-        value = (match[2] or "").strip()
-        if value.startswith(("|", ">", "&", "*", "!", "%", "{", "[")):
+        value = (match[1] or "").strip()
+        if (
+            not isinstance(node, yaml.ScalarNode)
+            or value.startswith(("|", ">", "&", "*", "!"))
+            or node.end_mark.line != index
+        ):
             raise ValueError("Unsupported structured Aider value")
-        if value.startswith(("'", '"')):
-            if not re.fullmatch(r"""(?:'(?:[^']|'')*'|"(?:[^"\\]|\\.)*")(?:[ \t]+#.*)?""", value):
-                raise ValueError("Ambiguous Aider quoting")
-        elif ": " in value.split(" #", 1)[0]:
-            raise ValueError("Ambiguous Aider scalar")
-        keys[match[1]] = i
+        keys[name.value] = index
     return lines, keys
 
 
@@ -118,6 +136,33 @@ def has_managed_route(client: str, raw: bytes) -> bool:
     if client != "continue":
         raise ValueError("Unknown route client")
     return bool(_MODELS.keys() & _continue(raw)[1].keys())
+
+
+def managed_addresses(client: str, raw: bytes) -> list[str]:
+    """Each proxy address that an installation could have used to write this file."""
+    if client == "aider":
+        lines, keys = _aider(raw)
+        values = [
+            lines[keys[key]].rstrip("\r\n").removeprefix(key + ": ") if key in keys else None
+            for key in (_ANTHROPIC, _OPENAI)
+        ]
+    elif client == "cursor":
+        data = _cursor(raw)
+        values = [data.get(key) for key in reversed(_CURSOR_KEYS)]
+    elif client == "continue":
+        data, titles = _continue(raw)
+        values = [
+            data["models"][titles[title]].get("apiBase") if title in titles else None
+            for title in _MODELS
+        ]
+    else:
+        raise ValueError("Unknown route client")
+    found: list[str] = []
+    for value in values:
+        if type(value) is str:
+            base = value.removesuffix("/v1")
+            found.extend(url for url in (value, base, base + "/") if url not in found)
+    return found
 
 
 def installed(client: str, prior: bytes, proxy_url: str) -> bytes:
