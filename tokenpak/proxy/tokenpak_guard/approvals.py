@@ -544,7 +544,8 @@ class ContextApprovals:
         if self._answered_another(conn, key, own):
             raise ReplyClaimLost(own[0])
         conn.executemany(
-            "INSERT INTO expired_approval_uses VALUES (?, ?, ?) ON CONFLICT "
+            "INSERT INTO expired_approval_uses VALUES (?, ?, ?) "
+            "ON CONFLICT(scope_key, reply_hash) "
             "DO UPDATE SET used_at = max(used_at, excluded.used_at)",
             [(key, name, 0) for name in plain] + [(key, name, time.time()) for name in own],
         )
