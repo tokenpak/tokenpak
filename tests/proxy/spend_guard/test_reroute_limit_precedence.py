@@ -943,8 +943,9 @@ def test_an_estimate_with_no_or_cancel_changes_nothing(rig, monkeypatch, texts, 
     assert (r.holds, r.sent, _guard_state(r)[2]) == (["discarded"], [], [])
 
 
+@pytest.mark.parametrize("fresh", [False, True])
 @pytest.mark.parametrize("wrapped", [False, True])
-def test_an_estimate_does_not_start_the_expiry_of_holds(rig, monkeypatch, wrapped):
+def test_an_estimate_does_not_start_the_expiry_of_holds(rig, monkeypatch, wrapped, fresh):
     """The next other request, or a start of the proxy, does it."""
     if wrapped:
         _wrap_evaluate(monkeypatch)
@@ -955,6 +956,8 @@ def test_an_estimate_does_not_start_the_expiry_of_holds(rig, monkeypatch, wrappe
     with closing(sqlite3.connect(r.dir / "guard.db")) as db, db:
         db.execute("UPDATE pending_requests SET expires_at=1")
     before = _guard_state(r)
+    if fresh:  # the estimate opens the store
+        pending.reset_schema_cache_for_testing()
     monkeypatch.setattr(orchestrator, "_LAST_EXPIRE_SWEEP", 0.0)
     history = _request()["messages"][:-1]
     for text in ("[TPK: estimate=on] no", "[TPK: estimate=on]"):
