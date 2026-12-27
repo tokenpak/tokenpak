@@ -25,6 +25,7 @@ from tokenpak.proxy.tokenpak_guard.request_accounting import RequestAccounting
 HISTORY = Path(__file__).resolve().parents[2] / "fixtures/guard_history_v1380.sql"
 LONGEST = 12  # Seconds that the steps of one test share. The limit of a test is 30.
 UNSETTLED = {"incomplete", "multiple_attempts", "lost_notification", "unfinished"}
+ALL = {"settled", "other"} | UNSETTLED
 
 
 @pytest.fixture
@@ -92,6 +93,7 @@ def check_disposal(path, capsys, sessions):
     """After a restart, cleanup offers *sessions*, removes only them and keeps the spending."""
     reset_schema_cache_for_testing()
     keys, before, prompts = ids(path), spending(path), with_prompt(path)
+    assert prompts == ALL
     assert offered(path, capsys) == sessions
     for session in prompts - sessions:
         assert run_cleanup(capsys, apply=True, guard_records=[keys[session]])[0] == 2
@@ -105,7 +107,6 @@ def check_disposal(path, capsys, sessions):
 
 
 def test_records_of_the_previous_version_wait_for_their_settlement(history, capsys):
-    assert with_prompt(history) == {"settled", "other"} | UNSETTLED
     check_disposal(history, capsys, {"settled", "other"})
 
 
@@ -172,10 +173,11 @@ def test_a_new_request_protects_the_old_prompt_until_it_is_settled(
             while last_request(history) != open_state and left():
                 time.sleep(0.02)
             assert last_request(history) == open_state
+            assert with_prompt(history) == ALL
             assert offered(history, capsys) == {"other"}
             with pytest.raises(ValueError, match="Preview"):
                 _historical.dispose(history, stale, confirmed=True)
-            assert with_prompt(history) == {"settled", "other"} | UNSETTLED
+            assert with_prompt(history) == ALL
         go_on.set()
         assert response.result(timeout=left()).status == 200
     finally:
@@ -195,7 +197,9 @@ def test_a_new_request_protects_the_old_prompt_until_it_is_settled(
         newest = "SELECT reservation_id, ledger_key FROM budget_reservations ORDER BY rowid DESC"
         (reservation,) = rows(history, newest + " LIMIT 1")
         assert rows(tmp_path / "monitor.db", ledger + "FROM requests") == [(*reservation, 10, 2)]
+    assert with_prompt(history) == ALL
     if not settled:
         with pytest.raises(ValueError, match="Preview"):
             _historical.dispose(history, stale, confirmed=True)
+        assert with_prompt(history) == ALL
     check_disposal(history, capsys, {"settled", "other"} if settled else {"other"})
