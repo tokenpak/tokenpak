@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 import math
 import os
@@ -224,6 +225,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
 # For a hold of a writer that did not store the digest of its question. It is as much
 # as the proxy unpacks by default. A request that comes uncompressed can be larger.
 _MAX_EXPIRED_BODY_BYTES = 64 * 1024 * 1024
+# No client sends so much. It ends the check of a damaged body that never ends.
+_MAX_HASHED_BODY_BYTES = 1024 * 1024 * 1024
 
 # A transfer records its commit under this scope. Such a hold belongs to the
 # transfer, so no other transition can settle it.
@@ -249,6 +252,19 @@ def _question_digest(body: bytes) -> str | None:
         return _Question.from_body(body).encode() if body else None
     except Exception:
         return None
+
+
+def _is_request_of_hash(payload: bytes, model: str, request_hash: str) -> bool:
+    """Whether a stored body is the request of its hash, without unpacking it at once."""
+    digest = hashlib.blake2b(model.encode() + b"\x00", digest_size=16)
+    size = 0
+    with gzip.open(io.BytesIO(payload)) as body:
+        while part := body.read(1024 * 1024):
+            size += len(part)
+            if size > _MAX_HASHED_BODY_BYTES:
+                return False
+            digest.update(part)
+    return digest.hexdigest() == request_hash
 
 
 def _forget(conn: sqlite3.Connection, pending_id: str) -> None:
@@ -287,14 +303,10 @@ def _forget(conn: sqlite3.Connection, pending_id: str) -> None:
     )
     if payload:
         try:
-            body = _decompress_bounded(payload, _MAX_EXPIRED_BODY_BYTES)
-            if hash_request(body, model) != request_hash:
+            if not _is_request_of_hash(payload, model, request_hash):
                 question = None
             elif question is None:
-                question = _question_digest(body)
-        except HoldDataError as exc:
-            if exc.code != "hold_body_too_large":
-                question = None
+                question = _question_digest(_decompress_bounded(payload, _MAX_EXPIRED_BODY_BYTES))
         except Exception:
             question = None
     if status == "expired" and question is None:
@@ -1139,9 +1151,10 @@ def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
         or (row["status"] == "expired" and row["expired_question"] is not None)
     )
     body = b"" if forgotten else _decompress_bounded(blob)
-    # Without a route the hold is of an earlier version, and nothing can approve it.
-    can_be_sent = not forgotten and row["held_route"]
-    if can_be_sent and row["request_hash"] != hash_request(body, row["model"]):
+    # An open hold without a route is of an earlier version, and nothing can approve
+    # it. An expired one can still approve a late reply.
+    can_approve = not forgotten and (row["held_route"] or row["status"] == "expired")
+    if can_approve and row["request_hash"] != hash_request(body, row["model"]):
         raise HoldDataError("hash_mismatch", "Persisted request does not match its hash")
     pending = PendingRequest(
         pending_id=row["pending_id"],
