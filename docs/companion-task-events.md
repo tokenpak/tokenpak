@@ -294,9 +294,50 @@ membership has one end for each session of a person.
 Each successful use, whichever it is, applies both ends to all that they cover in the work
 item: the source to all its users, the membership to all sources of that session. To adopt
 a longer permission, the host calls `enroll` before the old end; the cursor stays. A
-longer permission never extends a saved reference. Another session cannot read them.
+longer permission never extends a saved reference.
 
-**Saving.** `commit(expected, references, following)` saves the references and moves
+**Return.** `read(session=...)` and `matches(..., session=...)` name an earlier session of
+the same person, client, task and source. "Earlier" means any other session of this
+person: the module does not compare their times. The new session must be enrolled
+itself. It can only read there, and the ends of those references stay as they are. The
+session of another person gives an empty result, like a session that does not exist. A
+new task ID or another client has streams of its own, so it does not find earlier
+references.
+
+**Project of a record.** `commit` needs the folder ID of each reference, or `None`. The
+policy lists the folder IDs of all projects that the host knows, in `folders`. Each folder
+must be listed for the project of the task and for no other. Otherwise the whole batch is
+refused with "Task access denied" and the cursor stays. The host leaves such records out
+and passes over them. Neither the list nor a folder ID is saved. The list changes only
+with a new policy version. Saved references stay when their folder leaves the list. After
+that, a retry of a saved batch from this folder is refused too. `cursor()` then gives the
+saved position.
+
+- `tokenpak/companion/_task_scope.py` makes the IDs, and it is off too. `root_id(path, key)`
+  is for the list. `folder_id(path, key, listed)` is for a record: it follows links and
+  goes up to the first folder that is listed or has a `.git` entry. So an inner Git
+  folder or a second worktree is refused until it is listed. A folder that goes
+  away during the search gives no ID. A swap for another folder at that moment is not seen.
+- The host must use the folder of the record itself, never the launch folder. A record
+  without one gets `None`. An empty or relative path has no ID.
+- The search stays on the disk and, on Linux, on the mount of the record's folder. A
+  folder of another project that is mounted in a listed one is thus not taken for a part
+  of it. A project on a mounted disk needs its own root there. Without `/proc` no folder
+  has an ID on Linux.
+- An ID is an HMAC-SHA256 value of the disk number and the file number, on Linux also of
+  the generation number. A renamed or moved folder keeps it on the same disk. A new folder
+  in the old place has another one.
+- There is no ID for a missing or unreadable folder, a root, the home folder and the
+  folders above it. There is also none on network drives, FAT, exFAT, ReFS, container
+  overlays, memory disks, macOS and processors other than x86-64 and ARM64 on Linux.
+- The home folder is that of the profile that the host runs in (`Path.home()`).
+- On Linux the disk number can change at a restart, so the host makes the list again.
+- The list must not keep a deleted folder. The system can use its numbers again after very
+  many new folders.
+- The list must be complete, and a project name must mean one project in it. The module
+  cannot see that the host left out a second project of a folder.
+
+**Saving.** `commit(expected, references, following, folders)` saves the references and moves
 the cursor in one transaction. The same batch again returns the same result. A changed
 field under the same ID and revision, a gap or a step back is refused. A correction is a
 new revision at a later position. An empty batch passes records that are not evidence.
