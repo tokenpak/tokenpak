@@ -22,6 +22,7 @@ __all__: list[str] = []
 
 _T = TypeVar("_T")
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
+_FOLDER = re.compile(r"[0-9a-f]{64}")
 
 
 def _ids(*values: str) -> None:
@@ -127,6 +128,7 @@ class Policy:
     delegated_rights: frozenset[Right] = frozenset()
     assignments: tuple[Assignment, ...] = ()
     resources: tuple[Resource, ...] = ()
+    folders: frozenset[tuple[str, str]] = frozenset()  # Project and ID, for all projects.
 
     def __post_init__(self) -> None:
         _ids(self.delegator)
@@ -147,6 +149,16 @@ class Policy:
             raise ValueError("Duplicate assignment")
         if len({r.resource_id for r in self.resources}) != len(self.resources):
             raise ValueError("Duplicate resource")
+        if type(self.folders) is not frozenset:
+            raise ValueError("Mutable folders")
+        for project, folder in self.folders:
+            _ids(project)
+            if type(folder) is not str or not _FOLDER.fullmatch(folder):
+                raise ValueError("Expected a folder ID")
+
+    def owns(self, folder: str | None) -> bool:
+        """Whether *folder* belongs to the project of the task, and to no other."""
+        return {project for project, item in self.folders if item == folder} == {self.task.project}
 
 
 @dataclass(frozen=True)
@@ -268,13 +280,17 @@ class TaskSession:
         return self._checked("review", None, Right.REVIEW, lambda c: operation(lambda: c()[0]))
 
     def _capture(
-        self, source_id: str, operation: Callable[[Callable[[], tuple[float, int, int]]], _T]
+        self,
+        source_id: str,
+        operation: Callable[[Callable[[], tuple[float, int, int]]], _T],
+        folders: tuple[str | None, ...],
     ) -> _T:
         """Keep an evidence transaction under the permission for its exact source.
 
+        All *folders* must belong to the project of the task.
         The check returns the time, the end of the source and the end of the membership.
         """
-        return self._checked("capture", source_id, Right.CAPTURE, operation)
+        return self._checked("capture", source_id, Right.CAPTURE, operation, folders)
 
     def _checked(
         self,
@@ -282,6 +298,7 @@ class TaskSession:
         resource_id: str | None,
         right: Right,
         operation: Callable[[Callable[[], tuple[float, int, int]]], _T],
+        folders: tuple[str | None, ...] = (),
     ) -> _T:
         service = self.__service
         binding = self.__binding
@@ -299,6 +316,7 @@ class TaskSession:
                 and item is not None
                 and service._permits(actor, item, Right.READ, now)
                 and service._permits(actor, item, right, now)
+                and all(service._policy.owns(folder) for folder in folders)
             )
             service._check(now, actor, action, item, allowed, binding_version=binding.version)
             assert item is not None

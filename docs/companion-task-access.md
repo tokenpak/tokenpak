@@ -11,7 +11,9 @@ The host verifies the caller and provides an immutable policy, the current
 assignment version and an audit sink. A binding belongs to an organization,
 workspace, project, repository, work item and task. It also identifies the
 principal, client, session and role. Matching paths, project names, shared
-homes and client-supplied fields confer no authority. The trusted host opts in
+homes and client-supplied fields confer no authority. A policy can list folder IDs. They
+only refuse [records of other projects](companion-task-events.md#references-to-client-messages-off)
+and grant nothing. The trusted host opts in
 by calling `_Connection.bind_task` directly. No JSON-RPC method can do this.
 The connection requires a live session marker under its original launch
 directory at binding and on each use. The shared marker and the session ID
