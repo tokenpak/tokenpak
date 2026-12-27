@@ -2083,3 +2083,84 @@ def test_an_answer_behind_the_question_survives_a_new_history(
     # The approval sends the held request itself, a refusal sends nothing.
     assert [json.loads(sent) for sent in r.sent] == ([_request()] if answer == "yes" else [])
     assert r.holds == (["consumed"] if answer == "yes" else ["discarded"])
+
+
+def _transform(change: str) -> Callable[..., Any]:
+    """What a proxy can add to the request of the client before the guard holds it."""
+
+    def hook(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+        data = json.loads(body)
+        if "model" in change:
+            data["model"] = "gpt-4o"
+        if "system" in change:
+            data["messages"].insert(0, {"role": "system", "content": "Answer concisely."})
+        if "text" in change:
+            [first, *_] = data["messages"]
+            first["content"] = "[VAULT_CTX] " + first["content"]
+        return json.dumps(data).encode(), 100, 100, 0
+
+    return hook
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["built-in", "wrapped"])
+@pytest.mark.parametrize("ended", [False, True], ids=["live", "expired"])
+@pytest.mark.parametrize("change", ["system", "system model", "text", "text model"])
+@pytest.mark.parametrize("answer", ["yes", "no", "[TPK: estimate=on] yes"])
+@pytest.mark.parametrize("blocks", [False, True], ids=["string", "blocks"])
+def test_a_merged_reply_finds_a_question_that_a_transform_changed(
+    rig, monkeypatch, wrapped, ended, change, answer, blocks
+):
+    """The guard holds the transformed request, and the client sends its own one again."""
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    r = rig(_transform(change))
+    question = {"type": "text", "text": "Now write a haiku about autumn leaves."}
+    asked = _request([question] if blocks else question["text"], model="gpt-4o-mini")
+    assert _error(r.post(asked))["type"] == SOFT
+    [held] = r.rows("pending_requests", "raw_request_blob")
+    if ended:
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db, db:
+            db.execute("UPDATE pending_requests SET expires_at=0")
+        assert pending.PendingStore(str(r.dir / "guard.db")).expire_old() == 1
+    before = _guard_state(r)
+    reply = _request([question, {"type": "text", "text": answer}], model="gpt-4o-mini")
+    response = r.post(reply)
+    assert response.status_code == 200
+    if answer == "no":
+        assert (r.sent, r.holds) == ([], ["discarded"])
+    elif answer != "yes":
+        assert "Nothing was sent." in response.text
+        assert (_guard_state(r), r.sent) == (before, [])
+    elif not ended:
+        assert (r.sent, r.holds) == ([gzip.decompress(held)], ["consumed"])
+    else:
+        # The held bytes are gone, so the approval is for the request that has the reply.
+        sent = _transform(change)(json.dumps(reply).encode(), "", None)[0]
+        assert [json.loads(body) for body in r.sent] == [json.loads(sent)]
+        assert r.holds == ["consumed"]
+    if answer == "yes":  # It approves one request.
+        r.post(reply)
+        assert len(r.sent) == 1
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["built-in", "wrapped"])
+@pytest.mark.parametrize("ended", [False, True], ids=["live", "expired"])
+@pytest.mark.parametrize("change", ["system", "text", "text model"])
+def test_a_question_that_a_transform_changed_does_not_approve_itself(
+    rig, monkeypatch, wrapped, ended, change
+):
+    """``continue`` is also an approval, and this directive does not make it a reply."""
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    if wrapped:
+        _wrap_evaluate(monkeypatch)
+    r = rig(_transform(change))
+    assert _error(r.post(_request("continue", model="gpt-4o-mini")))["type"] == SOFT
+    if ended:
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db, db:
+            db.execute("UPDATE pending_requests SET expires_at=0")
+    again = _request("[TPK: reroute=skip] continue", model="gpt-4o-mini")
+    assert r.post(again).status_code == 402
+    assert r.sent == []
