@@ -189,17 +189,16 @@ field `actions`, for clients that show only `error.message`:
   {"id": "continue_once", "label": "Send this request once", "reply": "yes"},
   {"id": "cancel", "label": "Cancel this request", "reply": "no"},
   {"id": "reroute", "label": "Continue in a new session",
-   "preview_command": "tokenpak reroute transfer --hold-id tpg_... --destination new-session",
-   "command": "tokenpak reroute transfer --hold-id tpg_... --destination new-session --confirmation-digest ... --confirm"}
+   "preview_command": "tokenpak reroute transfer --hold-id tpg_... --destination new-session --db ... --transfer-dir ...",
+   "command": "tokenpak reroute transfer --hold-id tpg_... --destination new-session --confirmation-digest ... --db ... --transfer-dir ... --confirm"}
 ],
 "handoff": {"configured": "confirm", "effective": "confirm", "source": "reroute.handoff_mode",
             "reason": "set in reroute.handoff_mode", "auto_available": false, "recommended": true,
             "has_task": true, "messages": 42, "characters": 2310, "savings_usd": 0.41}
 ```
 
-`command` is there only with `confirm`, a recommendation and a task. When Session Reroute also pauses the held
-request, the first action is `continue_here_once` with the reply `[TPK: allow=once reroute=skip] continue`. Hard
-stops, caps and blocks of a subagent have no `actions`. See [Handoff preference](reroute.md#handoff-preference).
+`command` is there only with `confirm`, a recommendation and a task. A pause of Session Reroute (`mode: enforce`),
+hard stops, caps and blocks of a subagent have no `actions`. See [Handoff preference](reroute.md#handoff-preference).
 
 #### Implementation notes
 
