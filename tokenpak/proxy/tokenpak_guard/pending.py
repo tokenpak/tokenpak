@@ -212,13 +212,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             pass
         # With a full disk, or a reader that holds the old pages, the next start tries again.
     conn.commit()
-    # Only the pending -> expired transition belongs to startup. Older
-    # releases retained terminal bodies, even after a downgrade. Disposing
-    # those records requires a separate selection and confirmation.
-    if not conn.in_transaction:
-        conn.execute("BEGIN IMMEDIATE")
-    _expire(conn)
-    conn.commit()
+    # An estimate or a preview can open the store first, so this expires no hold. The
+    # start of the proxy and the sweep do. Older releases retained terminal bodies,
+    # even after a downgrade. Disposing those needs a selection and a confirmation.
     _sqlite._truncate_wal_startup(conn)
 
 
