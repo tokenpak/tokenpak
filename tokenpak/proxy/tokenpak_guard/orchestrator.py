@@ -1055,6 +1055,15 @@ def _resolve_inbound(
         directive_turn, added, used = _directive_usage(
             approvals, session_id, subagent, approval_key, session_scope_key, body, reply.reply_at
         )
+        # Also in front of a tool result it can be for the hold of a named thread, but not
+        # when it came before: then the tool loop of an accepted request goes on.
+        if (
+            (tip_directive.allow_scope or tip_directive.bypass)
+            and not tip_directive.estimate_only
+            and _unnamed_reply(store, session_id, headers)
+            and not approvals.reply_used(session_scope_key, f"{directive_turn}:seen")
+        ):
+            return refuse(hold)
         if added or (not persistent and used):
             tip_directive = with_limits(
                 None if used else _without_approval(tip_directive), reply.limits
@@ -1154,7 +1163,7 @@ def _resolve_inbound(
     if approving and (
         spent
         or approvals.reply_used(approval_key, reply_hash)
-        or approvals.reply_used(approval_key, words)  # An earlier version stored no thread.
+        or approvals.reply_used(approval_key, directive_turn or words)  # Stored with no thread.
         or _answered_another(approvals, approval_key, hold, body, reply.reply_at)
     ):
         if not expired:
