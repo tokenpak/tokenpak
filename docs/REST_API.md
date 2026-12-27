@@ -680,9 +680,9 @@ curl http://localhost:8766/gateway/v1/chat/completions -H "content-type: applica
 ```
 
 - **Model.** The provider gets the model without the provider name, here `meta/llama-3.3-70b`. No other
-  byte of the body changes at this step, and the gateway never selects another model or provider. After
-  it, the request is the same as one to `/p/my-provider/v1/chat/completions`, with the same limits, scan
-  and records.
+  byte of the body changes at this step. After it, the request is the same as one to
+  `/p/my-provider/v1/chat/completions`, with the same limits, scan and records. TokenPak itself selects no
+  other model or provider. A request hook that you install still can select another model.
 - **Credentials.** A key that you send goes to the provider that you name in the model. A key that is
   recognizably one of OpenAI, Anthropic or Google goes only to that company. Other keys do not show their
   owner, so send them only with a model of their provider. Without a key, TokenPak uses the key in

@@ -617,6 +617,29 @@ def is_azure_api_key_target(target_url: str, custom_provider: object | None = No
     return False
 
 
+def _fitting_headers(
+    headers: Mapping[str, str],
+    target_url: str,
+    custom_provider: object | None = None,
+    *,
+    google_gateway: bool = False,
+) -> dict[str, str]:
+    """*headers* without the key headers that only Google or Azure reads, for another target."""
+    from tokenpak.proxy.circuit_breaker import provider_from_url
+
+    google = (
+        google_gateway
+        or provider_from_url(target_url) == "google"
+        or getattr(custom_provider, "format", "") == "google-generative-ai"
+    )
+    azure = is_azure_api_key_target(target_url, custom_provider=custom_provider)
+    return {
+        name: value
+        for name, value in headers.items()
+        if (google or name.lower() != "x-goog-api-key") and (azure or name.lower() != "api-key")
+    }
+
+
 def _is_inside_non_inference_namespace(parts: list[str], tail_len: int) -> bool:
     """Return True when the path enters a recognized resource or endpoint namespace
     (``messages``, ``completions``, ``chat/completions``, ``threads``, ``responses``,

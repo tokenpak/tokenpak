@@ -24,6 +24,7 @@ from tokenpak.proxy import _model_gateway, _named_routes, config, server
 from tokenpak.proxy.custom_providers import CustomProvider
 from tokenpak.proxy.router import ProviderRouter
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+from tokenpak.proxy.url_credentials import CREDENTIAL_HEADERS
 
 _OPENAI_KEY = "sk-" + "proj-" + "synthetic" * 4
 _CLAUDE_KEY = "sk-" + "ant-api03-" + "synthetic"
@@ -357,6 +358,19 @@ def test_there_are_three_endpoints(proxy, method, path, status):
 _WEB = {"Origin": "https://page.example.com"}
 
 
+def _usable(proxy, models: list[str], path: str, headers: dict[str, str]) -> list[str]:
+    """The models for which a request reaches the provider."""
+    usable = []
+    for model in models:
+        before = len(proxy.received)
+        body = {"model": model, "input": "hi"} if path == _RESPONSES else _chat(model)
+        status, _ = _send(proxy, path, body, headers)
+        sent = len(proxy.received) - before
+        assert (status, sent) == (200, 1) or (status in (400, 401) and sent == 0), model
+        usable += [model] * sent
+    return usable
+
+
 @pytest.mark.parametrize(
     ("headers", "visible"),
     [
@@ -377,11 +391,43 @@ _WEB = {"Origin": "https://page.example.com"}
 )
 def test_the_list_shows_what_the_same_request_can_use(proxy, headers, visible):
     assert _visible(proxy, headers) == visible
-    for model in _LIST:
-        before = len(proxy.received)
-        status, _ = _send(proxy, _CHAT, _chat(model), headers)
-        sent = len(proxy.received) - before
-        assert (status == 200, sent) == ((True, 1) if model in visible else (False, 0)), model
+    assert _usable(proxy, _LIST, _CHAT, headers) == visible
+
+
+@pytest.mark.parametrize(
+    "urls", [{}, {"openai-responses": "https://other.openai.azure.com/openai"}]
+)
+@pytest.mark.parametrize("header", [*sorted(CREDENTIAL_HEADERS), "authorization-bearer"])
+def test_the_list_knows_which_header_a_provider_reads(proxy, header, urls):
+    models = ["openai/m", "west/m", "local/m", "azure/m"]
+    _configure(
+        proxy,
+        models,
+        *_PROVIDERS,
+        _custom("azure", "https://team.openai.azure.com/openai/v1", "GATEWAY_WEST"),
+        urls=urls,
+    )
+    name = header.removesuffix("-bearer")
+    headers = {name: ("Bearer " if header.endswith("-bearer") else "") + "an-opaque-key"}
+    visible = _visible(proxy, headers)
+    chat = _usable(proxy, models, _CHAT, headers)
+    responses = _usable(proxy, models, _RESPONSES, headers)
+    assert visible == [model for model in models if model in chat or model in responses]
+    everywhere = header in ("authorization-bearer", "x-api-key")
+    azure = ["azure/m"] if header == "api-key" else []
+    assert chat == (models if everywhere else azure)
+    # The owner can give OpenAI an Azure address for one of the two endpoints.
+    if header == "api-key" and urls:
+        assert responses == visible == ["openai/m", "azure/m"]
+    else:
+        assert responses == chat
+
+
+def test_a_digest_of_the_old_body_does_not_leave(proxy):
+    for body in (_chat("west/meta/llama-3"), gzip.compress(b'{"model": "west/meta/llama-3"}')):
+        coding = {"Content-Encoding": "gzip"} if isinstance(body, bytes) else {}
+        assert _send(proxy, _CHAT, body, {"Content-MD5": "b2xk", **coding})[0] == 200
+        assert "content-md5" not in proxy.received[-1].headers
 
 
 def test_each_provider_gets_only_its_own_key(proxy):

@@ -30,6 +30,8 @@ from urllib.parse import quote, urlsplit
 from tokenpak.proxy._dashboard_access import is_from_web_page
 from tokenpak.proxy._named_routes import NamedRoute, NamedRoutes, _Refused
 from tokenpak.proxy._sdk_transforms import _items, _request
+from tokenpak.proxy.passthrough import validate_auth
+from tokenpak.proxy.provider_paths import _fitting_headers
 from tokenpak.proxy.proxy_auth import _is_proxy_credential
 from tokenpak.proxy.url_credentials import (
     BUILT_IN_VENDORS,
@@ -141,14 +143,18 @@ class ModelGateway:
         """The models that a request with these *headers* can use."""
         data = []
         for model in self.models.values():
-            try:
-                self._resolve(model, _INFERENCE[0], copy.copy(headers))
-            except _Refused:
-                continue
-            data.append(
-                {"id": model.id, "object": "model", "created": 0, "owned_by": model.provider}
-            )
+            if any(self._can_use(model, path, headers) for path in _INFERENCE):
+                data.append(
+                    {"id": model.id, "object": "model", "created": 0, "owned_by": model.provider}
+                )
         return {"object": "list", "data": data}
+
+    def _can_use(self, model: _Model, path: str, headers: Message) -> bool:
+        try:
+            self._resolve(model, path, copy.copy(headers))
+        except _Refused:
+            return False
+        return True
 
     def route(
         self, target: str, headers: MutableMapping[str, str], body: bytes
@@ -183,11 +189,12 @@ class ModelGateway:
     def _check_credential(self, route: NamedRoute, headers: MutableMapping[str, str]) -> None:
         """Refuse a key of another vendor, and a request that would go without a needed key."""
         provider = self._custom.get(route.provider)
-        vendors = {
-            credential_vendor_hint(value)
+        own = {
+            name: value
             for name, value in headers.items()
             if name.lower() in CREDENTIAL_HEADERS and not _is_proxy_credential(value)
         }
+        vendors = {credential_vendor_hint(value) for value in own.values()}
         if vendors:
             owner = route.provider
             if provider is not None:
@@ -198,6 +205,15 @@ class ModelGateway:
                     400,
                     "credential_vendor_mismatch",
                     "The key is one of another provider than the model.",
+                )
+            url = self._router._route_to(route.provider, route.path, {}).full_url
+            # The rule of the forwarder, which comes only after the guard.
+            if not validate_auth(_fitting_headers(own, url, provider))[0]:
+                raise _Refused(
+                    401,
+                    "credential_required",
+                    "The provider of this model does not read a key in this header. "
+                    "Send it as Authorization: Bearer <key>.",
                 )
         elif (
             provider is None
