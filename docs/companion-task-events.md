@@ -316,7 +316,8 @@ saved position.
 - `tokenpak/companion/_task_scope.py` makes the IDs, and it is off too. `root_id(path, key)`
   is for the list. `folder_id(path, key, listed)` is for a record: it follows links and
   goes up to the first folder that is listed or has a `.git` entry. So an inner Git
-  folder or a second worktree is refused until it is listed.
+  folder or a second worktree is refused until it is listed. A folder that goes
+  away during the search gives no ID. A swap for another folder at that moment is not seen.
 - The host must use the folder of the record itself, never the launch folder. A record
   without one gets `None`. An empty or relative path has no ID.
 - The search stays on the disk and, on Linux, on the mount of the record's folder. A

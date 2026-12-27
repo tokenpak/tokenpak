@@ -354,6 +354,25 @@ def test_a_folder_that_cannot_be_checked_has_no_id(site, monkeypatch):
     assert folder_id(site.disk / "a" / "inner", KEY, {root_id(site.disk / "a", KEY)}) is None
 
 
+@only_supported
+def test_a_worktree_that_is_renamed_during_the_search_is_no_part_of_the_outer_project(
+    site, monkeypatch
+):
+    """Without its ``.git`` entry it must not look like a plain folder of the project."""
+    tree, real = site.disk / "a" / "tree", os.lstat
+
+    def lstat(path, *args, **kwargs):
+        if Path(path) == tree / ".git" and tree.exists():
+            tree.rename(site.disk / "elsewhere")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    assert not site.saved("a/tree")  # This also compares the database.
+    assert (site.disk / "elsewhere" / ".git").exists() and not tree.exists()
+    assert site.own.cursor() == 0 and saved_ids(site.own) == []
+    assert site.saved("a/sub")
+
+
 # File systems
 
 
