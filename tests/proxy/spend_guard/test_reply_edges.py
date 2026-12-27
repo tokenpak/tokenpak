@@ -155,3 +155,15 @@ def test_a_cancel_in_another_conversation(make, reservations, shape, model, name
     _refused(r, _responses(body, **{name: "one"}), "reply_target_uncertain", path=path)
     assert r.post(_responses(body, **{name: "two"}), path=path).status_code == 200
     assert (r.holds, r.rows("context_approvals", "scope_key")) == (["discarded"], [])
+
+
+@RESERVATIONS
+@SHAPES
+@pytest.mark.parametrize("first", ["[TPK: allow=once] go", "[TPK: bypass] go", "yes"])
+def test_the_newest_approval_keeps_its_limit(make, reservations, shape, first):
+    r = make(reservations)
+    _hold(r, _body(shape, "Question A."))
+    before = _state(r)[:2]  # The guard remembers a refused reply.
+    for newest in ("[TPK: max=1k_tokens] yes", "[TPK: allow=once max=1k_tokens] go"):
+        _error(r.post(_body(shape, "Question A.", first, newest)))
+        assert (_state(r)[:2], r.sent) == (before, [])

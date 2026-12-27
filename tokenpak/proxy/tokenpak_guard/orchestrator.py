@@ -509,7 +509,8 @@ def _inbound_hold(
         first = count if answers else 0
         for number, part in enumerate(parts[first:], first):
             # An earlier approval of the question had its limit for itself only.
-            if number != own and not (answers and approves and part.approves):
+            earlier = answers and approves and part.approves and number < last
+            if number != own and not earlier:
                 limits = with_limits(limits, limits_of(part.tip, estimate=number == last))
         tip = with_limits(tip, limits)
         stripped = strip_turn(body, turn)
