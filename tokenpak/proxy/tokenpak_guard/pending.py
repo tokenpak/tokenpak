@@ -1152,8 +1152,9 @@ def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
     )
     body = b"" if forgotten else _decompress_bounded(blob)
     # An open hold without a route is of an earlier version, and nothing can approve
-    # it. An expired one can still approve a late reply.
-    can_approve = not forgotten and (row["held_route"] or row["status"] == "expired")
+    # it. After its time it can still approve a late reply, before and after the sweep.
+    past_due = row["status"] == "expired" or row["expires_at"] <= time.time()
+    can_approve = not forgotten and (row["held_route"] or past_due)
     if can_approve and row["request_hash"] != hash_request(body, row["model"]):
         raise HoldDataError("hash_mismatch", "Persisted request does not match its hash")
     pending = PendingRequest(
