@@ -76,6 +76,33 @@ def test_a_proxy_records_as_soon_as_the_ledger_is_free(
         monitor._stop_db_write_queue(timeout=3)
 
 
+def test_no_request_waits_while_the_ledger_is_opened(forwarding_proxy, monkeypatch):
+    opening, free = threading.Event(), threading.Event()
+
+    def locked(path):
+        if threading.current_thread().name == "tokenpak-ledger-retry":
+            opening.set()
+            free.wait(20)
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(server, "_DbMonitor", locked)
+    monkeypatch.setattr(server, "_LEDGER_RETRY_S", 0.01)
+    proxy = forwarding_proxy()
+    proxy._connection_pool._make_client = lambda: httpx.Client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={}))
+    )
+    proxy.start(blocking=False)
+    try:
+        assert opening.wait(10)
+        url = f"http://127.0.0.1:{proxy.port}/v1/messages"
+        body = {"model": "claude-sonnet-4-6", "max_tokens": 5, "messages": []}
+        assert httpx.post(url, json=body, headers={"x-api-key": "k"}, timeout=5).status_code == 200
+        assert not free.is_set()
+    finally:
+        free.set()
+        proxy.stop()
+
+
 def test_a_stop_ends_the_retry(forwarding_proxy, monkeypatch):
     def locked(path):
         raise sqlite3.OperationalError("database is locked")
