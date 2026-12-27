@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -202,19 +203,24 @@ def test_expiry_retires_a_hold_that_is_not_the_request_of_its_hash(store, damage
     assert orchestrator.evaluate(question("yes"), MODEL, "s", HEADERS, config=cfg).kind == "block"
 
 
+@pytest.mark.parametrize("status", ["expired", "pending"])
 @pytest.mark.parametrize("damaged", [False, True])
-def test_a_hold_that_an_older_version_expired_needs_its_hash_for_a_late_reply(store, damaged):
+def test_a_hold_that_an_older_version_expired_needs_its_hash_for_a_late_reply(
+    store, monkeypatch, damaged, status
+):
     """That version kept the body of an expired hold, and stored no route and no digest."""
+    monkeypatch.setattr(orchestrator, "_LAST_EXPIRE_SWEEP", time.time())  # none is due yet
     cfg = SpendGuardConfig(audit_db_path=str(store.path), rolling_caps_enabled=False)
     cfg.default_context_window_percent = 1
     hold(store, ttl=-1)
     with closing(sqlite3.connect(store.path)) as db, db:
         db.execute(
-            "UPDATE pending_requests SET status='expired', held_route='', expired_question=NULL"
+            "UPDATE pending_requests SET status=?, held_route='', expired_question=NULL", (status,)
         )
         if damaged:
             db.execute("UPDATE pending_requests SET request_hash=?", ("0" * 32,))
-    reset_schema_cache_for_testing()
+    if status == "expired":
+        reset_schema_cache_for_testing()  # The start of a proxy expires a pending one.
     result = orchestrator.evaluate(question("yes"), MODEL, "s", HEADERS, config=cfg)
     assert (result.kind == "block") == damaged
 
