@@ -108,6 +108,16 @@ def _rows(tmp_path, query: str) -> list[Any]:
 # ── Without a list there is no gateway ───────────────────────────────────────
 
 
+@pytest.mark.parametrize("models", [None, _LIST])
+def test_a_named_provider_may_have_its_own_gateway_path(proxy, models):
+    """Its API is below ``/gateway``. The list changes nothing for the named route."""
+    _configure(proxy, models, _custom("own", "https://own.example.com/gateway/v1"))
+    assert _send(proxy, "/p/own" + _CHAT, _chat("llama-3"), _OPAQUE)[0] == 200
+    [request] = proxy.received
+    assert str(request.url) == "https://own.example.com" + _CHAT
+    assert json.loads(request.content)["model"] == "llama-3"
+
+
 @pytest.mark.parametrize("models", [None, [], "openai/gpt-4o", ["nobody/x"]])
 def test_without_a_usable_list_the_paths_are_unknown(proxy, models):
     _configure(proxy, models)
