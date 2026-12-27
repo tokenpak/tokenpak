@@ -31,6 +31,7 @@ _PERSONAL = frozenset({"email", "phone"})
 _ESCAPE = re.compile(r"(?<!\\)\\{1,64}(?:u([0-9A-Fa-f]{4})|/)")
 
 _TEMPORARY = ".tpk-handoff-"
+_TEMPORARY_NAME = re.compile(rf"{re.escape(_TEMPORARY)}[a-z0-9_]{{8}}\.tmp")  # As mkstemp makes it.
 
 
 class HandoffOmitted(ValueError):
@@ -202,10 +203,16 @@ def older_files(folder: Path) -> str:
 
 
 def remove_stale_files(folder: Path) -> None:
-    """Remove what a stopped process left in the folder of the automatic handoffs."""
+    """Remove what a stopped process left in the folder of the automatic handoffs.
+
+    A person can have a file there too, so only a name that this program makes counts.
+    """
     for stale in folder.glob(f"{_TEMPORARY}*.tmp"):
         with contextlib.suppress(OSError):
-            if time.time() - stale.stat().st_mtime > 3600:
+            found = stale.lstat()
+            if not _TEMPORARY_NAME.fullmatch(stale.name) or not stat.S_ISREG(found.st_mode):
+                continue
+            if time.time() - found.st_mtime > 3600:
                 stale.unlink()
 
 

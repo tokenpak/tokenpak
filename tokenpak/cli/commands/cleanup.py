@@ -354,7 +354,8 @@ def _quote_cli(value: str) -> str:
     if _SAFE_CLI_TOKEN.fullmatch(value):
         return value
     if os.name == "nt":
-        return "'" + value.replace("'", "''") + "'"
+        # PowerShell also ends a text at a typographic single quote.
+        return "'" + re.sub("(['\u2018-\u201b])", r"\1\1", value) + "'"
     return shlex.quote(value)
 
 

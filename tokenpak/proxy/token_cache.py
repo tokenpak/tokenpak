@@ -70,6 +70,11 @@ def _token_count_cached(text: str, encoder: Any) -> int:
     return result
 
 
+def estimate_tokens(text: str) -> int:
+    """Estimate with chars/4 only, which never needs a vocabulary."""
+    return _token_count_cached(text, None) if text else 0
+
+
 def count_tokens(text: str) -> int:
     """Estimate nonempty text with the optional tokenizer or chars/4."""
     return _token_count_cached(text, _encoder()) if text else 0

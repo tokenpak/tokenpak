@@ -734,6 +734,7 @@ def _write_new_file(path: str, text: str) -> None:
 
 
 _TRANSFER_HINTS = {
+    "commit_outcome_unknown": "The hold can be closed already. Try --retrieve before you go on.",
     "confirmation_digest_mismatch": "This is not the current preview. Run the preview again.",
     "destination_is_held_session": "Name a new session, not the one that has the held request.",
     "hold_already_transferred": "Show its handoff with --retrieve.",
@@ -781,7 +782,9 @@ def _list_open_holds(args: argparse.Namespace, db_path: str) -> int:
         print(json.dumps({"status": "open_holds", "holds": holds}, indent=2))
         return 0
     for hold in holds:
-        model, session = (_clean_status_text(hold[key]) for key in ("model", "session_id"))
+        model, session = (
+            _clean_status_text(hold[key]) or "(not shown)" for key in ("model", "session_id")
+        )
         _print_text(
             f"{hold['hold_id']}  {model}  session {session}  {_time_left(hold['expires_at'])} left"
         )

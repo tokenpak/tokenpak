@@ -116,7 +116,7 @@ The confirm closes the hold, so the old request can no longer be sent, and print
 - **The same request again.** If the old session sends the full request again after a transfer, it gets a new hold and a new question. A `yes` to it can repeat work that has moved.
 - **An older version.** It does not send a transferred request either.
 
-A confirmed handoff stays in `transfers` in the folder of the checked handoffs until you delete it. If a confirm stops before it closes the hold, the hold stays open and a file with the handoff text can stay. A later confirm removes that file when its hold has ended.
+A confirmed handoff stays in `transfers` in the folder of the checked handoffs until you delete it. If a confirm stops before it closes the hold, the hold stays open and a file with the handoff text can stay. A later confirm removes that file after the proxy has recorded the end of its hold. It removes only a file that TokenPak made under that exact name, never a copy.
 
 ---
 
