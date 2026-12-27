@@ -1138,6 +1138,18 @@ def test_codex_accounting_flags_are_stripped_from_forwarded_args():
     assert forwarded == ["exec", "--model", "gpt-5.5", "prompt body"]
 
 
+def test_codex_a_prompt_behind_the_separator_is_no_flag_of_tokenpak():
+    prompts = ["--run-id=private", "--receipt-out=file", "--receipt-only", "--budget=5"]
+    for prompt in [*prompts, "--install-only"]:
+        ns = _cli_core._codex_namespace_from_tail(
+            ["--receipt-out", "out.json", "exec", "--run-id", "normal", "--", prompt]
+        )
+        assert ns.args == ["exec", "--", prompt]
+        assert (ns.receipt_out, ns.run_id) == ("out.json", "normal")
+        assert (ns.receipt_only, ns.budget, ns.install_only) == (False, None, False)
+        assert _cli_core._extract_codex_accounting_flags(["--", prompt])[0] == ["--", prompt]
+
+
 def test_codex_receipt_only_flag_is_stripped_from_forwarded_args():
     forwarded, receipt_only = _cli_core._extract_codex_receipt_only_flag(
         ["exec", "--receipt-only", "--version"]

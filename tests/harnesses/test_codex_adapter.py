@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import sys
@@ -1361,10 +1362,22 @@ def test_r2_require_guard_refuses_disabled_hooks_and_missing_proxy_route(
     assert calls == []
 
 
+@pytest.mark.parametrize(
+    "published",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(os.name == "nt", reason="Linux and macOS got bash hooks"),
+        ),
+    ],
+)
 def test_r2_reconciles_existing_global_tokenpak_hooks_without_duplicate_execution(
-    tmp_path: Path,
+    tmp_path: Path, published: bool
 ) -> None:
     """Codex P1-03 & Claude P2-3: upgrade from valid global hooks.json avoids duplicate hooks & rules."""
+    from tokenpak.companion.codex import hooks as codex_hooks
+
     env, client_home, tpk_home = _isolated_env(tmp_path)
     codex_dir = client_home / ".codex"
     codex_dir.mkdir(parents=True, exist_ok=True)
@@ -1375,6 +1388,9 @@ def test_r2_reconciles_existing_global_tokenpak_hooks_without_duplicate_executio
     toml_lines: list[str] = []
     for ev, (ev_snake, timeout_sec, status_msg) in _HOOK_SPECS.items():
         cmd = codex_hook_command(ev, windows=False)
+        if published:  # what the versions up to 1.38 wrote
+            cmd = str(codex_hooks._TOKENPAK_HOOK_EVENTS[ev]["hooks"][0]["command"])
+            assert cmd.startswith("bash ")
         entry: dict[str, object] = {"type": "command", "command": cmd, "timeout": timeout_sec}
         if status_msg is not None:
             entry["statusMessage"] = status_msg
@@ -1390,8 +1406,12 @@ def test_r2_reconciles_existing_global_tokenpak_hooks_without_duplicate_executio
         "# TokenPak Companion\nExisting rules.\n", encoding="utf-8"
     )
 
+    if published:
+        env["PATH"] = os.environ["PATH"]  # for bash
+    env["TOKENPAK_COMPANION_PYTHON"] = sys.executable  # as each launcher sets it
     adapter = CodexHarnessAdapter(env=env, tokenpak_home=tpk_home, windows=False)
     assert adapter.inspect().hook_trust_state == HookTrustState.APPROVED
+    assert "POSIX bash" not in " ".join(adapter.inspect().warnings)
 
     req = LaunchRequest(
         proxy_url="http://127.0.0.1:8766",
@@ -1411,6 +1431,13 @@ def test_r2_reconciles_existing_global_tokenpak_hooks_without_duplicate_executio
     # Rules not duplicated via SessionStart hook when AGENTS.md already has TokenPak rules.
     assert "TOKENPAK_CODEX_RULES_VIA_HOOK" not in plan.env_additions
     assert "TOKENPAK_CODEX_RULES_VIA_HOOK" in plan.env_removals
+    if published:  # The same hooks with the Python of another installation prove nothing.
+        other = {**env, "TOKENPAK_COMPANION_PYTHON": "/opt/other/bin/python3"}
+        adapter = CodexHarnessAdapter(env=other, tokenpak_home=tpk_home, windows=False)
+        plan = adapter.launch_plan(
+            dataclasses.replace(req, user_env=other, headless=False, require_guard=False)
+        )
+        assert all(f"hooks.{ev}=" in " ".join(plan.argv_additions) for ev in _HOOK_SPECS)
 
 
 def test_r2_default_on_accurate_routing_and_no_false_legacy_agents_warning(

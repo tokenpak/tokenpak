@@ -2219,6 +2219,21 @@ def hook_command_fault(
     return None
 
 
+def _runs_this_installation(folder: Path, env: Mapping[str, str] | None) -> bool:
+    """Whether the bash wrappers in *folder* start this TokenPak with this Python.
+
+    Versions before the per-launch hooks installed them, and an upgrade keeps the folder.
+    They use the interpreter that each TokenPak launch names (``hooks_run.sh``).
+    """
+    own = Path(__file__).parent / "companion" / "codex"
+    try:
+        return (env or {}).get("TOKENPAK_COMPANION_PYTHON") == sys.executable and own.samefile(
+            folder
+        )
+    except OSError:
+        return False
+
+
 def assess_hook_startability(
     command: str,
     *,
@@ -2582,7 +2597,7 @@ def assess_hook_startability(
             dep_path = script_path.parent / dep_name
             if not dep_path.is_file():
                 return "fault", f"missing required hook dependency {dep_path}"
-        if require_current_python:
+        if require_current_python and not _runs_this_installation(script_path.parent, env):
             return (
                 "indeterminate",
                 "POSIX bash wrapper resolves Python dynamically and cannot be verified to "
