@@ -187,10 +187,10 @@ from .prompt_builder import apply_stable_cache_control, is_anthropic_messages_ur
 from .provider_paths import (
     TOKEN_COUNT_SOURCE_HEADER,
     TOKEN_COUNTER_HEADER,
+    _fitting_headers,
     ambiguous_provider_path_error,
     has_explicit_vendor_signal,
     has_unsafe_short_path,
-    is_azure_api_key_target,
     is_dlp_scanned_target,
     is_model_inference_target,
     is_models_catalog_path,
@@ -1821,6 +1821,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._send_policy_refusal(refused.status, refused.kind, str(refused))
             return False
         self._declare_length(body, received)
+        del self.headers["Content-MD5"]  # It was the one of the body before the change.
         self.rfile.close()
         self.rfile = io.BytesIO(body)
         self.path = self._named_route.path
@@ -1845,7 +1846,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 "TokenPak could not decode the request body. Send identity, gzip or zstd content.",
             ) from None
         if decoded:
-            del self.headers["Content-Encoding"], self.headers["Content-MD5"]
+            del self.headers["Content-Encoding"]
         return body
 
     def _route_short_path(self, path: str) -> Any:
@@ -5456,22 +5457,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         auth_err = None
         if should_log and is_model_request and not (_custom_injected or _router_injected):
-            _google_key_fits = (
-                _google_gateway
-                or provider_from_url(target_url) == "google"
-                or (
-                    _custom_provider is not None
-                    and _custom_provider.format == "google-generative-ai"
-                )
-            )
-            _azure_key_fits = is_azure_api_key_target(target_url, custom_provider=_custom_provider)
             auth_err = validate_auth(
-                {
-                    name: value
-                    for name, value in self.headers.items()
-                    if (_google_key_fits or name.lower() != "x-goog-api-key")
-                    and (_azure_key_fits or name.lower() != "api-key")
-                }
+                _fitting_headers(
+                    self.headers, target_url, _custom_provider, google_gateway=_google_gateway
+                )
             )[1]
         if auth_err:
             # The request has no usable credential. A custom provider without a
