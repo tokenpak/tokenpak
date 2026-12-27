@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 from dataclasses import dataclass, field
 from itertools import islice
@@ -327,6 +328,26 @@ def _load_local_reroute_handoff(target: str) -> Optional[str]:
     return str(item["seed_prompt"]).strip()
 
 
+def _load_transferred_seed(target: str) -> Optional[str]:
+    """The seed of a confirmed transfer, or an error. ``None`` if *target* is no hold ID."""
+    if not re.fullmatch(r"tpg_[0-9a-f]{16}", target):
+        return None
+    try:
+        from tokenpak.proxy._handoff_transfer import hold_store_path, retrieve_committed_transfer
+
+        store = hold_store_path()
+        if _os.path.exists(store):
+            found = retrieve_committed_transfer(target, audit_db_path=store)
+            if found is not None:
+                return found.seed_prompt
+    except Exception:
+        pass
+    detail = (
+        "No confirmed transfer has this ID. The user confirms one with: tokenpak reroute transfer"
+    )
+    return json.dumps({"error": "transfer_not_found", "detail": detail})
+
+
 def _mcp_caller_source_tool() -> str:
     """Resolve the MCP client's own tool/harness provenance from its launch env.
 
@@ -541,6 +562,9 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
                     body["verified_handoffs"] = verified
             return json.dumps(body, indent=2)
 
+        if (seed := _load_transferred_seed(session_id)) is not None:
+            return seed
+
         # Signed v2 exact-ID verify + claim-on-load runs BEFORE proxy/seed_prompt
         # fallback so trusted handoffs never silently downgrade to unverified text.
         claimed_res = _try_claim_verified_handoff(state, session_id)
@@ -634,6 +658,9 @@ def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
 
     caller_params = {"caller_session_id": state.session_id} if state.session_id else {}
     for target in requested_ids:
+        if (seed := _load_transferred_seed(target)) is not None:
+            add("Pak", target, seed, "load_pak")
+            continue
         claimed_res = _try_claim_verified_handoff(state, target)
         if claimed_res is not None:
             add("Pak", target, claimed_res[1], "load_pak")

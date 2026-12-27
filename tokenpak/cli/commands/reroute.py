@@ -6,6 +6,7 @@ Subcommands:
   - ``tokenpak reroute check``    Evaluate a session or request JSON for continue-vs-cold-start economics.
   - ``tokenpak reroute simulate`` Run an offline turn-by-turn break-even simulation.
   - ``tokenpak reroute pack``     Emit a validated TIP-1.x Handoff Pak + paste-ready seed prompt.
+  - ``tokenpak reroute transfer`` Move a held request into a new session, after a confirmation.
 """
 
 from __future__ import annotations
@@ -17,7 +18,9 @@ import os
 import shlex
 import sys
 import tempfile
+import time
 import unicodedata
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -730,6 +733,76 @@ def _write_new_file(path: str, text: str) -> None:
             os.unlink(staged)
 
 
+_TRANSFER_HINTS = {
+    "confirmation_digest_mismatch": "This is not the current preview. Run the preview again.",
+    "destination_is_held_session": "Name a new session, not the one that has the held request.",
+    "hold_already_transferred": "Show its handoff with --retrieve.",
+    "hold_expired": "Send the request again in its session to get a new hold.",
+    "invalid_destination": "Give the new session a name with --destination.",
+    "output_exists": "The file of --out already exists. Choose a new file.",
+    "transfer_not_found": "This hold has no committed transfer.",
+    "no_task": "The held request shows no task, so the handoff cannot replace it.",
+}
+
+
+def _print_text(text: str) -> None:
+    """Print also what the encoding of the terminal does not have."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(text.encode(encoding, "backslashreplace").decode(encoding))
+
+
+def _transfer_command(args: argparse.Namespace, *options: tuple[str, str]) -> str:
+    """The command that continues with the same files, quoted for the shell of this system."""
+    from tokenpak.cli.commands.cleanup import _quote_cli
+
+    words = ["tokenpak reroute transfer"]
+    for name, value in (
+        *options,
+        ("--db", getattr(args, "db", None)),
+        ("--transfer-dir", getattr(args, "transfer_dir", None)),
+    ):
+        if value and value[0] in "-@":  # An option, or a variable of PowerShell.
+            words.append(_quote_cli(f"{name}={value}"))
+        elif value:
+            words.append(f"{name} {_quote_cli(value)}")
+    return " ".join(words)
+
+
+def _time_left(expires_at: float) -> str:
+    left = max(0, int(expires_at - time.time()))
+    return f"{left // 60} min {left % 60} s"
+
+
+def _list_open_holds(args: argparse.Namespace, db_path: str) -> int:
+    from tokenpak.proxy._handoff_transfer import open_holds
+
+    holds = open_holds(db_path) if os.path.exists(db_path) else []
+    if getattr(args, "json", False):
+        print(json.dumps({"status": "open_holds", "holds": holds}, indent=2))
+        return 0
+    for hold in holds:
+        model, session = (_clean_status_text(hold[key]) for key in ("model", "session_id"))
+        _print_text(
+            f"{hold['hold_id']}  {model}  session {session}  {_time_left(hold['expires_at'])} left"
+        )
+    print(
+        "Preview one: tokenpak reroute transfer --hold-id ID --destination NEW-SESSION"
+        if holds
+        else "No held request waits for an answer."
+    )
+    return 0
+
+
+def _held_session_cost(session_id: str) -> Optional[float]:
+    """All recorded cost of the session, or ``None`` when it cannot be read."""
+    from tokenpak.proxy.tokenpak_guard.session_state import session_cumulative_cost
+
+    try:
+        return session_cumulative_cost(session_id, window_seconds=10**12)
+    except Exception:
+        return None
+
+
 def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
     from tokenpak.protocol._handoff_limits import ExportControlError
     from tokenpak.proxy._handoff_transfer import (
@@ -740,39 +813,48 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
         confirm_held_transfer,
         decline_held_transfer,
         export_transfer_for_reader,
+        hold_store_path,
         preview_held_transfer,
+        remove_ended_stages,
         retrieve_committed_transfer,
     )
     from tokenpak.proxy.tokenpak_guard.pending import HoldDataError
 
+    db_path = hold_store_path(getattr(args, "db", None))
+    if not args.hold_id:
+        if any(getattr(args, m, False) for m in ("confirm", "decline", "cancel", "retrieve")):
+            print("Error: this action requires --hold-id.", file=sys.stderr)
+            return 2
+        return _list_open_holds(args, db_path)
     hold_id = str(args.hold_id)
-    db_path = getattr(args, "db", None)
     transfer_dir = getattr(args, "transfer_dir", None)
     as_json = bool(getattr(args, "json", False))
     reader_caps_path = getattr(args, "reader_capabilities", None)
     authz_rec_path = getattr(args, "authorization_record", None)
 
+    def refused(action: str, reason: str) -> int:
+        if as_json:
+            payload = {"status": "rejected", "reason": reason, "hold_id": hold_id}
+            print(json.dumps(payload, indent=2))
+        else:
+            hint = _TRANSFER_HINTS.get(reason, "")
+            print(f"Transfer {action} refused ({reason}). {hint}".rstrip(), file=sys.stderr)
+        return 1
+
     # Checked before anything is committed. The write itself refuses a file made later.
     delivers = getattr(args, "retrieve", False) or getattr(args, "confirm", False)
     if delivers and getattr(args, "out", None) and os.path.lexists(args.out):
-        payload = {"status": "rejected", "reason": "output_exists", "hold_id": hold_id}
-        if as_json:
-            print(json.dumps(payload, indent=2))
-        else:
-            print(f"{args.out} already exists. Choose a new file for --out.", file=sys.stderr)
-        return 1
+        return refused("delivery", "output_exists")
+
+    if not os.path.exists(db_path):  # Opening it would make it.
+        return refused("action", "hold_not_found")
 
     if getattr(args, "retrieve", False):
         found = retrieve_committed_transfer(
             hold_id, audit_db_path=db_path, transfer_dir=transfer_dir
         )
         if found is None:
-            payload = {"status": "rejected", "reason": "transfer_not_found", "hold_id": hold_id}
-            if as_json:
-                print(json.dumps(payload, indent=2))
-            else:
-                print(f"No committed transfer found for hold {hold_id}.", file=sys.stderr)
-            return 1
+            return refused("retrieval", "transfer_not_found")
         out_path = getattr(args, "out", None)
         out_pak = found.pak
         needs_machine_export = bool(out_path) or as_json
@@ -793,12 +875,7 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
                     reader=t_reader,
                 )
             except ExportControlError as exc:
-                payload = {"status": "rejected", "reason": exc.code, "hold_id": hold_id}
-                if as_json:
-                    print(json.dumps(payload, indent=2))
-                else:
-                    print(f"Transfer export refused ({exc.code}).", file=sys.stderr)
-                return 1
+                return refused("export", exc.code)
         if out_path:
             try:
                 _write_new_file(
@@ -817,7 +894,7 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
             out_dict["pak"] = out_pak
             print(json.dumps(out_dict, indent=2))
         else:
-            print(found.seed_prompt)
+            _print_text(found.seed_prompt)
         return 0
 
     if getattr(args, "cancel", False):
@@ -828,15 +905,7 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
                 expected_generation=getattr(args, "generation", None),
             )
         except (TransferRejectedError, HoldDataError) as exc:
-            if as_json:
-                print(
-                    json.dumps(
-                        {"status": "rejected", "reason": exc.code, "hold_id": hold_id}, indent=2
-                    )
-                )
-            else:
-                print(f"Transfer cancel refused ({exc.code}).", file=sys.stderr)
-            return 1
+            return refused("cancel", exc.code)
         if as_json:
             print(json.dumps(res.to_dict(), indent=2))
         else:
@@ -847,15 +916,7 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
         try:
             res = decline_held_transfer(hold_id, audit_db_path=db_path)
         except (TransferRejectedError, HoldDataError) as exc:
-            if as_json:
-                print(
-                    json.dumps(
-                        {"status": "rejected", "reason": exc.code, "hold_id": hold_id}, indent=2
-                    )
-                )
-            else:
-                print(f"Transfer decline refused ({exc.code}).", file=sys.stderr)
-            return 1
+            return refused("decline", exc.code)
         if as_json:
             print(json.dumps(res.to_dict(), indent=2))
         else:
@@ -868,38 +929,40 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
         seed_digest = getattr(args, "seed_digest", None) or ""
         expires_at = getattr(args, "expires_at", None)
         confirmation_digest = getattr(args, "confirmation_digest", None) or ""
-        if (
-            generation is None
-            or not seed_digest
-            or not destination
-            or expires_at is None
-            or not confirmation_digest
-        ):
+        complete = generation is not None and bool(seed_digest) and expires_at is not None
+        partial = generation is not None or bool(seed_digest) or expires_at is not None
+        if not destination or not confirmation_digest or partial != complete:
             print(
-                "Error: --confirm requires --destination, --generation, --seed-digest, "
-                "--expires-at, and --confirmation-digest.",
+                "Error: --confirm requires --destination and --confirmation-digest. "
+                "--generation, --seed-digest and --expires-at go together.",
                 file=sys.stderr,
             )
             return 2
-        binding = TransferBinding(
-            hold_id=hold_id,
-            generation=int(generation),
-            seed_digest=str(seed_digest),
-            destination=str(destination),
-            expires_at=float(expires_at),
-            confirmation_digest=str(confirmation_digest),
-        )
+        if complete:
+            binding = TransferBinding(
+                hold_id=hold_id,
+                generation=int(generation),
+                seed_digest=str(seed_digest),
+                destination=str(destination),
+                expires_at=float(expires_at),
+                confirmation_digest=str(confirmation_digest),
+            )
+        else:
+            # The digest covers the other values. The confirm compares it with this new preview.
+            try:
+                current = preview_held_transfer(
+                    hold_id, destination=destination, audit_db_path=db_path
+                )
+            except TransferRejectedError as exc:
+                remove_ended_stages(db_path, transfer_dir)
+                return refused("confirm", exc.code)
+            binding = replace(current.binding, confirmation_digest=confirmation_digest)
         try:
             t_reader, a_scope, a_hist, a_complete = _load_cli_export_gate_args(
                 reader_caps_path, authz_rec_path
             )
         except ExportControlError as exc:
-            payload = {"status": "rejected", "reason": exc.code, "hold_id": hold_id}
-            if as_json:
-                print(json.dumps(payload, indent=2))
-            else:
-                print(f"Transfer export refused ({exc.code}).", file=sys.stderr)
-            return 1
+            return refused("export", exc.code)
         out_path = getattr(args, "out", None)
         deliver_fn = None
         if out_path:
@@ -926,19 +989,27 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
                 authorization_complete=a_complete,
             )
         except (TransferRejectedError, HoldDataError) as exc:
-            if as_json:
-                print(
-                    json.dumps(
-                        {"status": "rejected", "reason": exc.code, "hold_id": hold_id}, indent=2
-                    )
-                )
-            else:
-                print(f"Transfer confirm refused ({exc.code}).", file=sys.stderr)
-            return 1
+            return refused("confirm", exc.code)
         if as_json:
             print(json.dumps(res.to_dict(), indent=2))
+        elif res.status == "rejected":
+            return refused("confirm", res.reason)
         else:
             print(f"{res.status}: {res.reason} ({res.hold_id})")
+            again = _transfer_command(args, ("--hold-id", hold_id)) + " --retrieve"
+            try:
+                seed = retrieve_committed_transfer(
+                    hold_id, audit_db_path=db_path, transfer_dir=transfer_dir
+                )
+            except Exception:
+                seed = None
+            if seed is None:
+                print(f"The held request is closed. Show the handoff with: {again}")
+                return 1
+            print("Paste this into a new session, not into a new conversation of the old session.")
+            print(f"To show it again: {again}")
+            print("-" * 64)
+            _print_text(seed.seed_prompt)
         return 0 if res.status == "transferred" else 1
 
     # Default action: offline local preview (sends nothing, writes no approval).
@@ -949,15 +1020,12 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
             audit_db_path=db_path,
         )
     except TransferRejectedError as exc:
-        if as_json:
-            print(
-                json.dumps({"status": "rejected", "reason": exc.code, "hold_id": hold_id}, indent=2)
-            )
-        else:
-            print(f"Transfer preview refused ({exc.code}).", file=sys.stderr)
-        return 1
+        return refused("preview", exc.code)
+    cost = _held_session_cost(preview.session_id)
     if as_json:
         payload = preview.to_dict()
+        payload["has_task"] = preview.has_task
+        payload["held_session_cost_usd"] = cost
         requires_gate = _requires_authorization_export(preview.pak)
         explicit_gate = reader_caps_path is not None or authz_rec_path is not None
         payload["authorization_required"] = requires_gate or explicit_gate
@@ -991,13 +1059,7 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
                         reader=t_reader,
                     )
                 except ExportControlError as exc:
-                    print(
-                        json.dumps(
-                            {"status": "rejected", "reason": exc.code, "hold_id": hold_id},
-                            indent=2,
-                        )
-                    )
-                    return 1
+                    return refused("export", exc.code)
             else:
                 # Never emit a portable ungated authorization-controlled Pak in preview JSON.
                 payload.pop("pak", None)
@@ -1005,12 +1067,20 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
     else:
         b = preview.binding
-        print(
-            f"Offline Transfer Preview: hold={b.hold_id} gen={b.generation} "
-            f"dest={b.destination} digest={b.seed_digest[:16]}..."
-        )
+        _print_text(f"Offline Transfer Preview: hold={b.hold_id} dest={b.destination}")
         print("-" * 64)
-        print(preview.seed_prompt)
+        _print_text(preview.seed_prompt)
+        print("-" * 64)
+        shown = "not known" if cost is None else f"${cost:.2f} (estimate)"
+        print(f"Cost of the held session until now: {shown}. The new session starts its own total.")
+        if preview.has_task:
+            until = time.strftime("%H:%M:%S", time.localtime(b.expires_at))
+            print(f"Nothing is sent. Confirm until {until} ({_time_left(b.expires_at)} left):")
+            digest = ("--confirmation-digest", b.confirmation_digest)
+            command = ("--hold-id", b.hold_id), ("--destination", b.destination), digest
+            _print_text(_transfer_command(args, *command) + " --confirm")
+        else:
+            print(f"This handoff cannot be confirmed. {_TRANSFER_HINTS['no_task']}")
     return 0
 
 
@@ -1165,8 +1235,12 @@ def build_reroute_parser(sub: Any) -> None:
         "transfer",
         help="Offline local preview or confirmed mutually-exclusive handoff of a held request",
     )
-    p_xfer.add_argument("--hold-id", required=True, help="Pending hold ID (tpg_...)")
-    p_xfer.add_argument("--destination", default="", help="Target destination identifier")
+    p_xfer.add_argument(
+        "--hold-id", default="", help="Pending hold ID (tpg_...). Without it, list the open holds"
+    )
+    p_xfer.add_argument(
+        "--destination", default="", help="Name of the new session, not the held session"
+    )
     mode_grp = p_xfer.add_mutually_exclusive_group()
     mode_grp.add_argument(
         "--preview", action="store_true", help="Build an ephemeral local preview (default)"
@@ -1174,7 +1248,7 @@ def build_reroute_parser(sub: Any) -> None:
     mode_grp.add_argument(
         "--confirm",
         action="store_true",
-        help="Confirm and commit transfer bound to hold ID, generation, digest, and destination",
+        help="Commit the previewed transfer: needs --destination and --confirmation-digest",
     )
     mode_grp.add_argument(
         "--decline",
