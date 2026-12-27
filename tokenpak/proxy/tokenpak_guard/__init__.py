@@ -354,13 +354,14 @@ def _evaluator_bodies(
     headers: dict[str, Any],
     *,
     config: Any = None,
+    **after: Any,
 ) -> Any:
     """Fail-closed lookup of the bodies that a replaced ``evaluate`` may send."""
 
     def _call():
         from .orchestrator import _evaluator_bodies as _find
 
-        return _find(body, model, session_id, headers, config=config)
+        return _find(body, model, session_id, headers, config=config, **after)
 
     return _run_fail_closed(_call)
 
@@ -405,6 +406,8 @@ def prepare_inbound(
     if config is not None and getattr(config, "enabled", True) is False:
         return _FallbackInboundResult(GuardOutcome.passthrough(body))
 
+    arrived = time.time()  # A retry must not reach a hold that is newer than the request.
+
     def _call():
         from .orchestrator import prepare_inbound as _prepare_inbound
 
@@ -414,6 +417,7 @@ def prepare_inbound(
             session_id,
             headers or {},
             config=config,
+            _seen=(arrived, ""),
         )
 
     result = _run_fail_closed(_call)
@@ -491,7 +495,11 @@ def evaluate(
     503 with ``Retry-After``.
     """
     if config is not None and getattr(config, "enabled", True) is False:
-        return GuardOutcome.passthrough(body)
+        from .orchestrator import _REPLACED
+
+        # The proxy has its own config for a request that it hands to a wrapper.
+        if _REPLACED.get() is None:
+            return GuardOutcome.passthrough(body)
 
     def _call():
         from .orchestrator import evaluate as _evaluate

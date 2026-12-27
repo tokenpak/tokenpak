@@ -50,7 +50,14 @@ from typing import TYPE_CHECKING, Any, Optional
 from tokenpak import _json_output
 from tokenpak.proxy.safe_log import log_safely
 
-from .approvals import ContextApprovals, ReplyClaimLost, scope_key
+from ._transition import Turn, limits_of, read_turn, strip_turn, with_limits
+from .approvals import (
+    ContextApprovals,
+    ReplyClaimLost,
+    UnreadableHistory,
+    _on_held_route,
+    scope_key,
+)
 from .block_response import (
     ERR_BLOCKED,
 )
@@ -89,11 +96,12 @@ from .contracts import (
     RiskEstimate,
     TIPDirective,
 )
+from .directive import _strip_expected_merged_directive
 from .estimator import estimate as run_estimate
 from .intent import Intent, approval_fingerprint, approval_turn, has_human_text, parse_intent
-from .pending import HoldDataError, PendingStore, hash_request
+from .pending import _QUESTION_VERSION, HoldDataError, PendingStore, hash_request
 from .policy import SpendGuardConfig, decide, load_config
-from .usage_anchor import _Question, project_or_none, reply_start
+from .usage_anchor import project_or_none, reply_start
 
 if TYPE_CHECKING:
     from .request_accounting import RequestAccounting
@@ -106,11 +114,20 @@ _log = logging.getLogger(__name__)
 _SESSION_CAP = "the session cap (session_block_cost_usd)"
 _ROLLING_CAPS = "the rolling caps (rolling_caps)"
 
-# While the proxy runs a replaced ``evaluate``: the body, model, session and
-# headers of the request, and the holds that the built-in one released for it.
-_REPLACED: ContextVar[tuple[tuple[bytes, str, str, dict[str, str]], list[str]] | None] = ContextVar(
-    "tokenpak_guard_replaced", default=None
-)
+
+@dataclass(frozen=True)
+class _ReplacedRun:
+    """The request that the proxy decides while it runs a replaced ``evaluate``."""
+
+    bodies: _EvaluatorBodies
+    final_model: str
+    session_id: str
+    headers: dict[str, str]
+    #: Asked with the context and the final body before anything is used up.
+    before_admission: Optional[Callable[[InboundGuardContext, bytes], Optional[GuardOutcome]]]
+
+
+_REPLACED: ContextVar[Optional[_ReplacedRun]] = ContextVar("tokenpak_guard_replaced", default=None)
 
 
 def _log_failure(step: str, error: str) -> None:
@@ -154,6 +171,44 @@ def _held_response(pending: PendingRequest) -> GuardOutcome:
         http_status=402,
         pending_id=pending.pending_id,
         audit_event="pending_waiting",
+    )
+
+
+def _ask_again(pending: PendingRequest) -> GuardOutcome:
+    """The answer to a text that says neither yes nor no to the hold."""
+    return GuardOutcome(
+        kind="reprompt",
+        response_body=build_reprompt(pending),
+        http_status=402,
+        pending_id=pending.pending_id,
+        audit_event="reprompt",
+    )
+
+
+def _uncertain_response(hold: Optional[PendingRequest]) -> GuardOutcome:
+    """Refuse a reply that does not name one held request. Nothing changes."""
+    error: dict[str, Any] = {
+        "type": ERR_BLOCKED,
+        "reason": "reply_target_uncertain",
+        "message": (
+            "TokenPakGuard cannot tell which request this reply is for, because the message "
+            "also has an earlier question that was answered, replaced or changed. Nothing was "
+            "sent, and nothing was approved or cancelled. Reply yes or no in a message of its "
+            "own. If your client joins messages, start a new session and send only the request "
+            "that you want."
+        ),
+        "requires_approval": False,
+        "retryable": True,
+        "recovery_status": "user_action_required",
+    }
+    if hold is not None:
+        error |= {"pending_id": hold.pending_id, "expires_at": hold.expires_at}
+    return GuardOutcome(
+        kind="block",
+        response_body=json.dumps({"error": error}, separators=(",", ":")).encode("utf-8"),
+        http_status=402,
+        pending_id=hold.pending_id if hold is not None else None,
+        audit_event="reply_target_uncertain",
     )
 
 
@@ -243,9 +298,12 @@ class InboundGuardContext:
     expired_to_discard: str = ""
     replay_from_directive: bool = False
     deferred_cancel: bool = False
-    resent_hold: bool = False
-    cross_merged_directive: Optional[TIPDirective] = None
-    cross_merged_held_blob: bytes | _Question = b""
+    #: Ceilings of the other directives in the turn. They stay when an approval is used.
+    limits: Optional[TIPDirective] = None
+    #: Position in the last message of the text behind an earlier question, or 0.
+    history: int = 0
+    question_key: str = ""
+    seen_at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -258,6 +316,35 @@ class InboundGuardResult:
 
     outcome: Optional[GuardOutcome] = None
     context: Optional[InboundGuardContext] = None
+
+
+@dataclass(frozen=True)
+class _Reply:
+    """What the newest user turn says to the guard, read once for every path."""
+
+    hold: Optional[PendingRequest]
+    resent: bool  # The body is the question of the hold itself.
+    tip: Optional[TIPDirective]
+    limits: Optional[TIPDirective]
+    stripped: bytes
+    reply_at: int
+    intent: Intent
+    typed: bool
+    approves: bool
+    history: int
+    voided: bool  # The directive belongs to an earlier question.
+    question_key: str
+    #: The holds that asked the last earlier question of the turn, if there is one.
+    asked_by: dict[str, bool]
+    uncertain: bool
+
+
+#: Reasons of ``PendingStore._cancel_hold`` for a hold that it did stop.
+_REVOCATION_INCOMPLETE = (
+    "corrupted_hold_headers",
+    "corrupted_session_hold_headers",
+    "corrupt_expires_at",
+)
 
 
 def _cancel_incomplete_outcome(reason: str, *, pending_id: Optional[str] = None) -> GuardOutcome:
@@ -308,349 +395,6 @@ def _already_settled_outcome(reason: str, pending_id: str) -> GuardOutcome:
     )
 
 
-def _resolve_pending_step(
-    *,
-    store: PendingStore,
-    approvals: ContextApprovals,
-    cfg: SpendGuardConfig,
-    existing_pending: PendingRequest,
-    raw_body: bytes,
-    forward_body: bytes,
-    model: str,
-    session_id: str,
-    approval_key: str,
-    session_scope_key: str,
-    reply_at: int,
-    any_no: bool,
-    resent: bool,
-    tip_directive: Optional[TIPDirective],
-    directive_turn: str,
-    spent: list[bool],
-    request_hash: str,
-    defer_expired_discard: bool = False,
-    later: Optional[list[Callable[[], None]]] = None,
-) -> tuple[
-    Optional[GuardOutcome],
-    bytes,
-    Optional[PendingRequest],
-    Optional[PendingRequest],
-    str,
-    Optional[TIPDirective],
-    str,
-    bool,
-]:
-    """Resolve an existing hold for Phase 1 (inbound) or Phase 2b (cross-model).
-
-    Returns ``(short_circuit_outcome, forward_body, scope_replay, late_pending,
-    late_reply_hash, tip_directive, expired_to_discard, replay_from_directive)``.
-    """
-    scope_replay = None
-    late_pending = None
-    late_reply_hash = ""
-    expired_to_discard = ""
-    replay_from_directive = False
-    try:
-        from .replay import resolve_pending
-
-        intent = parse_intent(forward_body, reply_at)
-        if any_no and parse_intent(forward_body, 1) == Intent.NEGATIVE:
-            intent = Intent.NEGATIVE
-        if not has_human_text(forward_body) and not _tip_acts(tip_directive):
-            return (
-                _held_response(existing_pending),
-                forward_body,
-                None,
-                None,
-                "",
-                tip_directive,
-                "",
-                False,
-            )
-        reply_hash = directive_turn or approval_fingerprint(forward_body)
-        expired = existing_pending.expires_at <= time.time()
-        if tip_directive is not None and tip_directive.estimate_only:
-            # An estimate changes nothing: "no" or "cancel" with it does not end the hold.
-            # Admission answers with the estimate of the held request, as for "yes", and
-            # with the one of this request when the held bytes are gone.
-            if expired:
-                return None, forward_body, None, None, "", tip_directive, "", False
-            if intent == Intent.NEGATIVE or tip_directive.cancel:
-                held_body = existing_pending.raw_request_blob
-                return None, held_body, existing_pending, None, "", tip_directive, "", True
-        approving = intent == Intent.POSITIVE or (
-            tip_directive is not None
-            and (tip_directive.allow_scope or tip_directive.bypass)
-            and intent != Intent.NEGATIVE
-        )
-        if not _tip_acts(tip_directive) and (
-            resent
-            or existing_pending.request_hash == request_hash
-            or _held_turn(existing_pending) == approval_turn(forward_body)
-        ):
-            # The held request itself, resent after the anti-loop window or
-            # after a transform (e.g. DLP redact) altered the held blob, or a
-            # later request of the same user turn, is never a reply to the
-            # hold: a held "continue" turn never approves itself (TPK-015).
-            if not expired:
-                return (
-                    _held_response(existing_pending),
-                    forward_body,
-                    None,
-                    None,
-                    "",
-                    tip_directive,
-                    "",
-                    False,
-                )
-            approving = False
-        # The text behind a used directive ("go") is used too.
-        if approving and (
-            spent
-            or approvals.reply_used(approval_key, reply_hash)
-            or approvals.answered_another(
-                approval_key, _reply_to(existing_pending, raw_body, reply_at)
-            )
-        ):
-            if not expired:
-                return (
-                    _held_response(existing_pending),
-                    forward_body,
-                    None,
-                    None,
-                    "",
-                    tip_directive,
-                    "",
-                    False,
-                )
-            # A used reply cannot authorize another send, but it must
-            # not pin an expired hold forever either.
-            approving = False
-            tip_directive = None
-        if expired and approving:
-            late_pending = existing_pending
-            late_reply_hash = reply_hash
-        elif expired:
-            if intent == Intent.NEGATIVE:
-                c_ok, c_reason, _ = store._cancel_hold(
-                    existing_pending.pending_id,
-                    revoke_session_approvals=True,
-                    require_open_transition=True,
-                    reply_revoke_scope=(session_scope_key, approval_key),
-                )
-                if not c_ok and c_reason not in (
-                    "corrupted_hold_headers",
-                    "corrupted_session_hold_headers",
-                    "corrupt_expires_at",
-                ):
-                    _audit(
-                        cfg,
-                        "cancel_race",
-                        session_id,
-                        decision_str="cancel_race",
-                        reason=f"pending_intent_cancel_race:{c_reason}",
-                        pending_id=existing_pending.pending_id,
-                        projected_tokens=existing_pending.projected_tokens,
-                        tip=tip_directive,
-                    )
-                    return (
-                        _already_settled_outcome(c_reason, existing_pending.pending_id),
-                        forward_body,
-                        None,
-                        None,
-                        "",
-                        tip_directive,
-                        "",
-                        False,
-                    )
-                if not c_ok or store._has_corrupt_open_hold(session_id):
-                    inc_reason = c_reason if not c_ok else "corrupt_open_hold_in_session"
-                    _audit(
-                        cfg,
-                        "revocation_incomplete",
-                        session_id,
-                        decision_str="block",
-                        reason=inc_reason,
-                        pending_id=existing_pending.pending_id,
-                        projected_tokens=existing_pending.projected_tokens,
-                        tip=tip_directive,
-                    )
-                    return (
-                        _cancel_incomplete_outcome(
-                            inc_reason, pending_id=existing_pending.pending_id
-                        ),
-                        forward_body,
-                        None,
-                        None,
-                        "",
-                        tip_directive,
-                        "",
-                        False,
-                    )
-                return (
-                    GuardOutcome(
-                        kind="cancel",
-                        response_body=build_cancelled(existing_pending),
-                        http_status=200,
-                        pending_id=existing_pending.pending_id,
-                        audit_event="cancel",
-                    ),
-                    forward_body,
-                    None,
-                    None,
-                    "",
-                    tip_directive,
-                    "",
-                    False,
-                )
-            # A new human request supersedes an expired hold and is evaluated
-            # normally. Defer the SQLite discard until Phase 3 so Phase 1 stays
-            # read-only if Reroute or DLP later refuses the request.
-            if defer_expired_discard:
-                expired_to_discard = existing_pending.pending_id
-            else:
-                store.discard(existing_pending.pending_id)
-        if not expired and approving:
-            # All replay approvals use the same estimation and cap path
-            # as fresh requests before consuming the held bytes.
-            scope_replay = existing_pending
-            replay_from_directive = intent != Intent.POSITIVE
-            forward_body = existing_pending.raw_request_blob
-            outcome = None
-        elif expired:
-            outcome = None  # Expired bytes are never replayed.
-        elif intent == Intent.NEGATIVE:
-            c_ok, c_reason, _ = store._cancel_hold(
-                existing_pending.pending_id,
-                revoke_session_approvals=True,
-                require_open_transition=True,
-                reply_revoke_scope=(session_scope_key, approval_key),
-            )
-            if not c_ok and c_reason not in (
-                "corrupted_hold_headers",
-                "corrupted_session_hold_headers",
-                "corrupt_expires_at",
-            ):
-                _audit(
-                    cfg,
-                    "cancel_race",
-                    session_id,
-                    decision_str="cancel_race",
-                    reason=f"pending_intent_cancel_race:{c_reason}",
-                    pending_id=existing_pending.pending_id,
-                    projected_tokens=existing_pending.projected_tokens,
-                    tip=tip_directive,
-                )
-                return (
-                    _already_settled_outcome(c_reason, existing_pending.pending_id),
-                    forward_body,
-                    None,
-                    None,
-                    "",
-                    tip_directive,
-                    "",
-                    False,
-                )
-            if not c_ok or store._has_corrupt_open_hold(session_id):
-                inc_reason = c_reason if not c_ok else "corrupt_open_hold_in_session"
-                _audit(
-                    cfg,
-                    "revocation_incomplete",
-                    session_id,
-                    decision_str="block",
-                    reason=inc_reason,
-                    pending_id=existing_pending.pending_id,
-                    projected_tokens=existing_pending.projected_tokens,
-                    tip=tip_directive,
-                )
-                return (
-                    _cancel_incomplete_outcome(inc_reason, pending_id=existing_pending.pending_id),
-                    forward_body,
-                    None,
-                    None,
-                    "",
-                    tip_directive,
-                    "",
-                    False,
-                )
-            outcome = GuardOutcome(
-                kind="cancel",
-                response_body=build_cancelled(existing_pending),
-                http_status=200,
-                pending_id=existing_pending.pending_id,
-                audit_event="cancel",
-            )
-        else:
-            outcome = resolve_pending(
-                store=store,
-                pending=existing_pending,
-                intent=intent,
-                tip=tip_directive,
-                cfg=cfg,
-                builders={
-                    "cancelled": build_cancelled,
-                    "reprompt": build_reprompt,
-                    "pending_waiting": build_pending_waiting,
-                },
-            )
-        if outcome is not None:
-            write = partial(
-                _audit,
-                cfg,
-                outcome.audit_event or "pending",
-                session_id,
-                decision_str=outcome.kind,
-                reason=f"pending_intent_resolved:{intent.value}",
-                pending_id=existing_pending.pending_id,
-                projected_tokens=existing_pending.projected_tokens,
-                tip=tip_directive,
-            )
-            if later is None or outcome.kind == "cancel":
-                write()
-            else:
-                later.append(write)
-            return outcome, forward_body, None, None, "", tip_directive, "", False
-        return (
-            None,
-            forward_body,
-            scope_replay,
-            late_pending,
-            late_reply_hash,
-            tip_directive,
-            expired_to_discard,
-            replay_from_directive,
-        )
-    except ImportError:
-        # Fallback before the intent parser lands: subsequent requests
-        # during a pending block are themselves blocked with a
-        # "waiting approval" message.
-        _audit(
-            cfg,
-            "pending_waiting",
-            session_id,
-            decision_str="block",
-            reason="pending_waiting:intent_parser_module_unavailable",
-            pending_id=existing_pending.pending_id,
-            projected_tokens=existing_pending.projected_tokens,
-            tip=tip_directive,
-        )
-        return (
-            GuardOutcome(
-                kind="block",
-                response_body=build_pending_waiting(existing_pending),
-                http_status=402,
-                pending_id=existing_pending.pending_id,
-                audit_event="pending_waiting",
-            ),
-            forward_body,
-            None,
-            None,
-            "",
-            tip_directive,
-            "",
-            False,
-        )
-
-
 def _inbound_hold(
     store: PendingStore,
     approvals: ContextApprovals,
@@ -658,39 +402,198 @@ def _inbound_hold(
     model: str,
     session_id: str,
     headers: dict[str, str],
-) -> tuple[Optional[PendingRequest], bool, Optional[TIPDirective], bytes, int]:
-    """The hold in scope, whether ``body`` resends its question, and :func:`_strip_inbound`.
+    seen_at: float,
+) -> _Reply:
+    """Find the hold in scope and what the newest user turn says to it.
+
+    This is the one place that decides which hold a reply is for. A reply belongs
+    to the last question that the guard asked in its user turn. When that is not
+    the question of the hold in scope, or the user stopped something after it, or
+    the store has a record that this version cannot read, the reply is uncertain
+    and approves and cancels nothing.
 
     An approval also finds a hold of an earlier version for another model. Such
     a hold is never sent, but its approval gets an answer and is not forwarded.
     """
     subagent = _subagent(headers)
+    key = scope_key(session_id, model, headers)
     hold = None if subagent else store.latest_hold(session_id, model=model, headers=headers)
-    if hold is None:
-        reply = _strip_inbound(body, None, 0)
-        if not subagent and _approves(*reply):
-            hold = store.earlier_hold(session_id, headers)
-        if hold is None:
-            return None, False, *reply
-    elif approvals.reply_used(scope_key(session_id, model, headers), _question(hold, body)):
-        return hold, True, *_strip_inbound(body, hold, 0)
-    return (
-        hold,
-        False,
-        *_strip_inbound(
-            body, hold, reply_start(body, hold._expired_question or hold.raw_request_blob)
-        ),
+    turn = Turn() if subagent else read_turn(body)
+    parts = turn.parts
+    question_key = ""
+    if session_id and (turn.keys or turn.conversation):
+        # Without a text of the user, only the conversation tells a reply from another one.
+        question_key = f"{_QUESTION_VERSION}{(turn.keys or [turn.before])[-1]}:{turn.before}"
+        if turn.conversation:
+            question_key += f":{turn.conversation}"
+    asked_by: dict[str, bool] = {}
+    count, readable = 0, True
+    if session_id and (len(parts) > 1 or hold is not None):
+        try:
+            count, asked_by = approvals.last_question(
+                scope_key(session_id, "", headers), key, turn, session_id, body
+            )
+        except UnreadableHistory:
+            readable = False
+    # The newest text decides, also with a file behind it.
+    last = max((n for n, part in enumerate(parts) if part.text is not None), default=len(parts) - 1)
+    # With only a file behind it, it is the question again and not a reply to it.
+    answered = any(part.text is not None for part in parts[count:]) if count else False
+    # A directive alone changes no identity, so a stop can sit at the end of a match.
+    asked_to = count
+    while asked_to > 1 and turn.keys[asked_to - 2] == turn.keys[count - 1]:
+        asked_to -= 1
+    stopped = any(part.withdraws for part in parts[asked_to:last]) if count else False
+    # The first block behind the last question, when it is in the last message.
+    history = 0
+    if answered and parts[count].message == parts[count - 1].message == parts[-1].message:
+        history = parts[count].block
+    resent = hold is not None and approvals.reply_used(key, _question(hold, body))
+    reply_at = 0
+    if hold is not None and not resent:
+        reply_at = reply_start(body, hold._expired_question or hold.raw_request_blob)
+        if not reply_at and hold.pending_id in asked_by:
+            reply_at = history
+    tip, stripped, tip_at = _strip_inbound(body, hold, reply_at)
+    said = parts[last].tip if parts and turn.newest else None  # What the newest text says.
+    asks = said is not None and said.estimate_only
+    if asks:
+        tip = with_limits(said, limits_of(tip))  # It wins over everything in front of it.
+    if tip is not None and tip.estimate_only:
+        # It asks for a number, so it stops and approves nothing. Its limits still count.
+        tip = replace(_without_approval(tip), cancel=False)
+    if hold is None and not subagent and _approves(tip, parse_intent(stripped)):
+        hold = store.earlier_hold(session_id, headers)
+
+    active = hold is not None and hold.expires_at > time.time()
+    intent = parse_intent(stripped, tip_at)
+    if tip is not None and tip.estimate_only and intent == Intent.NEGATIVE:
+        intent = Intent.AMBIGUOUS
+    if active and not asks and parse_intent(stripped, 1) == Intent.NEGATIVE:
+        intent = Intent.NEGATIVE
+    if hold is None and not subagent and intent == Intent.NEGATIVE:
+        hold = store.latest_hold(session_id, model=model, headers={})
+    typed = has_human_text(stripped)
+    if intent == Intent.NEGATIVE and tip is not None and not tip.cancel:
+        tip = limits_of(tip, estimate=True)  # A "no" with an approval approves nothing.
+    if not turn.newest:
+        intent = Intent.AMBIGUOUS
+
+    # A directive in front of the reply can lower a limit, and it approves nothing.
+    voided = False
+    limits = None
+    if count:
+        own = last
+        if not tip_at and not (tip is not None and tip.cancel and parts[last].withdraws):
+            own = next(
+                (
+                    n
+                    for n, part in enumerate(parts)
+                    if part.message == parts[-1].message and part.text is not None
+                ),
+                len(parts) - 1,
+            )
+        if own < count and tip is not None and answered:
+            # In front of the question of the open hold it is new, or it was refused.
+            # When two holds have that question, it is for neither of them. A hold that
+            # was open when the request arrived got no answer from it.
+            voided = (
+                hold is None
+                or hold.pending_id not in asked_by
+                or hold.expires_at > seen_at
+                or "pending" in store._states(asked_by.keys() - {hold.pending_id})
+            )
+        elif hold is None and tip is not None and not tip.cancel and answered:
+            # The answer to a question that was stopped, without the stop in it. It
+            # approves nothing, so the guard asks about the whole request again.
+            asked = store._states(name for name, same in asked_by.items() if same)
+            voided = asked == {"discarded"} and not stopped
+        if voided:
+            tip = limits_of(tip, estimate=True)
+    approves = turn.newest and _approves(tip, intent)
+    # What stands behind the last question, which can be longer than that of the hold.
+    decides = bool(history) and (
+        parse_intent(stripped, history) != Intent.AMBIGUOUS or _tip_acts(parts[last].tip)
+    )
+    if count:
+        # An answer to the held question also answers the limit of that question.
+        answers = hold is not None and not voided and (approves or _tip_acts(tip))
+        first = count if answers else 0
+        for number, part in enumerate(parts[first:], first):
+            # An earlier approval of the question had its limit for itself only.
+            earlier = answers and approves and part.approves and number < last
+            if number != own and not earlier:
+                limits = with_limits(limits, limits_of(part.tip, estimate=number == last))
+        tip = with_limits(tip, limits)
+        stripped = strip_turn(body, turn)
+    elif (limited := with_limits(tip, limits_of(said))) != tip:
+        tip = limited  # The newest text has a limit that the first text does not have.
+        stripped = strip_turn(body, turn)
+
+    cancels = intent == Intent.NEGATIVE or bool(tip is not None and tip.cancel)
+    uncertain = False
+    if tip is not None and tip.estimate_only and not cancels:
+        pass  # Sends nothing and changes nothing.
+    elif not readable:
+        uncertain = len(parts) > 1 or approves or cancels
+    elif hold is not None and not resent and (approves or cancels or decides):
+        if _asked_elsewhere(hold, asked_by, question_key):
+            uncertain = True
+        elif count:
+            uncertain = approves and stopped
+        elif approves and not reply_at:
+            # The identity of a text does not depend on the API format. That of a
+            # file does, so an earlier question with a file can be unknown here.
+            # A file in the message of the reply, with no text between them, is its own.
+            lead = len(parts) - 1
+            while lead > 0 and parts[lead - 1].message == parts[-1].message:
+                if parts[lead - 1].text is not None:
+                    break
+                lead -= 1
+            asked_now = hold.question == question_key
+            uncertain = any(part.media for part in parts[:lead]) and not asked_now
+    elif hold is None and approves and intent == Intent.POSITIVE and not subagent:
+        # It can be the reply to an open hold that is damaged, which nobody can read.
+        uncertain = store._has_corrupt_open_hold(session_id)
+    if hold is not None and hold.created_at > seen_at and (approves or cancels):
+        uncertain = True  # Another request opened it after this reply arrived.
+    return _Reply(
+        hold=hold,
+        resent=resent,
+        tip=tip,
+        limits=limits,
+        stripped=stripped,
+        reply_at=tip_at,
+        intent=intent,
+        typed=typed,
+        approves=approves,
+        history=history,
+        voided=voided,
+        question_key=question_key,
+        asked_by=asked_by,
+        uncertain=uncertain,
     )
 
 
-def _approves(tip: Optional[TIPDirective], stripped: bytes, reply_at: int) -> bool:
+def _approves(tip: Optional[TIPDirective], intent: Intent) -> bool:
     """Whether the reply approves a hold."""
     if tip is not None and (tip.cancel or tip.estimate_only):
         return False
-    intent = parse_intent(stripped, reply_at)
     return intent == Intent.POSITIVE or (
         intent != Intent.NEGATIVE and bool(tip and (tip.allow_scope or tip.bypass))
     )
+
+
+def _asked_elsewhere(hold: PendingRequest, asked_by: dict[str, bool], question_key: str) -> bool:
+    """Whether a reply names another question or another conversation than that of ``hold``."""
+    if asked_by and not asked_by.get(hold.pending_id):
+        return True
+    named, held = question_key.split(":")[3:], hold.question.split(":")[3:]
+    if named and not hold.question and hold.raw_request_blob:
+        # An earlier version stored it, so its body has the only name.
+        name = read_turn(hold.raw_request_blob).conversation
+        held = [name] if name else []
+    return bool(named and held) and named != held
 
 
 def _strip_inbound(
@@ -720,7 +623,7 @@ def _strip_inbound(
     except Exception as e:
         failure = type(e).__name__
     _log_failure("TIP header parse", failure)
-    return _estimate_alone(tip_directive), forward_body, reply_at
+    return tip_directive, forward_body, reply_at
 
 
 @dataclass(frozen=True)
@@ -743,36 +646,25 @@ class _EvaluatorBodies:
     # None for the scanned body. The proxy checks it before an approval is used.
     expected: Optional[bytes]
     limits: _ReplayLimits
+    # The request as the client sent it. It has the reply and the directives.
+    request: bytes = field(repr=False)
+    inbound_model: str
     local_reply: bool = False
-    released: list[str] = field(default_factory=list)
-    control: Optional[bytes] = field(default=None, repr=False)
+    #: The hold that was in scope when the request arrived, also an expired one.
+    hold_id: str = ""
+    seen_at: float = 0.0
+    history: int = 0
+    # Session Reroute read and removed the directive of a new request. As before,
+    # it then skips that check only: with a replaced evaluate it approves no spend.
+    reroute_only: bool = False
+    released: list[PendingRequest] = field(default_factory=list, repr=False)
+    admitted: list[bytes] = field(default_factory=list, repr=False)
 
     @property
     def is_estimate(self) -> bool:
         """Whether the request only asks for an estimate, so nothing may be sent or saved."""
         tip = self.limits.tip_directive
         return tip is not None and tip.estimate_only
-
-    @property
-    def is_control(self) -> bool:
-        """Whether the request answers a hold or asks for an estimate."""
-        return self.is_estimate or (
-            self.held is not None and (self.expected is not None or self.local_reply)
-        )
-
-    def after_strip(self, original: bytes, transformed: bytes) -> _EvaluatorBodies:
-        """Keep a control reply private to the built-in evaluator for this hold.
-
-        The final model can find a hold that the inbound model did not see.
-        Only the scanned, transformed body and an approved hold are candidates
-        for forwarding. The original provides the directive and reply identity.
-        """
-        return replace(
-            self,
-            stripped=transformed,
-            expected=self.expected if self.held is not None else None,
-            control=original if self.is_control else None,
-        )
 
     def run(
         self,
@@ -781,14 +673,17 @@ class _EvaluatorBodies:
         model: str,
         session_id: str,
         headers: dict[str, str],
+        *,
+        before_admission: Any = None,
         **kwargs: Any,
     ) -> Any:
-        """Call ``evaluate`` and note the holds that the built-in guard releases in it.
+        """Call ``evaluate`` and note what the built-in guard releases or admits in it.
 
         The built-in one decides this request, whatever a wrapper passes to it.
         """
-        request = self.control if self.control is not None else body
-        token = _REPLACED.set(((request, model, session_id, dict(headers)), self.released))
+        token = _REPLACED.set(
+            _ReplacedRun(self, model, session_id, dict(headers), before_admission)
+        )
         try:
             return evaluate(body, model, session_id, headers, **kwargs)
         finally:
@@ -796,12 +691,11 @@ class _EvaluatorBodies:
 
     def is_approved_hold(self, chosen: bytes) -> bool:
         """Whether ``chosen`` is the held request and the built-in guard released it."""
-        held = self.held
-        return (
-            held is not None
-            and chosen == held.raw_request_blob
-            and held.pending_id in self.released
-        )
+        return self.approved_hold(chosen) is not None
+
+    def approved_hold(self, chosen: bytes) -> Optional[PendingRequest]:
+        """The hold with the body ``chosen`` that the built-in guard released."""
+        return next((hold for hold in self.released if hold.raw_request_blob == chosen), None)
 
 
 def _directive_usage(
@@ -829,29 +723,66 @@ def _evaluator_bodies(
     headers: dict[str, str],
     *,
     config: Optional[SpendGuardConfig] = None,
+    first: Optional[_EvaluatorBodies] = None,
+    final_body: Optional[bytes] = None,
+    reroute_only: bool = False,
 ) -> _EvaluatorBodies:
     """Find what a replaced ``evaluate`` may send, without a change to a guard row.
 
     Uses the hold lookup and the directive removal of :func:`prepare_inbound`.
+    After the transforms ``first`` is the result for the model of the client, and
+    ``final_body`` the transformed request. As in the built-in path the hold for
+    the model of the client goes first.
     """
+    if first is not None and (first.hold_id or not first.limits.cfg.enabled):
+        found = first
+    else:
+        found = _find_bodies(body, model, session_id, headers, config)
+        if first is not None:
+            found = replace(found, inbound_model=first.inbound_model, seen_at=first.seen_at)
+            if found.hold_id and final_body is not None and found.expected is None:
+                final_body = _final_without_directives(
+                    body, first.stripped, found.stripped, final_body
+                )
+                if final_body is None:
+                    raise ValueError("a transform moved the control directive")
+    if final_body is None:
+        return found
+    fresh = found.expected is not None and found.held is None
+    return replace(
+        found,
+        stripped=final_body,
+        expected=final_body if fresh else found.expected,
+        reroute_only=reroute_only,
+    )
+
+
+def _find_bodies(
+    body: bytes,
+    model: str,
+    session_id: str,
+    headers: dict[str, str],
+    config: Optional[SpendGuardConfig],
+) -> _EvaluatorBodies:
+    seen_at = time.time()
     # Match prepare_inbound. With durable reservations the proxy supplies
     # the preflight config and the accounting store previews the rolling caps.
     cfg = config or replace(load_config(), reservations_enabled=False)
     if not cfg.enabled:
         limits = _ReplayLimits(cfg, session_id, headers, None)
-        return _EvaluatorBodies(_strip_inbound(body, None, 0)[1], None, None, limits)
+        return _EvaluatorBodies(_strip_inbound(body, None, 0)[1], None, None, limits, body, model)
     store = PendingStore(cfg.audit_db_path)
     approvals = ContextApprovals(store.path)
-    hold, resent, tip, stripped, reply_at = _inbound_hold(
-        store, approvals, body, model, session_id, headers
-    )
+    reply = _inbound_hold(store, approvals, body, model, session_id, headers, seen_at)
+    hold, tip = reply.hold, reply.tip
+    hold_id = hold.pending_id if hold is not None else ""
     if hold is not None and (hold.status != "pending" or hold.expires_at <= time.time()):
         hold = None
     expected = None
-    local_reply = False
+    stops = reply.intent == Intent.NEGATIVE or bool(tip and (tip.cancel or tip.estimate_only))
     if hold is None:
-        if stripped != body and not (tip and (tip.cancel or tip.estimate_only)):
-            expected = stripped
+        if reply.stripped != body and not (tip and (tip.cancel or tip.estimate_only)):
+            expected = reply.stripped
         # A wrapped evaluator sees the stripped fresh request. Do not copy
         # an already spent reply's explicit skip into a new hold of that turn.
         if tip and tip.reroute_skip and _one_request_tip(tip):
@@ -862,22 +793,25 @@ def _evaluator_bodies(
                 scope_key(session_id, model, headers),
                 scope_key(session_id, "", headers),
                 body,
-                reply_at,
+                reply.reply_at,
             )
             if added or used:
                 tip = _without_approval(tip)
-    else:
-        # Match _resolve_pending_step. A final negative text block withdraws
-        # an earlier affirmative in the same merged turn.
-        local_reply = (
-            bool(tip and (tip.cancel or tip.estimate_only))
-            or parse_intent(stripped, reply_at) == Intent.NEGATIVE
-            or parse_intent(stripped, 1) == Intent.NEGATIVE
-        )
-        if not local_reply and not resent and _approves(tip, stripped, reply_at):
-            expected = hold.raw_request_blob
-    limits = _ReplayLimits(cfg, session_id, headers, tip)
-    return _EvaluatorBodies(stripped, hold, expected, limits, local_reply=local_reply)
+    elif reply.approves and not reply.resent and not reply.uncertain:
+        expected = hold.raw_request_blob
+    return _EvaluatorBodies(
+        reply.stripped,
+        hold,
+        expected,
+        _ReplayLimits(cfg, session_id, headers, tip),
+        body,
+        model,
+        # It gets its answer here and starts nothing.
+        local_reply=reply.uncertain or (stops and bool(hold_id)),
+        hold_id=hold_id,
+        seen_at=seen_at,
+        history=reply.history,
+    )
 
 
 def prepare_inbound(
@@ -888,6 +822,7 @@ def prepare_inbound(
     *,
     config: Optional[SpendGuardConfig] = None,
     _spent: Optional[list[bool]] = None,
+    _seen: tuple[float, str] = (0.0, ""),
 ) -> InboundGuardResult:
     """Phase 1: inbound control resolution on the raw client body.
 
@@ -899,6 +834,7 @@ def prepare_inbound(
     cancellations, turn-dedup commits, grant mutations, hold consumption, and
     rolling-cap admission all defer to Phase 3 ``admit_final``.
     """
+    seen_at, seen_hold = _seen[0] or time.time(), _seen[1]
     spent = _spent if _spent is not None else []
     cfg = config or replace(load_config(), reservations_enabled=False)
 
@@ -907,15 +843,132 @@ def prepare_inbound(
         return InboundGuardResult(outcome=GuardOutcome.passthrough(body))
 
     store = PendingStore(cfg.audit_db_path)
-    subagent = _subagent(headers)
     approvals = ContextApprovals(store.path)
+    reply = _inbound_hold(store, approvals, body, model, session_id, headers, seen_at)
+    return _resolve_inbound(
+        cfg,
+        store,
+        approvals,
+        reply,
+        body,
+        model,
+        session_id,
+        headers,
+        spent,
+        seen_at,
+        seen_hold=seen_hold,
+    )
+
+
+def _resolve_inbound(
+    cfg: SpendGuardConfig,
+    store: PendingStore,
+    approvals: ContextApprovals,
+    reply: _Reply,
+    body: bytes,
+    model: str,
+    session_id: str,
+    headers: dict[str, str],
+    spent: list[bool],
+    seen_at: float,
+    *,
+    seen_hold: str = "",
+    final_body: Optional[bytes] = None,
+    later: Optional[list[Callable[[], None]]] = None,
+) -> InboundGuardResult:
+    """Act on ``reply``, which arrived at ``seen_at`` with ``seen_hold`` in scope.
+
+    It never approves or cancels a hold that another request opened after that.
+    """
+    subagent = _subagent(headers)
     approval_key = scope_key(session_id, model, headers)
     session_scope_key = scope_key(session_id, "", headers)
-    existing_pending, resent, tip_directive, forward_body, reply_at = _inbound_hold(
-        store, approvals, body, model, session_id, headers
-    )
-    any_no = bool(existing_pending and existing_pending.expires_at > time.time())
+    hold, tip_directive, forward_body = reply.hold, reply.tip, reply.stripped
+
+    def refuse(pending: Optional[PendingRequest]) -> InboundGuardResult:
+        _audit(
+            cfg,
+            "reply_target_uncertain",
+            session_id,
+            decision_str="block",
+            reason="reply_target_uncertain",
+            pending_id=pending.pending_id if pending else "",
+            tip=tip_directive,
+        )
+        return InboundGuardResult(outcome=_uncertain_response(pending))
+
+    def cancel(pending: Optional[PendingRequest], reason: str) -> InboundGuardResult:
+        hold_id = pending.pending_id if pending else ""
+        failed = ""
+        if pending is None:
+            corrupted = approvals.revoke_session(
+                session_scope_key, approval_key, session_id=session_id, seen_at=seen_at
+            )
+        else:
+            corrupted = 0
+            done, why, _ = store._cancel_hold(
+                hold_id,
+                revoke_session_approvals=True,
+                require_open_transition=True,
+                reply_revoke_scope=(session_scope_key, approval_key),
+                seen_at=seen_at,
+            )
+            failed = "" if done else why
+        lost = bool(failed) and failed not in _REVOCATION_INCOMPLETE
+        if not failed and store._has_corrupt_open_hold(session_id):
+            failed = "corrupt_open_hold_in_session"
+        elif corrupted:
+            failed = "corrupted_session_hold_headers"
+        if failed:
+            _audit(
+                cfg,
+                "cancel_race" if lost else "revocation_incomplete",
+                session_id,
+                decision_str="cancel_race" if lost else "block",
+                reason=f"{reason}:{failed}" if lost else failed,
+                pending_id=hold_id,
+                projected_tokens=pending.projected_tokens if pending else 0,
+                tip=tip_directive,
+            )
+            return InboundGuardResult(
+                outcome=_already_settled_outcome(failed, hold_id)
+                if lost
+                else _cancel_incomplete_outcome(failed, pending_id=hold_id or None)
+            )
+        _audit(
+            cfg,
+            "cancel",
+            session_id,
+            decision_str="cancel",
+            reason=reason,
+            pending_id=hold_id,
+            projected_tokens=pending.projected_tokens if pending else 0,
+            tip=tip_directive,
+        )
+        return InboundGuardResult(
+            outcome=GuardOutcome(
+                kind="cancel",
+                response_body=build_cancelled(pending),
+                http_status=200,
+                pending_id=pending.pending_id if pending else None,
+                audit_event="cancel",
+            )
+        )
+
+    if reply.uncertain:
+        if (
+            hold is not None
+            and hold.expires_at > time.time()
+            and reply.approves
+            and approvals.answered_another(approval_key, _reply_to(hold, body, reply.reply_at))
+        ):
+            # It is known: this reply approved its own question before.
+            return InboundGuardResult(outcome=_held_response(hold))
+        return refuse(hold)
+    if reply.voided:
+        spent.append(True)
     if subagent and _tip_acts(tip_directive):
+        assert tip_directive is not None
         tip_directive = _without_approval(tip_directive)
         spent.append(True)
 
@@ -925,136 +978,44 @@ def prepare_inbound(
     # continues to Phase 2, defer revocation to Phase 3 so a DLP/Reroute
     # refusal still mutates zero guard state.
     deferred_cancel = False
-    if tip_directive is not None and tip_directive.cancel and not tip_directive.estimate_only:
-        existing = existing_pending
+    if tip_directive is not None and tip_directive.cancel:
+        existing = hold
         if not subagent and existing is None:
             existing = store.latest_hold(session_id, headers=headers)
             if existing is None:
                 existing = store.latest_hold(session_id, model=model, headers={})
-        if not resent and (existing or tip_directive.bare):
-            cancel_lost_race = False
-            cancel_race_reason = ""
-            cancel_incomplete = False
-            cancel_incomplete_reason = ""
+            if existing and (
+                existing.created_at > seen_at
+                or _asked_elsewhere(existing, reply.asked_by, reply.question_key)
+            ):
+                return refuse(existing)
+        # A hold that another request settled meanwhile was still what this stops.
+        if not reply.resent and (existing or tip_directive.bare or seen_hold):
             if not subagent:
-                if existing is not None:
-                    c_ok, c_reason, _ = store._cancel_hold(
-                        existing.pending_id,
-                        revoke_session_approvals=True,
-                        require_open_transition=True,
-                        reply_revoke_scope=(session_scope_key, approval_key),
-                    )
-                    if not c_ok and c_reason not in (
-                        "corrupted_hold_headers",
-                        "corrupted_session_hold_headers",
-                        "corrupt_expires_at",
-                    ):
-                        cancel_lost_race = True
-                        cancel_race_reason = c_reason
-                    else:
-                        if not c_ok:
-                            cancel_incomplete = True
-                            cancel_incomplete_reason = c_reason
-                        elif store._has_corrupt_open_hold(session_id):
-                            cancel_incomplete = True
-                            cancel_incomplete_reason = "corrupt_open_hold_in_session"
-                        if not cancel_incomplete:
-                            store.discard_expired(session_id, keep_id=existing.pending_id)
-                else:
-                    corrupted = approvals.revoke_session(
-                        session_scope_key, approval_key, session_id=session_id
-                    )
-                    if store._has_corrupt_open_hold(session_id):
-                        cancel_incomplete = True
-                        cancel_incomplete_reason = "corrupt_open_hold_in_session"
-                    elif corrupted > 0:
-                        cancel_incomplete = True
-                        cancel_incomplete_reason = "corrupted_session_hold_headers"
-                    if not cancel_incomplete:
-                        store.discard_expired(session_id, keep_id="")
-            if cancel_lost_race:
-                _audit(
-                    cfg,
-                    "cancel_race",
-                    session_id,
-                    decision_str="cancel_race",
-                    reason=f"tip_directive_cancel:{cancel_race_reason}",
-                    pending_id=existing.pending_id if existing else "",
-                    projected_tokens=existing.projected_tokens if existing else 0,
-                    tip=tip_directive,
+                result = cancel(existing, "tip_directive_cancel")
+                if result.outcome is not None and result.outcome.kind == "cancel":
+                    store.discard_expired(session_id)
+                return result
+            return InboundGuardResult(
+                outcome=GuardOutcome(
+                    kind="cancel",
+                    response_body=build_cancelled(None),
+                    http_status=200,
+                    audit_event="cancel",
                 )
-                if tip_directive.bare and existing is not None:
-                    return InboundGuardResult(
-                        outcome=_already_settled_outcome(cancel_race_reason, existing.pending_id)
-                    )
-                if not subagent:
-                    deferred_cancel = True
-                tip_directive = _without_approval(tip_directive)
-                spent.append(True)
-            elif cancel_incomplete:
-                _audit(
-                    cfg,
-                    "revocation_incomplete",
-                    session_id,
-                    decision_str="block",
-                    reason=cancel_incomplete_reason,
-                    pending_id=existing.pending_id if existing else "",
-                    projected_tokens=existing.projected_tokens if existing else 0,
-                    tip=tip_directive,
-                )
-                return InboundGuardResult(
-                    outcome=_cancel_incomplete_outcome(
-                        cancel_incomplete_reason,
-                        pending_id=existing.pending_id if existing else None,
-                    )
-                )
-            else:
-                _audit(
-                    cfg,
-                    "cancel",
-                    session_id,
-                    decision_str="cancel",
-                    reason="tip_directive_cancel",
-                    pending_id=existing.pending_id if existing else "",
-                    projected_tokens=existing.projected_tokens if existing else 0,
-                    tip=tip_directive,
-                )
-                return InboundGuardResult(
-                    outcome=GuardOutcome(
-                        kind="cancel",
-                        response_body=build_cancelled(existing),
-                        http_status=200,
-                        pending_id=existing.pending_id if existing else None,
-                        audit_event="cancel",
-                    )
-                )
+            )
         if not subagent:
             deferred_cancel = True
         tip_directive = _without_approval(tip_directive)
         spent.append(True)
 
     if (
-        not subagent
-        and existing_pending is None
-        and not _estimate_only(tip_directive)
-        and parse_intent(forward_body) == Intent.NEGATIVE
+        hold is None
+        and not subagent
+        and reply.intent == Intent.NEGATIVE
+        and store._has_corrupt_open_hold(session_id)
     ):
-        existing_pending = store.latest_hold(session_id, model=model, headers={})
-        if existing_pending is None and store._has_corrupt_open_hold(session_id):
-            approvals.revoke_session(session_scope_key, approval_key, session_id=session_id)
-            _audit(
-                cfg,
-                "revocation_incomplete",
-                session_id,
-                decision_str="block",
-                reason="corrupt_open_hold_in_session",
-                pending_id="",
-                projected_tokens=0,
-                tip=tip_directive,
-            )
-            return InboundGuardResult(
-                outcome=_cancel_incomplete_outcome("corrupt_open_hold_in_session", pending_id=None)
-            )
+        return cancel(None, "pending_intent_resolved:negative")
 
     # Read-only directive turn-dedup check in Phase 1 (commits strictly in
     # Phase 3). For persistent grants (`15m`/`session`), defer the `used &&
@@ -1063,22 +1024,25 @@ def prepare_inbound(
     tip_turn = directive_turn = ""
     persistent = tip_directive is not None and tip_directive.allow_scope in ("15m", "session")
     if persistent or _one_request_tip(tip_directive):
+        assert tip_directive is not None
         directive_turn, added, used = _directive_usage(
-            approvals, session_id, subagent, approval_key, session_scope_key, body, reply_at
+            approvals, session_id, subagent, approval_key, session_scope_key, body, reply.reply_at
         )
         if added or (not persistent and used):
-            tip_directive = None if used else _without_approval(tip_directive)
+            tip_directive = with_limits(
+                None if used else _without_approval(tip_directive), reply.limits
+            )
             directive_turn = ""
             spent.append(True)
         elif not persistent:
             tip_turn = directive_turn
 
     # Inbound anti-loop dedup (fast path for untransformed byte-identical retries).
-    h = hash_request(forward_body, model)
+    request_hash = hash_request(forward_body if final_body is None else final_body, model)
     recent = (
         None
-        if subagent
-        else store.recent_block_by_hash(h, within_seconds=30.0, session_id=session_id)
+        if subagent or final_body is not None
+        else store.recent_block_by_hash(request_hash, within_seconds=30.0, session_id=session_id)
     )
     if (
         recent is not None
@@ -1107,68 +1071,138 @@ def prepare_inbound(
             )
         )
 
-    scope_replay = None
-    late_pending = None
-    late_reply_hash = ""
-    expired_to_discard = ""
-    replay_from_directive = False
-    if existing_pending is not None:
-        (
-            short_outcome,
-            forward_body,
-            scope_replay,
-            late_pending,
-            late_reply_hash,
-            tip_directive,
-            expired_to_discard,
-            replay_from_directive,
-        ) = _resolve_pending_step(
-            store=store,
-            approvals=approvals,
-            cfg=cfg,
-            existing_pending=existing_pending,
-            raw_body=body,
-            forward_body=forward_body,
-            model=model,
-            session_id=session_id,
-            approval_key=approval_key,
-            session_scope_key=session_scope_key,
-            reply_at=reply_at,
-            any_no=any_no,
-            resent=resent,
-            tip_directive=tip_directive,
-            directive_turn=directive_turn,
-            spent=spent,
-            request_hash=h,
-            defer_expired_discard=True,
-        )
-        if short_outcome is not None:
-            return InboundGuardResult(outcome=short_outcome)
-
-    return InboundGuardResult(
-        context=InboundGuardContext(
-            cfg=cfg,
-            raw_body=body,
-            forward_body=forward_body,
-            inbound_model=model,
-            session_id=session_id,
-            headers=dict(headers),
-            subagent=subagent,
-            tip_directive=tip_directive,
-            tip_turn=tip_turn,
-            directive_turn=directive_turn,
-            spent=bool(spent),
-            scope_replay=scope_replay,
-            late_pending=late_pending,
-            late_reply_hash=late_reply_hash,
-            reply_at=reply_at,
-            existing_pending_id=existing_pending.pending_id if existing_pending else "",
-            expired_to_discard=expired_to_discard,
-            replay_from_directive=replay_from_directive,
-            deferred_cancel=deferred_cancel,
-            resent_hold=resent,
-        )
+    context = InboundGuardContext(
+        cfg=cfg,
+        raw_body=body,
+        forward_body=forward_body,
+        inbound_model=model,
+        session_id=session_id,
+        headers=dict(headers),
+        subagent=subagent,
+        tip_directive=tip_directive,
+        tip_turn=tip_turn,
+        directive_turn=directive_turn,
+        spent=bool(spent),
+        scope_replay=None,
+        late_pending=None,
+        late_reply_hash="",
+        reply_at=reply.reply_at,
+        existing_pending_id=hold.pending_id if hold else "",
+        deferred_cancel=deferred_cancel,
+        limits=reply.limits,
+        history=reply.history,
+        question_key=reply.question_key,
+        seen_at=seen_at,
     )
+    if hold is None:
+        return InboundGuardResult(context=context)
+
+    # A hold is in scope: approve it, cancel it, ask again or go on without it.
+    waiting = InboundGuardResult(outcome=_held_response(hold))
+    if not reply.typed and not _tip_acts(tip_directive):
+        return waiting
+    expired = hold.expires_at <= time.time()
+    approving = reply.approves and _approves(tip_directive, reply.intent)
+    if not _tip_acts(tip_directive) and (
+        reply.resent
+        or hold.request_hash == request_hash
+        or (reply.question_key and hold.question == reply.question_key)
+        or _held_turn(hold) == approval_turn(forward_body)
+    ):
+        # The held request itself, resent after the anti-loop window or
+        # after a transform (e.g. DLP redact) altered the held blob, or a
+        # later request of the same user turn, is never a reply to the
+        # hold: a held "continue" turn never approves itself (TPK-015).
+        # A transform can change the held text, so the question of the client
+        # decides. Only a hold of an earlier version does not have that one.
+        if not expired:
+            return waiting
+        approving = False
+    reply_hash = directive_turn or approval_fingerprint(forward_body)
+    # The text behind a used directive ("go") is used too.
+    if approving and (
+        spent
+        or approvals.reply_used(approval_key, reply_hash)
+        or approvals.answered_another(approval_key, _reply_to(hold, body, reply.reply_at))
+    ):
+        if not expired:
+            return waiting
+        # A used reply cannot authorize another send, but it must
+        # not pin an expired hold forever either.
+        approving = False
+        context = replace(context, tip_directive=reply.limits)
+    if approving and expired:
+        return InboundGuardResult(
+            context=replace(context, late_pending=hold, late_reply_hash=reply_hash)
+        )
+    if approving:
+        # All replay approvals use the same estimation and cap path
+        # as fresh requests before consuming the held bytes.
+        return InboundGuardResult(
+            context=replace(
+                context,
+                scope_replay=hold,
+                forward_body=hold.raw_request_blob,
+                replay_from_directive=reply.intent != Intent.POSITIVE,
+            )
+        )
+    if reply.intent == Intent.NEGATIVE:
+        return cancel(hold, "pending_intent_resolved:negative")
+    if expired or (tip_directive is not None and tip_directive.estimate_only):
+        # A new human request supersedes an expired hold and is evaluated
+        # normally. Defer the SQLite discard until Phase 3 so Phase 1 stays
+        # read-only if Reroute or DLP later refuses the request.
+        return InboundGuardResult(
+            context=replace(context, expired_to_discard=hold.pending_id if expired else "")
+        )
+    write = partial(
+        _audit,
+        cfg,
+        "reprompt",
+        session_id,
+        decision_str="reprompt",
+        reason=f"pending_intent_resolved:{reply.intent.value}",
+        pending_id=hold.pending_id,
+        projected_tokens=hold.projected_tokens,
+        tip=tip_directive,
+    )
+    if later is None:
+        write()
+    else:
+        later.append(write)
+    return InboundGuardResult(outcome=_ask_again(hold))
+
+
+def _final_without_directives(
+    request: bytes, handed: bytes, clean: bytes, final_body: bytes
+) -> Optional[bytes]:
+    """The transformed request without the directives of the client, or None.
+
+    ``clean`` is the request of the client without them, and ``handed`` is what the
+    transforms got. That one can still have one when
+    only the hold of the final model shows where the reply starts. None when a
+    transform copied or moved a directive, or when the request is no strict JSON.
+    """
+    tips = [part.tip for part in read_turn(request).parts if part.tip is not None]
+    if not tips:
+        return final_body
+    left = [part.tip for part in read_turn(handed).parts if part.tip is not None]
+
+    def copies(body: bytes, tip: TIPDirective) -> int:
+        raw = json.dumps(tip.raw.strip())[1:-1].lower()
+        return body.decode("utf-8", errors="replace").lower().count(raw)
+
+    try:
+        json.dumps(json.loads(final_body), allow_nan=False)
+    except ValueError:
+        return None
+    for tip in tips:
+        if copies(final_body, tip) > copies(clean, tip):
+            stripped = _strip_expected_merged_directive(final_body, tip) if tip in left else None
+            if stripped is None or copies(stripped, tip) > copies(clean, tip):
+                return None
+            final_body = stripped
+    return final_body
 
 
 def resolve_cross_model_hold(
@@ -1181,9 +1215,9 @@ def resolve_cross_model_hold(
     """Phase 2b: cross-model hold lookup BEFORE final outbound DLP.
 
     Runs ONLY when transforms switched the model (``final_model != ctx.inbound_model``)
-    and Phase 1 found no hold on ``inbound_model``. Read-only on its continuation
-    path (terminal ``cancel`` / expired-hold ``NEGATIVE`` short-circuits discard
-    the hold and revoke grants immediately, matching Phase 1). Resolving the held
+    and Phase 1 found no hold on ``inbound_model``. It reads the request of the
+    client again with the rule of Phase 1, and is read-only on its continuation
+    path (a cancel takes effect immediately, matching Phase 1). Resolving the held
     replay payload BEFORE final outbound DLP guarantees:
       - outbound DLP scans the actual replayed bytes ONCE, and
       - a DLP 403 block never consumes a hold or creates a persistent grant.
@@ -1191,161 +1225,49 @@ def resolve_cross_model_hold(
     With ``later``, the audit row of a question goes there. The caller writes it
     when it answers with the question, and not when a limit answers instead.
     """
-    cfg = ctx.cfg
     if (
-        not cfg.enabled
+        not ctx.cfg.enabled
         or final_model == ctx.inbound_model
         or ctx.subagent
-        or ctx.scope_replay is not None
-        or ctx.late_pending is not None
         or ctx.existing_pending_id
     ):
         return InboundGuardResult(context=ctx)
-
-    store = PendingStore(cfg.audit_db_path)
+    store = PendingStore(ctx.cfg.audit_db_path)
     approvals = ContextApprovals(store.path)
-    session_id = ctx.session_id
-    headers = ctx.headers
-    approval_key = scope_key(session_id, final_model, headers)
-    session_scope_key = scope_key(session_id, "", headers)
-
-    model_pending = store.latest_hold(session_id, model=final_model, headers=headers)
-    if (
-        model_pending is None
-        and not _estimate_only(ctx.tip_directive)
-        and parse_intent(ctx.forward_body) == Intent.NEGATIVE
-    ):
-        model_pending = store.latest_hold(session_id, model=final_model, headers={})
-    if model_pending is None:
+    reply = _inbound_hold(
+        store, approvals, ctx.raw_body, final_model, ctx.session_id, ctx.headers, ctx.seen_at
+    )
+    if reply.hold is None:
         return InboundGuardResult(context=ctx)
-
-    held_question = model_pending._expired_question or model_pending.raw_request_blob
-    reply_at = reply_start(ctx.raw_body, held_question)
-    resent = approvals.reply_used(approval_key, _question(model_pending, ctx.raw_body))
-    if resent:
-        reply_at = 0
-    any_no = bool(model_pending.expires_at > time.time())
-    inbound_fwd = ctx.forward_body
-    tip_directive = ctx.tip_directive
-    cross_merged_directive: Optional[TIPDirective] = None
-    cross_merged_held_blob: bytes | _Question = b""
-    if reply_at:
-        try:
-            from .tip_header import parse_and_strip_tip_header
-
-            merged_dir, merged_fwd = parse_and_strip_tip_header(ctx.raw_body, reply_at)
-            if merged_dir is not None and merged_fwd != ctx.raw_body:
-                tip_directive = merged_dir
-                inbound_fwd = merged_fwd
-                cross_merged_directive = merged_dir
-                cross_merged_held_blob = held_question
-                tip_directive = _estimate_alone(merged_dir)
-            else:
-                tip_directive = None
-                inbound_fwd = ctx.forward_body
-            if (
-                model_pending.expires_at <= time.time()
-                and not _tip_acts(tip_directive)
-                and not (tip_directive and tip_directive.cancel)
-                and parse_intent(inbound_fwd, reply_at) == Intent.AMBIGUOUS
-            ):
-                if cross_merged_directive is not None:
-                    first, stripped = parse_and_strip_tip_header(inbound_fwd)
-                else:
-                    first, _ = parse_and_strip_tip_header(ctx.raw_body)
-                    stripped = ctx.forward_body
-                if first is not None and not first.cancel:
-                    reply_at, tip_directive, inbound_fwd = 0, _estimate_alone(first), stripped
-        except Exception:
-            pass
-
-    # When reply_at > 0, Phase 2b is evaluating a fresh merged reply segment
-    # rather than an earlier directive at block 0, so do not inherit Phase 1's
-    # block-0 spent flag.
-    spent_list: list[bool] = [] if reply_at else ([True] if ctx.spent else [])
-    cross_directive_turn = ctx.directive_turn
-    cross_tip_turn = ctx.tip_turn
-    if reply_at:
-        persistent_cross = tip_directive is not None and tip_directive.allow_scope in (
-            "15m",
-            "session",
-        )
-        if persistent_cross or _one_request_tip(tip_directive):
-            if session_id:
-                cross_directive_turn = ctx.subagent + approval_turn(ctx.raw_body, reply_at)
-                added_cross = approvals.text_added_readonly(
-                    session_scope_key, cross_directive_turn, approval_turn(ctx.raw_body)
-                )
-            else:
-                cross_directive_turn = ctx.subagent + approval_fingerprint(ctx.raw_body)
-                added_cross = False
-            used_cross = approvals.reply_used(approval_key, cross_directive_turn)
-            if added_cross or (not persistent_cross and used_cross):
-                tip_directive = None if used_cross else _without_approval(tip_directive)
-                cross_directive_turn = ""
-                cross_tip_turn = ""
-                spent_list.append(True)
-            elif not persistent_cross:
-                cross_tip_turn = cross_directive_turn
-        else:
-            cross_directive_turn = ""
-            cross_tip_turn = ""
-
-    (
-        short_outcome,
-        resolved_body,
-        scope_replay,
-        late_pending,
-        late_reply_hash,
-        tip_directive,
-        expired_to_discard,
-        replay_from_directive,
-    ) = _resolve_pending_step(
-        store=store,
-        approvals=approvals,
-        cfg=cfg,
-        existing_pending=model_pending,
-        raw_body=ctx.raw_body,
-        forward_body=inbound_fwd,
-        model=final_model,
-        session_id=session_id,
-        approval_key=approval_key,
-        session_scope_key=session_scope_key,
-        reply_at=reply_at,
-        any_no=any_no,
-        resent=resent,
-        tip_directive=tip_directive,
-        directive_turn=cross_directive_turn,
-        spent=spent_list,
-        request_hash=hash_request(final_body, final_model),
-        defer_expired_discard=True,
+    found = _resolve_inbound(
+        ctx.cfg,
+        store,
+        approvals,
+        reply,
+        ctx.raw_body,
+        final_model,
+        ctx.session_id,
+        ctx.headers,
+        [],
+        ctx.seen_at,
+        final_body=final_body,
         later=later,
     )
-    if short_outcome is not None:
-        return InboundGuardResult(outcome=short_outcome)
-
+    if found.context is None:
+        return found
+    context = found.context
+    if context.scope_replay is None:
+        clean = _final_without_directives(
+            ctx.raw_body, ctx.forward_body, reply.stripped, final_body
+        )
+        if clean is None:
+            return InboundGuardResult(outcome=_uncertain_response(reply.hold))
+        context = replace(context, forward_body=clean)
     return InboundGuardResult(
         context=replace(
-            ctx,
-            forward_body=(
-                resolved_body
-                if (scope_replay is not None or resolved_body != ctx.forward_body)
-                else ctx.forward_body
-            ),
-            tip_directive=tip_directive,
-            tip_turn=cross_tip_turn,
-            directive_turn=cross_directive_turn,
-            spent=bool(spent_list),
-            scope_replay=scope_replay,
-            late_pending=late_pending,
-            late_reply_hash=late_reply_hash,
-            reply_at=reply_at,
-            existing_pending_id=model_pending.pending_id,
-            expired_to_discard=expired_to_discard or ctx.expired_to_discard,
-            replay_from_directive=replay_from_directive,
-            resent_hold=resent,
-            cross_merged_directive=cross_merged_directive,
-            cross_merged_held_blob=cross_merged_held_blob,
+            context,
+            inbound_model=ctx.inbound_model,
+            deferred_cancel=ctx.deferred_cancel or context.deferred_cancel,
         )
     )
 
@@ -1534,11 +1456,13 @@ def _rolling_cap_fault(
 
 def _commit_cancel(ctx: InboundGuardContext, approvals: ContextApprovals, final_model: str) -> None:
     """Carry out the ``cancel`` that Phase 1 left for the end of the request."""
-    if ctx.deferred_cancel and not ctx.subagent:
+    estimates = ctx.tip_directive is not None and ctx.tip_directive.estimate_only
+    if ctx.deferred_cancel and not ctx.subagent and not estimates:
         approvals.revoke_session(
             scope_key(ctx.session_id, "", ctx.headers),
             scope_key(ctx.session_id, final_model, ctx.headers),
             session_id=ctx.session_id,
+            seen_at=ctx.seen_at,
         )
 
 
@@ -1610,7 +1534,7 @@ def mandatory_refusal(
             return _refuse_limit(cfg, ctx.session_id, decision, est, tip, prior_count=prior_count)
         if estimate_only:
             return None  # Admission answers with the estimate and sends nothing.
-    refusal = accounting.admit(
+    refusal = accounting.preview_admit(
         final_body,
         final_model,
         request_id,
@@ -1618,7 +1542,6 @@ def mandatory_refusal(
         precomputed_estimate=est,
         precomputed_decision=decision,
         prior_count=prior_count,
-        preview=True,
     )
     if refusal is None:
         return None
@@ -1687,7 +1610,9 @@ def _admit_final(
     headers = ctx.headers
     subagent = ctx.subagent
     store = PendingStore(cfg.audit_db_path)
-    if not _estimate_only(ctx.tip_directive):  # an estimate changes no hold
+    # An estimate writes nothing.
+    estimates = ctx.tip_directive is not None and ctx.tip_directive.estimate_only
+    if not estimates:
         _maybe_expire_pending(store)
     approvals = ContextApprovals(store.path)
     approval_key = scope_key(session_id, final_model, headers)
@@ -1703,12 +1628,16 @@ def _admit_final(
     eval_body = final_body
     reply_at = ctx.reply_at
 
+    if late_pending is not None and not estimates:
+        if not _on_held_route(late_pending.held_route):
+            return _held_response(late_pending)  # Before anything here changes the store.
+
     # Execute deferred Phase 1 maintenance writes now that Phase 2 (Reroute /
     # transforms / final outbound DLP) has succeeded.
     _commit_cancel(ctx, approvals, final_model)
-    if ctx.expired_to_discard:
+    if ctx.expired_to_discard and not estimates:
         store.discard(ctx.expired_to_discard)
-    if not subagent and not _estimate_only(tip_directive):
+    if not subagent and not estimates:
         keep_id = (
             scope_replay.pending_id
             if scope_replay is not None
@@ -1721,15 +1650,16 @@ def _admit_final(
     if persistent or _one_request_tip(tip_directive):
         if session_id:
             directive_turn = directive_turn or (subagent + approval_turn(ctx.raw_body, reply_at))
-            added = approvals.text_added(
-                session_scope_key, directive_turn, approval_turn(ctx.raw_body)
-            )
+            text_added = approvals.text_added_readonly if estimates else approvals.text_added
+            added = text_added(session_scope_key, directive_turn, approval_turn(ctx.raw_body))
         else:
             directive_turn = directive_turn or (subagent + approval_fingerprint(ctx.raw_body))
             added = False
         used = approvals.reply_used(approval_key, directive_turn)
         if added or used and not (persistent and approvals.active(approval_key)):
-            tip_directive = None if used else _without_approval(tip_directive)
+            tip_directive = with_limits(
+                None if used else _without_approval(tip_directive), ctx.limits
+            )
             directive_turn = ""
             tip_turn = ""
             _spent.append(True)
@@ -1791,7 +1721,7 @@ def _admit_final(
             return _held_response(scope_replay)
         stripped_ctx = replace(
             ctx,
-            tip_directive=None,
+            tip_directive=ctx.limits,
             tip_turn="",
             directive_turn="",
             spent=True,
@@ -1824,7 +1754,7 @@ def _admit_final(
         _log.warning("spend_guard: estimator failure (blocked): %s", type(e).__name__)
         return _fail_closed_outcome(e)
 
-    if late_pending is not None:
+    if late_pending is not None and not estimates:
         from ._context_window import get_model_max_context
 
         window = get_model_max_context(model)
@@ -1836,7 +1766,7 @@ def _admit_final(
         else:
             earlier_hold_expired = True
             approvals.remember_reply(approval_key, late_reply_hash)
-            tip_directive = None
+            tip_directive = with_limits(limits_of(tip_directive), ctx.limits)
 
     # ── Rolling/cumulative caps (2026-05-15 post-incident P0).
     # Records the session→agent mapping for future per-agent lookups,
@@ -1873,12 +1803,13 @@ def _admit_final(
         )
 
         cap_check = _rolling_cap_check(cfg, headers, est)
-        if tip_directive is not None and tip_directive.estimate_only:
+        if estimates:
             # The spend of the session stays with the agent that it counts for.
-            if cap_check is not None:
-                breach = _preview_rolling_caps(session_id, **cap_check)
-                if breach is not None:
-                    return _refuse_rolling_cap(cfg, session_id, breach, est, tip_directive)
+            breach = _preview_rolling_caps(session_id, **cap_check) if cap_check else None
+            if breach is not None:
+                return _refuse_rolling_cap(
+                    cfg, session_id, breach, est, tip_directive, prior_count=prior_count
+                )
         elif cap_check is None:
             record_session_agent(session_id, _agent(headers))
         else:
@@ -2137,7 +2068,11 @@ def _admit_final(
                     + int(est.projected_output_tokens),
                     tip=tip_directive,
                 )
-            kind: OutcomeKind = "forward_modified" if forward_body is not body else "forward"
+            # A plain "yes" to an expired hold has no directive of its own to remove.
+            plain = late_pending is not None and ctx.tip_directive is None
+            kind: OutcomeKind = (
+                "forward_modified" if forward_body is not body and not plain else "forward"
+            )
             return GuardOutcome(
                 kind=kind,
                 body=forward_body,
@@ -2189,6 +2124,7 @@ def _admit_final(
             return build_block(decision, pending_obj, prior_count=prior_count)
 
         store_failure = ""
+        open_hold: list[PendingRequest] = []
         try:
             from .approvals import _DEFAULT_REMEMBER_REPLY
 
@@ -2221,7 +2157,14 @@ def _admit_final(
                     if _patched_remember
                     else (lambda pending_obj: _question(pending_obj, body))
                 ),
+                question=ctx.question_key,
+                open_hold=open_hold,
             )
+            if open_hold:
+                # Another request asked first. One reply must not have two targets.
+                return _ask_again(pending)
+            if earlier_hold_expired and late_pending is not None:
+                store.discard(late_pending.pending_id)  # The new hold replaces it.
             if _patched_remember:
                 approvals.remember_reply(approval_key, _question(pending, body))
             response = pending.block_response or _build_hold_response(pending)
@@ -2295,33 +2238,52 @@ def evaluate(
     Returns a :class:`GuardOutcome` the proxy hook will interpret. A
     forwarded outcome whose request carried a one-request TIP directive that
     an earlier request of its user turn already used has ``tip_spent`` set.
+
+    In a replaced ``evaluate`` the proxy knows the request and its config, and
+    this runs the same three phases on them, whatever the wrapper passes.
     """
-    replaced = _REPLACED.get()
-    if replaced is not None:
-        body, model, session_id, headers = replaced[0]
+    run = _REPLACED.get()
+    bodies = run.bodies if run is not None else None
+    if run is not None and bodies is not None:
+        config = bodies.limits.cfg
+        if not config.enabled:
+            return GuardOutcome.passthrough(body)
+        body, model = bodies.request, bodies.inbound_model
+        session_id, headers = run.session_id, run.headers
+    seen = (bodies.seen_at, bodies.hold_id) if bodies is not None else (0.0, "")
     spent: list[bool] = []
     prep = prepare_inbound(
-        body,
-        model,
-        session_id,
-        headers,
-        config=config,
-        _spent=spent,
+        body, model, session_id, headers, config=config, _spent=spent, _seen=seen
     )
+    if prep.context is not None and run is not None and bodies is not None:
+        model = run.final_model
+        prep = resolve_cross_model_hold(prep.context, model, bodies.stripped)
     if prep.outcome is not None:
         return prep.outcome
-    assert prep.context is not None
-    outcome = _admit_final(
-        prep.context,
-        prep.context.forward_body,
-        model,
-        target_url=target_url,
-        _spent=spent,
-    )
-    if spent and outcome.kind in ("forward", "forward_modified", "replay"):
-        outcome.tip_spent = True
-    if replaced is not None and outcome.kind == "replay" and outcome.pending_id:
-        replaced[1].append(outcome.pending_id)
+    ctx = prep.context
+    assert ctx is not None
+    final_body = ctx.forward_body
+    if run is not None and bodies is not None:
+        if ctx.scope_replay is None:
+            final_body = bodies.stripped
+        if run.before_admission is not None:
+            refusal = run.before_admission(ctx, final_body)
+            if refusal is not None:
+                return refusal
+        replayed = ctx.scope_replay or ctx.late_pending
+        if bodies.reroute_only and replayed is None and ctx.tip_directive is not None:
+            ctx = replace(
+                ctx,
+                tip_directive=_without_approval(ctx.tip_directive),
+                tip_turn="",
+                directive_turn="",
+            )
+    outcome = admit_final(ctx, final_body, model, target_url=target_url)
+    if bodies is not None:
+        if outcome.kind == "replay" and ctx.scope_replay is not None:
+            bodies.released.append(ctx.scope_replay)  # The store has its body no more.
+        elif outcome.kind in ("forward", "forward_modified"):
+            bodies.admitted.append(final_body)
     return outcome
 
 
@@ -2353,15 +2315,6 @@ def _subagent(headers: Optional[dict[str, str]]) -> str:
 def _without_approval(tip: TIPDirective) -> TIPDirective:
     """The directive for a request that it cannot approve. Its limits still count."""
     return replace(tip, allow_scope=None, bypass=False, limit_only=True)
-
-
-def _estimate_alone(tip: Optional[TIPDirective]) -> Optional[TIPDirective]:
-    """An estimate changes nothing, so its directive approves nothing. Its limits still count."""
-    return _without_approval(tip) if tip is not None and tip.estimate_only else tip
-
-
-def _estimate_only(tip: Optional[TIPDirective]) -> bool:
-    return tip is not None and tip.estimate_only
 
 
 def _tip_acts(tip: Optional[TIPDirective]) -> bool:
