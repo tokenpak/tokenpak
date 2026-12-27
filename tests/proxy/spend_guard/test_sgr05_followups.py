@@ -956,6 +956,12 @@ def test_dr2_passthrough_costly_reply_preserves_tip_directive_and_enforces_manda
         lambda body, *_a, **_k: guard.GuardOutcome(kind="forward", body=body),
     )
     resp = r.post(_request(directive))
+    if expect_max is None:
+        # The built-in guard answers an estimate, and a replaced evaluate cannot send it.
+        assert resp.status_code == 200
+        assert "Nothing was sent." in resp.text
+        assert (r.holds, r.sent) == (["pending"], [])
+        return
     error = _error(resp)
     assert error["type"] == SOFT
     assert error["reason"] == "session_cumulative_cost_exceeded"
@@ -966,8 +972,26 @@ def test_dr2_passthrough_costly_reply_preserves_tip_directive_and_enforces_manda
         ).fetchone()
     parsed = json.loads(tip_json)
     assert parsed["reroute_skip"] is True
-    if expect_max is not None:
-        assert parsed["max_cost_usd"] == pytest.approx(expect_max)
+    assert parsed["max_cost_usd"] == pytest.approx(expect_max)
+
+
+def _before_decision(monkeypatch: pytest.MonkeyPatch, act: Callable[[bytes], None]) -> None:
+    """Run ``act`` between the lookup of a request and its decision.
+
+    A replaced ``evaluate`` decides, but for an estimate the built-in guard does.
+    """
+    evaluate, admit_final = guard.evaluate, guard.admit_final
+
+    def replaced(body: bytes, *args: Any, **kwargs: Any) -> Any:
+        act(body)
+        return evaluate(body, *args, **kwargs)
+
+    def built_in(ctx: Any, body: bytes, *args: Any, **kwargs: Any) -> Any:
+        act(body)
+        return admit_final(ctx, body, *args, **kwargs)
+
+    monkeypatch.setattr(guard, "evaluate", replaced)
+    monkeypatch.setattr(guard, "admit_final", built_in)
 
 
 # ---------------------------------------------------------------------------
@@ -1253,9 +1277,7 @@ def test_dr2_r4_directives_change_no_newer_hold_or_grant(
     approvals = ContextApprovals(str(r.dir / "guard.db"))
     key = scope_key("sess-limits", "gpt-4o", {})
 
-    orig_eval = guard.evaluate
-
-    def wrapped_eval(body: bytes, *args: Any, **kwargs: Any) -> Any:
+    def race(body: bytes) -> None:
         if race_state["armed"] and not race_state["fired"] and body == held_payload:
             race_state["fired"] = True
             err_holder: list[dict[str, Any]] = []
@@ -1286,9 +1308,8 @@ def test_dr2_r4_directives_change_no_newer_hold_or_grant(
             )
             assert approvals.active(key)
             created_hold.append(err_holder[0])
-        return orig_eval(body, *args, **kwargs)
 
-    monkeypatch.setattr(guard, "evaluate", wrapped_eval)
+    _before_decision(monkeypatch, race)
     race_state["armed"] = True
     reply = _request(
         messages=[
@@ -2743,10 +2764,9 @@ def test_dr2_r11_p1_concurrent_cancel_preserves_estimate_and_ceiling_constraints
     # Raise context threshold to 50% so the merged request would pass without the constraint.
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
 
-    orig_eval = guard.evaluate
     race = {"armed": False, "fired": False, "cancel_status": 0}
 
-    def racing_eval(body, model, session_id, headers=None, **kwargs):
+    def cancel_first(_body: bytes) -> None:
         if race["armed"] and not race["fired"]:
             race["fired"] = True
             cancel_resp: list[Any] = []
@@ -2761,9 +2781,8 @@ def test_dr2_r11_p1_concurrent_cancel_preserves_estimate_and_ceiling_constraints
             t.join(timeout=15)
             assert cancel_resp, "concurrent cancel did not complete"
             race["cancel_status"] = cancel_resp[0].status_code
-        return orig_eval(body, model, session_id, headers, **kwargs)
 
-    monkeypatch.setattr(guard, "evaluate", racing_eval)
+    _before_decision(monkeypatch, cancel_first)
 
     race["armed"] = True
     merged = _merged_blocks_request(
@@ -3176,10 +3195,9 @@ def test_dr2_r12_p2_spent_allow_once_preserves_carried_estimate_and_ceiling(
     # Raise threshold to 50% so the merged request would pass if constraints were erased.
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
 
-    orig_eval = guard.evaluate
     race = {"armed": False, "fired": False, "cancel_status": 0}
 
-    def racing_eval(body, model, session_id, headers=None, **kwargs):
+    def cancel_first(_body: bytes) -> None:
         if race["armed"] and not race["fired"]:
             race["fired"] = True
             cancel_resp: list[Any] = []
@@ -3194,9 +3212,8 @@ def test_dr2_r12_p2_spent_allow_once_preserves_carried_estimate_and_ceiling(
             t.join(timeout=15)
             assert cancel_resp
             race["cancel_status"] = cancel_resp[0].status_code
-        return orig_eval(body, model, session_id, headers, **kwargs)
 
-    monkeypatch.setattr(guard, "evaluate", racing_eval)
+    _before_decision(monkeypatch, cancel_first)
 
     race["armed"] = True
     merged = _merged_blocks_request(
@@ -3464,13 +3481,9 @@ def test_dr2_r12_p6_expired_merged_estimate_only_skips_premature_reroute_handoff
     assert r.sent == []
     assert r.handoffs == []
     assert r.rows("budget_reservations", "status") == []
-    if evaluator in ("default", "wrapped"):
-        assert resp.status_code == 200
-        assert resp.headers.get("X-TokenPak-Guard") == "estimate"
-    else:
-        error = _error(resp)
-        assert error["type"] == SOFT
-        assert error["reason"] == "session_cumulative_cost_exceeded"
+    # The built-in guard answers it, also for an evaluator that would send it.
+    assert resp.status_code == 200
+    assert resp.headers.get("X-TokenPak-Guard") == "estimate"
 
 
 # ---------------------------------------------------------------------------
@@ -4037,17 +4050,11 @@ def test_dr2_r15_p1_model_switch_preserves_final_model_estimate_and_verification
         model="gpt-4o-mini",
     )
     resp = r.post(merged)
-    if evaluator == "wrapped":
-        assert resp.status_code == 200
-        assert resp.headers.get("X-TokenPak-Guard") == "estimate"
-        assert r.sent == []
-        assert sorted(r.holds) == ["pending", "pending"]
-    else:
-        assert resp.status_code == 200
-        assert len(r.sent) == 1
-        assert b"[TPK:" not in r.sent[0]
-        assert b"[TIP:" not in r.sent[0]
-        assert (b"[VAULT_CTX] " in r.sent[0]) == (evaluator == "passthrough-prefix")
+    # The built-in guard answers it, also for an evaluator that would send it.
+    assert resp.status_code == 200
+    assert resp.headers.get("X-TokenPak-Guard") == "estimate"
+    assert r.sent == []
+    assert sorted(r.holds) == ["pending", "pending"]
 
 
 @pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])

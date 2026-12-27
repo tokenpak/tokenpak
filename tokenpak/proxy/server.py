@@ -5421,6 +5421,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     for name, value in _merge_repeated_header_items(self.headers)
                     if not (name.lower() == "authorization" and _is_proxy_credential(value))
                 }
+                drop_google_key(_router_headers, target_url)  # As for the plan.
                 # A replay has the headers of the held request again. Only when they
                 # select in another way than the approval is there a second lookup.
                 if _pre_router_resolved and (
