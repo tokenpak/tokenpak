@@ -22,12 +22,16 @@ from __future__ import annotations
 import re
 import sys
 from dataclasses import dataclass
+from functools import lru_cache
 
 SALT = "tokenpak:"
 
 _WORD = re.compile(r"[A-Za-z][A-Za-z0-9]*")
 
 
+# The files repeat few words many times. Without the cache a scan of all of them
+# took over 30 seconds on a slow machine.
+@lru_cache(maxsize=1 << 18)
 def term_hash(word: str) -> str:
     """FNV-1a (32-bit) over the salted, lower-cased word, as 8 hex digits."""
     h = 0x811C9DC5
