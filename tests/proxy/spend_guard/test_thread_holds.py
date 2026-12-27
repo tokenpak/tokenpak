@@ -47,6 +47,7 @@ class _Client:
     def __init__(self, rig: _Rig, kind: str) -> None:
         self.rig, self.kind = rig, kind
         self.session = LEAD  # The thread of a lead has the id of its session.
+        self.http = httpx.Client(proxy=f"http://127.0.0.1:{rig.proxy.port}", timeout=30)
 
     def body(self, text: str, large: str = "") -> dict[str, Any]:
         """A request with this newest text, and with ``large`` one that is held."""
@@ -79,12 +80,11 @@ class _Client:
     def post(self, body: dict[str, Any], headers: list[tuple[str, str]]) -> httpx.Response:
         paths = {"codex_responses": "/v1/responses", "claude": "/v1/messages"}
         path = paths.get(self.kind, "/v1/chat/completions")
-        with httpx.Client(proxy=f"http://127.0.0.1:{self.rig.proxy.port}", timeout=30) as client:
-            return client.post(
-                f"http://127.0.0.1:{self.rig.upstream.server_address[1]}{path}",
-                json=body,
-                headers=[("Authorization", "Bearer " + "sk-" + "test"), *headers],
-            )
+        return self.http.post(
+            f"http://127.0.0.1:{self.rig.upstream.server_address[1]}{path}",
+            json=body,
+            headers=[("Authorization", "Bearer " + "sk-" + "test"), *headers],
+        )
 
     def ask(self, agent: str, text: str, large: str = "") -> httpx.Response:
         return self.post(self.body(text, large), self.headers(agent))
@@ -132,6 +132,7 @@ def client(tmp_path, monkeypatch: pytest.MonkeyPatch, reservations: str):
     monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
     made: list[_Rig] = []
+    clients: list[_Client] = []
 
     def make(kind: str, published: str = "") -> _Client:
         """With ``published``, the agents go on in this session of TokenPak 1.38.0."""
@@ -147,10 +148,13 @@ def client(tmp_path, monkeypatch: pytest.MonkeyPatch, reservations: str):
                 conn.commit()
         made.append(_Rig(tmp_path))
         c = _Client(made[-1], kind)
+        clients.append(c)
         c.session = published or LEAD
         return c
 
     yield make
+    for c in clients:
+        c.http.close()
     for rig in made:
         rig.close()
 
@@ -452,23 +456,129 @@ def test_the_lead_answers_its_own_hold_and_not_a_newer_unnamed_one(client, text,
     assert (len(c.sent), c.status()) == (before + 1, {own: ends, unnamed: "consumed"})
 
 
+#: What a Codex request has behind the user text when a tool loop goes on.
+TOOL = [
+    {"type": "function_call", "call_id": "c1", "name": "inspect", "arguments": "{}"},
+    {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+]
+
+
+@pytest.mark.parametrize("tool", [[], TOOL], ids=["text", "tool_result"])
 @pytest.mark.parametrize("large", ["", "big"], ids=["small", "large"])
 @pytest.mark.parametrize(
     "text",
     ["[TPK: allow=session]", "[TPK: allow=15m] go", "[TPK: bypass]", "[TPK: allow=once] Do this"],
 )
-def test_an_unnamed_approval_waits_until_the_named_hold_has_its_answer(client, text, large):
+def test_an_unnamed_approval_waits_until_the_named_hold_has_its_answer(client, text, large, tool):
     """It can be for the named hold, so it opens no grant and sends nothing."""
     c = client("codex_responses")
     held = c.hold(LEAD)
     before = _rows(c)
-    error = _error(c.post(c.body(text, large=large), c.named()))
+    body = c.body(text, large=large)
+    body["input"] += tool
+    error = _error(c.post(body, c.named()))
     assert error["reason"] == "reply_target_uncertain"
     assert "answer yes or no in the thread" in error["message"]
     assert (c.sent, _rows(c)) == ([], before)
     assert c.answer(LEAD, "no").status_code == 200
-    assert c.post(c.body(text, large=large), c.named()).status_code == 200
+    assert c.post(body, c.named()).status_code == 200
     assert (len(c.sent), c.status()) == (1, {held: "discarded"})
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["live", "late"])
+@pytest.mark.parametrize(
+    "text", [ALLOW, "[TPK: allow=session max=1k_tokens] go", "[TPK: bypass] go", MAX]
+)
+def test_an_accepted_unnamed_tool_loop_goes_on_beside_a_named_hold(client, text, late):
+    """Its directive came before the hold, so it is no answer to it.
+
+    The hold is above the ceiling of the session grant, so it ended that grant.
+    """
+    c = client("codex_responses")
+    body = c.body(text)
+    assert c.post(body, c.named()).status_code == 200
+    held = c.hold(LEAD)
+    if late:
+        c.expire()
+    before = _rows(c)
+    body["input"] += TOOL
+    assert c.post(body, c.named()).status_code == 200
+    assert (len(c.sent), _rows(c)) == (2, before)
+    assert c.answer(LEAD, "yes").status_code == 200
+    assert c.status() == {held: "consumed"}
+
+
+@pytest.mark.parametrize("tool", [[], TOOL], ids=["text", "tool_result"])
+@pytest.mark.parametrize(
+    "text",
+    ["[TPK: max=30k_tokens] Do this", "[TPK: allow=session estimate=on] go"],
+    ids=["max", "estimate"],
+)
+def test_an_unnamed_limit_or_estimate_is_no_answer_to_a_named_hold(client, text, tool):
+    """A limit approves only its own request, and an estimate approves nothing."""
+    c = client("codex_responses")
+    held = c.hold(LEAD)
+    before = _rows(c)
+    body = c.body(text)
+    body["input"] += tool
+    assert c.post(body, c.named()).status_code == 200
+    assert "Question" not in "".join(c.sent)
+    assert (len(c.sent), c.status()) == (int("max" in text), {held: "pending"})
+    assert "max" in text or _rows(c) == before
+    assert c.answer(LEAD, "yes").status_code == 200
+    assert "Question of lead" in c.sent[-1] and c.status() == {held: "consumed"}
+
+
+#: The first answer of a client without threads, and whether its hold had ended.
+FIRST = [("yes", False), ("yes", True), ("[TPK: allow=once] yes", True), (ALLOW, True)]
+#: How many records its two answers leave, by the second answer and in the order of
+#: FIRST. Measured before a hold had a thread, which must change nothing here.
+RECORDS = {
+    "yes": (4, 5, 9, 9),
+    "[TPK: allow=once] yes": (9, 10, 7, 12),
+    "[TPK: allow=session] yes": (10, 11, 13, 13),
+    "[TPK: bypass] yes": (9, 10, 12, 12),
+    "[TPK: max=30k_tokens] yes": (9, 10, 12, 12),
+    "ok": (6, 7, 9, 9),
+    "no": (5, 6, 8, 8),
+    ALLOW: (9, 10, 12, 7),
+}
+
+
+@pytest.mark.parametrize("kind", CLIENTS)
+@pytest.mark.parametrize("late", [False, True], ids=["live", "late"])
+@pytest.mark.parametrize("n", range(len(FIRST)), ids=["yes", "late_yes", "allow_yes", "allow_go"])
+def test_a_client_without_threads_can_answer_its_next_question(client, kind, n, late):
+    """Only the same text again is a used reply."""
+    c = client(kind)
+    first, ended = FIRST[n]
+    records = 0
+    for second, counts in RECORDS.items():
+        session = f"s{list(RECORDS).index(second)}"
+        name = "X-Claude-Code-Session-Id" if kind == "claude" else "session-id"
+
+        def send(text: str, large: str = "") -> httpx.Response:
+            return c.post(c.body(text, large), [(name, session)])
+
+        one = _error(send("Question one", "one"))["pending_id"]
+        if ended:
+            c.expire()
+        assert send(first).status_code == 200
+        two = _error(send("Question two", "two"))["pending_id"]
+        if late:
+            c.expire()
+        sent, used = len(c.sent), second == first
+        response = send(second)
+        assert response.status_code == (402 if used and not late else 200), second
+        waits = "discarded" if late else "pending"
+        ends = waits if used else "discarded" if second == "no" else "consumed"
+        assert (c.status()[one], c.status()[two]) == ("consumed", ends), second
+        released = [] if second == "no" or (used and not late) else [not late]
+        assert ["Question two" in raw for raw in c.sent[sent:]] == released, second
+        extra = int(late and second in ("yes", "ok") and not used)
+        stored = len(_rows(c)[2])
+        assert stored - records == counts[n] + extra, second
+        records = stored
 
 
 def test_an_estimate_of_a_sub_agent_changes_no_hold(client):
