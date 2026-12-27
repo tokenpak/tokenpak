@@ -54,7 +54,7 @@ _MORE: dict[str, object] = {
     "reroute.enabled": True,
     "reroute.handoff_compression_ratio": 0.08,
     "reroute.handoff_dir": "",
-    "reroute.handoff_mode": "advise",
+    "reroute.handoff_mode": None,
     "reroute.horizon_turns": 6,
     "reroute.max_handoff_tokens": 2500,
     "reroute.min_handoff_tokens": 400,

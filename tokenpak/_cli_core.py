@@ -878,14 +878,11 @@ def _preserved_profile_sections(existing: Path | None) -> tuple[JsonObject, Json
 
 
 def _handoff_preference(existing: Path | None) -> JsonObject:
-    """The ``reroute`` settings to write: ``confirm`` for a new setup, else what is there.
-
-    The written value is also the mark of a new setup. An existing file without one stays so.
-    """
+    """The ``reroute`` settings to keep of the *existing* file."""
     from tokenpak.core.config_loader import read_file
 
     if existing is None:
-        return {"handoff_mode": "confirm"}
+        return {}
     try:
         section = read_file(existing).get("reroute")
     except (OSError, ValueError):
