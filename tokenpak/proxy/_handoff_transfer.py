@@ -60,6 +60,7 @@ from tokenpak.proxy._handoff_check import (
     write_private_text,
 )
 from tokenpak.proxy.reroute import (
+    RerouteConfig,
     TopicDriftResult,
     build_reroute_handoff_pak,
     compute_topic_drift,
@@ -348,10 +349,14 @@ def compute_seed_digest(
     return hashlib.sha256(_canonical_json(material).encode("utf-8")).hexdigest()
 
 
+def _transfer_folder(cfg: RerouteConfig) -> Path:
+    return cfg.resolved_handoff_dir() / "transfers"
+
+
 def _resolve_transfer_dir(transfer_dir: Optional[str | Path] = None) -> Path:
     if transfer_dir is not None:
         return Path(transfer_dir)
-    return load_reroute_config().resolved_handoff_dir() / "transfers"
+    return _transfer_folder(load_reroute_config())
 
 
 def _hold_file_key(hold_id: str) -> str:
@@ -459,7 +464,8 @@ def remove_ended_stages(
     folder = _resolve_transfer_dir(transfer_dir)
     if not folder.is_dir():
         return
-    if transfer_dir is None:  # In a folder of the user, a name does not prove whose file it is.
+    # In a folder of the user, a name does not prove whose file it is.
+    if os.path.realpath(folder) == os.path.realpath(_resolve_transfer_dir()):
         remove_stale_files(folder)
     store = PendingStore(audit_db_path)
     fingerprint = _store_fingerprint(store.path)

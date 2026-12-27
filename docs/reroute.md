@@ -72,9 +72,9 @@ Environment variable overrides:
 - `tokenpak setup` and `tokenpak init` write `confirm` only if there is no configuration file yet. An existing file keeps its value, or has none.
 - A value that is not known is an error in `tokenpak config validate`. The proxy then uses `advise`.
 - `tokenpak reroute status` shows which preference applies and why.
-- TokenPak starts no client and sends nothing by itself. The one confirmation is the command that you run, see [Move a held request into a new session](#move-a-held-request-into-a-new-session).
+- TokenPak starts no client and sends nothing by itself. The commands name the database and the handoff folder of the proxy, so they work in each terminal. The one confirmation is the command that you run, see [Move a held request into a new session](#move-a-held-request-into-a-new-session).
 
-The `402` never repeats text of your request. For a held request above 2 MB it has only the preview command. If the forecast fails, or if the credential check refuses the handoff, the answer stays as it is without a preference. If your request had `[TPK: reroute=skip]`, TokenPak does not recommend a new session for it.
+The `402` never repeats text of your request. For a held request above 2 MB it has only the preview command, because TokenPak then makes no forecast. The limit covers the forecast only: the hold and the preview still read the whole request. When `reroute.mode: enforce` pauses a request, the answer keeps its own two choices and offers no transfer. If the forecast fails, or if the credential check refuses the handoff, the answer stays as it is without a preference. If your request had `[TPK: reroute=skip]`, TokenPak does not recommend a new session for it.
 
 ---
 
@@ -139,7 +139,7 @@ The confirm closes the hold, so the old request can no longer be sent, and print
 - **The same request again.** If the old session sends the full request again after a transfer, it gets a new hold and a new question. A `yes` to it can repeat work that has moved.
 - **An older version.** It does not send a transferred request either.
 
-A confirmed handoff stays in `transfers` in the folder of the checked handoffs until you delete it. If a confirm stops before it closes the hold, the hold stays open and a file with the handoff text can stay. A later confirm removes that file after the proxy has recorded the end of its hold. It removes only a file that TokenPak made under that exact name, never a copy. In a folder of `--transfer-dir`, an unfinished file `.tpk-handoff-*.tmp` stays until you delete it.
+A confirmed handoff stays in `transfers` in the folder of the checked handoffs until you delete it. If a confirm stops before it closes the hold, the hold stays open and a file with the handoff text can stay. A later confirm removes that file after the proxy has recorded the end of its hold. It removes only a file that TokenPak made under that exact name, never a copy. If `--transfer-dir` names another folder than the one in your settings, an unfinished file `.tpk-handoff-*.tmp` stays until you delete it.
 
 ---
 

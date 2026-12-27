@@ -7,8 +7,10 @@ import json
 import os
 import shlex
 import sqlite3
+import time
 from types import SimpleNamespace
 
+import httpx
 import pytest
 import yaml
 
@@ -20,7 +22,7 @@ from tests.proxy.test_handoff_transfer import (
     _large_request,
     guarded_loopback_proxy,  # noqa: F401
 )
-from tests.proxy.test_transfer_cli import NO_TASK
+from tests.proxy.test_transfer_cli import NO_TASK, ask
 from tokenpak._cli_core import build_parser
 from tokenpak.config import check
 from tokenpak.core._handoff_mode import HANDOFF_VARIABLE, resolve_handoff_mode
@@ -191,11 +193,12 @@ def proxy(guarded_loopback_proxy, tmp_path):  # noqa: F811
     return server
 
 
-def run_command(line, capsys, transfers=None):
+def run_command(line, capsys):
     words = shlex.split(line, posix=os.name != "nt")
+    if os.name == "nt":
+        words = [word.strip("'") for word in words]
     assert words[:3] == ["tokenpak", "reroute", "transfer"]
-    more = ("--transfer-dir", str(transfers)) if transfers else ()
-    args = build_parser().parse_args([*words[1:], *more])
+    args = build_parser().parse_args(words[1:])
     capsys.readouterr()
     code = args.func(args)
     return SimpleNamespace(code=code, **capsys.readouterr()._asdict())
@@ -231,12 +234,12 @@ def test_reroute_off_wins(proxy, value):
     assert not set(NEW) & set(error) and "reroute transfer" not in error["message"]
 
 
-def check_choices(error, *, once="yes"):
+def check_choices(error):
     """Structured output and plain text offer the same three actions."""
     send, cancel, fresh = error["actions"]
-    assert (send["reply"], cancel["reply"], fresh["id"]) == (once, "no", "reroute")
+    assert (send["reply"], cancel["reply"], fresh["id"]) == ("yes", "no", "reroute")
     message = error["message"]
-    assert f"'{once}'" in message and "'no'" in message
+    assert "yes" in message and "'no'" in message
     assert fresh["preview_command"] in message
     assert ("command" in fresh) is ("--confirm" in message)
     if "command" in fresh:
@@ -266,7 +269,7 @@ def test_advise_offers_a_preview_only(proxy, capsys, monkeypatch, value):
 
 
 @pytest.mark.parametrize("value", ["confirm", "auto"])
-def test_one_confirmation_starts_the_transfer(proxy, capsys, value):
+def test_one_confirmation_starts_the_transfer(proxy, capsys, tmp_path, value):
     error, _raw = proxy.hold(handoff_mode=value)
     hold_id = error["pending_id"]
     fresh = check_choices(error)
@@ -277,12 +280,125 @@ def test_one_confirmation_starts_the_transfer(proxy, capsys, value):
     # The answer itself did nothing.
     assert _hold_row(proxy.audit_db, hold_id)["status"] == "pending"
     assert proxy.received == [] and _approval_count(proxy.audit_db) == 0
-    assert not proxy.transfer_dir.exists()
+    transfers = tmp_path / "home" / "paks" / "handoffs" / "checked" / "transfers"
+    assert not transfers.exists()
 
-    done = run_command(fresh["command"], capsys, proxy.transfer_dir)
+    done = run_command(fresh["command"], capsys)
     assert done.code == 0 and TASK in done.out
     assert _hold_row(proxy.audit_db, hold_id)["status"] == "transferred"
+    assert proxy.received == [] and len(list(transfers.glob("transfer_*"))) == 2
+
+
+@pytest.mark.parametrize("source", ["home", "relative config", "variables"])
+@pytest.mark.parametrize("terminal", ["bare", "another home"])
+def test_a_command_works_in_another_terminal(
+    forwarding_proxy, tmp_path, monkeypatch, capsys, source, terminal
+):
+    """The command finds the hold of the proxy, and the companion finds the handoff."""
+    project, elsewhere = tmp_path / "the project", tmp_path / "elsewhere"
+    project.mkdir()
+    elsewhere.mkdir()
+    guard = {"block_cost_usd": 0.05, "warn_cost_usd": 0.01, "hard_block_cost_usd": 100.0}
+    section = {"handoff_mode": "confirm"}
+    own = {"TOKENPAK_HOME": str(project / "home")}
+    if source == "relative config":
+        guard["audit_db_path"], section["handoff_dir"] = "guard.db", "handoffs"
+    elif source == "variables":
+        own["TOKENPAK_GUARD_AUDIT_DB"] = str(project / "guard.db")
+        own["TOKENPAK_REROUTE_HANDOFF_DIR"] = str(project / "handoffs")
+    path = project / "home" / "config.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"spend_guard": guard, "reroute": section}), encoding="utf-8")
+    own["TOKENPAK_CONFIG"] = str(path)
+    monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "0")
+
+    with monkeypatch.context() as here:
+        for name, value in own.items():
+            here.setenv(name, value)
+        here.chdir(project)
+        server = forwarding_proxy()
+        server.start(blocking=False)
+        try:
+            # A guard that lets the request go must not reach a provider.
+            server._connection_pool._make_client = lambda: 1 / 0
+            post = f"http://127.0.0.1:{server.port}/v1/messages"
+            with httpx.Client(trust_env=False) as client:
+                headers = {"x-api-key": "test-key", "X-Claude-Code-Session-Id": "source"}
+                answer = client.post(post, json=_large_request(), headers=headers, timeout=30)
+        finally:
+            server.stop()
+    assert answer.status_code == 402, answer.text
+    error = answer.json()["error"]
+    fresh = check_choices(error)
+
+    with monkeypatch.context() as there:
+        for name in (*own, "TOKENPAK_GUARD_AUDIT_DB", "TOKENPAK_SPEND_GUARD_AUDIT_DB"):
+            there.delenv(name, raising=False)
+        user = elsewhere / "user"
+        user.mkdir()
+        for name in ("HOME", "USERPROFILE"):
+            there.setenv(name, str(user))
+        if terminal == "another home":
+            there.setenv("TOKENPAK_HOME", str(elsewhere / "home"))
+            there.setenv("TOKENPAK_REROUTE_HANDOFF_DIR", str(elsewhere / "handoffs"))
+        there.chdir(elsewhere)
+        looked = run_command(fresh["preview_command"], capsys)
+        assert looked.code == 0 and TASK in looked.out
+        done = run_command(fresh["command"], capsys)
+        assert done.code == 0 and TASK in done.out
+        # The command that shows it again names both places too.
+        (again,) = [line for line in done.out.splitlines() if line.endswith("--retrieve")]
+        again = again[again.index("tokenpak reroute") :]
+        assert TASK in run_command(again, capsys).out
+
+    with monkeypatch.context() as here:
+        for name, value in own.items():
+            here.setenv(name, value)
+        here.chdir(project)
+        assert TASK in ask(error["pending_id"])
+
+
+def test_a_confirm_in_the_named_folder_of_the_proxy_removes_unfinished_files(
+    proxy, tmp_path, capsys
+):
+    """The name of the folder in the command does not make it a folder of the user."""
+    error, _raw = proxy.hold(handoff_mode="confirm")
+    folder = tmp_path / "home" / "paks" / "handoffs" / "checked" / "transfers"
+    folder.mkdir(parents=True)
+    left = folder / ".tpk-handoff-original.tmp"
+    left.write_text("text of a task")
+    os.utime(left, (1, 1))
+    command = check_choices(error)["command"]
+    assert str(folder) in command
+    assert run_command(command, capsys).code == 0 and not left.exists()
+
+
+def test_a_new_hold_after_a_late_approval_names_each_choice(proxy):
+    first, _raw = proxy.hold(handoff_mode="advise")
+    with sqlite3.connect(proxy.audit_db) as conn:
+        conn.execute("UPDATE pending_requests SET expires_at = ?", (time.time() - 60,))
+    late = _large_request()
+    held = late["messages"][-1]["content"]
+    text = [held, "grown context " * 60_000, "yes"]
+    late["messages"][-1]["content"] = [{"type": "text", "text": part} for part in text]
+    for again in (False, True):
+        error, _raw = proxy.hold(late)
+        assert again or error["reason"] == "earlier_hold_expired"
+        assert error["pending_id"] != first["pending_id"]
+        check_choices(error)
     assert proxy.received == []
+
+
+def test_an_offer_makes_no_database(proxy, tmp_path, monkeypatch):
+    """Also not when the settings now name another one. The answer then stays as it was."""
+    proxy.configure(handoff_mode="advise")
+    other = tmp_path / "other" / "guard.db"
+    other.parent.mkdir()
+    monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", str(other))
+    plain = json.dumps({"error": {"message": "m", "requires_approval": True}}).encode()
+    outcome = GuardOutcome("block", response_body=plain, http_status=402, pending_id="tpg_1")
+    assert held_route._with_handoff(outcome) is outcome
+    assert not list(other.parent.iterdir())
 
 
 @pytest.mark.parametrize("value", ["advise", "confirm", "auto"])
@@ -341,17 +457,16 @@ def test_a_failure_keeps_the_answer_of_today(proxy, monkeypatch, failure):
     assert AWS_FAKE.encode() not in raw
 
 
-def test_the_enforced_pause_of_a_held_request(proxy, capsys):
+def test_the_enforced_pause_of_a_held_request_offers_no_transfer(proxy):
     error, _raw = proxy.hold(mode="advise", handoff_mode="confirm")
     proxy.configure(mode="enforce", handoff_mode="confirm")
     answer = proxy.say("yes")
     paused = json.loads(answer.body)["error"]
     assert answer.status == 402 and paused["type"] == "tokenpak_reroute_recommended"
-    combined = "[TPK: allow=once reroute=skip] continue"
-    fresh = check_choices({**paused, "topic_drift": {}}, once=combined)
+    assert not set(NEW) & set(paused) and "reroute transfer" not in paused["message"]
+    assert "[TPK: allow=once reroute=skip] continue" in paused["message"]
     assert paused["seed_prompt"] is None and proxy.received == []
-    assert run_command(fresh["command"], capsys, proxy.transfer_dir).code == 0
-    assert _hold_row(proxy.audit_db, error["pending_id"])["status"] == "transferred"
+    assert _hold_row(proxy.audit_db, error["pending_id"])["status"] == "pending"
 
 
 @pytest.mark.parametrize("value", [None, "confirm"])
