@@ -41,7 +41,7 @@ _CLEAR = (
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS task_capture_streams (
         stream TEXT PRIMARY KEY, key_check TEXT NOT NULL, cursor INTEGER NOT NULL,
-        enrolled_at INTEGER, checked_at REAL, version TEXT
+        enrolled_at INTEGER, ends_at INTEGER, checked_at REAL, version TEXT
     )""",
     """CREATE TABLE IF NOT EXISTS task_capture_events (
         stream TEXT NOT NULL, event TEXT NOT NULL, native_id TEXT, revision TEXT,
@@ -144,13 +144,18 @@ def _enrolled(db: sqlite3.Connection) -> bool:
     return db.execute(sql).fetchone() is not None
 
 
+def _active(row: sqlite3.Row | None, now: float) -> bool:
+    return row is not None and row["ends_at"] is not None and now < row["ends_at"]
+
+
 def _truncate(path: Path) -> bool:
     """Whether the write-ahead log, which can hold removed bytes, is empty now."""
-    with closing(_sqlite.connect(path.resolve(strict=True), wait_ms=1000)) as db:
-        try:
+    try:
+        uri = f"{path.resolve(strict=True).as_uri()}?mode=rw"
+        with closing(_sqlite.connect(uri, wait_ms=100, uri=True)) as db:
             return db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
-        except sqlite3.OperationalError:
-            return False
+    except (OSError, sqlite3.DatabaseError):  # The transaction before it is committed.
+        return False
 
 
 def remove(path: Path, stream: str | None = None, *, store_id: str | None = None) -> bool:
@@ -161,21 +166,27 @@ def remove(path: Path, stream: str | None = None, *, store_id: str | None = None
     """
     if stream is not None:
         _event_id(stream)
-    with _transaction(path, create=False, expected_store_id=store_id) as db:
+    with _transaction(path, create=False, expected_store_id=store_id, wal=False) as db:
         if not _enrolled(db):
             return True
         db.execute("PRAGMA secure_delete=ON").fetchall()
         db.execute(_CLEAR + "(? IS NULL OR stream=?)", (stream, stream))
         db.execute(
-            "UPDATE task_capture_streams SET enrolled_at=NULL,checked_at=NULL,version=NULL "
-            "WHERE ? IS NULL OR stream=?",
+            "UPDATE task_capture_streams SET enrolled_at=NULL,ends_at=NULL,checked_at=NULL,"
+            "version=NULL WHERE ? IS NULL OR stream=?",
             (stream, stream),
         )
     return _truncate(path)
 
 
 class TaskCapture:
-    """The references of one source, for the actor that the mailbox is bound to."""
+    """The references of one source, for the actor that the mailbox is bound to.
+
+    After each call, ``cleaned`` is what :func:`remove` returns: False means that a
+    reader holds old pages, which can have expired references. Each call tries again.
+    """
+
+    cleaned: bool | None = None
 
     def __init__(self, mailbox: TaskMailbox, source: CaptureSource, key: bytes) -> None:
         self.stream = stream_id(key, mailbox._task, mailbox._actor, source)
@@ -184,12 +195,19 @@ class TaskCapture:
         self._mailbox, self._source, self._key = mailbox, source, key
         self._key_check = _digest(key, "check")
 
-    def _run(self, operation: Callable[..., _T], *, enroll: bool = False) -> _T:
-        box, swept = self._mailbox, 0
+    def _run(
+        self,
+        operation: Callable[..., _T],
+        load: Callable[[sqlite3.Connection], _T] | None = None,
+        *,
+        enroll: bool = False,
+    ) -> _T:
+        """Run *operation* between two checks, and *load* after the second one."""
+        box, self.cleaned = self._mailbox, None
+        path, store = box._path, box._store_id
 
         def checked(check: Callable[[], tuple[float, int]]) -> _T:
-            nonlocal swept
-            with _transaction(box._path, create=False, expected_store_id=box._store_id) as db:
+            with _transaction(path, create=False, expected_store_id=store, wal=False) as db:
                 now, until = check()  # The wait for the lock can be long.
                 if enroll:
                     for statement in _SCHEMA:
@@ -202,45 +220,58 @@ class TaskCapture:
                     raise CaptureKeyError("Capture key does not match")
                 own = "SELECT * FROM task_capture_streams WHERE stream=?"
                 row = db.execute(own, (self.stream,)).fetchone()
-                active = row is not None and row["enrolled_at"] is not None
-                if not active and not enroll:
+                if row is not None and row["checked_at"] is not None:
+                    if now < row["checked_at"] or box._version < int(row["version"]):
+                        raise PermissionError("Clock or policy is older than the last use")
+                if not enroll and not _active(row, now):
                     raise PermissionError("Source not enrolled")
-                if active and (now < row["checked_at"] or box._version < int(row["version"])):
-                    raise PermissionError("Clock or policy is older than the last use")
-                swept = db.execute(_CLEAR + "expires_at<=?", (now,)).rowcount
                 result = operation(db, row, now, until)
-                db.execute(
-                    "UPDATE task_capture_streams SET checked_at=?,version=? WHERE stream=?",
-                    (now, str(box._version), self.stream),
-                )
-                check()  # The last step before the commit.
-                return result
+                self._limit(db, *check())
+                return result if load is None else load(db)
 
         result = box.session._capture(self._source.source_id, checked)
-        if swept:
-            _truncate(box._path)
+        self.cleaned = _truncate(path)
         return result
+
+    def _limit(self, db: sqlite3.Connection, now: float, until: int) -> None:
+        """Apply the last check: no end moves later, and what has ended is cleared."""
+        db.execute(
+            "UPDATE task_capture_streams SET checked_at=?,version=?,ends_at=min(ends_at,?) "
+            "WHERE stream=?",
+            (now, str(self._mailbox._version), until, self.stream),
+        )
+        own = "SELECT * FROM task_capture_streams WHERE stream=?"
+        row = db.execute(own, (self.stream,)).fetchone()
+        if not _active(row, now):
+            raise PermissionError("Source not enrolled")
+        db.execute(
+            "UPDATE task_capture_events SET expires_at=? WHERE stream=? AND expires_at>?",
+            (row["ends_at"], self.stream, row["ends_at"]),
+        )
+        db.execute(_CLEAR + "expires_at<=?", (now,))
 
     def enroll(self, start: int) -> int:
         """Start at *start*, the present end of the source. Return the cursor.
 
-        A source that is enrolled keeps its cursor. After a removal, the start cannot
-        be before the saved cursor.
+        An enrollment ends with the permission that it had, also if a new one follows.
+        Before that end, this call adopts a longer permission and keeps the cursor.
+        After it, or after a removal, the start cannot be before the saved cursor.
         """
         _number(start)
 
-        def save(db: sqlite3.Connection, row: sqlite3.Row | None, now: float, _) -> int:
-            if row is not None and row["enrolled_at"] is not None:
-                return row["cursor"]
-            if row is not None and start < row["cursor"]:
+        def save(db: sqlite3.Connection, row: sqlite3.Row | None, now: float, until: int) -> int:
+            position, since = start, int(now)
+            if row is not None and _active(row, now):
+                position, since = row["cursor"], row["enrolled_at"]
+            elif row is not None and start < row["cursor"]:
                 raise ValueError("Enrollment cannot start before the saved cursor")
             db.execute(
-                "INSERT INTO task_capture_streams(stream,key_check,cursor,enrolled_at) "
-                "VALUES (?,?,?,?) ON CONFLICT(stream) DO UPDATE SET "
-                "cursor=excluded.cursor,enrolled_at=excluded.enrolled_at",
-                (self.stream, self._key_check, start, int(now)),
+                "INSERT INTO task_capture_streams(stream,key_check,cursor,enrolled_at,ends_at) "
+                "VALUES (?,?,?,?,?) ON CONFLICT(stream) DO UPDATE SET cursor=excluded.cursor,"
+                "enrolled_at=excluded.enrolled_at,ends_at=excluded.ends_at",
+                (self.stream, self._key_check, position, since, until),
             )
-            return start
+            return position
 
         return self._run(save, enroll=True)
 
@@ -264,7 +295,7 @@ class TaskCapture:
         if following <= expected:
             raise ValueError("The cursor must advance")
 
-        def save(db: sqlite3.Connection, row: sqlite3.Row, now: float, until: int) -> int:
+        def save(db: sqlite3.Connection, row: sqlite3.Row, now: float, _: int) -> int:
             repeated = row["cursor"] >= following
             if not repeated and row["cursor"] != expected:
                 raise ValueError("Cursor does not match")
@@ -284,7 +315,7 @@ class TaskCapture:
                 db.execute(
                     f"INSERT INTO task_capture_events(stream,event,expires_at,{_FIELDS}) "
                     f"VALUES (?,?,?{',?' * len(fields)})",
-                    (self.stream, event, min(int(now) + _KEPT_SECONDS, until), *fields),
+                    (self.stream, event, int(now) + _KEPT_SECONDS, *fields),
                 )
             if not repeated:
                 move = "UPDATE task_capture_streams SET cursor=? WHERE stream=?"
@@ -298,16 +329,19 @@ class TaskCapture:
         _number(after)
         _limit(limit)
 
-        def load(db: sqlite3.Connection, *_: object) -> tuple[StoredReference, ...]:
+        def load(db: sqlite3.Connection) -> tuple[StoredReference, ...]:
             rows = db.execute(
                 f"SELECT {_FIELDS},expires_at,EXISTS(SELECT 1 FROM task_capture_events p "
-                "WHERE p.stream=e.stream AND p.native_id=e.parent_id) FROM task_capture_events e "
+                "WHERE p.stream=e.stream AND p.native_id=e.parent_id AND "
+                # A correction of the same record is not its original.
+                "(p.parent_id IS NOT p.native_id OR e.native_id!=e.parent_id)) "
+                "FROM task_capture_events e "
                 "WHERE stream=? AND start_at>=? ORDER BY start_at LIMIT ?",
                 (self.stream, after, limit),
             ).fetchall()
             return tuple(StoredReference(Reference(*r[:-2]), r[-2], bool(r[-1])) for r in rows)
 
-        return self._run(load)
+        return self._run(lambda *_: (), load)
 
     def matches(self, stored: StoredReference, fingerprint: str) -> bool:
         """Whether the original that the client has now is the one that was recorded."""

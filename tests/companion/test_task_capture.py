@@ -45,6 +45,7 @@ SECRET = "marker-of-the-original-text"
 RIGHTS = frozenset({Right.READ, Right.SEND, Right.CAPTURE})
 
 
+OLD = {"observed_at": START, "effective_at": START}  # At the first enrollment.
 NEW = {"observed_at": START + 5, "effective_at": START + 5}  # After a second enrollment.
 
 
@@ -143,6 +144,22 @@ def test_a_database_stays_unchanged_until_enrollment_and_still_opens_after_it(ho
     assert set(schema) < set(rows(host.path, "SELECT * FROM sqlite_master"))
     assert [m.body for m in host.mailbox(OTHER).inbox()] == ["local message"]
     assert host.mailbox().send(replace(draft, retry_id="later"))
+
+
+def test_no_use_before_enrollment_changes_a_new_database(host, monkeypatch):
+    before = host.path.read_bytes()
+    own = host.capture()
+    for call in (own.cursor, own.read, lambda: own.commit(0, (), 1)):
+        with pytest.raises(PermissionError, match="not enrolled"):
+            call()
+    assert remove(host.path)
+    with pytest.raises(sqlite3.OperationalError, match="identity"):
+        remove(host.path, store_id="0" * 64)
+    expire_at_the_last_check(host, monkeypatch, START + 90 * DAY)
+    with pytest.raises(PermissionError, match="denied"):
+        host.capture().enroll(0)
+    assert host.path.read_bytes() == before
+    assert [p.name for p in host.path.parent.iterdir()] == [host.path.name]
 
 
 def test_a_missing_database_is_not_created(tmp_path):
@@ -310,6 +327,16 @@ def test_a_late_reply_waits_for_its_parent(capture):
     assert [item.reference.native_id for item in capture.read(after=120, limit=1)] == ["m-late"]
 
 
+def test_a_record_is_not_its_own_parent(capture):
+    change = dict(kind="amendment", parent_id="m-1")
+    capture.commit(100, (note(revision="r2", **change),), 110)
+    capture.commit(110, (note("m-1", 110, 120, revision="r3", **change),), 120)
+    assert [item.parent_known for item in capture.read()] == [False, False]
+    capture.commit(120, (note("m-2", 120, 130, kind="reply", parent_id="m-1"),), 130)
+    capture.commit(130, (note("m-1", 130, 140),), 140)
+    assert [item.parent_known for item in capture.read()] == [True, True, True, False]
+
+
 # Interruption and rotation
 
 
@@ -465,10 +492,121 @@ def test_references_end_after_30_days_or_with_the_permission(host, source_days, 
             own.read()
         host.service.replace(host.policy(3))
         own = host.capture(version=3)
+        assert own.enroll(120) == 120
     assert own.read() == ()
     assert b"native-1" not in file_bytes(host.path)
     assert own.commit(100, (note("native-1"),), 120) == 120  # Not imported twice.
     assert own.read() == ()
+
+
+def renew(host, version, days):
+    """A newer policy, with the source permission until *days* after the start."""
+    host.service.replace(host.policy(version, source_end=START + days * DAY))
+    return host.capture(version=version)
+
+
+def test_an_expired_permission_ends_the_enrollment(host):
+    own = renew(host, 2, 10)
+    own.enroll(100)
+    own.commit(100, (note(**OLD),), 120)
+    host.now = START + 11 * DAY
+    gap = note("m-gap", 120, 130, observed_at=host.now, effective_at=host.now)
+    host.now = START + 12 * DAY
+    own = renew(host, 3, 90)
+    for call in (own.read, own.cursor, lambda: own.commit(120, (gap,), 200)):
+        with pytest.raises(PermissionError, match="not enrolled"):
+            call()
+    with pytest.raises(ValueError, match="before the saved cursor"):
+        own.enroll(119)
+    assert own.enroll(200) == 200
+    with pytest.raises(ValueError):
+        own.commit(120, (gap,), 200)
+    with pytest.raises(ValueError, match="enrolled time"):
+        own.commit(200, (replace(gap, start=200, end=210),), 210)
+    assert own.read() == ()
+
+
+def test_a_renewal_before_the_end_keeps_the_cursor(host):
+    own = renew(host, 2, 10)
+    own.enroll(100)
+    own.commit(100, (note(**OLD),), 120)
+    own = renew(host, 3, 90)
+    assert own.enroll(500) == 120
+    host.now = START + 10 * DAY
+    assert (own.cursor(), own.read()) == (120, ())  # A stored reference is not extended.
+
+
+def test_a_shorter_permission_shortens_stored_references(host):
+    own = host.capture()
+    own.enroll(100)
+    own.commit(100, (note(**OLD),), 120)
+    host.now = START + DAY
+    assert [item.expires_at for item in renew(host, 2, 5).read()] == [START + 5 * DAY]
+    own = renew(host, 3, 90)
+    own.enroll(0)
+    assert [item.expires_at for item in own.read()] == [START + 5 * DAY]
+    host.now = START + 7 * DAY
+    assert own.read() == ()
+
+
+def expire_at_the_last_check(host, monkeypatch, moment):
+    """Move the clock to *moment* when the transaction makes its last check."""
+    real, calls = TaskService._access_time, []
+
+    def slow(self, *args, **kwargs):
+        calls.append(1)
+        if len(calls) == 3:  # Before the lock, after it, and before the commit.
+            host.now = moment
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(TaskService, "_access_time", slow)
+
+
+def test_the_last_check_also_applies_the_retention_limit(host, monkeypatch):
+    own = host.capture()
+    own.enroll(100)
+    batch = tuple(note(f"native-{n:03}", 100 + n, 101 + n, **OLD) for n in range(60))
+    own.commit(100, batch, 160)
+    host.now = START + DAY
+    now = {"observed_at": host.now, "effective_at": host.now}
+    own.commit(160, (note("m-later", 160, 170, **now),), 170)
+    limit = START + 30 * DAY
+    host.now = limit - 1
+    expire_at_the_last_check(host, monkeypatch, limit)
+    assert saved_ids(own) == ["m-later"]
+    assert rows(host.path, "SELECT checked_at FROM task_capture_streams") == [(limit,)]
+    assert b"native-" not in file_bytes(host.path)
+
+
+def test_an_enrollment_that_ends_at_the_last_check_saves_nothing(host, monkeypatch):
+    own = renew(host, 2, 10)
+    own.enroll(100)
+    own = renew(host, 3, 90)
+    before = state(host.path)
+    host.now = START + 10 * DAY - 1
+    expire_at_the_last_check(host, monkeypatch, START + 10 * DAY)
+    with pytest.raises(PermissionError, match="not enrolled"):
+        own.commit(100, (note(**OLD),), 120)
+    assert state(host.path) == before
+
+
+def test_a_blocked_cleanup_is_visible_and_tried_again(host):
+    own = host.capture()
+    own.enroll(100)
+    own.commit(100, (note("native-1", **OLD),), 120)
+    with closing(sqlite3.connect(host.path, isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM task_capture_events").fetchall()
+        host.now = START + 30 * DAY
+        own.cursor()
+        blocked = getattr(own, "cleaned", None)
+        reader.execute("COMMIT")  # The connection stays open, so closing cleans nothing.
+        assert b"native-1" in file_bytes(host.path)
+        host.capture().cursor()
+        assert b"native-1" not in file_bytes(host.path)
+    assert blocked is False
+    own.cursor()
+    assert own.cleaned is True
 
 
 # Removal and key
@@ -485,7 +623,7 @@ def test_removal_keeps_only_keyed_ids_and_the_cursor(capture, host):
 
     streams, events = state(host.path)
     (stream,) = [row for row in streams if row[0] == capture.stream]
-    assert stream[2:] == (120, None, None, None)
+    assert stream[2:] == (120, None, None, None, None)
     (event,) = [row for row in events if row[0] == capture.stream]
     assert len(event[1]) == 64 and set(event[2:]) == {None}
     content = file_bytes(host.path)
@@ -541,6 +679,10 @@ def test_a_lost_key_stops_recording_but_not_removal(capture, host):
     for key in ("k" * 32, b"short"):
         with pytest.raises(ValueError, match="32-byte"):
             host.capture(key=key)
+
+
+def test_a_cleanup_without_a_file_is_not_an_error(tmp_path):
+    assert _task_capture._truncate(tmp_path / "gone.db") is False
 
 
 def test_the_saved_ids_depend_on_the_key(tmp_path):
