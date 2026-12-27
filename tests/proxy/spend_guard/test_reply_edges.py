@@ -302,3 +302,169 @@ def test_a_larger_late_reply_keeps_the_hold(
     assert (proxy.received, _guard_state(tmp_path)) == ([], before)
     assert _send(proxy, named, late("ok"), _BEARER)[0] == 200
     assert len(proxy.received) == 1
+
+
+_USED = "[TPK: allow=once] Original report."
+
+
+def _small(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The request of these tests, of about 25,000 tokens, needs no approval of its own."""
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+
+
+def _send_in(r: _Rig, session: bool, *texts: str) -> httpx.Response:
+    headers = {"Authorization": "Bearer " + "sk-" + "test"}
+    if session:
+        headers["X-TokenPak-Session"] = SESSION
+    with httpx.Client(proxy=f"http://127.0.0.1:{r.proxy.port}", timeout=30) as client:
+        return client.post(r.url, json=_body("merged", *texts), headers=headers)
+
+
+@RESERVATIONS
+@pytest.mark.parametrize("session", [False, True], ids=["no-session", "session"])
+@pytest.mark.parametrize(
+    "first",
+    [_USED, "[TPK: allow=once max=90k_tokens] Original report.", "[TPK: bypass] Original report."],
+    ids=["allow", "allow-max", "bypass"],
+)
+@pytest.mark.parametrize(
+    "newest",
+    ["[TPK: max=1k_tokens] Translate it.", "[TPK: allow=once max=1k_tokens] Translate it."],
+    ids=["max", "max-allow"],
+)
+def test_a_new_limit_holds_behind_a_used_approval(
+    make, monkeypatch, reservations, session, first, newest
+):
+    """The client merges the next text behind an approval that it sent before."""
+    r = make(reservations)
+    _small(monkeypatch)
+    assert _send_in(r, session, first).status_code == 200
+    error = _error(_send_in(r, session, first, newest))
+    assert error["reason"] == "projected_exceeds_tip_ceiling"
+    # Without a session no reply can find a hold, so the guard stores none.
+    assert (len(r.sent), r.holds) == (1, ["pending"] if session else [])
+    _error(_send_in(r, session, first, newest))
+    assert len(r.sent) == 1
+
+
+@RESERVATIONS
+def test_a_new_limit_holds_when_the_used_approval_had_the_same(make, monkeypatch, reservations):
+    r = make(reservations)
+    _small(monkeypatch)
+    first = "[TPK: allow=once max=30k_tokens] Original report."
+    assert _send_in(r, True, first).status_code == 200
+    _error(_send_in(r, True, first, "[TPK: max=30k_tokens] " + "word " * 12_000))
+    assert (len(r.sent), r.holds) == (1, ["pending"])
+
+
+@RESERVATIONS
+def test_a_new_limit_holds_behind_a_saved_approval(make, monkeypatch, reservations):
+    r = make(reservations)
+    _small(monkeypatch)
+    first = "[TPK: allow=session] Original report."
+    assert _send_in(r, True, first).status_code == 200
+    _error(_send_in(r, True, first, "[TPK: max=1k_tokens] Translate it."))
+    assert (len(r.sent), r.holds) == (1, ["pending"])
+
+
+@RESERVATIONS
+@pytest.mark.parametrize("session", [False, True], ids=["no-session", "session"])
+@pytest.mark.parametrize(
+    "newest",
+    ["Translate it.", "[TPK: max=900k_tokens] Translate it."],
+    ids=["no-limit", "enough"],
+)
+def test_a_used_approval_without_a_lower_limit_changes_nothing(
+    make, monkeypatch, reservations, session, newest
+):
+    r = make(reservations)
+    _small(monkeypatch)
+    for texts in ((_USED,), (_USED,), (_USED, newest), (_USED, newest)):
+        assert _send_in(r, session, *texts).status_code == 200, texts
+    assert (len(r.sent), r.holds) == (4, [])
+    assert b"TPK" not in b"".join(r.sent)
+
+
+@RESERVATIONS
+def test_a_new_limit_behind_a_used_approval_approves_nothing(make, monkeypatch, reservations):
+    r = make(reservations)
+    _small(monkeypatch)
+    assert _send_in(r, True, _USED).status_code == 200
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    _error(_send_in(r, True, _USED, "[TPK: max=900k_tokens] Translate it."))
+    assert (len(r.sent), r.holds) == (1, ["pending"])
+
+
+@RESERVATIONS
+def test_a_new_limit_alone_holds(make, monkeypatch, reservations):
+    r = make(reservations)
+    _small(monkeypatch)
+    assert _send_in(r, True, _USED).status_code == 200
+    _error(_send_in(r, True, "Original report.", "[TPK: max=1k_tokens] Translate it."))
+    assert (len(r.sent), r.holds) == (1, ["pending"])
+
+
+_REMINDER = "<system-reminder>Today's date is Sunday.</system-reminder>"
+#: What the newest text says, and what then happens to a request of about 25,000 tokens
+#: that needs no approval: its limit refuses it, or it is only counted, or it is sent.
+_NEWEST = {
+    "[TPK: max=1k_tokens]": "refused",
+    "[TPK: max=$0.0001]": "refused",
+    "[TPK: max=900k_tokens max=$0.0001]": "refused",
+    "[TPK: max=1k_tokens max=$90]": "refused",
+    "[TPK: allow=once max=1k_tokens]": "refused",
+    "[TPK: allow=session max=1k_tokens]": "refused",
+    "[TPK: cancel max=1k_tokens]": "refused",
+    "[TPK: estimate=on]": "counted",
+    "[TPK: estimate=on max=1k_tokens]": "counted",
+    "[TPK: max=900k_tokens]": "sent",
+    "[TPK: cancel max=900k_tokens]": "sent",
+    "[TPK: allow=once]": "sent",
+    "": "sent",
+}
+
+_FIRST = ("allow=once", "allow=session", "bypass", "allow=once max=90k_tokens")
+
+
+@RESERVATIONS
+@pytest.mark.parametrize("trailing", ["nothing", "block", "message"])
+@pytest.mark.parametrize("first", _FIRST)
+def test_the_limit_of_the_newest_text_always_counts(
+    make, monkeypatch, reservations, trailing, first
+):
+    """Behind a used or a saved approval, in one message or in two, also with background
+    text behind it."""
+    r = make(reservations)
+    _small(monkeypatch)
+    found, expected = {}, {}
+    # One client for all rows, because each new one loads the certificates again.
+    with httpx.Client(proxy=f"http://127.0.0.1:{r.proxy.port}", timeout=30) as client:
+        for number, newest in enumerate(_NEWEST):
+            row = (("merged", "separate")[(number + _FIRST.index(first)) % 2], newest)
+            headers = {
+                "Authorization": "Bearer " + "sk-" + "test",
+                "X-TokenPak-Session": f"row-{number}",
+            }
+            used = f"[TPK: {first}] Original report."
+            body = _body("merged", used)
+            assert client.post(r.url, json=body, headers=headers).status_code == 200
+            body = _body(row[0], used, f"{newest} Translate it.".strip())
+            block = {"type": "text", "text": _REMINDER}
+            if trailing == "block":
+                body["messages"][-1]["content"].append(block)
+            elif trailing == "message":
+                body["messages"].append({"role": "user", "content": [block]})
+            results = []
+            for again in (False, True):
+                before = len(r.sent)
+                answer = client.post(r.url, json=body, headers=headers)
+                result = "sent" if len(r.sent) > before else "counted"
+                if answer.status_code == 402 and result == "counted":
+                    # A client that repeats it gets the hold again, with another reason.
+                    reason = _error(answer).get("reason")
+                    result = "refused"
+                    if not again and reason != "projected_exceeds_tip_ceiling":
+                        result = str(answer.json())
+                results.append(result)
+            found[row], expected[row] = results, [_NEWEST[newest]] * 2
+    assert found == expected

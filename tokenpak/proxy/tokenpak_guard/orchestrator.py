@@ -526,8 +526,10 @@ def _inbound_hold(
                 limits = with_limits(limits, limits_of(part.tip, estimate=number == last))
         tip = with_limits(tip, limits)
         stripped = strip_turn(body, turn)
-    elif (limited := with_limits(tip, limits_of(said))) != tip:
-        tip = limited  # The newest text has a limit that the first text does not have.
+    elif (limits := limits_of(said, estimate=True)) is not None:
+        # The newest text always limits the request, whichever text the directive is from
+        # and also when that directive is used.
+        tip = with_limits(tip, limits)
         stripped = strip_turn(body, turn)
 
     cancels = intent == Intent.NEGATIVE or bool(tip is not None and tip.cancel)

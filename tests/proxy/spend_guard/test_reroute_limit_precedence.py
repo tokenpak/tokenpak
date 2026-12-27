@@ -8,9 +8,11 @@ recommendation is for requests that the limits would let through.
 
 from __future__ import annotations
 
+import functools
 import gzip
 import json
 import sqlite3
+import ssl
 import threading
 import time
 from contextlib import closing
@@ -77,6 +79,12 @@ def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     reset()
 
 
+@functools.lru_cache(maxsize=None)
+def _tls() -> ssl.SSLContext:
+    """One for all proxies here. To load the trust store takes long, and no case uses TLS."""
+    return httpx.create_ssl_context()
+
+
 class _Rig:
     def __init__(self, tmp_path: Path, hook: Callable[..., Any] | None = None) -> None:
         self.dir = tmp_path
@@ -111,6 +119,7 @@ class _Rig:
         self.proxy = ProxyServer(
             host="127.0.0.1", port=0, intercept_hosts={"127.0.0.1"}, request_hook=hook
         )
+        self.proxy._connection_pool._http1_ssl_context = _tls()
         self.proxy.start(blocking=False)
 
     def post(
@@ -122,7 +131,7 @@ class _Rig:
             if path is not None
             else self.url
         )
-        with httpx.Client(proxy=proxy, timeout=30) as client:
+        with httpx.Client(proxy=proxy, timeout=30, verify=_tls()) as client:
             return client.post(
                 target,
                 json=body,
