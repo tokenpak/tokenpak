@@ -39,7 +39,12 @@ def prepare_environment() -> None:
     os.environ.setdefault("ENABLE_TOOL_SEARCH", "true")
     # Pin the address every TokenPak launcher resolves (a configured URL
     # wins, normalized), so the hooks, MCP server and status line started
-    # under this session use the same proxy.
+    # under this session use the same proxy. A kept gateway gets no pin, which
+    # the launcher would take for a proxy that the caller selected.
+    if not os.environ.get(_endpoint.PROXY_URL_ENV, "").strip() and os.environ.get(
+        "ANTHROPIC_BASE_URL"
+    ):
+        return
     os.environ[_endpoint.PROXY_URL_ENV] = _endpoint.proxy_base_url()
 
 

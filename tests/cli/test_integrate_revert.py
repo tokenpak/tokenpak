@@ -61,7 +61,7 @@ def test_revert_happy_path(tmp_path):
     # Set up: target + backup
     target = tmp_path / "settings.json"
     bak = tmp_path / "settings.json.bak"
-    target.write_text('{"old": true}', encoding="utf-8")
+    target.write_text("{}", encoding="utf-8")
     bak.write_text('{"restored": true}', encoding="utf-8")
 
     integ = _make_integ(backup_locator=lambda: bak)
@@ -71,6 +71,21 @@ def test_revert_happy_path(tmp_path):
     assert target.read_text(encoding="utf-8") == '{"restored": true}'
     assert bak.exists(), "backup must NOT be deleted after revert"
     assert "Reverted" in result.summary
+
+
+def test_revert_keeps_settings_that_hold_nothing_of_tokenpak(tmp_path):
+    """An old backup must not replace settings that the user changed since."""
+    target = tmp_path / "settings.json"
+    bak = tmp_path / "settings.json.bak"
+    current = '{"model":"opus","alwaysThinkingEnabled":true}'
+    target.write_text(current, encoding="utf-8")
+    bak.write_text('{"model":"sonnet"}', encoding="utf-8")
+
+    result = _revert_integration(_make_integ(backup_locator=lambda: bak))
+
+    assert result.ok is True
+    assert "Kept settings" in result.summary
+    assert target.read_text(encoding="utf-8") == current
 
 
 def test_revert_idempotent_no_backup():

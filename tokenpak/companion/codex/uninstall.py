@@ -23,8 +23,22 @@ from . import _files
 from . import agents_md as _agents_md
 from . import hooks as _hooks
 from .hooks import TOKENPAK_HOOK_MARKER as TOKENPAK_HOOK_MARKER
+from .mcp_config import _MCP_NOT_CHECKED as _MCP_NOT_CHECKED
+from .mcp_config import (
+    MCP_STATUS_ABSENT as _MCP_STATUS_ABSENT,
+)
+from .mcp_config import (
+    MCP_STATUS_FAILED as _MCP_STATUS_FAILED,
+)
+from .mcp_config import (
+    MCP_STATUS_REMOVED as _MCP_STATUS_REMOVED,
+)
+from .mcp_config import (
+    MCP_STATUS_UNAVAILABLE as _MCP_STATUS_UNAVAILABLE,
+)
 from .mcp_config import SERVER_NAME
 from .mcp_config import _unregister as mcp_unregister
+from .mcp_config import _unregister_status as _mcp_unregister_status
 from .rates_snapshot import default_snapshot_path
 from .skills_installer import _clean_skills_config, uninstall_skills
 
@@ -45,6 +59,11 @@ def remove_mcp() -> bool:
 def _remove_mcp(codex_home: Path | None = None) -> bool:
     """Remove MCP registration from one internally selected Codex home."""
     return mcp_unregister(codex_home)
+
+
+def _remove_mcp_status(codex_home: Path | None = None) -> str:
+    """Return explicit MCP removal status for one internally selected Codex home."""
+    return _mcp_unregister_status(codex_home)
 
 
 def clean_hooks_json(path: Path | None = None) -> "tuple[bool, str]":
@@ -198,8 +217,8 @@ def _run_selected(
     session_mode: str | None = None,
     workspace_dir: Path | None = None,
     remove_global_skills: bool | None = None,
-) -> int:
-    """Internal selected-home uninstall runner."""
+) -> int | None:
+    """Return None if local cleanup finished but MCP could not be checked."""
     if paths is None:
         from .session_home import InvalidSessionMode, current_paths, select_paths
 
@@ -244,6 +263,7 @@ def _run_selected(
             return 1
 
     errors: list[str] = []
+    mcp_status = _MCP_STATUS_UNAVAILABLE
 
     print("tokenpak codex uninstall:")
     for label, value in paths.report_rows():
@@ -252,11 +272,20 @@ def _run_selected(
 
     try:
         try:
-            mcp_ok = _remove_mcp(paths.home)
-            print(f"  [{'ok' if mcp_ok else '—'}] MCP registration: {SERVER_NAME}")
-        except Exception as exc:
-            errors.append(f"MCP unregister: {exc}")
-            print(f"  [!!] MCP registration: {exc}")
+            mcp_status = _remove_mcp_status(paths.home)
+            if mcp_status == _MCP_STATUS_REMOVED:
+                print(f"  [ok] MCP registration: removed {SERVER_NAME}")
+            elif mcp_status == _MCP_STATUS_ABSENT:
+                print(f"  [—] MCP registration: absent ({SERVER_NAME})")
+            elif mcp_status == _MCP_STATUS_FAILED:
+                errors.append("MCP removal failed")
+                print(f"  [!!] MCP registration: removal failed ({SERVER_NAME})")
+            else:
+                print(f"  [?] MCP registration: not checked ({SERVER_NAME})")
+        except Exception:
+            mcp_status = _MCP_STATUS_FAILED
+            errors.append("MCP unregister")
+            print("  [!!] MCP registration: unexpected error")
 
         cleaners: list[tuple[str, _Callable[[], tuple[bool, str]]]] = [
             ("hooks.json", lambda: clean_hooks_json(paths.hooks)),
@@ -300,15 +329,18 @@ def _run_selected(
     if errors:
         print(f"{len(errors)} errors during uninstall", file=sys.stderr)
         return 1
-    return 0
+    if mcp_status in (_MCP_STATUS_REMOVED, _MCP_STATUS_ABSENT):
+        return 0
+    return None
 
 
 def run() -> int:
-    """Execute uninstall and print a report. Returns 0 on clean run."""
-    return _run_selected()
+    """Execute uninstall and print a report. Returns 0 only when all steps are confirmed."""
+    result = _run_selected()
+    return 1 if result is None else result
 
 
-def _run_global() -> int:
+def _run_global() -> int | None:
     """Reverse the global install as part of top-level TokenPak uninstall."""
     return _run_selected(remove_global_skills=True)
 

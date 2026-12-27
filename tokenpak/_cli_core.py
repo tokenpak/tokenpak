@@ -4036,7 +4036,7 @@ def _build_stub_parsers(sub: Subparsers) -> None:
         choices=["strict", "standard", "auto", "fleet"],
         default=None,
         help="Permission tier to apply with --apply (claude-code / codex only; "
-        "default: standard). 'fleet' is the legacy full-bypass alias for "
+        "default: keep current permissions). 'fleet' is the legacy full-bypass alias for "
         "both TokenPak launchers and never persists into client config.",
     )
     p_integrate.add_argument(

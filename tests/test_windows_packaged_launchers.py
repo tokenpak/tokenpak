@@ -248,7 +248,7 @@ class WindowsPackagedLaunchers(unittest.TestCase):
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 self.respond(
                     {"smoke": "ok"},
-                    self.path in ("/v1/messages", "/v1/responses")
+                    self.path in ("/v1/messages", "/v1/responses", "/own/responses")
                     and json.loads(body) == {"smoke": True},
                 )
 
@@ -309,8 +309,6 @@ class WindowsPackagedLaunchers(unittest.TestCase):
             with self.subTest(client=client, address=address, exit_code=exit_code):
                 self.env["SMOKE_EXIT"] = str(exit_code)
                 args = ["-p", PROMPT] if client == "claude" else ["exec", PROMPT]
-                if client == "codex":
-                    args = ["-c", 'model_provider="caller_override"', *args]
                 self.launch(client, args, exit_code)
                 record = json.loads(self.record.read_text(encoding="utf-8"))
                 self.assertIn(PROMPT, record["args"])
@@ -373,6 +371,18 @@ class WindowsPackagedLaunchers(unittest.TestCase):
 
     def test_codex_explicit_url(self):
         self.exercise("codex", "url")
+
+    def test_codex_keeps_the_provider_of_the_caller(self):
+        provider = "model_providers.caller_override.base_url"
+        route = ["-c", 'model_provider="caller_override"', "-c", f'{provider}="{self.base}/own"']
+        self.env["TOKENPAK_PROXY_URL"] = self.base
+        result = self.launch("codex", [*route, "exec", PROMPT])
+        record = json.loads(self.record.read_text(encoding="utf-8"))
+        self.assertEqual(record["url"], self.base + "/own/responses")
+        self.assertEqual(self.requests, [("POST", "/own/responses")])
+        self.assertEqual(record["overrides"]["model_provider"], "caller_override")
+        self.assertNotIn("model_providers.tokenpak_local.base_url", record["overrides"])
+        self.assertIn("existing Codex gateway in command-line arguments was kept", result.stderr)
 
     def test_codex_path_discovery_with_port_fallback(self):
         # The isolated PATH puts the synthetic codex.exe first.
