@@ -74,9 +74,10 @@ def _first(path: str | Path, key: bytes, chosen: Callable[[str, bool], bool]) ->
         if not Path(path).is_absolute():  # An empty path is the current folder.
             return None
         folder, home = (Path(item).resolve(strict=True) for item in (path, Path.home()))
-        refused = {item[0] for item in map(_number, (home, *home.parents)) if item}
+        above = (home, *home.parents)  # By name too, because a number can be missing.
+        refused = {item[0] for item in map(_number, above) if item}
         mounts = set()
-        while folder != folder.parent:
+        while folder != folder.parent and folder not in above:
             git = _has_git(folder)  # First, so that a folder that goes away has no number.
             known = _number(folder)
             if known is None or known[0] in refused:
