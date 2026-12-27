@@ -641,6 +641,23 @@ def test_dlp_never_changes_a_request_that_was_approved(
     assert _sent_credentials(sent) == {"authorization": "Bearer codex-login"}
 
 
+def test_what_redaction_leaves_alone_does_not_stop_an_approval(proxy, monkeypatch):
+    """Thinking and the sign-in of an MCP server go out as they are, held or not."""
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
+    secret = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+    server = {"type": "url", "url": "https://mcp.example", "name": "m"}
+    held = _claude(_LONG)
+    held["mcp_servers"] = [{**server, "authorization_token": secret}]
+    thinking = {"type": "thinking", "thinking": f"token {secret}", "signature": "s"}
+    held["messages"] += [
+        {"role": "assistant", "content": [thinking, {"type": "text", "text": "ok"}]},
+        {"role": "user", "content": "go on"},
+    ]
+    _hold(proxy, _ANTHROPIC, held, _API_KEY)
+    assert _send(proxy, _ANTHROPIC, _claude("yes"), _API_KEY)[0] == 200
+    assert json.loads(proxy.received[0].content) == held
+
+
 def test_the_credential_of_an_approval_is_resolved_once(proxy, monkeypatch):
     """A provider that fails at the second lookup must not leave the unused token in place."""
     key = Credential("mine", "openai", KIND_API_KEY, "test", "user-config")

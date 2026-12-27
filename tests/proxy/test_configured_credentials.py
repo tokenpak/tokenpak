@@ -340,7 +340,11 @@ def test_an_unused_token_does_not_stop_the_vault(router, monkeypatch, token):
     assert token not in str(request.headers)
 
 
-@pytest.mark.parametrize("extra", [{}, {"x-goog-api-key": "not-sent"}], ids=["alone", "google"])
+@pytest.mark.parametrize(
+    "extra",
+    [{}, {"x-goog-api-key": "not-sent"}, {"x-api-key": "synthetic"}],
+    ids=["alone", "google", "x-api-key"],
+)
 def test_a_sign_in_of_chatgpt_is_never_redacted(recording_proxy, monkeypatch, extra):
     """The request of a sign-in keeps its bytes, so a secret in it stops the request."""
     monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
