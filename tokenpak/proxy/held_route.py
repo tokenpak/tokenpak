@@ -9,7 +9,7 @@ some providers name the model in the URL, not in the body.
 from __future__ import annotations
 
 import json
-import os
+import os.path
 import time
 from collections.abc import Callable, Mapping, MutableMapping
 from contextlib import suppress
@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from tokenpak.proxy.circuit_breaker import provider_from_url
 from tokenpak.proxy.tokenpak_guard.contracts import GuardOutcome, PendingRequest
 from tokenpak.proxy.tokenpak_guard.contracts import TIPDirective as _TIPDirective
-from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+from tokenpak.proxy.tokenpak_guard.pending import PendingStore, peek_hold
 from tokenpak.proxy.url_credentials import (
     CREDENTIAL_HEADERS,
     credential_kinds,
@@ -221,25 +221,35 @@ def _with_handoff(outcome: GuardOutcome) -> GuardOutcome:
         return outcome
 
 
+def _transfer_places(cfg: RerouteConfig) -> tuple[str, str]:
+    """The database of the holds and the folder of the handoffs of this proxy, both absolute.
+
+    A command names them, because another terminal can have another folder, home or variable.
+    """
+    from tokenpak.core._guard_path import _expand_guard_path
+    from tokenpak.proxy._handoff_transfer import _transfer_folder
+    from tokenpak.proxy.tokenpak_guard.policy import load_config
+
+    folder = os.path.abspath(_transfer_folder(cfg))
+    return str(_expand_guard_path(load_config().audit_db_path)), folder
+
+
 def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> bool:
-    from tokenpak.core._guard_path import resolve_configured_guard_db_path
     from tokenpak.proxy._handoff_transfer import preview_held_transfer, transfer_command
     from tokenpak.proxy.reroute import request_messages
 
-    # An answer that no reply can release, such as the one to another route, has none of these.
-    combined = error.get("bypass_directive") == "[TPK: allow=once reroute=skip]"
-    if not (combined or error.get("requires_approval") or error.get("approval_prompt")):
+    # An answer that ``yes`` cannot release, such as a pause of Session Reroute, has neither.
+    if not (error.get("requires_approval") or error.get("approval_prompt")):
         return False
-    store, source = resolve_configured_guard_db_path()
-    held = PendingStore(str(store)).get_by_id(hold_id)
-    if held is None or held.status != "pending" or held.expires_at <= time.time():
+    store, folder = _transfer_places(cfg)
+    found = peek_hold(store, hold_id)  # Without a database this fails, and the answer stays.
+    if found is None or found[0].status != "pending" or found[0].expires_at <= time.time():
         return False
+    held = found[0]
 
-    # Another terminal does not have the variables of this process.
-    own = source == "env" or any(map(os.environ.get, ("TOKENPAK_HOME", "TOKENPAK_CONFIG")))
     target = ("--hold-id", hold_id), ("--destination", "new-session")
-    database = ("--db", str(store) if own else None)
-    look = transfer_command(*target, database)
+    places = ("--db", store), ("--transfer-dir", folder)
+    look = transfer_command(*target, *places)
     handoff: dict[str, Any] = {**cfg.handoff.to_dict(), "recommended": False}
     fresh = {"id": "reroute", "label": "Continue in a new session", "preview_command": look}
     text = f" To continue in a new session instead, look at the handoff in a terminal: {look}"
@@ -250,9 +260,7 @@ def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> boo
         body = json.loads(held.raw_request_blob)
         decision = _forecast(held, body, cfg)
         if decision is not None and decision.action == "reroute":
-            preview = preview_held_transfer(
-                hold_id, destination="new-session", audit_db_path=str(store)
-            )
+            preview = preview_held_transfer(hold_id, destination="new-session", audit_db_path=store)
             count, size = len(request_messages(body)), len(preview.seed_prompt)
             handoff |= {
                 "recommended": True,
@@ -269,18 +277,15 @@ def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> boo
             )
             if preview.has_task:
                 digest = ("--confirmation-digest", preview.binding.confirmation_digest)
-                fresh["command"] = transfer_command(*target, digest, database) + " --confirm"
+                fresh["command"] = transfer_command(*target, digest, *places) + " --confirm"
                 text += f" Start fresh, which closes this hold: {fresh['command']}"
     if cfg.handoff.configured == "auto" or not cfg.handoff.valid:
         text += f" (Handoff preference: {cfg.handoff.reason}.)"
 
-    once = "[TPK: allow=once reroute=skip] continue" if combined else "yes"
+    if not any(word in error["message"] for word in ("'no'", "yes or no")):
+        text = " Reply 'no' to cancel." + text
     error["actions"] = [
-        {
-            "id": "continue_here_once" if combined else "continue_once",
-            "label": "Send this request once",
-            "reply": once,
-        },
+        {"id": "continue_once", "label": "Send this request once", "reply": "yes"},
         {"id": "cancel", "label": "Cancel this request", "reply": "no"},
         fresh,
     ]
