@@ -66,7 +66,7 @@ def _number(folder: Path) -> tuple[tuple[int, ...], str] | None:
     return None
 
 
-def _first(path: str | Path, key: bytes, chosen: Callable[[str, Path], bool]) -> str | None:
+def _first(path: str | Path, key: bytes, chosen: Callable[[str, bool], bool]) -> str | None:
     """The ID of the first folder, from *path* up, that is *chosen*. A doubt ends the search."""
     if type(key) is not bytes or len(key) != 32:
         raise ValueError("Expected a 32-byte key")
@@ -77,6 +77,7 @@ def _first(path: str | Path, key: bytes, chosen: Callable[[str, Path], bool]) ->
         refused = {item[0] for item in map(_number, (home, *home.parents)) if item}
         mounts = set()
         while folder != folder.parent:
+            git = _has_git(folder)  # First, so that a folder that goes away has no number.
             known = _number(folder)
             if known is None or known[0] in refused:
                 return None
@@ -85,7 +86,7 @@ def _first(path: str | Path, key: bytes, chosen: Callable[[str, Path], bool]) ->
             if len(mounts) > 1:  # What is mounted in a project can belong to another one.
                 return None
             found = _digest(key, "folder", *number)
-            if chosen(found, folder):
+            if chosen(found, git):
                 return found
             folder = folder.parent
     except (OSError, RuntimeError, ValueError):  # Without the path that they can have.
@@ -103,7 +104,7 @@ def _has_git(folder: Path) -> bool:
 
 def root_id(path: str | Path, key: bytes) -> str | None:
     """The ID of exactly this folder, for the list of the host."""
-    return _first(path, key, lambda found, folder: True)
+    return _first(path, key, lambda found, git: True)
 
 
 def folder_id(path: str | Path, key: bytes, listed: Collection[str]) -> str | None:
@@ -111,4 +112,4 @@ def folder_id(path: str | Path, key: bytes, listed: Collection[str]) -> str | No
 
     The home folder, all folders above it and a root are never one.
     """
-    return _first(path, key, lambda found, folder: found in listed or _has_git(folder))
+    return _first(path, key, lambda found, git: git or found in listed)
